@@ -91,6 +91,9 @@ sudo netfilter-persistent save
 
 ## Host tuning
 
+Settings for any relay host (kernel buffers, NIC queues and qdisc, MTU, SR-IOV) are in
+moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). What follows is specific to this deployment.
+
 The relay's picoquic worker threads are the bottleneck under fan-out, mostly per-packet kernel work,
 so the host keeps other work from competing with them:
 
