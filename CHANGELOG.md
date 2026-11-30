@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A data stream that makes aiomoqt close the session with PROTOCOL_VIOLATION logs, at WARNING, the stream offset and first bytes of the failing message; FETCH Group and Object ID range errors name the prior location and the delta in the reason.
 - A generate() subgroup stream whose open was still in flight when its subscription ended is now counted in PUBLISH_DONE's Stream Count (§9.9) and reset; over WebTransport it went uncounted and was left open.
 - From d20 a `PublishedTrack` serves several concurrent SUBSCRIBEs to it on one session (§3.1), each with its own alias, filter, Forward State, producers and PUBLISH_DONE stream count, including a SUBSCRIBE beside our own PUBLISH; they were refused with NOT_SUPPORTED. d16 and d18 still refuse a second one with DUPLICATE_SUBSCRIPTION, and aiomoqt-relay and the MSF catalog track still refuse it with NOT_SUPPORTED.
 - `pub_bench --audio-frames-per-group N` puts N audio objects in each group, one subgroup stream per group, as `pub_media` does.
