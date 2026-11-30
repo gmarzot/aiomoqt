@@ -205,7 +205,8 @@ ffmpeg -fflags nobuffer -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -map 0:a 
 python -m aiomoqt.tools.pub_media $RELAY -N vod --input https://cdn.example/master.m3u8 -t 3600
 python -m aiomoqt.tools.pub_media $RELAY -N abr --input https://cdn.example/live.mpd --rendition all -t 0
 
-# One broadcast on two relays, redialing either if it drops
+# One broadcast on two relays, the same group and object IDs on both (the catalog's too),
+# redialing either if it drops
 python -m aiomoqt.tools.pub_media moqt://relay-a:4433 moqt://relay-b:4433 -N demo/live --mp4 clip.mp4 --loop --reconnect -t 0
 
 # An ABR ladder: renditions of one source, one altGroup, the same group and object IDs
