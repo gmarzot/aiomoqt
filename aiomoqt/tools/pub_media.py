@@ -1681,6 +1681,45 @@ class _TrackStats:
         return out
 
 
+class _RelaySent:
+    """Objects and bytes each relay (index = URL position) was sent per
+    track, summed over its sessions, so a reconnect counts on."""
+
+    def __init__(self, endpoints):
+        self.endpoints = endpoints
+        # (track name, relay) -> [objects, bytes] of deliveries now gone.
+        self._gone: Dict[tuple, List[int]] = {}
+        # id(delivery) -> ((track name, relay), delivery)
+        self._live: Dict[int, tuple] = {}
+
+    def take(self, tracks: dict) -> Dict[str, List[List[int]]]:
+        """Per track name, [objects, bytes] per relay."""
+        live = {}
+        for i, ep in enumerate(self.endpoints):
+            if ep.session is None:
+                continue
+            for name, track in tracks.items():
+                for sub in getattr(track, 'subscriptions', ()):
+                    d = sub.delivery
+                    if sub.session is ep.session and d is not None:
+                        live[id(d)] = ((name, i), d)
+        for k, (key, d) in self._live.items():
+            if k not in live:
+                acc = self._gone.setdefault(key, [0, 0])
+                acc[0] += d.objects_sent
+                acc[1] += d.bytes_sent
+        self._live = live
+        out: Dict[str, List[List[int]]] = {}
+        counts = list(self._gone.items())
+        counts += [(key, (d.objects_sent, d.bytes_sent))
+                   for key, d in live.values()]
+        for (name, i), (objects, size) in counts:
+            row = out.setdefault(name, [[0, 0] for _ in self.endpoints])
+            row[i][0] += objects
+            row[i][1] += size
+        return out
+
+
 async def _refresh_catalog(pub: FanoutPublisher, interval: float):
     """Periodically re-emit the current catalog as a new group, once a
     subscriber has started the catalog generator."""
@@ -1707,15 +1746,18 @@ class _MttEvents:
 
 
 async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
-                        events: Optional[_MttEvents] = None):
+                        events: Optional[_MttEvents] = None,
+                        sent: Optional[_RelaySent] = None):
     """One line per interval: per-track objects produced, object rate and
     bitrate over the interval, frames dropped before a subscriber
     arrived, frames the track discarded unnumbered (waiting for a key
     frame, Forward State 0), frames shed per relay (index = URL position)
-    and, with several relays, the demand count. A track with subscribers
-    but no peer at Forward State 1 shows ` · paused`. `events` also gets
-    a stats event per interval; each track's `forwarding` counts its
-    peers taking objects (Forward State 1, not idle)."""
+    and, with several relays, the demand count and objects sent to each
+    relay. A track with subscribers but no peer at Forward State 1 shows
+    ` · paused`. `events` also gets a stats event per interval; each
+    track's `forwarding` counts its peers taking objects (Forward State
+    1, not idle), `sent` and `sent_bytes` what each relay was sent, over
+    its reconnects."""
     t0 = time.monotonic()
     # Per name: the stats last seen and their counts; a name's new
     # stats (a returning --msfts track) count from 0.
@@ -1724,6 +1766,7 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
         await asyncio.sleep(interval)
         parts = []
         tracks = {}
+        to_relays = sent.take(pub.tracks) if sent is not None else {}
         for name, st in list(stats.items()):
             track = pub.tracks.get(name)
             discarded = getattr(track, 'frames_dropped', 0)
@@ -1739,6 +1782,10 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             tracks[name] = dict(objects=objects, groups=st.groups,
                                 kbps=round(kbps), dropped=st.dropped,
                                 discarded=discarded, forwarding=forwarding)
+            relays = to_relays.get(name)
+            if relays is not None:
+                tracks[name]['sent'] = [n for n, _ in relays]
+                tracks[name]['sent_bytes'] = [b for _, b in relays]
             lag = st.take_lag()
             line = (f"{name}: {objects} obj · {ops:.0f} obj/s · {kbps:.0f} kbps"
                     + (f" · lag {lag[0]:.0f}/{lag[1]:.0f} ms" if lag else "")
@@ -1748,6 +1795,9 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             if track is not None and len(pub.sessions) > 1:
                 have, total = track.demand
                 line += f" · demand {have}/{total}"
+            if relays is not None and len(relays) > 1:
+                line += " · sent " + ",".join(
+                    f"{i}:{n}" for i, (n, _) in enumerate(relays))
             if track is not None and track.demand[0] > 0 and not forwarding:
                 line += " · paused"
             shed = getattr(track, 'shed', None) or {}
@@ -2281,7 +2331,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                             for name, t in pub.tracks.items()
                             if (m := _mapped(t)) is not None})
         reporter = (asyncio.ensure_future(
-            _report_stats(stats, args.stats, pub, events))
+            _report_stats(stats, args.stats, pub, events,
+                          _RelaySent(endpoints)))
             if args.stats > 0 and stats else None)
         refresher = (asyncio.ensure_future(
             _refresh_catalog(pub, args.catalog_interval))
