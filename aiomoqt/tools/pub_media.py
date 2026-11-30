@@ -184,8 +184,13 @@ def parse_args():
                         help='With --msfts: TS packets per object, sent '
                              'as soon as N have arrived, or a partial '
                              f'object {msfts.FLUSH_S * 1000:g} ms after '
-                             'its first packet (default: '
-                             f'{msfts.DEFAULT_PACKETS}, 1316 bytes)')
+                             'its first packet; above '
+                             f'{msfts.DEFAULT_PACKETS}, plus the time N '
+                             'packets take at the measured mux rate and '
+                             'the longest recent gap between arrivals, so '
+                             'a steady or frame-paced feed fills every '
+                             f'object (default: {msfts.DEFAULT_PACKETS}, '
+                             '1316 bytes; moq2ts uses 348)')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '

@@ -46,8 +46,12 @@ _UNMODIFIED = (MODE_UNMODIFIED_PROGRAM, MODE_UNMODIFIED_MULTIPLEX)
 # Seven packets, 1316 bytes: an SRT or RIST datagram's payload.
 DEFAULT_PACKETS = 7
 # Longest a partial object waits for more packets, well under a frame
-# interval; a feed above 2.1 Mb/s fills seven packets sooner.
+# interval; a feed above 2.1 Mb/s fills seven packets sooner. An object
+# of more packets also waits its fill time at the measured mux rate and
+# the longest recent gap between arrivals (a feed sent a frame at a time).
 FLUSH_S = 0.005
+# That gap is the longest in this window and the last.
+_GAP_WINDOW_US = 1_000_000
 # Longest a later group waits on the open one: long enough for a group
 # tail retransmitted at a few hundred ms RTT. Its stream end releases it.
 HOLD_S = 0.5
@@ -366,7 +370,8 @@ class TsPackager:
     (flagged, or a PCR going back) goes on from the last two PCRs.
 
     feed(chunk, now_us) returns the objects the chunk completes;
-    flush(now_us) the partial one once flush_due() has passed; close()
+    flush(now_us) the partial one once flush_due() has passed: flush_s
+    after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
     the rest at the end of the stream. The PAT, the first program's PMT
     and the mux rate measured from its PCR are kept for the catalog;
     `psi_changed` (a change within the track) and `bitrate_changed` are
@@ -388,6 +393,10 @@ class TsPackager:
         self._old = 0
         self._pend_at = 0
         self._now = 0
+        # Longest gap between chunks in this window and the last, µs.
+        self._gaps = [0, 0]
+        self._gaps_at = 0
+        self._fed_at: Optional[int] = None
         self._key = False
         self._pend_idx = 0
         self.generation = 1
@@ -479,6 +488,12 @@ class TsPackager:
     # -- packets --
 
     def feed(self, chunk, now_us: int) -> List[TsObject]:
+        if self._fed_at is not None:
+            if now_us - self._gaps_at >= _GAP_WINDOW_US:
+                self._gaps = [self._gaps[1], 0]
+                self._gaps_at = now_us
+            self._gaps[1] = max(self._gaps[1], now_us - self._fed_at)
+        self._fed_at = now_us
         self._now = now_us
         self._old = len(self._pend)
         if self._buf:
@@ -506,7 +521,17 @@ class TsPackager:
         when there is none, or only a PSI run waits for what follows."""
         if not self.groups or not self._pend or self._mark == 0:
             return None
-        return self._pend_at + self._flush_us
+        return self._pend_at + self._flush_us + self.fill_us
+
+    @property
+    def fill_us(self) -> int:
+        """How much longer an object of more than DEFAULT_PACKETS waits
+        to fill: its time at the measured mux rate plus the longest
+        recent gap between arrivals; 0 for one no larger, or before the
+        rate is measured."""
+        if self.packets <= DEFAULT_PACKETS or not self.bitrate:
+            return 0
+        return self._obj * 8_000_000 // self.bitrate + max(self._gaps)
 
     def flush(self, now_us: int) -> List[TsObject]:
         """The partial object; a PSI run stays for what follows it."""

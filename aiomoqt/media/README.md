@@ -53,8 +53,10 @@ Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -
   CMAF chunk byte for byte.
 - **mpeg2ts** (draft-gregoire-moq-msfts-02, MSFTS), `--ts ... --msfts`: the TS packets
   themselves, unmodified, as one track named from the PAT (`program-<number>`, or `mux` for a
-  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent as they
-  arrive or 5 ms after an object's first packet. Groups start at the first program's random
+  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent once full
+  or 5 ms after an object's first packet; above 7, plus N packets' time at the measured mux rate
+  and the longest recent gap between arrivals, so a steady or frame-paced feed fills objects of
+  moq2ts's 348 packets. Groups start at the first program's random
   access points, led by the PSI right before them; the PAT and PMT ride the catalog
   `initDataList`. The catalog matches moq2ts `--unmodified`, with an MSF media timeline track,
   `<name>.timeline`: a record per group at its first packet's arrival on the wall clock, 300 s

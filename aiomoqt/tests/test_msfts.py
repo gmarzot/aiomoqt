@@ -467,6 +467,66 @@ def test_a_slow_feed_flushes_a_partial_object_on_time():
     assert more == [] and p.flush_due() == 14_000
 
 
+@pytest.mark.parametrize('n,rate,wait', [
+    (7, 20_000_000, 5_000),       # a datagram's worth: as before
+    (348, None, 5_000),           # mux rate not yet measured
+    (348, 20_000_000, 5_000 + 348 * P * 8_000_000 // 20_000_000),
+])
+def test_a_large_object_also_waits_its_fill_time(n, rate, wait):
+    data, _ = gop_stream(1, lead=False)
+    p = TsPackager(n)
+    p.feed(data[:10 * P], 1_000)
+    p.bitrate = rate
+    assert p.flush_due() == 1_000 + wait
+
+
+def test_a_steady_feed_fills_every_object():
+    # 20 Mb/s in 7-packet datagrams, up to 2 ms late, flushed the way
+    # pub_media does: only a group's last object is short.
+    data, groups = gop_stream(3, frames=120)
+    data = data[groups[0][0] * P:]
+    groups = tuple([i - groups[0][0] for i in g] for g in groups)
+    p = TsPackager(348)
+    p.bitrate = 20_000_000
+    step = 7 * P
+    gap = step * 8_000_000 // p.bitrate
+    jitter = [0, 1_500, 300, 2_000, 0, 800]
+    out, now = [], 0
+    for k, i in enumerate(range(0, len(data), step)):
+        now = max(now, k * gap + jitter[k % len(jitter)])
+        due = p.flush_due()
+        if due is not None and due < now:
+            out += p.flush(due)
+        out += p.feed(data[i:i + step], now)
+    out += p.close()
+    assert [o.payload for o in out] == [d for d, _ in
+                                        objects_of(data, groups, 348)]
+    assert max(len(o.payload) for o in out) == 348 * P
+
+
+def test_a_feed_sent_a_frame_at_a_time_fills_every_object():
+    # 20 Mb/s, each 30 fps frame's 443 packets at once (ffmpeg -re): once
+    # a gap between frames is seen, only a group's last object is short.
+    data, groups = gop_stream(3, frames=120)
+    data = data[groups[0][0] * P:]
+    p = TsPackager(348)
+    p.bitrate = 20_000_000
+    burst = 443 * P
+    out = []
+    for k, i in enumerate(range(0, len(data), burst)):
+        now = k * 33_333
+        due = p.flush_due()
+        if due is not None and due < now:
+            out += p.flush(due)
+        out += p.feed(data[i:i + burst], now)
+    out += p.close()
+    assert b''.join(o.payload for o in out) == data
+    inner = [len(o.payload) // P for o, nxt in zip(out, out[1:])
+             if nxt.group == o.group]
+    assert inner[:2] == [348, 95]        # before the first gap
+    assert inner[2:] == [348] * len(inner[2:]) and len(inner) > 6
+
+
 def test_a_flush_leaves_the_psi_run_for_its_group():
     data, groups = gop_stream(3, lead=False)
     p = TsPackager(7)
