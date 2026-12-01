@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Experimental: `MOQTSession.set_congestion_control_algorithm(name, options=None)` switches a live session's connection to another congestion control, starting from the previous window; needs aiopquic with `set_congestion_control_algorithm`.
 - aiomoqt-relay `--active-tracks NS[,TRACK[,MODE]]` (repeatable; `active-tracks` in `--config`) keeps matching tracks flowing upstream, and cached, with no subscriber until their publisher ends them: their PUBLISH_OK carries Forward State 1 and `--pause-after` never pauses them. In NS `*` matches one field and a final `**` any remaining ones, TRACK is a glob (empty: every track), MODE `on-demand` exempts a match, and the first matching rule wins. status.json tracks carry `active`.
 - A generate() subgroup stream whose open was still in flight when its subscription ended is now counted in PUBLISH_DONE's Stream Count (§9.9) and reset; over WebTransport it went uncounted and was left open.
 - From d20 a `PublishedTrack` serves several concurrent SUBSCRIBEs to it on one session (§3.1), each with its own alias, filter, Forward State, producers and PUBLISH_DONE stream count, including a SUBSCRIBE beside our own PUBLISH; they were refused with NOT_SUPPORTED. d16 and d18 still refuse a second one with DUPLICATE_SUBSCRIPTION, and aiomoqt-relay and the MSF catalog track still refuse it with NOT_SUPPORTED.
