@@ -301,9 +301,8 @@ _catalog_probe = False
 # subscriber before its upstream Forward State drops to 0; 0 = never.
 PAUSE_AFTER_S = 60.0
 _pause_after = PAUSE_AFTER_S
-# --active-tracks: (namespace fields, track glob, mode) rules, first match
-# wins. Mode "" keeps a matching track flowing with no subscriber.
-ACTIVE_MODES = ("", "on-demand")
+# --active-tracks: (namespace fields, track glob) rules; a matching track
+# keeps flowing with no subscriber.
 _active_rules: list = []
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
@@ -2013,8 +2012,8 @@ class _RelayedTrack:
         self.publish_msg = None
         # Loop time since which no subscriber has forwarded, else None.
         self.unwatched_since = None
-        # What keeps it flowing with no subscriber ("rule"), else None.
-        self.active = "rule" if _active_match(key) else None
+        # Flows with no subscriber until its publisher ends it.
+        self.active = _active_match(key)
         if self.active:
             logger.info(f"relay: active track {key}: flows with no "
                         f"subscriber until its publisher ends it")
@@ -3968,38 +3967,33 @@ async def _backfill(track, msg, largest) -> None:
 
 
 def _active_rule(text):
-    """'NS[,TRACK[,MODE]]' as (namespace fields, track glob, mode). In NS,
-    * matches one field and a final ** any remaining ones; an empty TRACK
-    matches every track."""
+    """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
+    field and a final ** any remaining ones; an empty TRACK matches every
+    track."""
     parts = [p.strip() for p in text.split(",")]
-    if len(parts) > 3:
-        raise argparse.ArgumentTypeError(
-            f"{text!r}: expected NS[,TRACK[,MODE]]")
-    ns, track, mode = parts + [""] * (3 - len(parts))
+    if len(parts) > 2:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected NS[,TRACK]")
+    ns, track = parts + [""] * (2 - len(parts))
     fields = tuple(f.encode() for f in ns.split("/"))
     if not ns or not all(fields) or b"**" in fields[:-1]:
         raise argparse.ArgumentTypeError(
             f"{text!r}: namespace needs non-empty fields, ** only last")
-    if mode not in ACTIVE_MODES:
-        raise argparse.ArgumentTypeError(
-            f"{text!r}: mode {mode!r} is not empty or on-demand")
-    return fields, track.encode(), mode
+    return fields, track.encode()
 
 
 def _active_match(key) -> bool:
-    """Whether the first --active-tracks rule matching `key` makes it
-    active."""
+    """Whether some --active-tracks rule matches `key`."""
     ns, name = key
     if isinstance(name, str):
         name = name.encode()
-    for fields, glob, mode in _active_rules:
+    for fields, glob in _active_rules:
         rest = fields[-1] == b"**"
         head = fields[:-1] if rest else fields
         if len(ns) < len(head) or (not rest and len(ns) > len(head)):
             continue
         if (all(map(fnmatchcase, ns, head))
                 and (not glob or fnmatchcase(name, glob))):
-            return mode == ""
+            return True
     return False
 
 
@@ -5454,16 +5448,14 @@ def parse_args(argv=None):
                              "matches keep flowing. "
                              f"0 = never. Default: {PAUSE_AFTER_S:g}")
     parser.add_argument("--active-tracks", action="append", default=[],
-                        type=_active_rule, metavar="NS[,TRACK[,MODE]]",
+                        type=_active_rule, metavar="NS[,TRACK]",
                         help="Keep matching tracks flowing upstream, and "
                              "cached, with no subscriber until their "
                              "publisher ends them. NS is a /-separated "
                              "namespace pattern: * matches one field, a "
                              "final ** any remaining ones. TRACK is a "
-                             "glob; empty matches every track. MODE "
-                             "on-demand exempts a match, like tracks no "
-                             "rule matches. The first matching rule wins. "
-                             "Repeat for several.")
+                             "glob; empty matches every track. Repeat for "
+                             "several.")
     parser.add_argument("--startup-hold", type=float,
                         default=STARTUP_HOLD_S, metavar="SEC",
                         help="For SEC seconds after start, hold a SUBSCRIBE "

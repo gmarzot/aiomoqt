@@ -1,7 +1,8 @@
 """--active-tracks: a matching track flows upstream, and is cached, with no
 subscriber and is never paused, until its publisher ends it; other tracks
 stay on demand. Two tracks on one publisher session, PUBLISHed or
-announced, over raw QUIC and WebTransport."""
+announced, over raw QUIC and WebTransport. A paused SUBSCRIBE pulls an
+announced active track."""
 import argparse
 import asyncio
 import contextlib
@@ -136,7 +137,7 @@ async def test_an_active_track_flows_and_caches_with_no_subscriber(
                       _rules("active/ns,video"), ("video", "audio")) as (
                           _publish, viewer, _tracks):
         video, audio = _relayed("video"), _relayed("audio")
-        assert video.active == "rule" and audio.active is None
+        assert video.active is True and audio.active is False
         assert await _until(lambda: len(video._cache.groups()) >= 3), (
             "active track cached nothing with no subscriber")
         assert not video.paused
@@ -164,7 +165,7 @@ async def test_an_active_track_flows_and_caches_with_no_subscriber(
 async def test_an_active_track_is_never_paused_after_its_viewers_leave(
         draft, flow, use_quic):
     port = _port(1, draft, flow, use_quic)
-    rules = _rules("active/ns,audio,on-demand", "active/**")
+    rules = _rules("active/ns,video")
     async with _relay(port, use_quic, draft, flow, rules,
                       ("video", "audio")) as (_publish, viewer, _tracks):
         rx, objects = await viewer()
@@ -172,10 +173,10 @@ async def test_an_active_track_is_never_paused_after_its_viewers_leave(
                for name in ("video", "audio")]
         assert await _until(lambda: all(objects.values())), objects
         video, audio = _relayed("video"), _relayed("audio")
-        assert video.active == "rule" and audio.active is None
+        assert video.active is True and audio.active is False
         for ok in oks:
             rx.unsubscribe(ok.request_id)
-        assert await _until(lambda: audio.paused), "on-demand never paused"
+        assert await _until(lambda: audio.paused), "unmatched never paused"
         await asyncio.sleep(4 * _PAUSE_S)
         assert not video.paused
         assert await _still_flowing(video), "active track stopped flowing"
@@ -202,24 +203,51 @@ async def test_the_track_ends_with_publish_done_and_republish_is_active(
 
         await publish(("video",))
         new = _relayed("video")
-        assert new is not old and new.active == "rule"
+        assert new is not old and new.active is True
         assert await _until(lambda: new._objects_in > 0), (
             "republished active track not taken with no subscriber")
         assert not new.paused
 
 
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", _DRAFTS)
+@_TRANSPORTS
+async def test_a_paused_subscribe_pulls_an_active_track_that_outlives_it(
+        draft, use_quic):
+    port = _port(3, draft, "announce", use_quic)
+    async with _relay(port, use_quic, draft, "announce",
+                      _rules("active/ns,video"), ("video", "audio")) as (
+                          _publish, viewer, _tracks):
+        rx, objects = await viewer()
+        oks = [await rx.subscribe(_NS, name, forward=0, wait_response=True)
+               for name in ("video", "audio")]
+        video, audio = _relayed("video"), _relayed("audio")
+        assert video.active is True and audio.active is False
+        assert await _until(lambda: len(video._cache.groups()) >= 3), (
+            "paused SUBSCRIBE did not pull the active track")
+        assert await _until(lambda: audio.paused), "unmatched never paused"
+        assert not video.paused and not objects["video"]
+        rx.unsubscribe(oks[0].request_id)
+        await asyncio.sleep(4 * _PAUSE_S)
+        assert not video.paused
+        assert await _still_flowing(video), "active track stopped flowing"
+        assert rx._close_err is None
+
+
 @pytest.mark.parametrize("ns,name,active", [
     ((b"live", b"y", b"cam"), b"video", True),    # rule 1
-    ((b"live", b"x", b"cam"), b"video", True),    # rule 1 before rule 2
-    ((b"live", b"x", b"cam"), b"audio", False),   # rule 2: on-demand
-    ((b"live", b"y", b"cam"), b"audio", True),    # rule 3
-    ((b"live",), b"audio", True),                 # ** matches no field
-    ((b"live", b"y", b"cam", b"hd"), b"video", True),
-    ((b"other", b"x"), b"video", False),          # no rule: on demand
+    ((b"live", b"y", b"cam"), b"audio", False),   # neither rule
+    ((b"live", b"x", b"cam"), b"audio", True),    # rule 2
+    ((b"live", b"x"), b"audio", True),            # ** matches no field
+    ((b"live", b"y", b"cam", b"hd"), b"video", False),  # * is one field
+    ((b"live", b"x", b"cam", b"hd"), b"video", False),
+    ((b"other", b"x"), b"audio", False),
 ])
-def test_the_first_matching_rule_wins(monkeypatch, ns, name, active):
+def test_any_matching_rule_makes_a_track_active(monkeypatch, ns, name,
+                                                active):
     monkeypatch.setattr(relay, "_active_rules", _rules(
-        "live/*/cam,v*", "live/x/**,,on-demand", "live/**"))
+        "live/*/cam,v*", "live/x/**,audio"))
     assert relay._active_match((ns, name)) is active
 
 
@@ -231,7 +259,7 @@ def test_the_track_glob_narrows_a_rule(monkeypatch):
 
 
 @pytest.mark.parametrize("text", [
-    "", "a//b", "/a", "a/**/b", "a,b,,c", "a,,client", "a,,off"])
+    "", "a//b", "/a", "a/**/b", "a,b,c", "a,,client", "a,b,,c"])
 def test_a_malformed_rule_is_refused(text):
     with pytest.raises(argparse.ArgumentTypeError):
         relay._active_rule(text)
@@ -240,10 +268,10 @@ def test_a_malformed_rule_is_refused(text):
 def test_rules_load_from_the_config_file(tmp_path, capsys):
     path = tmp_path / "relay.toml"
     path.write_text('active-tracks = ["openmoq/moq2ts/**", '
-                    '"contrib/*/**,video*", "x/**,,on-demand"]\n')
+                    '"contrib/*/**,video*"]\n')
     args = relay.parse_args(["--config", str(path)])
     assert args.active_tracks == _rules(
-        "openmoq/moq2ts/**", "contrib/*/**,video*", "x/**,,on-demand")
+        "openmoq/moq2ts/**", "contrib/*/**,video*")
     assert relay.parse_args([]).active_tracks == []
     path.write_text('active-tracks = ["x/**,,sometimes"]\n')
     with pytest.raises(SystemExit) as e:
