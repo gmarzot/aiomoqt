@@ -29,7 +29,7 @@ def fresh_budget(monkeypatch):
 def _fill(t, lo, hi):
     for g in range(lo, hi):
         # One object per group, as LOC audio: the most per-group state.
-        t._copy(None, g, 0, 0, False)
+        t.merge.take(None, g, 0, 0)
         t._heads.add((g, 0))
         t._remember(g, 0, 0, b"a", {2: 1 << 40 | g, 7: b"\x01\x02"}, 128,
                     ObjectStatus.NORMAL, (True, False, False), born=g * 0.02)
@@ -64,7 +64,7 @@ def test_cached_records_add_no_tracked_objects():
     gc.collect()
     assert len(gc.get_objects()) - before < 200_000 // 100
     assert len(t._cache) == 200_000 and t._cache.group_count() == 200_000
-    assert len(t._subgroups) <= 2 * relay.STATE_GROUPS
+    assert len(t.merge._subgroups) <= 2 * relay.STATE_GROUPS
     t._drop_cache()
 
 
@@ -76,7 +76,7 @@ async def test_a_dropped_cache_is_freed_a_slice_per_loop_pass(monkeypatch):
     for i in range(20_000):
         g, o = divmod(i, 60)
         if o == 0:
-            t._copy(None, g, 0, 0, False)
+            t.merge.take(None, g, 0, 0)
             t._heads.add((g, 0))
         t._remember(g, 0, o, bytes([i % 251]) * 4096, None, 128,
                     ObjectStatus.NORMAL, (True, False, False), born=i * 0.03)

@@ -1038,6 +1038,9 @@
   ".tracks[].drops": [
    "int"
   ],
+  ".tracks[].feeds": [
+   "array"
+  ],
   ".tracks[].fetch_cache_bytes": [
    "int"
   ],
