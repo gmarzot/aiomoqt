@@ -6,12 +6,14 @@ announced active track."""
 import argparse
 import asyncio
 import contextlib
+import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
+from aiomoqt.types import ParamType
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -63,12 +65,51 @@ async def _still_flowing(track, wait=0.5) -> bool:
     return track._objects_in > before
 
 
+def _spy(track):
+    """What the publisher's `track` receives from the relay: each SUBSCRIBE's
+    Forward State, each REQUEST_UPDATE's Forward State, each cancel."""
+    seen = {"subscribe": [], "update": [], "cancel": []}
+    on_subscribe, on_update = track._on_subscribe, track._on_request_update
+    on_cancel = track._on_request_cancelled
+
+    async def subscribe(session, msg):
+        seen["subscribe"].append(1 if msg.forward is None else msg.forward)
+        return await on_subscribe(session, msg)
+
+    async def update(session, msg):
+        forward = (msg.parameters or {}).get(ParamType.FORWARD)
+        if forward is not None:
+            seen["update"].append(forward)
+        return await on_update(session, msg)
+
+    def cancel(request_id, sub=None):
+        seen["cancel"].append(request_id)
+        return on_cancel(request_id, sub)
+
+    track._on_subscribe, track._on_request_update = subscribe, update
+    track._on_request_cancelled = cancel
+    return seen
+
+
+async def _fetch_group(rx, gid):
+    """Objects a standalone FETCH of group `gid` of video returns."""
+    got = []
+    rx.on_fetch_object = lambda _obj, _n, _ts, rid: got.append(rid)
+    ok = await asyncio.wait_for(rx.fetch(
+        _NS, "video", start_group=gid, start_object=0, end_group=gid,
+        end_object=0, wait_response=True), 10.0)
+    await _until(lambda: got.count(ok.request_id) >= _GROUP)
+    return got.count(ok.request_id)
+
+
 @contextlib.asynccontextmanager
 async def _relay(port, use_quic, draft, flow, rules, names):
-    """Yields (publish, viewer, tracks): a relay pausing after _PAUSE_S
-    with `rules`, fed `names` by one publisher session. publish(names)
-    publishes them on a new session; viewer() opens a subscriber session
-    and returns (session, objects by track name)."""
+    """Yields (publish, viewer, tracks, spies, status): a relay pausing
+    after _PAUSE_S with `rules`, fed `names` by one publisher session.
+    publish(names) publishes them on a new session; viewer() opens a
+    subscriber session and returns (session, objects by track name);
+    spies[name] is _spy() of the latest publisher track; status() is a
+    status.json snapshot."""
     _reset()
     relay._pause_after = _PAUSE_S
     relay._active_rules = rules
@@ -76,6 +117,12 @@ async def _relay(port, use_quic, draft, flow, rules, names):
                                  use_quic=use_quic, draft=draft)
     handle = await server.serve()
     by_size = {size: name for name, size in _SIZES.items()}
+    spies = {}
+
+    def status():
+        return relay._Status("status.json", {"started": time.time()}, [handle]
+                             ).snapshot(asyncio.get_running_loop().time(),
+                                        time.time())
     try:
         async with contextlib.AsyncExitStack() as stack:
             async def connect():
@@ -99,6 +146,7 @@ async def _relay(port, use_quic, draft, flow, rules, names):
                                                    publish_track=True)
                     else:
                         tracks[name].attach()
+                spies.update({n: _spy(tracks[n]) for n in names})
                 if flow == "publish":
                     await until_published(_NS, names)
                 else:
@@ -118,7 +166,7 @@ async def _relay(port, use_quic, draft, flow, rules, names):
                 return s, objects
 
             tracks = await publish(names)
-            yield publish, viewer, tracks
+            yield publish, viewer, tracks, spies, status
     finally:
         relay._pause_after = relay.PAUSE_AFTER_S
         relay._active_rules = []
@@ -135,23 +183,20 @@ async def test_an_active_track_flows_and_caches_with_no_subscriber(
     port = _port(0, draft, "publish", use_quic)
     async with _relay(port, use_quic, draft, "publish",
                       _rules("active/ns,video"), ("video", "audio")) as (
-                          _publish, viewer, _tracks):
+                          _publish, viewer, _tracks, spies, status):
         video, audio = _relayed("video"), _relayed("audio")
         assert video.active is True and audio.active is False
         assert await _until(lambda: len(video._cache.groups()) >= 3), (
             "active track cached nothing with no subscriber")
         assert not video.paused
         assert audio.paused and audio._objects_in == 0
+        assert 0 not in spies["video"]["update"]
+        rows = {t["name"]: t["active"] for t in status()["tracks"]}
+        assert rows == {"video": True, "audio": False}
 
         rx, _objects = await viewer()
-        got = []
-        rx.on_fetch_object = lambda _obj, _n, _ts, rid: got.append(rid)
         gid = list(video._cache.groups())[1]
-        ok = await asyncio.wait_for(rx.fetch(
-            _NS, "video", start_group=gid, start_object=0, end_group=gid,
-            end_object=0, wait_response=True), 10.0)
-        assert await _until(lambda: got.count(ok.request_id) >= _GROUP)
-        assert got.count(ok.request_id) == _GROUP
+        assert await _fetch_group(rx, gid) == _GROUP
         assert video._fetch_bytes["cache"] > 0
         assert video._fetch_bytes["upstream"] == 0
         assert rx._close_err is None
@@ -162,25 +207,40 @@ async def test_an_active_track_flows_and_caches_with_no_subscriber(
 @pytest.mark.parametrize("draft", _DRAFTS)
 @_FLOWS
 @_TRANSPORTS
-async def test_an_active_track_is_never_paused_after_its_viewers_leave(
+async def test_no_forward_0_reaches_the_publisher_as_subscribers_leave(
         draft, flow, use_quic):
+    """A forwarding then a paused subscriber leave both tracks: the active
+    track's publisher gets no FORWARD=0, the unlisted sibling's does."""
     port = _port(1, draft, flow, use_quic)
     rules = _rules("active/ns,video")
     async with _relay(port, use_quic, draft, flow, rules,
-                      ("video", "audio")) as (_publish, viewer, _tracks):
-        rx, objects = await viewer()
-        oks = [await rx.subscribe(_NS, name, forward=1, wait_response=True)
-               for name in ("video", "audio")]
+                      ("video", "audio")) as (
+                          _publish, viewer, _tracks, spies, _status):
+        fwd, objects = await viewer()
+        held, held_objects = await viewer()
+        names = ("video", "audio")
+        fwd_oks = [await fwd.subscribe(_NS, n, forward=1, wait_response=True)
+                   for n in names]
+        held_oks = [await held.subscribe(_NS, n, forward=0,
+                                         wait_response=True) for n in names]
         assert await _until(lambda: all(objects.values())), objects
         video, audio = _relayed("video"), _relayed("audio")
         assert video.active is True and audio.active is False
-        for ok in oks:
-            rx.unsubscribe(ok.request_id)
+        spies["audio"]["update"].clear()
+        for ok in fwd_oks:
+            fwd.unsubscribe(ok.request_id)
+        await asyncio.sleep(4 * _PAUSE_S)
+        for ok in held_oks:
+            held.unsubscribe(ok.request_id)
         assert await _until(lambda: audio.paused), "unmatched never paused"
         await asyncio.sleep(4 * _PAUSE_S)
+        assert 0 in spies["audio"]["update"], "sibling never sent FORWARD=0"
+        assert 0 not in spies["video"]["update"]
+        assert not spies["video"]["cancel"]
         assert not video.paused
         assert await _still_flowing(video), "active track stopped flowing"
-        assert rx._close_err is None
+        assert not any(held_objects.values())
+        assert fwd._close_err is None and held._close_err is None
 
 
 @requires_certs
@@ -192,7 +252,7 @@ async def test_the_track_ends_with_publish_done_and_republish_is_active(
     port = _port(2, draft, "publish", use_quic)
     async with _relay(port, use_quic, draft, "publish",
                       _rules("active/**"), ("video", "audio")) as (
-                          publish, _viewer, tracks):
+                          publish, _viewer, tracks, _spies, _status):
         old, audio = _relayed("video"), _relayed("audio")
         assert await _until(lambda: old._objects_in > 0)
         tracks["video"].end()
@@ -218,21 +278,44 @@ async def test_a_paused_subscribe_pulls_an_active_track_that_outlives_it(
     port = _port(3, draft, "announce", use_quic)
     async with _relay(port, use_quic, draft, "announce",
                       _rules("active/ns,video"), ("video", "audio")) as (
-                          _publish, viewer, _tracks):
+                          _publish, viewer, tracks, spies, _status):
         rx, objects = await viewer()
         oks = [await rx.subscribe(_NS, name, forward=0, wait_response=True)
                for name in ("video", "audio")]
         video, audio = _relayed("video"), _relayed("audio")
         assert video.active is True and audio.active is False
+        assert spies["video"]["subscribe"] == [1]
         assert await _until(lambda: len(video._cache.groups()) >= 3), (
             "paused SUBSCRIBE did not pull the active track")
         assert await _until(lambda: audio.paused), "unmatched never paused"
         assert not video.paused and not objects["video"]
+
         rx.unsubscribe(oks[0].request_id)
+        left = video.largest[0]
         await asyncio.sleep(4 * _PAUSE_S)
+        assert not spies["video"]["cancel"], "pulled track unsubscribed"
+        assert 0 not in spies["video"]["update"]
         assert not video.paused
         assert await _still_flowing(video), "active track stopped flowing"
-        assert rx._close_err is None
+
+        late, late_objects = await viewer()
+        gid = next(g for g in video._cache.groups() if g > left)
+        assert await _fetch_group(late, gid) == _GROUP
+        assert video._fetch_bytes["cache"] > 0
+        assert video._fetch_bytes["upstream"] == 0
+
+        joined = video.largest[0]
+        await late.subscribe(_NS, "video", forward=1, wait_response=True)
+        assert await _until(lambda: any(
+            g > joined for g, _ in late_objects["video"])), (
+            "joining subscriber got no next group")
+        assert spies["video"]["subscribe"] == [1], "second upstream SUBSCRIBE"
+
+        tracks["video"].end()
+        assert await _until(lambda: _relayed("video") is not video), (
+            "PUBLISH_DONE left the pulled track registered")
+        assert video.finished
+        assert rx._close_err is None and late._close_err is None
 
 
 @pytest.mark.parametrize("ns,name,active", [
