@@ -3,7 +3,8 @@ per variant per shard for a subgroup's objects; the rest take their lanes.
 
 What each subscriber receives must be the same bytes with fanout on and
 off: every subgroup stream's header, objects, properties, End of Group
-marker, FIN or reset, captured from the transport."""
+marker, FIN or reset, captured from the transport. Each test runs with
+--fanout on unless it says off."""
 import asyncio
 import contextlib
 import inspect
@@ -28,6 +29,11 @@ from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_relay_send_lanes import _hold
 
+try:
+    from aiopquic.fanout import FANOUT_EVENT_RING_FULL, FANOUT_RING_FULL
+except ImportError:
+    FANOUT_EVENT_RING_FULL, FANOUT_RING_FULL = 1, 2
+
 pytestmark = requires_certs
 
 _HAS_FANOUT = relay._DestSet is not None
@@ -37,6 +43,18 @@ needs_fanout = pytest.mark.skipif(not _HAS_FANOUT,
                                   reason="aiopquic without DestSet")
 
 _BASE_PORT = 26400
+
+
+@pytest.fixture(autouse=True)
+def fanout_on(monkeypatch):
+    monkeypatch.setattr(relay, "_fanout", True)
+
+
+class _NoDestSet:
+    """Fails a run with fanout off that creates a DestSet."""
+
+    def __init__(self, *_a, **_kw):
+        raise AssertionError("DestSet created with --fanout off")
 _NS = "fanout/ns"
 _KEYS = {n: ((b"fanout", b"ns"), n.encode()) for n in ("video", "audio")}
 _VIDEO_GROUPS = 6
@@ -281,7 +299,8 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
 async def _on_and_off(port, use_quic, drafts, monkeypatch, **kw):
     on = await _relay_run(port, use_quic, drafts, **kw)
     with monkeypatch.context() as m:
-        m.setattr(relay, "_DestSet", None)
+        m.setattr(relay, "_fanout", False)
+        m.setattr(relay, "_DestSet", _NoDestSet)
         off = await _relay_run(port + 1, use_quic, drafts, **kw)
     return on, off
 
@@ -625,7 +644,7 @@ class _FakeViewer:
         self.fanned += 1
         code = self.refuse.get(self.fanned)
         if code is None and self.ring.get(sid, 0) + len(data) > _RING:
-            code = 2
+            code = FANOUT_RING_FULL
         return code
 
     def put(self, sid, data, end_stream):
@@ -709,7 +728,8 @@ def fake_relay(monkeypatch):
 
     def make(viewers, fanout=True, lag=5.0):
         monkeypatch.setattr(relay, "_DestSet",
-                            _FakeDestSet if fanout else None)
+                            _FakeDestSet if fanout else _NoDestSet)
+        monkeypatch.setattr(relay, "_fanout", fanout)
         monkeypatch.setattr(relay, "_lag_limit", lag)
         track = relay._RelayedTrack(((b"ns",), b"video"))
         tracks.append(track)
@@ -754,8 +774,9 @@ async def test_a_refused_member_loses_and_repeats_nothing(fake_relay):
     runs = {}
     for fanout in (True, False):
         t = _FakeTransport()
-        viewers = [_FakeViewer(t), _FakeViewer(t, refuse={3: 2}),
-                   _FakeViewer(t, refuse={2: 1, 5: 2})]
+        viewers = [_FakeViewer(t), _FakeViewer(t, refuse={3: FANOUT_RING_FULL}),
+                   _FakeViewer(t, refuse={2: FANOUT_EVENT_RING_FULL,
+                                          5: FANOUT_RING_FULL})]
         track = fake_relay(viewers, fanout=fanout)
         await _feed(track, viewers, groups=3, objects=6)
         runs[fanout] = [v.streams() for v in viewers]
@@ -853,7 +874,8 @@ async def test_a_member_whose_transport_holds_its_bytes_sheds(
     groups with DELIVERY_TIMEOUT, fanout member or not."""
     monkeypatch.setattr(relay, "_lag_limit", 0.5)
     if not fanout:
-        monkeypatch.setattr(relay, "_DestSet", None)
+        monkeypatch.setattr(relay, "_fanout", False)
+        monkeypatch.setattr(relay, "_DestSet", _NoDestSet)
     # Groups shorter than the lag limit: only what the transport holds of
     # earlier streams puts the viewer behind.
     shape = _shape(groups=12, objects=10, gap=0.03, reset=None)
@@ -988,3 +1010,36 @@ def test_fabric_hops_keep_their_own_write_path(monkeypatch):
     hop._proto = SimpleNamespace(_quic=viewer._quic)
     assert relay._add_dest({}, viewer, 3) is not None
     assert relay._add_dest({}, hop, 3) is None
+
+
+async def test_fanout_off_creates_no_destset_and_delivers_the_same(
+        fake_relay):
+    """With --fanout off, no DestSet is created and no fanout() is called;
+    every viewer gets what it gets with it on."""
+    runs = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        viewers = [_FakeViewer(t) for _ in range(3)]
+        track = fake_relay(viewers, fanout=fanout)
+        await _feed(track, viewers, groups=3, objects=6)
+        runs[fanout] = ([v.streams() for v in viewers], track._objects_out,
+                        track._bytes_out)
+        assert bool(t.calls) is fanout, t.calls
+        if not fanout:
+            assert not track._fanouts and not track._fanout_members
+            assert all(len(m) == 2 for m in track._marks)
+    assert runs[True] == runs[False]
+    assert runs[False][1] == 3 * 3 * 6
+
+
+def test_fanout_flag_is_off_by_default_and_needs_aiopquic_fanout(
+        monkeypatch, tmp_path):
+    assert relay.parse_args([]).fanout is False
+    assert relay.parse_args(["--fanout"]).fanout is True
+    cfg = tmp_path / "relay.toml"
+    cfg.write_text("fanout = true\n")
+    assert relay.parse_args(["--config", str(cfg)]).fanout is True
+    monkeypatch.setattr(relay, "_DestSet", None)
+    monkeypatch.setattr(sys, "argv", ["aiomoqt-relay", "--fanout"])
+    with pytest.raises(SystemExit, match="--fanout needs aiopquic"):
+        asyncio.run(relay.main())

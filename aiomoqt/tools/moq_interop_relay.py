@@ -60,12 +60,13 @@ Limits:
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
     subscriber's delivery timeouts are not sent upstream (§10.2.3-10.2.4).
-  * With aiopquic's fanout() (DestSet), the subscribers in step at a
-    subgroup's first object (lane idle, Forward State 1, no Range Filters,
-    inside their window) are written its later objects by one fanout() per
-    draft profile per worker. One refused, late or updated finishes the
-    subgroup on its lane and rejoins at a later one. Off with
-    --trace-subscribers.
+  * With --fanout (experimental, off by default), the subscribers in step
+    at a subgroup's first object (lane idle, Forward State 1, no Range
+    Filters, inside their window) are written its later objects by one
+    aiopquic fanout() per draft profile per worker. One refused, late or
+    updated finishes the subgroup on its lane and rejoins at a later one.
+    A subscriber at its link limit may get slightly less video and be shed
+    more often than with lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
 
 Routing model (cross-session, single relay instance):
@@ -201,8 +202,8 @@ from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
 from aiomoqt.utils.url import parse_relay_url
 
 try:
-    from aiopquic._binding._transport import DestSet as _DestSet
-except ImportError:  # aiopquic without fanout(): every subscriber takes its lane
+    from aiopquic.fanout import DestSet as _DestSet
+except ImportError:  # aiopquic without fanout(): --fanout is refused
     _DestSet = None
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
@@ -331,6 +332,8 @@ LANE_MARK_S = 0.05
 LANE_MARKS = 100
 # --trace-subscribers: count what each subscription is sent.
 _trace_subscribers = False
+# --fanout: in-step subscribers share one aiopquic fanout() per object.
+_fanout = False
 # In-step subscribers a subgroup needs for its fanout.
 FANOUT_MIN = 2
 _pause_sweep = None
@@ -1802,7 +1805,8 @@ class _RelayLane(SendLane):
                       or self._deadline is None else 0)
         # A fanout member has no byte bound.
         track = getattr(self, "track", None)
-        if self.bound and track is not None and track._fanout_members:
+        if (_fanout and self.bound and track is not None
+                and track._fanout_members):
             track._fanout_leave_lane(self)
 
     @SendLane.deadline.setter
@@ -1830,7 +1834,7 @@ class _RelayLane(SendLane):
             marks = track._marks
             # Older marks may hold another session's count under a reused id.
             lo = max(0, self._mark0 - track._marks_n + len(marks))
-            hist = track._fanout_hist.get(sid)
+            hist = _fanout and track._fanout_hist.get(sid)
             if hist:
                 born = track._fanout_oldest(sid, hist, self.tx_bytes, lo)
             else:
@@ -1871,7 +1875,7 @@ class _RelayLane(SendLane):
             # The next object offered reschedules. A fanout member leaves
             # now, so that object reaches its lane.
             self.late = True
-            if self.track._fanout_members:
+            if _fanout and self.track._fanout_members:
                 self.track._fanout_leave_lane(self)
             return now + deadline
         return at if at > now else math.nextafter(now, math.inf)
@@ -1926,7 +1930,7 @@ class _RelayLane(SendLane):
     def _exit(self) -> None:
         _lanes.discard(self)
         self._time_due = None
-        if self.track._fanout_members:
+        if _fanout and self.track._fanout_members:
             self.track._fanout_leave_lane(self)
         # stop() and the task's exit both land here: transfer once.
         if self in self.track._lanes:
@@ -3057,41 +3061,41 @@ class _RelayedTrack:
                          shape, {}, cost, born)
             targets = self.downstream
             first = None
-            dgram = (shape.__class__ is tuple and shape
-                     and shape[0] == "DGRAM")
-            if (self._fanouts or self._fanout_first) and not dgram:
-                key = (gid, sgid)
-                if oid is None or status in _STREAM_ENDS:
-                    # Each subscriber's stream ends on its own lane.
-                    self._fanout_first.pop(key, None)
-                    if key in self._fanouts:
-                        self._fanout_close(key)
-                else:
-                    fo = self._fanouts.get(key)
-                    if fo is None and key in self._fanout_first:
-                        fo = self._fanout_open(key)
-                    if fo is not None:
-                        if fo.ver != self._ds_ver:
-                            self._fanout_rebuild(fo)
-                        if fo.pending:
-                            self._fanout_join(fo)
-                        if fo.variants:
-                            self._fanout_write(fo, payload, exts, oid, born,
-                                               item[11])
-                            targets = fo.outsiders.values()
-                        elif fo.pending:
-                            targets = fo.outsiders.values()
-                        else:
-                            del self._fanouts[key]
-            if (oid is not None and _DestSet is not None
-                    and not _trace_subscribers
-                    and len(self.downstream) >= FANOUT_MIN
-                    and status not in _STREAM_ENDS and not dgram
-                    and (gid, sgid) not in self._fanout_seen):
-                self._fanout_seen.add((gid, sgid))
-                # A stream whose end is already queued is written whole.
-                if (gid, sgid) not in self._ends_due:
-                    first = []
+            if _fanout:
+                dgram = (shape.__class__ is tuple and shape
+                         and shape[0] == "DGRAM")
+                if (self._fanouts or self._fanout_first) and not dgram:
+                    key = (gid, sgid)
+                    if oid is None or status in _STREAM_ENDS:
+                        # Each subscriber's stream ends on its own lane.
+                        self._fanout_first.pop(key, None)
+                        if key in self._fanouts:
+                            self._fanout_close(key)
+                    else:
+                        fo = self._fanouts.get(key)
+                        if fo is None and key in self._fanout_first:
+                            fo = self._fanout_open(key)
+                        if fo is not None:
+                            if fo.ver != self._ds_ver:
+                                self._fanout_rebuild(fo)
+                            if fo.pending:
+                                self._fanout_join(fo)
+                            if fo.variants:
+                                self._fanout_write(fo, payload, exts, oid, born,
+                                                   item[11])
+                                targets = fo.outsiders.values()
+                            elif fo.pending:
+                                targets = fo.outsiders.values()
+                            else:
+                                del self._fanouts[key]
+                if (oid is not None
+                        and len(self.downstream) >= FANOUT_MIN
+                        and status not in _STREAM_ENDS and not dgram
+                        and (gid, sgid) not in self._fanout_seen):
+                    self._fanout_seen.add((gid, sgid))
+                    # A stream whose end is already queued is written whole.
+                    if (gid, sgid) not in self._ends_due:
+                        first = []
             for d in list(targets):
                 if d.replaying:
                     continue
@@ -3131,12 +3135,16 @@ class _RelayedTrack:
         if not self._lanes:
             return
         marks = self._marks
-        # Fanout members' bytes are their variant's, copied here.
-        snap = None
-        if self._fanouts:
-            snap = {v: (v.bytes, v.born) for fo in self._fanouts.values()
-                    for v in fo.variants.values() if v.n}
-        marks.append((self._tx_written.copy(), self._tx_born.copy(), snap))
+        if _fanout:
+            # Fanout members' bytes are their variant's, copied here.
+            snap = None
+            if self._fanouts:
+                snap = {v: (v.bytes, v.born) for fo in self._fanouts.values()
+                        for v in fo.variants.values() if v.n}
+            marks.append((self._tx_written.copy(), self._tx_born.copy(),
+                          snap))
+        else:
+            marks.append((self._tx_written.copy(), self._tx_born.copy()))
         self._marks_n += 1
         # LANE_MARKS span the longest deadline.
         if len(marks) > LANE_MARKS + 2:
@@ -3513,11 +3521,14 @@ class _RelayedTrack:
             self._opened = {k for k in self._opened if k[0] >= low}
             self._backfilled = {k for k in self._backfilled if k[0] >= low}
             self._stopped = {k for k in self._stopped if k[1] >= low}
-            for k in [k for k in self._fanouts if k[0] < low]:
-                self._fanout_close(k)
-            self._fanout_first = {k: v for k, v in self._fanout_first.items()
-                                  if k[0] >= low}
-            self._fanout_seen = {k for k in self._fanout_seen if k[0] >= low}
+            if _fanout:
+                for k in [k for k in self._fanouts if k[0] < low]:
+                    self._fanout_close(k)
+                self._fanout_first = {k: v for k, v
+                                      in self._fanout_first.items()
+                                      if k[0] >= low}
+                self._fanout_seen = {k for k in self._fanout_seen
+                                     if k[0] >= low}
         # Copies below the swept state cannot be told apart: dropped.
         self._floor = max(first, self._state_floor)
         if first < self._pruned_to:
@@ -3656,7 +3667,7 @@ class _RelayedTrack:
             _send_datagram(session, dgram.serialize(prof=prof), alias, gid, oid)
             return
         skey = (id(session), gid, sgid)
-        if self._fanout_members:
+        if _fanout and self._fanout_members:
             m = self._fanout_members.get(skey)
             if m is not None:
                 v = m.variant
@@ -5910,6 +5921,15 @@ def parse_args(argv=None):
                         help="Count the objects and bytes each subscription "
                              "is sent, for status and GET /sessions; off, "
                              "nothing is counted per object")
+    parser.add_argument("--fanout", action="store_true",
+                        help="Experimental: write a subgroup's later objects "
+                             "to the subscribers in step on it with one "
+                             "aiopquic fanout() per draft profile per "
+                             "worker, the rest by their send lanes. A "
+                             "subscriber at its link limit may get slightly "
+                             "less video and be shed more often than with "
+                             "lanes. Needs aiopquic with fanout(); off with "
+                             "--trace-subscribers. Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
                         metavar="SEC",
                         help="Drop a subscriber's live objects older than "
@@ -8442,9 +8462,13 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
-    global _active_rules
+    global _active_rules, _fanout
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
+    if args.fanout and _DestSet is None:
+        sys.exit("error: --fanout needs aiopquic with fanout() "
+                 "(aiopquic.fanout); this aiopquic has none")
+    _fanout = args.fanout and not _trace_subscribers
     _catalog_probe = args.catalog_probe
     _active_rules = args.active_tracks
     if args.pause_after < 0:
