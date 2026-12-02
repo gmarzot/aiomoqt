@@ -1019,7 +1019,9 @@
   ".tracks[]": [
    "object"
   ],
-  ".tracks[].active": [],
+  ".tracks[].active": [
+   "bool"
+  ],
   ".tracks[].bytes_in": [
    "int"
   ],

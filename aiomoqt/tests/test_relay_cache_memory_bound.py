@@ -11,7 +11,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.track import PublishedTrack, SubscribedTrack, _SubgroupSender
 from aiomoqt.types import ObjectStatus
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -339,3 +339,41 @@ async def test_both_tracks_fetch_past_eight_groups_from_the_cache(
             assert t._fetch_bytes["cache"] == (
                 len(served) * shapes[name]["object_size"]), name
         assert rx._close_err is None
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_track_too_large_to_cache_keeps_bounded_records(
+        use_quic, relay_tables, monkeypatch):
+    monkeypatch.setattr(relay, "CACHE_BYTES", 4096)
+    # Groups end in a bare FIN, with no END_OF_GROUP to cache.
+    monkeypatch.setattr(_SubgroupSender, "end_bytes",
+                        lambda self: None if self.short else b"")
+    ns_str = "memcache/oversize"
+    shapes = {"audio": dict(object_size=150, group_size=1, rate=400),
+              "video": dict(object_size=6000, group_size=1, rate=400)}
+    groups = 4 * relay.STATE_GROUPS
+    seen = {name: set() for name in shapes}
+    async with _relay(_PORT + 2 + (not use_quic), use_quic) as connect:
+        pub = await connect()
+        for name, shape in shapes.items():
+            PublishedTrack(pub, namespace=ns_str, trackname=name,
+                           **shape).attach()
+        await pub.publish_namespace(namespace=ns_str, wait_response=True)
+        viewer = await connect()
+        for name in shapes:
+            await SubscribedTrack(
+                viewer, ns_str, name,
+                on_object=lambda _m, _s, _t, gid, *_a, n=name: seen[n].add(gid),
+            ).subscribe(timeout=5)
+        ns = relay._ns_tuple(ns_str)
+        await _until(lambda: all(len(s) >= groups for s in seen.values()),
+                     f"fewer than {groups} groups delivered live")
+        video = relay._tracks[(ns, b"video")]
+        audio = relay._tracks[(ns, b"audio")]
+        assert len(video._cache) == 0
+        bound = 2 * relay.STATE_GROUPS
+        for name in ("_ended", "_heads", "_opened", "_subgroups"):
+            assert len(getattr(video, name)) <= bound, name
+        assert len(audio._cache.groups()) > 1
+        assert viewer._close_err is None
