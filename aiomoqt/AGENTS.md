@@ -74,6 +74,8 @@ SIGUSR1.
   default. moqx defaults to BBR2. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`,
   `fast`, `newreno`, `prague` and `reno`. `--cc-options` / `congestion_control_options=`
   passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
+  `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
+  connection, starting from its previous window; False if not applied.
   `--pacing-trains` / `packet_train_mode=True` lets paced sends release up to 10 packets
   at once (off by default; needs aiopquic with `QuicConfiguration.packet_train_mode`).
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
@@ -108,7 +110,8 @@ SIGUSR1.
   behind (subscribers in step share one aiopquic `fanout()` per subgroup object, where aiopquic has it), and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
   per-session caps on namespace requests and SUBSCRIBEs (`--max-namespaces-per-session`,
   `--max-subscriptions-per-session`), refused past them with EXCESSIVE_LOAD; tracks no subscriber
-  has forwarded for `--pause-after` (60 s) paused upstream until the next one; objects past the
-  OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or live ones past `--lag-limit` (5 s) when
-  neither is set, dropped with their subgroup reset; cached objects past MAX_CACHE_DURATION
-  are fetched upstream, not served. Its module docstring has the details.
+  has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
+  `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or
+  live ones past `--lag-limit` (5 s) when neither is set, dropped with their subgroup reset;
+  cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
+  has the details.

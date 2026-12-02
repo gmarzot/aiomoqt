@@ -42,6 +42,9 @@ Limits:
   * Upstream Forward State is raised for a forwarding subscriber and
     lowered again once none has forwarded for --pause-after seconds;
     a --catalog-probe catalog keeps flowing.
+  * A track matching an --active-tracks rule is never paused: its
+    PUBLISH_OK carries Forward State 1 and it keeps flowing, and cached,
+    with no subscriber until its publisher ends it.
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
     and the subscriber's), else live objects past --lag-limit seconds,
@@ -121,6 +124,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 import contextlib
 import copy
+from fnmatch import fnmatchcase
 import datetime
 import faulthandler
 import gc
@@ -309,6 +313,9 @@ _catalog_probe = False
 # subscriber before its upstream Forward State drops to 0; 0 = never.
 PAUSE_AFTER_S = 60.0
 _pause_after = PAUSE_AFTER_S
+# --active-tracks: (namespace fields, track glob) rules; a matching track
+# keeps flowing with no subscriber.
+_active_rules: list = []
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
@@ -2119,6 +2126,11 @@ class _RelayedTrack:
         self.publish_msg = None
         # Loop time since which no subscriber has forwarded, else None.
         self.unwatched_since = None
+        # Flows with no subscriber until its publisher ends it.
+        self.active = _active_match(key)
+        if self.active:
+            logger.info(f"relay: active track {key}: flows with no "
+                        f"subscriber until its publisher ends it")
         # Resumed after a pause: the next object sets complete_from.
         self._resync = False
         self.downstream: list[_Downstream] = []
@@ -4393,6 +4405,37 @@ async def _backfill(track, msg, largest) -> None:
                 f"{start}..{cf}")
 
 
+def _active_rule(text):
+    """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
+    field and a final ** any remaining ones; an empty TRACK matches every
+    track."""
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) > 2:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected NS[,TRACK]")
+    ns, track = parts + [""] * (2 - len(parts))
+    fields = tuple(f.encode() for f in ns.split("/"))
+    if not ns or not all(fields) or b"**" in fields[:-1]:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: namespace needs non-empty fields, ** only last")
+    return fields, track.encode()
+
+
+def _active_match(key) -> bool:
+    """Whether some --active-tracks rule matches `key`."""
+    ns, name = key
+    if isinstance(name, str):
+        name = name.encode()
+    for fields, glob in _active_rules:
+        rest = fields[-1] == b"**"
+        head = fields[:-1] if rest else fields
+        if len(ns) < len(head) or (not rest and len(ns) > len(head)):
+            continue
+        if (all(map(fnmatchcase, ns, head))
+                and (not glob or fnmatchcase(name, glob))):
+            return True
+    return False
+
+
 def _probe_wanted(ns) -> bool:
     return (bool(ns) and not _internal_ns(ns)
             and not ns[0].startswith(CATALOG_PROBE_SKIP))
@@ -4899,15 +4942,17 @@ async def _on_publish(session, msg):
     _fabric_changed()
     offered = _offer_to_track_subs(track)
     if crossing:
-        _answer_publish(track, forward=any(entry.forwards))
+        _answer_publish(track,
+                        forward=bool(any(entry.forwards) or track.active))
         entry.resolve((track, None))
         return
-    if track.downstream or not offered:
+    if track.downstream or not offered or track.active:
         # With nobody to offer this track to, no reply is coming from
         # anywhere: answer now rather than hold. A publisher that
         # blocks on PUBLISH_OK before subscribing (§9.5 publish-first)
         # would otherwise deadlock — it cannot subscribe until we
-        # answer, and we would not answer until it subscribed.
+        # answer, and we would not answer until it subscribed. An
+        # active track flows from the start.
         _answer_publish(track)
         if _probing(track) and not track.downstream:
             _spawn(_probe_catalog_head(track))
@@ -4966,12 +5011,13 @@ def _forwarding(track) -> bool:
 
 def _answer_publish(track, forward=None) -> None:
     """Answer a held PUBLISH and start taking objects: Forward State 1
-    when a subscriber forwards (§9.5), else 0 until one does."""
+    when a subscriber forwards (§9.5) or the track is active, else 0
+    until a subscriber forwards."""
     if track.pending_publish is None or track.upstream is not None:
         return
     session, msg = track.pending_publish
     if forward is None:
-        forward = _forwarding(track) or _probing(track)
+        forward = bool(_forwarding(track) or _probing(track) or track.active)
     session._track_aliases[msg.track_alias] = msg.request_id
     session.register_object_handler(msg.track_alias, track.on_object)
     session.register_stream_end_handler(msg.track_alias, track.on_stream_end)
@@ -5230,10 +5276,11 @@ async def _take_pause_largest(track, reply):
 
 
 def _pausable(track) -> bool:
-    """Pulled from upstream with no subscriber forwarding it."""
+    """Pulled from upstream with no subscriber forwarding it, and not
+    active."""
     if (track.paused or track.finished or track._closed or track.attaching
             or track.pending_publish is not None or track.upstream is None
-            or track.key in _establishing or _probing(track)):
+            or track.key in _establishing or _probing(track) or track.active):
         return False
     return not (any(d.forward and _session_live(d.session)
                     for d in track.downstream)
@@ -5839,8 +5886,18 @@ def parse_args(argv=None):
                         help="Pause a track upstream (Forward State 0) once "
                              "no subscriber has forwarded it for SEC "
                              "seconds; the next subscriber resumes it. "
-                             "--catalog-probe catalogs keep flowing. "
+                             "--catalog-probe catalogs and --active-tracks "
+                             "matches keep flowing. "
                              f"0 = never. Default: {PAUSE_AFTER_S:g}")
+    parser.add_argument("--active-tracks", action="append", default=[],
+                        type=_active_rule, metavar="NS[,TRACK]",
+                        help="Keep matching tracks flowing upstream, and "
+                             "cached, with no subscriber until their "
+                             "publisher ends them. NS is a /-separated "
+                             "namespace pattern: * matches one field, a "
+                             "final ** any remaining ones. TRACK is a "
+                             "glob; empty matches every track. Repeat for "
+                             "several.")
     parser.add_argument("--startup-hold", type=float,
                         default=STARTUP_HOLD_S, metavar="SEC",
                         help="For SEC seconds after start, hold a SUBSCRIBE "
@@ -7226,6 +7283,7 @@ class _Status:
                 "cache_seconds": t.cache_span_s(),
                 "cache_bytes": t._cache_bytes,
                 "state": _track_state(t, t._bytes_in > p_in),
+                "active": t.active,
                 "origin": (f"{_transport(owner)} d{_draft(owner)}"
                            if owner is not None else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(owner))
@@ -8384,9 +8442,11 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
+    global _active_rules
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
     _catalog_probe = args.catalog_probe
+    _active_rules = args.active_tracks
     if args.pause_after < 0:
         sys.exit("error: --pause-after must be 0 or above")
     _pause_after = args.pause_after
