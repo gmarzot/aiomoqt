@@ -3053,9 +3053,10 @@ class _RelayedTrack:
         self._prune()
 
     def _prune(self) -> None:
-        """Forget per-group state below the oldest cached group, and what
-        only live arrivals consult below STATE_GROUPS behind the newest;
-        an empty cache leaves the budget's LRU."""
+        """Forget per-group state below the oldest cached group (with
+        none cached, STATE_GROUPS behind the newest), and what only live
+        arrivals consult below STATE_GROUPS behind the newest; an empty
+        cache leaves the budget's LRU."""
         head = self._cache.head() if self._cache else None
         floor = (head[0] if head is not None
                  else self.largest[0] if self.largest else 0)
@@ -3067,8 +3068,11 @@ class _RelayedTrack:
                           or (oldest is not None and g[1] > oldest)]
         if head is None:
             _budget.forget(self)
-            return
-        first = head[0]
+            if self.largest is None:
+                return
+            first = max(self.largest[0] - STATE_GROUPS + 1, 0)
+        else:
+            first = head[0]
         newest = max(first, self.largest[0]) if self.largest else first
         if newest >= self._state_to:
             # Swept every STATE_GROUPS groups, so each holds at most
@@ -3091,7 +3095,7 @@ class _RelayedTrack:
         # Replays of cached groups need these. Swept once the floor has
         # moved past as many groups as are cached, so the cost per
         # object stays flat.
-        self._pruned_to = first + self._cache.group_count()
+        self._pruned_to = first + (self._cache.group_count() or STATE_GROUPS)
         self._ended.drop_below(first)
         self._heads.drop_below(first)
 
