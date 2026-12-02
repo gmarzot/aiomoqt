@@ -670,7 +670,7 @@ class _Downstream:
                  "joined_at", "replaying", "location_filter", "group_order",
                  "fills", "range_params", "filters", "lane", "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
-                 "bytes_sent", "largest_sent", "priority")
+                 "bytes_sent", "largest_sent", "priority", "reply_start")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -684,6 +684,9 @@ class _Downstream:
         # Filter window (§5.1.2): (start Location, End Group or None[,
         # last Object of the End Group]).
         self.window = window
+        # Start implied by the Largest its SUBSCRIBE_OK reported, when that
+        # differs from the window's.
+        self.reply_start = None
         # Joining Location (§5.1): Largest when Forward State became 1.
         self.joined_at = None
         # Waiting for the cache replay queued for it; live objects skip it
@@ -760,6 +763,12 @@ class _Downstream:
     def start(self):
         """Start Location; {0, 0} when unfiltered (d18 §5.1.2)."""
         return self.window[0]
+
+    @property
+    def owed_from(self):
+        """Where its groups must be whole or reset (§11.3.2): the start
+        its reply implied, else the window's."""
+        return self.window[0] if self.reply_start is None else self.reply_start
 
 
 # Records per cache block; a block also seals at CACHE_BLOCK_BYTES of
@@ -1556,7 +1565,7 @@ class _RelayDelivery:
             track._objects_out += 1
         rest = track._forward_one(self.session, d.alias, gid, sgid, oid,
                                   payload, exts, prio, status, shape, encoded,
-                                  start=d.start, lost=d.lost, lane=self.lane,
+                                  start=d.owed_from, lost=d.lost, lane=self.lane,
                                   end=None if end is None else (end[5], end[9]))
         return True if rest is None else rest
 
@@ -1581,7 +1590,7 @@ class _RelayDelivery:
             return None
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               nowait=True) is _NOT_SENT:
             return None
         if oid is not None:
@@ -1601,7 +1610,7 @@ class _RelayDelivery:
         track, d, session = self.track, self.d, self.session
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               end=(end[5], end[9]),
                               nowait=True) is _NOT_SENT:
             return False
@@ -4973,6 +4982,12 @@ def _attach_subscriber(session, msg, track, largest) -> bool:
     d = track.add_downstream(session, ok.track_alias, msg.request_id,
                              forward=forward, window=window, replay=replay,
                              priority=getattr(msg, "priority", None))
+    # A relative filter resolved before the relay knew a Largest still
+    # owes only what follows the Largest the reply reports.
+    told = _subscription_window(
+        msg, _window_largest(msg, track.largest, track))[0]
+    if told > window[0]:
+        d.reply_start = told
     d.location_filter = getattr(msg, "location_filter", None)
     d.group_order = getattr(msg, "group_order", None)
     d.set_filters(merge_range_filters({}, msg.parameters or {}),
@@ -5193,6 +5208,7 @@ def _apply_update(session, msg, found) -> None:
     window = _reply_window(session, msg, track.largest)
     if window is not None:
         d.window = window
+        d.reply_start = None
     lf = (msg.parameters or {}).get(ParamType.SUBSCRIPTION_FILTER)
     if isinstance(lf, LocationFilter):
         d.location_filter = lf

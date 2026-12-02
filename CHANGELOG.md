@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay delivers the last object of a subscriber's first group when its own upstream subscription started mid-group and the publisher has no history to fetch; the stream was reset right after that object, which discarded it.
 - aiomoqt-relay keeps its per-group records bounded on a track whose every object is too large for its cache share, as with a small `--cache-bytes` and long CMAF fragments that end in a bare FIN; they grew with every group.
 - Experimental: `MOQTSession.set_congestion_control_algorithm(name, options=None)` switches a live session's connection to another congestion control, starting from the previous window; needs aiopquic with `set_congestion_control_algorithm`.
 - aiomoqt-relay `--active-tracks NS[,TRACK]` (repeatable; `active-tracks` in `--config`) keeps matching tracks flowing upstream, and cached, with no subscriber until their publisher ends them: their PUBLISH_OK carries Forward State 1 and `--pause-after` never pauses them. In NS `*` matches one field and a final `**` any remaining ones; TRACK is a glob (empty: every track). status.json tracks carry `active`.
