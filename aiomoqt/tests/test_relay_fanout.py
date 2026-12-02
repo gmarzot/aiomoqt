@@ -23,7 +23,7 @@ from aiomoqt.messages.data import ObjectDatagram, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import ObjectStatus, StreamResetCode
+from aiomoqt.types import ForwardingPreference, ObjectStatus, StreamResetCode
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -60,6 +60,9 @@ _KEYS = {n: ((b"fanout", b"ns"), n.encode()) for n in ("video", "audio")}
 _VIDEO_GROUPS = 6
 _VIDEO_OBJECTS = 8
 _AUDIO_GROUPS = 12
+# Objects per audio group sent as datagrams.
+_DGRAM_OBJECTS = 2
+_DGRAM_SIZE = 400
 # Video group the publisher resets after this many objects.
 _RESET_GROUP, _RESET_AFTER = 3, 5
 _GAP_S = 0.004
@@ -80,10 +83,14 @@ def _props(gid, oid):
 class _Source(PublishedTrack):
     """Deterministic subgroup streams, from when `go` is set: video groups
     ending alternately in an End of Group marker and a bare FIN, one of
-    them reset; audio one object per stream."""
+    them reset; audio one object per stream, or with shape.dgram_audio
+    _DGRAM_OBJECTS datagrams per group."""
 
     def __init__(self, session, name, go, shape):
-        super().__init__(session, _NS, name)
+        dgram = name == "audio" and shape.dgram_audio
+        super().__init__(session, _NS, name, forwarding=(
+            ForwardingPreference.DATAGRAM if dgram
+            else ForwardingPreference.SUBGROUP))
         self.go = go
         self.name = name
         self.shape = shape
@@ -129,6 +136,17 @@ class _Source(PublishedTrack):
             await asyncio.sleep(shape.gap)
 
     async def _audio(self, session, alias):
+        if self.shape.dgram_audio:
+            for gid in range(_AUDIO_GROUPS):
+                for oid in range(_DGRAM_OBJECTS):
+                    obj = ObjectDatagram(
+                        track_alias=alias, group_id=gid, object_id=oid,
+                        publisher_priority=100,
+                        payload=_payload("audio", gid, oid, _DGRAM_SIZE))
+                    assert session.send_dgram_message(
+                        obj.serialize(prof=session._profile)) > 0
+                    await asyncio.sleep(_GAP_S)
+            return
         for gid in range(_AUDIO_GROUPS):
             sid = await session.open_uni_stream()
             hdr = self._header(session, alias, gid)
@@ -139,9 +157,10 @@ class _Source(PublishedTrack):
 
 
 def _shape(groups=_VIDEO_GROUPS, objects=_VIDEO_OBJECTS, gap=_GAP_S,
-           reset=_RESET_GROUP, sizes=None):
+           reset=_RESET_GROUP, sizes=None, dgram_audio=False):
     return SimpleNamespace(groups=groups, objects=objects, gap=gap,
-                           reset=reset, sizes=sizes or {})
+                           reset=reset, sizes=sizes or {},
+                           dgram_audio=dgram_audio)
 
 
 class _Capture:
@@ -176,7 +195,13 @@ class _Capture:
         return [st for sid, st in sorted(self.streams.items())
                 if sid != control and st[0] and 0x10 <= st[0][0] <= 0x7D]
 
-    def ended(self, n) -> bool:
+    def audio(self):
+        """Audio objects received, in (group, object) order."""
+        return sorted(o for o in self.objects if o[0] == "audio")
+
+    def ended(self, n, audio=0) -> bool:
+        if len(self.audio()) < audio:
+            return False
         streams = self.data_streams()
         return len(streams) >= n and all(st[1] or st[2] is not None
                                          for st in streams)
@@ -269,14 +294,17 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
             go.set()
             if during is not None:
                 await during(run)
-            want = shape.groups + _AUDIO_GROUPS
+            want = shape.groups + (0 if shape.dgram_audio else _AUDIO_GROUPS)
+            audio = _AUDIO_GROUPS * _DGRAM_OBJECTS if shape.dgram_audio else 0
             done = range(n) if complete is None else complete
             for _ in range(500):
-                if all(run.caps[i].ended(want) for i in done):
+                if all(run.caps[i].ended(want, audio) for i in done):
                     break
                 await asyncio.sleep(0.02)
             stats = {"fanout_writes": _counter(handle, "fanout_writes"),
                      "fanout_refusals": _counter(handle, "fanout_refusals"),
+                     "fanout_dgram_writes": _counter(
+                         handle, "fanout_datagram_writes"),
                      "viewers": n,
                      "objects_out": {k: t._objects_out
                                      for k, t in run.tracks.items()},
@@ -286,6 +314,7 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
                                        and not t.task.done()
                                        for t in run.tracks.values())}
             run.views = [c.view() for c in run.caps]
+            run.audio = [c.audio() for c in run.caps]
             for i in done:
                 assert len(run.views[i]) == want, (i, run.views[i])
                 assert run.caps[i].objects, i
@@ -336,6 +365,26 @@ _WORKERS = pytest.mark.parametrize(
 
 def _port(case, use_quic):
     return _BASE_PORT + 4 * case + 2 * (not use_quic)
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_datagram_audio_and_stream_video_match_on_and_off(
+        use_quic, monkeypatch):
+    """Audio as datagrams and video on subgroup streams from one publisher
+    session: each viewer gets the same of both with fanout on and off, and
+    on, datagrams go by fanout_datagram()."""
+    on, off = await _on_and_off(_port(13, use_quic), use_quic, [22],
+                                monkeypatch, shape=_shape(dgram_audio=True))
+    _check_on_off(on, off, [22])
+    assert on[1]["fanout_dgram_writes"] > 0, on[1]
+    assert off[1]["fanout_dgram_writes"] == 0, off[1]
+    want = sorted(("audio", g, o, _payload("audio", g, o, _DGRAM_SIZE))
+                  for g in range(_AUDIO_GROUPS)
+                  for o in range(_DGRAM_OBJECTS))
+    for audio in on[0].audio + off[0].audio:
+        assert audio == want
 
 
 @needs_fanout
@@ -586,6 +635,15 @@ class _FakeDestSet:
         self.ents[i] = dest
         return i
 
+    def add_datagram(self, conn):
+        dest = conn._fanout_datagram_dest()
+        if dest is None:
+            return None
+        self._next += 1
+        i = 1 << 32 | self._next
+        self.ents[i] = dest
+        return i
+
     def remove(self, index):
         del self.ents[index]
 
@@ -599,6 +657,7 @@ class _FakeDestSet:
 class _FakeTransport:
     def __init__(self):
         self.calls = []          # [(stream ids written, refused), ...]
+        self.dcalls = []         # [(viewers written, refused), ...]
 
     def fanout(self, ds, data, end_stream=False):
         refused, wrote = [], []
@@ -610,6 +669,18 @@ class _FakeTransport:
                 viewer.put(sid, data, end_stream)
                 wrote.append((id(viewer), sid))
         self.calls.append((wrote, refused))
+        return refused or None
+
+    def fanout_datagram(self, ds, data):
+        refused, wrote = [], []
+        for i, (_t, _k, viewer, *_r) in list(ds.ents.items()):
+            code = viewer.dgram_code(data)
+            if code:
+                refused.append((i, code))
+            else:
+                viewer.dgrams.append(data)
+                wrote.append(id(viewer))
+        self.dcalls.append((wrote, refused))
         return refused or None
 
 
@@ -908,14 +979,30 @@ async def test_a_member_whose_transport_holds_its_bytes_sheds(
 
 
 class _DgramViewer(_FakeViewer):
-    def __init__(self, *a, **kw):
+    """A viewer of datagrams up to `limit` bytes (0: no datagram TX);
+    `drefuse` maps the n-th fanout_datagram() write to a refusal code."""
+
+    def __init__(self, *a, limit=1 << 16, drefuse=None, **kw):
         super().__init__(*a, **kw)
         self.dgrams = []
+        self.limit = limit
+        self.drefuse = drefuse or {}
+        self.dfanned = 0
+        self._quic._fanout_datagram_dest = self.fanout_datagram_dest
+
+    def fanout_datagram_dest(self):
+        return (self.transport, 2, self, 0, 1, 0, None)
+
+    def dgram_code(self, data):
+        self.dfanned += 1
+        return self.drefuse.get(self.dfanned)
 
     def datagram_max_payload(self):
-        return 1 << 16
+        return self.limit
 
     def send_dgram_message(self, buf):
+        if len(buf.data) > self.limit:
+            raise ValueError("too large")
         self.dgrams.append(bytes(buf.data))
 
 
@@ -1043,3 +1130,95 @@ def test_fanout_flag_is_off_by_default_and_needs_aiopquic_fanout(
     monkeypatch.setattr(sys, "argv", ["aiomoqt-relay", "--fanout"])
     with pytest.raises(SystemExit, match="--fanout needs aiopquic"):
         asyncio.run(relay.main())
+
+
+def _dgram(gid, oid, size=300):
+    return ObjectDatagram(track_alias=0, group_id=gid, object_id=oid,
+                          publisher_priority=100,
+                          payload=_payload("a", gid, oid, size))
+
+
+async def _feed_dgrams(track, objects, sizes=None):
+    """Datagram objects (gid, oid) in arrival order."""
+    for gid, oid in objects:
+        size = (sizes or {}).get((gid, oid), 300)
+        track.on_object(_dgram(gid, oid, size), size, 0, gid, None)
+        await _settle()
+    await _settle(50)
+
+
+_DGRAMS = [(g, o) for g in range(8) for o in range(1 + g % 3)]
+
+
+async def _dgram_on_off(fake_relay, make_viewers, objects=_DGRAMS,
+                        sizes=None):
+    runs = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        viewers = make_viewers(t)
+        relay._dgram_drops.clear()
+        track = fake_relay(viewers, fanout=fanout)
+        await _feed_dgrams(track, objects, sizes)
+        runs[fanout] = SimpleNamespace(
+            t=t, track=track, viewers=viewers,
+            got=[v.dgrams for v in viewers], out=(track._objects_out,
+                                                 track._bytes_out),
+            drops=[relay._dgram_drops.get(id(v), 0) for v in viewers])
+        if not fanout:
+            assert not t.dcalls and track._fanout_dg is None
+    on, off = runs[True], runs[False]
+    assert on.got == off.got and on.out == off.out and on.drops == off.drops
+    return on, off
+
+
+async def test_datagrams_go_by_one_fanout_datagram_per_object(fake_relay):
+    """Viewers join once their lanes exist and are idle, after the first
+    datagram: every later one is one fanout_datagram() for all; off, none
+    is called."""
+    on, _off = await _dgram_on_off(
+        fake_relay, lambda t: [_DgramViewer(t) for _ in range(3)])
+    assert all(len(g) == len(_DGRAMS) for g in on.got)
+    assert len(on.t.dcalls) == len(_DGRAMS) - 1
+    assert all(len(w) == 3 and not r for w, r in on.t.dcalls)
+    assert on.out[0] == 3 * len(_DGRAMS)
+    assert on.t.calls == []
+
+
+async def test_a_refused_datagram_member_gets_the_object_by_lane(
+        fake_relay):
+    """Ring full and event ring full: that object goes by the member's
+    lane, and the member keeps receiving by fanout."""
+    on, _off = await _dgram_on_off(fake_relay, lambda t: [
+        _DgramViewer(t), _DgramViewer(t, drefuse={3: FANOUT_RING_FULL}),
+        _DgramViewer(t, drefuse={2: FANOUT_EVENT_RING_FULL,
+                                 6: FANOUT_RING_FULL})])
+    assert all(len(g) == len(_DGRAMS) for g in on.got)
+    assert sum(len(r) for _w, r in on.t.dcalls) == 3
+    for v in on.viewers[1:]:
+        assert v.dfanned > max(v.drefuse), v.dfanned
+    assert on.got[0] == on.got[1] == on.got[2]
+
+
+async def test_oversize_datagrams_still_drop_per_subscriber(fake_relay):
+    """An object over one viewer's datagram limit is dropped for it alone,
+    as with fanout off."""
+    sizes = {(3, 0): 900, (5, 1): 900}
+    on, _off = await _dgram_on_off(fake_relay, lambda t: [
+        _DgramViewer(t), _DgramViewer(t, limit=600), _DgramViewer(t)],
+        sizes=sizes)
+    assert len(on.got[0]) == len(on.got[2]) == len(_DGRAMS)
+    assert len(on.got[1]) == len(_DGRAMS) - 2
+    assert on.drops == [0, 2, 0]
+    assert on.t.dcalls
+
+
+async def test_a_session_without_datagram_tx_never_joins(fake_relay):
+    """A viewer with no datagram TX is not added, and gets nothing, as
+    with fanout off."""
+    on, _off = await _dgram_on_off(fake_relay, lambda t: [
+        _DgramViewer(t), _DgramViewer(t, limit=0), _DgramViewer(t)])
+    assert on.got[1] == []
+    assert len(on.got[0]) == len(_DGRAMS)
+    assert all(len(w) == 2 for w, _r in on.t.dcalls)
+    assert all(k[0] != id(on.viewers[1])
+               for k in on.track._fanout_members)

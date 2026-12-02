@@ -65,6 +65,9 @@ Limits:
     Filters, inside their window) are written its later objects by one
     aiopquic fanout() per draft profile per worker. One refused, late or
     updated finishes the subgroup on its lane and rejoins at a later one.
+    Datagram objects go to the subscribers in step on the track by one
+    fanout_datagram() per draft profile and alias per worker; one refused
+    takes that object on its lane and may rejoin at the next.
     A subscriber at its link limit may get slightly less video and be shed
     more often than with lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
@@ -336,6 +339,8 @@ _trace_subscribers = False
 _fanout = False
 # In-step subscribers a subgroup needs for its fanout.
 FANOUT_MIN = 2
+# _SubgroupFanout.key of a track's datagram fanout.
+_DGRAM_FO = (None, "DGRAM")
 _pause_sweep = None
 
 
@@ -1703,10 +1708,16 @@ class _FanoutVariant:
     """Members whose object bytes are the same: one draft profile and
     encoding state. One DestSet per shard transport."""
 
-    __slots__ = ("header", "dests", "n", "bytes", "born")
+    __slots__ = ("header", "dests", "n", "bytes", "born", "prof", "alias",
+                 "limit")
 
-    def __init__(self, header):
-        self.header = copy.copy(header)
+    def __init__(self, header, prof=None, alias=None, limit=0):
+        # None for datagrams: prof and alias give their bytes, and `limit`
+        # is the smallest datagram payload limit among the members.
+        self.header = copy.copy(header) if header is not None else None
+        self.prof = prof
+        self.alias = alias
+        self.limit = limit
         # transport -> (DestSet, {index: _FanoutMember})
         self.dests = {}
         self.n = 0
@@ -1716,10 +1727,12 @@ class _FanoutVariant:
 
 
 class _SubgroupFanout:
-    """One live subgroup's fanout: its variants, the candidates still to
-    join, and the subscribers it leaves to their lanes."""
+    """One live subgroup's fanout, or a track's datagram fanout: its
+    variants, the candidates still to join, and the subscribers it leaves
+    to their lanes."""
 
-    __slots__ = ("key", "pending", "outsiders", "variants", "ver")
+    __slots__ = ("key", "pending", "outsiders", "variants", "ver", "lo",
+                 "never")
 
     def __init__(self, key, pending, downstream, ver):
         self.key = key
@@ -1731,12 +1744,17 @@ class _SubgroupFanout:
         self.variants: dict = {}
         # The track's _ds_ver that `outsiders` follows.
         self.ver = ver
+        # Datagrams: the latest member start, and id(d) of subscribers
+        # that cannot join.
+        self.lo = (0, 0)
+        self.never = set()
 
 
-def _add_dest(dests, session, stream_id):
-    """Add `session`'s stream `stream_id` to its shard's DestSet in `dests`
-    (transport -> (DestSet, {index: member})); (transport, (DestSet,
-    members), index), or None when the stream cannot be added."""
+def _add_dest(dests, session, stream_id=None):
+    """Add `session`'s stream `stream_id`, or its datagrams for None, to
+    its shard's DestSet in `dests` (transport -> (DestSet, {index:
+    member})); (transport, (DestSet, members), index), or None when it
+    cannot be added."""
     if isinstance(session, FabricHop):
         # Its writes count the fabric session's bytes.
         return None
@@ -1746,9 +1764,15 @@ def _add_dest(dests, session, stream_id):
         return None
     pair = dests.get(transport)
     try:
-        if pair is None:
-            pair = dests[transport] = (_DestSet(transport), {})
-        index = pair[0].add(conn, stream_id)
+        if stream_id is None:
+            if pair is None:
+                pair = dests[transport] = (_DestSet(transport, datagram=True),
+                                           {})
+            index = pair[0].add_datagram(conn)
+        else:
+            if pair is None:
+                pair = dests[transport] = (_DestSet(transport), {})
+            index = pair[0].add(conn, stream_id)
     except (TypeError, ValueError):
         return None
     return None if index is None else (transport, pair, index)
@@ -2177,6 +2201,9 @@ class _RelayedTrack:
         self._fanouts: dict = {}
         self._fanout_first: dict = {}
         self._fanout_seen: set = set()
+        # The datagram fanout, once a datagram object meets FANOUT_MIN
+        # subscribers.
+        self._fanout_dg = None
         # (id(session), group, subgroup) -> _FanoutMember, while a member.
         self._fanout_members: dict = {}
         # id(session) -> its _FanoutMembers the marks still span.
@@ -2422,6 +2449,7 @@ class _RelayedTrack:
         keep their streams, the rest stop and their open streams reset."""
         for key in list(self._fanouts):
             self._fanout_close(key)
+        self._fanout_close_dgram()
         self._fanout_first.clear()
         for lane in list(self._lanes):
             if not lane.final:
@@ -3064,7 +3092,28 @@ class _RelayedTrack:
             if _fanout:
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
-                if (self._fanouts or self._fanout_first) and not dgram:
+                if dgram and oid is not None:
+                    fo = self._fanout_dg
+                    if (fo is None
+                            and len(self.downstream) >= FANOUT_MIN):
+                        fo = self._fanout_dg = _SubgroupFanout(
+                            _DGRAM_FO, [], self.downstream, self._ds_ver)
+                    if fo is not None:
+                        if fo.ver != self._ds_ver:
+                            self._fanout_rebuild(fo)
+                        self._fanout_dgram_join(fo, gid, oid)
+                        if fo.variants and (gid, oid) >= fo.lo:
+                            extra = self._fanout_dgram_write(
+                                fo, gid, oid, payload, exts, prio, status,
+                                shape)
+                            targets = list(fo.outsiders.values())
+                            targets += extra
+                        elif fo.variants:
+                            # Before a member's start: all by lane.
+                            targets = self.downstream
+                        else:
+                            targets = fo.outsiders.values()
+                elif (self._fanouts or self._fanout_first) and not dgram:
                     key = (gid, sgid)
                     if oid is None or status in _STREAM_ENDS:
                         # Each subscriber's stream ends on its own lane.
@@ -3191,10 +3240,10 @@ class _RelayedTrack:
             for _ds, mine in list(v.dests.values()):
                 for m in list(mine.values()):
                     if id(m.d) not in kept:
-                        self._fanout_leave(m, v.header._last_object_id,
-                                           v.bytes)
+                        self._fanout_drop(m)
         fo.outsiders = out
         fo.pending = [d for d in fo.pending if id(d) in out]
+        fo.never.intersection_update(out)
         fo.ver = self._ds_ver
 
     def _fanout_join(self, fo) -> None:
@@ -3235,6 +3284,11 @@ class _RelayedTrack:
         added = _add_dest(v.dests, d.session, stream_id)
         if added is None:
             return False
+        self._fanout_enrol(fo, d, lane, skey, header, v, added)
+        return True
+
+    def _fanout_enrol(self, fo, d, lane, skey, header, v, added) -> None:
+        """`d`, added to a DestSet of variant `v`, as a member."""
         transport, pair, index = added
         m = _FanoutMember(d, lane, skey, header, fo, v, transport, index,
                           v.bytes, self._marks_n)
@@ -3249,7 +3303,99 @@ class _RelayedTrack:
             n0 = self._marks_n - len(self._marks)
             hist[:] = [h for h in hist if h.leave_n is None or h.leave_n > n0]
         hist.append(m)
-        return True
+
+    def _fanout_dgram_join(self, fo, gid, oid) -> None:
+        """Before datagram object (gid, oid) is offered: the outsiders that
+        take it and every later one unchanged, with their lane idle and in
+        step, join."""
+        never, members = fo.never, self._fanout_members
+        for d in list(fo.outsiders.values()):
+            lane = d.lane
+            if (id(d) not in never and d.filters is None
+                    and d.window[1] is None and d.forward
+                    and d.window[0] <= (gid, oid)
+                    and not d.replaying and lane is not None
+                    and _in_step(lane, gid) and _session_live(d.session)
+                    and (id(d.session), None, "DGRAM") not in members):
+                self._fanout_add_dgram(fo, d)
+
+    def _fanout_add_dgram(self, fo, d) -> None:
+        """`d`'s datagrams into the variant of its profile and alias; a
+        session without datagram TX never joins."""
+        session = d.session
+        try:
+            limit = session.datagram_max_payload()
+        except Exception:
+            limit = 0
+        if limit <= 0:
+            fo.never.add(id(d))
+            return
+        prof = session._profile
+        vkey = (id(prof), d.alias)
+        v = fo.variants.get(vkey)
+        if v is None:
+            v = fo.variants[vkey] = _FanoutVariant(None, prof, d.alias, limit)
+        elif not v.n:
+            v.limit = limit
+        added = _add_dest(v.dests, session)
+        if added is None:
+            fo.never.add(id(d))
+            return
+        v.limit = min(v.limit, limit)
+        if d.start > fo.lo:
+            fo.lo = d.start
+        self._fanout_enrol(fo, d, d.lane, (id(session), None, "DGRAM"), None,
+                           v, added)
+
+    def _fanout_dgram_write(self, fo, gid, oid, payload, exts, prio, status,
+                            shape) -> list:
+        """One fanout_datagram() of the object per variant per shard. A
+        refused member leaves and its lane takes the object; the members
+        of a variant whose limit it exceeds are returned for their lanes."""
+        n = 0
+        extra = []
+        size = len(payload or b"")
+        for v in fo.variants.values():
+            if not v.n:
+                continue
+            try:
+                data = ObjectDatagram(
+                    track_alias=v.alias, group_id=gid, object_id=oid,
+                    publisher_priority=prio, extensions=exts,
+                    payload=payload or b"", end_of_group=bool(shape[1]),
+                    status=status or ObjectStatus.NORMAL
+                ).serialize(prof=v.prof).data
+            except Exception:
+                for _ds, members in list(v.dests.values()):
+                    for m in list(members.values()):
+                        self._fanout_leave(m, None, 0)
+                continue
+            if len(data) > v.limit:
+                for _ds, members in v.dests.values():
+                    extra.extend(m.d for m in members.values())
+                continue
+            for transport, (ds, members) in v.dests.items():
+                live = len(ds)
+                if not live:
+                    continue
+                try:
+                    refused = transport.fanout_datagram(ds, data)
+                except Exception:
+                    logger.warning(f"relay: fanout_datagram {self.key} "
+                                   f"failed", exc_info=True)
+                    refused = [(i, 0) for i in members]
+                if refused:
+                    live -= len(refused)
+                    for index, code in refused:
+                        logger.debug(f"relay: fanout {self.key} datagram "
+                                     f"{gid}.{oid} refused ({code}), on "
+                                     f"its lane")
+                        self._fanout_leave(members[index], None, 0)
+                n += live
+        if n:
+            self._objects_out += n
+            self._bytes_out += n * size
+        return extra
 
     def _fanout_write(self, fo, payload, exts, oid, born, encoded) -> None:
         """One fanout() of the object per variant per shard. A refused
@@ -3320,11 +3466,16 @@ class _RelayedTrack:
             if born is not None and (tb.get(sk) is None or born > tb[sk]):
                 tb[sk] = born
 
+    def _fanout_drop(self, m) -> None:
+        """`m` back on its lane, with its variant's state now."""
+        v = m.variant
+        self._fanout_leave(m, None if v.header is None
+                           else v.header._last_object_id, v.bytes)
+
     def _fanout_leave_lane(self, lane) -> None:
         for m in self._fanout_hist.get(lane._sid, ()):
             if m.leave_n is None and m.lane is lane:
-                v = m.variant
-                self._fanout_leave(m, v.header._last_object_id, v.bytes)
+                self._fanout_drop(m)
 
     def _fanout_leave_session(self, sk) -> None:
         """Every stream of session `sk` back on its lane, and none to join."""
@@ -3332,8 +3483,7 @@ class _RelayedTrack:
             return
         for m in self._fanout_hist.get(sk, ()):
             if m.leave_n is None:
-                v = m.variant
-                self._fanout_leave(m, v.header._last_object_id, v.bytes)
+                self._fanout_drop(m)
         for fo in self._fanouts.values():
             if fo.pending:
                 fo.pending = [d for d in fo.pending if id(d.session) != sk]
@@ -3353,6 +3503,16 @@ class _RelayedTrack:
             for ds, members in list(v.dests.values()):
                 for m in list(members.values()):
                     self._fanout_leave(m, last, total)
+
+    def _fanout_close_dgram(self) -> None:
+        """End the datagram fanout: its members back on their lanes."""
+        fo, self._fanout_dg = self._fanout_dg, None
+        if fo is None:
+            return
+        for v in fo.variants.values():
+            for _ds, members in list(v.dests.values()):
+                for m in list(members.values()):
+                    self._fanout_leave(m, None, 0)
 
     def _fanout_oldest(self, sid, hist, tx_bytes, lo):
         """_RelayLane._oldest_born() for a session with fanout members:
@@ -3670,8 +3830,7 @@ class _RelayedTrack:
         if _fanout and self._fanout_members:
             m = self._fanout_members.get(skey)
             if m is not None:
-                v = m.variant
-                self._fanout_leave(m, v.header._last_object_id, v.bytes)
+                self._fanout_drop(m)
         if skey in self._stopped:
             return
         entry = self._streams.get(skey)
@@ -5925,7 +6084,9 @@ def parse_args(argv=None):
                         help="Experimental: write a subgroup's later objects "
                              "to the subscribers in step on it with one "
                              "aiopquic fanout() per draft profile per "
-                             "worker, the rest by their send lanes. A "
+                             "worker, and datagram objects with one "
+                             "fanout_datagram(), the rest by their send "
+                             "lanes. A "
                              "subscriber at its link limit may get slightly "
                              "less video and be shed more often than with "
                              "lanes. Needs aiopquic with fanout(); off with "
