@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Container, Dict, List, Optional, Tuple
 
-__all__ = ["FeedStats", "TrackMerge"]
+__all__ = ["FeedStats", "ObjectMerge"]
 
 # Weight of each group's sample in a feed's smoothed lag.
 LAG_GAIN = 1 / 8
@@ -32,7 +32,7 @@ class FeedStats:
         self.differed = 0
 
 
-class TrackMerge:
+class ObjectMerge:
     """One track's objects from several feeds, each Location taken once.
 
     A subgroup is taken only from feeds carrying it from at or before the

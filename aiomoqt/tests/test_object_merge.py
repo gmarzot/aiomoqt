@@ -1,17 +1,17 @@
-"""TrackMerge: one copy of each Location from several feeds, and none
+"""ObjectMerge: one copy of each Location from several feeds, and none
 skipped when a feed joins partway into a subgroup."""
 import random
 
 import pytest
 
-from aiomoqt.utils.merge import TrackMerge
+from aiomoqt.utils.object_merge import ObjectMerge
 
 A, B = "a", "b"
 
 
 def _carried_by(first=A, groups=(0,)):
     """A merge `first` has fed alone, objects 0-3 of each of `groups`."""
-    m = TrackMerge()
+    m = ObjectMerge()
     for g in groups:
         for o in range(4):
             assert m.take(first, g, 0, o)
@@ -44,7 +44,7 @@ def test_the_first_copy_wins():
 
 
 def test_a_feed_joining_ahead_mid_subgroup_is_ignored_for_it():
-    m = TrackMerge()
+    m = ObjectMerge()
     for o in range(4):
         assert m.take(A, 5, 0, o)
     m.add(B)
@@ -60,7 +60,7 @@ def test_a_feed_joining_ahead_mid_subgroup_is_ignored_for_it():
 
 
 def test_a_feed_joining_behind_mid_subgroup_carries_it():
-    m = TrackMerge()
+    m = ObjectMerge()
     for o in range(4):
         assert m.take(A, 5, 0, o)
     m.add(B)
@@ -133,7 +133,7 @@ def test_drop_resets_what_only_that_feed_carried():
 
 
 def test_datagrams_are_deduplicated_exactly():
-    m = TrackMerge()
+    m = ObjectMerge()
     assert m.take_datagram(A, 1, 0) and m.take_datagram(A, 1, 0)
     m.add(B)
     assert not m.take_datagram(B, 1, 0)
@@ -200,7 +200,7 @@ def test_no_object_is_skipped_or_repeated(seed):
         stream(feed, lo, hi, 0.0)
         events.append((hi + lag + 1 + rnd.uniform(0, per), 2, feed, None,
                        None))
-    m = TrackMerge()
+    m = ObjectMerge()
     ended = m.ended = set()
     live = {A}
     taken = {}

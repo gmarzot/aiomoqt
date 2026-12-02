@@ -156,7 +156,7 @@ from aiomoqt.types import (
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
-from aiomoqt.utils.merge import TrackMerge
+from aiomoqt.utils.object_merge import ObjectMerge
 from aiomoqt.messages import FetchHeader, SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.data import (FETCH_FLAGS_END_TIMED_OUT, FetchObject,
@@ -2067,7 +2067,7 @@ class _RelayedTrack:
         self._ended = _GroupKeys()
         # Objects from every publisher, deduplicated by Location once a
         # standby is asked; None stands for the first upstream.
-        self.merge = TrackMerge(self._ended)
+        self.merge = ObjectMerge(self._ended)
         # (group, subgroup) whose first upstream object has arrived.
         self._opened = set()
         # Alias the upstream gave this track. A publisher may reuse one
