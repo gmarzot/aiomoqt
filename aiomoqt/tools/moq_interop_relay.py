@@ -156,7 +156,7 @@ from aiomoqt.types import (
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
-from aiomoqt.merge import TrackMerge
+from aiomoqt.utils.merge import TrackMerge
 from aiomoqt.messages import FetchHeader, SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.data import (FETCH_FLAGS_END_TIMED_OUT, FetchObject,

@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from aiomoqt.merge import TrackMerge
+from aiomoqt.utils.merge import TrackMerge
 
 A, B = "a", "b"
 
