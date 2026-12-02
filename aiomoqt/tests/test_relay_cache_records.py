@@ -249,7 +249,7 @@ async def test_records_stay_bounded_when_no_object_fits(monkeypatch):
     monkeypatch.setattr(relay, "CACHE_BYTES", allowance)
     big = relay._RelayedTrack(((b"fit",), b"video"))
     ok = relay._RelayedTrack(((b"fit",), b"audio"))
-    big._multi = True
+    big.merge.multi = True
     groups = 2000
     try:
         for g in range(groups):
@@ -261,13 +261,14 @@ async def test_records_stay_bounded_when_no_object_fits(monkeypatch):
         await _settle()
         bound = 2 * relay.STATE_GROUPS
         assert big._objects_in == groups and len(big._cache) == 0
-        for name in ("_ended", "_heads", "_opened", "_subgroups"):
+        for name in ("_ended", "_heads", "_opened"):
             assert len(getattr(big, name)) <= bound, name
+        assert len(big.merge._subgroups) <= bound
         # Copies are dropped, within STATE_GROUPS of the newest and below.
         newest = groups - 1
         for g in (newest, newest - relay.STATE_GROUPS + 1, 0):
-            assert big._copy(object(), g, 0, 0, False), g
-        assert not big._copy(object(), groups, 0, 0, False)
+            assert not big.merge.take(object(), g, 0, 0), g
+        assert big.merge.take(object(), groups, 0, 0)
         # FETCH finds nothing cached; the newest group is lost.
         assert not big.cache_covers((0, 0))
         assert not big.cache_covers((newest, 0))

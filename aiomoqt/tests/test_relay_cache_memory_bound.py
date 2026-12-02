@@ -373,7 +373,8 @@ async def test_a_track_too_large_to_cache_keeps_bounded_records(
         audio = relay._tracks[(ns, b"audio")]
         assert len(video._cache) == 0
         bound = 2 * relay.STATE_GROUPS
-        for name in ("_ended", "_heads", "_opened", "_subgroups"):
+        for name in ("_ended", "_heads", "_opened"):
             assert len(getattr(video, name)) <= bound, name
+        assert len(video.merge._subgroups) <= bound
         assert len(audio._cache.groups()) > 1
         assert viewer._close_err is None
