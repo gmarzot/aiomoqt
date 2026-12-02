@@ -3862,6 +3862,27 @@ class _MOQTSessionMixin:
             return False
         return True
 
+    def set_congestion_control_algorithm(self, name: str,
+                                         options: str | None = None) -> bool:
+        """Switch this session's connection to congestion control `name`
+        (experimental).
+
+        Connection-wide; the new algorithm starts from each path's previous
+        window. False when the transport has no setter, the connection is
+        closed or its TX event ring is full (nothing applied). Raises
+        ValueError for an unknown name or bad options.
+        """
+        quic = getattr(self, '_quic', None)
+        target = super() if quic is self else quic
+        setter = getattr(target, 'set_congestion_control_algorithm', None)
+        if setter is None:
+            return False
+        try:
+            return setter(name, options) == 0
+        except ConnectionError as e:
+            transport_log.debug(f"congestion control not applied: {e}")
+            return False
+
     def set_default_stream_priority(self, priority: int) -> bool:
         """Priority that newly created streams start at.
 
