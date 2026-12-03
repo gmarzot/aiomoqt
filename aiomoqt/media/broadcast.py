@@ -663,7 +663,8 @@ class MediaSubscriber:
         # returns.
         self.tracks[name] = sub
         try:
-            if ts is not None and self.feeds is not None:
+            if (isinstance(sub, MsftsTrackSubscriber)
+                    and self.feeds is not None):
                 await self.feeds.attach(sub)
             else:
                 await sub.subscribe()
@@ -1008,8 +1009,9 @@ class MsftsFeeds:
             return
         logger.warning(f"MsftsFeeds: {f.key}: lost ({why})")
         f.sub = None
-        with contextlib.suppress(Exception):
-            f.session.unregister_stream_end_handler(sub.track_alias)
+        if f.session is not None:
+            with contextlib.suppress(Exception):
+                f.session.unregister_stream_end_handler(sub.track_alias)
         if why != "session closed":
             with contextlib.suppress(Exception):
                 sub.unsubscribe()
@@ -1111,6 +1113,8 @@ class MsftsFeeds:
         Holes in earlier groups are FETCHed to their group's end (None:
         not settled here)."""
         holes, out = self._holes, self.track
+        if out is None:
+            return None
         due = holes.get(k)
         if due is None:
             for h in [h for h in holes if h[0] < k[0]]:
@@ -1188,9 +1192,11 @@ class MsftsFeeds:
         if self.track is not None and self.track.ended:
             return False
         if self.mode == MERGE:
-            return any(g is not f and g.sub is not None
-                       and g.last_rx is not None and g.last_rx > f.last_rx
-                       for g in self.feeds.values())
+            last = f.last_rx
+            return last is not None and any(
+                g is not f and g.sub is not None
+                and g.last_rx is not None and g.last_rx > last
+                for g in self.feeds.values())
         return any(g is not f and g.session is not None
                    for g in self.feeds.values())
 

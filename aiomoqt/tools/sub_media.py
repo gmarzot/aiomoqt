@@ -91,7 +91,7 @@ import signal
 import sys
 import time
 import wave
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
@@ -526,7 +526,7 @@ class _TsLane:
         self._park_timer = None
         # --ha: the relays, and the counts at the last interval.
         self.feeds: Optional[MsftsFeeds] = None
-        self._ha_last: dict = {}
+        self._ha_last: Dict[Any, int] = {}
 
     def start(self, entry, track) -> None:
         args = self.args
@@ -656,17 +656,17 @@ class _TsLane:
                                   expired=t.repairs_expired)
         if self.feeds is not None:
             body['reconnects'] = self.feeds.rejoins
-            body['ha'] = self._ha(kind == 'interval')
+            body['ha'] = self._ha(self.feeds, kind == 'interval')
         return {"type": kind, "track": self.name, "t0": round(t0, 3),
                 "t1": round(t1, 3), **body}
 
-    def _ha(self, interval: bool) -> dict:
+    def _ha(self, feeds: MsftsFeeds, interval: bool) -> dict:
         """The --ha block: per relay its URL, whether its session is up,
         its role, Objects taken from it, copies dropped and its smoothed
         lag behind the first copy; failover switches and repair counts.
         Counts are the interval's in an interval row, else totals."""
-        feeds, t = self.feeds, self.track
-        counts = {'switches': feeds.switches,
+        t = self.track
+        counts: Dict[Any, int] = {'switches': feeds.switches,
                   'fetches': t.repairs if t else 0,
                   'repaired': t.repaired if t else 0,
                   'expired': t.repairs_expired if t else 0}
