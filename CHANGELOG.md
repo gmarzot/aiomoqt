@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media URL URL --ha merge|failover` takes one mpeg2ts track through several relays as one output: merge subscribes through every relay and keeps the first copy of each Object; failover subscribes through one, keeps the others standing by, and on losing it (session closed, GOAWAY, or no Object for a group's time) switches and FETCHes what it missed. A lost relay is re-dialed and rejoins. `--analyze` rows gain `ha` (per relay: url, up, role, objects, copies, lag_ms; switches; repair) and count rejoins in `reconnects`. `MsftsFeeds`, `MediaSubscriber(feeds=)`; `cli.add_optional_endpoints`.
 - With `--repair`, an mpeg2ts subscriber FETCHes the objects its order has waited `hold_s` for before skipping past them.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
 - aiomoqt-relay keeps its per-group records bounded on a track whose every object is too large for its cache share, as with a small `--cache-bytes` and long CMAF fragments that end in a bare FIN; they grew with every group.

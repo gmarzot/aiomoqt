@@ -23,7 +23,7 @@ from .msfts import (
 )
 from .tsplayout import TsPlayout
 from .broadcast import (
-    CatalogTrackPublisher, MediaPublisher, MediaSubscriber,
+    CatalogTrackPublisher, MediaPublisher, MediaSubscriber, MsftsFeeds,
 )
 
 __all__ = [
@@ -41,4 +41,5 @@ __all__ = [
     "MsftsError", "MsftsTrack", "MsftsTrackPublisher",
     "MsftsTrackSubscriber", "PacketOrder", "TsPackager", "TsPlayout",
     "CatalogTrackPublisher", "MediaPublisher", "MediaSubscriber",
+    "MsftsFeeds",
 ]

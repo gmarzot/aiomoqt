@@ -20,7 +20,9 @@ addressing
                        https://host[:port][/path]  WebTransport
                        host[:port]                 WebTransport
                      There is no -q: an address you dial already says
-                     how to reach it.
+                     how to reach it. Several on tools that dial several
+                     peers (add_endpoints, or add_optional_endpoints on
+                     one that may listen instead).
   -Q/--quic          on tools that LISTEN (no URL to imply it); abr_ingest
                      listens for its source and dials its outputs. Both
   -W/--wt            together = serve both on one port via per-connection
@@ -245,6 +247,16 @@ def add_endpoints(p):
                         'WebTransport; host[:port] = WebTransport. The '
                         'scheme selects the transport, per URL. Several '
                         'URLs: the same work to each.')
+
+
+def add_optional_endpoints(p):
+    """add_endpoints for tools that dial or listen: args.url is a list,
+    empty when listening (see check_url_vs_listener)."""
+    p.add_argument('url', metavar='URL', nargs='*', type=endpoint_url,
+                   help='Endpoint(s). moqt://host[:port][/path] = raw '
+                        'QUIC; https://host[:port][/path] = '
+                        'WebTransport; host[:port] = WebTransport. The '
+                        'scheme selects the transport, per URL.')
 
 
 def add_listener(p, port=4433):
