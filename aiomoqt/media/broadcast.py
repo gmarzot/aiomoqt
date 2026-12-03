@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 from ..messages import SubgroupHeader
 from ..track import PublishedTrack, SubscribedTrack, TrackState
@@ -49,6 +49,12 @@ _DEFAULT_PUBLISHER_PRIORITY = 128
 CATALOG_FETCH_HISTORY = 64 << 10
 
 
+class SharedGroup(NamedTuple):
+    """A catalog group opened on every publisher of a fan-out."""
+    group_id: int
+    payload: bytes
+
+
 class CatalogTrackPublisher(PublishedTrack):
     """Publishes the "catalog" track: the current independent catalog
     opens each group; queued deltas follow as Objects >= 1.
@@ -58,6 +64,11 @@ class CatalogTrackPublisher(PublishedTrack):
     when forwarding resumes, and is cancelled with its open stream reset
     when the subscription ends (§5.1.1); the next SUBSCRIBE starts a new
     one. Group IDs continue across subscriptions.
+
+    With `shared` set, a fan-out numbers the groups: it opens each one on
+    every publisher serving it (open_shared), so a group holds the same
+    object on every relay; the emitter asks it for a group where it would
+    open one itself.
     """
 
     # Queued when forwarding resumes: send the current catalog.
@@ -76,6 +87,8 @@ class CatalogTrackPublisher(PublishedTrack):
         # A relay holding later groups would read a restarted 0 as stale.
         self._next_group = 0
         self._emitter: Optional[asyncio.Task] = None
+        # The fan-out that opens this track's groups; see open_shared.
+        self.shared: Optional[Any] = None
 
     @property
     def next_group(self) -> int:
@@ -88,6 +101,13 @@ class CatalogTrackPublisher(PublishedTrack):
 
     def _serving(self) -> bool:
         return self._emitter is not None and not self._emitter.done()
+
+    def open_shared(self, group: SharedGroup) -> None:
+        """Open `group` as every publisher of the fan-out does; one not
+        serving, or at Forward State 0, only numbers on past it."""
+        self._next_group = max(self._next_group, group.group_id + 1)
+        if self._serving():
+            self._updates.put_nowait(group)
 
     def _fold(self, update: Catalog) -> None:
         """Make `update` part of the current catalog without sending it."""
@@ -181,7 +201,8 @@ class CatalogTrackPublisher(PublishedTrack):
         # Deltas may follow only in a group that has seen every update.
         can_append = False
 
-        async def _emit(payload: bytes, new_group: bool):
+        async def _emit(payload: bytes, new_group: bool,
+                        group_id: Optional[int] = None):
             nonlocal header, stream_id
             if new_group:
                 if stream_id is not None:
@@ -193,11 +214,12 @@ class CatalogTrackPublisher(PublishedTrack):
                 session.set_stream_priority(stream_id,
                                             self._stream_band(session))
                 self._stream_count += 1
+                gid = self._next_group if group_id is None else group_id
                 header = SubgroupHeader(
-                    track_alias=track_alias, group_id=self._next_group,
+                    track_alias=track_alias, group_id=gid,
                     subgroup_id=0, publisher_priority=self.priority,
                     prof=prof)
-                self._next_group += 1
+                self._next_group = max(self._next_group, gid + 1)
                 await session.stream_write_drain(stream_id,
                                                  header.serialize().data)
             buf = header.next_object(payload=payload)
@@ -207,9 +229,18 @@ class CatalogTrackPublisher(PublishedTrack):
 
         async def _emit_catalog():
             nonlocal can_append
+            if self.shared is not None:
+                self.shared.open_group()
+                return
             # A joining subscriber needs a complete catalog first (§11.2).
             await _emit(self.catalog.to_json().encode(), new_group=True)
             can_append = True
+
+        def _end_bare():
+            # A FIN, no object: another relay may hold one at the next ID.
+            nonlocal stream_id
+            session.stream_write(stream_id, b"", end_stream=True)
+            stream_id = None
 
         try:
             if sub.forward:
@@ -221,6 +252,13 @@ class CatalogTrackPublisher(PublishedTrack):
                 if update is self._RESUME:
                     if sub.forward:
                         await _emit_catalog()
+                    continue
+                if isinstance(update, SharedGroup):
+                    if sub.forward:
+                        await _emit(update.payload, new_group=True,
+                                    group_id=update.group_id)
+                    elif stream_id is not None:
+                        _end_bare()
                     continue
                 if not sub.forward:
                     # §5.1: no Objects at Forward State 0.
@@ -247,6 +285,8 @@ class CatalogTrackPublisher(PublishedTrack):
                 await self._end_track(session, track_alias, header, stream_id)
             except Exception as e:
                 logger.debug(f"Catalog: End of Track not sent: {e!r}")
+        elif stream_id is not None and self.shared is not None:
+            _end_bare()
         elif stream_id is not None:
             buf = header.end_group(object_id=header.next_object_id)
             session.stream_write(stream_id, buf.data, end_stream=True)
