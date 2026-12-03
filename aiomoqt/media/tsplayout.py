@@ -7,6 +7,8 @@ discontinuities; packets between them are placed at the rate of the
 last two PCRs, which is exact for a constant-rate mux. A packet that
 becomes available after it is due is late: dropped, or emitted at once.
 A gap of `break_ms` or more in the released media is an output break.
+A model late for RESYNC_MS with no packet on time re-buffers from the
+next object, as a player re-syncs (`rebuffers`).
 
 The model runs for the configured buffer and for each of BUFFERS_MS at
 once, so one run answers every buffer size. Times are monotonic ns; each
@@ -26,11 +28,14 @@ from .msfts import Psi
 TS_PACKET = 188
 BUFFERS_MS = (100, 200, 300, 500, 1000)
 BREAK_MS = 200
+RESYNC_MS = 10_000
 _NULL_PID = 0x1FFF
 _WRAP = (1 << 33) * 300
 # A PCR that goes back, or ahead by this much more than the time since
 # the last one arrived, is a discontinuity; a jump the arrival time
-# explains is lost media.
+# explains is lost media. Over objects known missing, a jump that keeps
+# the media within this much of the wall clock since the anchor is lost
+# media too (a catch-up burst shortens the arrival time).
 _JUMP_NS = 1_000_000_000
 # Histogram bin: 0.1 ms.
 _BIN_NS = 100_000
@@ -80,15 +85,19 @@ class _Hist:
 
 
 class _Model:
-    """The playout model at one buffer size: late packets and output
-    breaks, the latest released packet's due time in `last`."""
-    __slots__ = ('ns', 'late', 'breaks', 'break_ns', 'last', 'keep', 'log')
+    """The playout model at one buffer size: late packets, output breaks
+    and re-syncs, the latest released packet's due time in `last`."""
+    __slots__ = ('ns', 'late', 'breaks', 'break_ns', 'rebuffers', 'shift',
+                 'late_since', 'last', 'keep', 'log')
 
     def __init__(self, ms: int, keep: bool = False):
         self.ns = ms * 1_000_000
         self.late = 0
         self.breaks = 0
         self.break_ns = 0
+        self.rebuffers = 0
+        self.shift = 0
+        self.late_since: Optional[int] = None
         self.last: Optional[int] = None
         self.keep = keep
         self.log: List[Tuple[int, int]] = []
@@ -98,8 +107,19 @@ class _Model:
         """Release one object whose packets are due at due0 + buffer +
         taus; the late ones, a prefix, are counted and with `emit`
         released at `avail`. Returns how many were late."""
-        due0 += self.ns
+        due0 += self.ns + self.shift
         k = bisect.bisect_left(taus, avail - due0)
+        if k < len(taus):
+            self.late_since = None
+        elif self.late_since is None:
+            self.late_since = avail
+        elif avail - self.late_since >= RESYNC_MS * 1_000_000:
+            shift = avail + self.ns - taus[0] - due0
+            self.shift += shift
+            due0 += shift
+            self.rebuffers += 1
+            self.late_since = None
+            k = 0
         self.late += k
         if emit and k:
             self._out(avail, break_ns)
@@ -145,7 +165,7 @@ class _Window:
         self.lost = 0
         self.groups = 0
         self.groups_missing = 0
-        self.base = {ms: (0, 0, 0) for ms in buffers}
+        self.base = {ms: (0, 0, 0, 0) for ms in buffers}
         self.dups0 = 0
         self.switches0 = 0
         self.breaks: List[Tuple[int, int]] = []
@@ -393,8 +413,10 @@ class TsPlayout:
             self._offset += _WRAP
             adj += _WRAP
         repcr, self._repcr = self._repcr, False
-        if (disc or repcr or adj < prev
-                or _ns(adj - prev) > avail - prev_avail + _JUMP_NS):
+        ahead = _ns(adj - prev) > avail - prev_avail + _JUMP_NS
+        if ahead and self._lost:
+            ahead = _ns(adj) > avail - (self._anchor or 0) + _JUMP_NS
+        if disc or repcr or adj < prev or ahead:
             w.discontinuities += 1
             expect = prev + int((idx - at) * (self._rate or 0))
             self._offset += expect - adj
@@ -416,9 +438,9 @@ class TsPlayout:
     def _log(self, raw: int, avail: int, tau: int) -> None:
         if self.arrival_log is None:
             return
-        release = (None if self.buffer_ms is None else
-                   (self._anchor or 0) + self.buffer_ms * 1_000_000 + tau
-                   + self._off)
+        m = self.model
+        release = (None if m is None else
+                   (self._anchor or 0) + m.ns + m.shift + tau + self._off)
         self.arrival_log.write(json.dumps(
             {"pcr": raw, "arrival_ns": avail + self._off,
              "release_ns": release}, separators=(',', ':')) + '\n')
@@ -439,7 +461,7 @@ class TsPlayout:
         breaks = len(m.log)
         k = m.take(avail, due0, taus, self.emit_late, self.break_ns)
         w.breaks.extend((at + self._off, d) for at, d in m.log[breaks:])
-        depth = due0 + m.ns + taus[-1] - avail
+        depth = due0 + m.ns + m.shift + taus[-1] - avail
         lo, hi = w.depth_min, w.depth_max
         w.depth_min = depth if lo is None else min(lo, depth)
         w.depth_max = depth if hi is None else max(hi, depth)
@@ -450,7 +472,7 @@ class TsPlayout:
         if not self.release:
             return
         q = self.queue
-        due0 += m.ns
+        due0 += m.ns + m.shift
         for j, tau in enumerate(taus):
             if j < k:
                 if not self.emit_late:
@@ -519,19 +541,21 @@ class TsPlayout:
     def totals(self) -> Dict[str, Any]:
         """The run up to the last interval."""
         t = self.total
-        t.base = {ms: (0, 0, 0) for ms in self.buffers}
-        t.base[None] = (0, 0, 0)
+        t.base = {ms: (0, 0, 0, 0) for ms in self.buffers}
+        t.base[None] = (0, 0, 0, 0)
         return self._report(t)
 
-    def _counts(self, ms) -> Tuple[int, int, int]:
+    def _counts(self, ms) -> Tuple[int, int, int, int]:
         m = self.model if ms is None else self.models[ms]
-        return (0, 0, 0) if m is None else (m.late, m.breaks, m.break_ns)
+        return ((0, 0, 0, 0) if m is None
+                else (m.late, m.breaks, m.break_ns, m.rebuffers))
 
     def _delta(self, w: _Window, ms) -> Dict[str, Any]:
-        late, breaks, bns = self._counts(ms)
-        b = w.base.get(ms, (0, 0, 0))
+        late, breaks, bns, rebuffers = self._counts(ms)
+        b = w.base.get(ms, (0, 0, 0, 0))
         return {"late": late - b[0], "breaks": breaks - b[1],
-                "break_ms": round((bns - b[2]) / 1e6, 1)}
+                "break_ms": round((bns - b[2]) / 1e6, 1),
+                "rebuffers": rebuffers - b[3]}
 
     def _report(self, w: _Window) -> Dict[str, Any]:
         delay = w.delay.summary(0, 50, 99, 99.9, 100)

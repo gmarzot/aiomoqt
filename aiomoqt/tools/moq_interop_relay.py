@@ -71,8 +71,9 @@ Routing model (cross-session, single relay instance):
     of it (§2.4 Namespace Prefix Matching), subscribe each upstream once
     per Full Track Name, answer SUBSCRIBE_OK on the first to accept and
     fan the objects out to every downstream subscriber of that track. A
-    Location's first copy is forwarded and later ones are dropped. When
-    the serving publisher ends, another takes over. With no match, send
+    Location's first copy is forwarded and later ones are dropped; a
+    publisher joining partway into a subgroup serves from its next one.
+    When the serving publisher ends, another takes over. With no match, send
     REQUEST_ERROR with DOES_NOT_EXIST (0x10) so a conformance suite sees
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
@@ -155,6 +156,7 @@ from aiomoqt.types import (
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
+from aiomoqt.utils.object_merge import ObjectMerge
 from aiomoqt.messages import FetchHeader, SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.data import (FETCH_FLAGS_END_TIMED_OUT, FetchObject,
@@ -670,7 +672,7 @@ class _Downstream:
                  "joined_at", "replaying", "location_filter", "group_order",
                  "fills", "range_params", "filters", "lane", "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
-                 "bytes_sent", "largest_sent", "priority")
+                 "bytes_sent", "largest_sent", "priority", "reply_start")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -684,6 +686,9 @@ class _Downstream:
         # Filter window (§5.1.2): (start Location, End Group or None[,
         # last Object of the End Group]).
         self.window = window
+        # Start implied by the Largest its SUBSCRIBE_OK reported, when that
+        # differs from the window's.
+        self.reply_start = None
         # Joining Location (§5.1): Largest when Forward State became 1.
         self.joined_at = None
         # Waiting for the cache replay queued for it; live objects skip it
@@ -760,6 +765,12 @@ class _Downstream:
     def start(self):
         """Start Location; {0, 0} when unfiltered (d18 §5.1.2)."""
         return self.window[0]
+
+    @property
+    def owed_from(self):
+        """Where its groups must be whole or reset (§11.3.2): the start
+        its reply implied, else the window's."""
+        return self.window[0] if self.reply_start is None else self.reply_start
 
 
 # Records per cache block; a block also seals at CACHE_BLOCK_BYTES of
@@ -1556,7 +1567,7 @@ class _RelayDelivery:
             track._objects_out += 1
         rest = track._forward_one(self.session, d.alias, gid, sgid, oid,
                                   payload, exts, prio, status, shape, encoded,
-                                  start=d.start, lost=d.lost, lane=self.lane,
+                                  start=d.owed_from, lost=d.lost, lane=self.lane,
                                   end=None if end is None else (end[5], end[9]))
         return True if rest is None else rest
 
@@ -1581,7 +1592,7 @@ class _RelayDelivery:
             return None
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               nowait=True) is _NOT_SENT:
             return None
         if oid is not None:
@@ -1601,7 +1612,7 @@ class _RelayDelivery:
         track, d, session = self.track, self.d, self.session
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               end=(end[5], end[9]),
                               nowait=True) is _NOT_SENT:
             return False
@@ -1965,29 +1976,8 @@ class _RelayedTrack:
         # The standby now serving as primary; None while the first
         # upstream does.
         self.feed = None
-        # A standby has been asked: objects are deduplicated by Location.
-        self._multi = False
         # Sessions a standby SUBSCRIBE is outstanding on.
         self._joining: set = set()
-        # (group, subgroup) -> [largest Object ID taken, feeds carrying
-        # it]; None stands for the first upstream.
-        self._subgroups: dict = {}
-        # (group, subgroup) reset downstream.
-        self._reset = set()
-        # (group, object) of datagrams taken; with one publisher, only the
-        # newest two groups', for a standby joining later.
-        self._dgrams = set()
-        self._dgram_gid = -1
-        # Groups below this are pruned: another copy of them is dropped.
-        self._floor = 0
-        # Copies dropped as already taken from another publisher.
-        self._copies = 0
-        # With several publishers, group -> Object 0's payload size.
-        self._head_sizes: dict = {}
-        # Copies of an Object 0 differing in size from the one taken; id()
-        # of each feed already logged for one.
-        self._changed = 0
-        self._changed_from: set = set()
         # Location of the End of Track taken: nothing past it is forwarded
         # and no standby takes over.
         self._end_at = None
@@ -2084,6 +2074,9 @@ class _RelayedTrack:
         # (group, subgroup) whose upstream stream ended cleanly; a replay
         # FINs them on the subscriber it serves.
         self._ended = _GroupKeys()
+        # Objects from every publisher, deduplicated by Location once a
+        # standby is asked; None stands for the first upstream.
+        self.merge = ObjectMerge(self._ended)
         # (group, subgroup) whose first upstream object has arrived.
         self._opened = set()
         # Alias the upstream gave this track. A publisher may reuse one
@@ -2180,7 +2173,7 @@ class _RelayedTrack:
 
     def add_standby(self, feed) -> None:
         self.standby.append(feed)
-        self._multi = True
+        self.merge.add(feed)
         feed.session.register_stream_end_handler(
             feed.sub.track_alias,
             lambda g, sg, clean=True, reset_code=0, f=feed:
@@ -2197,13 +2190,7 @@ class _RelayedTrack:
     def _uncarry(self, feed) -> None:
         """`feed` has gone: reset downstream each open subgroup no other
         publisher carries."""
-        for k, st in list(self._subgroups.items()):
-            if feed not in st[1]:
-                continue
-            st[1].discard(feed)
-            if st[1] or k in self._ended or k in self._reset:
-                continue
-            self._reset.add(k)
+        for k in self.merge.drop(feed):
             self.queue.put_nowait((k[0], k[1], None, None, None, None,
                                    "RESET", StreamResetCode.CANCELLED))
         self._ensure_drain()
@@ -2259,8 +2246,7 @@ class _RelayedTrack:
         self._uncarry(old)
         logger.info(f"relay: upstream {key} failed over to another "
                     f"publisher, alias={alias}, "
-                    f"{len(self.standby)} standby, {self._copies} copies "
-                    f"dropped, {self._changed} differing")
+                    f"{len(self.standby)} standby{_copies_note(self)}")
         return True
 
     def close(self) -> None:
@@ -2606,35 +2592,19 @@ class _RelayedTrack:
             self.close()
             return
         k = (group_id, subgroup_id or 0)
-        if self._mirrors_end(k, clean, feed):
+        if self.merge.end(feed, k[0], k[1], clean, self._carried):
             self.queue.put_nowait(
                 (group_id, subgroup_id or 0, None, None, None, None,
                  "END" if clean else "RESET", reset_code))
             if clean:
                 self._ended.add(k)
                 self._end_due(k, 1)
-            elif self._multi:
-                self._reset.add(k)
         self._ensure_drain()
         if feed is self.feed:
             self._upstream_ended += 1
             self._check_pending_done()
         elif feed is not None:
             feed.ended += 1
-
-    def _mirrors_end(self, k, clean, feed) -> bool:
-        """One publisher's stream of subgroup `k` ended: the first FIN
-        ends it downstream; a reset does only once no other publisher
-        carries it."""
-        st = self._subgroups.get(k)
-        if st is not None:
-            st[1].discard(feed)
-        if not self._multi:
-            return True
-        if k in self._ended or k in self._reset:
-            return False
-        return clean or not any(self._carried(c)
-                                for c in (st[1] if st else ()))
 
     def _canonical_reset(self, wire, feed=None) -> StreamResetCode:
         """An upstream reset code by meaning, so each subscriber gets it
@@ -2653,48 +2623,15 @@ class _RelayedTrack:
                                      or tuple(location) > self.largest):
             self.largest = tuple(location)
 
-    def _copy(self, feed, gid, sgid, oid, dgram) -> bool:
-        """§7.3: True for an object already taken from another publisher,
-        or one of a subgroup already ended; else it is recorded."""
-        if dgram:
-            # Below the record, which one publisher keeps for two groups,
-            # a copy cannot be told apart: dropped.
-            if self._multi and gid < max(self._floor, self._dgram_gid - 1):
-                return True
-            if (gid, oid) in self._dgrams:
-                return self._multi
-            self._dgrams.add((gid, oid))
-            if not self._multi and gid > self._dgram_gid:
-                self._dgram_gid = gid
-                self._dgrams = {k for k in self._dgrams if k[0] >= gid - 1}
-            return False
-        k = (gid, sgid)
-        if self._multi and (gid < self._floor or k in self._ended
-                            or k in self._reset):
-            return True
-        st = self._subgroups.get(k)
-        if st is None:
-            self._subgroups[k] = [oid, {feed}]
-            return False
-        st[1].add(feed)
-        if self._multi and oid <= st[0]:
-            return True
-        st[0] = oid
-        return False
-
-    def _check_copy(self, feed, gid, msg) -> None:
+    def _copy_of_head(self, feed, gid, msg) -> None:
         """§2.1: a copy of Object 0 differing in size from the one taken is
         counted and logged once per feed. The first copy stays."""
-        size = self._head_sizes.get(gid)
-        if size is None or size == len(msg.payload):
-            return
-        self._changed += 1
-        if id(feed) not in self._changed_from:
-            self._changed_from.add(id(feed))
+        size = len(msg.payload)
+        if self.merge.head(feed, gid, size, time.monotonic(), False):
             logger.warning(f"relay: {self.key}: a publisher's copy of object "
                            f"{gid}.0 differs from the one taken "
-                           f"({len(msg.payload)} vs {size} bytes); keeping "
-                           f"the first")
+                           f"({size} vs {self.merge.heads[gid][0]} bytes); "
+                           f"keeping the first")
 
     def on_object(self, msg, size, ts, group_id, subgroup_id, feed=None):
         """Upstream delivery callback (sync) — hand off to the drain."""
@@ -2705,10 +2642,11 @@ class _RelayedTrack:
         dgram = isinstance(msg, ObjectDatagram)
         if self._end_at is not None and (gid, msg.object_id) > self._end_at:
             return
-        if self._copy(feed, gid, subgroup_id or 0, msg.object_id, dgram):
-            self._copies += 1
-            if msg.object_id == 0:
-                self._check_copy(feed, gid, msg)
+        if not (self.merge.take_datagram(feed, gid, msg.object_id) if dgram
+                else self.merge.take(feed, gid, subgroup_id or 0,
+                                     msg.object_id)):
+            if msg.object_id == 0 and self.merge.multi:
+                self._copy_of_head(feed, gid, msg)
             return
         if getattr(msg, "status", None) == ObjectStatus.END_OF_TRACK:
             self._end_at = (gid, msg.object_id)
@@ -2720,8 +2658,9 @@ class _RelayedTrack:
             self._last_gid = gid
         if msg.object_id == 0:
             self._heads.add((gid, 0))
-            if self._multi:
-                self._head_sizes[gid] = len(payload)
+            if self.merge.multi:
+                self.merge.head(feed, gid, len(payload), time.monotonic(),
+                                True)
         if self._gaps and self._gaps[-1][1] is None and not self.paused:
             self._gaps[-1][1] = (gid, msg.object_id)
         if self._resync:
@@ -3079,17 +3018,12 @@ class _RelayedTrack:
             # twice that.
             self._state_to = newest + STATE_GROUPS
             low = self._state_floor = max(first, newest - STATE_GROUPS + 1)
-            self._subgroups = {k: v for k, v in self._subgroups.items()
-                               if k[0] >= low}
-            self._reset = {k for k in self._reset if k[0] >= low}
-            self._dgrams = {k for k in self._dgrams if k[0] >= low}
-            self._head_sizes = {g: n for g, n in self._head_sizes.items()
-                                if g >= low}
+            self.merge.prune(low)
             self._opened = {k for k in self._opened if k[0] >= low}
             self._backfilled = {k for k in self._backfilled if k[0] >= low}
             self._stopped = {k for k in self._stopped if k[1] >= low}
         # Copies below the swept state cannot be told apart: dropped.
-        self._floor = max(first, self._state_floor)
+        self.merge.floor = max(first, self._state_floor)
         if first < self._pruned_to:
             return
         # Replays of cached groups need these. Swept once the floor has
@@ -4265,13 +4199,14 @@ async def _subscribe_standby(track, pub) -> None:
             m, n, ts, g, sg, feed=f),
         on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
     # Its objects may land before the SUBSCRIBE_OK is handled here.
-    track._multi = True
+    track.merge.add(feed)
     track._joining.add(id(pub))
     try:
         await feed.sub.subscribe(timeout=10.0,
                                  forward=0 if track.paused else 1)
     except Exception as e:
         logger.info(f"relay: standby subscribe {key} failed: {e}")
+        track._uncarry(feed)
         return
     finally:
         track._joining.discard(id(pub))
@@ -4281,6 +4216,7 @@ async def _subscribe_standby(track, pub) -> None:
     if (track._closed or track.finished or not _session_live(pub)
             or _mandatory(pub, feed.props)):
         feed.release(cancel=True)
+        track._uncarry(feed)
         return
     track.add_standby(feed)
     logger.info(f"relay: standby upstream established ns={ns} "
@@ -4338,10 +4274,39 @@ async def _await_joined(session, request_id):
 
 
 def _copies_note(track) -> str:
-    """Copy counts for a PUBLISH_DONE line, with several publishers."""
-    if not track._multi:
+    """Copy counts for a PUBLISH_DONE line, with several publishers: in
+    total, then objects taken, copies dropped and lag (ms) per feed."""
+    m = track.merge
+    if not m.multi:
         return ""
-    return f", copies dropped={track._copies} differing={track._changed}"
+    feeds = " ".join(f"{s.won}/{s.copies}/"
+                     f"{'-' if s.lag_s is None else round(s.lag_s * 1000)}"
+                     for s in m.feeds.values())
+    return (f", copies dropped={m.copies} differing={m.changed}, "
+            f"feeds won/copies/lag ms=[{feeds}]")
+
+
+def _feed_rows(track) -> list:
+    """status.json: per publisher of a track that has several, the
+    objects taken from it, its copies dropped and its lag behind the
+    first copy."""
+    m = track.merge
+    if not m.multi:
+        return []
+    rows = []
+    for feed, s in list(m.feeds.items()):
+        session = (_upstream_session(track) if feed is None
+                   else feed.session)
+        info = _sessions.get(id(session)) if session is not None else None
+        rows.append({
+            "session": info["id"] if info else None,
+            "addr": (relay_status.display_addr(_addr_of(session))
+                     if session is not None else None),
+            "serving": feed is track.feed,
+            "won": s.won, "copies": s.copies,
+            "lag_ms": (None if s.lag_s is None
+                       else round(s.lag_s * 1000, 2))})
+    return rows
 
 
 def _upstream_done(track, key, done, feed=None) -> None:
@@ -4554,7 +4519,7 @@ def _add_publisher(track, session, msg, props) -> None:
     feed.props = props
     forward = not track.paused
     # Before the handler: it replays objects that arrived ahead of it.
-    track._multi = True
+    track.merge.add(feed)
     session._track_aliases[msg.track_alias] = msg.request_id
     session.register_object_handler(msg.track_alias, feed.handler)
     feed.bound = True
@@ -4973,6 +4938,12 @@ def _attach_subscriber(session, msg, track, largest) -> bool:
     d = track.add_downstream(session, ok.track_alias, msg.request_id,
                              forward=forward, window=window, replay=replay,
                              priority=getattr(msg, "priority", None))
+    # A relative filter resolved before the relay knew a Largest still
+    # owes only what follows the Largest the reply reports.
+    told = _subscription_window(
+        msg, _window_largest(msg, track.largest, track))[0]
+    if told > window[0]:
+        d.reply_start = told
     d.location_filter = getattr(msg, "location_filter", None)
     d.group_order = getattr(msg, "group_order", None)
     d.set_filters(merge_range_filters({}, msg.parameters or {}),
@@ -5193,6 +5164,7 @@ def _apply_update(session, msg, found) -> None:
     window = _reply_window(session, msg, track.largest)
     if window is not None:
         d.window = window
+        d.reply_start = None
     lf = (msg.parameters or {}).get(ParamType.SUBSCRIPTION_FILTER)
     if isinstance(lf, LocationFilter):
         d.location_filter = lf
@@ -6846,6 +6818,7 @@ class _Status:
                 "cache_bytes": t._cache_bytes,
                 "state": _track_state(t, t._bytes_in > p_in),
                 "active": t.active,
+                "feeds": _feed_rows(t),
                 "origin": (f"{_transport(owner)} d{_draft(owner)}"
                            if owner is not None else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(owner))
@@ -7330,7 +7303,7 @@ def _subscribe_fabric(key, source):
     ns, name = key
     track = _RelayedTrack(key)
     track.attaching = True
-    track._multi = True
+    track.merge.multi = True
     pull = source.subscribe(ns, name)
     track.upstream = pull
     track.upstream_alias = pull.track_alias

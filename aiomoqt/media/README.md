@@ -53,8 +53,10 @@ Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -
   CMAF chunk byte for byte.
 - **mpeg2ts** (draft-gregoire-moq-msfts-02, MSFTS), `--ts ... --msfts`: the TS packets
   themselves, unmodified, as one track named from the PAT (`program-<number>`, or `mux` for a
-  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent as they
-  arrive or 5 ms after an object's first packet. Groups start at the first program's random
+  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent once full
+  or 5 ms after an object's first packet; above 7, plus N packets' time at the measured mux rate
+  and the longest recent gap between arrivals, so a steady or frame-paced feed fills objects of
+  moq2ts's 348 packets. Groups start at the first program's random
   access points, led by the PSI right before them; the PAT and PMT ride the catalog
   `initDataList`. The catalog matches moq2ts `--unmodified`, with an MSF media timeline track,
   `<name>.timeline`: a record per group at its first packet's arrival on the wall clock, 300 s
@@ -203,7 +205,8 @@ ffmpeg -fflags nobuffer -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -map 0:a 
 python -m aiomoqt.tools.pub_media $RELAY -N vod --input https://cdn.example/master.m3u8 -t 3600
 python -m aiomoqt.tools.pub_media $RELAY -N abr --input https://cdn.example/live.mpd --rendition all -t 0
 
-# One broadcast on two relays, redialing either if it drops
+# One broadcast on two relays, the same group and object IDs on both (the catalog's too),
+# redialing either if it drops
 python -m aiomoqt.tools.pub_media moqt://relay-a:4433 moqt://relay-b:4433 -N demo/live --mp4 clip.mp4 --loop --reconnect -t 0
 
 # An ABR ladder: renditions of one source, one altGroup, the same group and object IDs
