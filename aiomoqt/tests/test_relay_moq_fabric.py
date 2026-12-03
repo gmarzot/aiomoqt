@@ -214,7 +214,7 @@ async def test_moq_fabric_tracks_reach_moqt_subscribers(draft, use_quic):
             for n in NAMES:
                 _complete(viewer.got[n])
                 track = relay._tracks[(NS_T, n.encode())]
-                assert relay._fabric_fed(track) and track._multi
+                assert relay._fabric_fed(track) and track.merge.multi
             assert relay._fabric_fed(relay._tracks[(NS_T, b"video")])
 
 

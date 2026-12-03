@@ -637,6 +637,83 @@ async def test_publisher_shares_one_track_across_sessions():
 
 
 
+def _catalog_objects(session) -> dict:
+    """(group, object) -> (status, payload) of every catalog stream the
+    recording session was written."""
+    from aiomoqt.messages.data import ObjectHeader, SubgroupHeader
+    from aiomoqt.utils.buffer import Buffer
+    prof = session._profile
+    streams: dict = {}
+    for w in session.writes:
+        if w[0] == 'w':
+            streams.setdefault(w[1], bytearray()).extend(w[2])
+    out = {}
+    for raw in streams.values():
+        buf = Buffer(data=bytes(raw), vi64=prof.vi64)
+        hdr = SubgroupHeader.deserialize(buf, type_val=buf.pull_vint(),
+                                         prof=prof)
+        obj = ObjectHeader(object_id=0)
+        while buf.tell() < buf.capacity:
+            obj.deserialize_into(buf, buf.capacity, hdr.extensions_present,
+                                 hdr._last_object_id, hdr._vi64, 1 << 20)
+            hdr._last_object_id = obj.object_id
+            out[(hdr.group_id, obj.object_id)] = (int(obj.status),
+                                                  bytes(obj.payload))
+    return out
+
+
+@pytest.mark.asyncio
+async def test_catalog_groups_hold_the_same_object_on_every_relay():
+    from aiomoqt.fanout import _FanoutCatalog
+    from aiomoqt.media import CatalogTrackPublisher
+    from aiomoqt.tests.test_broadcast import _recording_session, _settle
+    from aiomoqt.types import ObjectStatus
+    cat = Catalog(generatedAt=0, tracks=[])
+    sa, sb, sc = (_recording_session() for _ in range(3))
+    for s in (sa, sb, sc):
+        s._unbind_request = lambda rid: None
+    a = CatalogTrackPublisher(sa, _NS, cat)
+    b = CatalogTrackPublisher(sb, _NS, cat)
+    fan = _FanoutCatalog([a, b])
+
+    async def refresh(at):
+        fan.catalog.generatedAt = at
+        await fan.publish_catalog(fan.catalog)
+        await _settle()
+
+    await a.generate(sa, 5)                    # 0: relay A subscribes
+    await _settle()
+    await b.generate(sb, 7)                    # 1: and relay B
+    await _settle()
+    await refresh(2)                           # 2
+    sub_b = b._sub_for(sb)
+    b._set_forward(sub_b, 0)
+    await refresh(3)                           # 3: B paused
+    b._set_forward(sub_b, 1)                   # 4: B resumes
+    await _settle()
+    fan.drop_session(sb)                       # B's session is lost
+    await _settle()
+    c = CatalogTrackPublisher(sc, _NS, fan.catalog)
+    fan.add(c)
+    await c.generate(sc, 9)                    # 5: B again, a new session
+    await _settle()
+    await refresh(6)                           # 6
+    await fan.finish()
+    await _settle()
+
+    oa, ob, oc = (_catalog_objects(s) for s in (sa, sb, sc))
+    data = {k for k, (st, _) in oa.items() if st == ObjectStatus.NORMAL}
+    assert sorted(data) == [(g, 0) for g in range(7)]
+    assert {k for k in ob if k[1] == 0} == {(1, 0), (2, 0), (4, 0)}
+    assert {k for k in oc if k[1] == 0} == {(5, 0), (6, 0)}
+    for other in (ob, oc):
+        for key in other.keys() & oa.keys():
+            assert other[key] == oa[key], key
+    assert oa[(6, 1)] == oc[(6, 1)] == (int(ObjectStatus.END_OF_TRACK), b'')
+    assert (2, 1) not in ob      # ended without an object while paused
+    assert b'"generatedAt":3' in oa[(4, 0)][1].replace(b' ', b'')
+
+
 @pytest.mark.asyncio
 async def test_objects_are_timed_only_while_a_lane_has_a_timeout():
     s = _Session()
