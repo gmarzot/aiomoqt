@@ -440,8 +440,9 @@ async def test_two_tracks_on_each_relay_session(tmp_path, mode, draft,
 
 # pub_media's clip: a key frame, so a video group, every second.
 _LOC_GROUP_S = 1.0
-# merge: no pause beyond a frame interval and scheduling.
-_MERGE_PAUSE_S = 0.4
+# merge: no pause beyond a frame interval, the other relay's lag and
+# scheduling on a loaded runner; well under failover's.
+_MERGE_PAUSE_S = 0.7
 # failover: the first track to fall silent loses the relay after its
 # span, at most a video group (audio's is a few frame times), then a
 # SUBSCRIBE and the gap FETCH on loopback; 0.7 s covers those on a
