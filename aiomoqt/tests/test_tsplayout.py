@@ -43,9 +43,9 @@ def objects(pkts, size=7):
     return [b''.join(pkts[i:i + size]) for i in range(0, len(pkts), size)]
 
 
-def feed(p, objs, avail_ms, skip=()):
-    """Object k available at BASE + avail_ms(k) ms."""
-    for k, o in enumerate(objs):
+def feed(p, objs, avail_ms, skip=(), start=0):
+    """Object k (from `start`) available at BASE + avail_ms(k) ms."""
+    for k, o in enumerate(objs, start):
         if k in skip:
             continue
         p.push(o, BASE + int(avail_ms(k) * MS), 0, k)
@@ -121,8 +121,8 @@ def test_one_run_answers_every_buffer():
         feed(alone, objs, lambda k: _on_time(k) + jitter[k],
              skip=range(200, 230))
         play = alone.summary()['playout']
-        assert got[str(ms)] == {k: play[k] for k in ('late', 'breaks',
-                                                    'break_ms')}, ms
+        assert got[str(ms)] == {k: play[k] for k in (
+            'late', 'breaks', 'break_ms', 'rebuffers')}, ms
     assert got['100']['late'] > got['1000']['late']
 
 
@@ -151,6 +151,47 @@ def test_pcr_discontinuity_is_rebased(jump):
     assert s['pcr']['discontinuities'] == 1
     assert s['playout']['late'] == 0 and s['playout']['breaks'] == 0
     assert s['buffers']['100']['breaks'] == 0
+
+
+def _held_then_lost(k):
+    # Objects 300-400 arrive in a burst at 4 s, 1.2 s behind; 401-614
+    # (1.5 s of media) never arrive; 615 on are on time again.
+    return 4000 if 300 <= k <= 400 else _on_time(k)
+
+
+def test_missing_media_after_a_catch_up_burst_is_lost_not_rebased():
+    p = TsPlayout(300)
+    objs = objects(cbr(7000))
+    feed(p, objs[:615], _held_then_lost, skip=range(401, 615))
+    stall = p.interval()
+    assert stall['buffers']['1000']['late'] > 0
+    feed(p, objs[615:], _on_time, start=615)
+    after = p.interval()
+    assert after['pcr']['discontinuities'] == 0
+    assert {b: c['late'] for b, c in after['buffers'].items()} == {
+        str(b): 0 for b in BUFFERS_MS}
+    assert after['playout']['late'] == 0
+
+
+def _late_from_300(k):
+    # From object 300 on, every object arrives 1.5 s behind.
+    return _on_time(k) + 1500 if k >= 300 else _on_time(k)
+
+
+def test_lateness_without_end_rebuffers_each_buffer_once():
+    p = TsPlayout(300)
+    objs = objects(cbr(15_000))
+    late = _late_from_300
+    feed(p, objs[:2000], late)
+    first = p.interval()
+    assert {b: c['rebuffers'] for b, c in first['buffers'].items()} == {
+        str(b): 1 for b in BUFFERS_MS}
+    assert first['playout']['rebuffers'] == 1
+    assert all(c['breaks'] >= 1 for c in first['buffers'].values())
+    feed(p, objs[2000:], late, start=2000)
+    rest = p.interval()
+    assert {b: (c['late'], c['rebuffers']) for b, c in rest['buffers'].items()} == {
+        str(b): (0, 0) for b in BUFFERS_MS}
 
 
 def test_pcr_wrap_is_not_a_discontinuity():
