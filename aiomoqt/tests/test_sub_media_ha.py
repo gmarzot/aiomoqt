@@ -1,6 +1,7 @@
-"""sub_media --ha: one MSFTS track through two relays, merged or failed
-over, with a relay killed, restarted and rejoined mid-run; MsftsFeeds'
-hole filling without I/O."""
+"""sub_media --ha: one MSFTS track, or LOC video and audio from
+pub_media, through two relays, merged or failed over, with a relay
+killed, restarted and rejoined mid-run; MsftsFeeds' hole filling without
+I/O."""
 import asyncio
 import contextlib
 import json
@@ -14,8 +15,9 @@ import pytest
 from aiomoqt.client import MOQTClient
 from aiomoqt.media import Catalog
 from aiomoqt.media.broadcast import (
-    FAILOVER, MERGE, MediaPublisher, MsftsFeeds,
+    FAILOVER, MERGE, MediaFeeds, MediaPublisher, MsftsFeeds,
 )
+from aiomoqt.media.loc import LocTrackPublisher
 from aiomoqt.media.msfts import (
     MODE_UNMODIFIED_PROGRAM, MsftsTrackSubscriber, TS_PACKET, TsPackager,
     catalog_track,
@@ -24,7 +26,8 @@ from aiomoqt.track import PublishedTrack
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 from aiomoqt.tests.test_msfts import VIDEO_PID, gop_stream
-from aiomoqt.tools import sub_media
+from aiomoqt.tests.test_pub_media_mtt import h264_aac  # noqa: F401
+from aiomoqt.tools import pub_media, sub_media
 
 GROUP_S = 0.25
 _SCHEMA = os.path.join(os.path.dirname(__file__), 'vectors',
@@ -130,8 +133,10 @@ class _Publisher:
 class _Relays:
     """aiomoqt-relay processes, one per port, killed and restarted."""
 
-    def __init__(self, tmp_path, draft, n=2):
+    def __init__(self, tmp_path, draft, n=2, idle_timeout=None):
         self.tmp, self.draft = tmp_path, draft
+        self.idle = ([] if idle_timeout is None
+                     else ['--idle-timeout', idle_timeout])
         self.ports = [free_udp_port() for _ in range(n)]
         self.procs = [None] * n
         self.starts = 0
@@ -142,7 +147,7 @@ class _Relays:
         self.procs[i] = spawn(
             'moq_interop_relay', '--bind', '127.0.0.1', '--port',
             self.ports[i], '--dual', '--cert', CERT, '--key', KEY,
-            '--draft', self.draft, log=log)
+            '--draft', self.draft, *self.idle, log=log)
         wait_for(log, 'Listening on', self.procs[i])
 
     def kill(self, i):
@@ -428,6 +433,150 @@ async def test_two_tracks_on_each_relay_session(tmp_path, mode, draft,
         assert f.stats(urls[1])['objects'] > 0, n
         if mode == FAILOVER:
             assert f.switches == 1 and f.active == urls[1], n
+
+
+# -- LOC video and audio from pub_media through two relays --------------------
+
+# pub_media's clip: a key frame, so a video group, every second.
+_LOC_GROUP_S = 1.0
+# merge: no pause beyond a frame interval and scheduling.
+_MERGE_PAUSE_S = 0.4
+# failover: the first track to fall silent loses the relay after its
+# span, at most a video group (audio's is a few frame times), then a
+# SUBSCRIBE and the gap FETCH on loopback; 0.7 s covers those on a
+# loaded runner.
+_FAILOVER_PAUSE_S = _LOC_GROUP_S + 0.7
+
+
+class _Produced:
+    """(track, group, object) of every object pub_media produced."""
+
+    def __init__(self, monkeypatch):
+        self.objects = set()
+        prepare = LocTrackPublisher._prepare
+
+        def spy(track, frame, group_id, obj_id):
+            out = prepare(track, frame, group_id, obj_id)
+            if out is not None:
+                self.objects.add((track.trackname, group_id, obj_id))
+            return out
+        monkeypatch.setattr(LocTrackPublisher, '_prepare', spy)
+
+
+def _frames(path):
+    with open(path) as fh:
+        return [json.loads(ln) for ln in fh if ln.strip()]
+
+
+def _each_once(frames, produced):
+    """Every object produced between a track's first and last frame
+    received arrived, and arrived once."""
+    got = [(f['track'], f['group'], f['object']) for f in frames]
+    assert len(got) == len(set(got)), 'an object delivered twice'
+    for track in ('video', 'audio'):
+        mine = sorted((g, o) for t, g, o in got if t == track)
+        assert len(mine) > 30, (track, len(mine))
+        want = {(g, o) for t, g, o in produced
+                if t == track and mine[0] <= (g, o) <= mine[-1]}
+        missing = sorted(want - set(mine))
+        assert not missing, (track, len(missing), missing[:10])
+
+
+def _longest_pause(frames, track='video'):
+    t = [f['arrival_ns'] for f in frames if f['track'] == track]
+    return max(b - a for a, b in zip(t, t[1:])) / 1e9
+
+
+@requires_certs
+@pytest.mark.parametrize('mode, draft, use_quic', [
+    (MERGE, 22, True), (MERGE, 18, False),
+    (FAILOVER, 18, True), (FAILOVER, 22, False),
+], ids=['merge-d22-quic', 'merge-d18-wt', 'failover-d18-quic',
+        'failover-d22-wt'])
+async def test_loc_tracks_through_relays_lost_in_turn(
+        monkeypatch, capsys, tmp_path, h264_aac, mode, draft,  # noqa: F811
+        use_quic):
+    """pub_media LOC video and audio on two relays; relay A killed,
+    restarted and rejoined, then relay B killed: every object arrives
+    once, and the output pauses no longer than the mode allows."""
+    # A 2 s idle timeout lets pub_media see a killed relay and redial it.
+    relays = _Relays(tmp_path, draft, idle_timeout=2)
+    produced = _Produced(monkeypatch)
+    made = []
+
+    class Feeds(MediaFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MediaFeeds', Feeds)
+    ns = f'ha-loc/{mode}'
+    frame_log = tmp_path / 'frames.jsonl'
+    pub = sub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        monkeypatch.setattr(sys, 'argv', [
+            'pub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+            '--mp4', h264_aac, '--loop', '--reconnect', '--fetch-history',
+            str(8 << 20), '--stats', '0', '-t', '30'])
+        pub = asyncio.ensure_future(pub_media.run(pub_media.parse_args()))
+        await asyncio.sleep(1.5)
+        extra = (['--analyze', '-i', '1'] if mode == MERGE
+                 else ['--out', str(tmp_path / 'out')])
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+            '--ha', mode, '--frame-log', str(frame_log), '-t', '15',
+            *extra])
+        sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
+        await _until(lambda: made and len(made[0].tracks) == 2
+                     and frame_log.exists()
+                     and len(_frames(frame_log)) > 60, 15,
+                     "objects flowing")
+        feeds = made[0]
+        a = urls.index(feeds.active) if mode == FAILOVER else 0
+        b = 1 - a
+        relays.kill(a)
+        if mode == FAILOVER:
+            await _until(lambda: feeds.active == urls[b], 5, "failover")
+        await asyncio.sleep(1.0)
+        relays.start(a)
+        log = relays.tmp / f'relay{a}-{relays.starts}.log'
+        await _until(lambda: "track=b'audio'" in log.read_text()
+                     and "track=b'video'" in log.read_text(), 15,
+                     "pub_media back on relay A")
+        want = 'feed' if mode == MERGE else 'standby'
+        await _until(lambda: feeds.role(urls[a]) == want, 15,
+                     f"relay A back as {want}")
+        await asyncio.sleep(2.0)
+        relays.kill(b)
+        if mode == FAILOVER:
+            await _until(lambda: feeds.active == urls[a], 5, "fail back")
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        for t in (sub, pub):
+            if t is not None and not t.done():
+                t.cancel()
+        await asyncio.gather(*(t for t in (sub, pub) if t is not None),
+                             return_exceptions=True)
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    frames = _frames(frame_log)
+    _each_once(frames, produced.objects)
+    pause = _longest_pause(frames)
+    if mode == MERGE:
+        assert pause < _MERGE_PAUSE_S, (pause, err)
+        assert all(feeds.stats(u)['copies'] > 0 for u in urls), err
+        assert feeds.switches == 0
+    else:
+        assert pause < _FAILOVER_PAUSE_S, (pause, err)
+        assert feeds.switches == 2, err
+        assert feeds.repairs()['fetches'] >= 1, err
+    assert feeds.rejoins >= 1, err
+    assert f"{mode}: {feeds.switches} switches" in err, err
+    for u in urls:
+        assert f"relay {u}: " in err, err
 
 
 # -- hole filling, no I/O ------------------------------------------------------

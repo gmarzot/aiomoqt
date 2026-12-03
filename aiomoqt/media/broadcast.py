@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, Callable, Dict, NamedTuple, Optional
+import copy
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union
 
 from ..messages import SubgroupHeader
 from ..track import PublishedTrack, SubscribedTrack, TrackState
@@ -452,8 +453,10 @@ class MediaSubscriber:
     SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
-    With `feeds` (MsftsFeeds) the mpeg2ts track comes through its relays
-    instead of `session`, which then carries only the catalog.
+    With `feeds` the tracks it carries come through its relays instead of
+    `session`, which then carries only the catalog: MsftsFeeds the
+    mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
+    the catalog through another relay as well.
     """
 
     def __init__(self, session, namespace: str, *,
@@ -464,7 +467,7 @@ class MediaSubscriber:
                  on_arrival: Optional[Callable] = None,
                  timestamp_errors: str = 'cancel',
                  repair_s: float = 0.0,
-                 feeds: Optional["MsftsFeeds"] = None):
+                 feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None):
         self.session = session
         self.namespace = namespace
         self.timestamp_errors = timestamp_errors
@@ -547,6 +550,26 @@ class MediaSubscriber:
             logger.info(f"MediaSubscriber: discovered '{full}' under "
                         f"prefix '{self.namespace}'")
         self.namespace = full
+
+    async def follow_catalog(self, session, retry_s: float = 1.0) -> None:
+        """Take the catalog through `session` too, another relay carrying
+        the broadcast, so it keeps coming when the first one is lost. A
+        refusal, as before the publisher reaches that relay, is retried
+        every `retry_s`; any other failure ends it."""
+        while True:
+            track = SubscribedTrack(session, self.namespace,
+                                    CATALOG_TRACK_NAME,
+                                    on_object=self._on_catalog_object,
+                                    timestamp_errors='report')
+            try:
+                await track.subscribe()
+                return
+            except MOQTRequestError:
+                await asyncio.sleep(retry_s)
+            except Exception as e:
+                logger.info(f"MediaSubscriber: catalog through another "
+                            f"relay: {e}")
+                return
 
     def _on_catalog_fetch_object(self, msg, size, ts,
                                  request_id) -> None:
@@ -663,8 +686,7 @@ class MediaSubscriber:
         # returns.
         self.tracks[name] = sub
         try:
-            if (isinstance(sub, MsftsTrackSubscriber)
-                    and self.feeds is not None):
+            if self.feeds is not None and self.feeds.carries(sub):
                 await self.feeds.attach(sub)
             else:
                 await sub.subscribe()
@@ -735,9 +757,165 @@ class _FeedTrack(SubscribedTrack):
             out.session = session
 
 
+class _LocRepair:
+    """The part of a LOC, CMAF or LOCMAF track that MsftsFeeds needs and
+    an mpeg2ts track plays itself: Objects the relays will not deliver
+    (the rest of a subgroup reset, groups skipped, a gap MsftsFeeds
+    names) are FETCHed, through `session` then each of repair_sources()
+    in turn, and live Objects wait behind them up to `repair_s`, so the
+    track sees each group in Object order. Everything else is the
+    track's."""
+
+    def __init__(self, track: LocTrackSubscriber, repair_s: float):
+        self.track = track
+        self.repair_s = repair_s
+        self.ended = False
+        self.on_end: Optional[Callable[[], None]] = None
+        self.repair_sources: Optional[Callable[[], list]] = None
+        self.repairs = 0
+        self.repaired = 0
+        self.repairs_expired = 0
+        self._top_group: Optional[int] = None
+        # Group -> largest Object ID delivered, and Locations delivered.
+        self._tops: Dict[int, int] = {}
+        self._seen: set = set()
+        self._floor = 0
+        self._held: List[tuple] = []
+        # Request ID -> [span, due, sessions tried, Objects brought].
+        self._pending: Dict[int, list] = {}
+        self._tasks: set = set()
+
+    def __getattr__(self, name):
+        if name == 'track':
+            raise AttributeError(name)
+        return getattr(self.track, name)
+
+    @property
+    def session(self):
+        return self.track.session
+
+    @session.setter
+    def session(self, value) -> None:
+        self.track.session = value
+
+    def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
+        if not self._pending:
+            top = self._top_group
+            if self.repair_s and top is not None and group_id > top + 1:
+                self._repair(top + 1, 0, group_id - 1)
+        if self._pending:
+            # The parser reuses a stream's message object: hold a copy.
+            held = copy.copy(msg)
+            held.payload = bytes(msg.payload or b'')
+            if msg.extensions:
+                held.extensions = dict(msg.extensions)
+            self._held.append((held, size, recv_us, group_id, subgroup_id))
+            return
+        self._deliver(msg, size, recv_us, group_id, subgroup_id)
+
+    def _deliver(self, msg, size, recv_us, group_id, subgroup_id) -> bool:
+        oid = msg.object_id
+        at = (group_id, oid)
+        if group_id < self._floor or at in self._seen:
+            return False
+        self._seen.add(at)
+        if self._top_group is None or group_id > self._top_group:
+            self._top_group = group_id
+            if group_id - _KEEP_GROUPS > self._floor:
+                low = self._floor = group_id - _KEEP_GROUPS
+                self._seen = {s for s in self._seen if s[0] >= low}
+                self._tops = {g: o for g, o in self._tops.items()
+                              if g >= low}
+        if oid > self._tops.get(group_id, -1):
+            self._tops[group_id] = oid
+        self.track._on_object(msg, size, recv_us, group_id, subgroup_id)
+        return True
+
+    def _repair(self, first_group: int, first_object: int,
+                last_group: int, end_object: int = 0) -> None:
+        """FETCH {first_group, first_object} to the end of last_group, or
+        to just before {last_group, end_object} when end_object is set."""
+        if not self.repair_s:
+            return
+        due = asyncio.get_running_loop().time() + self.repair_s
+        self._send((first_group, first_object, last_group, end_object),
+                   due, self.session, [])
+
+    def _send(self, span: tuple, due: float, session, tried: list) -> bool:
+        first_group, first_object, last_group, end_object = span
+        try:
+            msg = session.fetch(
+                self.track.namespace, self.track.trackname,
+                subscriber_priority=0, start_group=first_group,
+                start_object=first_object, end_group=last_group,
+                end_object=end_object, on_object=self._on_fetch_object)
+        except Exception as e:
+            logger.warning(f"MsftsFeeds: {self.track.trackname}: repair of "
+                           f"groups {first_group}-{last_group} not sent: "
+                           f"{e}")
+            return False
+        self.repairs += 1
+        tried.append(session)
+        self._pending[msg.request_id] = [span, due, tried, 0]
+        task = asyncio.ensure_future(self._await(msg.request_id, session))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return True
+
+    def _on_fetch_object(self, msg, size, recv_us, request_id) -> None:
+        p = self._pending.get(request_id)
+        if p is None:
+            return
+        p[3] += 1
+        if (self._deliver(msg, size, recv_us, msg.group_id,
+                          getattr(msg, 'subgroup_id', 0))
+                and getattr(msg, 'status', None) in (None,
+                                                     ObjectStatus.NORMAL)):
+            self.repaired += 1
+
+    async def _await(self, request_id: int, session) -> None:
+        span, due, tried, _ = self._pending[request_id]
+        loop = asyncio.get_running_loop()
+        done = await session.await_fetch_done(
+            request_id, timeout=max(0.0, due - loop.time()))
+        got = self._pending.pop(request_id)[3]
+        if not done:
+            session.unregister_fetch_object_handler(request_id)
+        if (not done or not got) and loop.time() < due:
+            # Refused, cut short or empty: another source may hold it.
+            for alt in (self.repair_sources() if self.repair_sources
+                        else ()):
+                if alt not in tried and self._send(span, due, alt, tried):
+                    return
+        if not done:
+            self.repairs_expired += 1
+        if not self._pending:
+            held, self._held = self._held, []
+            for item in held:
+                self._on_object(*item)
+
+    def _stream_ended(self, group_id, subgroup_id, clean=True,
+                      reset_code=0) -> None:
+        if not clean:
+            self._repair(group_id, self._tops.get(group_id, -1) + 1,
+                         group_id)
+
+    def _done(self, msg) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        held, self._held = self._held, []
+        for item in held:
+            self._deliver(*item)
+        if self.on_end is not None:
+            self.on_end()
+
+
 class MsftsFeeds:
-    """One mpeg2ts track through several relays, delivered as one
-    MsftsTrackSubscriber's objects (`track`, see attach()).
+    """One media track through several relays, delivered as one track's
+    objects (`track`, see attach()): an MsftsTrackSubscriber, or a LOC,
+    CMAF or LOCMAF track through MediaFeeds, which `repair_s` repairs
+    as an mpeg2ts track repairs itself (_LocRepair).
 
     MERGE subscribes through every relay whose session is up and keeps
     the first copy of each Object (ObjectMerge). FAILOVER subscribes
@@ -759,6 +937,7 @@ class MsftsFeeds:
     resolves when the track ends."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
+                 repair_s: float = 0.0,
                  on_lost: Optional[Callable] = None,
                  on_subscribed: Optional[Callable] = None):
         if mode not in HA_MODES:
@@ -766,9 +945,10 @@ class MsftsFeeds:
         self.mode = mode
         self.feeds: Dict[Any, _Feed] = {k: _Feed(k) for k in keys}
         self.setup_timeout = setup_timeout
+        self.repair_s = repair_s
         self.on_lost = on_lost
         self.on_subscribed = on_subscribed
-        self.track: Optional[MsftsTrackSubscriber] = None
+        self.track: Optional[Union[MsftsTrackSubscriber, _LocRepair]] = None
         self._ended: set = set()
         self.merge = ObjectMerge(self._ended)
         # (group, subgroup) -> the largest Object ID forwarded.
@@ -846,18 +1026,25 @@ class MsftsFeeds:
 
     # -- the track --
 
-    async def attach(self, track: MsftsTrackSubscriber) -> None:
+    def carries(self, track) -> bool:
+        """MediaSubscriber: whether attach() takes `track`."""
+        return isinstance(track, MsftsTrackSubscriber)
+
+    async def attach(self, track: LocTrackSubscriber) -> None:
         """Carry `track`'s objects. Returns once a relay subscribes;
         raises the refusal when none can."""
         if self.track is not None:
             raise RuntimeError("MsftsFeeds carries one track")
-        self.track = track
-        track.on_end = self._chain_end(track.on_end)
-        track.repair_sources = self._repair_sources
+        out: Union[MsftsTrackSubscriber, _LocRepair] = (
+            track if isinstance(track, MsftsTrackSubscriber)
+            else _LocRepair(track, self.repair_s))
+        self.track = out
+        out.on_end = self._chain_end(out.on_end)
+        out.repair_sources = self._repair_sources
         ups = [f for f in self.feeds.values() if f.session is not None]
         if not ups:
             raise RuntimeError("no relay session up")
-        track.session = ups[0].session
+        out.session = ups[0].session
         self._watch = asyncio.ensure_future(self._watch_loop())
         if self.mode == MERGE:
             for f in ups:
@@ -1199,6 +1386,144 @@ class MsftsFeeds:
                 for g in self.feeds.values())
         return any(g is not f and g.session is not None
                    for g in self.feeds.values())
+
+
+class _Relay:
+    """MediaFeeds: one relay's session, and a subscription through it
+    (`sub`) while any track's feed has one."""
+
+    def __init__(self, hub: "MediaFeeds", key):
+        self.hub = hub
+        self.key = key
+        self.session = None
+        self.ups = 0
+
+    @property
+    def sub(self):
+        return next((tf.feeds[self.key].sub for tf in self.hub.tracks.values()
+                     if tf.feeds[self.key].sub is not None), None)
+
+
+class MediaFeeds:
+    """Every media track of a broadcast through several relays: an
+    MsftsFeeds per track over the same relay sessions, which up() and
+    down() reach all of. A track losing a relay calls on_lost(key);
+    on_subscribed(session) runs as each subscription is made; `closed`
+    resolves once every track has ended. `repair_s` is the FETCH budget
+    of the tracks that do not repair themselves (all but mpeg2ts)."""
+
+    def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
+                 repair_s: float = 0.0,
+                 on_lost: Optional[Callable] = None,
+                 on_subscribed: Optional[Callable] = None):
+        if mode not in HA_MODES:
+            raise ValueError(f"mode {mode!r}")
+        self.mode = mode
+        self.keys = list(keys)
+        self.feeds: Dict[Any, _Relay] = {k: _Relay(self, k)
+                                         for k in self.keys}
+        self.tracks: Dict[str, MsftsFeeds] = {}
+        self.setup_timeout = setup_timeout
+        self.repair_s = repair_s
+        self.on_lost = on_lost
+        self.on_subscribed = on_subscribed
+        self.rejoins = 0
+        self.closed = asyncio.get_running_loop().create_future()
+        self._closing = False
+
+    def carries(self, track) -> bool:
+        return True
+
+    def up(self, key, session) -> None:
+        r = self.feeds[key]
+        r.session = session
+        r.ups += 1
+        if r.ups > 1:
+            self.rejoins += 1
+        for tf in list(self.tracks.values()):
+            tf.up(key, session)
+
+    def down(self, key) -> None:
+        self.feeds[key].session = None
+        for tf in list(self.tracks.values()):
+            tf.down(key)
+
+    async def attach(self, track: LocTrackSubscriber) -> None:
+        tf = MsftsFeeds(self.mode, self.keys,
+                        setup_timeout=self.setup_timeout,
+                        repair_s=self.repair_s, on_lost=self._lost,
+                        on_subscribed=self._subscribed)
+        for k, r in self.feeds.items():
+            if r.session is not None:
+                tf.up(k, r.session)
+        name = track.trackname
+        self.tracks[name] = tf
+        try:
+            await tf.attach(track)
+        except BaseException:
+            if self.tracks.get(name) is tf:
+                del self.tracks[name]
+            tf.close()
+            raise
+        tf.closed.add_done_callback(self._track_closed)
+
+    def _lost(self, key) -> None:
+        if self.on_lost is not None:
+            self.on_lost(key)
+
+    def _subscribed(self, session) -> None:
+        if self.on_subscribed is not None:
+            self.on_subscribed(session)
+
+    def _track_closed(self, _fut) -> None:
+        if (not self._closing and not self.closed.done()
+                and all(tf.closed.done() for tf in self.tracks.values())):
+            self.closed.set_result(None)
+
+    @property
+    def active(self):
+        """FAILOVER: the relay the first track comes through."""
+        return next((tf.active for tf in self.tracks.values()), None)
+
+    @property
+    def switches(self) -> int:
+        return max((tf.switches for tf in self.tracks.values()), default=0)
+
+    def role(self, key) -> str:
+        """active, standby, feed or down."""
+        if self.feeds[key].session is None:
+            return "down"
+        roles = {tf.role(key) for tf in self.tracks.values()}
+        if self.mode == MERGE:
+            return "feed" if "feed" in roles else "standby"
+        return "active" if "active" in roles else "standby"
+
+    def stats(self, key) -> dict:
+        """MsftsFeeds.stats() summed over the tracks; the largest lag."""
+        per = [tf.stats(key) for tf in self.tracks.values()]
+        lags = [s['lag_ms'] for s in per if s['lag_ms'] is not None]
+        return dict(objects=sum(s['objects'] for s in per),
+                    copies=sum(s['copies'] for s in per),
+                    lag_ms=max(lags) if lags else None)
+
+    def repairs(self) -> dict:
+        """FETCHes sent, Objects they brought and FETCHes given up,
+        over the tracks."""
+        out = dict(fetches=0, objects=0, expired=0)
+        for tf in self.tracks.values():
+            t = tf.track
+            if t is not None:
+                out['fetches'] += t.repairs
+                out['objects'] += t.repaired
+                out['expired'] += t.repairs_expired
+        return out
+
+    def close(self) -> None:
+        self._closing = True
+        for tf in self.tracks.values():
+            tf.close()
+        if not self.closed.done():
+            self.closed.set_result(None)
 
 
 def _now() -> float:
