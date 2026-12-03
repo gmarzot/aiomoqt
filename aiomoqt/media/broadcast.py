@@ -260,8 +260,10 @@ class MediaPublisher:
 
     def __init__(self, session, namespace: str,
                  catalog: Optional[Catalog]):
+        from ..protocol import _MOQTSessionMixin
         self.session = session
         self.namespace = namespace
+        self._ns = _MOQTSessionMixin._make_namespace_tuple(namespace)
         self.catalog_track = CatalogTrackPublisher(session, namespace,
                                                    catalog)
         self._by_name: Dict[str, PublishedTrack] = (
@@ -339,9 +341,20 @@ class MediaPublisher:
                 return track
         return None
 
+    def _ours(self, namespace) -> bool:
+        """`namespace` is this broadcast's: a relay also routes names under
+        it here by prefix match (§2.4.2)."""
+        return tuple(p.encode() if isinstance(p, str) else bytes(p)
+                     for p in namespace or ()) == self._ns
+
     async def _demux_subscribe(self, session, msg) -> None:
         name = msg.track_name
         name = name.decode() if isinstance(name, bytes) else name
+        if not self._ours(msg.track_namespace):
+            session.subscribe_error(
+                msg.request_id,
+                RequestErrorCode.DOES_NOT_EXIST, "track not published here")
+            return
         track = self._by_name.get(name)
         if track is None:
             logger.warning(f"MediaPublisher: SUBSCRIBE for unknown "
@@ -362,7 +375,7 @@ class MediaPublisher:
         has published; FETCH_OK's End is the end of that range."""
         track = None
         name = msg.track_name
-        if name is not None:
+        if name is not None and self._ours(msg.namespace):
             name = name.decode() if isinstance(name, bytes) else name
             track = self._by_name.get(name)
         if track is None and msg.joining_request_id is not None:
