@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `MediaPublisher` (`pub_media`, `abr_ingest`) refuses a SUBSCRIBE or FETCH outside its own namespace with DOES_NOT_EXIST. A relay routes requests for `<ns>/x` to the announcer of `<ns>` by prefix match (§2.4.2); it served them from its own track of that name, and pausing that subscription paused its broadcast for every subscriber.
 - `sub_media --analyze` and `--ts-playout`: a forward PCR jump over objects known to be missing is lost media unless it puts the media more than 1 s ahead of the wall clock since the first PCR; after a stall and a catch-up burst it was rebased as a discontinuity, and every later packet scored late. A buffer late for 10 s with no packet on time re-buffers from the next object, as a player re-syncs; intervals count `rebuffers` per buffer.
 - aiomoqt-relay delivers the last object of a subscriber's first group when its own upstream subscription started mid-group and the publisher has no history to fetch; the stream was reset right after that object, which discarded it.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
