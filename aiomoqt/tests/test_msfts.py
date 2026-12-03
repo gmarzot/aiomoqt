@@ -767,6 +767,17 @@ def test_order_stops_at_skipped_groups_under_repair():
     assert o.end_group(3, 0.7) == []
 
 
+def test_order_stops_at_a_repair_sent_after_its_group_ended():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    assert o.end_group(0, 0.1) == []
+    o.wait(range(1, 3))
+    assert o.push(3, 0, 'd', 0.2) == []
+    assert o.push(1, 0, 'b', 0.3) == [(1, 0, 'b')]
+    assert o.end_group(1, 0.4) == []
+    assert o.end_group(2, 0.5) == [(3, 0, 'd')] and o.late == 0
+
+
 def test_order_skips_a_repair_that_never_ends():
     o = PacketOrder(hold_s=0.5)
     o.push(0, 0, 'a', 0)
