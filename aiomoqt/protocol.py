@@ -949,14 +949,19 @@ class _MOQTSessionMixin:
         if not held:
             return
         horizon = time.monotonic() - self.EARLY_OBJECT_HOLD_S
+        watch = self._timing_watch.get(alias)
         for held_at, nbytes, args in held:
             self._early_objects_count -= 1
             self._early_objects_bytes -= nbytes
             if held_at < horizon:
                 self._early_object_dropped(alias, "expired")
                 continue
+            cb = callback
+            exts = getattr(args[0], 'extensions', None)
+            if watch is not None and exts and not TIMING_IDS.isdisjoint(exts):
+                cb = watch
             try:
-                callback(*args)
+                cb(*args)
             except Exception:
                 logger.warning("object handler raised on replay",
                                exc_info=True)
