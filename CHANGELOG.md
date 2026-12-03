@@ -2,6 +2,9 @@
 
 ## v0.15.0 (unreleased)
 
+- `pub_media --msfts-packets N` above 7 holds a partial object up to N packets' time at the mux rate plus the longest recent arrival gap, so steady and frame-paced feeds send full objects (moq2ts's 348).
+- `FanoutPublisher` numbers catalog groups once for all relays, so each group holds the same object on every relay; a delta goes out as a new independent catalog.
+- `pub_media --stats` and `--stats-json` report the objects and bytes sent to each relay, counted across reconnects.
 - aiomoqt-relay keeps its per-group records bounded on a track whose every object is too large for its cache share, as with a small `--cache-bytes` and long CMAF fragments that end in a bare FIN; they grew with every group.
 - Experimental: `MOQTSession.set_congestion_control_algorithm(name, options=None)` switches a live session's connection to another congestion control, starting from the previous window; needs aiopquic with `set_congestion_control_algorithm`.
 - aiomoqt-relay `--active-tracks NS[,TRACK]` (repeatable; `active-tracks` in `--config`) keeps matching tracks flowing upstream, and cached, with no subscriber until their publisher ends them: their PUBLISH_OK carries Forward State 1 and `--pause-after` never pauses them. In NS `*` matches one field and a final `**` any remaining ones; TRACK is a glob (empty: every track). status.json tracks carry `active`.
