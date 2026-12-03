@@ -16,11 +16,12 @@
     "counts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["late", "breaks", "break_ms"],
+      "required": ["late", "breaks", "break_ms", "rebuffers"],
       "properties": {
         "late": {"type": "integer", "minimum": 0},
         "breaks": {"type": "integer", "minimum": 0},
-        "break_ms": {"$ref": "#/$defs/ms", "minimum": 0}
+        "break_ms": {"$ref": "#/$defs/ms", "minimum": 0},
+        "rebuffers": {"type": "integer", "minimum": 0}
       }
     }
   },
@@ -73,14 +74,15 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["buffer_ms", "late_policy", "late", "breaks", "break_ms", "break_list",
-                       "depth_ms"],
+          "required": ["buffer_ms", "late_policy", "late", "breaks", "break_ms", "rebuffers",
+                       "break_list", "depth_ms"],
           "properties": {
             "buffer_ms": {"type": "integer", "minimum": 1},
             "late_policy": {"enum": ["drop", "emit"]},
             "late": {"type": "integer", "minimum": 0},
             "breaks": {"type": "integer", "minimum": 0},
             "break_ms": {"$ref": "#/$defs/ms", "minimum": 0},
+            "rebuffers": {"type": "integer", "minimum": 0},
             "break_list": {
               "type": "array",
               "items": {
