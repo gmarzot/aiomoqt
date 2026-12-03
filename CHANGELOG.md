@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay delivers the last object of a subscriber's first group when its own upstream subscription started mid-group and the publisher has no history to fetch; the stream was reset right after that object, which discarded it.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
 - `pub_media --msfts-packets N` above 7 holds a partial object up to N packets' time at the mux rate plus the longest recent arrival gap, so steady and frame-paced feeds send full objects (moq2ts's 348).
 - `FanoutPublisher` numbers catalog groups once for all relays, so each group holds the same object on every relay; a delta goes out as a new independent catalog.
