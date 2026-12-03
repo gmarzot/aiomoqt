@@ -14,8 +14,9 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.media import Catalog
+from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
-    FAILOVER, MERGE, MediaFeeds, MediaPublisher, MsftsFeeds,
+    FAILOVER, MERGE, MIN_LOSS_SPAN_S, MediaFeeds, MediaPublisher, MsftsFeeds,
 )
 from aiomoqt.media.loc import LocTrackPublisher
 from aiomoqt.media.msfts import (
@@ -693,6 +694,40 @@ async def test_failover_fetches_exactly_the_gap():
         m.subgroup_id = 0
         track._on_fetch_object(m, TS_PACKET, 0, 1)
     assert got == [(0, o) for o in range(8)]
+
+
+async def test_jitter_under_the_span_floor_loses_no_relay(monkeypatch):
+    """One-object groups every 20 ms with 150-300 ms jitter gaps: the
+    active relay is kept; a silence past MIN_LOSS_SPAN_S still fails it
+    over."""
+    clock = [1000.0]
+    monkeypatch.setattr(broadcast, '_now', lambda: clock[0])
+    feeds, track, got = _feeds(FAILOVER)
+    _carry(feeds, 'a')
+    feeds.active = 'a'
+    lost = []
+    feeds.on_lost = lost.append
+    a = feeds.feeds['a']
+    try:
+        g = 0
+        for gap in (0.15, 0.3, 0.2, 0.25):
+            for _ in range(25):
+                clock[0] += 0.02
+                _rx(feeds, 'a', g, 0)
+                g += 1
+            for step in range(int(gap / 0.05)):
+                clock[0] += 0.05
+                feeds._check_silence()
+            assert not lost and feeds.switches == 0, gap
+            assert feeds.active == 'a' and a.sub is not None, gap
+        assert feeds.stats('a')['objects'] == g
+        clock[0] += MIN_LOSS_SPAN_S
+        feeds._check_silence()
+        assert lost == ['a'] and a.sub is None
+        assert feeds.switches == 1 and feeds.active == 'b'
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
 
 
 async def test_failover_into_a_later_group_fetches_tail_and_head():

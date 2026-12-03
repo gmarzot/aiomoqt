@@ -698,6 +698,9 @@ class MediaSubscriber:
 
 # Merge state kept for this many groups behind the newest.
 _KEEP_GROUPS = 8
+# Shortest silence that loses a relay: above the jitter bursts and
+# retransmission waits of a real path, below a one-second video group.
+MIN_LOSS_SPAN_S = 0.5
 
 MERGE = "merge"
 FAILOVER = "failover"
@@ -728,11 +731,12 @@ class _Feed:
 
     def span(self, fallback: float) -> float:
         """No object for this long loses the feed: a group's time, or
-        four of its largest object gaps if longer; `fallback` until a
-        group is timed."""
+        four of its largest object gaps if longer, at least
+        MIN_LOSS_SPAN_S; `fallback` until a group is timed."""
         if self.group_s is None:
-            return fallback
-        return max(self.group_s, 4 * max(self.gap, self.gap_prev))
+            return max(fallback, MIN_LOSS_SPAN_S)
+        return max(self.group_s, 4 * max(self.gap, self.gap_prev),
+                   MIN_LOSS_SPAN_S)
 
     def reset_timing(self) -> None:
         self.last_rx = self.last_head = self.group_s = None
@@ -1352,19 +1356,25 @@ class MsftsFeeds:
 
     # -- loss by silence --
 
+    def _check_silence(self) -> Optional[float]:
+        """Lose each feed silent past its span; the next time one could
+        be, None for none."""
+        now = _now()
+        due = None
+        for f in list(self.feeds.values()):
+            if f.sub is None or f.subscribing or f.last_rx is None:
+                continue
+            span = f.span(self.setup_timeout)
+            if now - f.last_rx >= span and self._silent(f):
+                self._lost(f, f"no object for {span:.2f} s")
+                continue
+            at = f.last_rx + span
+            due = at if due is None else min(due, at)
+        return due
+
     async def _watch_loop(self) -> None:
         while not self._closing:
-            now = _now()
-            due = None
-            for f in list(self.feeds.values()):
-                if f.sub is None or f.subscribing or f.last_rx is None:
-                    continue
-                span = f.span(self.setup_timeout)
-                if now - f.last_rx >= span and self._silent(f):
-                    self._lost(f, f"no object for {span:.2f} s")
-                    continue
-                at = f.last_rx + span
-                due = at if due is None else min(due, at)
+            due = self._check_silence()
             self._wake.clear()
             try:
                 await asyncio.wait_for(
