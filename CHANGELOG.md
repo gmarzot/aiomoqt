@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media --analyze` and `--ts-playout`: a forward PCR jump over objects known to be missing is lost media unless it puts the media more than 1 s ahead of the wall clock since the first PCR; after a stall and a catch-up burst it was rebased as a discontinuity, and every later packet scored late. A buffer late for 10 s with no packet on time re-buffers from the next object, as a player re-syncs; intervals count `rebuffers` per buffer.
 - aiomoqt-relay delivers the last object of a subscriber's first group when its own upstream subscription started mid-group and the publisher has no history to fetch; the stream was reset right after that object, which discarded it.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
 - `pub_media --msfts-packets N` above 7 holds a partial object up to N packets' time at the mux rate plus the longest recent arrival gap, so steady and frame-paced feeds send full objects (moq2ts's 348).
