@@ -827,7 +827,8 @@ class PacketOrder:
             out.append((group, obj, item))
             self._next += 1
         elif (self._done and obj == 0 and group > cur
-              and not any(g < group for g in self._held)):
+              and not any(g < group for g in self._held)
+              and not any(cur < w < group for w in self._waiting)):
             self._group, self._next, self._done = group, 1, False
             out.append((group, obj, item))
         else:
@@ -1023,7 +1024,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     order has waited `hold_s` for) are FETCHed from the publisher, ahead
     of live objects, and the order waits up to `repair_s` for them:
     `repairs` FETCHes sent, `repaired` Objects they brought,
-    `repairs_expired` given up."""
+    `repairs_expired` given up. A FETCH refused, cut short or empty is
+    sent again through each session `repair_sources()` returns, in turn,
+    within the same budget."""
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1048,6 +1051,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._repairing: Dict[int, Tuple[range, float]] = {}
         # Gaps already FETCHed after a hold timed out.
         self._stalls: Set[Tuple[int, int]] = set()
+        # Request ID -> [span, sessions tried, Objects brought].
+        self._repair_spans: Dict[int, list] = {}
+        # Other sessions a repair may try when `session` cannot serve it.
+        self.repair_sources: Optional[Callable[[], list]] = None
         self._timer = None
         self._due: Optional[float] = None
         # Set at End of Track or PUBLISH_DONE; on_end() is then called.
@@ -1102,7 +1109,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         groups = range(first_group, last_group + (0 if end_object else 1))
         self.order.wait(groups)
         due = _loop_time() + self.repair_s
-        session = self.session
+        span = (first_group, first_object, last_group, end_object)
+        if not self._send_repair(span, groups, due, self.session, []):
+            self._end_repair(groups)
+
+    def _send_repair(self, span: tuple, groups: range, due: float,
+                     session, tried: list) -> bool:
+        """FETCH `span` through `session`; False when it cannot be sent."""
+        first_group, first_object, last_group, end_object = span
         try:
             msg = session.fetch(
                 self.namespace, self.trackname, subscriber_priority=0,
@@ -1112,18 +1126,23 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         except Exception as e:
             logger.warning(f"msfts: {self.trackname}: repair of groups "
                            f"{first_group}-{last_group} not sent: {e}")
-            self._end_repair(groups)
-            return
+            return False
         self.repairs += 1
+        tried.append(session)
         self._repairing[msg.request_id] = (groups, due)
+        self._repair_spans[msg.request_id] = [span, tried, 0]
         self.order.hold_until = max(self.order.hold_until or 0.0, due)
         asyncio.ensure_future(self._await_repair(msg.request_id, session))
+        return True
 
     def _on_fetch_object(self, msg, size, recv_us, request_id) -> None:
         if request_id not in self._repairing:
             return
         if getattr(msg, "status", None) in (None, ObjectStatus.NORMAL):
             self.repaired += 1
+            spec = self._repair_spans.get(request_id)
+            if spec is not None:
+                spec[2] += 1
         self._on_object(msg, size, recv_us, msg.group_id,
                         getattr(msg, 'subgroup_id', 0))
 
@@ -1132,9 +1151,18 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         done = await session.await_fetch_done(
             request_id, timeout=max(0.0, due - _loop_time()))
         self._repairing.pop(request_id, None)
+        span, tried, got = self._repair_spans.pop(request_id)
+        if not done:
+            session.unregister_fetch_object_handler(request_id)
+        if (not done or not got) and _loop_time() < due:
+            # Refused, cut short or empty: another source may hold it.
+            for alt in (self.repair_sources() if self.repair_sources
+                        else ()):
+                if alt not in tried and self._send_repair(
+                        span, groups, due, alt, tried):
+                    return
         if not done:
             self.repairs_expired += 1
-            session.unregister_fetch_object_handler(request_id)
         self.order.hold_until = max(
             (d for _, d in self._repairing.values()), default=None)
         self._end_repair(groups)

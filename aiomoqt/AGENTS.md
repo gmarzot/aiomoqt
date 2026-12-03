@@ -35,7 +35,7 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
-the subscription missed, `URL URL --ha merge|failover` takes it through two relays as one; `--input` ingest needs
+the subscription missed, `URL URL --ha merge|failover` takes it through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 

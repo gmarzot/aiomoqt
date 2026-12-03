@@ -48,14 +48,16 @@ from the publisher's wall clock when it gives one (clocks must agree).
   %(prog)s URL -N contrib/feed --ts-out udp://127.0.0.1:6000 \\
       --ts-playout 300 --analyze -i 5 --report rx.jsonl
 
-Two relays (--ha): one MSFTS broadcast that a publisher sends to both,
-byte for byte with the same Group and Object IDs, as one output. merge
-subscribes through both and keeps the first copy of each Object (twice
-the bandwidth, no stall when one fails); failover subscribes through
-the first relay up and keeps the other as a standby, switching to it
+Several relays (--ha, two or more URLs): one MSFTS broadcast that a
+publisher sends to each, byte for byte with the same Group and Object
+IDs, as one output. merge subscribes through every relay and keeps the
+first copy of each Object (N times the bandwidth, no stall while one is
+left); failover subscribes through the first relay up and keeps the
+rest as standbys in the order given, switching to the first live one
 when the active one is lost (its session closes, a GOAWAY, or no Object
 for a group's time) and FETCHing the Objects missed. A lost relay is
-re-dialed and rejoins. --analyze rows gain an "ha" block per relay.
+re-dialed and rejoins. --analyze rows gain an "ha" block, one entry per
+relay.
 
   %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha merge \
       -N contrib/feed --ts-out udp://127.0.0.1:6000 --repair 500
@@ -185,8 +187,9 @@ def parse_args():
         help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
              'track received as one. merge: subscribe through every relay '
              'and keep the first copy of each Object. failover: subscribe '
-             'through one, keep the others as standbys, switch when it is '
-             'lost and FETCH what it missed (--repair, default '
+             'through one, keep the others as standbys in the order given, '
+             'switch to the first live one when it is lost and FETCH what '
+             'it missed (--repair, default '
              f'{FAILOVER_REPAIR_MS} ms here). A lost relay is re-dialed '
              'and rejoins')
     ts_group.add_argument(

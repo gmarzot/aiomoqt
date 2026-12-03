@@ -281,6 +281,85 @@ async def test_relay_lost_restarted_and_rejoined(monkeypatch, capsys,
     assert f"{mode}: {ha['switches']} switches" in err
 
 
+@requires_certs
+@pytest.mark.parametrize('mode, draft, use_quic', [
+    (MERGE, 22, True), (FAILOVER, 18, False),
+], ids=['merge-d22-quic', 'failover-d18-wt'])
+async def test_three_relays_two_lost_in_turn(monkeypatch, capsys, tmp_path,
+                                             mode, draft, use_quic):
+    """Three relays; the one carrying the track is killed, then the next:
+    the last one left carries it to the end with no Object lost
+    (failover: in the order given)."""
+    objects = _objects(44)
+    source = b''.join(o[3] for o in objects)
+    ns = f'ha3/{mode}'
+    relays = _Relays(tmp_path, draft, n=3)
+    made = []
+
+    class Feeds(MsftsFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MsftsFeeds', Feeds)
+    out, report = tmp_path / 'out.ts', tmp_path / 'rx.jsonl'
+    pub = None
+    try:
+        for i in range(3):
+            relays.start(i)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub = _Publisher(ns, ['feed'], urls, draft, use_quic, objects)
+        for i in range(3):
+            await pub.connect(i)
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+            '--ha', mode, '--ts-out', str(out), '--analyze', '-i', '1',
+            '--report', str(report), '--repair', '1500'])
+        sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
+        await _until(lambda: made and made[0].track is not None
+                     and any(made[0].stats(u)['objects'] > 20
+                             for u in urls), 10, "objects flowing")
+        feeds = made[0]
+        if mode == MERGE:
+            await _until(lambda: all(_carrying(feeds, u) for u in urls), 5,
+                         "all relays carrying")
+            order = [0, 1]
+        else:
+            order = [urls.index(feeds.active)]
+            order.append(min(i for i in range(3) if i != order[0]))
+        for k, i in enumerate(order):
+            relays.kill(i)
+            await pub.lost(i)
+            if mode == FAILOVER:
+                want = (urls[order[1]] if k == 0 else
+                        urls[next(j for j in range(3) if j not in order)])
+                await _until(lambda: feeds.active == want, 5, "failover")
+            await asyncio.sleep(1.0)
+        rc = await asyncio.wait_for(sub, 40)
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    got = out.read_bytes()
+    assert got and source.endswith(got), err
+    rows = [json.loads(ln) for ln in report.read_text().splitlines()]
+    with open(_SCHEMA) as fh:
+        schema = json.load(fh)
+    for row in rows:
+        jsonschema.validate(row, schema)
+    summary = rows[-1]
+    assert summary['cc_errors_total'] == 0, (summary, err)
+    assert summary['objects']['lost'] == 0, (summary, err)
+    ha = summary['ha']
+    assert [r['url'] for r in ha['relays']] == urls
+    last = next(j for j in range(3) if j not in order)
+    assert [r['up'] for r in ha['relays']] == [j == last
+                                              for j in range(3)], ha
+    assert ha['relays'][last]['objects'] > 0, ha
+    assert ha['switches'] == (2 if mode == FAILOVER else 0), (ha, err)
+
+
 # -- MsftsFeeds through two relays, two tracks on each session ---------------
 
 @requires_certs
@@ -481,3 +560,33 @@ async def test_failover_into_a_later_group_fetches_tail_and_head():
     # Group 0 from Object 4 to its end, all of group 1, group 2 to 3.
     assert sorted(track.session.fetches) == [(0, 4, 0, 0), (1, 0, 1, 0),
                                              (2, 0, 2, 3)]
+
+
+async def test_repair_falls_back_to_a_relay_that_has_the_range():
+    """A relay that never had a group refuses its FETCH: the repair asks
+    the next live relay for the same range."""
+    class Refusing(_FakeSession):
+        async def await_fetch_done(self, request_id, timeout=None):
+            return False
+
+        def unregister_fetch_object_handler(self, request_id):
+            pass
+    a, b = Refusing(), _FakeSession()
+    got = []
+    track = MsftsTrackSubscriber(a, 'ns', 't', repair_s=5.0,
+                                 on_frame=lambda f, g, o: got.append((g, o)))
+    track.repair_sources = lambda: [a, b]
+    for o in range(3):
+        track._on_object(_Obj(0, o), TS_PACKET, 0, 0, 0)
+    track._stream_ended(0, 0, clean=True)
+    track._on_object(_Obj(2, 0), TS_PACKET, 0, 2, 0)
+    await asyncio.sleep(0.05)
+    assert a.fetches == [(1, 0, 1, 0)] and b.fetches == [(1, 0, 1, 0)]
+    assert track.repairs == 2 and track.repairs_expired == 0
+    for o in range(2):
+        m = _Obj(1, o)
+        m.subgroup_id = 0
+        track._on_fetch_object(m, TS_PACKET, 0, 1)
+    assert got[:5] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
+    for t in asyncio.all_tasks() - {asyncio.current_task()}:
+        t.cancel()

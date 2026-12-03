@@ -701,10 +701,12 @@ class MsftsFeeds:
     MERGE subscribes through every relay whose session is up and keeps
     the first copy of each Object (ObjectMerge). FAILOVER subscribes
     through one and keeps the others as standbys; when the active relay
-    is lost the first standby up subscribes, and the track's repair
+    is lost the first standby up, in `keys` order, subscribes, and the track's repair
     FETCHes through it what the lost one left undelivered: the rest of
     its open subgroups, groups skipped, and the head of a group joined
-    partway. FAILOVER needs the track's `repair_s`.
+    partway. A repair the relay cannot serve (it never had the range)
+    falls back to the other live relays. FAILOVER needs the track's
+    `repair_s`.
 
     A relay is lost when its session goes (down()), when a subscription
     through it ends early, or when it delivers no object for its span
@@ -810,6 +812,7 @@ class MsftsFeeds:
             raise RuntimeError("MsftsFeeds carries one track")
         self.track = track
         track.on_end = self._chain_end(track.on_end)
+        track.repair_sources = self._repair_sources
         ups = [f for f in self.feeds.values() if f.session is not None]
         if not ups:
             raise RuntimeError("no relay session up")
@@ -912,6 +915,13 @@ class MsftsFeeds:
             self._first.set_exception(err)
         if f.session is session and self.on_lost is not None:
             self.on_lost(f.key)
+
+    def _repair_sources(self) -> list:
+        """Sessions a repair may fall back to: carrying feeds first, then
+        standbys, in `keys` order."""
+        up = [f for f in self.feeds.values() if f.session is not None]
+        return ([f.session for f in up if f.sub is not None]
+                + [f.session for f in up if f.sub is None])
 
     def _carried(self) -> bool:
         return any(f.sub is not None for f in self.feeds.values())
