@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- With `--repair`, an mpeg2ts subscriber FETCHes the objects its order has waited `hold_s` for before skipping past them.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
 - aiomoqt-relay keeps its per-group records bounded on a track whose every object is too large for its cache share, as with a small `--cache-bytes` and long CMAF fragments that end in a bare FIN; they grew with every group.
 - Experimental: `MOQTSession.set_congestion_control_algorithm(name, options=None)` switches a live session's connection to another congestion control, starting from the previous window; needs aiopquic with `set_congestion_control_algorithm`.

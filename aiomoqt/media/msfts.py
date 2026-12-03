@@ -868,6 +868,19 @@ class PacketOrder:
         self._settle(now, out)
         return out
 
+    def gap(self) -> Optional[Tuple[int, int, int]]:
+        """(group, first, end) of the objects the order waits for: first
+        to end - 1 of group, or to its end when end is 0; None when
+        nothing is held."""
+        if not self._held:
+            return None
+        if self._done:
+            g, first = min(self._held), 0
+        else:
+            g, first = self._group, self._next
+        h = self._held.get(g)
+        return g, first, (min(h) if h else 0)
+
     def drain(self) -> List[tuple]:
         """Everything held, in order."""
         out = [(g, o, self._held[g][o]) for g in sorted(self._held)
@@ -1006,10 +1019,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     (`objects_rejected`). `order` counts late and skipped objects.
 
     With `repair_s`, Objects the subscription will not deliver (the rest
-    of a group whose stream was reset, groups skipped over) are FETCHed
-    from the publisher, ahead of live objects, and the order waits up to
-    `repair_s` for them: `repairs` FETCHes sent, `repaired` Objects they
-    brought, `repairs_expired` given up."""
+    of a group whose stream was reset, groups skipped over, objects the
+    order has waited `hold_s` for) are FETCHed from the publisher, ahead
+    of live objects, and the order waits up to `repair_s` for them:
+    `repairs` FETCHes sent, `repaired` Objects they brought,
+    `repairs_expired` given up."""
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1032,6 +1046,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._top: Dict[int, int] = {}
         self._top_group: Optional[int] = None
         self._repairing: Dict[int, Tuple[range, float]] = {}
+        # Gaps already FETCHed after a hold timed out.
+        self._stalls: Set[Tuple[int, int]] = set()
         self._timer = None
         self._due: Optional[float] = None
         # Set at End of Track or PUBLISH_DONE; on_end() is then called.
@@ -1078,17 +1094,20 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._top[group] = obj
 
     def _repair(self, first_group: int, first_object: int,
-                last_group: int) -> None:
-        """FETCH {first_group, first_object} to the end of last_group,
-        and hold the order for them up to repair_s."""
-        groups = range(first_group, last_group + 1)
+                last_group: int, end_object: int = 0) -> None:
+        """FETCH {first_group, first_object} to the end of last_group, or
+        to just before {last_group, end_object} when end_object is set,
+        and hold the order for them up to repair_s. A group the FETCH
+        ends partway through is not ended by it."""
+        groups = range(first_group, last_group + (0 if end_object else 1))
         self.order.wait(groups)
         due = _loop_time() + self.repair_s
+        session = self.session
         try:
-            msg = self.session.fetch(
+            msg = session.fetch(
                 self.namespace, self.trackname, subscriber_priority=0,
                 start_group=first_group, start_object=first_object,
-                end_group=last_group, end_object=0,
+                end_group=last_group, end_object=end_object,
                 on_object=self._on_fetch_object)
         except Exception as e:
             logger.warning(f"msfts: {self.trackname}: repair of groups "
@@ -1098,7 +1117,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.repairs += 1
         self._repairing[msg.request_id] = (groups, due)
         self.order.hold_until = max(self.order.hold_until or 0.0, due)
-        asyncio.ensure_future(self._await_repair(msg.request_id))
+        asyncio.ensure_future(self._await_repair(msg.request_id, session))
 
     def _on_fetch_object(self, msg, size, recv_us, request_id) -> None:
         if request_id not in self._repairing:
@@ -1108,14 +1127,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._on_object(msg, size, recv_us, msg.group_id,
                         getattr(msg, 'subgroup_id', 0))
 
-    async def _await_repair(self, request_id: int) -> None:
+    async def _await_repair(self, request_id: int, session) -> None:
         groups, due = self._repairing[request_id]
-        done = await self.session.await_fetch_done(
+        done = await session.await_fetch_done(
             request_id, timeout=max(0.0, due - _loop_time()))
         self._repairing.pop(request_id, None)
         if not done:
             self.repairs_expired += 1
-            self.session.unregister_fetch_object_handler(request_id)
+            session.unregister_fetch_object_handler(request_id)
         self.order.hold_until = max(
             (d for _, d in self._repairing.values()), default=None)
         self._end_repair(groups)
@@ -1175,6 +1194,16 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _on_timer(self) -> None:
         self._timer = None
         self._due = None
+        gap = self.order.gap() if self.repair_s else None
+        if gap is not None and gap[:2] not in self._stalls:
+            g, first, end = gap
+            self._stalls = {k for k in self._stalls if k[0] > g - 8}
+            self._stalls.add((g, first))
+            logger.info(f"msfts: {self.trackname}: no object {g}.{first} "
+                        f"in {self.order.hold_s:g} s; fetching it")
+            self._repair(g, first, g, end_object=end)
+            self._release([])
+            return
         released = self.order.timeout(_loop_time())
         if released:
             logger.warning(f"msfts: {self.trackname}: no end of the open "
