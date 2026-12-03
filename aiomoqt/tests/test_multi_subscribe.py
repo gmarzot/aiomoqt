@@ -20,6 +20,7 @@ from aiomoqt.types import (FilterType, MOQTMessageType, MOQTRequestError,
                            ParamType, RequestErrorCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._relay_wait import until_published
 
 pytestmark = requires_certs
 
@@ -380,6 +381,7 @@ async def test_relay_refuses_a_second_downstream_subscribe(draft, use_quic):
             await ss.client_session_init()
             for n in ("audio", "video"):
                 await _track(ps, n, "generate").publish(forward=1)
+            await until_published(_NS, ("audio", "video"))
             peer = _Peer()
             peer.session = ss
             _, audio = await peer.subscribe("audio")
