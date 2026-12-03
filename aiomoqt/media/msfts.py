@@ -853,7 +853,7 @@ class PacketOrder:
             self._next += 1
         elif (self._done and obj == 0 and group > cur
               and not any(g < group for g in self._held)
-              and not any(cur < w < group for w in self._waiting)):
+              and not any(w < group for w in self._waiting)):
             self._group, self._next, self._done = group, 1, False
             out.append((group, obj, item))
         else:
