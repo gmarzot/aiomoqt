@@ -3062,11 +3062,14 @@ class _RelayedTrack:
         """True when the cache still holds the start of the range. The
         oldest object is the boundary: anything before it was evicted
         and has to come from the publisher, or the subscriber gets a
-        short answer with no way to tell."""
+        short answer with no way to tell. Subgroups of a group arrive in
+        any order, so its lowest Object ID is the boundary, not its first
+        arrival."""
         self._expire_cache()
         if not self._cache:
             return False
-        return start >= self._cache.head()
+        gid = self._cache.head()[0]
+        return start >= (gid, min(o for o, _ in self._cache.group_oids(gid)))
 
     def holds_through(self, end) -> bool:
         """The cache reaches `end`: it holds an object at or past it, the
