@@ -590,3 +590,13 @@ async def test_repair_falls_back_to_a_relay_that_has_the_range():
     assert got[:5] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
     for t in asyncio.all_tasks() - {asyncio.current_task()}:
         t.cancel()
+
+
+def test_ha_defaults(monkeypatch):
+    base = ['sub_media', 'moqt://a:4433', 'moqt://b:4433', '-N', 'n', '--analyze']
+    monkeypatch.setattr(sys, 'argv', base + ['--ha', 'failover'])
+    args = sub_media.parse_args()
+    assert (args.repair, args.keepalive) == (sub_media.FAILOVER_REPAIR_MS, sub_media.HA_KEEPALIVE_S)
+    monkeypatch.setattr(sys, 'argv', base + ['--ha', 'merge', '--keepalive', '3'])
+    args = sub_media.parse_args()
+    assert (args.repair, args.keepalive) == (0, 3.0)

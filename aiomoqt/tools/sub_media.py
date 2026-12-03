@@ -131,6 +131,9 @@ _DIAL_TIMEOUT_S = 4.0
 # --ha failover without --repair: how long the output waits for the
 # Objects it FETCHes after a switch.
 FAILOVER_REPAIR_MS = 2000
+# --ha without --keepalive: PING interval that keeps an idle standby
+# session under a relay's idle timeout.
+HA_KEEPALIVE_S = 10.0
 
 
 def parse_args():
@@ -191,7 +194,8 @@ def parse_args():
              'switch to the first live one when it is lost and FETCH what '
              'it missed (--repair, default '
              f'{FAILOVER_REPAIR_MS} ms here). A lost relay is re-dialed '
-             'and rejoins')
+             'and rejoins. --keepalive defaults to '
+             f'{HA_KEEPALIVE_S:g} s here')
     ts_group.add_argument(
         '--ts-late', choices=('drop', 'emit'), default='drop',
         help='A packet past its release time: drop it (default) or emit it '
@@ -269,6 +273,8 @@ def parse_args():
                          '--ts-playout, --arrival-log or --analyze')
         if args.ha == FAILOVER and not args.repair:
             args.repair = FAILOVER_REPAIR_MS
+        if args.keepalive is None:
+            args.keepalive = HA_KEEPALIVE_S
     args.listen = bool(args.quic or args.wt)
     if not (args.url or args.listen):
         parser.error('give a URL to dial, or -Q/-W to listen for the '
