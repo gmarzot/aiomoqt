@@ -24,7 +24,8 @@ Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `prot
 as bounded `Reader` and push `Writer` handles. `aiomoqt.agent.schema.json_schema()` and
 `tool_schema()` emit the specs' JSON Schema. `python -m aiomoqt.examples.agent_example` runs it
 over loopback (`-Q` for raw QUIC). It is provisional: names and fields may change without a
-deprecation cycle. `aiomoqt.agent.mcp` is MCP over MoQT, experimental (below).
+deprecation cycle. `aiomoqt.agent.mcp` is MCP over MoQT, experimental, and `aiomoqt.agent.a2a`
+A2A over MoQT, alpha (both below).
 
 Every `aiomoqt.agent` exception is an `AgentError`. A refused SUBSCRIBE (`reader()`), FETCH (`fetch()`) or
 PUBLISH_NAMESPACE (`Writer.start()`) raises `AgentError` whose `code` and `reason` are the
@@ -73,6 +74,18 @@ stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio
 of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
 not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
 client scope.
+
+## A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 on
+MoQT draft 20 or 22, without PACE's dialog layer: agents of one dialog ID publish
+`(pace, dialogs, D, agent, a2a, request|response|task) -- id`. `A2aAgent(session, dialog_id,
+agent_id, handler=)` sends `send_message()`, `send_streaming_message()` (ends at the response
+track's PUBLISH_DONE), `cancel_task()`, `get_task(agent, id)` (FETCH) and
+`subscribe_to_task(agent, id)` (SUBSCRIBE with a fill); with `handler` it serves requests,
+creating tasks through `ctx.create_task()`. Alpha: no API stability promise, and nothing else
+speaks A2A over MoQT yet. aiomoqt-relay pauses a track nobody subscribes to, so it holds task
+state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/a2a/task'`.
 
 ## Logging
 

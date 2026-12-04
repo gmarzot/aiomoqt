@@ -18,7 +18,7 @@ installed package. Keep its API boundary and traps consistent with this file.
 | `aiomoqt/fanout.py` | `FanoutPublisher`: one MSF broadcast on several relays |
 | `aiomoqt/moq_fabric/` | moq-fabric mesh (moqx, LAPS) as a leaf node: wire codec, track hashes, `FabricNode`, d18 inner framing (`inner.py`), SNS per session (`ib.py`); `moq-fabric-probe` (`tools/moq_fabric_probe.py`) observes and originates; `moq-fabric-bench` (`tools/moq_fabric_bench.py`) sends and measures a track through the fabric |
 | `aiomoqt/messages/` | sans-I/O encode/decode; `messages/d18/`, `messages/d20/` for draft-specific shapes (d22 shares d20's) |
-| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental, below) |
+| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental), `agent/a2a/`: A2A over MoQT (alpha), both below |
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |
 | `aiomoqt/media/` | MSF catalog, `broadcast.py` composer, LOC, CMAF, LOCMAF packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`); ingest (PyAV, DASH, MPEG-TS, TS over UDP) and synthetic sources; `abr.py` ABR ladder on cymedia |
@@ -204,6 +204,12 @@ are unaffected; a PUBLISH_SKIPPED under `subscribe_tracks()` is followed by an e
 SUBSCRIBE. Request/response tracks are PER_OBJECT so concurrent requests' groups interleave.
 Tests (`test_mcp_*.py`) run every case over raw QUIC and WT at d20 and d22. aiomoqt-relay does
 not enforce §9 client-scope isolation; docs say so.
+
+**A2A over MoQT (alpha).** `aiomoqt/agent/a2a/` follows the A2A binding of
+draft-nandakumar-agentproto-pace-01 §8.5 (PACE cites MoQT d23; we run it on d20 and d22),
+reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
+against, so docs say alpha and experimental. `examples/a2a_example.py` is on the grid.
+`test_a2a_relay.py` runs the relay with `--active-tracks` for task tracks.
 
 **CHANGELOG, commits, comments.** One short CHANGELOG line per user-visible change; commits
 `area: short imperative summary`; comments say what or why in few words, never history.

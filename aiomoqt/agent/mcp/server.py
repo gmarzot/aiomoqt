@@ -136,7 +136,7 @@ class McpMoqtServer:
         session.unregister_publish_route(clients_prefix(self.server_id))
         for track in (link.catalog, *link.responses.values()):
             if track is not None:
-                track.close()
+                track.end()
 
     def close(self) -> None:
         for link in list(self._links.values()):
