@@ -693,6 +693,8 @@ class _MOQTSessionMixin:
         self._publish_announcements: asyncio.Queue = asyncio.Queue(
             maxsize=self.ANNOUNCEMENT_QUEUE_MAX)
         self._announcements_overflowing: Set[str] = set()
+        # Namespace prefix -> handler for the peer's PUBLISHes under it.
+        self._publish_routes: Dict[Tuple[bytes, ...], Callable] = {}
 
     ANNOUNCEMENT_QUEUE_MAX = 1024
     # Queued PUBLISH request id -> its PUBLISH_DONE, None until one
@@ -847,7 +849,9 @@ class _MOQTSessionMixin:
         return await super().__aexit__(exc_type, exc, tb)
 
     @staticmethod
-    def _make_namespace_tuple(namespace: Union[str, Tuple[str, ...]]) -> Tuple[bytes, ...]:
+    def _make_namespace_tuple(
+            namespace: Union[str, Tuple[Union[str, bytes], ...]]
+    ) -> Tuple[bytes, ...]:
         """Convert string or tuple into bytes tuple.
 
         Splits on '/' by default. Use '\\/' to escape a literal slash
@@ -6502,6 +6506,30 @@ class _MOQTSessionMixin:
         return await asyncio.wait_for(
             self._namespace_announcements.get(), timeout=timeout)
 
+    def register_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]],
+            handler: Callable[[Publish], Any]) -> None:
+        """Hand the peer's PUBLISHes whose namespace starts with `prefix`
+        to `handler(msg)` instead of the await_publish() queue; the
+        longest matching prefix wins. The handler accepts with
+        publish_ok() or refuses with subscribe_error(); it may be a
+        coroutine function."""
+        self._publish_routes[self._make_namespace_tuple(prefix)] = handler
+
+    def unregister_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]]) -> None:
+        self._publish_routes.pop(self._make_namespace_tuple(prefix), None)
+
+    def _publish_route(self, namespace) -> Optional[Callable]:
+        """The handler of the longest route prefix of `namespace`."""
+        ns = tuple(namespace or ())
+        best = None
+        for prefix, handler in self._publish_routes.items():
+            if ns[:len(prefix)] == prefix and (
+                    best is None or len(prefix) > len(best[0])):
+                best = (prefix, handler)
+        return None if best is None else best[1]
+
     async def await_publish(self, timeout: float = 10.0,
                             trackname: Optional[str] = None):
         """Wait for a PUBLISH (track announcement) from the relay.
@@ -6958,7 +6986,11 @@ class _MOQTSessionMixin:
 
     async def _handle_publish(self, msg: Publish) -> None:
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        self._queue_announcement(self._publish_announcements, msg, "PUBLISH")
+        route = (self._publish_route(msg.track_namespace)
+                 if self._publish_routes else None)
+        if route is None:
+            self._queue_announcement(self._publish_announcements, msg,
+                                     "PUBLISH")
         unclaimed = self._unclaimed_publishes
         if unclaimed is None:
             unclaimed = self._unclaimed_publishes = OrderedDict()
@@ -6967,6 +6999,10 @@ class _MOQTSessionMixin:
             unclaimed[rid] = None
         if len(unclaimed) > self.ANNOUNCEMENT_QUEUE_MAX:
             unclaimed.popitem(last=False)
+        if route is not None:
+            result = route(msg)
+            if inspect.isawaitable(result):
+                await result
 
     async def _handle_publish_ok(self, msg: PublishOk) -> None:
         """Subscriber accepted our PUBLISH.
