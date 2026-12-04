@@ -48,9 +48,15 @@ With --player-base or $AIOMOQT_PLAYER_URL set, each run prints a
 ready-to-paste player URL per relay. Relays on different drafts need a
 --draft all of them accept.
 
-When the duration ends, or on SIGINT/SIGTERM, each track ends with End of
-Track, then PUBLISH_DONE TRACK_ENDED, then PUBLISH_NAMESPACE_DONE for an
-announced namespace. `-t 0` sets no duration: the run lasts until a signal.
+When the duration ends, the source ends, or on SIGINT/SIGTERM, a last
+catalog group carries an independent catalog with isComplete and no
+tracks (msf-01 §11.3); each track then ends with End of Track, then
+PUBLISH_DONE TRACK_ENDED, then PUBLISH_NAMESPACE_DONE for an announced
+namespace. `-t 0` sets no duration: the run lasts until a signal.
+
+Catalog Group IDs start at the wall clock in milliseconds and media
+tracks at --initial-group-id, so a restarted publisher numbers on above
+the groups a relay still holds from the last run.
 
 Exit status: 0 when the duration ends or on SIGINT/SIGTERM; 2 for a usage
 error; 64 when an object does not fit a datagram; 69 when no relay can be
@@ -328,6 +334,14 @@ def parse_args():
                              'GOAWAY redials at once, to its New Session URI '
                              'if it gives one. '
                              'Default: a lost relay is dropped')
+    parser.add_argument('--initial-group-id', type=_group_id, default=0,
+                        metavar='N',
+                        help='First Group ID of every media track (and its '
+                             'media timeline); a restarted publisher passes '
+                             'one above the last run\'s largest. Not with '
+                             '--timestamp-mapping, whose Group IDs follow '
+                             'the media timestamps, except with --msfts '
+                             '(default: 0)')
     map_group = parser.add_argument_group('object mapping')
     map_group.add_argument(
         '--video-subgroups', choices=('group', 'object'), default='group',
@@ -452,6 +466,10 @@ def parse_args():
         if not args.ts:
             parser.error('--ts-cadence applies to --ts only')
         args.timestamp_mapping = True
+    if (args.initial_group_id and args.timestamp_mapping
+            and not getattr(args, 'msfts', False)):
+        parser.error('--initial-group-id: --timestamp-mapping numbers '
+                     'groups from the media timestamps')
     if args.start_at is not None:
         if not args.timestamp_mapping:
             parser.error('--start-at needs --timestamp-mapping')
@@ -511,6 +529,16 @@ def _check_msfts(parser, args) -> None:
              args.audio_frames_per_group is not None)):
         if on:
             parser.error(f'{flag} does not apply to --msfts')
+
+
+def _group_id(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if not 0 <= n < 1 << 62:
+        raise argparse.ArgumentTypeError(f'{text!r}: not in 0..2^62-1')
+    return n
 
 
 def _cadence(text: str) -> TsCadence:
@@ -1009,14 +1037,24 @@ async def _feed_ts_live(tracks: dict, fh, dmx: TsDemuxer, first, args,
 
 
 class _Publisher(FanoutPublisher):
-    """FanoutPublisher giving each media track the --delivery-timeout."""
+    """FanoutPublisher giving each media track the --delivery-timeout and
+    its first Group ID (`group_base`, see _send()); catalog groups start
+    at the wall clock in ms, above any earlier run's."""
 
     delivery_timeout = 0
+    group_base = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        first = int(time.time() * 1000)
+        for m in self.catalog_track.members:
+            m.next_group = first
 
     def add_track(self, track):
         if self.delivery_timeout:
             track.object_delivery_timeout = self.delivery_timeout
             track.subgroup_delivery_timeout = self.delivery_timeout
+        track.group_base = self.group_base
         return super().add_track(track)
 
 
@@ -1107,8 +1145,9 @@ class _MsftsRun:
             self.session, self.args.namespace, self.name,
             fetch_history_bytes=history))
         if self.args.timestamp_mapping:
-            self.track.frindell = msfts.PcrTimestamps(first_group,
-                                                      _now_us())
+            self.track.frindell = msfts.PcrTimestamps(
+                first_group + getattr(self.args, 'initial_group_id', 0),
+                _now_us())
         self.stats[self.name] = _TrackStats()
         self.timeline = MediaTimeline()
         self.timeline_track = pub.add_track(MediaTimelinePublisher(
@@ -1154,8 +1193,10 @@ class _MsftsRun:
         if (sent and o.key and self.timeline is not None
                 and o.pts is not None):
             await _send(self.timeline_track, self._timeline_stats,
-                        self.timeline.add(o.pts // 90, o.group, 0,
-                                          o.at_us // 1000),
+                        self.timeline.add(
+                            o.pts // 90,
+                            o.group + getattr(self.track, 'group_base', 0), 0,
+                            o.at_us // 1000),
                         True, group_id=o.group, end=True)
 
     async def _next(self, generation: int, first_group: int) -> None:
@@ -1612,7 +1653,10 @@ async def _send(track, stats, payload: bytes, key: bool,
     LOC timestamps without a TIMESCALE property are µs since the Unix
     epoch — players schedule against the wall clock. Paced sources pass
     their scheduled capture time; a live source without its own clock is
-    stamped at send time."""
+    stamped at send time.
+
+    A key frame's `group_id`, else the track's next group, counts from
+    the track's `group_base` (--initial-group-id)."""
     if track.demand[0] == 0:
         stats.dropped += 1
         return False
@@ -1627,6 +1671,9 @@ async def _send(track, stats, payload: bytes, key: bool,
         kw['capture_us'] = timestamp
         if key and group_id is None:
             group_id = frindell.group_for(timestamp)
+    base = getattr(track, 'group_base', 0)
+    if key and base:
+        group_id = base if group_id is None else base + group_id
     await track.send_frame(payload, key_frame=key, timestamp=stamp,
                            group_id=group_id, **kw)
     # lag: how late the frame already was when we got it (source, pipe,
@@ -2017,12 +2064,15 @@ async def _redial(ep: _Endpoint, pub: FanoutPublisher, start: dict,
 async def _shutdown(pub: FanoutPublisher, sessions: list,
                     announced: bool, ended: bool = False) -> None:
     """End the run in about a second: refuse new SUBSCRIBEs and
-    FETCHes, End of Track and PUBLISH_DONE on every track (`ended`: the
-    feeders already ended them), PUBLISH_NAMESPACE_DONE for an announced
-    namespace, then close each session once its peer has acknowledged
-    all of it."""
+    FETCHes, the closing catalog, End of Track and PUBLISH_DONE on every
+    track (`ended`: the feeders already ended them),
+    PUBLISH_NAMESPACE_DONE for an announced namespace, then close each
+    session once its peer has acknowledged all of it."""
     for s in sessions:
         s.drain()
+    if pub.catalog_track.catalog is not None:
+        await pub.catalog_track.publish_catalog(Catalog.closing(
+            int(time.time() * 1000), pub.catalog_track.catalog.version))
     if not ended:
         for track in pub.tracks.values():
             track.end()
@@ -2230,6 +2280,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
         pub = _Publisher(sessions, args.namespace,
                          None if args.no_catalog else catalog)
         pub.delivery_timeout = args.delivery_timeout
+        pub.group_base = getattr(args, 'initial_group_id', 0)
         stats = {}
         feeders = []
         if ingest is not None:
