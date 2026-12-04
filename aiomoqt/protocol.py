@@ -693,13 +693,14 @@ class _MOQTSessionMixin:
         self._publish_announcements: asyncio.Queue = asyncio.Queue(
             maxsize=self.ANNOUNCEMENT_QUEUE_MAX)
         self._announcements_overflowing: Set[str] = set()
-        # Namespace prefix -> handler for the peer's PUBLISHes under it.
-        self._publish_routes: Dict[Tuple[bytes, ...], Callable] = {}
-        # Our SUBSCRIBE_TRACKS request id -> (prefix, parameters,
-        # on_skipped), for PUBLISH_SKIPPED.
-        self._tracks_requests: Dict[int, tuple] = {}
 
     ANNOUNCEMENT_QUEUE_MAX = 1024
+    # Namespace prefix -> handler for the peer's PUBLISHes under it;
+    # None until the first route.
+    _publish_routes: Optional[Dict[Tuple[bytes, ...], Callable]] = None
+    # Our SUBSCRIBE_TRACKS request id -> (prefix, parameters, on_skipped),
+    # for PUBLISH_SKIPPED; None until the first.
+    _tracks_requests: Optional[Dict[int, tuple]] = None
     # Queued PUBLISH request id -> its PUBLISH_DONE, None until one
     # arrives; dropped once a done handler registers. Bounded.
     _unclaimed_publishes: Optional[
@@ -1320,7 +1321,7 @@ class _MOQTSessionMixin:
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
             self._subscriptions.pop(rid, None)
-            if rid is not None:
+            if rid is not None and self._tracks_requests:
                 self._tracks_requests.pop(rid, None)
             return
         if isinstance(msg, FetchOk):
@@ -6497,6 +6498,8 @@ class _MOQTSessionMixin:
             namespace_prefix=ns,
             parameters=parameters,
         )
+        if self._tracks_requests is None:
+            self._tracks_requests = {}
         self._tracks_requests[request_id] = (ns, dict(parameters),
                                              on_skipped)
         if self._profile.control_uni_pair:
@@ -6527,17 +6530,20 @@ class _MOQTSessionMixin:
         longest matching prefix wins. The handler accepts with
         publish_ok() or refuses with subscribe_error(); it may be a
         coroutine function."""
+        if self._publish_routes is None:
+            self._publish_routes = {}
         self._publish_routes[self._make_namespace_tuple(prefix)] = handler
 
     def unregister_publish_route(
             self, prefix: Union[str, Tuple[bytes, ...]]) -> None:
-        self._publish_routes.pop(self._make_namespace_tuple(prefix), None)
+        if self._publish_routes:
+            self._publish_routes.pop(self._make_namespace_tuple(prefix), None)
 
     def _publish_route(self, namespace) -> Optional[Callable]:
         """The handler of the longest route prefix of `namespace`."""
         ns = tuple(namespace or ())
         best = None
-        for prefix, handler in self._publish_routes.items():
+        for prefix, handler in (self._publish_routes or {}).items():
             if ns[:len(prefix)] == prefix and (
                     best is None or len(prefix) > len(best[0])):
                 best = (prefix, handler)
@@ -6998,7 +7004,7 @@ class _MOQTSessionMixin:
         explicitly (d22 §3.6.3)."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         entry = (None if msg.request_id is None
-                 else self._tracks_requests.get(msg.request_id))
+                 else (self._tracks_requests or {}).get(msg.request_id))
         if entry is None:
             return
         prefix, carried, on_skipped = entry
