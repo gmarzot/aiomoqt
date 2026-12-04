@@ -365,7 +365,8 @@ class A2aAgent:
                     obj.object_id, bytes(obj.payload)),
                 wait_response=True)
         except MOQTRequestError as exc:
-            raise A2aError(f"task {task_id!r}: {exc}") from exc
+            raise A2aError(f"task {task_id!r}: {exc}", code=exc.error_code,
+                           reason=exc.reason) from exc
         await session.await_fetch_done(ok.request_id, self.timeout)
         doc = decode(got.get(0, b""))
         if doc is None or "task" not in doc:
@@ -395,7 +396,8 @@ class A2aAgent:
         try:
             ok = await session._await_routed(rid)
         except MOQTRequestError as exc:
-            raise A2aError(f"SUBSCRIBE to task {task_id!r}: {exc}") from exc
+            raise A2aError(f"SUBSCRIBE to task {task_id!r}: {exc}",
+                           code=exc.error_code, reason=exc.reason) from exc
         last: Optional[Tuple[int, int]] = None
         started = False
         try:

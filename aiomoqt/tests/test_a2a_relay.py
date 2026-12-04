@@ -10,7 +10,8 @@ import contextlib
 import pytest
 
 from aiomoqt.agent.a2a import (
-    CANCELED, COMPLETED, WORKING, A2aAgent, A2aTrack, a2a_namespace, parse,
+    CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
+    a2a_namespace, parse,
 )
 from aiomoqt.agent.mcp import McpError
 from aiomoqt.tools import moq_interop_relay as relay
@@ -177,3 +178,13 @@ async def test_draft_18_is_refused(use_quic):
                          18) as connect:
         with pytest.raises(McpError, match="draft 20"):
             await A2aAgent(await connect(), _DIALOG, "x").start()
+
+
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_refused_get_task_carries_the_request_error(use_quic):
+    async with _relay(port(_BASE, 30, 22, use_quic), use_quic,
+                      22) as connect:
+        client = A2aAgent(await connect(), _DIALOG, "client")
+        with pytest.raises(A2aError) as refused:
+            await client.get_task("worker", "no-such-task")
+        assert refused.value.code is not None and refused.value.reason
