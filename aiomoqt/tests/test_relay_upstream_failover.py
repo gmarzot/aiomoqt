@@ -442,6 +442,10 @@ async def test_edge_fails_over_to_the_next_dialled_origin(
     _assert_clean(res)
     assert set(res["serving_after"].values()) == {1 - "AB".index(
         res["victim"])}, res["serving_after"]
+    if how == "sigkill":
+        # The silence leaves a hole only the gap FETCH fills.
+        assert sum("gap repair" in m and "fetched" in m
+                   for m in res["edge_log"]) == len(_NAMES), res["edge_log"]
 
 
 @pytest.mark.asyncio
