@@ -194,7 +194,6 @@ class _Exchange:
         self.queue: asyncio.Queue = asyncio.Queue()
         self._objects: Dict[int, Dict[str, Any]] = {}
         self._next = 0
-        self.alias: Optional[int] = None
         self._streams_ended = 0
         self._stream_count: Optional[int] = None
         self._closer: Optional[asyncio.Task] = None
@@ -454,7 +453,6 @@ class A2aAgent:
     def _accept_response(self, msg: Any, rid: bytes) -> None:
         session = self.session
         ex = self._exchanges[rid]
-        ex.alias = msg.track_alias
         session.register_stream_end_handler(msg.track_alias,
                                             ex.stream_ended)
         accept_publish(
