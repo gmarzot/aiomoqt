@@ -98,7 +98,7 @@ class McpMoqtClient:
         self.session.unregister_publish_route(self.scope)
         for track in self._requests.values():
             if track.session is self.session:
-                track.close()
+                track.end()
         for call in list(self._calls.values()):
             call.fail(McpError("client closed"))
 

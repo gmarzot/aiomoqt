@@ -103,13 +103,13 @@ def progress_token(msg: Dict[str, Any]) -> Any:
 
 class PairTrack(PublishedTrack):
     """One side of a pair: JSON-RPC messages at explicit (group, object)
-    numbers, kept for FETCH and fill, cacheable for `retain_ms`."""
-
-    mapping = StreamMapping.PER_OBJECT
+    numbers, kept for FETCH and fill, cacheable for `retain_ms`. PER_GROUP
+    `mapping` keeps a group's objects in order on one stream."""
 
     def __init__(self, session: Any, namespace: Namespace, name: bytes, *,
                  retain_ms: int = RETAIN_MS, priority: int = PRIORITY_PAIRS,
-                 history_bytes: int = HISTORY_BYTES):
+                 history_bytes: int = HISTORY_BYTES,
+                 mapping: StreamMapping = StreamMapping.PER_OBJECT):
         check_full_name(namespace, name)
         # The track takes a namespace tuple and a bytes name as given.
         ns: Any = namespace
@@ -119,6 +119,7 @@ class PairTrack(PublishedTrack):
             fetch_history_bytes=history_bytes,
             track_properties=({ParamType.MAX_CACHE_DURATION: retain_ms}
                               if retain_ms else None))
+        self.mapping = mapping
         self._queue: asyncio.Queue = asyncio.Queue()
         self._next: Dict[int, int] = {}
 
@@ -128,7 +129,8 @@ class PairTrack(PublishedTrack):
         object_id = self._next.get(group, 0)
         self._next[group] = object_id + 1
         payload = encode(message)
-        self._remember(group, object_id, payload, subgroup_id=object_id)
+        self._remember(group, object_id, payload, subgroup_id=(
+            object_id if self.mapping is StreamMapping.PER_OBJECT else 0))
         self._queue.put_nowait((group, object_id, payload))
         return object_id
 
@@ -146,12 +148,9 @@ class PairTrack(PublishedTrack):
                             group_start=object_id == 0)
 
     def close(self) -> None:
-        """End the track after what is queued: End of Track, then
-        PUBLISH_DONE."""
-        if self._production is not None and not self._production.done():
-            self._queue.put_nowait(None)
-        else:
-            self.end()
+        """End the track once what is queued is sent: End of Track, then
+        PUBLISH_DONE. end() ends it now."""
+        self._queue.put_nowait(None)
 
 
 class RequestTrack(PairTrack):
