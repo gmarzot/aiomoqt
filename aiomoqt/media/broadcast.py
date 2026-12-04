@@ -715,6 +715,12 @@ _KEEP_GROUPS = 8
 # retransmission waits of a real path, below a one-second video group.
 MIN_LOSS_SPAN_S = 0.5
 
+# FAILOVER: the active relay's span until its first object, counted
+# from its SUBSCRIBE_OK.
+FIRST_OBJECT_SPAN_S = 3.0
+# FAILOVER: how long attach() waits for the first relay listed to come up.
+LEAD_WAIT_S = 2.0
+
 MERGE = "merge"
 FAILOVER = "failover"
 HA_MODES = (MERGE, FAILOVER)
@@ -734,6 +740,8 @@ class _Feed:
         # group duration, and the largest gaps between objects in the
         # current and the previous group.
         self.last_rx: Optional[float] = None
+        # last_rx as of its SUBSCRIBE_OK: equal until its first object.
+        self.ok_rx: Optional[float] = None
         self.last_head: Optional[float] = None
         self.group_s: Optional[float] = None
         self.gap = 0.0
@@ -947,9 +955,12 @@ class MsftsFeeds:
     A relay is lost when its session goes (down()), when a subscription
     through it ends early, or when it delivers no object for its span
     (_Feed.span): in MERGE only while another feed delivers, in
-    FAILOVER only with a standby up. on_lost(key) then asks the caller
+    FAILOVER only with a standby up (FIRST_OBJECT_SPAN_S until the
+    active relay's first object). on_lost(key) then asks the caller
     to close and re-dial that session; up(key, session) brings it back,
-    as a feed (MERGE) or a standby (FAILOVER). `keys` order the relays.
+    as a feed (MERGE) or a standby (FAILOVER). `keys` order the relays:
+    FAILOVER starts on the first if it is up by `wait_by` (LEAD_WAIT_S
+    into attach() by default), else on the first one up.
     on_subscribed(session) runs as each subscription is made; `closed`
     resolves when the track ends."""
 
@@ -976,6 +987,8 @@ class MsftsFeeds:
         # Subgroups taken over -> the feed carrying them.
         self._adopted: Dict[tuple, Any] = {}
         self.active = None
+        self.wait_by: Optional[float] = None
+        self._upped = asyncio.Event()
         self.switches = 0
         self.rejoins = 0
         loop = asyncio.get_running_loop()
@@ -1002,6 +1015,7 @@ class MsftsFeeds:
         f.ups += 1
         if f.ups > 1:
             self.rejoins += 1
+        self._upped.set()
         if self.track is None or self._closing:
             return
         if self.mode == MERGE:
@@ -1052,6 +1066,8 @@ class MsftsFeeds:
         raises the refusal when none can."""
         if self.track is not None:
             raise RuntimeError("MsftsFeeds carries one track")
+        if self.mode == FAILOVER:
+            await self._await_lead()
         out: Union[MsftsTrackSubscriber, _LocRepair] = (
             track if isinstance(track, MsftsTrackSubscriber)
             else _LocRepair(track, self.repair_s))
@@ -1075,6 +1091,19 @@ class MsftsFeeds:
         except asyncio.TimeoutError:
             raise RuntimeError(f"no relay subscribed in "
                                f"{self.setup_timeout:g} s") from None
+
+    async def _await_lead(self) -> None:
+        """Wait until the first relay listed is up or `wait_by`."""
+        lead = next(iter(self.feeds.values()))
+        if self.wait_by is None:
+            self.wait_by = _now() + LEAD_WAIT_S
+        while lead.session is None and not self._closing:
+            left = self.wait_by - _now()
+            if left <= 0:
+                return
+            self._upped.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._upped.wait(), left)
 
     def _chain_end(self, prev):
         def on_end():
@@ -1137,7 +1166,7 @@ class MsftsFeeds:
             sub.track_alias,
             lambda g, sg, clean=True, reset_code=0, _f=f, _s=sub:
                 self._stream_ended(_f, _s, g, sg, clean, reset_code))
-        f.last_rx = _now()
+        f.last_rx = f.ok_rx = _now()
         if not self._carrying(out.session):
             out.session = session
         logger.info(f"MsftsFeeds: {f.key}: subscribed ({self.mode})")
@@ -1377,7 +1406,9 @@ class MsftsFeeds:
         for f in list(self.feeds.values()):
             if f.sub is None or f.subscribing or f.last_rx is None:
                 continue
-            span = f.span(self.setup_timeout)
+            span = (FIRST_OBJECT_SPAN_S
+                    if self.mode == FAILOVER and f.last_rx == f.ok_rx
+                    else f.span(self.setup_timeout))
             if now - f.last_rx >= span and self._silent(f):
                 self._lost(f, f"no object for {span:.2f} s")
                 continue
@@ -1453,6 +1484,7 @@ class MediaFeeds:
         self.rejoins = 0
         self.closed = asyncio.get_running_loop().create_future()
         self._closing = False
+        self._wait_by: Optional[float] = None
 
     def carries(self, track) -> bool:
         return True
@@ -1476,6 +1508,10 @@ class MediaFeeds:
                         setup_timeout=self.setup_timeout,
                         repair_s=self.repair_s, on_lost=self._lost,
                         on_subscribed=self._subscribed)
+        # One wait for the first relay, shared by every track.
+        if self._wait_by is None:
+            self._wait_by = _now() + LEAD_WAIT_S
+        tf.wait_by = self._wait_by
         for k, r in self.feeds.items():
             if r.session is not None:
                 tf.up(k, r.session)
