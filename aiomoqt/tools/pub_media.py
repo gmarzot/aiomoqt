@@ -1118,6 +1118,7 @@ class _MsftsRun:
         self.stats: dict = {}
         self.generation = packager.generation
         self.name = _msfts_name(args, packager)
+        packager.name = self.name
         self.track: Any = None
         self.timeline_track: Any = None
         self.timeline: Optional[MediaTimeline] = None
@@ -1185,6 +1186,7 @@ class _MsftsRun:
         return self._backlog is not None
 
     async def _send(self, o) -> None:
+        self.track.pcr_steps = self.packager.pcr_steps
         frindell = getattr(self.track, 'frindell', None)
         at = o.at_us if frindell is None else frindell.wall_us(o.pcr, o.at_us)
         sent = await _send(self.track, self.stats[self.name], o.payload,
@@ -1210,6 +1212,7 @@ class _MsftsRun:
         self.stats.pop(old, None)
         self.generation = generation
         self.name = _msfts_name(self.args, self.packager)
+        self.packager.name = self.name
         self.timeline_track = self.timeline = None
         for t in self.add_tracks(self.pub, first_group):
             await self.pub.publish_track(t)
@@ -1846,6 +1849,9 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             tracks[name] = dict(objects=objects, groups=st.groups,
                                 kbps=round(kbps), dropped=st.dropped,
                                 discarded=discarded, forwarding=forwarding)
+            steps = getattr(track, 'pcr_steps', None)
+            if steps is not None:
+                tracks[name]['pcr_steps'] = steps
             relays = to_relays.get(name)
             if relays is not None:
                 tracks[name]['sent'] = [n for n, _ in relays]
@@ -1855,7 +1861,8 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
                     + (f" · lag {lag[0]:.0f}/{lag[1]:.0f} ms" if lag else "")
                     + (f" · tx {lag[2]:.1f} ms" if lag and lag[2] >= 0.05 else "")
                     + (f" · dropped {st.dropped}" if st.dropped else "")
-                    + (f" · discarded {discarded}" if discarded else ""))
+                    + (f" · discarded {discarded}" if discarded else "")
+                    + (f" · pcr steps {steps}" if steps else ""))
             if track is not None and len(pub.sessions) > 1:
                 have, total = track.demand
                 line += f" · demand {have}/{total}"

@@ -177,9 +177,13 @@ class TsPlayout:
     with `buffer_ms` and `release`, due() / pop() give the packets to
     release.
 
-    `pcr_pid` (the catalog's mpeg2tsPcrPid) holds until the stream's PMT
-    names one, which takes precedence (msfts-02 §6); None takes the
-    first PID seen carrying a PCR. A PCR PID change is a discontinuity.
+    `packet_size` is the track's (188, or 192 for M2TS source packets,
+    read after their prefix and released whole). `pcr_pid` (the catalog's
+    mpeg2tsPcrPid) holds until the stream's PMT names one, which takes
+    precedence (msfts-02 §6); `init` (the catalog's initialization data)
+    gives the PAT and PMT before the stream repeats them (§6.12). None
+    takes the first PID seen carrying a PCR. A PCR PID change is a
+    discontinuity.
     `late` is 'drop' or 'emit'. switch() moves on to the next track of
     the stream (`switches`). `arrival_log` gets a JSON line per PCR: the PCR,
     its arrival and its release time, wall-clock ns. Without an object's
@@ -190,9 +194,13 @@ class TsPlayout:
                  buffers=BUFFERS_MS, pcr_pid: Optional[int] = None,
                  wall_offset_ns: int = 0,
                  arrival_log: Optional[IO[str]] = None,
-                 release: bool = True):
+                 release: bool = True, packet_size: int = TS_PACKET,
+                 init: Optional[bytes] = None):
         if late not in ('drop', 'emit'):
             raise ValueError(f"late {late!r}")
+        if packet_size not in (TS_PACKET, TS_PACKET + 4):
+            raise ValueError(f"packet_size {packet_size}")
+        self.packet_size = packet_size
         self.buffer_ms = buffer_ms
         self.release = release and buffer_ms is not None
         self.emit_late = late == 'emit'
@@ -209,6 +217,8 @@ class TsPlayout:
         self.reconnects = 0
         self.switches = 0
         self._psi = Psi()
+        self._init = init
+        self._feed_init()
         self._repcr = False
         self.dups = 0
         self.e2e_source: Optional[str] = None
@@ -262,18 +272,34 @@ class TsPlayout:
         self._held = []
         self._release(payload, avail, taus)
 
-    def switch(self) -> None:
-        """The stream goes on in the next track: its groups start over,
-        and the packets the publisher dropped before its first random
-        access point are no CC error."""
+    def switch(self, init: Optional[bytes] = None) -> None:
+        """The stream goes on in the next track, whose initialization
+        data is `init`: its groups start over, and the packets the
+        publisher dropped before its first random access point are no CC
+        error."""
         self.switches += 1
         self._loc = None
         self._cc = {}
         self._psi = Psi()
+        self._init = init
+        self._feed_init()
         self._hold = self._lost = True
         self._groups.clear()
         self._timeline.clear()
         self._timeline_floor = 0
+
+    def _feed_init(self) -> None:
+        """The PAT and PMT of the initialization data into the PSI."""
+        init, size = self._init, self.packet_size
+        if not init or len(init) % size:
+            return
+        pre = size - TS_PACKET
+        for i in range(pre, len(init), size):
+            pid = ((init[i + 1] & 0x1F) << 8) | init[i + 2]
+            if init[i] == 0x47 and (pid == 0 or pid == self._psi.pmt_pid):
+                self._psi.feed(init, i, pid, init[i + 1] & 0x40)
+        if self._psi.pcr_pid is not None:
+            self.pcr_pid = self._psi.pcr_pid
 
     def timeline(self, records) -> None:
         """MSF media timeline records [media ms, [group, object], wall
@@ -334,7 +360,8 @@ class TsPlayout:
         cc_map = self._cc
         n = len(payload)
         idx = self._idx
-        for i in range(0, n - TS_PACKET + 1, TS_PACKET):
+        size = self.packet_size
+        for i in range(size - TS_PACKET, n - TS_PACKET + 1, size):
             b1 = payload[i + 1]
             pid = ((b1 & 0x1F) << 8) | payload[i + 2]
             b3 = payload[i + 3]
@@ -472,6 +499,7 @@ class TsPlayout:
         if not self.release:
             return
         q = self.queue
+        size = self.packet_size
         due0 += m.ns + m.shift
         for j, tau in enumerate(taus):
             if j < k:
@@ -482,7 +510,7 @@ class TsPlayout:
                 at = due0 + tau
             if q and at < q[-1][0]:
                 at = q[-1][0]
-            q.append((at, payload[j * TS_PACKET:(j + 1) * TS_PACKET]))
+            q.append((at, payload[j * size:(j + 1) * size]))
 
     # -- output --
 
