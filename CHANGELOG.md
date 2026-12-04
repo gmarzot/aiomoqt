@@ -3,6 +3,8 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- `AgentSession.reader()` raises `AgentError` on a refused SUBSCRIBE, as `fetch()` and `Writer.start()` do on a refused FETCH or PUBLISH_NAMESPACE; it raised `MOQTRequestError`. `AgentError` gains `code` and `reason`, set from the request error.
+- `aiomoqt/examples/agent_example.py`: an `aiomoqt.agent` writer and bounded reader over one loopback connection, specs from JSON.
 - `sub_media --ha` also carries LOC, CMAF and LOCMAF tracks (`--out`, `--pipe`, `--frame-log`, `--analyze`), FETCHing what failover skips with `--repair`, and takes the catalog through every relay up (`MediaFeeds`, `MediaSubscriber.follow_catalog()`).
 - `sub_media URL URL [URL ...] --ha merge|failover` takes one mpeg2ts track through two or more relays as one output: merge subscribes through every relay and keeps the first copy of each Object; failover subscribes through one, keeps the others standing by in the order given, and on losing it (session closed, GOAWAY, or no Object for a group's time) switches and FETCHes what it missed. A lost relay is re-dialed and rejoins; `--keepalive` defaults to 10 s so idle standbys are not closed. `--analyze` rows gain `ha` (per relay: url, up, role, objects, copies, lag_ms; switches; repair) and count rejoins in `reconnects`. `MsftsFeeds`, `MediaSubscriber(feeds=)`; `cli.add_optional_endpoints`.
 - With `--repair`, an mpeg2ts subscriber FETCHes the objects its order has waited `hold_s` for before skipping past them, and no longer releases a later group ahead of one still being repaired. `MsftsTrackSubscriber.repair_sources` gives other sessions to try when a FETCH is refused, cut short or empty; with `--ha` they are the other live relays, for a group one relay never had.

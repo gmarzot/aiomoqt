@@ -8,17 +8,29 @@ Guide for agents using the installed `aiomoqt` package: an asyncio implementatio
 Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
 (`PublishedTrack`, `SubscribedTrack`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
 (its `__all__`), `aiomoqt.types` (`MOQTMessageType`, `ParamType`, `SetupParamType`,
-`MOQTRequestError`), and `aiomoqt.messages` when building frames explicitly.
-
-`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs that round-trip
-through JSON, run by `AgentSession` as `Reader` / `Writer` handles. It is provisional through
-0.13.x: names and fields may change without a deprecation cycle.
+`MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
+(its `__all__`; see Agent API below).
 
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
 `aiomoqt.utils.workers`. Prefer the track layer over hand-driving the session:
 `PublishedTrack` owns stream setup, subgroup writing, pacing and the TX budget;
 `SubscribedTrack` owns reassembly and FETCH/JOIN. The package ships `py.typed`.
+
+## Agent API
+
+`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs (`SubscribeSpec`,
+`FetchSpec`, `PublishSpec`) that round-trip through JSON, run by `AgentSession` on one connection
+as bounded `Reader` and push `Writer` handles. `aiomoqt.agent.schema.json_schema()` and
+`tool_schema()` emit the specs' JSON Schema. `python -m aiomoqt.examples.agent_example` runs it
+over loopback (`-Q` for raw QUIC). It is provisional: names and fields may change without a
+deprecation cycle.
+
+Every `aiomoqt.agent` exception is an `AgentError`. A refused SUBSCRIBE (`reader()`), FETCH (`fetch()`) or
+PUBLISH_NAMESPACE (`Writer.start()`) raises `AgentError` whose `code` and `reason` are the
+`MOQTRequestError`'s (also its `__cause__`); they are None on other failures. A spec that does not
+parse raises `SpecError` (a `ValueError`); a field set to a value the runtime does not implement
+raises `Unsupported` (a `NotImplementedError`) instead of being ignored.
 
 ## Drafts
 
