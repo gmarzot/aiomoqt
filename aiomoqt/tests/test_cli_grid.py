@@ -26,7 +26,8 @@ TOOLS = [
     "pub_media", "sub_media", "abr_ingest", "moq_fabric_probe", "moq_fabric_bench",
 ]
 
-EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example"]
+EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
+            "agent_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {

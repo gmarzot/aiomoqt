@@ -1,8 +1,11 @@
 """The agent runtime over a real session, two tracks on one session over
 raw QUIC and WebTransport: namespace announcement, reader completion,
-concurrent fetches, per-peer send counts, and refusals."""
+concurrent fetches, per-peer send counts, refusals and the example."""
 import asyncio
 import contextlib
+import json
+import subprocess
+import sys
 import time
 
 import pytest
@@ -19,6 +22,7 @@ from aiomoqt.types import (
 )
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._procs import ENV, REPO
 from aiomoqt.tests.test_fetch_serving import (
     _GROUP, _NS as _FETCH_NS, _SIZES, _loopback as _fetch_loopback,
 )
@@ -316,3 +320,20 @@ async def test_a_refused_reader_raises_agent_error(use_quic):
     finally:
         quic_server.close()
 
+
+# -- the shipped example -----------------------------------------------------
+
+@requires_certs
+@_TRANSPORTS
+def test_agent_example_runs_end_to_end(use_quic):
+    count = 5
+    cmd = [sys.executable, "-m", "aiomoqt.examples.agent_example",
+           "-Q" if use_quic else "-W", "-p", str(_port(5, use_quic)),
+           "--cert", CERT, "--key", KEY, "--count", str(count)]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                       cwd=REPO, env=ENV)
+    assert p.returncode == 0, p.stdout + p.stderr
+    rows = [json.loads(line) for line in p.stdout.splitlines()]
+    assert [r["value"]["step"] for r in rows] == list(range(count))
+    assert [(r["group"], r["object"]) for r in rows] == [
+        (i // 2, i % 2) for i in range(count)]
