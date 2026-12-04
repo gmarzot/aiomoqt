@@ -179,7 +179,9 @@ async def run(args) -> int:
     cert, key = _listener_cert(args)
     node = FabricNode(node_id=node_id, label=label, metric=args.node_metric,
                       peers=args.peer or (), bind=args.bind, port=args.port,
-                      cert=cert, key=key, keepalive=args.keepalive)
+                      cert=cert, key=key, keepalive=args.keepalive,
+                      **({'idle_timeout': args.idle_timeout}
+                         if args.idle_timeout is not None else {}))
     cond = args.exit_on
     print(f"moq-fabric-probe: node {node_id_format(node.node_id)} "
           f"(0x{node.node_id:016x}) contact={label!r} "
