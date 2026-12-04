@@ -224,14 +224,14 @@ async def run(args) -> int:
                          label=f"{label}-pub" if args.role == 'both' else label,
                          peers=peers[:1] if args.role == 'both' else peers,
                          bind=args.bind, port=args.port, cert=cert, key=key,
-                         metric=args.node_metric, keepalive=1.5)
+                         metric=args.node_metric)
     if args.role in ('sub', 'both'):
         sub = FabricNode(node_id=None if pub else node_id,
                          label=f"{label}-sub" if pub else label,
                          peers=peers[-1:] if pub else peers,
                          bind=None if pub else args.bind,
                          port=0 if pub else args.port, cert=cert, key=key,
-                         metric=args.node_metric, keepalive=1.5)
+                         metric=args.node_metric)
     nodes = [n for n in (pub, sub) if n is not None]
     for n in nodes:
         print(f"moq-fabric-bench: {'pub' if n is pub else 'sub'} node "

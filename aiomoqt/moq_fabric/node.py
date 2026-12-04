@@ -58,7 +58,13 @@ from aiomoqt.utils.stats import TrackStats
 
 LEAF_METRIC = 1 << 32
 DEFAULT_LABEL = "aiomoqt-peer"
-IDLE_TIMEOUT = 5.0
+# Peer session transport parameters, as moq-fabric sets them.
+IDLE_TIMEOUT = 20.0
+KEEPALIVE = 1.0
+MAX_STREAMS_BIDI = 2048
+MAX_STREAMS_UNI = 4096
+MAX_STREAM_DATA = 1 << 20
+MAX_DATA = 16 << 20
 REDIAL_INTERVAL = 2.0
 CONNECT_TIMEOUT = 5.0
 MAX_EVENTS = 100_000
@@ -613,7 +619,7 @@ class FabricNode:
                  peers: Sequence[Tuple[str, int]] = (),
                  bind: Optional[str] = None, port: int = 0,
                  cert: Optional[str] = None, key: Optional[str] = None,
-                 keepalive: Optional[float] = 1.5,
+                 keepalive: Optional[float] = KEEPALIVE,
                  idle_timeout: float = IDLE_TIMEOUT,
                  redial_interval: float = REDIAL_INTERVAL,
                  connect_timeout: float = CONNECT_TIMEOUT,
@@ -776,7 +782,11 @@ class FabricNode:
     def _quic_config(self, client: bool, host: str = "") -> QuicConfiguration:
         cfg = QuicConfiguration(alpn_protocols=[ALPN], is_client=client,
                                 idle_timeout=self.idle_timeout,
-                                keep_alive_interval=self.keepalive)
+                                keep_alive_interval=self.keepalive,
+                                max_streams_bidi=MAX_STREAMS_BIDI,
+                                max_streams_uni=MAX_STREAMS_UNI,
+                                max_stream_data=MAX_STREAM_DATA,
+                                max_data=MAX_DATA)
         if client:
             # moq-fabric never verifies certificates.
             cfg.verify_mode = ssl.CERT_NONE
