@@ -38,7 +38,9 @@ class FeedStats:
 class ArrivalClock:
     """When a feed's objects arrive: the last, the last Object 0, the
     smoothed group duration, and the largest gaps between objects in the
-    current and the previous group. Times are seconds on any clock."""
+    current and the previous group. Times are seconds on any clock; fed
+    per object, or by a sampler that notes the objects and groups seen
+    since its last sample."""
 
     def __init__(self) -> None:
         self.last_rx: Optional[float] = None
@@ -47,18 +49,18 @@ class ArrivalClock:
         self.gap = 0.0
         self.gap_prev = 0.0
 
-    def note(self, now: float, head: bool) -> bool:
-        """An object arrived at `now`, an Object 0 when `head`. True when
-        this times the first group."""
+    def note(self, now: float, heads: int) -> bool:
+        """Objects arrived by `now`, starting `heads` groups (a bool per
+        object). True when this times the first group."""
         last = self.last_rx
         if last is not None and now - last > self.gap:
             self.gap = now - last
         self.last_rx = now
-        if not head:
+        if not heads:
             return False
         first = False
         if self.last_head is not None:
-            d = now - self.last_head
+            d = (now - self.last_head) / heads
             if self.group_s is None:
                 self.group_s = d
                 first = True

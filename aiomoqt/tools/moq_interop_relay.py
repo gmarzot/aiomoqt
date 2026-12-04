@@ -2272,10 +2272,13 @@ class _RelayedTrack:
         self._probe = None
         # last_rx of the silence last probed: one probe per silence.
         self._probed_at = None
-        # Arrivals of taken objects, once a paused standby is armed.
+        # Arrivals of taken objects, sampled by the silence check once a
+        # paused standby is armed, and (_objects_in, _groups_in) at the
+        # last sample.
         self._clock = None
-        # Largest Location taken, timed with _clock.
-        self._last_loc = None
+        self._seen = (0, 0)
+        # A probe switches on an object past this Location.
+        self._probe_from = None
         self._repair = None
         # id(session) -> (when a failed standby SUBSCRIBE on it is retried,
         # the delay that set).
@@ -2503,6 +2506,7 @@ class _RelayedTrack:
         self.warm.sort(key=lambda f: _rank(f.session))
         if self._clock is None:
             self._clock = ArrivalClock()
+            self._seen = (self._objects_in, self._groups_in)
         feed.session.register_stream_end_handler(
             feed.sub.track_alias,
             lambda g, sg, clean=True, reset_code=0, f=feed:
@@ -2519,8 +2523,7 @@ class _RelayedTrack:
                 return
             gid = getattr(msg, "group_id", None)
             gid = group_id if gid is None else gid
-            if (self._last_loc is not None
-                    and (gid, msg.object_id) <= self._last_loc):
+            if (gid, msg.object_id) <= self._probe_from:
                 return
             self.promote(feed, "silent")
         rep = self._repair
@@ -2548,20 +2551,29 @@ class _RelayedTrack:
         """No object for the track's span while a paused standby exists:
         raise the first to see whether it carries newer objects. A probe
         that shows none by its deadline is paused again."""
+        clock = self._clock
+        n, g = self._objects_in, self._groups_in
+        seen_n, seen_g = self._seen
+        if n != seen_n:
+            self._seen = (n, g)
+            clock.note(now, g - seen_g)
         p = self._probe
         if p is not None:
-            if p.until is not None and now < p.until and p in self.warm:
+            if n != seen_n:
+                self._end_probe("the serving feed resumed")
+            elif p.until is not None and now < p.until and p in self.warm:
                 return
-            self._end_probe("nothing newer")
+            else:
+                self._end_probe("nothing newer")
             return
         if (self._repair is not None or self.paused or self.finished
                 or self._closed or self.attaching
                 or self._end_at is not None):
             return
-        last = self._clock.last_rx
-        if last is None or last == self._probed_at:
+        last = clock.last_rx
+        if last is None or last == self._probed_at or self._last_gid is None:
             return
-        span = self._clock.span(MIN_LOSS_SPAN_S)
+        span = clock.span(MIN_LOSS_SPAN_S)
         if now - last < span:
             return
         nxt = next((f for f in self.warm if _session_live(f.session)
@@ -2570,6 +2582,9 @@ class _RelayedTrack:
             return
         self._probed_at = last
         self._probe = nxt
+        g = self._last_gid
+        opens = [o for k, o in self.merge.carried(self.feed) if k[0] == g]
+        self._probe_from = (g, max(opens) if opens else U64_MAX)
         nxt.until = now + max(span, PROBE_MIN_S)
         nxt.update(1)
         logger.info(f"relay: upstream {self.key} silent "
@@ -2600,8 +2615,8 @@ class _RelayedTrack:
         old_rid = getattr(self.upstream, "request_id", None)
         open_ = self.merge.carried(old)
         starts = [(k[0], last + 1) for k, last in open_]
-        if self._last_loc is not None:
-            starts.append((self._last_loc[0], self._last_loc[1] + 1))
+        if not starts and self._last_gid is not None:
+            starts.append((self._last_gid + 1, 0))
         self.release_upstream()
         self._unlink_upstream()
         if old_rid is not None and _session_live(old_session):
@@ -2670,6 +2685,8 @@ class _RelayedTrack:
                 touched.add((o.group_id, sg))
                 self.on_object(o, len(o.payload), None, o.group_id, sg,
                                feed=feed)
+            # Fetched objects are no sample of arrival timing.
+            self._seen = (self._objects_in, self._groups_in)
             # The range ends at the first live object: groups before its
             # own came whole.
             for k in sorted(touched):
@@ -3214,15 +3231,6 @@ class _RelayedTrack:
             return
         if getattr(msg, "status", None) == ObjectStatus.END_OF_TRACK:
             self._end_at = (gid, msg.object_id)
-        clock = self._clock
-        if clock is not None:
-            clock.note(time.monotonic(), msg.object_id == 0 and getattr(
-                msg, "status", None) in (None, 0))
-            if self._last_loc is None or (gid, msg.object_id) > \
-                    self._last_loc:
-                self._last_loc = (gid, msg.object_id)
-            if self._probe is not None:
-                self._end_probe("the serving feed resumed")
         self._objects_in += 1
         payload = bytes(msg.payload)
         self._bytes_in += len(payload)
@@ -3302,7 +3310,7 @@ class _RelayedTrack:
         self._lost = {}
         self._gaps = []
         self.fence = self.largest = self._end_at = self._uncached = None
-        self._last_gid = self.new_group_request = self._last_loc = None
+        self._last_gid = self.new_group_request = None
         self._resync = False
         self._pruned_to = self._state_to = self._state_floor = 0
         self.complete_from = (gid, oid)
