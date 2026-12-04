@@ -3,6 +3,10 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- `pub_media --ts --msfts` carries 192-octet M2TS source packets unchanged, the size taken from the input, as `mpeg2tsPacketSize: 192` with an opaque prefix; `sub_media` reads them after the prefix and writes them whole (msfts-02 §6.3, §6.10).
+- `pub_media --msfts` counts a source PCR step on the PCR PID (back, over 1 s ahead, or flagged; not a wrap) and logs it once at INFO with the track and Location; the packets pass unchanged (msfts-02 §5.4). `--stats` lines and `--stats-json` tracks carry `pcr_steps`.
+- `pub_media --msfts` names the PMT's SCTE-35 PID in `mpeg2tsScte35Pid` on a single-program track (msfts-02 §6.11).
+- `sub_media --ts-out` writes the catalog's PAT and PMT first when the first object has no PAT ahead of its media, as in a moq2ts group (msfts-02 §5.2), and its `--analyze` model takes the PMT from them.
 - `pub_media --initial-group-id N` sets the first Group ID of every media track and its media timeline, so a restarted publisher numbers on above the groups a relay still holds.
 - `pub_media` numbers catalog groups from the wall clock in milliseconds, the same on every relay; they counted from 0, below the groups of an earlier run.
 - `pub_media` ends a clean run (signal, `-t`, end of source) with an independent catalog carrying `isComplete` and no tracks, in its own group, before End of Track (msf-01 §11.3); `Catalog.closing()`.
