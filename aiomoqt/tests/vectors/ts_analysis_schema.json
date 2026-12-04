@@ -13,14 +13,25 @@
       "additionalProperties": false,
       "patternProperties": {"^p[0-9]+$": {"type": ["number", "null"]}}
     },
+    "repair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fetches", "objects", "expired"],
+      "properties": {
+        "fetches": {"type": "integer", "minimum": 0},
+        "objects": {"type": "integer", "minimum": 0},
+        "expired": {"type": "integer", "minimum": 0}
+      }
+    },
     "counts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["late", "breaks", "break_ms"],
+      "required": ["late", "breaks", "break_ms", "rebuffers"],
       "properties": {
         "late": {"type": "integer", "minimum": 0},
         "breaks": {"type": "integer", "minimum": 0},
-        "break_ms": {"$ref": "#/$defs/ms", "minimum": 0}
+        "break_ms": {"$ref": "#/$defs/ms", "minimum": 0},
+        "rebuffers": {"type": "integer", "minimum": 0}
       }
     }
   },
@@ -73,14 +84,15 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["buffer_ms", "late_policy", "late", "breaks", "break_ms", "break_list",
-                       "depth_ms"],
+          "required": ["buffer_ms", "late_policy", "late", "breaks", "break_ms", "rebuffers",
+                       "break_list", "depth_ms"],
           "properties": {
             "buffer_ms": {"type": "integer", "minimum": 1},
             "late_policy": {"enum": ["drop", "emit"]},
             "late": {"type": "integer", "minimum": 0},
             "breaks": {"type": "integer", "minimum": 0},
             "break_ms": {"$ref": "#/$defs/ms", "minimum": 0},
+            "rebuffers": {"type": "integer", "minimum": 0},
             "break_list": {
               "type": "array",
               "items": {
@@ -127,6 +139,34 @@
     },
     "switches": {"type": "integer", "minimum": 0},
     "reconnects": {"type": "integer", "minimum": 0},
+    "repair": {"$ref": "#/$defs/repair"},
+    "ha": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "switches", "repair", "relays"],
+      "properties": {
+        "mode": {"enum": ["merge", "failover"]},
+        "switches": {"type": "integer", "minimum": 0},
+        "repair": {"$ref": "#/$defs/repair"},
+        "relays": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "up", "role", "objects", "copies", "lag_ms"],
+            "properties": {
+              "url": {"type": "string"},
+              "up": {"type": "boolean"},
+              "role": {"enum": ["active", "standby", "feed", "down"]},
+              "objects": {"type": "integer", "minimum": 0},
+              "copies": {"type": "integer", "minimum": 0},
+              "lag_ms": {"type": ["number", "null"]}
+            }
+          }
+        }
+      }
+    },
     "e2e_ms": {
       "oneOf": [
         {"type": "null"},

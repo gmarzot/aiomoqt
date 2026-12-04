@@ -9,7 +9,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
-from aiomoqt.types import MOQTMessageType, MOQTRequestError
+from aiomoqt.types import MOQTMessageType, MOQTRequestError, RequestErrorCode
 from aiomoqt.media import (
     Catalog, CatalogTrack, CatalogTrackPublisher, DeltaOp, InitData,
     LocTrackPublisher, MediaPublisher, MediaSubscriber, StreamMapping,
@@ -415,3 +415,78 @@ async def test_subscribe_before_namespace_ok_reaches_every_track(draft, use_quic
     assert catalog_objects, "no catalog object delivered"
     # The ack must not set a subscribed track back to ANNOUNCED.
     assert demand == {"catalog": 1, "video": 1}, demand
+
+
+_OTHER_NS_DRAFTS = (16, 18, 20, 22)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("draft", _OTHER_NS_DRAFTS)
+async def test_requests_under_a_longer_namespace_are_refused(draft, use_quic):
+    # A relay routes SUBSCRIBE and FETCH for <ns>/restart to the announcer
+    # of <ns> by prefix match: the broadcast refuses them, and its own
+    # video keeps flowing.
+    port = (_BASE_PORT + 20 + 2 * _OTHER_NS_DRAFTS.index(draft)
+            + (0 if use_quic else 1))
+    other = f"{_NS}/restart"
+    seen, refused, done = [], {}, asyncio.Event()
+
+    async def _probe(session, ns):
+        await session.subscribe(ns, "catalog", forward=1, wait_response=True)
+        await session.subscribe(ns, "video", forward=1, wait_response=True,
+                                on_object=lambda obj, *_: seen.append(obj))
+        for _ in range(100):
+            if seen:
+                break
+            await asyncio.sleep(0.02)
+        refused["before"] = len(seen)
+        for kind, request in (
+                ("subscribe", lambda: session.subscribe(
+                    other, "video", forward=1, wait_response=True)),
+                ("fetch", lambda: session.fetch(
+                    other, "video", start_group=0, start_object=0,
+                    end_group=1, wait_response=True))):
+            try:
+                await request()
+                refused[kind] = None
+            except MOQTRequestError as err:
+                refused[kind] = err.error_code
+        mark = len(seen)
+        for _ in range(100):
+            if len(seen) > mark:
+                break
+            await asyncio.sleep(0.02)
+        refused["after"] = len(seen) - mark
+        done.set()
+
+    async def _on_namespace(session, msg):
+        session.publish_namespace_ok(msg)
+        asyncio.ensure_future(_probe(session, msg.namespace))
+
+    server = MOQTServer(host="localhost", port=port, certificate=CERT,
+                        private_key=KEY, path="/", use_quic=use_quic,
+                        supported_drafts=draft)
+    server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE, _on_namespace)
+    quic_server = await server.serve()
+    client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
+                        verify_tls=False, supported_drafts=draft)
+    try:
+        async with client.connect() as session:
+            await session.client_session_init()
+            pub = MediaPublisher(session, _NS, _catalog())
+            video = pub.add_track(LocTrackPublisher(session, _NS, "video"))
+            await asyncio.wait_for(
+                pub.start(announce_namespace=True, publish_track=False), 5.0)
+            for i in range(300):
+                if done.is_set():
+                    break
+                await video.send_frame(b"v-%d" % i, key_frame=(i % 30 == 0),
+                                       timestamp=i * 33_333)
+                await asyncio.sleep(0.01)
+    finally:
+        quic_server.close()
+    assert refused.get("before"), "no video object before the probes"
+    assert refused.get("subscribe") == RequestErrorCode.DOES_NOT_EXIST, refused
+    assert refused.get("fetch") == RequestErrorCode.DOES_NOT_EXIST, refused
+    assert refused.get("after"), f"video stopped after the probes: {refused}"
