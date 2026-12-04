@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- Experimental, d18+: `session_metrics=True` (`MOQTClient`, `MOQTServer`; `--session-metrics` on `pub_media` and `sub_media`) serves each end's view of a direct session once a second on the provisional `.session/metrics` track; `session.subscribe_peer_metrics()`, `set_metrics_source()`, `metrics_snapshot()`. See `docs/session-metrics.md`.
 - `pub_media --initial-group-id N` sets the first Group ID of every media track and its media timeline, so a restarted publisher numbers on above the groups a relay still holds.
 - `pub_media` numbers catalog groups from the wall clock in milliseconds, the same on every relay; they counted from 0, below the groups of an earlier run.
 - `pub_media` ends a clean run (signal, `-t`, end of source) with an independent catalog carrying `isComplete` and no tracks, in its own group, before End of Track (msf-01 §11.3); `Catalog.closing()`.

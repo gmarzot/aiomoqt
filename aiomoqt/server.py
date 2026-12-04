@@ -105,10 +105,14 @@ class MOQTServer(MOQTPeer):
         max_filter_ranges: int = 0,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         auth: Optional[CatAuth] = None,
+        session_metrics: Optional[bool] = False,
     ):
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
+        # Serve the `.session` metrics track to each peer (d18+,
+        # experimental).
+        self.session_metrics = bool(session_metrics)
         self.host = host
         self.port = port
         self.path = path

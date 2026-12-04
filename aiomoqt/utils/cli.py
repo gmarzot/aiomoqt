@@ -51,6 +51,9 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --auth-key --auth-token-type
 keepalive         --keepalive
 fetch history     --fetch-history (long only)
+session metrics   --session-metrics (long only): serve this end's `.session`
+                  metrics track and subscribe to the peer's (d18+,
+                  experimental; a relay refuses it)
 compat            --compat
 payload check     --verify-payload [N] (long only)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
@@ -543,6 +546,15 @@ def add_fetch_history(p, default=0):
                    help='Keep BYTES of recently published objects per '
                         'track to answer FETCH; 0 refuses FETCH. '
                         f'Default: {default}')
+
+
+def add_session_metrics(p):
+    p.add_argument('--session-metrics', action='store_true',
+                   help='Experimental, d18+: serve this end\'s view of the '
+                        'session (RTT, cwnd, loss, rates, objects) once a '
+                        'second on the provisional .session/metrics track, '
+                        'and subscribe to the peer\'s. Direct sessions only: '
+                        'a relay refuses it.')
 
 
 def add_compat(p):
