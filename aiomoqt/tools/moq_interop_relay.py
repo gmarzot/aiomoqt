@@ -95,9 +95,10 @@ moq-fabric (--peer, --peer-port): the relay is also a fabric node, on its
 own UDP port, forwarding for other nodes. A track the fabric announces
 is pulled from it when no
 local publisher serves it, its objects deduplicated by Location; local
-PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric, and a
-fabric subscribe to one is served from local publishers only. The fabric
-subscribe is withdrawn at --pause-after like any upstream.
+PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric with the
+publisher's MoQT draft as the encoding, and a fabric subscribe to one is
+served from local publishers only, its objects framed in that encoding.
+The fabric subscribe is withdrawn at --pause-after like any upstream.
 
 Run on UDP/4443 with the runner's /certs convention:
 
@@ -191,7 +192,8 @@ from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
 from aiomoqt.tools import relay_status
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              HopRetiring, node_id_format, parse_identity)
-from aiomoqt.moq_fabric.wire import DEFAULT_NODE_METRIC
+from aiomoqt.moq_fabric.inner import draft_encoding
+from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
 from aiomoqt import delivery as _delivery
@@ -8015,6 +8017,15 @@ def _fabric_changed() -> None:
         _fabric.changed()
 
 
+def _publisher_encoding(session) -> int:
+    """The moq-fabric encoding of a publisher session's MoQT draft."""
+    prof = getattr(session, "_profile", None)
+    try:
+        return draft_encoding(prof.draft)
+    except (AttributeError, ValueError):
+        return DEFAULT_ENCODING
+
+
 def _local_published(track) -> bool:
     """A live track a local session PUBLISHed."""
     if track.finished or track._closed:
@@ -8123,7 +8134,7 @@ class _Fabric:
     def _on_announce(self, ann, present) -> None:
         if ann.source == self.node.node_id:
             return
-        key = (ann.fullname_hash, ann.source)
+        key = ann.key
         if present:
             timer = self._expiring.pop(key, None)
             if timer is not None:
@@ -8133,9 +8144,10 @@ class _Fabric:
             if fresh:
                 logger.info(f"relay: fabric announces "
                             f"{_ns_str(ann.namespace)}"
-                            + (f" track={_name_str(ann.name)}"
-                               if ann.name else " (namespace)")
-                            + f" from {node_id_format(ann.source)}")
+                            + (" (namespace)" if ann.is_namespace
+                               else f" track={_name_str(ann.name)}")
+                            + f" from {node_id_format(ann.source)}"
+                            f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
         elif key in self.announced and key not in self._expiring:
@@ -8180,22 +8192,35 @@ class _Fabric:
         self._sync_egress()
 
     def _sync_announces(self) -> None:
-        want = {(ns, b"") for ns, holders in _announced.items()
-                if not _internal_ns(ns)
-                and any(_session_live(s) for s in holders)}
-        want.update(key for key, track in _tracks.items()
-                    if not _internal_ns(key[0]) and _local_published(track))
-        have = {(a.namespace, a.name)
+        """Announce each live local namespace and PUBLISHed track in its
+        publisher's draft (a namespace: its first live holder's);
+        withdraw the rest."""
+        want = {}
+        for ns, holders in _announced.items():
+            live = [s for s in holders if _session_live(s)]
+            if live and not _internal_ns(ns):
+                want[(ns, b"", True)] = _publisher_encoding(live[0])
+        for key, track in _tracks.items():
+            if not _internal_ns(key[0]) and _local_published(track):
+                pub = (track.pending_publish[0]
+                       if track.pending_publish is not None
+                       else track.upstream)
+                want[(key[0], key[1], False)] = _publisher_encoding(pub)
+        have = {(a.namespace, a.name, a.is_namespace)
                 for a in self.node.originated_announces()}
-        for ns, name in want - have:
-            self.node.announce(ns, name)
+        for ns, name, is_ns in [k for k in want if k not in have]:
+            encoding = want[(ns, name, is_ns)]
+            if self.node.announce(ns, name, encoding=encoding,
+                                  track=not is_ns) is None:
+                continue
             logger.info(f"relay: announcing {_ns_str(ns)}"
-                        + (f" track={_name_str(name)}" if name
-                           else " (namespace)") + " into the fabric")
-        for ns, name in have - want:
-            self.node.withdraw_announce(ns, name)
+                        + (" (namespace)" if is_ns
+                           else f" track={_name_str(name)}")
+                        + f" into the fabric, encoding={encoding}")
+        for ns, name, is_ns in have - set(want):
+            self.node.withdraw_announce(ns, name, track=not is_ns)
             logger.info(f"relay: withdrew {_ns_str(ns)}"
-                        + (f" track={_name_str(name)}" if name else "")
+                        + ("" if is_ns else f" track={_name_str(name)}")
                         + " from the fabric")
 
     def _on_subscribe(self, sub, present) -> None:
@@ -8256,7 +8281,8 @@ class _Fabric:
         e = self.egress.get(key)
         if e is None:
             e = self.egress[key] = _Egress(key, self.node.publish(
-                key[0], key[1], announce=False))
+                key[0], key[1], announce=False,
+                encoding=_publisher_encoding(_upstream_session(track))))
         e.timeout_ms = timeout_ms
         e.track = track
         logger.info(f"relay: serving {key} to the fabric")
@@ -8308,8 +8334,7 @@ class _Fabric:
                 if sid != hop.session_id):
             # A route move: the old hop finishes the group in flight.
             window = ((track.largest[0] + 1, 0), None)
-        d = track.add_downstream(hop, e.ftrack.fullname_hash, None,
-                                 window=window)
+        d = track.add_downstream(hop, hop.track_alias, None, window=window)
         d.timeout = e.timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
@@ -8415,7 +8440,8 @@ class _Fabric:
                            "name": _name_str(a.name),
                            "source": node_id_format(a.source),
                            "kind": "namespace" if a.is_namespace
-                           else "track"} for a in anns],
+                           else "track",
+                           "encoding": a.encoding} for a in anns],
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
