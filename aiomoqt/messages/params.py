@@ -441,6 +441,20 @@ class LocationFilter:
             end = largest if end is None else min(end, tuple(largest))
         return start, end
 
+    def resolved_fetch(self, largest: Optional[Tuple[int, int]]
+                       ) -> 'LocationFilter':
+        """This FETCH range resolved against Largest Object (§9.20.9) as
+        an absolute filter, open-ended when its Start is past Largest.
+        Unchanged when Largest is None."""
+        if largest is None:
+            return self
+        start, end = self.resolve(tuple(largest), fetch=True)
+        if end is None or start > end:
+            return LocationFilter.absolute(*start)
+        if end[1] == U64_MAX:
+            return LocationFilter.absolute(*start, end[0])
+        return LocationFilter.absolute(*start, *end)
+
 
 def fill_range(fill: Optional[Dict[int, Any]],
                subscription_filter: Optional[LocationFilter],

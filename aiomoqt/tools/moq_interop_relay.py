@@ -5161,6 +5161,9 @@ async def _on_publish(session, msg):
     _watch_session(session, ns)
     track.pending_publish = (session, msg)
     track.properties = props
+    # §9.20.17: the relay's Largest includes the PUBLISH's, answered or not.
+    if getattr(msg, "content_exists", 0):
+        track.note_largest((msg.largest_group_id, msg.largest_object_id))
     # §9.4: a bare PUBLISH is the only notice d18 prefix subscribers get
     # that this namespace exists.
     _announce_namespace(ns)
@@ -6572,8 +6575,27 @@ def _counted_fetch(objs, track, source):
             track._fetch_bytes[source] += len(payload)
 
 
+def _upstream_range(pub, msg):
+    """pub.fetch() range arguments for `msg`: its location_filter to a
+    d20+ source, that filter's d16-d18 form to an older one (None when
+    that form cannot say it), else its d16-d18 fields."""
+    location_filter = getattr(msg, "location_filter", None)
+    if location_filter is None:
+        return {"start_group": msg.start_group or 0,
+                "start_object": msg.start_object or 0,
+                "end_group": msg.end_group or 0,
+                "end_object": msg.end_object or 0}
+    if pub._profile.fetch_location_filter:
+        return {"location_filter": location_filter}
+    legacy = location_filter.fetch_range()
+    if legacy is None or legacy[2] is None:
+        return None
+    return dict(zip(("start_group", "start_object", "end_group",
+                     "end_object"), legacy))
+
+
 async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
-    """Ask each source of the track for the requested range. Returns its
+    """Ask each source of the track for the range `msg` asks. Returns its
     FETCH_OK, the objects and None, or (None, None, the last upstream
     refusal or None) when nobody serves it —
     the relay keeps only recent objects, so a historical range has to
@@ -6582,15 +6604,18 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
             else track_name)
     refusal = None
     for pub in _fetch_sources(ns, track_name):
+        rng = _upstream_range(pub, msg)
+        if rng is None:
+            logger.info(f"relay: upstream FETCH {ns}/{name}: "
+                        f"{msg.location_filter} has no "
+                        f"draft-{pub._profile.draft} form, source skipped")
+            continue
         _install_fetch_sink(pub)
         req = pub.fetch(
             namespace=ns,
             track_name=name,
             group_order=msg.group_order or GroupOrder.ASCENDING,
-            start_group=msg.start_group or 0,
-            start_object=msg.start_object or 0,
-            end_group=msg.end_group or 0,
-            end_object=msg.end_object or 0,
+            **rng,
         )
         key = (id(pub), req.request_id)
         _fetch_sinks[key] = []
@@ -6706,7 +6731,16 @@ async def _on_fetch(session, msg):
         logger.info(f"relay: joining FETCH {key} groups {start_group}.."
                     f"{anchor[0]} (anchor {anchor})")
     track = _tracks.get((ns, track_name))
-    start, end = _fetch_range(msg, None if track is None else track.largest)
+    largest = None if track is None else track.largest
+    start, end = _fetch_range(msg, largest)
+    # d20+: the range resolved against the relay's Largest (§3.2) goes
+    # upstream; with none known, the filter as sent.
+    up_filter, up_msg = None, msg
+    if session._profile.fetch_location_filter:
+        up_filter = (msg.location_filter
+                     or LocationFilter.none()).resolved_fetch(largest)
+        up_msg = copy.copy(msg)
+        up_msg.location_filter = up_filter
     # Unclamped: while paused, Largest is stale and the range may reach
     # past it into the pause's gap.
     asked = _fetch_range(msg, None)[1]
@@ -6724,7 +6758,8 @@ async def _on_fetch(session, msg):
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
-        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name, msg)
+        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name,
+                                                         up_msg)
         if (not upstream and track is not None and _track_live(track)
                 and track.cache_covers(start)
                 and (not track.paused
@@ -6754,6 +6789,12 @@ async def _on_fetch(session, msg):
             objs = [(o.group_id, o.subgroup_id, o.object_id, o.payload,
                      o.extensions, o.publisher_priority, o.status)
                     for o in upstream]
+            if up_filter is not None:
+                # §3.3.1: nothing outside the requested range; an
+                # open-ended one ends at the source's End (its Largest).
+                lo, hi = up_filter.resolve(_publisher_end(up_ok), fetch=True)
+                objs = [o for o in objs if lo <= (o[0], o[2])
+                        and (hi is None or (o[0], o[2]) <= hi)]
             up_keys = {(o[0], o[2]) for o in objs}
             if gapped and track.cache_covers(start):
                 objs = _merged(objs, track.cached_range(start, end))
