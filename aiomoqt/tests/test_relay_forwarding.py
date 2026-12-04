@@ -1425,9 +1425,9 @@ async def test_a_d18_subscription_ended_reaches_a_d22_subscriber(use_quic):
 async def test_a_standby_numbered_far_behind_sends_nothing_older(draft,
                                                                  use_quic):
     # A publisher announcing the track numbered far below what the relay
-    # holds is still a copy: the serving one ending fails over to it
-    # without a PUBLISH_DONE, and nothing older than what was forwarded
-    # reaches the subscriber.
+    # holds is a copy while the serving one lives. Once it is the only
+    # feed it has restarted the track: the subscriber gets PUBLISH_DONE,
+    # and nothing older than what was forwarded before it.
     port = _flow_port(18 + (draft == 22), use_quic)
     _reset_relay_state()
     server = relay._build_server("localhost", port, CERT, KEY,
@@ -1451,9 +1451,8 @@ async def test_a_standby_numbered_far_behind_sends_nothing_older(draft,
             await first[0].__aexit__(None, None, None)
             assert await _until(lambda: all(
                 t.feed is not None and not t.standby for t in olds))
-            await asyncio.sleep(8 * _MP_PERIOD)
+            assert await _until(lambda: all(rx.done.values())), rx.done
             assert _mp_tracks() == olds
-            assert not any(rx.done.values()), rx.done
             rx.assert_clean()
             for objs in rx.objects.values():
                 assert min(g for g, _sg, _o in objs) > 60 / _MP_PERIOD - 10
