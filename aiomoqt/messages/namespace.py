@@ -213,9 +213,12 @@ class SubscribeTracks(MOQTMessage):
 class PublishBlocked(MOQTMessage):
     """PUBLISH_BLOCKED (0x0F, draft-18) — the publisher cannot send a PUBLISH
     to start a new subscription for a track in a SUBSCRIBE_TRACKS namespace.
-    Body: Track Namespace Suffix, Track Name (10.20)."""
+    Body: Track Namespace Suffix, Track Name (10.20). `request_id` is not
+    on the wire: the session sets it to the SUBSCRIBE_TRACKS whose
+    stream carried the message."""
     namespace_suffix: Tuple[bytes, ...] = None
     track_name: bytes = b""
+    request_id: Optional[int] = None
 
     def __post_init__(self):
         self.type = D18MessageType.PUBLISH_BLOCKED
