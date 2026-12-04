@@ -17,6 +17,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import SubgroupHeader
+from aiomoqt.messages.params import U64_MAX, LocationFilter
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import _UNFILTERED, PublishedTrack, SubscribedTrack
 
@@ -494,3 +495,15 @@ async def test_returning_origin_is_rearmed_as_a_paused_standby(
     for name in _NAMES:
         sb = res["standbys_revived"][name]
         assert len(sb) == 1 and sb[0][1] == 0, res["standbys_revived"]
+
+
+@pytest.mark.parametrize("first,want", [
+    ((5, 1), ((2, 5), (5, 0))),
+    ((5, 0), ((2, 5), (4, U64_MAX)))])
+def test_gap_range_reaches_a_d20_origin_intact(first, want):
+    """The gap FETCH's d16-d18 range, End Object 0 meaning the whole End
+    Group, is the same range as the location filter a d20+ session
+    sends for it."""
+    end = first if first[1] else (first[0] - 1, 0)
+    lf = LocationFilter.from_fetch_range(2, 5, end[0], end[1])
+    assert lf.resolve((9, 3), fetch=True) == want
