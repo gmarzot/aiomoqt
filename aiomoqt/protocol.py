@@ -3421,8 +3421,9 @@ class _MOQTSessionMixin:
         self._pending_control_msgs.clear()
         self._uni_peek_stash.clear()
         self._published_tracks.clear()
-        if self._metrics_track is not None:
-            self._metrics_track.close()
+        metrics = getattr(self, '_metrics_track', None)
+        if metrics is not None:
+            metrics.close()
             self._metrics_track = None
         self._requests.clear()
         self._early_stream_ends.clear()
