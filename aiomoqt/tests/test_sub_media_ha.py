@@ -16,7 +16,8 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.media import Catalog
 from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
-    FAILOVER, MERGE, MIN_LOSS_SPAN_S, MediaFeeds, MediaPublisher, MsftsFeeds,
+    FAILOVER, FIRST_OBJECT_SPAN_S, LEAD_WAIT_S, MERGE, MIN_LOSS_SPAN_S,
+    MediaFeeds, MediaPublisher, MsftsFeeds,
 )
 from aiomoqt.media.loc import LocTrackPublisher
 from aiomoqt.media.msfts import (
@@ -77,9 +78,18 @@ class _TsSource(PublishedTrack):
             await out.write(g, o, payload, group_start=o == 0)
 
 
+class _MuteSource(_TsSource):
+    """Accepts SUBSCRIBE, sends nothing."""
+
+    async def produce(self, out):
+        await asyncio.sleep(3600)
+
+
 class _Publisher:
     """One publisher of `names` on every relay of `urls`: the same
     tracks, so the same Objects, on each session."""
+
+    source = _TsSource
 
     def __init__(self, ns, names, urls, draft, use_quic, objects):
         self.ns, self.names, self.urls = ns, names, urls
@@ -109,7 +119,7 @@ class _Publisher:
         else:
             raise AssertionError(f"publisher: no relay at {self.urls[i]}")
         if self.tracks is None:
-            self.tracks = [_TsSource(session, self.ns, n, self.objects)
+            self.tracks = [self.source(session, self.ns, n, self.objects)
                            for n in self.names]
         else:
             for t in self.tracks:
@@ -436,6 +446,144 @@ async def test_two_tracks_on_each_relay_session(tmp_path, mode, draft,
             assert f.switches == 1 and f.active == urls[1], n
 
 
+class _MutePublisher(_Publisher):
+    source = _MuteSource
+
+
+@requires_certs
+@pytest.mark.parametrize('draft, use_quic', [(18, True), (22, False)],
+                         ids=['d18-quic', 'd22-wt'])
+async def test_silent_active_relay_fails_over(monkeypatch, capsys, tmp_path,
+                                              draft, use_quic):
+    """The first relay listed accepts the subscription but delivers
+    nothing: it starts active, is lost FIRST_OBJECT_SPAN_S after its
+    SUBSCRIBE_OK, and the standby carries the track to its end, CC-clean,
+    no Object lost."""
+    objects = _objects(40)
+    source = b''.join(o[3] for o in objects)
+    ns = 'ha-silent'
+    relays = _Relays(tmp_path, draft)
+    made = []
+
+    class Feeds(MsftsFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MsftsFeeds', Feeds)
+    out, report = tmp_path / 'out.ts', tmp_path / 'rx.jsonl'
+    pubs = []
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pubs.append(_MutePublisher(ns, ['feed'], urls, draft, use_quic,
+                                   objects))
+        await pubs[0].connect(0)
+        pubs.append(_Publisher(ns, ['feed'], urls, draft, use_quic,
+                               objects))
+        await pubs[1].connect(1)
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+            '--ha', FAILOVER, '--ts-out', str(out), '--analyze', '-i', '1',
+            '--report', str(report), '--repair', '1500'])
+        sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
+        await _until(lambda: made and _carrying(made[0], urls[0]), 10,
+                     "subscribed through the first relay")
+        feeds = made[0]
+        assert feeds.active == urls[0]
+        await _until(lambda: feeds.active == urls[1],
+                     FIRST_OBJECT_SPAN_S + 2, "failover from the silent relay")
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        for p in pubs:
+            await p.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    got = out.read_bytes()
+    assert got and len(got) % TS_PACKET == 0, err
+    assert source.endswith(got), err
+    rows = [json.loads(ln) for ln in report.read_text().splitlines()]
+    summary = rows[-1]
+    assert summary['cc_errors_total'] == 0, (summary, err)
+    assert summary['objects']['lost'] == 0, (summary, err)
+    assert summary['objects']['received'] > 0, err
+    ha = summary['ha']
+    by = {r['url']: r for r in ha['relays']}
+    assert by[urls[0]]['objects'] == 0 and by[urls[1]]['objects'] > 0, ha
+    assert ha['switches'] == 1, (ha, err)
+
+
+@requires_certs
+@pytest.mark.parametrize('lead_late, draft, use_quic', [
+    (False, 18, True), (False, 22, False), (True, 22, True), (True, 18, False),
+], ids=['in-wait-d18-quic', 'in-wait-d22-wt', 'late-d22-quic', 'late-d18-wt'])
+async def test_first_relay_listed_starts_active(tmp_path, lead_late, draft,
+                                                use_quic):
+    """The second relay listed is up first. Two tracks over the same
+    sessions start on the first relay listed when it comes up within
+    LEAD_WAIT_S; when it comes up later they stay on the second and the
+    first stands by."""
+    objects = _objects(28)
+    names = ('a', 'b')
+    ns = 'ha-lead'
+    relays = _Relays(tmp_path, draft)
+    pub = None
+    stack = contextlib.AsyncExitStack()
+    got = {n: [] for n in names}
+    feeds = {}
+
+    async def dial(u):
+        client = MOQTClient('127.0.0.1', int(u.rsplit(':', 1)[1][:-1]),
+                            path='/', use_quic=use_quic, verify_tls=False,
+                            supported_drafts=draft)
+        s = await stack.enter_async_context(client.connect())
+        await s.client_session_init()
+        return s
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub = _Publisher(ns, list(names), urls, draft, use_quic, objects)
+        await pub.connect(0)
+        await pub.connect(1)
+        second = await dial(urls[1])
+        for n in names:
+            feeds[n] = MsftsFeeds(FAILOVER, urls, setup_timeout=5)
+            feeds[n].up(urls[1], second)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        attach = asyncio.gather(*(feeds[n].attach(MsftsTrackSubscriber(
+            second, ns, n, repair_s=1.5,
+            on_frame=lambda f, g, o, n=n: got[n].append(g)))
+            for n in names))
+        if lead_late:
+            await attach
+            assert loop.time() - t0 >= LEAD_WAIT_S - 0.1
+        else:
+            await asyncio.sleep(0.3)
+        first = await dial(urls[0])
+        for n in names:
+            feeds[n].up(urls[0], first)
+        await attach
+        await _until(lambda: all(len(v) > 10 for v in got.values()), 10,
+                     "objects flowing")
+    finally:
+        for f in feeds.values():
+            f.close()
+        await stack.aclose()
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    active, standby = (urls[1], urls[0]) if lead_late else (urls[0], urls[1])
+    for n in names:
+        f = feeds[n]
+        assert f.active == active and f.switches == 0, n
+        assert f.role(standby) == 'standby', n
+        assert f.stats(active)['objects'] > 0, n
+        assert f.stats(standby)['objects'] == 0, n
+
+
 # -- LOC video and audio from pub_media through two relays --------------------
 
 # pub_media's clip: a key frame, so a video group, every second.
@@ -729,6 +877,79 @@ async def test_jitter_under_the_span_floor_loses_no_relay(monkeypatch):
     finally:
         for t in asyncio.all_tasks() - {asyncio.current_task()}:
             t.cancel()
+
+
+async def test_silent_from_subscribe_ok_loses_the_active_relay(monkeypatch):
+    """FAILOVER: no object since SUBSCRIBE_OK loses the active relay after
+    FIRST_OBJECT_SPAN_S; after its first object the setup timeout holds
+    until a group is timed. MERGE keeps the setup timeout."""
+    clock = [1000.0]
+    monkeypatch.setattr(broadcast, '_now', lambda: clock[0])
+    try:
+        for mode in (FAILOVER, MERGE):
+            feeds, track, got = _feeds(mode)
+            _carry(feeds, 'a')
+            _carry(feeds, 'b')
+            feeds.active = 'a'
+            lost = []
+            feeds.on_lost = lost.append
+            a, b = feeds.feeds['a'], feeds.feeds['b']
+            a.last_rx = a.ok_rx = b.last_rx = b.ok_rx = clock[0]
+            clock[0] += FIRST_OBJECT_SPAN_S - 0.1
+            _rx(feeds, 'b', 0, 0)
+            feeds._check_silence()
+            assert not lost, mode
+            clock[0] += 0.1
+            _rx(feeds, 'b', 0, 1)
+            feeds._check_silence()
+            if mode == MERGE:
+                assert not lost
+                continue
+            assert lost == ['a'] and a.sub is None
+            assert feeds.switches == 1 and feeds.active == 'b'
+            _rx(feeds, 'b', 0, 2)
+            clock[0] += FIRST_OBJECT_SPAN_S + 1
+            feeds._check_silence()
+            assert lost == ['a'] and feeds.active == 'b'
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
+
+
+async def test_one_wait_for_the_first_relay_across_tracks(monkeypatch):
+    """MediaFeeds FAILOVER: the tracks attached in turn share one
+    LEAD_WAIT_S for the first relay listed, and all start on it once it
+    is up."""
+    monkeypatch.setattr(broadcast, 'LEAD_WAIT_S', 0.3)
+
+    def subscribe(self, f):
+        f.sub = object()
+        if not self._first.done():
+            self._first.set_result(None)
+    monkeypatch.setattr(MsftsFeeds, '_subscribe', subscribe)
+    loop = asyncio.get_running_loop()
+
+    def track(n):
+        return MsftsTrackSubscriber(_FakeSession(), 'ns', n, repair_s=1.0,
+                                    on_frame=lambda *a: None)
+    for lead_up in (None, 0.1):
+        mf = MediaFeeds(FAILOVER, ['a', 'b'])
+        mf.up('b', _FakeSession())
+        if lead_up is not None:
+            loop.call_later(lead_up, mf.up, 'a', _FakeSession())
+        t0 = loop.time()
+        try:
+            for n in ('v', 's'):
+                await mf.attach(track(n))
+            took = loop.time() - t0
+        finally:
+            mf.close()
+        want = 'b' if lead_up is None else 'a'
+        assert [tf.active for tf in mf.tracks.values()] == [want, want]
+        if lead_up is None:
+            assert 0.25 <= took < 0.45, took
+        else:
+            assert took < 0.25, took
 
 
 async def test_failover_into_a_later_group_fetches_tail_and_head():
