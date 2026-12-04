@@ -8,7 +8,7 @@ from asyncio import Future
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import (Any, Callable, Dict, List, Optional, Set,
+from typing import (Any, Callable, Dict, List, Optional, Set, cast,
                     Tuple, Type, Union)
 
 from aiopquic.quic.connection import (
@@ -695,6 +695,12 @@ class _MOQTSessionMixin:
         self._announcements_overflowing: Set[str] = set()
 
     ANNOUNCEMENT_QUEUE_MAX = 1024
+    # Namespace prefix -> handler for the peer's PUBLISHes under it;
+    # None until the first route.
+    _publish_routes: Optional[Dict[Tuple[bytes, ...], Callable]] = None
+    # Our SUBSCRIBE_TRACKS request id -> (prefix, parameters, on_skipped),
+    # for PUBLISH_SKIPPED; None until the first.
+    _tracks_requests: Optional[Dict[int, tuple]] = None
     # Queued PUBLISH request id -> its PUBLISH_DONE, None until one
     # arrives; dropped once a done handler registers. Bounded.
     _unclaimed_publishes: Optional[
@@ -847,7 +853,9 @@ class _MOQTSessionMixin:
         return await super().__aexit__(exc_type, exc, tb)
 
     @staticmethod
-    def _make_namespace_tuple(namespace: Union[str, Tuple[str, ...]]) -> Tuple[bytes, ...]:
+    def _make_namespace_tuple(
+            namespace: Union[str, Tuple[Union[str, bytes], ...]]
+    ) -> Tuple[bytes, ...]:
         """Convert string or tuple into bytes tuple.
 
         Splits on '/' by default. Use '\\/' to escape a literal slash
@@ -1313,6 +1321,8 @@ class _MOQTSessionMixin:
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
             self._subscriptions.pop(rid, None)
+            if rid is not None and self._tracks_requests:
+                self._tracks_requests.pop(rid, None)
             return
         if isinstance(msg, FetchOk):
             self._check_fetch_ok_end(msg)
@@ -6458,6 +6468,7 @@ class _MOQTSessionMixin:
         namespace: Union[str, Tuple[bytes, ...]],
         parameters: Optional[Dict[int, bytes]] = None,
         wait_response: Optional[bool] = False,
+        on_skipped: Optional[Callable] = None,
     ) -> Optional[MOQTMessage]:
         """d18 SUBSCRIBE_TRACKS (0x51) — enumerate the tracks in ONE
         namespace.
@@ -6467,6 +6478,11 @@ class _MOQTSessionMixin:
         asks a specific namespace for its tracks, answered with PUBLISH.
         Pre-d18 the first request did both, which obliged a relay to
         push a PUBLISH for every track under a broad prefix.
+
+        A track the peer answers with PUBLISH_SKIPPED is subscribed with
+        an explicit SUBSCRIBE carrying these parameters; with
+        `on_skipped`, on_skipped(namespace, track_name) is called to do
+        that instead (it may be a coroutine function).
         """
         if not self._profile.two_level_discovery:
             raise MOQTException(
@@ -6482,6 +6498,10 @@ class _MOQTSessionMixin:
             namespace_prefix=ns,
             parameters=parameters,
         )
+        if self._tracks_requests is None:
+            self._tracks_requests = {}
+        self._tracks_requests[request_id] = (ns, dict(parameters),
+                                             on_skipped)
         if self._profile.control_uni_pair:
             self._note_request_kind(request_id, SubscribeTracks, ours=True)
         stream_id = await self.open_bidi_stream()
@@ -6501,6 +6521,33 @@ class _MOQTSessionMixin:
         """
         return await asyncio.wait_for(
             self._namespace_announcements.get(), timeout=timeout)
+
+    def register_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]],
+            handler: Callable[[Publish], Any]) -> None:
+        """Hand the peer's PUBLISHes whose namespace starts with `prefix`
+        to `handler(msg)` instead of the await_publish() queue; the
+        longest matching prefix wins. The handler accepts with
+        publish_ok() or refuses with subscribe_error(); it may be a
+        coroutine function."""
+        if self._publish_routes is None:
+            self._publish_routes = {}
+        self._publish_routes[self._make_namespace_tuple(prefix)] = handler
+
+    def unregister_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]]) -> None:
+        if self._publish_routes:
+            self._publish_routes.pop(self._make_namespace_tuple(prefix), None)
+
+    def _publish_route(self, namespace) -> Optional[Callable]:
+        """The handler of the longest route prefix of `namespace`."""
+        ns = tuple(namespace or ())
+        best = None
+        for prefix, handler in (self._publish_routes or {}).items():
+            if ns[:len(prefix)] == prefix and (
+                    best is None or len(prefix) > len(best[0])):
+                best = (prefix, handler)
+        return None if best is None else best[1]
 
     async def await_publish(self, timeout: float = 10.0,
                             trackname: Optional[str] = None):
@@ -6952,13 +6999,51 @@ class _MOQTSessionMixin:
                         f"of {track.fqtn}: {e}")
 
     async def _handle_publish_blocked(self, msg: PublishBlocked) -> None:
-        # d18 PUBLISH_BLOCKED (0x0F) — subscriber-side notice that a track
-        # cannot be published. Log-only for now.
+        """PUBLISH_SKIPPED (PUBLISH_BLOCKED at d18): the peer will send no
+        PUBLISH for a track under our SUBSCRIBE_TRACKS, so SUBSCRIBE to it
+        explicitly (d22 §3.6.3)."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
+        entry = (None if msg.request_id is None
+                 else (self._tracks_requests or {}).get(msg.request_id))
+        if entry is None:
+            return
+        prefix, carried, on_skipped = entry
+        ns = prefix + tuple(msg.namespace_suffix or ())
+        name = bytes(msg.track_name or b"")
+        fqtn = "/".join(p.decode(errors="replace") for p in (*ns, name))
+        control_log.info(
+            f"MOQT: PUBLISH_SKIPPED {fqtn} under SUBSCRIBE_TRACKS "
+            f"{msg.request_id}: subscribing explicitly")
+        if on_skipped is not None:
+            result = on_skipped(ns, name)
+            if inspect.isawaitable(result):
+                await result
+            return
+        params: Dict[int, Any] = dict(carried)
+        location_filter = params.pop(ParamType.LOCATION_FILTER, None)
+        # subscribe(wait_response=True) returns an awaitable.
+        subscribe = cast(Callable[..., Any], self.subscribe)
+        try:
+            await subscribe(
+                ns, name,
+                forward=params.pop(ParamType.FORWARD, None),
+                priority=params.pop(ParamType.SUBSCRIBER_PRIORITY, None),
+                group_order=params.pop(ParamType.GROUP_ORDER, None),
+                location_filter=(location_filter
+                                 if isinstance(location_filter, LocationFilter)
+                                 else None),
+                parameters=params, wait_response=True)
+        except MOQTRequestError as e:
+            control_log.info(f"MOQT: SUBSCRIBE to skipped {fqtn} refused: "
+                             f"{e}")
 
     async def _handle_publish(self, msg: Publish) -> None:
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        self._queue_announcement(self._publish_announcements, msg, "PUBLISH")
+        route = (self._publish_route(msg.track_namespace)
+                 if self._publish_routes else None)
+        if route is None:
+            self._queue_announcement(self._publish_announcements, msg,
+                                     "PUBLISH")
         unclaimed = self._unclaimed_publishes
         if unclaimed is None:
             unclaimed = self._unclaimed_publishes = OrderedDict()
@@ -6967,6 +7052,10 @@ class _MOQTSessionMixin:
             unclaimed[rid] = None
         if len(unclaimed) > self.ANNOUNCEMENT_QUEUE_MAX:
             unclaimed.popitem(last=False)
+        if route is not None:
+            result = route(msg)
+            if inspect.isawaitable(result):
+                await result
 
     async def _handle_publish_ok(self, msg: PublishOk) -> None:
         """Subscriber accepted our PUBLISH.

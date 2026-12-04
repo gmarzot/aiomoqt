@@ -24,7 +24,7 @@ Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `prot
 as bounded `Reader` and push `Writer` handles. `aiomoqt.agent.schema.json_schema()` and
 `tool_schema()` emit the specs' JSON Schema. `python -m aiomoqt.examples.agent_example` runs it
 over loopback (`-Q` for raw QUIC). It is provisional: names and fields may change without a
-deprecation cycle.
+deprecation cycle. `aiomoqt.agent.mcp` is MCP over MoQT, experimental (below).
 
 Every `aiomoqt.agent` exception is an `AgentError`. A refused SUBSCRIBE (`reader()`), FETCH (`fetch()`) or
 PUBLISH_NAMESPACE (`Writer.start()`) raises `AgentError` whose `code` and `reason` are the
@@ -43,7 +43,8 @@ plain ints (`draft=18`, `supported_drafts=[18, 16]`). Clients offer newest-first
 Console scripts: `moq-pub-bench`, `moq-sub-bench`, `moq-loopback-bench`, `moq-adaptive-bench`,
 `moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-fabric-probe` (a leaf node on a
 moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
-`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`. Others run as
+`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
+`aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
@@ -58,6 +59,20 @@ A dialed URL's scheme selects the transport: `moqt://host:port/path` is raw QUIC
 `https://host:port/path` or bare `host:port` is WebTransport. Listeners take `-Q` (raw QUIC),
 `-W` (WebTransport), or both on one port. `moq-interop-client` follows the interop runner's
 flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
+
+## MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on
+MoQT draft 20 or 22 (older drafts raise `McpError`): `McpMoqtServer(server_id, handler)` serves
+the catalog and answers request tracks, through a relay (`attach(session)`) or directly
+(`serve(moqt_server)`); `McpMoqtClient(session, server_id, key=)` sends JSON-RPC requests as
+dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
+skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
+stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
+not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
+client scope.
 
 ## Logging
 

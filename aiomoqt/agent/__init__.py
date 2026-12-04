@@ -3,7 +3,8 @@
 Specs are plain dataclasses that round-trip through JSON, so a model can
 emit one and a harness can persist it; `schema` emits their JSON Schema.
 AgentSession runs them as Reader and Writer handles over a MoQT session.
-No MCP server ships; nothing here imports an MCP SDK.
+`aiomoqt.agent.mcp` (experimental) carries MCP over MoQT; nothing here
+imports an MCP SDK.
 
 Provisional: names and fields may change without a deprecation cycle.
 

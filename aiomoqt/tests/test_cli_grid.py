@@ -24,6 +24,7 @@ TOOLS = [
     "pub_server", "load_sim", "relay_probe",
     "moq_interop_client", "moq_interop_relay", "moqtest_origin",
     "pub_media", "sub_media", "abr_ingest", "moq_fabric_probe", "moq_fabric_bench",
+    "aiomoqt.agent.mcp.bridge", "aiomoqt.agent.mcp.connect",
 ]
 
 EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
@@ -56,13 +57,19 @@ EXTERNAL_CONTRACT = {
 }
 
 
+def _module(tool, package="aiomoqt.tools"):
+    """A tool in `package`, or one named by its full module path."""
+    return importlib.import_module(
+        tool if "." in tool else f"{package}.{tool}")
+
+
 def _parser_actions(mod_name, package="aiomoqt.tools"):
     """Build a tool's parser without running it, and return its actions.
 
     Tools construct their parser inside parse_args(); we intercept the
     ArgumentParser rather than calling parse_args (which would exit).
     """
-    mod = importlib.import_module(f"{package}.{mod_name}")
+    mod = _module(mod_name, package)
     captured = []
     real_init = argparse.ArgumentParser.__init__
 
@@ -306,7 +313,7 @@ def test_help_action_is_the_shared_one(tool):
 @pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
 def test_help_flags_print_help(tool, flag, monkeypatch, capsys):
     pkg = "aiomoqt.tools" if tool in TOOLS else "aiomoqt.examples"
-    mod = importlib.import_module(f"{pkg}.{tool}")
+    mod = _module(tool, pkg)
     monkeypatch.setattr(sys, "argv", [tool, flag])
     with pytest.raises(SystemExit) as e:
         mod.parse_args([flag]) if _takes_argv(mod) else mod.parse_args()
