@@ -339,6 +339,9 @@ LANE_MARKS = 100
 _trace_subscribers = False
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
 _fanout = False
+# POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
+# a member still counts its fanout bytes until the marks pass them.
+_fanout_paused = False
 # In-step subscribers a subgroup needs for its fanout.
 FANOUT_MIN = 2
 # _SubgroupFanout.key of a track's datagram fanout.
@@ -2532,9 +2535,13 @@ class _RelayedTrack:
         sk = id(session)
         self._fanout_leave_session(sk)
         streamed = False
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] == group_id:
-                session.stream_reset(sid, StreamResetCode.DELIVERY_TIMEOUT)
+        for group_key in list(self._tx_streams.get(sk, ())):
+            if group_key[0] != group_id:
+                continue
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is not None:
+                session.stream_reset(entry[0], StreamResetCode.DELIVERY_TIMEOUT)
                 self._streams.pop(k, None)
                 streamed = True
         return streamed or not self._datagrams
@@ -2610,17 +2617,23 @@ class _RelayedTrack:
     def _close_streams(self, session, reset_code=None) -> None:
         """FIN the session's open streams, or reset them with
         `reset_code`."""
-        self._fanout_leave_session(id(session))
+        sk = id(session)
+        self._fanout_leave_session(sk)
+        # Every open stream is in the session's index too.
+        for group_key in list(self._tx_streams.get(sk, ())):
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is None:
+                continue
+            sid = entry[0]
+            if reset_code is None:
+                session.stream_write(sid, b"", end_stream=True)
+                self._fin(session, sid)
+            else:
+                session.stream_reset(sid, int(reset_code))
+            self._streams.pop(k, None)
         if reset_code is not None:
-            self._tx_streams.pop(id(session), None)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == id(session):
-                if reset_code is None:
-                    session.stream_write(sid, b"", end_stream=True)
-                    self._fin(session, sid)
-                else:
-                    session.stream_reset(sid, int(reset_code))
-                self._streams.pop(k, None)
+            self._tx_streams.pop(sk, None)
 
     def _reset_streams(self, session, below,
                        code=StreamResetCode.CANCELLED) -> None:
@@ -2630,15 +2643,21 @@ class _RelayedTrack:
         self._fanout_leave_session(sk)
         tx = self._tx_streams.get(sk) or {}
         used = _tx_used(session)
+        open_streams = []
         for k, sid in list(tx.items()):
-            if k[0] < below:
-                del tx[k]
-                if (sk, *k) not in self._streams and used(sid):
-                    session.stream_reset(sid, code)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] < below:
+            if k[0] >= below:
+                continue
+            entry = self._streams.get((sk, *k))
+            if entry is not None:
+                open_streams.append((k, entry[0]))
+                continue
+            if used(sid):
                 session.stream_reset(sid, code)
-                self._streams.pop(k, None)
+            del tx[k]
+        for k, sid in open_streams:
+            session.stream_reset(sid, code)
+            self._streams.pop((sk, *k), None)
+            tx.pop(k, None)
 
     def _tx_queued(self, session, floor=None) -> int:
         """Bytes the transport still holds on the session's streams of
@@ -2965,11 +2984,11 @@ class _RelayedTrack:
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
-        for k in [k for k in self._streams if k[0] == id(session)]:
-            self._streams.pop(k, None)
-        self._stopped = {k for k in self._stopped if k[0] != id(session)}
-        self._sent_streams.pop(id(session), None)
-        self._tx_streams.pop(id(session), None)
+        sk = id(session)
+        for group_key in self._tx_streams.pop(sk, ()):
+            self._streams.pop((sk, *group_key), None)
+        self._stopped = {k for k in self._stopped if k[0] != sk}
+        self._sent_streams.pop(sk, None)
         t = self._subgroup_timers.pop(id(session), None)
         if t is not None:
             t.cancel()
@@ -3033,7 +3052,7 @@ class _RelayedTrack:
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
                     fo = self._fanout_dg
-                    if (fo is None
+                    if (fo is None and not _fanout_paused
                             and len(self.downstream) >= FANOUT_MIN):
                         fo = self._fanout_dg = _SubgroupFanout(
                             _DGRAM_FO, [], self.downstream, self._ds_ver)
@@ -3076,7 +3095,7 @@ class _RelayedTrack:
                                 targets = fo.outsiders.values()
                             else:
                                 del self._fanouts[key]
-                if (oid is not None
+                if (oid is not None and not _fanout_paused
                         and len(self.downstream) >= FANOUT_MIN
                         and status not in _STREAM_ENDS and not dgram
                         and (gid, sgid) not in self._fanout_seen):
@@ -3442,6 +3461,16 @@ class _RelayedTrack:
             for ds, members in list(v.dests.values()):
                 for m in list(members.values()):
                     self._fanout_leave(m, last, total)
+
+    def _fanout_end_all(self) -> int:
+        """End every fanout of the track, members back on their lanes;
+        returns how many ended."""
+        n = len(self._fanouts) + (self._fanout_dg is not None)
+        for key in list(self._fanouts):
+            self._fanout_close(key)
+        self._fanout_close_dgram()
+        self._fanout_first.clear()
+        return n
 
     def _fanout_close_dgram(self) -> None:
         """End the datagram fanout: its members back on their lanes."""
@@ -6076,8 +6105,10 @@ def parse_args(argv=None):
                              "lanes. A "
                              "subscriber at its link limit may get slightly "
                              "less video and be shed more often than with "
-                             "lanes. Needs aiopquic with fanout(); off with "
-                             "--trace-subscribers. Default: off")
+                             "lanes. POST /fanout on the --control socket "
+                             "switches it while running. Needs aiopquic "
+                             "with fanout(); off with --trace-subscribers. "
+                             "Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
                         metavar="SEC",
                         help="Drop a subscriber's live objects older than "
@@ -6103,6 +6134,8 @@ def parse_args(argv=None):
     parser.add_argument("--control", type=str, default=None, metavar="PATH",
                         help="Serve HTTP on the Unix socket PATH: GET /debug "
                              "reports DEBUG logging, POST /debug toggles it, "
+                             "GET /fanout reports --fanout, POST /fanout "
+                             "toggles it, "
                              "GET /sessions reports each session's transport "
                              "state (and, with --trace-subscribers, what each "
                              "subscription was sent); with the fabric on, "
@@ -7636,7 +7669,8 @@ class _Status:
         return {
             "generated": wall, "interval_s": STATUS_INTERVAL_S,
             "relay": dict(self.relay,
-                          uptime_s=round(wall - self.relay["started"])),
+                          uptime_s=round(wall - self.relay["started"]),
+                          fanout=_fanout_on()),
             "totals": totals,
             "namespaces": sorted(spaces.values(),
                                  key=lambda r: r["namespace"]),
@@ -7883,6 +7917,29 @@ def _step_log_level() -> None:
     """SIGUSR1: aiomoqt logging INFO -> DEBUG -> TRACE -> INFO."""
     level = step_log_level()
     logger.info(f"relay: log level {logging.getLevelName(level)}")
+
+
+def _fanout_on() -> bool:
+    return _fanout and not _fanout_paused
+
+
+def _set_fanout(on: bool) -> tuple[str, dict]:
+    """POST /fanout: start or stop forming fanouts. Off ends every live
+    fanout; on, each subgroup that starts afterwards can form one."""
+    global _fanout, _fanout_paused
+    if on:
+        why = ("this aiopquic has no fanout()" if _DestSet is None
+               else "off with --trace-subscribers" if _trace_subscribers
+               else None)
+        if why:
+            return "409 Conflict", {"fanout": False, "error": why}
+        _fanout, _fanout_paused = True, False
+        logger.info("relay: fanout on")
+    else:
+        _fanout_paused = True
+        ended = sum(t._fanout_end_all() for t in list(_tracks.values()))
+        logger.info(f"relay: fanout off, {ended} fanouts ended")
+    return "200 OK", {"fanout": _fanout_on()}
 
 
 def _toggle_debug() -> None:
@@ -8470,6 +8527,11 @@ async def _on_control(reader, writer) -> None:
                 status, body = "200 OK", relay_status.gc_census(int(top))
             else:
                 status, body = "400 Bad Request", {"error": "top: a count"}
+        elif path == "/fanout" and method in ("GET", "POST"):
+            if method == "POST":
+                status, body = _set_fanout(not _fanout_on())
+            else:
+                status, body = "200 OK", {"fanout": _fanout_on()}
         elif path != "/debug" or method not in ("GET", "POST"):
             status, body = "404 Not Found", {"error": "not found"}
         else:

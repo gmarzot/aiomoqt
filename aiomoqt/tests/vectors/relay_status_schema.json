@@ -728,6 +728,9 @@
   ".relay": [
    "object"
   ],
+  ".relay.fanout": [
+   "bool"
+  ],
   ".relay.started": [
    "float"
   ],
