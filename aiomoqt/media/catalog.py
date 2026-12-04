@@ -200,6 +200,14 @@ class Catalog:
               generatedAt: Optional[int] = None) -> "Catalog":
         return cls(version=None, generatedAt=generatedAt, deltaUpdate=ops)
 
+    @classmethod
+    def closing(cls, generatedAt: Optional[int] = None,
+                version: Optional[str] = "draft-01") -> "Catalog":
+        """The independent catalog that ends a live broadcast (§11.3):
+        isComplete, no tracks."""
+        return cls(version=version, generatedAt=generatedAt,
+                   isComplete=True, tracks=[])
+
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {}
         # §5.3: a delta MUST NOT carry version or tracks. §5.1.7:

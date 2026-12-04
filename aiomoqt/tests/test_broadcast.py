@@ -490,3 +490,17 @@ async def test_requests_under_a_longer_namespace_are_refused(draft, use_quic):
     assert refused.get("subscribe") == RequestErrorCode.DOES_NOT_EXIST, refused
     assert refused.get("fetch") == RequestErrorCode.DOES_NOT_EXIST, refused
     assert refused.get("after"), f"video stopped after the probes: {refused}"
+
+
+@pytest.mark.asyncio
+async def test_catalog_largest_follows_the_first_group_before_any_is_sent():
+    session = _recording_session()
+    track = CatalogTrackPublisher(session, _NS, _catalog())
+    first = 1_700_000_000_000
+    track.next_group = first
+    assert track._largest == (first, 0)
+    await track.generate(session, 5)
+    await _settle()
+    assert track._largest == (first, 0)
+    track.next_group = first + 10                        # sent: Largest stays
+    assert track._largest == (first, 0)
