@@ -136,7 +136,8 @@ class McpMoqtClient:
                     obj.group_id, (obj.object_id, bytes(obj.payload))),
                 wait_response=True)
         except MOQTRequestError as exc:
-            raise McpError(f"catalog FETCH refused: {exc}") from exc
+            raise McpError(f"catalog FETCH refused: {exc}",
+                           code=exc.error_code, reason=exc.reason) from exc
         await self.session.await_fetch_done(ok.request_id, self.timeout)
         for group in sorted(got, reverse=True):
             doc = decode(got[group][1])
@@ -160,7 +161,8 @@ class McpMoqtClient:
         try:
             ok = await session._await_routed(msg.request_id)
         except MOQTRequestError as exc:
-            raise McpError(f"catalog SUBSCRIBE refused: {exc}") from exc
+            raise McpError(f"catalog SUBSCRIBE refused: {exc}",
+                           code=exc.error_code, reason=exc.reason) from exc
         if session._reply_largest(ok) is not None:
             # The fill carries the current version.
             await session.await_fetch_done(msg.request_id, self.timeout)
