@@ -81,8 +81,9 @@ class CatalogTrackPublisher(PublishedTrack):
                          fetch_history_bytes=CATALOG_FETCH_HISTORY)
         self.catalog = catalog
         # The catalog track has content by construction: the current
-        # independent catalog is emitted as (0, 0) on first demand, so
-        # SUBSCRIBE_OK must say ContentExists even before generation.
+        # independent catalog stands at (next_group, 0) until the first
+        # group goes out, so SUBSCRIBE_OK says ContentExists and a joining
+        # FETCH relative to Largest finds it.
         self._largest = (0, 0)
         self._updates: asyncio.Queue = asyncio.Queue()
         # A relay holding later groups would read a restarted 0 as stale.
@@ -99,6 +100,9 @@ class CatalogTrackPublisher(PublishedTrack):
     @next_group.setter
     def next_group(self, group_id: int) -> None:
         self._next_group = group_id
+        if not self._total_sent and not (self._history is not None
+                                         and len(self._history)):
+            self._largest = (group_id, 0)
 
     def _serving(self) -> bool:
         return self._emitter is not None and not self._emitter.done()
@@ -169,10 +173,14 @@ class CatalogTrackPublisher(PublishedTrack):
 
     async def _on_fetch(self, session, msg) -> None:
         """FETCH from the catalog objects published; before any was, the
-        current catalog stands at (0, 0)."""
+        current catalog is put at (next_group, 0) and groups go on past
+        it."""
         if self._history is not None and not len(self._history):
-            self._history.add(0, 0, self.catalog.to_json().encode(),
+            group = self._next_group
+            self._history.add(group, 0, self.catalog.to_json().encode(),
                               priority=self.priority)
+            self._note_largest(group, 0)
+            self._next_group = group + 1
         await super()._on_fetch(session, msg)
 
     async def _end_track(self, session, track_alias: int, header,

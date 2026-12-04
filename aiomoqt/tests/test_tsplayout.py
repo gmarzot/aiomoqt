@@ -1,7 +1,8 @@
 """PCR-locked playout and TS analysis (aiomoqt.media.tsplayout) against
 synthetic PCR schedules: release times, late and lost objects and the
 breaks they make, the buffers recomputed in one run, PCR discontinuities
-and wrap, CC errors, and the JSON lines' schema."""
+and wrap, CC errors, 192-octet source packets, initialization data, and
+the JSON lines' schema."""
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import jsonschema
 import pytest
 
 from aiomoqt.media.tsplayout import BUFFERS_MS, TsPlayout
-from aiomoqt.tests.test_msfts import null, ts
+from aiomoqt.tests.test_msfts import m2ts, null, ts
 
 MS = 1_000_000
 BASE = 10 ** 12
@@ -402,3 +403,43 @@ def test_a_switch_starts_the_next_track_clean():
     assert s['objects']['groups'] == 2
     assert s['playout']['late'] == 0
     assert s['pcr']['discontinuities'] == 0
+
+
+def test_m2ts_packets_are_read_after_their_prefix_and_released_whole():
+    pkts = cbr(3000)
+    p188, p192 = TsPlayout(100), TsPlayout(100, packet_size=192)
+    feed(p188, objects(pkts), _stalled, skip=LOST)
+    feed(p192, [m2ts(o, k * 7000) for k, o in enumerate(objects(pkts))],
+         _stalled, skip=LOST)
+    out = []
+    while p192.due() is not None:
+        assert p192.due() == p188.due()
+        out.append((p192.pop(p192.due()), p188.pop(p188.due())))
+    assert all(len(a) == len(b) // 188 * 192 for a, b in out)
+    assert all(a[4::192] == b'\x47' * (len(a) // 192) for a, _ in out)
+    assert p188.due() is None
+    assert p192.summary() == p188.summary()
+    with pytest.raises(ValueError):
+        TsPlayout(100, packet_size=204)
+
+
+def test_initialization_data_names_the_pcr_pid_before_the_stream():
+    from aiomoqt.tests.test_msfts import pat, pmt
+    other = 0x200
+    pkts = []
+    for j in range(200):
+        pcr = j * 27_000 if j % 10 == 0 else None
+        pkts.append(ts(other, b'\x11' * (176 if pcr is not None else 184),
+                       cc=j & 15, pcr=pcr))
+        pkts.append(ts(PID, b'', cc=0, pcr=10 ** 12))   # a decoy PCR
+    for size, wrap in ((188, bytes), (192, m2ts)):
+        init = wrap(pat() + pmt(((0x02, other),), pcr_pid=other))
+        p = TsPlayout(100, pcr_pid=PID, packet_size=size, init=init)
+        for k, o in enumerate(objects(pkts, 14)):
+            p.push(wrap(o), BASE + int(_on_time(k) * MS), 0, k)
+        s = p.summary()
+        assert s['pcr']['pid'] == other and s['pcr']['count'] == 20, size
+        assert s['ts_packets'] == 400
+    # Initialization data that is not whole packets is left unused.
+    p = TsPlayout(100, pcr_pid=PID, init=b'\x47' * 100)
+    assert p.pcr_pid == PID
