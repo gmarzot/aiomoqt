@@ -508,12 +508,26 @@ def _ts_sink(dest: str, packet_size: int):
     return open(dest, 'wb', buffering=0)
 
 
+def _pat_first(payload, size: int) -> bool:
+    """A PAT packet comes before any payload unit starts on a PID from
+    0x20 (a PES, or the PMT)."""
+    for i in range(size - TS_PACKET, len(payload), size):
+        pid = ((payload[i + 1] & 0x1F) << 8) | payload[i + 2]
+        if pid == 0:
+            return True
+        if pid >= 0x20 and payload[i + 1] & 0x40:
+            return False
+    return False
+
+
 class _TsLane:
-    """The one mpeg2ts track a TS run subscribes: its packets to
+    """The one mpeg2ts track a TS run subscribes: its source packets to
     --ts-out as objects arrive or, with --ts-playout, at their PCR
     times; with --analyze, --ts-playout or --arrival-log, a TsPlayout
-    model of it. When the catalog replaces the track (msfts-02 §6), the
-    lane goes on in the next one once the old one ends (`switches`)."""
+    model of it. The catalog's PAT and PMT (`init`) go out first when
+    the first object has no PAT ahead of its media (msfts-02 §5.2). When
+    the catalog replaces the track (§6), the lane goes on in the next
+    one once the old one ends (`switches`)."""
 
     def __init__(self, args):
         self.args = args
@@ -524,6 +538,8 @@ class _TsLane:
         self.objects = 0
         self.bytes = 0
         self.packet_size = TS_PACKET
+        self.init: Optional[bytes] = None
+        self._started = False
         self._log = None
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -536,9 +552,9 @@ class _TsLane:
         self.feeds: Optional[Union[MsftsFeeds, MediaFeeds]] = None
         self._ha_last: Dict[Any, int] = {}
 
-    def start(self, entry, track) -> None:
+    def start(self, entry, track, init: Optional[bytes] = None) -> None:
         args = self.args
-        self.name, self.track = entry.name, track
+        self.name, self.track, self.init = entry.name, track, init
         self.packet_size = entry.extra.get('mpeg2tsPacketSize', TS_PACKET)
         if args.ts_out:
             self.sink = _ts_sink(args.ts_out, self.packet_size)
@@ -549,7 +565,8 @@ class _TsLane:
                 args.ts_playout, late=args.ts_late, break_ms=args.break_ms,
                 pcr_pid=entry.extra.get('mpeg2tsPcrPid'),
                 arrival_log=self._log,
-                release=args.ts_playout is not None and self.sink is not None)
+                release=args.ts_playout is not None and self.sink is not None,
+                packet_size=self.packet_size, init=init)
             timing = getattr(track, 'timing', None)
             if timing is not None and timing.declared and timing.wall_clock:
                 # Every object carries its time: no timeline samples.
@@ -557,10 +574,11 @@ class _TsLane:
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
 
-    def follow(self, entry, track) -> None:
-        """Go on in `track` (catalog entry `entry`) once the current
-        track ends, or HOLD_S after its first frame."""
-        self._next = (entry, track)
+    def follow(self, entry, track, init: Optional[bytes] = None) -> None:
+        """Go on in `track` (catalog entry `entry`, initialization data
+        `init`) once the current track ends, or HOLD_S after its first
+        frame."""
+        self._next = (entry, track, init)
         old = self.track
         if old is None or getattr(old, 'ended', True):
             self._switch()
@@ -570,7 +588,7 @@ class _TsLane:
     def _switch(self) -> None:
         if self._next is None:
             return
-        entry, track = self._next
+        entry, track, init = self._next
         self._next = None
         if self._park_timer is not None:
             self._park_timer.cancel()
@@ -579,10 +597,11 @@ class _TsLane:
         if old is not None:
             old.on_end = None
             old.flush()
-        self.name, self.track = entry.name, track
+        self.name, self.track, self.init = entry.name, track, init
+        self._started = False
         self.switches += 1
         if self.player is not None:
-            self.player.switch()
+            self.player.switch(init)
         _status(f"  switched to {entry.name}")
         parked, self._parked = self._parked, []
         for frame, group_id, object_id in parked:
@@ -619,6 +638,11 @@ class _TsLane:
         payload = frame.payload
         self.objects += 1
         self.bytes += len(payload)
+        if not self._started:
+            self._started = True
+            if (self.init and self.sink is not None
+                    and not _pat_first(payload, self.packet_size)):
+                self.sink.write(self.init)
         p = self.player
         if p is not None:
             p.push(payload, time.monotonic_ns(), group_id, object_id,
@@ -1299,7 +1323,8 @@ async def run(args):
             finally:
                 following.discard(entry.name)
             if track is not None:
-                lane.follow(entry, track)
+                lane.follow(entry, track,
+                            msfts.track_init(sub.catalog, entry))
                 await _follow_timeline(session, args.namespace, sub.catalog,
                                        lane, entry.name)
 
@@ -1370,7 +1395,8 @@ async def run(args):
         report = _open_report(args.report, csv_header=not ts_mode)
         if ts_mode:
             entry = _ts_out_track(args, catalog)[0]
-            lane.start(entry, sub.tracks[entry.name])
+            lane.start(entry, sub.tracks[entry.name],
+                       msfts.track_init(catalog, entry))
             timeline_on = ([session] if feeds is None else
                            [f.session for f in feeds.feeds.values()
                             if f.sub is not None])
