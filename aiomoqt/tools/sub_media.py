@@ -24,6 +24,8 @@ Reads the catalog track, subscribes every media track it describes
   <out>/<name>.ts    the TS packets of an mpeg2ts (MSFTS) track
 
 On exit it prints one line per track: `name: N frames, R rejected`.
+A catalog with isComplete, the publisher's end of the broadcast (msf-01
+§11.3), ends the run once the tracks' data has drained.
 
 Play them:  ffplay video.h264   /   ffplay audio.wav
 
@@ -131,6 +133,10 @@ from aiomoqt.utils.timing import (
 from aiomoqt.utils.url import parse_relay_url
 
 
+# After a closing catalog: the longest wait for the tracks to end, then
+# the quiet that marks their last objects in.
+_END_WAIT_S = 5.0
+_END_QUIET_S = 0.3
 # --ha: a lost relay is re-dialed 1, 2, 4 ... s apart, at most this.
 _REDIAL_MAX_S = 30.0
 # --ha: a dial that sets up no session in this long has failed.
@@ -856,6 +862,33 @@ class _Inspector:
                 f"extra_props={sorted((frame.extensions or {}))}")
 
 
+def _either(*futs) -> asyncio.Future:
+    """A future resolved once any of `futs` is done."""
+    out = asyncio.get_running_loop().create_future()
+
+    def done(_f):
+        if not out.done():
+            out.set_result(None)
+    for f in futs:
+        f.add_done_callback(done)
+    return out
+
+
+async def _end_of_broadcast(complete: asyncio.Event, ended: Callable,
+                            last_rx: list) -> None:
+    """Return once a closing catalog has come and the tracks' data has
+    drained: every track ended (at most _END_WAIT_S), then no object for
+    _END_QUIET_S."""
+    await complete.wait()
+    _status("  broadcast complete")
+    deadline = time.monotonic() + _END_WAIT_S
+    while not ended() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    while (time.monotonic() - last_rx[0] < _END_QUIET_S
+           and time.monotonic() < deadline):
+        await asyncio.sleep(0.05)
+
+
 def _fan(*sinks):
     sinks = [s for s in sinks if s]
     if not sinks:
@@ -1200,6 +1233,11 @@ async def run(args):
     frame_log = None
     lane = _TsLane(args)
     sub = None
+    complete = asyncio.Event()
+    last_rx = [0.0]
+
+    def _rx(*_):
+        last_rx[0] = time.monotonic()
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -1293,6 +1331,8 @@ async def run(args):
         def _on_catalog(catalog):
             if args.show_catalog:
                 _status(catalog.to_json(indent=2))
+            if catalog.isComplete:
+                complete.set()
             if (not ts_mode or lane.track is None or sub is None
                     or feeds is not None):
                 return
@@ -1316,7 +1356,7 @@ async def run(args):
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
                               analysis and _analysis_arrival,
-                              frame_log and frame_log.on_arrival)
+                              frame_log and frame_log.on_arrival, _rx)
         try:
             catalog = await sub.start(timeout=_cli.setup_timeout(args))
         except MOQTRequestError as e:
@@ -1378,14 +1418,23 @@ async def run(args):
                     "-flags low_delay -probesize 32 -f h264 -i -")
         closed = (feeds.closed if feeds is not None
                   else asyncio.ensure_future(session.async_closed()))
+
+        def _ended():
+            if feeds is not None:
+                return feeds.closed.done()
+            return all(getattr(t, 'end', None) is not None
+                       for t in sub.tracks.values())
+        ending = asyncio.ensure_future(
+            _end_of_broadcast(complete, _ended, last_rx))
+        stop = _either(closed, ending)
         try:
             if ts_mode:
-                await _ts_run(args, lane, closed, report)
+                await _ts_run(args, lane, stop, report)
             elif analysis is not None:
                 start_us = _now_us()
                 analysis.start(start_us)
                 try:
-                    await _analyze(args, analysis, closed, report)
+                    await _analyze(args, analysis, stop, report)
                 finally:
                     # Summary also on Ctrl-C; late arrivals stay out of it.
                     sub.on_arrival = None
@@ -1395,7 +1444,7 @@ async def run(args):
                 try:
                     async with asyncio.timeout(
                             args.duration + 5 if args.duration else None):
-                        while not writers.pipe_closed and not closed.done():
+                        while not writers.pipe_closed and not stop.done():
                             await asyncio.sleep(0.1)
                 except asyncio.CancelledError:
                     # Ctrl-C: frame counts below still print.
@@ -1403,8 +1452,9 @@ async def run(args):
         except asyncio.TimeoutError:
             pass
         finally:
-            if not closed.done():
-                closed.cancel()
+            for fut in (closed, ending, stop):
+                if not fut.done():
+                    fut.cancel()
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()

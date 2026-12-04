@@ -62,6 +62,8 @@ class ObjectMerge:
         self._dgram_gid = -1
         # Groups below this are forgotten: a copy of one is dropped.
         self.floor = 0
+        # Groups below this the caller no longer holds.
+        self.base = 0
         self.copies = 0
         # Copies of an Object 0 differing in size from the one taken.
         self.changed = 0
@@ -103,6 +105,13 @@ class ObjectMerge:
         if oid == 0 or oid == sgid or feed not in self._joining:
             return True
         return all(f in self._joining for f in self.feeds)
+
+    def restarted(self, feed, gid: int) -> bool:
+        """`feed`, the only feed left, sent group `gid` below any the
+        caller holds: its publisher started the track again, so it is no
+        copy."""
+        return (self.multi and gid < self.base and len(self.feeds) == 1
+                and feed in self.feeds)
 
     def take(self, feed, gid: int, sgid: int, oid: int) -> bool:
         """True to forward subgroup object (gid, sgid, oid) from `feed`;
