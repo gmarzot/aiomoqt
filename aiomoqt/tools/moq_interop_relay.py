@@ -2532,9 +2532,13 @@ class _RelayedTrack:
         sk = id(session)
         self._fanout_leave_session(sk)
         streamed = False
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] == group_id:
-                session.stream_reset(sid, StreamResetCode.DELIVERY_TIMEOUT)
+        for group_key in list(self._tx_streams.get(sk, ())):
+            if group_key[0] != group_id:
+                continue
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is not None:
+                session.stream_reset(entry[0], StreamResetCode.DELIVERY_TIMEOUT)
                 self._streams.pop(k, None)
                 streamed = True
         return streamed or not self._datagrams
@@ -2610,17 +2614,23 @@ class _RelayedTrack:
     def _close_streams(self, session, reset_code=None) -> None:
         """FIN the session's open streams, or reset them with
         `reset_code`."""
-        self._fanout_leave_session(id(session))
+        sk = id(session)
+        self._fanout_leave_session(sk)
+        # Every open stream is in the session's index too.
+        for group_key in list(self._tx_streams.get(sk, ())):
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is None:
+                continue
+            sid = entry[0]
+            if reset_code is None:
+                session.stream_write(sid, b"", end_stream=True)
+                self._fin(session, sid)
+            else:
+                session.stream_reset(sid, int(reset_code))
+            self._streams.pop(k, None)
         if reset_code is not None:
-            self._tx_streams.pop(id(session), None)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == id(session):
-                if reset_code is None:
-                    session.stream_write(sid, b"", end_stream=True)
-                    self._fin(session, sid)
-                else:
-                    session.stream_reset(sid, int(reset_code))
-                self._streams.pop(k, None)
+            self._tx_streams.pop(sk, None)
 
     def _reset_streams(self, session, below,
                        code=StreamResetCode.CANCELLED) -> None:
@@ -2630,15 +2640,21 @@ class _RelayedTrack:
         self._fanout_leave_session(sk)
         tx = self._tx_streams.get(sk) or {}
         used = _tx_used(session)
+        open_streams = []
         for k, sid in list(tx.items()):
-            if k[0] < below:
-                del tx[k]
-                if (sk, *k) not in self._streams and used(sid):
-                    session.stream_reset(sid, code)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] < below:
+            if k[0] >= below:
+                continue
+            entry = self._streams.get((sk, *k))
+            if entry is not None:
+                open_streams.append((k, entry[0]))
+                continue
+            if used(sid):
                 session.stream_reset(sid, code)
-                self._streams.pop(k, None)
+            del tx[k]
+        for k, sid in open_streams:
+            session.stream_reset(sid, code)
+            self._streams.pop((sk, *k), None)
+            tx.pop(k, None)
 
     def _tx_queued(self, session, floor=None) -> int:
         """Bytes the transport still holds on the session's streams of
@@ -2965,11 +2981,11 @@ class _RelayedTrack:
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
-        for k in [k for k in self._streams if k[0] == id(session)]:
-            self._streams.pop(k, None)
-        self._stopped = {k for k in self._stopped if k[0] != id(session)}
-        self._sent_streams.pop(id(session), None)
-        self._tx_streams.pop(id(session), None)
+        sk = id(session)
+        for group_key in self._tx_streams.pop(sk, ()):
+            self._streams.pop((sk, *group_key), None)
+        self._stopped = {k for k in self._stopped if k[0] != sk}
+        self._sent_streams.pop(sk, None)
         t = self._subgroup_timers.pop(id(session), None)
         if t is not None:
             t.cancel()
