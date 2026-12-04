@@ -170,6 +170,53 @@ def test_subscribes_and_announces_flood_once():
     assert wd and not t.transit.announces
 
 
+def _anns(wire):
+    """(is_namespace, encoding, withdraw) of each ANNOUNCE_INFO the remote
+    end parsed, in order."""
+    out = []
+    for data in wire.sent:
+        for m in type(wire.remote.reader)().feed(data):
+            if m.type in (MsgType.ANNOUNCE_INFO_ADV, MsgType.ANNOUNCE_INFO_WD):
+                out.append((m.body.is_namespace, m.body.encoding,
+                            m.type == MsgType.ANNOUNCE_INFO_WD))
+    return out
+
+
+def test_namespace_and_empty_track_both_flood_and_a_late_peer_gets_the_track_first():
+    t = _transit()
+    wa = _Wire(t, 1, _remote(A, "a"))
+    wb = _Wire(t, 2, _remote(B, "b"))
+    ns, track = _ann(A, NS, encoding=16), _ann(A, NS, track=True,
+                                                encoding=22)
+    assert ns.fullname_hash == track.fullname_hash
+    wa.send(MsgType.ANNOUNCE_INFO_ADV, ns)
+    wa.send(MsgType.ANNOUNCE_INFO_ADV, track)
+    assert _anns(wb) == [(True, 16, False), (False, 22, False)]
+    # A late peer: the track first, both in the first encoding stored.
+    wc = _Wire(t, 3, _remote(C, "c"))
+    assert _anns(wc) == [(False, 16, False), (True, 16, False)]
+    wa.send(MsgType.ANNOUNCE_INFO_WD, ns)
+    assert _anns(wb)[-1] == (True, 16, True)
+    assert list(t.transit.announces) == [track.key]
+    wa.close()
+    assert _anns(wc)[-1] == (False, 22, True)
+    assert not t.transit.announces
+
+
+def test_transit_keeps_the_first_encoding_and_floods_once():
+    t = _transit()
+    wa = _Wire(t, 1, _remote(A, "a"))
+    wb = _Wire(t, 2, _remote(B, "b"))
+    wc = _Wire(t, 3, _remote(C, "c"))
+    wa.send(MsgType.ANNOUNCE_INFO_ADV, _ann(X, NS, b"video", 16))
+    wb.send(MsgType.ANNOUNCE_INFO_ADV, _ann(X, NS, b"video", 22))
+    assert _anns(wc) == [(False, 16, False)]
+    (held,) = t.transit.announces.values()
+    assert held.encoding == 16
+    wd = _Wire(t, 4, _remote(0x0f0f0f0f0f0f0f0f, "d"))
+    assert _anns(wd) == [(False, 16, False)]
+
+
 def test_source_unreachable_withdraws_its_subscribes_and_announces():
     t = _transit()
     wa = _Wire(t, 1, _remote(A, "a"))
@@ -394,6 +441,35 @@ async def _groups(track, first, count, per=5, size=200, gap=0.0):
         await track.end_subgroup(g, 0, end_of_group=per)
         if gap:
             await asyncio.sleep(gap)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding,stype", [(16, 0x11), (22, 0x51),
+                                            (23, 0x51)])
+async def test_line_carries_objects_in_the_announced_encoding(encoding,
+                                                              stype):
+    port = _BASE_PORT + 20 + [16, 22, 23].index(encoding)
+    t = _listen(port, "T", transit=True)
+    a = _dial([port], "A")
+    b = _dial([port], "B", _RecNode)
+    async with t, a, b:
+        await _until(lambda: len(t.connected()) == 2)
+        track = a.publish("e/live", "video", encoding=encoding)
+        await _until(lambda: any(rec.body.encoding == encoding
+                                 for _, rec in b.learned_announces()))
+        sink = _Sink()
+        b.pull("e/live", "video", sink)
+        await _until(lambda: track.subscribed)
+        await _groups(track, 0, 4)
+        assert track.datagram(4, 0, b"d" * 100) == 1
+        await _until(lambda: set(sink.objects) >= _want(0, 4)
+                     and len(sink.objects) == 21)
+        assert b.inner_encoding(track.fullname_hash) == encoding
+        (pb,) = b._protocols.values()
+        assert {bytes(v)[19] for v in pb.rx.values()} == {stype}
+        assert not any(s.bad_data for s in b.sessions.values())
+    assert not sink.dups
 
 
 def _want(first, count, per=5):

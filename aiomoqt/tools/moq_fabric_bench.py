@@ -10,11 +10,12 @@ must share the clock (one host, or --role both). --role both runs both
 ends in this process, the publisher on the first --peer and the
 subscriber on the last.
 
-Objects are MoQT draft-18 framed inside the fabric streams, as moqx
-frames them. -o writes the report JSON (both ends under "pub" / "sub") on
-exit; --trace-objects writes one JSON line per received object. Exit
-status: 1 when the subscriber got no objects or a bad payload
-(--verify-payload), 130 on a signal, else 0.
+The publisher announces the track with --encoding (default 18) and frames
+its objects in that MoQT draft; the subscriber decodes them in the
+encoding the announce names. -o writes the report JSON (both ends under
+"pub" / "sub") on exit; --trace-objects writes one JSON line per received
+object. Exit status: 1 when the subscriber got no objects or a bad
+payload (--verify-payload), 130 on a signal, else 0.
 
 Examples:
   # publish into moqx-a; a MoQT subscriber elsewhere reads aiomoqt/t0
@@ -40,6 +41,7 @@ from aiomoqt.moq_fabric import FabricNode, build_report, parse_identity
 from aiomoqt.moq_fabric.inner import DATAGRAM_MAX_INNER, encode_datagram
 from aiomoqt.moq_fabric.node import FabricTrack, RxTrack
 from aiomoqt.moq_fabric.report import write_report
+from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, ENCODINGS
 from aiomoqt.types import LOC_TIMESTAMP
 from aiomoqt.utils import cli as grid
 from aiomoqt.utils.certs import ensure_self_signed, find_cert, find_key
@@ -51,10 +53,12 @@ DEFAULT_LABEL = "aiomoqt-bench"
 YIELD_EVERY = 64
 
 
-def datagram_payload_limit(group_size: int) -> int:
+def datagram_payload_limit(group_size: int,
+                           encoding: int = DEFAULT_ENCODING) -> int:
     """Largest -s whose datagram, LOC TIMESTAMP included, fits the cap."""
     overhead = len(encode_datagram((1 << 64) - 1, 1 << 40, group_size, b"",
-                                   {LOC_TIMESTAMP: 1 << 55}))
+                                   {LOC_TIMESTAMP: 1 << 55},
+                                   encoding=encoding))
     return DATAGRAM_MAX_INNER - overhead
 
 
@@ -79,6 +83,10 @@ def parse_args(argv=None):
     grid.add_payload_check(p)
     p.add_argument('-o', '--output-file', default=None, metavar='PATH',
                    help='Report JSON, written on exit')
+    p.add_argument('--encoding', type=int, choices=ENCODINGS,
+                   default=DEFAULT_ENCODING,
+                   help='MoQT draft the publisher announces and frames '
+                        f'objects in (default: {DEFAULT_ENCODING})')
     p.add_argument('--trace-objects', default=None, metavar='FILE',
                    help='One JSON line per received object: arrival, '
                         'NEW_STREAM header arrival and send times (ns), '
@@ -98,7 +106,7 @@ def parse_args(argv=None):
         p.error('-P and -g must be at least 1')
     grid.check_datagram(p, args)
     if args.datagram:
-        limit = datagram_payload_limit(args.group_size)
+        limit = datagram_payload_limit(args.group_size, args.encoding)
         if args.object_size > limit:
             p.error(f'-D: -s {args.object_size} does not fit a fabric '
                     f'datagram (max {limit} B with its headers)')
@@ -264,7 +272,8 @@ async def run(args) -> int:
                              verify_every=args.verify_payload,
                              stats=stats_kw)
         if pub is not None and sent is not None:
-            track = pub.publish(args.namespace, args.trackname)
+            track = pub.publish(args.namespace, args.trackname,
+                                encoding=args.encoding)
             producer = asyncio.ensure_future(
                 produce(pub, track, args, stop, sent))
         if rx is not None and args.interval > 0:

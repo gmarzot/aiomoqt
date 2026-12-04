@@ -35,6 +35,7 @@ from typing import Optional, Tuple
 from aiomoqt.moq_fabric import (FabricNode, build_report, node_id_format,
                              parse_identity, parse_track, write_report)
 from aiomoqt.moq_fabric.report import summary_line
+from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, ENCODINGS
 from aiomoqt.utils import cli as grid
 from aiomoqt.utils.certs import ensure_self_signed, find_cert, find_key
 
@@ -147,6 +148,10 @@ def parse_args(argv=None):
                    help='Announce a track (last element is the name), or '
                         'with no "/" or a trailing "/" a namespace. '
                         'Repeatable; no objects are sent')
+    p.add_argument('--encoding', type=int, choices=ENCODINGS,
+                   default=DEFAULT_ENCODING,
+                   help='MoQT draft --announce names as the encoding '
+                        f'(default: {DEFAULT_ENCODING})')
     p.add_argument('--subscribe', action='append', type=subscribe_arg,
                    default=None, metavar='NS/TRACK',
                    help='Subscribe to a track and record the SNS set that '
@@ -212,7 +217,7 @@ async def run(args) -> int:
     try:
         await node.start()
         for ns, name in args.announce or ():
-            node.announce(ns, name)
+            node.announce(ns, name, encoding=args.encoding)
         for ns, name in args.subscribe or ():
             node.subscribe(ns, name)
         while True:

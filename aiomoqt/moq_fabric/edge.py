@@ -1,12 +1,13 @@
-"""The relay edge of a FabricNode: fabric sessions as MoQT d18 sessions.
+"""The relay edge of a FabricNode: fabric sessions as MoQT sessions.
 
 FabricHop is one fabric session's share of a track this node publishes,
-shaped as the downstream session a relay writes a subscriber's d18
-streams and datagrams to; it prepends the moq-fabric data headers with
-that session's SNS id. FabricSource is the fabric as one upstream
-publisher session: subscribe() pulls a track, and its objects reach the
-handlers registered under its fullname hash as aiomoqt message objects
-(relay_object()).
+shaped as the downstream session a relay writes a subscriber's streams
+and datagrams to, in the draft of the track's announced encoding; it
+prepends the moq-fabric data headers with that session's SNS id.
+FabricSource is the fabric as one upstream publisher session:
+subscribe() pulls a track, and its objects, decoded in the encoding its
+announce names, reach the handlers registered under its fullname hash as
+aiomoqt message objects (relay_object()).
 """
 import asyncio
 from typing import Any, Callable, Dict, Optional, Tuple, Union
@@ -15,7 +16,8 @@ from aiomoqt.context import stream_reset_code
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader
 from aiomoqt.moq_fabric.hashing import track_hashes
 from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_FRAME, P18, DatagramObject,
-                                   StreamObject)
+                                   StreamObject, encoding_profile,
+                                   inner_alias)
 from aiomoqt.moq_fabric.node import (FabricNode, FabricTrack, Name, _bytes,
                                   namespace_tuple)
 from aiomoqt.moq_fabric.session import Inbound, log
@@ -52,15 +54,15 @@ def relay_object(obj: Union[StreamObject, DatagramObject],
 
 
 class FabricHop:
-    """A published track's data on one fabric session, as a d18 MoQT
-    downstream session. The track alias is the fullname hash. Each
-    stream opens with NEW_STREAM carrying the session's current SNS id;
-    datagrams get the DATAGRAM header. When a route move takes the SNS,
-    the hop is retiring: open_uni_stream raises HopRetiring while its
-    open streams finish, within the subscribers' delivery timeout. close()
-    it on FabricNode.on_sns with None, which follows."""
+    """A published track's data on one fabric session, as a MoQT
+    downstream session in the draft of the track's encoding. The track
+    alias is the fullname hash (inner_alias). Each stream opens with
+    NEW_STREAM carrying the session's current SNS id; datagrams get the
+    DATAGRAM header. When a route move takes the SNS, the hop is
+    retiring: open_uni_stream raises HopRetiring while its open streams
+    finish, within the subscribers' delivery timeout. close() it on
+    FabricNode.on_sns with None, which follows."""
 
-    _profile = P18
     stream_scheduling = "fifo"
     _close_err = None
     peer_address: Optional[Tuple[str, int]] = None
@@ -70,6 +72,7 @@ class FabricHop:
         self.node = node
         self.track = track
         self.session_id = session_id
+        self.track_alias = inner_alias(track.fullname_hash, self._profile)
         self._proto = node._protocols.get(session_id)
         self._moqt_session_closed = \
             asyncio.get_running_loop().create_future()
@@ -87,6 +90,10 @@ class FabricHop:
     def __repr__(self) -> str:
         return (f"FabricHop(session={self.session_id}, "
                 f"hash=0x{self.track.fullname_hash:016x})")
+
+    @property
+    def _profile(self):
+        return encoding_profile(self.track.encoding)
 
     @property
     def _quic(self):
@@ -139,8 +146,8 @@ class FabricHop:
                               end_stream: bool = False,
                               chain: Optional[int] = None,
                               order: int = 0) -> int:
-        """Open a data stream: NEW_STREAM, then `initial` (a d18
-        subgroup header and its first objects). Returns the stream id.
+        """Open a data stream: NEW_STREAM, then `initial` (a subgroup
+        header and its first objects). Returns the stream id.
         HopRetiring while the hop is retiring; CancelledError once
         closed or without an SNS."""
         sns_id = self.sns_id
@@ -268,12 +275,12 @@ class FabricHop:
     def stream_reset(self, stream_id: int,
                      error_code: int = StreamResetCode.CANCELLED, *,
                      reliable_size: int = 0) -> None:
-        """RESET_STREAM with the d18 code; retried while the ring is
-        full."""
+        """RESET_STREAM with the code of the hop's draft; retried while
+        the ring is full."""
         self._ended(stream_id)
         if not self._writable():
             return
-        code = stream_reset_code(error_code, P18)
+        code = stream_reset_code(error_code, self._profile)
         if not self._reset_now(stream_id, code):
             self.node._spawn(self._reset_later(stream_id, code))
 
@@ -297,8 +304,8 @@ class FabricHop:
     # -- datagrams ---------------------------------------------------
 
     def datagram_max_payload(self) -> int:
-        """Largest inner d18 datagram: the frame cap less the 14-byte
-        header; 0 once closed."""
+        """Largest inner datagram: the frame cap less the 14-byte header;
+        0 once closed."""
         if not self._writable():
             return 0
         quic = self._quic
@@ -309,8 +316,8 @@ class FabricHop:
         return max(0, frame - DATAGRAM_HEADER_LEN)
 
     def send_dgram_message(self, buf) -> int:
-        """One d18 object datagram (a Buffer or bytes). Bytes accepted;
-        0 when closed, without an SNS, or the datagram ring is full."""
+        """One object datagram (a Buffer or bytes). Bytes accepted; 0
+        when closed, without an SNS, or the datagram ring is full."""
         data = bytes(getattr(buf, "data", buf))
         limit = self.datagram_max_payload()
         if limit and len(data) > limit:
@@ -383,7 +390,8 @@ class FabricPull:
 
 
 class FabricSource:
-    """The fabric as one MoQT d18 upstream publisher session.
+    """The fabric as one MoQT upstream publisher session; its control
+    profile is d18, its objects arrive decoded.
 
     subscribe() pulls a track from the node and returns its FabricPull;
     objects go to the handler registered under the track's fullname hash
