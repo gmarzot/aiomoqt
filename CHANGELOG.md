@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- `moq-interop-client` runs the runner's MPEG-TS scenarios (`ts-carriage-integrity`, `ts-late-subscriber`, `ts-clock-step`, `ts-multi-program`, `ts-publisher-restart`): MSF mpeg2ts through the relay, graded by the runner's `check-ts.py`; the Docker target `interop-ts` carries ffmpeg, TSDuck, the checker and its fixtures. `aiomoqt.media.tspacer` reads a TS file paced to its PCR.
 - `pub_media --initial-group-id N` sets the first Group ID of every media track and its media timeline, so a restarted publisher numbers on above the groups a relay still holds.
 - `pub_media` numbers catalog groups from the wall clock in milliseconds, the same on every relay; they counted from 0, below the groups of an earlier run.
 - `pub_media` ends a clean run (signal, `-t`, end of source) with an independent catalog carrying `isComplete` and no tracks, in its own group, before End of Track (msf-01 §11.3); `Catalog.closing()`.
