@@ -176,6 +176,64 @@ Auth is control-plane only; there is no per-object authentication.
 
 For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
 
+## Agents
+
+`aiomoqt.agent` is a declarative layer for programs, model-driven agents among them, that read
+and write MoQT tracks. A spec (`SubscribeSpec`, `FetchSpec`, `PublishSpec`) is a dataclass that
+round-trips through JSON and parses strictly, so a model can emit one as a tool call and a
+harness can store it. `AgentSession` wraps one connected session and runs specs as handles on
+it: `reader()` subscribes and returns a bounded `Reader` (`read(n)` or `read_group()`: N objects
+or one group, then return), `fetch()` reads a past range the same way, and `writer()` returns a
+push `Writer` (`write()`, and `snapshot()` to start a group). Readers and writers share the
+connection.
+
+```python
+import json
+from aiomoqt.agent import AgentSession, PublishSpec, SubscribeSpec
+
+PUBLISH = '{"track": {"namespace": "agent/demo", "name": "notes"}, "group_size": 2}'
+SUBSCRIBE = ('{"track": {"namespace": "agent/demo", "name": "notes"},'
+             ' "decode": "json", "timeout_s": 10}')
+
+# pub_session, sub_session: connected MoQT sessions, client or server side
+async with AgentSession(pub_session) as pub, AgentSession(sub_session) as sub:
+    writer = pub.writer(PublishSpec.from_dict(json.loads(PUBLISH)))
+    await writer.start()                  # PUBLISH_NAMESPACE agent/demo
+    reader = await sub.reader(SubscribeSpec.from_dict(json.loads(SUBSCRIBE)))
+    for step in range(5):
+        await writer.write({"step": step})
+    for obj in await reader.read(5):      # 5 objects, or what arrived within timeout_s
+        print(obj.group, obj.object_id, obj.value)
+```
+
+[`aiomoqt/examples/agent_example.py`](aiomoqt/examples/agent_example.py) is the whole program, a
+server and a client in one process over loopback: `python -m aiomoqt.examples.agent_example`
+(`-Q` for raw QUIC).
+
+`aiomoqt.agent.schema.json_schema(SubscribeSpec)` emits a spec's JSON Schema (2020-12), and
+`tool_schema()` a flat form for tool arguments that `from_flat()` turns back into a spec dict;
+whatever the schema accepts, `from_dict()` accepts. A refused SUBSCRIBE, FETCH or
+PUBLISH_NAMESPACE raises `AgentError` with the request error's `code` and `reason`; a malformed
+spec raises `SpecError`, and a field the runtime does not implement raises `Unsupported` rather
+than being ignored.
+
+The API is provisional: names and fields may change without a deprecation cycle. The guide for
+coding agents using the package is [`aiomoqt/AGENTS.md`](aiomoqt/AGENTS.md), which ships in the
+wheel.
+
+### MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements [draft-jennings-agentproto-mcp-over-moqt-01](https://datatracker.ietf.org/doc/draft-jennings-agentproto-mcp-over-moqt/), standalone mode, on MoQT draft-20 and draft-22: the server's catalog, read by FETCH or by SUBSCRIBE with a fill; control, tool and prompt request/response tracks in each client scope, matched by JSON-RPC id; progress; cancellation; and reconnection, after which calls in flight finish from the fill. Resource and task tracks, skills and PACE dialogs are not implemented. It is experimental, with no API stability promise. No MCP SDK is involved: two stdio bridges put unmodified MCP servers and hosts on MoQT.
+
+```bash
+# Serve a stdio MCP server through a relay
+aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_server.py
+# Give an MCP host that server: register this command as a stdio MCP server
+aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
+```
+
+aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
+
 ## Media
 
 `aiomoqt.media` implements MSF catalogs with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
@@ -277,19 +335,6 @@ await server.serve_dual()   # raw QUIC + H3/WT on one port
 ```
 
 `serve_dual()` routes each connection by negotiated ALPN (aiopquic `serve_dispatch`): raw connections select a draft via the per-draft MoQT ALPNs, WebTransport connections via WT-Protocol. It replaces two-listener arrangements that split transports across ports.
-
-## MCP over MoQT (experimental)
-
-`aiomoqt.agent.mcp` implements [draft-jennings-agentproto-mcp-over-moqt-01](https://datatracker.ietf.org/doc/draft-jennings-agentproto-mcp-over-moqt/), standalone mode, on MoQT draft-20 and draft-22: the server's catalog, read by FETCH or by SUBSCRIBE with a fill; control, tool and prompt request/response tracks in each client scope, matched by JSON-RPC id; progress; cancellation; and reconnection, after which calls in flight finish from the fill. Resource and task tracks, skills and PACE dialogs are not implemented. It is experimental, with no API stability promise. No MCP SDK is involved: two stdio bridges put unmodified MCP servers and hosts on MoQT.
-
-```bash
-# Serve a stdio MCP server through a relay
-aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_server.py
-# Give an MCP host that server: register this command as a stdio MCP server
-aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
-```
-
-aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
 
 ## Tools
 

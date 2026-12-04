@@ -2,7 +2,8 @@
 subscriber and is never paused, until its publisher ends it; other tracks
 stay on demand. Two tracks on one publisher session, PUBLISHed or
 announced, over raw QUIC and WebTransport. A paused SUBSCRIBE pulls an
-announced active track."""
+announced active track; one PUBLISHed with FORWARD=0 waits for a forwarding
+subscriber."""
 import argparse
 import asyncio
 import contextlib
@@ -103,10 +104,12 @@ async def _fetch_group(rx, gid):
 
 
 @contextlib.asynccontextmanager
-async def _relay(port, use_quic, draft, flow, rules, names):
+async def _relay(port, use_quic, draft, flow, rules, names,
+                 forward=("video",)):
     """Yields (publish, viewer, tracks, spies, status): a relay pausing
     after _PAUSE_S with `rules`, fed `names` by one publisher session.
-    publish(names) publishes them on a new session; viewer() opens a
+    publish(names) publishes them on a new session, PUBLISHing the names in
+    `forward` with FORWARD=1 and the rest with 0; viewer() opens a
     subscriber session and returns (session, objects by track name);
     spies[name] is _spy() of the latest publisher track; status() is a
     status.json snapshot."""
@@ -142,8 +145,9 @@ async def _relay(port, use_quic, draft, flow, rules, names):
                         object_size=_SIZES[name], group_size=_GROUP,
                         rate=200)
                     if flow == "publish":
-                        await tracks[name].publish(announce_namespace=False,
-                                                   publish_track=True)
+                        await tracks[name].publish(
+                            announce_namespace=False, publish_track=True,
+                            forward=int(name in forward))
                     else:
                         tracks[name].attach()
                 spies.update({n: _spy(tracks[n]) for n in names})
@@ -251,7 +255,8 @@ async def test_the_track_ends_with_publish_done_and_republish_is_active(
         draft, use_quic):
     port = _port(2, draft, "publish", use_quic)
     async with _relay(port, use_quic, draft, "publish",
-                      _rules("active/**"), ("video", "audio")) as (
+                      _rules("active/**"), ("video", "audio"),
+                      forward=("video", "audio")) as (
                           publish, _viewer, tracks, _spies, _status):
         old, audio = _relayed("video"), _relayed("audio")
         assert await _until(lambda: old._objects_in > 0)
@@ -267,6 +272,49 @@ async def test_the_track_ends_with_publish_done_and_republish_is_active(
         assert await _until(lambda: new._objects_in > 0), (
             "republished active track not taken with no subscriber")
         assert not new.paused
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", _DRAFTS)
+@_TRANSPORTS
+async def test_forward_0_holds_an_active_track_until_a_subscriber_forwards(
+        draft, use_quic):
+    """A paused SUBSCRIBE does not start it; a forwarding one does, and it
+    keeps flowing once both leave."""
+    port = _port(4, draft, "publish", use_quic)
+    async with _relay(port, use_quic, draft, "publish",
+                      _rules("active/ns,video"), ("video", "audio"),
+                      forward=()) as (
+                          _publish, viewer, _tracks, spies, status):
+        video = _relayed("video")
+        assert video.active is True
+        held, held_objects = await viewer()
+        held_ok = await held.subscribe(_NS, "video", forward=0,
+                                       wait_response=True)
+        await asyncio.sleep(4 * _PAUSE_S)
+        assert video.paused and video._objects_in == 0, (
+            "FORWARD=0 active track flowed before a subscriber forwarded")
+        assert 1 not in spies["video"]["update"]
+        rows = {t["name"]: t["active"] for t in status()["tracks"]}
+        assert rows == {"video": True, "audio": False}
+
+        fwd, objects = await viewer()
+        fwd_ok = await fwd.subscribe(_NS, "video", forward=1,
+                                     wait_response=True)
+        assert await _until(lambda: objects["video"]), (
+            "forwarding subscriber got nothing")
+        assert spies["video"]["update"] == [1]
+
+        fwd.unsubscribe(fwd_ok.request_id)
+        held.unsubscribe(held_ok.request_id)
+        await asyncio.sleep(4 * _PAUSE_S)
+        assert spies["video"]["update"] == [1], "publisher was paused again"
+        assert not spies["video"]["cancel"]
+        assert not video.paused
+        assert await _still_flowing(video), "active track stopped flowing"
+        assert not held_objects["video"]
+        assert fwd._close_err is None and held._close_err is None
 
 
 @requires_certs

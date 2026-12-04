@@ -12,7 +12,7 @@ keywords = [
     "moq", "moqt", "media-over-quic", "quic", "webtransport",
     "streaming", "live-streaming", "low-latency", "sub-second-latency",
     "video", "audio", "cmaf", "loc", "relay", "pubsub",
-    "asyncio", "ietf", "moq-transport",
+    "asyncio", "ietf", "moq-transport", "agents", "ai-agents", "agentic",
     "mcp", "model-context-protocol", "agentproto",
 ]
 classifiers = [
@@ -42,6 +42,9 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/gmarzot/aiomoqt"
 Repository = "https://github.com/gmarzot/aiomoqt.git"
+Documentation = "https://github.com/gmarzot/aiomoqt#readme"
+Changelog = "https://github.com/gmarzot/aiomoqt/blob/main/CHANGELOG.md"
+Issues = "https://github.com/gmarzot/aiomoqt/issues"
 
 [project.scripts]
 aiomoqt-versions = "aiomoqt.versions:main"
