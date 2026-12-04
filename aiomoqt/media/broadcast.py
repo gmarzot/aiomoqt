@@ -462,8 +462,9 @@ class MediaSubscriber:
     on_arrival(track_name, msg, recv_us, group_id, subgroup_id, frame)
     sees every media-track object first (see LocTrackSubscriber);
     on_catalog(catalog) fires on every independent catalog or applied
-    delta. `timestamp_errors` is each media track's
-    SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
+    delta; a closing one (isComplete, no tracks) sets isComplete on the
+    current catalog, which keeps its tracks. `timestamp_errors` is each
+    media track's SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
     With `feeds` the tracks it carries come through its relays instead of
@@ -607,6 +608,10 @@ class MediaSubscriber:
                                "independent catalog — dropped")
                 return
             self.catalog.apply(update)
+        elif update.isComplete and not update.tracks and self.catalog:
+            # The broadcast ended (msf-01 §11.3); its tracks stay known
+            # for the objects still in flight.
+            self.catalog.isComplete = True
         else:
             self.catalog = update
         self._catalog_at = at
