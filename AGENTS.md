@@ -24,7 +24,7 @@ installed package. Keep its API boundary and traps consistent with this file.
 | `aiomoqt/media/` | MSF catalog, `broadcast.py` composer, LOC, CMAF, LOCMAF packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`); ingest (PyAV, DASH, MPEG-TS, TS over UDP) and synthetic sources; `abr.py` ABR ladder on cymedia |
 | `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`; `scenarios/` for `load_sim` |
 | `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers; `object_merge.py` (`ObjectMerge`: first copy of each object of a track several feeds carry, for the relay) |
-| `aiomoqt/examples/` | minimal pub, sub, join and server examples; ship in the wheel |
+| `aiomoqt/examples/` | minimal pub, sub, join, server and agent examples; ship in the wheel |
 | `aiomoqt/versions.py` | `aiomoqt-versions`: aiomoqt, aiopquic, picoquic and picotls build info |
 | `aiomoqt/tests/` | the pytest tree, **inside** the package dir, left out of the wheel |
 | `tests/` | `release_regression_test.py` (tier runner) + `relays.json`; `contrib/` = contribution-runner sweep; `moqdev-smoke/` = moq-dev's relay smoke in Docker. No pytest files |
@@ -185,6 +185,15 @@ grid (`add_logging`, `apply_logging`); `AIOMOQT_LOG` takes the same spec, where 
 sets every logger, and the flags win. `MOQTServer(quiet_peers=…)` logs a health probe's sessions
 at DEBUG. The relay's SIGUSR1 steps INFO → DEBUG → TRACE → INFO; its `--control` socket's
 `POST /debug` toggles DEBUG.
+
+**Agent layer.** `aiomoqt.agent` is provisional: names and fields may change without a
+deprecation cycle. Its error contract: a refused SUBSCRIBE, FETCH or PUBLISH_NAMESPACE raises
+`AgentError` carrying the `MOQTRequestError`'s `code` and `reason`, raised `from` it; a spec that
+does not parse raises `SpecError`; a field the runtime does not implement raises `Unsupported`
+instead of being ignored. A new `AgentSession` request keeps the contract and gets a refusal test
+(the stub in `test_agent_session.py`, and over QUIC and WT in `test_agent_loopback.py`).
+`aiomoqt/examples/agent_example.py` is the source of the README's agent snippet and is run by
+`test_agent_loopback.py`: change them together.
 
 **CHANGELOG, commits, comments.** One short CHANGELOG line per user-visible change; commits
 `area: short imperative summary`; comments say what or why in few words, never history.
