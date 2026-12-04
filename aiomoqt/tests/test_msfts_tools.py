@@ -628,3 +628,38 @@ async def test_a_name_comes_back_and_group_ids_go_on(monkeypatch, capsys,
     (_, c1), (s2, c2), (s3, _) = marks
     tail = data[s2 * P:c2 * P] + data[s3 * P:]
     assert got.endswith(tail) and data[:c1 * P].endswith(got[:-len(tail)])
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_initial_group_id_numbers_the_track_and_its_timeline(
+        monkeypatch, tmp_path, use_quic):
+    """--initial-group-id: the mpeg2ts track's groups and the media
+    timeline's records start there."""
+    base = 5000
+    groups, records = [], []
+    on_frame, timeline = sub_media._TsLane.on_frame, sub_media._TsLane.timeline
+
+    def frame_spy(self, name, frame, group_id, object_id):
+        if object_id == 0:
+            groups.append(group_id)
+        on_frame(self, name, frame, group_id, object_id)
+
+    def timeline_spy(self, name, recs):
+        records.extend(recs)
+        timeline(self, name, recs)
+    monkeypatch.setattr(sub_media._TsLane, 'on_frame', frame_spy)
+    monkeypatch.setattr(sub_media._TsLane, 'timeline', timeline_spy)
+    data, _ = gop_stream(12, frames=10, lead=False)
+    out = tmp_path / 'out.ts'
+    rc = await _through_relay(
+        monkeypatch, _PORT + 16 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts',
+         '--initial-group-id', str(base)],
+        ['--ts-out', str(out), '--ts-playout', '300', '-t', '30'])
+    assert rc == 0
+    _check_suffix(data, out.read_bytes(), 4)
+    assert len(groups) >= 4 and min(groups) >= base, groups
+    assert groups == list(range(groups[0], groups[0] + len(groups)))
+    assert records and {g for _, (g, _o), _w in records} <= set(
+        range(base, base + 12)), records

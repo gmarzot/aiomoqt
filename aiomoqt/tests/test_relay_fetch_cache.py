@@ -9,6 +9,7 @@ import time
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.context import profile_for
 from aiomoqt.messages.fetch import Fetch
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
@@ -72,6 +73,7 @@ def test_a_cancelled_fetch_counts_only_what_it_served(relay_tables):
         t._remember(0, 0, oid, b"x" * 10, None, 128, None)
     relay._tracks[((b"live",), b"cam")] = t
     s = type("S", (), {})()
+    s._profile = profile_for(18)
     s.fetch_ok = lambda **kw: None
 
     async def _serve(request_id, objects, group_order=None, fin=True,

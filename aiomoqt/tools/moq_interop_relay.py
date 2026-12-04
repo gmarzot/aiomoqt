@@ -1611,12 +1611,22 @@ class _RelayDelivery:
         if not (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 ) and ((id(session), gid, sgid) not in track._streams
                        or (gid, sgid) in track._ends_due):
-            # A stream end queued behind leaves with the lane's last write.
-            if ((id(session), gid, sgid) not in track._streams
-                    and (gid, sgid) in track._ends_due and oid is not None
-                    and status not in _STREAM_ENDS):
-                return END_DUE
-            return None
+            if _fanout and not _fanout_paused and status in _STREAM_ENDS:
+                # Fanout on: a stream end leaves now, so the lane is idle
+                # when the next group starts. A marker on its open stream
+                # is written with the FIN; a FIN with no stream is done.
+                if (id(session), gid, sgid) not in track._streams:
+                    return True if oid is None and status == "END" else None
+                if oid is None:
+                    return None
+            else:
+                # A stream end queued behind leaves with the lane's last
+                # write.
+                if ((id(session), gid, sgid) not in track._streams
+                        and (gid, sgid) in track._ends_due
+                        and oid is not None and status not in _STREAM_ENDS):
+                    return END_DUE
+                return None
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
                               start=d.owed_from, lost=d.lost,
@@ -1794,10 +1804,19 @@ def _add_dest(dests, session, stream_id=None):
     return None if index is None else (transport, pair, index)
 
 
-def _in_step(lane, gid) -> bool:
+def _in_step(lane, gid, tail=False) -> bool:
     """`lane` holds and writes nothing, keeps no byte bound, is not late,
-    and sends group `gid`."""
-    return not (lane.items or lane.busy or lane._held is not None
+    and sends group `gid`. With `tail`, it may hold the end of earlier
+    groups' streams: live items of lower groups, the last a stream end."""
+    items = lane.items
+    if tail and items:
+        last = items[-1]
+        if (last[0].__class__ is str or last[9] not in _STREAM_ENDS
+                or not all(it[0].__class__ is not str and it[0] < gid
+                           and it[2] for it in items)):
+            return False
+        items = None
+    return not (items or lane.busy or lane._held is not None
                 or lane.late or lane.bound or lane.stopped or lane.final
                 or not lane.gate
                 or (lane.floor is not None and lane.floor > gid))
@@ -2829,6 +2848,9 @@ class _RelayedTrack:
         dgram = isinstance(msg, ObjectDatagram)
         if self._end_at is not None and (gid, msg.object_id) > self._end_at:
             return
+        if (gid < self.merge.base and feed is not None and feed is self.feed
+                and self.merge.restarted(feed, gid)):
+            self._restart(gid, msg.object_id)
         if not (self.merge.take_datagram(feed, gid, msg.object_id) if dgram
                 else self.merge.take(feed, gid, subgroup_id or 0,
                                      msg.object_id)):
@@ -2888,6 +2910,38 @@ class _RelayedTrack:
         if status in _STREAM_ENDS:
             self._end_due((gid, subgroup_id or 0), 1)
         self._ensure_drain()
+
+    def _restart(self, gid, oid) -> None:
+        """The only publisher left restarted the track at (gid, oid), below
+        what the relay holds: PUBLISH_DONE ends it for its subscribers, and
+        it starts afresh from that publisher, its active status kept."""
+        logger.info(f"relay: {self.key}: publisher restarted at group {gid}, "
+                    f"below group {self.merge.base}; PUBLISH_DONE -> "
+                    f"{len(self.downstream)} subscriber(s), track restarts")
+        # Nothing queued is of use to a subscriber being ended.
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        self._ends_due.clear()
+        self.finish(reason="publisher restarted")
+        self._finished = False
+        self._release_downstream()
+        self._drop_cache()
+        live = {id(lane.d.session) for lane in self._lanes}
+        self._sent_streams = {k: n for k, n in self._sent_streams.items()
+                              if k in live}
+        self._ended = _GroupKeys()
+        self.merge = ObjectMerge(self._ended)
+        self._heads = _GroupKeys()
+        self._opened = set()
+        self._backfilled = set()
+        self._fanout_seen = set()
+        self._lost = {}
+        self._gaps = []
+        self.fence = self.largest = self._end_at = self._uncached = None
+        self._last_gid = self.new_group_request = None
+        self._resync = False
+        self._pruned_to = self._state_to = self._state_floor = 0
+        self.complete_from = (gid, oid)
 
     def _ensure_drain(self) -> None:
         """Drain from the first object, subscribers or not; objects for a
@@ -3164,13 +3218,14 @@ class _RelayedTrack:
 
     def _fanout_ready(self, d, gid, sgid) -> bool:
         """At the subgroup's first object, before it is offered: `d` takes
-        every object of it, unchanged, and its lane is in step."""
+        every object of it, unchanged, and its lane is in step but for
+        the end of an earlier group, which leaves before it joins."""
         lane = d.lane
         skey = (id(d.session), gid, sgid)
         end_group = d.window[1]
         return (d.filters is None
                 and (end_group is None or gid < end_group)
-                and (lane is None or _in_step(lane, gid))
+                and (lane is None or _in_step(lane, gid, tail=True))
                 and skey not in self._streams and skey not in self._stopped
                 and gid not in d.lost and not self._short(gid, d.start))
 
@@ -3660,6 +3715,7 @@ class _RelayedTrack:
                                      if k[0] >= low}
         # Copies below the swept state cannot be told apart: dropped.
         self.merge.floor = max(first, self._state_floor)
+        self.merge.base = first
         if first < self._pruned_to:
             return
         # Replays of cached groups need these. Swept once the floor has
@@ -5107,6 +5163,9 @@ async def _on_publish(session, msg):
     _watch_session(session, ns)
     track.pending_publish = (session, msg)
     track.properties = props
+    # §9.20.17: the relay's Largest includes the PUBLISH's, answered or not.
+    if getattr(msg, "content_exists", 0):
+        track.note_largest((msg.largest_group_id, msg.largest_object_id))
     # §9.4: a bare PUBLISH is the only notice d18 prefix subscribers get
     # that this namespace exists.
     _announce_namespace(ns)
@@ -6519,8 +6578,27 @@ def _counted_fetch(objs, track, source):
             track._fetch_bytes[source] += len(payload)
 
 
+def _upstream_range(pub, msg):
+    """pub.fetch() range arguments for `msg`: its location_filter to a
+    d20+ source, that filter's d16-d18 form to an older one (None when
+    that form cannot say it), else its d16-d18 fields."""
+    location_filter = getattr(msg, "location_filter", None)
+    if location_filter is None:
+        return {"start_group": msg.start_group or 0,
+                "start_object": msg.start_object or 0,
+                "end_group": msg.end_group or 0,
+                "end_object": msg.end_object or 0}
+    if pub._profile.fetch_location_filter:
+        return {"location_filter": location_filter}
+    legacy = location_filter.fetch_range()
+    if legacy is None or legacy[2] is None:
+        return None
+    return dict(zip(("start_group", "start_object", "end_group",
+                     "end_object"), legacy))
+
+
 async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
-    """Ask each source of the track for the requested range. Returns its
+    """Ask each source of the track for the range `msg` asks. Returns its
     FETCH_OK, the objects and None, or (None, None, the last upstream
     refusal or None) when nobody serves it —
     the relay keeps only recent objects, so a historical range has to
@@ -6529,15 +6607,18 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
             else track_name)
     refusal = None
     for pub in _fetch_sources(ns, track_name):
+        rng = _upstream_range(pub, msg)
+        if rng is None:
+            logger.info(f"relay: upstream FETCH {ns}/{name}: "
+                        f"{msg.location_filter} has no "
+                        f"draft-{pub._profile.draft} form, source skipped")
+            continue
         _install_fetch_sink(pub)
         req = pub.fetch(
             namespace=ns,
             track_name=name,
             group_order=msg.group_order or GroupOrder.ASCENDING,
-            start_group=msg.start_group or 0,
-            start_object=msg.start_object or 0,
-            end_group=msg.end_group or 0,
-            end_object=msg.end_object or 0,
+            **rng,
         )
         key = (id(pub), req.request_id)
         _fetch_sinks[key] = []
@@ -6653,7 +6734,16 @@ async def _on_fetch(session, msg):
         logger.info(f"relay: joining FETCH {key} groups {start_group}.."
                     f"{anchor[0]} (anchor {anchor})")
     track = _tracks.get((ns, track_name))
-    start, end = _fetch_range(msg, None if track is None else track.largest)
+    largest = None if track is None else track.largest
+    start, end = _fetch_range(msg, largest)
+    # d20+: the range resolved against the relay's Largest (§3.2) goes
+    # upstream; with none known, the filter as sent.
+    up_filter, up_msg = None, msg
+    if session._profile.fetch_location_filter:
+        up_filter = (msg.location_filter
+                     or LocationFilter.none()).resolved_fetch(largest)
+        up_msg = copy.copy(msg)
+        up_msg.location_filter = up_filter
     # Unclamped: while paused, Largest is stale and the range may reach
     # past it into the pause's gap.
     asked = _fetch_range(msg, None)[1]
@@ -6671,7 +6761,8 @@ async def _on_fetch(session, msg):
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
-        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name, msg)
+        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name,
+                                                         up_msg)
         if (not upstream and track is not None and _track_live(track)
                 and track.cache_covers(start)
                 and (not track.paused
@@ -6701,6 +6792,12 @@ async def _on_fetch(session, msg):
             objs = [(o.group_id, o.subgroup_id, o.object_id, o.payload,
                      o.extensions, o.publisher_priority, o.status)
                     for o in upstream]
+            if up_filter is not None:
+                # §3.3.1: nothing outside the requested range; an
+                # open-ended one ends at the source's End (its Largest).
+                lo, hi = up_filter.resolve(_publisher_end(up_ok), fetch=True)
+                objs = [o for o in objs if lo <= (o[0], o[2])
+                        and (hi is None or (o[0], o[2]) <= hi)]
             up_keys = {(o[0], o[2]) for o in objs}
             if gapped and track.cache_covers(start):
                 objs = _merged(objs, track.cached_range(start, end))
