@@ -1,17 +1,22 @@
 """The agent runtime over a real session, two tracks on one session over
 raw QUIC and WebTransport: namespace announcement, reader completion,
-concurrent fetches and per-peer send counts."""
+concurrent fetches, per-peer send counts, and refusals."""
 import asyncio
 import contextlib
 import time
 
+import pytest
+
 from aiomoqt.agent import (
-    AgentSession, FetchSpec, PublishSpec, StartAt, SubscribeSpec, TrackRef,
+    AgentError, AgentSession, FetchSpec, PublishSpec, StartAt, SubscribeSpec,
+    TrackRef,
 )
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import SubgroupHeader
 from aiomoqt.server import MOQTServer
-from aiomoqt.types import MOQTMessageType, SubscribeDoneCode
+from aiomoqt.types import (
+    MOQTMessageType, MOQTRequestError, RequestErrorCode, SubscribeDoneCode,
+)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests.test_fetch_serving import (
@@ -268,3 +273,46 @@ async def test_a_paused_writer_counts_nothing_sent(use_quic):
             stop.set()
             await task
         assert rx._close_err is None
+
+
+# -- refusals ----------------------------------------------------------------
+
+@requires_certs
+@_TRANSPORTS
+async def test_a_refused_reader_raises_agent_error(use_quic):
+    """The server publishes agent/a and has no SUBSCRIBE handler, so
+    nope/x is refused with DOES_NOT_EXIST. The refused reader neither
+    registers nor ends the session; agent/a still delivers on it."""
+    port = _port(4, use_quic)
+    server, client = _endpoints(port, use_quic)
+    peer = asyncio.get_running_loop().create_future()
+    server.register_session_handler(
+        lambda s: peer.done() or peer.set_result(s))
+    quic_server = await server.serve()
+    try:
+        async with client.connect() as session:
+            await session.client_session_init()
+            async with AgentSession(await asyncio.wait_for(peer, 5)) as pub:
+                wtr = pub.writer(PublishSpec(track=TrackRef("agent", "a")))
+                await wtr.start()
+                agent = AgentSession(session)
+                for _ in range(2):
+                    with pytest.raises(AgentError,
+                                       match="subscribe nope/x failed") as err:
+                        await agent.reader(
+                            SubscribeSpec(track=TrackRef("nope", "x")))
+                    assert err.value.code == RequestErrorCode.DOES_NOT_EXIST
+                    assert err.value.reason == "track does not exist"
+                    assert isinstance(err.value.__cause__, MOQTRequestError)
+                assert agent.readers == {}
+                rdr = await agent.reader(
+                    SubscribeSpec(track=TrackRef("agent", "a")))
+                for i in range(3):
+                    await wtr.write(f"a{i}")
+                got = await rdr.read(3, timeout=5)
+                assert [o.payload for o in got] == [b"a0", b"a1", b"a2"]
+                await agent.close()
+            assert session._close_err is None
+    finally:
+        quic_server.close()
+

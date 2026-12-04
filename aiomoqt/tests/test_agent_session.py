@@ -41,6 +41,7 @@ class _StubSession:
         self.fetch_handlers = {}
         self.fetch_done = {}
         self.refuse_fetch = False
+        self.refuse_subscribe = False
         self._alias = alias
         self._rid = 0
         if grace is not None:
@@ -52,6 +53,9 @@ class _StubSession:
 
     async def subscribe(self, **kwargs):
         self.calls.append(kwargs)
+        if self.refuse_subscribe:
+            raise MOQTRequestError(error_code=0x10,
+                                   reason="track does not exist")
         alias, rid = self._alias, self._next_rid()
         self._alias += 1
         if kwargs.get("on_object") is not None:
@@ -184,8 +188,23 @@ async def test_reader_requires_a_track_name():
 async def test_duplicate_subscription_rejected():
     agent = AgentSession(_StubSession())
     await agent.reader(_spec())
-    with pytest.raises(AgentError, match="already subscribed"):
+    with pytest.raises(AgentError, match="already subscribed") as err:
         await agent.reader(_spec())
+    assert (err.value.code, err.value.reason) == (None, None)
+
+
+async def test_a_refused_subscribe_raises_agent_error():
+    stub = _StubSession()
+    stub.refuse_subscribe = True
+    agent = AgentSession(stub)
+    with pytest.raises(AgentError, match="subscribe live/cam-1/video failed"
+                       ) as err:
+        await agent.reader(_spec())
+    assert (err.value.code, err.value.reason) == (0x10, "track does not exist")
+    assert isinstance(err.value.__cause__, MOQTRequestError)
+    assert agent.readers == {}
+    stub.refuse_subscribe = False
+    assert (await agent.reader(_spec())).alias == 1
 
 
 async def test_closed_session_refuses_work():
@@ -532,8 +551,11 @@ async def test_two_fetches_get_their_own_readers():
 async def test_a_refused_fetch_raises_agent_error():
     stub = _StubSession()
     stub.refuse_fetch = True
-    with pytest.raises(AgentError, match="fetch audit/s7/decisions failed"):
+    with pytest.raises(AgentError, match="fetch audit/s7/decisions failed"
+                       ) as err:
         await AgentSession(stub).fetch(_fetch_spec())
+    assert (err.value.code, err.value.reason) == (0x3, "no")
+    assert isinstance(err.value.__cause__, MOQTRequestError)
 
 
 async def test_closing_the_session_ends_its_fetches():
