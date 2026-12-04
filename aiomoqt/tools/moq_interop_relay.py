@@ -2827,6 +2827,9 @@ class _RelayedTrack:
         dgram = isinstance(msg, ObjectDatagram)
         if self._end_at is not None and (gid, msg.object_id) > self._end_at:
             return
+        if (gid < self.merge.base and feed is not None and feed is self.feed
+                and self.merge.restarted(feed, gid)):
+            self._restart(gid, msg.object_id)
         if not (self.merge.take_datagram(feed, gid, msg.object_id) if dgram
                 else self.merge.take(feed, gid, subgroup_id or 0,
                                      msg.object_id)):
@@ -2886,6 +2889,38 @@ class _RelayedTrack:
         if status in _STREAM_ENDS:
             self._end_due((gid, subgroup_id or 0), 1)
         self._ensure_drain()
+
+    def _restart(self, gid, oid) -> None:
+        """The only publisher left restarted the track at (gid, oid), below
+        what the relay holds: PUBLISH_DONE ends it for its subscribers, and
+        it starts afresh from that publisher, its active status kept."""
+        logger.info(f"relay: {self.key}: publisher restarted at group {gid}, "
+                    f"below group {self.merge.base}; PUBLISH_DONE -> "
+                    f"{len(self.downstream)} subscriber(s), track restarts")
+        # Nothing queued is of use to a subscriber being ended.
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        self._ends_due.clear()
+        self.finish(reason="publisher restarted")
+        self._finished = False
+        self._release_downstream()
+        self._drop_cache()
+        live = {id(lane.d.session) for lane in self._lanes}
+        self._sent_streams = {k: n for k, n in self._sent_streams.items()
+                              if k in live}
+        self._ended = _GroupKeys()
+        self.merge = ObjectMerge(self._ended)
+        self._heads = _GroupKeys()
+        self._opened = set()
+        self._backfilled = set()
+        self._fanout_seen = set()
+        self._lost = {}
+        self._gaps = []
+        self.fence = self.largest = self._end_at = self._uncached = None
+        self._last_gid = self.new_group_request = None
+        self._resync = False
+        self._pruned_to = self._state_to = self._state_floor = 0
+        self.complete_from = (gid, oid)
 
     def _ensure_drain(self) -> None:
         """Drain from the first object, subscribers or not; objects for a
@@ -3658,6 +3693,7 @@ class _RelayedTrack:
                                      if k[0] >= low}
         # Copies below the swept state cannot be told apart: dropped.
         self.merge.floor = max(first, self._state_floor)
+        self.merge.base = first
         if first < self._pruned_to:
             return
         # Replays of cached groups need these. Swept once the floor has
