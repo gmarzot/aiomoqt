@@ -10,10 +10,13 @@ from __future__ import annotations
 
 from typing import Any, Callable, Container, Dict, List, Optional, Tuple
 
-__all__ = ["FeedStats", "ObjectMerge"]
+__all__ = ["ArrivalClock", "FeedStats", "MIN_LOSS_SPAN_S", "ObjectMerge"]
 
 # Weight of each group's sample in a feed's smoothed lag.
 LAG_GAIN = 1 / 8
+# Shortest silence that loses a feed: above the jitter bursts and
+# retransmission waits of a real path, below a one-second video group.
+MIN_LOSS_SPAN_S = 0.5
 
 _UNSEEN = object()
 
@@ -30,6 +33,53 @@ class FeedStats:
         self.copies = 0
         self.lag_s: Optional[float] = None
         self.differed = 0
+
+
+class ArrivalClock:
+    """When a feed's objects arrive: the last, the last Object 0, the
+    smoothed group duration, and the largest gaps between objects in the
+    current and the previous group. Times are seconds on any clock."""
+
+    def __init__(self) -> None:
+        self.last_rx: Optional[float] = None
+        self.last_head: Optional[float] = None
+        self.group_s: Optional[float] = None
+        self.gap = 0.0
+        self.gap_prev = 0.0
+
+    def note(self, now: float, head: bool) -> bool:
+        """An object arrived at `now`, an Object 0 when `head`. True when
+        this times the first group."""
+        last = self.last_rx
+        if last is not None and now - last > self.gap:
+            self.gap = now - last
+        self.last_rx = now
+        if not head:
+            return False
+        first = False
+        if self.last_head is not None:
+            d = now - self.last_head
+            if self.group_s is None:
+                self.group_s = d
+                first = True
+            else:
+                self.group_s += (d - self.group_s) * LAG_GAIN
+        self.last_head = now
+        self.gap_prev, self.gap = self.gap, 0.0
+        return first
+
+    def span(self, fallback: float) -> float:
+        """No object for this long loses the feed: a group's time, or
+        four of its largest object gaps if longer, at least
+        MIN_LOSS_SPAN_S; `fallback` until a group is timed."""
+        if self.group_s is None:
+            return max(fallback, MIN_LOSS_SPAN_S)
+        return max(self.group_s, 4 * max(self.gap, self.gap_prev),
+                   MIN_LOSS_SPAN_S)
+
+    def reset_timing(self) -> None:
+        self.last_rx = self.last_head = self.group_s = None
+        self.gap = self.gap_prev = 0.0
 
 
 class ObjectMerge:
@@ -237,10 +287,32 @@ class ObjectMerge:
             self.reset.add(k)
         return True
 
-    def drop(self, feed) -> List[Tuple[int, int]]:
+    def carried(self, feed) -> List[Tuple[Tuple[int, int], int]]:
+        """The open subgroups `feed` carries, each with the largest
+        Object ID taken."""
+        return [(k, st[0]) for k, st in self._subgroups.items()
+                if st[0] >= 0 and feed in st[1]
+                and k not in self.ended and k not in self.reset]
+
+    def adopt(self, feed, k: Tuple[int, int]) -> None:
+        """`feed` carries open subgroup `k` from here on."""
+        st = self._subgroups.get(k)
+        if st is not None:
+            st[1].add(feed)
+
+    def abandon(self, k: Tuple[int, int]) -> bool:
+        """Open subgroup `k` is given up: True to reset it downstream
+        (recorded reset)."""
+        if k in self.ended or k in self.reset:
+            return False
+        self.reset.add(k)
+        return True
+
+    def drop(self, feed, keep: Container = ()) -> List[Tuple[int, int]]:
         """`feed` is gone: the subgroups only it carried, to reset
-        downstream (recorded reset). Subgroups nothing was taken from are
-        forgotten, so a remaining feed may open them."""
+        downstream (recorded reset); those in `keep` stay open for a
+        feed carrying on from the next object due. Subgroups nothing was
+        taken from are forgotten, so a remaining feed may open them."""
         self.feeds.pop(feed, None)
         self._joining.pop(feed, None)
         out = []
@@ -253,7 +325,7 @@ class ObjectMerge:
             if feed not in st[1]:
                 continue
             st[1].discard(feed)
-            if st[1] or k in self.ended or k in self.reset:
+            if st[1] or k in self.ended or k in self.reset or k in keep:
                 continue
             self.reset.add(k)
             out.append(k)

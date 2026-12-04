@@ -3,7 +3,7 @@ same tracks with identical Locations, an edge relay dials both with
 --upstream, and the origin serving the edge dies mid-group. Measures the
 time from the death to the next object at the edge's subscriber, the
 Locations lost and whether they are recovered, and what the edge does
-with the subscription."""
+with the subscription. Two tracks share each session throughout."""
 import asyncio
 import contextlib
 import json
@@ -37,6 +37,10 @@ _SWITCH_TARGET_S = 2.0
 
 
 def _reset():
+    if relay._silence_watch is not None:
+        relay._silence_watch.cancel()
+        relay._silence_watch = None
+    relay._upstream_url.clear()
     relay._announced.clear()
     relay._announce_requests.clear()
     relay._tracks.clear()
@@ -56,6 +60,8 @@ class _Live(PublishedTrack):
     edge."""
 
     epoch = 0.0
+    # Seconds to stop the clock for, from its next tick.
+    hold = 0.0
 
     def start_clock(self):
         self._clock = asyncio.ensure_future(self._tick())
@@ -64,6 +70,10 @@ class _Live(PublishedTrack):
         loop = asyncio.get_running_loop()
         n = 0
         while True:
+            if self.hold:
+                held, self.hold = self.hold, 0.0
+                await asyncio.sleep(held)
+                self.epoch += held
             due = int((loop.time() - self.epoch) / _STEP)
             while n <= due:
                 g, o = _loc(n)
@@ -215,6 +225,8 @@ class _Lines(logging.Handler):
     def emit(self, record):
         msg = record.getMessage()
         if ((msg.startswith("relay: ") and ("upstream" in msg
+                                            or "standby" in msg
+                                            or "gap repair" in msg
                                             or "PUBLISH_DONE" in msg
                                             or "stale" in msg))
                 or "GOAWAY" in msg or "GoAway" in msg
@@ -222,10 +234,38 @@ class _Lines(logging.Handler):
             self.lines.append((record.created, msg))
 
 
-async def _failover(case, draft, how, idle, use_quic, tmp_path):
-    """Run one failover; returns the per-track measurements."""
+def _serving():
+    """The --upstream URL serving each edge track, by track name."""
+    return {key[1].decode() if isinstance(key[1], bytes) else key[1]:
+            relay._upstream_url.get(id(relay._upstream_session(t)))
+            for key, t in relay._tracks.items()}
+
+
+def _standbys():
+    """Each edge track's paused standbys as (URL, objects received)."""
+    return {key[1].decode() if isinstance(key[1], bytes) else key[1]:
+            [(f.url, f.rx) for f in t.warm]
+            for key, t in relay._tracks.items()}
+
+
+async def _publish(stack, port, draft, epoch, i, tracks):
+    s = await _connect(stack, port, draft)
+    for name in _NAMES:
+        t = _Live(s, _NS, name, fetch_history_bytes=1 << 20)
+        t.epoch = epoch
+        t.start_clock()
+        t.attach()
+        tracks[(i, name)] = t
+    await s.publish_namespace(namespace=_NS, wait_response=True)
+
+
+async def _failover(case, draft, how, idle, use_quic, tmp_path, origins=2,
+                    revive=False):
+    """Run one failover; returns the per-track measurements. `how` is
+    sigkill or sigterm on the serving origin, or pause: every publisher
+    stops for _PAUSE_S."""
     port = _BASE_PORT + 4 * case
-    edge_port, ports = port, (port + 1, port + 2)
+    edge_port, ports = port, (port + 1, port + 2)[:origins]
     _reset()
     lines = _Lines(ports)
     loggers = [logging.getLogger(f"aiomoqt.{c}") for c in _LOGGERS]
@@ -235,6 +275,8 @@ async def _failover(case, draft, how, idle, use_quic, tmp_path):
         lg.setLevel(logging.INFO)
     loop = asyncio.get_running_loop()
     procs, dials, tracks, handle = [], [], {}, None
+    urls = [f"moqt://localhost:{p}/" if use_quic else f"https://localhost:{p}/"
+            for p in ports]
     try:
         for i, p in enumerate(ports):
             procs.append(await _spawn_origin(
@@ -242,60 +284,78 @@ async def _failover(case, draft, how, idle, use_quic, tmp_path):
         async with contextlib.AsyncExitStack() as stack:
             epoch = loop.time()
             for i, p in enumerate(ports):
-                s = await _connect(stack, p, draft)
-                for name in _NAMES:
-                    t = _Live(s, _NS, name, fetch_history_bytes=1 << 20)
-                    t.epoch = epoch
-                    t.start_clock()
-                    t.attach()
-                    tracks[(i, name)] = t
-                await s.publish_namespace(namespace=_NS, wait_response=True)
+                await _publish(stack, p, draft, epoch, i, tracks)
             server = relay._build_server("localhost", edge_port, CERT, KEY,
                                          use_quic=True, draft=draft)
             handle = await server.serve()
-            for p in ports:
-                dials.append(asyncio.create_task(relay._dial_upstream(
-                    f"moqt://localhost:{p}/" if use_quic
-                    else f"https://localhost:{p}/", draft)))
+            for url in urls:
+                dials.append(asyncio.create_task(
+                    relay._dial_upstream(url, draft)))
                 # Dial in order: the first listed connects first.
                 for _ in range(200):
                     if len(relay._upstreams) == len(dials):
                         break
                     await asyncio.sleep(0.02)
-            if len(relay._upstreams) != 2:
-                pytest.fail("edge never reached both origins")
+            if len(relay._upstreams) != origins:
+                pytest.fail("edge never reached every origin")
             rx = _Rx()
             await rx.subscribe(await _connect(stack, edge_port, draft))
             for _ in range(300):
-                if all(len(rx.got[n]) >= 2 * _GROUP for n in _NAMES):
+                if all(len(rx.got[n]) >= 2 * _GROUP for n in _NAMES) and (
+                        origins == 1 or all(_standbys().get(n)
+                                            for n in _NAMES)):
                     break
                 await asyncio.sleep(0.02)
             if not all(rx.got[n] for n in _NAMES):
                 pytest.fail("nothing delivered before the kill")
-            serving = [i for i in (0, 1)
-                       if all(any(s.generating for s in tracks[(i, n)]._subs)
-                              for n in _NAMES)]
+            serving = set(_serving().values())
             if len(serving) != 1:
                 pytest.fail(f"serving origins: {serving}")
-            victim = serving[0]
+            victim = urls.index(serving.pop())
+            standbys_before = _standbys()
             # Mid-group: half a group past a group boundary.
             t = loop.time() - epoch
             per = _GROUP * _STEP
             await asyncio.sleep((int(t / per) + 1) * per + per / 2 - t)
             t_kill, t0 = loop.time(), time.time()
-            procs[victim].send_signal(
-                signal.SIGKILL if how == "sigkill" else signal.SIGTERM)
-            window = (idle or 30.0) + 6.0
+            if how == "pause":
+                for t in tracks.values():
+                    t.hold = _PAUSE_S
+                window = _PAUSE_S + 3.0
+            else:
+                procs[victim].send_signal(
+                    signal.SIGKILL if how == "sigkill" else signal.SIGTERM)
+                window = relay.UPSTREAM_IDLE_S + 3.0
             await asyncio.sleep(window)
             t_end = loop.time()
             res = {"case": f"d{draft}-{how}-idle{idle}-"
-                           f"{'quic' if use_quic else 'wt'}",
+                           f"{'quic' if use_quic else 'wt'}"
+                           f"{'-1origin' if origins == 1 else ''}",
                    "victim": "AB"[victim], "victim_port": ports[victim],
+                   "standbys_before": standbys_before,
+                   "serving_after": {n: u and urls.index(u)
+                                     for n, u in _serving().items()},
                    "tracks": {n: _measure(rx.got[n], t_kill, t_end)
                               for n in _NAMES},
                    "done": {n: [(round(t - t_kill, 3), c)
                                 for t, c in rx.done[n]] for n in _NAMES},
                    "edge_upstreams": len(relay._upstreams)}
+            if revive:
+                procs[victim] = await _spawn_origin(
+                    ports[victim], draft, idle,
+                    tmp_path / f"origin-{'AB'[victim]}-2.log")
+                await _publish(stack, ports[victim], draft, epoch,
+                               victim, tracks)
+                for _ in range(400):
+                    sb = _standbys()
+                    if all(any(u == urls[victim] for u, _ in sb.get(n, ()))
+                           for n in _NAMES):
+                        break
+                    await asyncio.sleep(0.02)
+                await asyncio.sleep(1.0)
+                res["standbys_revived"] = _standbys()
+                res["serving_revived"] = {n: u and urls.index(u)
+                                          for n, u in _serving().items()}
             # A fresh subscriber at the edge after the window.
             rx2 = _Rx()
             try:
@@ -332,7 +392,8 @@ async def _failover(case, draft, how, idle, use_quic, tmp_path):
 
 
 _CASES = [
-    # (draft, how, origin idle timeout s; None = aiopquic's 30)
+    # (draft, how, origin idle timeout s; None = aiopquic's 30, which the
+    # edge's shorter one overrides)
     (18, "sigkill", _IDLE_S),
     (22, "sigkill", _IDLE_S),
     (18, "sigterm", _IDLE_S),
@@ -340,34 +401,32 @@ _CASES = [
     (18, "sigkill", None),
     (22, "sigkill", None),
 ]
-_SLOW = pytest.mark.skipif(not os.environ.get("AIOMOQT_FAILOVER_SLOW"),
-                           reason="36 s each; AIOMOQT_FAILOVER_SLOW=1")
+_PAUSE_S = 2.5
 
 
-# Measured: the edge keeps the dead origin's subscription.
-_STALLS = {
-    "sigkill": "edge never re-subscribes via the next --upstream: the "
-               "dead origin's track stays, no PUBLISH_DONE, the "
-               "subscriber stalls after the idle timeout closes it",
-    "sigterm": "GOAWAY on a dialled origin is ignored; after the "
-               "GOAWAY_TIMEOUT close the subscriber stalls as on SIGKILL",
-}
+def _ids(draft, how, idle, use_quic):
+    return (f"d{draft}-{how}-idle{idle or 30:g}-"
+            f"{'quic' if use_quic else 'wt'}")
 
 
 def _params():
     out = []
     for i, (draft, how, idle) in enumerate(_CASES):
         for use_quic in (True, False):
-            marks = [pytest.mark.xfail(strict=True, raises=AssertionError,
-                                       reason=_STALLS[how])]
-            if idle is None:
-                marks.append(_SLOW)
             out.append(pytest.param(
                 2 * i + (not use_quic), draft, how, idle, use_quic,
-                marks=marks,
-                id=f"d{draft}-{how}-idle{idle or 30:g}-"
-                   f"{'quic' if use_quic else 'wt'}"))
+                id=_ids(draft, how, idle, use_quic)))
     return out
+
+
+def _assert_clean(res, switch=True):
+    for name, m in res["tracks"].items():
+        if switch:
+            assert m.get("switch_s") is not None, f"{name}: never resumed: {res}"
+            assert m["switch_s"] <= _SWITCH_TARGET_S, f"{name}: slow: {res}"
+            assert m["recovered"] == m["gap"], f"{name}: gap kept: {res}"
+        assert m["lost"] == 0, f"{name}: lost: {res}"
+    assert not any(res["done"].values()), res["done"]
 
 
 @pytest.mark.asyncio
@@ -376,9 +435,58 @@ async def test_edge_fails_over_to_the_next_dialled_origin(
         case, draft, how, idle, use_quic, tmp_path, record_property):
     res = await _failover(case, draft, how, idle, use_quic, tmp_path)
     record_property("failover", json.dumps(res, default=str))
-    for name, m in res["tracks"].items():
-        assert m.get("switch_s") is not None, f"{name}: never resumed: {res}"
-        assert m["switch_s"] <= _SWITCH_TARGET_S, f"{name}: slow: {res}"
-        assert m["recovered"] == m["gap"], f"{name}: gap kept: {res}"
-        assert m["lost"] == 0, f"{name}: lost: {res}"
-    assert not any(res["done"].values()), res["done"]
+    # While healthy each track holds a paused standby that carries nothing.
+    for name in _NAMES:
+        sb = res["standbys_before"][name]
+        assert len(sb) == 1 and sb[0][1] == 0, res["standbys_before"]
+    _assert_clean(res)
+    assert set(res["serving_after"].values()) == {1 - "AB".index(
+        res["victim"])}, res["serving_after"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,draft,use_quic", [
+    pytest.param(12, 18, True, id="d18-quic"),
+    pytest.param(13, 22, False, id="d22-wt")])
+async def test_no_other_origin_ends_the_subscription(
+        case, draft, use_quic, tmp_path):
+    """The only origin dies: subscribers get PUBLISH_DONE once the edge's
+    idle timeout sees it, rather than stalling."""
+    res = await _failover(case, draft, "sigkill", _IDLE_S, use_quic,
+                          tmp_path, origins=1)
+    for name in _NAMES:
+        done = res["done"][name]
+        assert len(done) == 1, res
+        assert done[0][0] <= relay.UPSTREAM_IDLE_S + 1.5, res
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,draft,use_quic", [
+    pytest.param(14, 18, False, id="d18-wt"),
+    pytest.param(15, 22, True, id="d22-quic")])
+async def test_publisher_paused_everywhere_does_not_flap(
+        case, draft, use_quic, tmp_path):
+    """The publisher pauses on both origins: the standby is probed once
+    per track, shows nothing newer, and the serving origin stays."""
+    res = await _failover(case, draft, "pause", _IDLE_S, use_quic, tmp_path)
+    _assert_clean(res, switch=False)
+    assert res["serving_after"] == {n: 0 for n in _NAMES}, res
+    log = res["edge_log"]
+    assert not any("failed over" in m for m in log), log
+    assert sum("probing" in m for m in log) == len(_NAMES), log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,draft,use_quic", [
+    pytest.param(16, 18, True, id="d18-quic"),
+    pytest.param(17, 22, False, id="d22-wt")])
+async def test_returning_origin_is_rearmed_as_a_paused_standby(
+        case, draft, use_quic, tmp_path):
+    res = await _failover(case, draft, "sigkill", _IDLE_S, use_quic,
+                          tmp_path, revive=True)
+    _assert_clean(res)
+    victim = "AB".index(res["victim"])
+    assert set(res["serving_revived"].values()) == {1 - victim}, res
+    for name in _NAMES:
+        sb = res["standbys_revived"][name]
+        assert len(sb) == 1 and sb[0][1] == 0, res["standbys_revived"]
