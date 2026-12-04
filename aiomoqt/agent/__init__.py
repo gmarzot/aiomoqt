@@ -6,8 +6,11 @@ AgentSession runs them as Reader and Writer handles over a MoQT session.
 `aiomoqt.agent.mcp` (experimental) carries MCP over MoQT and
 `aiomoqt.agent.a2a` (alpha) A2A; nothing here imports an MCP or A2A SDK.
 
-Provisional through 0.13.x: names and fields may change without a
-deprecation cycle until the surface settles.
+Provisional: names and fields may change without a deprecation cycle.
+
+A refused SUBSCRIBE, FETCH or PUBLISH_NAMESPACE raises AgentError with
+the request error's `code` and `reason`; a malformed spec raises
+SpecError, and a field the runtime does not implement Unsupported.
 """
 from __future__ import annotations
 

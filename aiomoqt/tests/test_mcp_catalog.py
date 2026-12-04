@@ -5,7 +5,11 @@ the catalog's ttlMs (§5.1.1). Through the relay and served directly, raw
 QUIC and WebTransport, drafts 20 and 22."""
 import asyncio
 
-from aiomoqt.agent.mcp import McpMoqtClient, McpMoqtServer, server_scope
+import pytest
+
+from aiomoqt.agent.mcp import (
+    McpError, McpMoqtClient, McpMoqtServer, server_scope,
+)
 from aiomoqt.messages.params import LocationFilter
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.types import ParamType
@@ -78,3 +82,14 @@ async def test_catalog_served_directly(draft, use_quic):
         assert seen == [["echo", "files/slow", "added"]]
         await asyncio.sleep(0.1)
         assert len(seen) == 1
+
+
+@cases()
+async def test_a_refused_catalog_fetch_carries_the_request_error(draft,
+                                                                use_quic):
+    async with via_relay(port(_BASE, 20, draft, use_quic), use_quic,
+                         draft) as connect:
+        client = McpMoqtClient(await connect(), "nobody")
+        with pytest.raises(McpError) as refused:
+            await client.fetch_catalog()
+        assert refused.value.code is not None and refused.value.reason
