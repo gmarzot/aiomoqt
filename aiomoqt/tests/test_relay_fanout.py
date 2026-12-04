@@ -8,8 +8,11 @@ marker, FIN or reset, captured from the transport. Each test runs with
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
+import os
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -1222,3 +1225,110 @@ async def test_a_session_without_datagram_tx_never_joins(fake_relay):
     assert all(len(w) == 2 for w, _r in on.t.dcalls)
     assert all(k[0] != id(on.viewers[1])
                for k in on.track._fanout_members)
+
+
+# -- POST /fanout: the runtime switch ----------------------------------------
+
+@contextlib.asynccontextmanager
+async def _control_socket():
+    """The relay's control handler on a Unix socket; yields call(method)."""
+    # macOS caps AF_UNIX paths at 104 bytes; pytest's tmp_path is longer.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        path = os.path.join(tmp, "control.sock")
+        server = await asyncio.start_unix_server(relay._on_control, path=path)
+
+        async def call(method):
+            reader, writer = await asyncio.open_unix_connection(path)
+            writer.write(f"{method} /fanout HTTP/1.1\r\nHost: relay\r\n\r\n"
+                         .encode())
+            data = await reader.read()
+            writer.close()
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), json.loads(body)
+        try:
+            yield call
+        finally:
+            server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_fanout_switch_refuses_what_startup_refuses(monkeypatch):
+    monkeypatch.setattr(relay, "_fanout", False)
+    monkeypatch.setattr(relay, "_fanout_paused", False)
+    async with _control_socket() as call:
+        assert await call("GET") == (200, {"fanout": False})
+        monkeypatch.setattr(relay, "_DestSet", None)
+        code, body = await call("POST")
+        assert code == 409 and body["fanout"] is False, body
+        assert "fanout()" in body["error"], body
+        monkeypatch.setattr(relay, "_DestSet", object)
+        monkeypatch.setattr(relay, "_trace_subscribers", True)
+        code, body = await call("POST")
+        assert code == 409 and "--trace-subscribers" in body["error"], body
+        assert await call("GET") == (200, {"fanout": False})
+    assert relay._fanout is False
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_fanout_switched_off_and_on_mid_run_loses_nothing(
+        use_quic, monkeypatch, caplog):
+    """Off ends every live fanout, its members back on their lanes; on forms
+    them again, from the next datagram and the next subgroup. Each viewer
+    gets the bytes it gets with fanout off throughout."""
+    monkeypatch.setattr(relay, "_fanout_paused", False)
+    # Audio datagrams flowing across both switches.
+    monkeypatch.setattr(sys.modules[__name__], "_AUDIO_GROUPS", 150)
+    shape = _shape(groups=16, gap=0.01, dgram_audio=True)
+    seen = {}
+
+    def writes(run):
+        return (_counter(run.handle, "fanout_writes"),
+                _counter(run.handle, "fanout_datagram_writes"))
+
+    async def during(run):
+        for _ in range(300):
+            if all(writes(run)):
+                break
+            await asyncio.sleep(0.01)
+        seen["on"] = writes(run)
+        seen["off"] = await call("POST")
+        seen["left"] = [(len(t._fanouts), t._fanout_dg is not None,
+                         len(t._fanout_members))
+                        for t in run.tracks.values()]
+        before = writes(run)
+        await asyncio.sleep(0.3)
+        seen["paused"] = (before, writes(run))
+        seen["get"] = await call("GET")
+        seen["back"] = await call("POST")
+        seen["resumed"] = writes(run)
+
+    caplog.set_level(logging.INFO, logger=relay.logger.name)
+    port = _port(16, use_quic)
+    async with _control_socket() as call:
+        on = await _relay_run(port, use_quic, [22], shape=shape, during=during)
+    with monkeypatch.context() as m:
+        m.setattr(relay, "_fanout", False)
+        m.setattr(relay, "_DestSet", _NoDestSet)
+        off = await _relay_run(port + 1, use_quic, [22], shape=shape)
+    assert all(seen["on"]), seen
+    assert seen["off"] == (200, {"fanout": False}), seen
+    assert seen["left"] == [(0, False, 0)] * 2, seen
+    assert seen["paused"][0] == seen["paused"][1], seen
+    assert seen["get"] == (200, {"fanout": False}), seen
+    assert seen["back"] == (200, {"fanout": True}), seen
+    stats = on[1]
+    assert stats["fanout_writes"] > seen["resumed"][0], (stats, seen)
+    assert stats["fanout_dgram_writes"] > seen["resumed"][1], (stats, seen)
+    _check_on_off(on, off, [22])
+    want = sorted(("audio", g, o, _payload("audio", g, o, _DGRAM_SIZE))
+                  for g in range(_AUDIO_GROUPS)
+                  for o in range(_DGRAM_OBJECTS))
+    for audio in on[0].audio + off[0].audio:
+        assert audio == want
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("relay: fanout")]
+    assert lines[0].startswith("relay: fanout off, "), lines
+    assert lines[1:] == ["relay: fanout on"], lines
+

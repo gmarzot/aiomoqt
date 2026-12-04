@@ -69,6 +69,7 @@ def test_relay_operator_flags(tmp_path, short_dir):
         assert _control(ctl, "POST") == {"debug": True}
         assert _control(ctl, "GET") == {"debug": True}
         assert _control(ctl, "POST") == {"debug": False}
+        assert _control(ctl, "GET", "/fanout") == {"fanout": False}
 
         # Publish over raw QUIC, subscribe over WebTransport: one port.
         plog = tmp_path / "pub.log"
@@ -95,6 +96,7 @@ def test_relay_operator_flags(tmp_path, short_dir):
         relay_info = snap["relay"]
         assert relay_info["port"] == port
         assert sorted(relay_info["transports"]) == ["quic", "wt"]
+        assert relay_info["fanout"] is False
         assert (log_dir / "relay.log").stat().st_size > 0
     finally:
         if pub is not None:
