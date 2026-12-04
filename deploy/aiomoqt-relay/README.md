@@ -203,6 +203,11 @@ level <LEVEL>`. The switch reaches the relay's `--control` socket (`status/contr
 `/private/debug`, which needs the password and, for POST, an `X-Relay-Control: 1` header. Never
 send SIGUSR2: it stops the relay.
 
+Fanout: the switch beside it turns `--fanout` on or off in the running relay through
+`/private/fanout`, the same way, and logs `relay: fanout on` or `relay: fanout off, N fanouts
+ended`. Off moves every subscriber back to its own send lane at once; on applies from each subgroup
+that starts afterwards. A restart goes back to `fanout` in `relay.toml` (default off).
+
 ## Core dumps
 
 The relay runs with no core size limit and `./cores` mounted at `/cores`. Ubuntu pipes cores to
