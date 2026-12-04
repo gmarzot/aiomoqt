@@ -1,11 +1,12 @@
 """MSFTS (draft-gregoire-moq-msfts-02): object and catalog vectors, valid
 and malformed, and a catalog captured from moq2ts; the publisher's
 packager against a stream built in-test from ISO 13818-1, in 188- and
-192-octet packets; the subscriber's
+192-octet packets, across source PCR steps; the subscriber's
 reordering; and two mpeg2ts tracks on one session through the relay over
 raw QUIC and WebTransport."""
 import asyncio
 import json
+import logging
 import os
 import shutil
 import struct
@@ -1127,6 +1128,107 @@ def test_the_pcr_timeline_goes_on_across_a_discontinuity(back, disc):
     for o in objs:
         assert o.pcr == max(0, at - 2) * tick
         at += len(o.payload) // P
+    assert p.pcr_steps == 1 and b''.join(o.payload for o in objs) == data
+
+
+def stepped_stream(step=None, *, gops=3, frames=6, pts0=90_000,
+                   disc=False):
+    """GOPs as gop_stream's, a PCR on each frame. `step` = (gop, frame,
+    ticks): from that frame on, the PTS and PCR move by `ticks` (90 kHz),
+    with `disc` the discontinuity_indicator on its PCR. Returns (bytes,
+    each GOP's first packet, each key frame's, the step's)."""
+    m = Mux()
+    starts, raps, at = [], [], None
+    pts = pts0
+    wrap = 1 << 33
+    for g in range(gops):
+        starts.append(len(m.out))
+        m.raw(sdt(m.cc.get(SDT_PID, 0)))
+        m.cc[SDT_PID] = (m.cc.get(SDT_PID, 0) + 1) & 0xF
+        m.raw(pat(cc=m.cc.get(0, 0)))
+        m.cc[0] = (m.cc.get(0, 0) + 1) & 0xF
+        m.raw(pmt(cc=m.cc.get(PMT_PID, 0)))
+        m.cc[PMT_PID] = (m.cc.get(PMT_PID, 0) + 1) & 0xF
+        m.raw(null())
+        raps.append(len(m.out))
+        for f in range(frames):
+            flag = False
+            if step is not None and (g, f) == step[:2]:
+                pts += step[2]
+                at, flag = len(m.out), disc
+            t = pts % wrap
+            es = (MPEG2_I if f == 0 else MPEG2_P) + bytes([g, f]) * 300
+            m.pes(VIDEO_PID, es, t, rai=f == 0, pcr=t * 300, disc=flag)
+            m.pes(AUDIO_PID, b'\xff\xfd' + bytes([f]) * 300, t,
+                  stream_id=0xC0)
+            m.raw(null())
+            pts += 3600
+    return m.data(), starts, raps, at
+
+
+def _steps(caplog):
+    return [r.getMessage() for r in caplog.records
+            if 'source PCR step' in r.getMessage()]
+
+
+@pytest.mark.parametrize('ticks,disc,size', [
+    (-900_000, False, '-9960 ms'),
+    (95_000, False, '+1095 ms'),
+    (3600, True, '+80 ms (discontinuity_indicator)'),
+], ids=['back', 'ahead', 'flagged'])
+def test_a_source_pcr_step_is_counted_and_passes_unchanged(
+        ticks, disc, size, caplog):
+    """msfts-02 §5.4: a source discontinuity reaches the subscriber
+    unchanged. Nothing is dropped and groups open at the random access
+    points as without the step; it is counted and logged once."""
+    data, starts, raps, at = stepped_stream((1, 3, ticks), disc=disc)
+    p = TsPackager(7)
+    p.name = 'program-1'
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        _, objs = pack(data, packager=p)
+    assert [(o.payload, o.key) for o in objs] == objects_of(
+        data, (starts, raps), 7)
+    assert b''.join(o.payload for o in objs) == data
+    assert [o.group for o in objs if o.key] == [0, 1, 2]
+    assert p.pcr_steps == 1 and p.dropped == 0
+    assert _steps(caplog) == [f"msfts: program-1: source PCR step {size} "
+                              f"at 1.{(at - starts[1]) // 7}"]
+
+
+@pytest.mark.parametrize('pts0,ticks', [
+    ((1 << 33) - 7 * 3600, 0),
+    (90_000, 45_000),
+], ids=['wrap', 'ahead-under-1s'])
+def test_a_pcr_wrap_or_a_short_step_is_no_step(pts0, ticks, caplog):
+    data, starts, raps, _ = stepped_stream((1, 3, ticks), pts0=pts0)
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        p, objs = pack(data)
+    assert p.pcr_steps == 0 and not _steps(caplog)
+    assert [(o.payload, o.key) for o in objs] == objects_of(
+        data, (starts, raps), 7)
+
+
+def test_an_encoder_restart_passes_unchanged(caplog):
+    """A second encode after the first, its PCR back at its start: the
+    output is both, byte for byte; the step lands on the next group's
+    PSI run."""
+    a, ga = gop_stream(2, lead=False)
+    b, gb = gop_stream(2, lead=False)
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        p, objs = pack(a + b)
+    assert b''.join(o.payload for o in objs) == a + b
+    assert [(o.payload, o.key) for o in objs] == (objects_of(a, ga, 7)
+                                                 + objects_of(b, gb, 7))
+    assert p.pcr_steps == 1
+    assert _steps(caplog) == ["msfts: track: source PCR step -240 ms "
+                              "at 2.0"]
+
+
+def test_m2ts_pcr_step_passes_unchanged():
+    data, starts, raps, _ = stepped_stream((1, 3, -900_000))
+    p, objs = pack(m2ts(data))
+    assert p.packet_size == 192 and p.pcr_steps == 1
+    assert b''.join(o.payload for o in objs) == m2ts(data)
 
 
 # -- 192-octet source packets (§5.1, §6.3, §6.10) ----------------------------

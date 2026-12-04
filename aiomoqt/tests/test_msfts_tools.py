@@ -1,6 +1,7 @@
 """pub_media --ts --msfts and sub_media --ts-out / --frame-log end to end
 through the interop relay over raw QUIC and WebTransport, in 188- and
-192-octet packets, TS in and out over UDP, group shapes captured from moq2ts and pub_media through the receiver, and the
+192-octet packets, TS in and out over UDP, an encoder restart, group
+shapes captured from moq2ts and pub_media through the receiver, and the
 flags' checks."""
 import asyncio
 import contextlib
@@ -13,6 +14,7 @@ import threading
 import time
 
 import jsonschema
+import logging
 import pytest
 
 from aiomoqt.context import profile_for
@@ -216,6 +218,49 @@ async def test_udp_in_and_out(monkeypatch, tmp_path, size):
     pre = size - P
     assert out and out[pre + 1:pre + 3] in (b'\x40\x00', b'\x40\x11')
     assert out in data and len(out) > len(data) // 3
+
+
+@requires_certs
+async def test_an_encoder_restart_over_udp_passes_unchanged(
+        monkeypatch, tmp_path, caplog, capsys):
+    """The encoder stops and starts again, its PCR back at the start:
+    the output is the input from a group start, byte for byte, and the
+    step is logged once and counted in the stats line."""
+    data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=3)
+    port_in = _PORT + 20
+    feed = data + data
+
+    def send():
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        step = 7 * P
+        chunks = [feed[i:i + step] for i in range(0, len(feed), step)]
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        for n, chunk in enumerate(chunks):
+            delay = t0 + 6 * n / len(chunks) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            tx.sendto(chunk, ('127.0.0.1', port_in))
+        tx.close()
+    out = tmp_path / 'out.ts'
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        rc = await _through_relay(
+            monkeypatch, _PORT + 21, True,
+            ['--ts', f'udp://@:{port_in}', '--msfts', '--stats', '1'],
+            ['--ts-out', str(out), '-t', '30'], seconds=8)
+    sender.join()
+    assert rc == 0
+    got = out.read_bytes()
+    assert got and feed.endswith(got) and len(got) > len(data)
+    lines = [r.getMessage() for r in caplog.records
+             if 'source PCR step' in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert lines[0].startswith('msfts: program-1: source PCR step -')
+    stats = [ln for ln in capsys.readouterr().out.splitlines()
+             if '[pub ' in ln]
+    assert stats and 'pcr steps 1' in stats[-1], stats[-1:]
 
 
 # -- captured group shapes through the receiver (msfts-02 §5.1, §5.2) -------

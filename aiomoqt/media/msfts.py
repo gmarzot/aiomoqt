@@ -67,6 +67,8 @@ _RAP_WARN_PACKETS = 20_000
 _RUN_PACKETS = 64
 # Consecutive sync bytes that settle the source packet size.
 _SYNC_PACKETS = 5
+# A PCR this far past the last one is a source PCR step (27 MHz).
+_PCR_JUMP = 27_000_000
 
 _PMT_TABLE = 0x02
 _PAT_TABLE = 0x00
@@ -401,6 +403,11 @@ class TsPackager:
     timeline is continuous: a PCR wrap is unwrapped, and a discontinuity
     (flagged, or a PCR going back) goes on from the last two PCRs.
 
+    A source PCR step on the PCR PID (back, more than 1 s ahead, or after
+    a discontinuity_indicator; not a wrap) is counted (`pcr_steps`) and
+    logged at INFO with `name` and the Location it lands in. The packets
+    pass unchanged (§5.4) and groups still open at random access points.
+
     feed(chunk, now_us) returns the objects the chunk completes;
     flush(now_us) the partial one once flush_due() has passed: flush_s
     after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
@@ -451,6 +458,10 @@ class TsPackager:
         # An open group takes packets; False before the first random
         # access point of a track.
         self._open = False
+        self.name: Optional[str] = None
+        self.pcr_steps = 0
+        self._in_group = 0
+        self._disc_flag = False
         self.rap_pid: Optional[int] = None
         self._rap_type: Optional[int] = None
         self._rap_pts: Optional[int] = None
@@ -664,12 +675,13 @@ class TsPackager:
                 self._mark_at = self._now
             self._append(data, pos)
             return
-        if pid == self.pcr_pid:
-            self._pcr(data, pos)
+        step = self._pcr(data, pos) if pid == self.pcr_pid else None
         if pid != _NULL_PID and data[pos + 3] & 0x10:
             if (pid == self.rap_pid and b1 & 0x40 and self.ready
                     and self._is_rap(data, pos)):
                 self._open_group(data, pos, out)
+                if step is not None:
+                    self._log_step(step, (self.group_id, 0))
                 return
             # Elementary stream data: the PSI run leads no group.
             self._mark = None
@@ -681,10 +693,22 @@ class TsPackager:
                 self._warned = True
                 logger.warning(f"msfts: no random access point in "
                                f"{_RAP_WARN_PACKETS} packets; nothing sent")
+            if step is not None:
+                self._log_step(step, None)
             return
         self._append(data, pos)
+        if step is not None:
+            # In a PSI run, the packet leads the next group.
+            self._log_step(step, (self.group_id + 1, 0)
+                           if self._mark is not None or not self._open
+                           else (self.group_id, self._in_group))
         if self._open:
             self._emit_full(out)
+
+    def _log_step(self, step: str, at: Optional[Tuple[int, int]]) -> None:
+        where = "before the first group" if at is None else f"at {at[0]}.{at[1]}"
+        logger.info(f"msfts: {self.name or 'track'}: source PCR step "
+                    f"{step} {where}")
 
     def _discard(self) -> None:
         """Drop what is held while no group is open."""
@@ -766,6 +790,7 @@ class TsPackager:
                             self._pcr_at(self._pend_idx)))
         del pend[:size]
         self._pend_idx += size // (TS_PACKET + self._pre)
+        self._in_group += 1
         self._key = False
         if self._mark is not None:
             self._mark -= size
@@ -798,6 +823,7 @@ class TsPackager:
         self._mark = None
         self._key = True
         self._open = True
+        self._in_group = 0
         self.groups += 1
         self.group_id += 1
         self._append(data, pos)
@@ -858,14 +884,18 @@ class TsPackager:
             i = seg.find(_START, i + 3)
         return False
 
-    def _pcr(self, data, pos: int) -> None:
+    def _pcr(self, data, pos: int) -> Optional[str]:
         """Keep the PCR on a continuous timeline; measure the mux rate
-        from the packets between two a second or more apart."""
-        if not data[pos + 3] & 0x20 or data[pos + 4] < 7:
-            return
+        from the packets between two a second or more apart. Returns a
+        source PCR step's size, counted in pcr_steps."""
+        if not data[pos + 3] & 0x20 or not data[pos + 4]:
+            return None
         flags = data[pos + 5]
-        if not flags & 0x10:
-            return
+        if flags & 0x80:
+            self._disc_flag = True
+        if not flags & 0x10 or data[pos + 4] < 7:
+            return None
+        flagged, self._disc_flag = self._disc_flag, False
         b = data[pos + 6:pos + 12]
         pcr = ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1 | b[4] >> 7)
                * 300 + ((b[4] & 1) << 8 | b[5]))
@@ -875,20 +905,29 @@ class TsPackager:
         if pcrs and full < pcrs[-1][0] - _PCR_WRAP // 2:
             self._pcr_base += _PCR_WRAP
             full += _PCR_WRAP
+        step = None
+        if pcrs:
+            d = (full - pcrs[-1][0]) % _PCR_WRAP
+            if d >= _PCR_WRAP // 2:
+                d -= _PCR_WRAP
+            if flagged or d < 0 or d > _PCR_JUMP:
+                self.pcr_steps += 1
+                step = f"{d // 27_000:+d} ms" + (
+                    " (discontinuity_indicator)" if flagged else "")
         if pcrs and (flags & 0x80 or full < pcrs[-1][0]):
             # A discontinuity: go on where the last two PCRs put it.
             last, at = pcrs[-1]
-            step = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
+            rate = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
                     if len(pcrs) > 1 and at > pcrs[-2][1] else 0)
-            expect = last + int((idx - at) * step)
+            expect = last + int((idx - at) * rate)
             self._pcr_base += expect - full
             full = expect
         pcrs.append((full, idx))
         if self.bitrate is not None:
-            return
+            return step
         if self._pcr0 is None or flags & 0x80:
             self._pcr0 = (pcr, self.packets_in)
-            return
+            return step
         pcr0, n0 = self._pcr0
         dt = pcr - pcr0
         if not 0 < dt <= 10 * 27_000_000:
@@ -897,6 +936,7 @@ class TsPackager:
             self.bitrate = ((self.packets_in - n0) * TS_PACKET * 8
                             * 27_000_000 // dt)
             self.bitrate_changed = True
+        return step
 
 
 # -- subscriber: objects back in order ---------------------------------
@@ -1114,7 +1154,10 @@ class MsftsTrackPublisher(LocTrackPublisher):
     """Publishes an mpeg2ts track: each send_frame() payload is one
     object of whole TS packets, a key frame opening a group at a random
     access point. No LOC property rides the objects; `frindell` (a
-    PcrTimestamps) adds the draft-frindell-moq-timestamp ones."""
+    PcrTimestamps) adds the draft-frindell-moq-timestamp ones.
+    `pcr_steps` is the source PCR steps its packager has seen."""
+
+    pcr_steps = 0
 
     def __init__(self, session, namespace: str, trackname: str, *,
                  priority: int = 128, fetch_history_bytes: int = 0,
