@@ -265,7 +265,8 @@ class TsObject(NamedTuple):
     (numbered across generations): `key` opens it, at a random access
     point whose PES PTS (90 kHz, unwrapped) is `pts`. `at_us` is its
     first packet's arrival, µs since the epoch, and `pcr` that packet's
-    place on the PCR timeline (27 MHz), None before any PCR."""
+    place on the PCR timeline (27 MHz), None before any PCR. `slice`
+    starts a new subgroup within the group."""
     payload: bytes
     key: bool
     at_us: int
@@ -273,6 +274,7 @@ class TsObject(NamedTuple):
     group: int = 0
     pts: Optional[int] = None
     pcr: Optional[int] = None
+    slice: bool = False
 
 
 def _pes_pts(data, pos: int, end: int) -> Optional[int]:
@@ -409,6 +411,10 @@ class TsPackager:
     logged at INFO with `name` and the Location it lands in. The packets
     pass unchanged (§5.4) and groups still open at random access points.
 
+    With `slice_ms`, an object `slice_ms` or more of PCR time (arrival
+    time before any PCR) past the first object of the open subgroup
+    starts a new subgroup in the group (TsObject.slice).
+
     feed(chunk, now_us) returns the objects the chunk completes;
     flush(now_us) the partial one once flush_due() has passed: flush_s
     after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
@@ -419,13 +425,21 @@ class TsPackager:
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
                  flush_s: float = FLUSH_S,
-                 packet_size: Optional[int] = None):
+                 packet_size: Optional[int] = None, slice_ms: int = 0):
         if packets < 1:
             raise ValueError("packets must be positive")
+        if slice_ms < 0:
+            raise ValueError("slice_ms must not be negative")
         if packet_size is not None and packet_size not in PACKET_SIZES:
             raise ValueError(f"packet_size {packet_size} is not 188 or 192")
         self.packets = packets
         self.packet_size: Optional[int] = None
+        # Subgroup length in 27 MHz ticks, 0 for one subgroup per group;
+        # the open subgroup's start on that clock.
+        self._slice_ticks = slice_ms * 27_000
+        self._slice_at: Optional[int] = None
+        self._by_arrival = False
+        self.slices = 0
         self._pre = 0
         self._obj = 0
         self._flush_us = int(flush_s * 1_000_000)
@@ -779,10 +793,21 @@ class TsPackager:
 
     def _emit(self, size: int, out: List[TsObject]) -> None:
         pend = self._pend
-        pts = self._rap_pts if self._key else None
-        out.append(TsObject(bytes(pend[:size]), self._key, self._pend_at,
-                            self.generation, self.group_id, pts,
-                            self._pcr_at(self._pend_idx)))
+        key = self._key
+        pts = self._rap_pts if key else None
+        pcr = self._pcr_at(self._pend_idx)
+        cut = False
+        if self._slice_ticks:
+            t = self._pend_at * 27 if pcr is None else pcr
+            if key or self._slice_at is None or (pcr is None) != self._by_arrival:
+                self._slice_at = t
+                self._by_arrival = pcr is None
+            elif t - self._slice_at >= self._slice_ticks:
+                self._slice_at = t
+                self.slices += 1
+                cut = True
+        out.append(TsObject(bytes(pend[:size]), key, self._pend_at,
+                            self.generation, self.group_id, pts, pcr, cut))
         del pend[:size]
         self._pend_idx += size // (TS_PACKET + self._pre)
         self._in_group += 1
@@ -947,7 +972,13 @@ class PacketOrder:
     skipping what is missing (`skipped`). Groups passed to wait() are
     being repaired: the order stops at each until its end_group(). An
     object behind what was released is dropped (`late`). Items are
-    opaque; None stands for a rejected object."""
+    opaque; None stands for a rejected object.
+
+    A group may hold several subgroups, each starting at an object
+    pushed with `start`. cut() marks the rest of one as lost: the order
+    goes on at the next subgroup start held, or, once nothing more of
+    this group is held, at the next group's first object or subgroup
+    start held."""
 
     def __init__(self, hold_s: float = HOLD_S):
         self.hold_s = hold_s
@@ -959,6 +990,9 @@ class PacketOrder:
         self._ended: Set[int] = set()
         self._since: Optional[float] = None
         self._waiting: Set[int] = set()
+        # (group, object) of subgroup starts held, and of cut() points.
+        self._starts: Set[Tuple[int, int]] = set()
+        self._cuts: Set[Tuple[int, int]] = set()
         self.hold_until: Optional[float] = None
         self.late = 0
         self.skipped = 0
@@ -975,8 +1009,10 @@ class PacketOrder:
     def held(self) -> int:
         return sum(len(h) for h in self._held.values())
 
-    def push(self, group: int, obj: int, item, now: float) -> List[tuple]:
-        """(group, object, item) of each object this one releases."""
+    def push(self, group: int, obj: int, item, now: float,
+             start: bool = False) -> List[tuple]:
+        """(group, object, item) of each object this one releases;
+        `start` when it opens a subgroup other than the group's first."""
         out: List[tuple] = []
         if not self._started:
             self._started = True
@@ -995,13 +1031,30 @@ class PacketOrder:
             out.append((group, obj, item))
         else:
             self._held.setdefault(group, {})[obj] = item
+            if start:
+                self._starts.add((group, obj))
         self._settle(now, out)
+        return out
+
+    def cut(self, group: int, first: int, now: float) -> List[tuple]:
+        """Objects of `group` from `first` to the next subgroup start
+        will not come."""
+        out: List[tuple] = []
+        if self._started and (group, first) >= (self._group, self._next):
+            self._cuts.add((group, first))
+            self._settle(now, out)
         return out
 
     def wait(self, groups) -> None:
         """Objects of `groups` are still to come, from a repair."""
         self._waiting.update(g for g in groups
                              if not self._started or g >= self._group)
+
+    def reopen(self, group: int) -> None:
+        """Group `group` was ended too soon: it goes on."""
+        self._ended.discard(group)
+        if self._started and group == self._group:
+            self._done = False
 
     def end_group(self, group: int, now: float) -> List[tuple]:
         """Group `group` delivers nothing more."""
@@ -1054,6 +1107,7 @@ class PacketOrder:
 
     def _settle(self, now: float, out: List[tuple]) -> None:
         progressed = bool(out)
+        g0 = self._group
         while True:
             g = self._group
             h = self._held.get(g)
@@ -1063,9 +1117,30 @@ class PacketOrder:
                 progressed = True
             if h is not None and not h:
                 del self._held[g]
+                h = None
             if g in self._ended:
                 self._ended.discard(g)
                 self._done = True
+            at = (g, self._next)
+            if self._cuts and at in self._cuts:
+                starts = self._starts
+                nxt = (min((o for o in h if (g, o) in starts), default=None)
+                       if h else None)
+                if nxt is not None:
+                    self._cuts.discard(at)
+                    self._next = nxt
+                    progressed = True
+                    continue
+                later = (min((k for k in self._held if k > g), default=None)
+                         if h is None else None)
+                if later is not None:
+                    first = min(self._held[later])
+                    if first == 0 or (later, first) in starts:
+                        self._cuts.discard(at)
+                        self._group, self._next = later, first
+                        self._done = False
+                        progressed = True
+                        continue
             if self._done:
                 nxt = min(self._held) if self._held else None
                 gap = [w for w in self._waiting if w > g]
@@ -1078,6 +1153,10 @@ class PacketOrder:
             break
         self._ended = {e for e in self._ended if e > self._group}
         self._waiting = {w for w in self._waiting if w >= self._group}
+        if self._group != g0 and (self._starts or self._cuts):
+            at = (self._group, 0)
+            self._starts = {k for k in self._starts if k >= at}
+            self._cuts = {k for k in self._cuts if k >= at}
         if not self._held:
             self._since = None
         elif progressed or self._since is None:
@@ -1191,7 +1270,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     `repairs` FETCHes sent, `repaired` Objects they brought,
     `repairs_expired` given up. A FETCH refused, cut short or empty is
     sent again through each session `repair_sources()` returns, in turn,
-    within the same budget."""
+    within the same budget.
+
+    Once a subgroup other than 0 is seen the track is sliced (`sliced`):
+    a subgroup's FIN no longer ends its group, End of Group does, and a
+    reset loses, or repairs, only the rest of that subgroup."""
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1213,6 +1296,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.repairs_expired = 0
         self._top: Dict[int, int] = {}
         self._top_group: Optional[int] = None
+        self.sliced = False
+        # (group, subgroup) -> its largest Object ID, once sliced.
+        self._sg_top: Dict[Tuple[int, int], int] = {}
+        self._sg_group = -1
+        # The object being delivered opens a subgroup other than 0.
+        self._starting = False
         self._repairing: Dict[int, Tuple[range, float]] = {}
         # Gaps already FETCHed after a hold timed out.
         self._stalls: Set[Tuple[int, int]] = set()
@@ -1234,17 +1323,52 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
+        if subgroup_id and not self.sliced:
+            self.sliced = True
+            self.order.reopen(group_id)
+        if self.sliced:
+            self._slice_ended(group_id, subgroup_id or 0, clean)
+            return
         if not clean and self.repair_s:
             self._repair(group_id, self._top.get(group_id, -1) + 1, group_id)
             return
         self._release(self.order.end_group(group_id, _loop_time()))
 
+    def _slice_ended(self, group: int, subgroup: int, clean: bool) -> None:
+        """A sliced track's subgroup stream ended: a reset loses the rest
+        of it, up to the next subgroup start, unless repaired."""
+        if clean:
+            return
+        first = self._sg_top.get((group, subgroup), subgroup - 1) + 1
+        if self.repair_s:
+            later = [s for g, s in self._sg_top if g == group and s > subgroup]
+            self._repair(group, first, group,
+                         end_object=min(later) if later else 0)
+            return
+        self._release(self.order.cut(group, first, _loop_time()))
+
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
         status = getattr(msg, "status", None)
+        gid = getattr(msg, 'group_id', None)
+        gid = group_id if gid is None else gid
+        if subgroup_id:
+            if not self.sliced:
+                # A FIN of this group's subgroup 0 did not end it.
+                self.sliced = True
+                self.order.reopen(gid)
+            self._starting = msg.object_id == subgroup_id
         if self.repair_s and status in (None, ObjectStatus.NORMAL):
-            gid = getattr(msg, 'group_id', None)
-            self._seen(group_id if gid is None else gid, msg.object_id)
+            self._seen(gid, msg.object_id)
+        if self.sliced:
+            if gid > self._sg_group:
+                self._sg_group = gid
+                for k in [k for k in self._sg_top if k[0] < gid - 8]:
+                    del self._sg_top[k]
+            k = (gid, subgroup_id or 0)
+            if msg.object_id > self._sg_top.get(k, -1):
+                self._sg_top[k] = msg.object_id
         super()._on_object(msg, size, recv_us, group_id, subgroup_id)
+        self._starting = False
         if status in (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK):
             gid = getattr(msg, 'group_id', None)
             gid = gid if gid is not None else group_id
@@ -1254,10 +1378,13 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _seen(self, group: int, obj: int) -> None:
         """Track the highest Object per group; a jump over whole groups
-        repairs them."""
+        repairs them, and on a sliced track a new group first seen past
+        its start repairs its head."""
         top = self._top_group
         if top is not None and group > top + 1:
             self._repair(top + 1, 0, group - 1)
+        if top is not None and group > top and obj and self.sliced:
+            self._repair(group, 0, group, end_object=obj)
         if top is None or group > top:
             self._top_group = group
             for g in [g for g in self._top if g < group - 8]:
@@ -1355,14 +1482,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 logger.warning(f"msfts: {self.trackname}: object "
                                f"{group_id}.{msg.object_id} rejected: {e}")
             self._release(self.order.push(group_id, msg.object_id, None,
-                                          _loop_time()))
+                                          _loop_time(), self._starting))
             return None
         return payload
 
     def _deliver(self, frame: LocFrame, group_id: int,
                  object_id: int) -> None:
         self._release(self.order.push(group_id, object_id, frame,
-                                      _loop_time()))
+                                      _loop_time(), self._starting))
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""

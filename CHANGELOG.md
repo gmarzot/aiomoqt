@@ -5,6 +5,7 @@
 - Requires aiopquic 0.8.0rc3 or later.
 - `pub_media --ts --msfts` carries 192-octet M2TS source packets unchanged, the size taken from the input, as `mpeg2tsPacketSize: 192` with an opaque prefix; `sub_media` reads them after the prefix and writes them whole (msfts-02 §6.3, §6.10).
 - `pub_media --msfts` counts a source PCR step on the PCR PID (back, over 1 s ahead, or flagged; not a wrap) and logs it once at INFO with the track and Location; the packets pass unchanged (msfts-02 §5.4). `--stats` lines and `--stats-json` tracks carry `pcr_steps`.
+- `pub_media --msfts --msfts-subgroup-ms N` (opt-in, default 0) starts a new subgroup, on its own stream, every N ms of PCR time within a group, its Subgroup ID its first Object ID; a delivery timeout then resets one subgroup, not the rest of the group, and `sub_media` orders, repairs and merges (`--ha`) per subgroup.
 - `pub_media --msfts` names the PMT's SCTE-35 PID in `mpeg2tsScte35Pid` on a single-program track (msfts-02 §6.11).
 - `pub_media --msfts` opens a group with only the PSI (PAT, CAT, PMTs) right before its random access point, or with the random access point itself; SI, null and adaptation-only packets before it stay in the previous group.
 - `sub_media --ts-out` writes the catalog's PAT and PMT first when the first object has no PAT ahead of its media, as in a moq2ts group (msfts-02 §5.2), and its `--analyze` model takes the PMT from them.

@@ -15,7 +15,9 @@ from enum import Enum
 from typing import Any, Callable, Dict, Optional
 
 from .messages import SubgroupHeader
-from .types import MOQTStreamStopped, ObjectStatus, StreamResetCode
+from .types import (
+    SUBGROUP_ID_FIRST_OBJ, MOQTStreamStopped, ObjectStatus, StreamResetCode,
+)
 from .messages.data import (
     FETCH_FLAGS_END_UNKNOWN, FetchObject, ObjectDatagram,
 )
@@ -31,6 +33,10 @@ MAX_OBJECT_ID = (1 << 62) - 1
 _END_GROUP = ("END_GROUP",)
 _CUT = ("CUT",)
 _CLOSE = ("CLOSE",)
+
+# A SendLane item's group_start field for an object that opens a new
+# subgroup within its group, its ID the object's.
+SUBGROUP_START = object()
 
 # Bytes a send lane holds, its queued live objects plus what its streams
 # still hold in the transport, before it sheds groups: the relay's per
@@ -601,7 +607,12 @@ class SubgroupDelivery:
         self._stream_id: Optional[int] = None
         self._header: Optional[SubgroupHeader] = None
         # Group whose stream the peer stopped; not reopened (§11.3.2).
+        # In a sliced group, only until its next subgroup.
         self._stopped_group: Optional[int] = None
+        # (group, subgroup) of the newest subgroup_start written; `sliced`
+        # once there was one.
+        self._slice: Optional[tuple] = None
+        self.sliced = False
         # Counts reset_group() calls; a write spanning one is abandoned.
         self._epoch = 0
         # False when no other lane sends the same datagram bytes; set by
@@ -658,6 +669,13 @@ class SubgroupDelivery:
         self.session.stream_write(self._stream_id,
                                   self._end_bytes(self._header),
                                   end_stream=True)
+        self._ended(self._stream_id, self._header.group_id)
+
+    def _end_slice(self) -> None:
+        """FIN the open stream, a subgroup that is not its group's last."""
+        if self._stream_id is None:
+            return
+        self.session.stream_write(self._stream_id, b"", end_stream=True)
         self._ended(self._stream_id, self._header.group_id)
 
     def _end_bytes(self, hdr: SubgroupHeader) -> bytes:
@@ -731,16 +749,26 @@ class SubgroupDelivery:
                     extensions: Optional[Dict[int, Any]] = None,
                     group_start: bool = False,
                     encoded: Optional[list] = None,
-                    end_of_group: bool = False) -> bool:
+                    end_of_group: bool = False,
+                    subgroup_start: bool = False) -> bool:
         """Place one object; False when the peer's filter excludes it.
         `group_start` rotates the PER_GROUP stream; `end_of_group` closes
-        it in the object's write, as end_group() would after it. A
+        it in the object's write, as end_group() would after it;
+        `subgroup_start` FINs it and opens the object's own subgroup,
+        its Subgroup ID the Object ID. A
         callable `extensions` is resolved against this session.
         `encoded` is a list shared by the deliveries writing this object:
         peers in the same encoding state reuse one encoding through it."""
+        if subgroup_start:
+            self._slice = (group_id, object_id)
+            self.sliced = True
+            if self._stopped_group == group_id:
+                self._stopped_group = None
         if self.passes is not None and not self.passes(group_id, object_id):
             if group_start or end_of_group:
                 self.end_group()
+            elif subgroup_start and self.open_group == group_id:
+                self._end_slice()
             return False
         if group_id == self._stopped_group and not group_start:
             return False
@@ -784,18 +812,32 @@ class SubgroupDelivery:
                     lane.sid, lane.parked = sid, "object"
                 self._ended(sid, group_id)
             else:  # PER_GROUP
-                if group_start or self._stream_id is None:
+                if group_start or subgroup_start or self._stream_id is None:
                     # A filter can admit a group part-way through: the stream
                     # then opens on a later object, not the group's first.
-                    self.end_group()
+                    if subgroup_start and self.open_group == group_id:
+                        self._end_slice()
+                    else:
+                        self.end_group()
                     lane = self.lane
                     if lane is not None:
                         lane.parked, lane.sid = "header", None
-                    hdr = SubgroupHeader(
-                        track_alias=self.track_alias, group_id=group_id,
-                        subgroup_id=0, publisher_priority=self.priority,
-                        extensions_present=True, prof=self._prof,
-                        first_object=group_start)
+                    if subgroup_start:
+                        hdr = SubgroupHeader(
+                            track_alias=self.track_alias, group_id=group_id,
+                            subgroup_id=object_id,
+                            publisher_priority=self.priority,
+                            extensions_present=True, prof=self._prof,
+                            subgroup_id_mode=SUBGROUP_ID_FIRST_OBJ)
+                    else:
+                        sl = self._slice
+                        hdr = SubgroupHeader(
+                            track_alias=self.track_alias, group_id=group_id,
+                            subgroup_id=(sl[1] if sl is not None and not group_start
+                                         and sl[0] == group_id else 0),
+                            publisher_priority=self.priority,
+                            extensions_present=True, prof=self._prof,
+                            first_object=group_start)
                     # The header and the first object open the stream together.
                     first = hdr.serialize().data + self._object_bytes(
                         hdr, object_id, payload, extensions, encoded)
@@ -938,8 +980,13 @@ class SubgroupDelivery:
         payload, extensions, group_start, encoded, end_of_group). `end`
         is the END_GROUP queued behind it, closing the group in the same
         write."""
+        start = item[7]
+        if start is SUBGROUP_START:
+            return self.write(item[0], item[4], item[5], extensions=item[6],
+                              encoded=item[8], subgroup_start=True,
+                              end_of_group=item[9] or end is not None)
         return self.write(item[0], item[4], item[5], extensions=item[6],
-                          group_start=item[7], encoded=item[8],
+                          group_start=start, encoded=item[8],
                           end_of_group=item[9] or end is not None)
 
     def ends_stream(self, item, nxt) -> bool:
@@ -991,13 +1038,25 @@ class SubgroupDelivery:
     def final(self, *_args) -> None:
         """The track sends PUBLISH_DONE once production ends."""
 
-    def expire(self, group_id: int) -> bool:
+    def expire(self, group_id: int, subgroup_start: bool = False) -> bool:
         """§8: an object past the delivery timeout is dropped; on a
         stream, its subgroup is reset with DELIVERY_TIMEOUT and not
         reopened. True when the rest of the group, its one subgroup
         under PER_GROUP, is skipped; a PER_OBJECT object is its own
-        subgroup, so only it is dropped."""
+        subgroup, so only it is dropped. Once the track is sliced only
+        the object's subgroup is skipped: `subgroup_start` when the
+        object opens one, which leaves the one before it whole."""
         if self.mapping is not StreamMapping.PER_GROUP:
+            return False
+        if self.sliced:
+            open_group = self.open_group
+            if open_group == group_id and not subgroup_start:
+                self.reset_group(StreamResetCode.DELIVERY_TIMEOUT)
+            elif open_group == group_id:
+                self._end_slice()
+            else:
+                self.end_group()
+            self._stopped_group = group_id
             return False
         if self.open_group == group_id:
             self.reset_group(StreamResetCode.DELIVERY_TIMEOUT)
@@ -1590,7 +1649,9 @@ class SendLane:
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]
-                    if writer.expire(gid):
+                    if (writer.expire(gid, True)
+                            if item[7] is SUBGROUP_START
+                            else writer.expire(gid)):
                         self._skip(gid)
                         self._lost = gid
                     self.done += 1
@@ -1638,7 +1699,8 @@ class FanoutDelivery:
         self.name = ""       # the track's, for logs
         self.lanes: list = []
         # Called as on_write(group_id, object_id, payload, extensions) for
-        # each object, once, however many lanes there are.
+        # each object, once, however many lanes there are; with
+        # subgroup_id= for one outside subgroup 0.
         self.on_write: Optional[Callable] = None
         # Called as on_sent(group_id, object_id) each time a lane writes
         # an object to its peer: once per peer, never for one gated,
@@ -1646,8 +1708,9 @@ class FanoutDelivery:
         self.on_sent: Optional[Callable] = None
         # An error that ends the track (DatagramTooLarge); write() raises it.
         self.error: Optional[Exception] = None
-        # Group of the last object written.
+        # Group of the last object written, and its open subgroup's ID.
         self._group: Optional[int] = None
+        self._subgroup = 0
         # Some lane has a delivery timeout: objects are stamped when made.
         self._timed = False
         # Given to each delivery added after it is set.
@@ -1734,11 +1797,25 @@ class FanoutDelivery:
     async def write(self, group_id: int, object_id: int, payload: bytes, *,
                     extensions: Optional[Dict[int, Any]] = None,
                     group_start: bool = False,
-                    end_of_group: bool = False) -> None:
+                    end_of_group: bool = False,
+                    subgroup_start: bool = False) -> None:
+        """One object to every lane; `subgroup_start` opens a new
+        subgroup within the group, its ID the object's."""
         if self.error is not None:
             raise self.error
+        if subgroup_start:
+            self._subgroup = object_id
+            start = SUBGROUP_START
+        else:
+            if group_start:
+                self._subgroup = 0
+            start = group_start
         if self.on_write is not None:
-            self.on_write(group_id, object_id, payload, extensions)
+            if self._subgroup:
+                self.on_write(group_id, object_id, payload, extensions,
+                              subgroup_id=self._subgroup)
+            else:
+                self.on_write(group_id, object_id, payload, extensions)
         if group_start and self.head_trace is not None:
             self.head_trace.produced(group_id)
         lanes = self.lanes
@@ -1755,7 +1832,7 @@ class FanoutDelivery:
             cost = retained_object_bytes(payload, extensions)
         item = (group_id, cost, True,
                 time.monotonic() if self._timed else None, object_id,
-                payload, extensions, group_start, encoded, end_of_group)
+                payload, extensions, start, encoded, end_of_group)
         self._group = group_id
         queued = False
         for lane in lanes:
