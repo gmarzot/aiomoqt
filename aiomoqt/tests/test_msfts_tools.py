@@ -82,13 +82,23 @@ async def _through_relay(monkeypatch, port, use_quic, pub_argv, sub_argv,
     return rc
 
 
+def _past_catalog_psi(out: bytes, data: bytes, size: int = P) -> bytes:
+    """`out` past the catalog PAT and PMT that sub_media writes first when
+    the first group opens at its key frame."""
+    if out in data:
+        return out
+    pre = size - P
+    assert out[pre + 1:pre + 3] == b'\x40\x00'
+    return out[2 * size:]
+
+
 def _check_suffix(data: bytes, out: bytes, min_groups: int) -> None:
     """The source from a group start to its end, byte for byte."""
     assert out, "no objects delivered"
     assert len(out) % P == 0
     assert data.endswith(out)
-    # A group opens on its PSI run: SDT or PAT first.
-    assert out[1:3] in (b'\x40\x00', b'\x40\x11')
+    # A group opens with the PSI right before its key frame.
+    assert out[1:3] == b'\x40\x00'
     pats = sum(1 for i in range(0, len(out), P) if out[i + 1:i + 3] == b'\x40\x00')
     assert pats >= min_groups
 
@@ -120,7 +130,7 @@ async def test_m2ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
     assert rc == 0
     got = out.read_bytes()
     assert got and len(got) % 192 == 0 and data.endswith(got)
-    assert got[5:7] in (b'\x40\x00', b'\x40\x11')
+    assert got[5:7] == b'\x40\x00'
     assert sum(1 for i in range(0, len(got), 192)
                if got[i + 5:i + 7] == b'\x40\x00') >= 4
 
@@ -156,7 +166,7 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
     assert summary['e2e_ms']['source'] == 'media-timeline'
     # Played out on the PCR, the packets are the source's, in order.
     played = out.read_bytes()
-    assert played and data.endswith(played)
+    assert played and data.endswith(_past_catalog_psi(played, data))
     pcrs = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert len(pcrs) == summary['pcr']['count']
     assert all(r['release_ns'] - r['arrival_ns'] >= 0 for r in pcrs)
@@ -216,8 +226,9 @@ async def test_udp_in_and_out(monkeypatch, tmp_path, size):
     # UDP has no end of stream: the run ends on -t, so the output is a
     # contiguous run of the source from a group start.
     pre = size - P
-    assert out and out[pre + 1:pre + 3] in (b'\x40\x00', b'\x40\x11')
-    assert out in data and len(out) > len(data) // 3
+    assert out and out[pre + 1:pre + 3] == b'\x40\x00'
+    run = _past_catalog_psi(out, data, size)
+    assert run in data and len(run) > len(data) // 3
 
 
 @requires_certs
@@ -252,7 +263,7 @@ async def test_an_encoder_restart_over_udp_passes_unchanged(
             ['--ts-out', str(out), '-t', '30'], seconds=8)
     sender.join()
     assert rc == 0
-    got = out.read_bytes()
+    got = _past_catalog_psi(out.read_bytes(), feed)
     assert got and feed.endswith(got) and len(got) > len(data)
     lines = [r.getMessage() for r in caplog.records
              if 'source PCR step' in r.getMessage()]
