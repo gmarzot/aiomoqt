@@ -57,6 +57,7 @@ def describe(body: Any) -> str:
         kind = "namespace" if body.is_namespace else "track"
         return (f"source={node_id_format(body.source)} {kind} "
                 f"{track_text(body.namespace, body.name)} "
+                f"encoding={body.encoding} "
                 f"hash={hash_text(body.fullname_hash)}")
     if isinstance(body, SubscribeInfo):
         return (f"source={node_id_format(body.source)} "
@@ -99,6 +100,7 @@ def announce_json(a: AnnounceInfo) -> Dict[str, Any]:
         "ns": [text(t) for t in a.namespace],
         "name": text(a.name),
         "namespace": a.is_namespace,
+        "encoding": a.encoding,
         "hash": hash_text(a.fullname_hash),
     }
 
