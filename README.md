@@ -291,6 +291,10 @@ aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.ai
 
 aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
 
+## A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace-01](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5, on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay; a relay of your own keeps task state for late joiners with `aiomoqt-relay --active-tracks 'pace/dialogs/*/*/a2a/task'`.
+
 ## Tools
 
 Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also install a console script. Every tool prints its full option set with `-h` (also `-?` or `--help`). Bench and media tools take a positional relay URL: `moqt://host[:port]` for raw QUIC, `https://host[:port]/[path]` for H3/WebTransport.
@@ -321,6 +325,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.sub_example` | subscriber |
 | `examples.join_example` | SUBSCRIBE + FETCH (join mid-stream) |
 | `examples.server_example` | WebTransport origin |
+| `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
 
 Common options across clients: `--namespace`, `--trackname`, `--path`, `--draft`, `--debug`, `--keylogfile`.
 

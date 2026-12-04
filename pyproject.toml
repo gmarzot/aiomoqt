@@ -13,7 +13,7 @@ keywords = [
     "streaming", "live-streaming", "low-latency", "sub-second-latency",
     "video", "audio", "cmaf", "loc", "relay", "pubsub",
     "asyncio", "ietf", "moq-transport",
-    "mcp", "model-context-protocol", "agentproto",
+    "mcp", "model-context-protocol", "agentproto", "a2a",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

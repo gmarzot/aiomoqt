@@ -27,7 +27,8 @@ TOOLS = [
     "aiomoqt.agent.mcp.bridge", "aiomoqt.agent.mcp.connect",
 ]
 
-EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example"]
+EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
+            "a2a_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {

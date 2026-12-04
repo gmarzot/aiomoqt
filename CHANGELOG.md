@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- Alpha, experimental: `aiomoqt.agent.a2a`, A2A over MoQT on the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 (d20 and d22, without PACE's dialog layer): `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, GetTask by FETCH and SubscribeToTask by SUBSCRIBE with a fill; `examples/a2a_example.py`. No other implementation exists to interoperate with; no API stability promise.
 - Experimental: `aiomoqt.agent.mcp`, MCP over MoQT (draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, d20 and d22): `McpMoqtServer`, `McpMoqtClient`, and the stdio bridges `aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect`. No API stability promise.
 - `session.register_publish_route(prefix, handler)` hands the peer's PUBLISHes under a namespace prefix to a handler instead of the `await_publish()` queue.
 - A PUBLISH_SKIPPED answering `subscribe_tracks()` is followed by an explicit SUBSCRIBE to that track with the request's parameters, or by `subscribe_tracks(on_skipped=)`; it was only logged.
