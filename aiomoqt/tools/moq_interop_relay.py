@@ -42,9 +42,9 @@ Limits:
   * Upstream Forward State is raised for a forwarding subscriber and
     lowered again once none has forwarded for --pause-after seconds;
     a --catalog-probe catalog keeps flowing.
-  * A track matching an --active-tracks rule is never paused: its
-    PUBLISH_OK carries Forward State 1 and it keeps flowing, and cached,
-    with no subscriber until its publisher ends it.
+  * A track matching an --active-tracks rule is never paused: it keeps
+    flowing, and cached, with no subscriber until its publisher ends it.
+    One PUBLISHed with FORWARD 0 waits for its first forwarding subscriber.
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
     and the subscriber's), else live objects past --lag-limit seconds,
@@ -2002,11 +2002,11 @@ class _RelayedTrack:
         self.publish_msg = None
         # Loop time since which no subscriber has forwarded, else None.
         self.unwatched_since = None
-        # Flows with no subscriber until its publisher ends it.
+        # Never paused once flowing, until its publisher ends it.
         self.active = _active_match(key)
         if self.active:
-            logger.info(f"relay: active track {key}: flows with no "
-                        f"subscriber until its publisher ends it")
+            logger.info(f"relay: active track {key}: once flowing, never "
+                        f"paused until its publisher ends it")
         # Resumed after a pause: the next object sets complete_from.
         self._resync = False
         self.downstream: list[_Downstream] = []
@@ -4475,17 +4475,17 @@ async def _on_publish(session, msg):
     _fabric_changed()
     offered = _offer_to_track_subs(track)
     if crossing:
-        _answer_publish(track,
-                        forward=bool(any(entry.forwards) or track.active))
+        _answer_publish(track, forward=bool(
+            any(entry.forwards) or _starts_active(track, msg)))
         entry.resolve((track, None))
         return
-    if track.downstream or not offered or track.active:
+    if track.downstream or not offered or _starts_active(track, msg):
         # With nobody to offer this track to, no reply is coming from
         # anywhere: answer now rather than hold. A publisher that
         # blocks on PUBLISH_OK before subscribing (§9.5 publish-first)
         # would otherwise deadlock — it cannot subscribe until we
         # answer, and we would not answer until it subscribed. An
-        # active track flows from the start.
+        # active track flows from the start unless FORWARD is 0.
         _answer_publish(track)
         if _probing(track) and not track.downstream:
             _spawn(_probe_catalog_head(track))
@@ -4542,15 +4542,22 @@ def _forwarding(track) -> bool:
             or any(_held_forwards.get(track.key, ())))
 
 
+def _starts_active(track, msg) -> bool:
+    """`track` is active and its PUBLISH `msg` did not set FORWARD 0, which
+    holds it until a subscriber forwards (§3.1.1)."""
+    return track.active and msg.forward != 0
+
+
 def _answer_publish(track, forward=None) -> None:
     """Answer a held PUBLISH and start taking objects: Forward State 1
-    when a subscriber forwards (§9.5) or the track is active, else 0
+    when a subscriber forwards (§9.5) or the track starts active, else 0
     until a subscriber forwards."""
     if track.pending_publish is None or track.upstream is not None:
         return
     session, msg = track.pending_publish
     if forward is None:
-        forward = bool(_forwarding(track) or _probing(track) or track.active)
+        forward = bool(_forwarding(track) or _probing(track)
+                       or _starts_active(track, msg))
     session._track_aliases[msg.track_alias] = msg.request_id
     session.register_object_handler(msg.track_alias, track.on_object)
     session.register_stream_end_handler(msg.track_alias, track.on_stream_end)
@@ -5433,8 +5440,9 @@ def parse_args(argv=None):
                              "publisher ends them. NS is a /-separated "
                              "namespace pattern: * matches one field, a "
                              "final ** any remaining ones. TRACK is a "
-                             "glob; empty matches every track. Repeat for "
-                             "several.")
+                             "glob; empty matches every track. A track "
+                             "PUBLISHed with FORWARD 0 waits for its first "
+                             "forwarding subscriber. Repeat for several.")
     parser.add_argument("--startup-hold", type=float,
                         default=STARTUP_HOLD_S, metavar="SEC",
                         help="For SEC seconds after start, hold a SUBSCRIBE "
