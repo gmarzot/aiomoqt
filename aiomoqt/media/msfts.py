@@ -72,7 +72,7 @@ _PCR_JUMP = 27_000_000
 
 _PMT_TABLE = 0x02
 _PAT_TABLE = 0x00
-_NULL_PID = 0x1FFF
+_CAT_PID = 0x0001
 _MAX_PID = 0x1FFF
 _PCR_WRAP = (1 << 33) * 300
 # PcrTimestamps keeps the least arrival-minus-PCR offset of this bucket
@@ -386,10 +386,11 @@ class TsPackager:
     the PAT: a video PES start with the random_access_indicator, or with
     a sequence header (MPEG-1/2 video), SPS or IDR (H.264), or VPS, SPS
     or IRAP (H.265) in its first packet; without video, the first PES
-    start of the first stream a second after the group's. A run of PSI,
-    SI, null and adaptation-only packets right before it opens the group
-    with it. Packets before the first random access point are dropped
-    (`dropped`); bytes outside a packet are skipped (`resyncs`).
+    start of the first stream a second after the group's. The PSI (PAT,
+    CAT, PMTs) right before it opens the group with it; any other packet
+    in between stays in the previous group. Packets before the first
+    random access point are dropped (`dropped`); bytes outside a packet
+    are skipped (`resyncs`).
 
     A PAT that changes a field the track declares, the mode (one program
     or several) or an unmodified-program's program number, starts the
@@ -430,8 +431,8 @@ class TsPackager:
         self._flush_us = int(flush_s * 1_000_000)
         self._buf = bytearray()
         self._pend = bytearray()
-        # Offset in _pend of a PSI/SI run that may lead the next group,
-        # and its first packet's arrival.
+        # Offset in _pend of a PSI run that may lead the next group, and
+        # its first packet's arrival.
         self._mark: Optional[int] = None
         self._mark_at = 0
         self._old = 0
@@ -661,7 +662,7 @@ class TsPackager:
         b1 = data[pos + 1]
         pid = ((b1 & 0x1F) << 8) | data[pos + 2]
         self.packets_in += 1
-        if pid < 0x20 or pid in self.psi.table_pids:
+        if pid <= _CAT_PID or pid in self.psi.table_pids:
             if pid == 0 or pid == self.psi.pmt_pid:
                 if self.psi.feed(data, pos, pid, b1 & 0x40):
                     self._psi()
@@ -676,18 +677,16 @@ class TsPackager:
             self._append(data, pos)
             return
         step = self._pcr(data, pos) if pid == self.pcr_pid else None
-        if pid != _NULL_PID and data[pos + 3] & 0x10:
-            if (pid == self.rap_pid and b1 & 0x40 and self.ready
-                    and self._is_rap(data, pos)):
-                self._open_group(data, pos, out)
-                if step is not None:
-                    self._log_step(step, (self.group_id, 0))
-                return
-            # Elementary stream data: the PSI run leads no group.
-            self._mark = None
-            if not self._open:
-                self._discard()
-        if not self._open and self._mark is None:
+        if (pid == self.rap_pid and b1 & 0x40 and data[pos + 3] & 0x10
+                and self.ready and self._is_rap(data, pos)):
+            self._open_group(data, pos, out)
+            if step is not None:
+                self._log_step(step, (self.group_id, 0))
+            return
+        # Any other packet: the PSI run before it leads no group.
+        self._mark = None
+        if not self._open:
+            self._discard()
             self.dropped += 1
             if self.dropped == _RAP_WARN_PACKETS and not self._warned:
                 self._warned = True
@@ -698,12 +697,8 @@ class TsPackager:
             return
         self._append(data, pos)
         if step is not None:
-            # In a PSI run, the packet leads the next group.
-            self._log_step(step, (self.group_id + 1, 0)
-                           if self._mark is not None or not self._open
-                           else (self.group_id, self._in_group))
-        if self._open:
-            self._emit_full(out)
+            self._log_step(step, (self.group_id, self._in_group))
+        self._emit_full(out)
 
     def _log_step(self, step: str, at: Optional[Tuple[int, int]]) -> None:
         where = "before the first group" if at is None else f"at {at[0]}.{at[1]}"
