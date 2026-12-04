@@ -264,3 +264,56 @@ def test_subscriber_keeps_the_tracks_through_the_closing_catalog():
     assert sub.catalog.isComplete
     assert [t.name for t in sub.catalog.tracks] == ['audio']
     assert len(seen) == 2 and seen[-1].isComplete
+
+
+@_MATRIX
+async def test_a_late_joiner_gets_the_catalog_by_its_joining_fetch(
+        monkeypatch, draft, use_quic):
+    """One catalog group only (--catalog-interval 0): the first subscriber's
+    joining FETCH, which the relay sends on to the publisher, and a later
+    one's both get the catalog at its wall-clock group, relative to the
+    Largest the publisher reports."""
+    from aiomoqt.tests.test_pub_media_service import _serve, _stop
+    from aiomoqt.tests.test_pub_media_service import _until as _wait
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools import pub_media
+    port = free_udp_port()
+    ns = f'late/{draft}/{int(use_quic)}'
+    url = f"{'moqt' if use_quic else 'https'}://localhost:{port}/"
+    t0 = int(time.time() * 1000)
+    pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
+                     str(draft), '-N', ns, '--stats', '0', '-t', '6',
+                     '--catalog-interval', '0', '--pub-ns')
+    srv, handle = await _serve(port, use_quic, draft)
+    fetched = {'first': [], 'late': []}
+    try:
+        pub = asyncio.ensure_future(pub_media.run(pub_args))
+        await _wait(lambda: relay._announced or pub.done(), 10)
+        clients = []
+        for name in ('first', 'late'):
+            if name == 'late':
+                await asyncio.sleep(1.0)
+            client = MOQTClient('localhost', port, path='/',
+                                use_quic=use_quic, verify_tls=False,
+                                supported_drafts=draft)
+            stack = contextlib.AsyncExitStack()
+            clients.append(stack)
+            s = await stack.enter_async_context(client.connect())
+            await s.client_session_init()
+            sub = MediaSubscriber(s, ns)
+            on_fetch = sub._on_catalog_fetch_object
+
+            def on_fetch(msg, *a, _f=on_fetch, _got=fetched[name]):
+                _got.append(msg.group_id)
+                _f(msg, *a)
+            sub._on_catalog_fetch_object = on_fetch
+            catalog = await sub.start(timeout=5)
+            assert [t.name for t in catalog.tracks] == ['audio']
+        await asyncio.wait_for(pub, 15)
+        for stack in clients:
+            await stack.aclose()
+    finally:
+        await _stop(srv, handle)
+    for got in fetched.values():
+        assert got and all(t0 <= g <= t0 + 10_000 for g in got), (t0, fetched)
+    assert fetched['late'][-1] == max(fetched['first'])
