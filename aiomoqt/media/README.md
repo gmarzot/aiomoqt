@@ -198,8 +198,8 @@ python -m aiomoqt.tools.pub_media $RELAY -N demo/cmaf --mp4 clip.mp4 --loop --pa
 # Start at a chosen instant: a 30 fps clip with a key frame every 60 frames has 2 s groups
 python -m aiomoqt.tools.pub_media $RELAY -N demo/clock --mp4 clip.mp4 --loop --timestamp-mapping -t 0 --start-at $(( ($(date +%s) / 2 + 3) * 2000000 ))
 
-# Live SRT or OBS feed over MPEG-TS on a fixed cadence
-ffmpeg -fflags nobuffer -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -map 0:a -c copy -f mpegts -pes_payload_size 0 -omit_video_pes_length 0 -muxdelay 0 -flush_packets 1 - | python -m aiomoqt.tools.pub_media $RELAY -N live/obs --ts - --ts-cadence fps=30,gop=60 -t 0
+# Live SRT or OBS feed over MPEG-TS on a fixed cadence (needs aiomoqt[srt])
+python -m aiomoqt.tools.pub_media $RELAY -N live/obs --ts 'srt://0.0.0.0:9000?mode=listener' --ts-cadence fps=30,gop=60 -t 0
 
 # Re-publish HLS, or a DASH ladder as one alternate group
 python -m aiomoqt.tools.pub_media $RELAY -N vod --input https://cdn.example/master.m3u8 -t 3600

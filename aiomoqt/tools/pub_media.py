@@ -26,14 +26,18 @@ H.264/H.265 goes out as Annex B with the parameter sets in every key
 frame (loc-04 §2.1.1, §2.1.4) and codec avc3/hev1.
 
   # live H.264 Annex-B ingest (OBS/ffmpeg pipe; frames stamped on arrival)
-  ffmpeg -i srt://0.0.0.0:9000?mode=listener -c:v copy -bsf:v h264_mp4toannexb \\
+  ffmpeg -i INPUT -c:v copy -bsf:v h264_mp4toannexb \\
     -f h264 - | %(prog)s https://relay.example/moq-relay -N obs --h264 -
 
-  # live MPEG-TS ingest: H.264 + AAC on one pipe, stamped from the PES PTS;
-  # the muxer flags stop ffmpeg batching ~300 ms of audio into one PES
-  ffmpeg -fflags nobuffer -i srt://0.0.0.0:9000?mode=listener -map 0:v -map 0:a \\
-    -c copy -f mpegts -pes_payload_size 0 -omit_video_pes_length 0 -muxdelay 0 \\
-    -flush_packets 1 - | %(prog)s https://relay.example/moq-relay -N obs --ts -
+  # live MPEG-TS ingest over SRT: H.264 + AAC stamped from the PES PTS;
+  # listens for an encoder and waits for the next one when it drops
+  # (needs the srt extra: pip install 'aiomoqt[srt]')
+  %(prog)s https://relay.example/moq-relay -N obs \\
+    --ts 'srt://0.0.0.0:9000?mode=listener'
+
+  # the same as MSFTS, calling the encoder (retries 1 s doubling to 30 s)
+  %(prog)s moqt://relay.example:4433/ -N contrib/feed \\
+    --ts srt://encoder.example:9000 --msfts
 
   # MPEG-TS contribution as MSFTS: the TS packets themselves, unmodified,
   # seven to an object as they arrive on UDP port 5000
@@ -95,6 +99,7 @@ from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
     MediaTimeline, MediaTimelinePublisher, timeline_name, timeline_track,
 )
+from aiomoqt.media.srt import SrtInput, SrtUnavailable, is_srt_url
 from aiomoqt.media.udp import UdpInput, is_udp_url, parse_udp_url
 from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
@@ -159,8 +164,11 @@ def parse_args():
                              'pipe); frames are stamped on arrival')
     parser.add_argument('--ts', type=str, default=None, metavar='FILE',
                         help='Publish a live MPEG-TS stream ("-" = stdin, '
-                             'or udp://[@][HOST]:PORT to receive datagrams, '
-                             'joining HOST when it is a multicast group): '
+                             'udp://[@][HOST]:PORT to receive datagrams, '
+                             'joining HOST when it is a multicast group, or '
+                             'srt://HOST:PORT[?mode=listener] to call or '
+                             'listen, reopened when it ends; srt needs '
+                             'aiomoqt[srt]): '
                              'H.264 or H.265 video and AAC or Opus audio, '
                              'stamped from the PES timestamps. Each video '
                              'stream is a track: video, video_1, ... in PMT '
@@ -834,9 +842,14 @@ class _LiveAudio:
 
 
 def _ts_input(spec: str):
-    """--ts as a byte stream with read1(): stdin, udp://, or a path."""
+    """--ts as a byte stream with read1(): stdin, udp://, srt://, or a path."""
     if spec == '-':
         return sys.stdin.buffer
+    if is_srt_url(spec):
+        try:
+            return SrtInput(spec)
+        except (SrtUnavailable, OSError) as e:
+            raise _SourceError(f'  error: --ts {spec}: {e}')
     if is_udp_url(spec):
         try:
             return UdpInput(spec)
@@ -845,10 +858,10 @@ def _ts_input(spec: str):
     return open(spec, 'rb')
 
 
-def _open_live_ts(args):
+def _open_live_ts(args, fh=None):
     """Read the stream until the PMT and the codec configs the catalog
     needs are in; returns (fh, demuxer, units-so-far, [video], audio)."""
-    fh = _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts)
     dmx = TsDemuxer()
     first = []
 
@@ -1028,10 +1041,10 @@ def _now_us() -> int:
     return int(time.time() * 1_000_000)
 
 
-def _open_msfts(args):
+def _open_msfts(args, fh=None):
     """Read the stream until the PAT and the first program's PMT are in;
     returns (fh, packager, objects so far)."""
-    fh = _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts)
     packager = msfts.TsPackager(args.msfts_packets)
     first = []
     while not packager.ready:
@@ -2074,6 +2087,20 @@ async def run(args):
         events.emit('done', reason=reason)
 
 
+async def _open_ts(opener, args):
+    """opener(args) for --ts; an srt:// one off the loop, so a signal
+    ends the wait for its first bytes."""
+    if not is_srt_url(args.ts):
+        return opener(args)
+    fh = _ts_input(args.ts)
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            None, opener, args, fh)
+    except BaseException:
+        fh.close()
+        raise
+
+
 async def _run(args, events: Optional[_MttEvents]) -> str:
     """The run; 'duration' or 'signal' for how it ended."""
     _cli.apply_logging(args)
@@ -2090,13 +2117,14 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     live = _open_live_h264(args) if args.h264 else None
     if live:
         videos = [live[3]]
-    msfts_in = (_open_msfts(args) if args.ts and getattr(args, 'msfts', False)
-                else None)
+    msfts_in = (await _open_ts(_open_msfts, args)
+                if args.ts and getattr(args, 'msfts', False) else None)
     msfts_run = None
     if msfts_in:
         args.no_audio = True
         msfts_run = _MsftsRun(args, msfts_in[1], None)
-    ts = _open_live_ts(args) if args.ts and not msfts_in else None
+    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_in
+          else None)
     ts_audio = None
     if ts:
         videos, ts_audio = ts[3], ts[4]
@@ -2169,7 +2197,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
         if ingest is not None:
             stack.callback(ingest.close)
         for opened in (msfts_in, ts):
-            if opened and isinstance(opened[0], UdpInput):
+            if opened and isinstance(opened[0], (UdpInput, SrtInput)):
                 stack.callback(opened[0].close)
         stack.push_async_callback(_close_endpoints, endpoints)
         # A relay that cannot be reached is left out; the run fails only
