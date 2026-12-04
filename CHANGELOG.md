@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- Experimental: `aiomoqt.agent.mcp`, MCP over MoQT (draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, d20 and d22): `McpMoqtServer`, `McpMoqtClient`, and the stdio bridges `aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect`. No API stability promise.
 - `session.register_publish_route(prefix, handler)` hands the peer's PUBLISHes under a namespace prefix to a handler instead of the `await_publish()` queue.
 - A PUBLISH_SKIPPED answering `subscribe_tracks()` is followed by an explicit SUBSCRIBE to that track with the request's parameters, or by `subscribe_tracks(on_skipped=)`; it was only logged.
 - `sub_media --ha` also carries LOC, CMAF and LOCMAF tracks (`--out`, `--pipe`, `--frame-log`, `--analyze`), FETCHing what failover skips with `--repair`, and takes the catalog through every relay up (`MediaFeeds`, `MediaSubscriber.follow_catalog()`).

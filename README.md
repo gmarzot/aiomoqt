@@ -278,6 +278,19 @@ await server.serve_dual()   # raw QUIC + H3/WT on one port
 
 `serve_dual()` routes each connection by negotiated ALPN (aiopquic `serve_dispatch`): raw connections select a draft via the per-draft MoQT ALPNs, WebTransport connections via WT-Protocol. It replaces two-listener arrangements that split transports across ports.
 
+## MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements [draft-jennings-agentproto-mcp-over-moqt-01](https://datatracker.ietf.org/doc/draft-jennings-agentproto-mcp-over-moqt/), standalone mode, on MoQT draft-20 and draft-22: the server's catalog, read by FETCH or by SUBSCRIBE with a fill; control, tool and prompt request/response tracks in each client scope, matched by JSON-RPC id; progress; cancellation; and reconnection, after which calls in flight finish from the fill. Resource and task tracks, skills and PACE dialogs are not implemented. It is experimental, with no API stability promise. No MCP SDK is involved: two stdio bridges put unmodified MCP servers and hosts on MoQT.
+
+```bash
+# Serve a stdio MCP server through a relay
+aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_server.py
+# Give an MCP host that server: register this command as a stdio MCP server
+aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
+```
+
+aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
+
 ## Tools
 
 Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also install a console script. Every tool prints its full option set with `-h` (also `-?` or `--help`). Bench and media tools take a positional relay URL: `moqt://host[:port]` for raw QUIC, `https://host[:port]/[path]` for H3/WebTransport.
@@ -297,6 +310,8 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `tools.relay_probe` | `moq-relay-probe` | relay liveness and draft-version probe |
 | `tools.moq_interop_client` | `moq-interop-client` | interop test client (TAP output) |
 | `tools.moq_interop_relay` | `aiomoqt-relay`, `moq-interop-relay` | MoQT relay: raw QUIC and WebTransport, FETCH cache |
+| `agent.mcp.bridge` | `aiomoqt-mcp-bridge` | serves a stdio MCP server over MoQT (experimental) |
+| `agent.mcp.connect` | `aiomoqt-mcp-connect` | stdio MCP server for a host, reaching a server over MoQT (experimental) |
 
 Examples under `aiomoqt.examples` are minimal, readable clients rather than instrumented tools:
 

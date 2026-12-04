@@ -13,6 +13,7 @@ keywords = [
     "streaming", "live-streaming", "low-latency", "sub-second-latency",
     "video", "audio", "cmaf", "loc", "relay", "pubsub",
     "asyncio", "ietf", "moq-transport",
+    "mcp", "model-context-protocol", "agentproto",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -56,6 +57,8 @@ moq-fabric-bench = "aiomoqt.tools.moq_fabric_bench:cli"
 moq-interop-client = "aiomoqt.tools.moq_interop_client:cli"
 aiomoqt-relay = "aiomoqt.tools.moq_interop_relay:cli"
 moq-interop-relay = "aiomoqt.tools.moq_interop_relay:cli"
+aiomoqt-mcp-bridge = "aiomoqt.agent.mcp.bridge:cli"
+aiomoqt-mcp-connect = "aiomoqt.agent.mcp.connect:cli"
 
 [project.optional-dependencies]
 test = [

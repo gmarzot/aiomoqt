@@ -18,7 +18,7 @@ installed package. Keep its API boundary and traps consistent with this file.
 | `aiomoqt/fanout.py` | `FanoutPublisher`: one MSF broadcast on several relays |
 | `aiomoqt/moq_fabric/` | moq-fabric mesh (moqx, LAPS) as a leaf node: wire codec, track hashes, `FabricNode`, d18 inner framing (`inner.py`), SNS per session (`ib.py`); `moq-fabric-probe` (`tools/moq_fabric_probe.py`) observes and originates; `moq-fabric-bench` (`tools/moq_fabric_bench.py`) sends and measures a track through the fabric |
 | `aiomoqt/messages/` | sans-I/O encode/decode; `messages/d18/`, `messages/d20/` for draft-specific shapes (d22 shares d20's) |
-| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer` |
+| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental, below) |
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |
 | `aiomoqt/media/` | MSF catalog, `broadcast.py` composer, LOC, CMAF, LOCMAF packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`); ingest (PyAV, DASH, MPEG-TS, TS over UDP) and synthetic sources; `abr.py` ABR ladder on cymedia |
@@ -185,6 +185,16 @@ grid (`add_logging`, `apply_logging`); `AIOMOQT_LOG` takes the same spec, where 
 sets every logger, and the flags win. `MOQTServer(quiet_peers=…)` logs a health probe's sessions
 at DEBUG. The relay's SIGUSR1 steps INFO → DEBUG → TRACE → INFO; its `--control` socket's
 `POST /debug` toggles DEBUG.
+
+**MCP over MoQT (experimental).** `aiomoqt/agent/mcp/` follows
+draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on d20 and d22 only (FILL_PARAMETERS,
+PUBLISH_SKIPPED); no API stability promise and no MCP SDK dependency. Its stdio CLIs
+(`bridge`, `connect`) are on the grid and in `test_cli_grid.py`. Inbound PUBLISHes reach it
+through `register_publish_route(prefix, handler)`, so `await_publish()` users on the session
+are unaffected; a PUBLISH_SKIPPED under `subscribe_tracks()` is followed by an explicit
+SUBSCRIBE. Request/response tracks are PER_OBJECT so concurrent requests' groups interleave.
+Tests (`test_mcp_*.py`) run every case over raw QUIC and WT at d20 and d22. aiomoqt-relay does
+not enforce §9 client-scope isolation; docs say so.
 
 **CHANGELOG, commits, comments.** One short CHANGELOG line per user-visible change; commits
 `area: short imperative summary`; comments say what or why in few words, never history.
