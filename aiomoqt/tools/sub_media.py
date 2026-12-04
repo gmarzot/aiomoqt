@@ -1121,7 +1121,7 @@ async def _listen(args):
         host=args.bind, port=args.port, certificate=cert,
         private_key=key, path=args.path, use_quic=quic and not wt,
         supported_drafts=args.draft, debug=args.debug,
-        **_cli.transport_kwargs(args))
+        **_cli.transport_kwargs(args, listen=True))
 
     def on_session(session):
         if not first.done():

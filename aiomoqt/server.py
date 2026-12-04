@@ -162,6 +162,8 @@ class MOQTServer(MOQTPeer):
         self.quiet_peers = tuple(quiet_peers)
         # Requires a token in SETUP and checks requests against it; None
         # admits everything.
+        if auth is not None and not callable(getattr(auth, 'admit', None)):
+            raise ValueError(f"auth: {auth!r} cannot verify tokens")
         self.auth = auth
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.

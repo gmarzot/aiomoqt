@@ -8,7 +8,7 @@ from aiopquic.asyncio.client import connect as aiopquic_connect
 from aiopquic._binding._transport import TransportContext
 from aiopquic.quic.configuration import QuicConfiguration
 
-from .cat import CatAuth
+from .cat import CatAuth, TokenFileAuth
 from .protocol import (
     MOQTPeer, MOQTSessionQuic, MOQTSessionWTClient,
     DEFAULT_TX_MAX_INFLIGHT_BYTES, USER_AGENT,
@@ -80,7 +80,7 @@ class MOQTClient(MOQTPeer):
         implementation: Optional[str] = USER_AGENT,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         shared_transport: Optional[SharedTransport] = None,
-        auth: Optional[CatAuth] = None,
+        auth: Optional[Union[CatAuth, TokenFileAuth]] = None,
     ):
         super().__init__(libquicr_compat=libquicr_compat,
                          tx_max_inflight_bytes=tx_max_inflight_bytes,
