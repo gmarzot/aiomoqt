@@ -1609,12 +1609,22 @@ class _RelayDelivery:
         if not (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 ) and ((id(session), gid, sgid) not in track._streams
                        or (gid, sgid) in track._ends_due):
-            # A stream end queued behind leaves with the lane's last write.
-            if ((id(session), gid, sgid) not in track._streams
-                    and (gid, sgid) in track._ends_due and oid is not None
-                    and status not in _STREAM_ENDS):
-                return END_DUE
-            return None
+            if _fanout and not _fanout_paused and status in _STREAM_ENDS:
+                # Fanout on: a stream end leaves now, so the lane is idle
+                # when the next group starts. A marker on its open stream
+                # is written with the FIN; a FIN with no stream is done.
+                if (id(session), gid, sgid) not in track._streams:
+                    return True if oid is None and status == "END" else None
+                if oid is None:
+                    return None
+            else:
+                # A stream end queued behind leaves with the lane's last
+                # write.
+                if ((id(session), gid, sgid) not in track._streams
+                        and (gid, sgid) in track._ends_due
+                        and oid is not None and status not in _STREAM_ENDS):
+                    return END_DUE
+                return None
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
                               start=d.owed_from, lost=d.lost,
@@ -1792,10 +1802,19 @@ def _add_dest(dests, session, stream_id=None):
     return None if index is None else (transport, pair, index)
 
 
-def _in_step(lane, gid) -> bool:
+def _in_step(lane, gid, tail=False) -> bool:
     """`lane` holds and writes nothing, keeps no byte bound, is not late,
-    and sends group `gid`."""
-    return not (lane.items or lane.busy or lane._held is not None
+    and sends group `gid`. With `tail`, it may hold the end of earlier
+    groups' streams: live items of lower groups, the last a stream end."""
+    items = lane.items
+    if tail and items:
+        last = items[-1]
+        if (last[0].__class__ is str or last[9] not in _STREAM_ENDS
+                or not all(it[0].__class__ is not str and it[0] < gid
+                           and it[2] for it in items)):
+            return False
+        items = None
+    return not (items or lane.busy or lane._held is not None
                 or lane.late or lane.bound or lane.stopped or lane.final
                 or not lane.gate
                 or (lane.floor is not None and lane.floor > gid))
@@ -3162,13 +3181,14 @@ class _RelayedTrack:
 
     def _fanout_ready(self, d, gid, sgid) -> bool:
         """At the subgroup's first object, before it is offered: `d` takes
-        every object of it, unchanged, and its lane is in step."""
+        every object of it, unchanged, and its lane is in step but for
+        the end of an earlier group, which leaves before it joins."""
         lane = d.lane
         skey = (id(d.session), gid, sgid)
         end_group = d.window[1]
         return (d.filters is None
                 and (end_group is None or gid < end_group)
-                and (lane is None or _in_step(lane, gid))
+                and (lane is None or _in_step(lane, gid, tail=True))
                 and skey not in self._streams and skey not in self._stopped
                 and gid not in d.lost and not self._short(gid, d.start))
 
