@@ -24,7 +24,8 @@ from ..types import (
     StreamResetCode, SubscribeDoneCode,
 )
 from ..utils.logger import get_logger
-from ..utils.object_merge import LAG_GAIN, ObjectMerge
+from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
+                                 ObjectMerge)
 from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
     PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS,
@@ -724,10 +725,6 @@ class MediaSubscriber:
 
 # Merge state kept for this many groups behind the newest.
 _KEEP_GROUPS = 8
-# Shortest silence that loses a relay: above the jitter bursts and
-# retransmission waits of a real path, below a one-second video group.
-MIN_LOSS_SPAN_S = 0.5
-
 # FAILOVER: the active relay's span until its first object, counted
 # from its SUBSCRIBE_OK.
 FIRST_OBJECT_SPAN_S = 3.0
@@ -739,42 +736,22 @@ FAILOVER = "failover"
 HA_MODES = (MERGE, FAILOVER)
 
 
-class _Feed:
+class _Feed(ArrivalClock):
     """One relay's session and, while it carries the track, its
     subscription."""
 
     def __init__(self, key):
+        super().__init__()
         self.key = key
         self.session = None
         self.sub: Optional[SubscribedTrack] = None
         self.subscribing = False
         self.ups = 0
-        # Loop time of its last object and last Object 0, the smoothed
-        # group duration, and the largest gaps between objects in the
-        # current and the previous group.
-        self.last_rx: Optional[float] = None
         # last_rx as of its SUBSCRIBE_OK: equal until its first object.
         self.ok_rx: Optional[float] = None
-        self.last_head: Optional[float] = None
-        self.group_s: Optional[float] = None
-        self.gap = 0.0
-        self.gap_prev = 0.0
         # Counts from the merge entries it has left.
         self.won = 0
         self.copies = 0
-
-    def span(self, fallback: float) -> float:
-        """No object for this long loses the feed: a group's time, or
-        four of its largest object gaps if longer, at least
-        MIN_LOSS_SPAN_S; `fallback` until a group is timed."""
-        if self.group_s is None:
-            return max(fallback, MIN_LOSS_SPAN_S)
-        return max(self.group_s, 4 * max(self.gap, self.gap_prev),
-                   MIN_LOSS_SPAN_S)
-
-    def reset_timing(self) -> None:
-        self.last_rx = self.last_head = self.group_s = None
-        self.gap = self.gap_prev = 0.0
 
 
 class _FeedTrack(SubscribedTrack):
@@ -1305,22 +1282,11 @@ class MsftsFeeds:
         gid = getattr(msg, 'group_id', None)
         gid = group_id if gid is None else gid
         oid = msg.object_id
-        if f.last_rx is not None and now - f.last_rx > f.gap:
-            f.gap = now - f.last_rx
-        f.last_rx = now
         merge = self.merge
         head = oid == 0 and getattr(msg, 'status', None) in (None, 0)
-        if head:
-            if f.last_head is not None:
-                d = now - f.last_head
-                if f.group_s is None:
-                    f.group_s = d
-                    # Its span is now its own: the watch re-times it.
-                    self._wake.set()
-                else:
-                    f.group_s += (d - f.group_s) * LAG_GAIN
-            f.last_head = now
-            f.gap_prev, f.gap = f.gap, 0.0
+        if f.note(now, head):
+            # Its span is now its own: the watch re-times it.
+            self._wake.set()
         k = (gid, subgroup_id)
         filled = (self._fill(f, k, oid)
                   if self._holes and subgroup_id is not None else None)
