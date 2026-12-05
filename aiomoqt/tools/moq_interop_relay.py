@@ -303,6 +303,11 @@ FILL_UPSTREAM_S = 10.0
 # Longest a SUBSCRIBE waits on an upstream FETCH for the group head the
 # upstream subscription did not deliver.
 BACKFILL_S = 2.0
+# Most upstream FETCHes one FETCH sends for spans its cache lacks.
+GAP_FETCHES = 8
+# Spans fetched upstream remembered per track, so none is asked twice.
+GAP_FILLED_MAX = 64
+_GROUP_ENDS = (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)
 # Longest a SUBSCRIBE that resumes a paused upstream waits for its
 # REQUEST_OK and the publisher's Largest.
 RESUME_REPLY_S = 1.0
@@ -2443,8 +2448,11 @@ class _RelayedTrack:
         # (group, 0) for groups whose Object 0 arrived from upstream:
         # complete from it.
         self._heads = _GroupKeys()
-        # Locations a backfill FETCH cached; the live copy is dropped.
-        self._backfilled = set()
+        # Location -> True: a backfill FETCH cached it, its live copy is
+        # dropped; False: a gap FETCH cached it, its live copy is not.
+        self._backfilled = {}
+        # [lo, hi] spans the cache lacked that upstream was asked for.
+        self._filled = []
         # Track Properties as last received from upstream (§8.4): sent on
         # every reply for the track, replaced whole, never merged.
         self.properties: dict = {}
@@ -3327,7 +3335,8 @@ class _RelayedTrack:
         self.merge = ObjectMerge(self._ended)
         self._heads = _GroupKeys()
         self._opened = set()
-        self._backfilled = set()
+        self._backfilled = {}
+        self._filled = []
         self._fanout_seen = set()
         self._lost = {}
         self._gaps = []
@@ -3483,13 +3492,14 @@ class _RelayedTrack:
                 self._replay(shape)
                 continue
             if oid is not None:
-                if (gid, oid) in self._backfilled:
-                    self._backfilled.discard((gid, oid))
+                fetched = self._backfilled.pop((gid, oid), None)
+                if fetched:
                     continue
                 cost = retained_object_bytes(payload, exts)
                 born = time.monotonic()
-                self._remember(gid, sgid, oid, payload, exts, prio, status,
-                               shape, cost, born)
+                if fetched is None:
+                    self._remember(gid, sgid, oid, payload, exts, prio,
+                                   status, shape, cost, born)
             else:
                 cost = 0
                 born = None
@@ -4078,6 +4088,8 @@ class _RelayedTrack:
                  else self.largest[0] if self.largest else 0)
         if self._lost:
             self._lost = {g: o for g, o in self._lost.items() if g >= floor}
+        if self._filled:
+            self._filled = [f for f in self._filled if f[1][0] >= floor]
         if self._gaps:
             oldest = head
             self._gaps = [g for g in self._gaps if g[1] is None
@@ -4097,7 +4109,8 @@ class _RelayedTrack:
             low = self._state_floor = max(first, newest - STATE_GROUPS + 1)
             self.merge.prune(low)
             self._opened = {k for k in self._opened if k[0] >= low}
-            self._backfilled = {k for k in self._backfilled if k[0] >= low}
+            self._backfilled = {k: v for k, v in self._backfilled.items()
+                                if k[0] >= low}
             self._stopped = {k for k in self._stopped if k[1] >= low}
             if _fanout:
                 for k in [k for k in self._fanouts if k[0] < low]:
@@ -4217,6 +4230,88 @@ class _RelayedTrack:
         if out:
             _budget.touch(self)
         return out
+
+    def cache_holes(self, start, end, objs) -> list:
+        """[lo, hi] spans within [start, end] the cache lacks around
+        `objs`, its cached_range(start, end): Object IDs skipped within a
+        group, a group's missing head with the tail of the group before
+        it, and skipped groups. A group's tail before a held head counts
+        as complete. Spans already asked upstream are left out."""
+        seq = [((o[0], o[2]), o[6]) for o in objs]
+        before, after = self._cached_before(start), self._cached_after(end)
+        if before is not None:
+            seq.insert(0, before)
+        if after is not None:
+            seq.append((after, None))
+        holes = []
+        for (a, status), (b, _) in zip(seq, seq[1:]):
+            if a[0] == b[0]:
+                if b[1] <= a[1] + 1:
+                    continue
+                lo, hi = (a[0], a[1] + 1), (b[0], b[1] - 1)
+            elif b[1]:
+                lo = ((a[0] + 1, 0) if status in _GROUP_ENDS
+                      else (a[0], a[1] + 1))
+                hi = (b[0], b[1] - 1)
+            elif b[0] > a[0] + 1:
+                lo, hi = (a[0] + 1, 0), (b[0] - 1, U64_MAX)
+            else:
+                continue
+            lo = max(lo, start)
+            hi = hi if end is None else min(hi, end)
+            if lo <= hi and not any(f[0] <= lo and hi <= f[1]
+                                    for f in self._filled):
+                holes.append((lo, hi))
+        return holes
+
+    def _cached_before(self, loc):
+        """(Location, status) of the last cached object before `loc`."""
+        groups = list(self._cache.groups())
+        i = bisect_right(groups, loc[0])
+        for gid in reversed(groups[:i]):
+            held = [(o, st) for o, st in self._cache.group_oids(gid)
+                    if (gid, o) < loc]
+            if held:
+                o, st = max(held)
+                return (gid, o), (None if st < 0 else st)
+        return None
+
+    def _cached_after(self, loc):
+        """Location of the first cached object after `loc`."""
+        if loc is None:
+            return None
+        groups = list(self._cache.groups())
+        for gid in groups[bisect_left(groups, loc[0]):]:
+            held = [o for o, _ in self._cache.group_oids(gid)
+                    if (gid, o) > loc]
+            if held:
+                return gid, min(held)
+        return None
+
+    def note_filled(self, lo, hi) -> None:
+        self._filled.append((lo, hi))
+        del self._filled[:-GAP_FILLED_MAX]
+
+    def cache_fetched(self, objs) -> None:
+        """Cache fetch tuples the cache does not hold; a live copy that
+        follows is forwarded, not cached again."""
+        if not objs or self._closed or self.finished:
+            return
+        held = {(c[0], c[2]) for c in self._cache.between(
+            objs[0][0], objs[-1][0])}
+        now = time.monotonic()
+        new = [(o[0], o[1], o[2], bytes(o[3] or b""), o[4] or None, o[5],
+                o[6], None, now) for o in objs if (o[0], o[2]) not in held]
+        if not new:
+            return
+        self._cache.merge(new)
+        if now < self._born_floor:
+            self._born_floor = now
+        self._sync_cache()
+        _budget.touch(self)
+        for c in new:
+            self._backfilled.setdefault((c[0], c[2]), False)
+        self._evict()
 
     def _short(self, gid, start) -> bool:
         """A subscription starting at `start` is owed objects of group
@@ -4991,7 +5086,7 @@ async def _backfill(track, msg, largest) -> None:
     track._sync_cache()
     _budget.touch(track)
     track._evict()
-    track._backfilled.update((c[0], c[2]) for c in new)
+    track._backfilled.update(((c[0], c[2]), True) for c in new)
     # Groups before complete_from's came whole: a replay FINs them.
     track._ended.update((c[0], c[1]) for c in new if c[0] < cf[0])
     track.complete_from = start
@@ -6187,8 +6282,13 @@ async def _serve_fill(track, d, request_id, fill, rng,
                 and track.holds_through(end)):
             return track.cached_range(start, end) or None
         return None
+    up_keys: set = set()
     try:
         objs = cached()
+        if objs and timeout_ms != 0:
+            wait = FILL_UPSTREAM_S if timeout_ms is None else min(
+                timeout_ms / 1000, FILL_UPSTREAM_S)
+            objs, up_keys = await _fill_gaps(track, objs, start, end, wait)
         if objs is None and timeout_ms != 0 and _fetch_sources(ns, name):
             wait = FILL_UPSTREAM_S if timeout_ms is None else min(
                 timeout_ms / 1000, FILL_UPSTREAM_S)
@@ -6230,7 +6330,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
         served = itertools.chain(
             () if gap is None else (gap,),
-            _counted_fetch(objs, track, source),
+            _counted_fetch(objs, track, source, up_keys),
             () if tail is None else (tail,))
         serving = True
         await session.serve_fetch(
@@ -6246,6 +6346,60 @@ async def _serve_fill(track, d, request_id, fill, rng,
                      exc_info=True)
         if not serving:
             await _fail_fill(session, request_id)
+
+
+def _gap_spans(holes) -> list:
+    """`holes` with those in one group merged, then the nearest merged
+    until GAP_FETCHES remain."""
+    spans = []
+    for lo, hi in holes:
+        if spans and spans[-1][1][0] == lo[0]:
+            spans[-1] = (spans[-1][0], hi)
+        else:
+            spans.append((lo, hi))
+    while len(spans) > GAP_FETCHES:
+        i = min(range(len(spans) - 1),
+                key=lambda i: (spans[i + 1][0][0] - spans[i][1][0],
+                               spans[i + 1][0][1] - spans[i][1][1]))
+        spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
+    return spans
+
+
+async def _fill_gaps(track, objs, start, end, timeout=10.0):
+    """`objs`, cached_range(start, end), with what upstream holds of the
+    spans the cache lacks, one FETCH per span; those fetched are cached.
+    Returns the objects in Location order and the Locations fetched."""
+    holes = track.cache_holes(start, end, objs)
+    if not holes:
+        return objs, set()
+    spans = _gap_spans(holes)
+    ns, name = track.key
+    rngs = [SimpleNamespace(
+        group_order=GroupOrder.ASCENDING, location_filter=None,
+        start_group=lo[0], start_object=lo[1], end_group=hi[0],
+        end_object=0 if hi[1] == U64_MAX else hi[1] + 1) for lo, hi in spans]
+    results = await asyncio.gather(
+        *(_fetch_upstream(ns, name, r, timeout=timeout) for r in rngs),
+        return_exceptions=True)
+    got, missed = [], 0
+    for (lo, hi), res in zip(spans, results):
+        up = None if isinstance(res, BaseException) else res[1]
+        if up is None:
+            missed += 1
+            continue
+        track.note_filled(lo, hi)
+        got += [(o.group_id, o.subgroup_id, o.object_id, o.payload,
+                 o.extensions, o.publisher_priority, o.status) for o in up
+                if lo <= (o.group_id, o.object_id) <= hi]
+    if missed:
+        logger.info(f"relay: FETCH {track.key} {start}..{end}: "
+                    f"{missed} of {len(spans)} span(s) the cache lacks "
+                    f"not served upstream")
+    if not got:
+        return objs, set()
+    got.sort(key=_LOCATION)
+    track.cache_fetched(got)
+    return _merged(got, objs), {(o[0], o[2]) for o in got}
 
 
 def _merged(objs, cached):
@@ -7031,17 +7185,19 @@ _fetch_bytes = {"cache": 0, "upstream": 0}
 _fetch_count = 0
 
 
-def _counted_fetch(objs, track, source):
+def _counted_fetch(objs, track, source, upstream=()):
     """FetchObjects for serve_fetch(); each payload is counted once the
-    next is asked for, i.e. written with the FETCH not cancelled."""
+    next is asked for, i.e. written with the FETCH not cancelled. The
+    Locations in `upstream` count as upstream whatever `source`."""
     for gid, sgid, oid, payload, exts, prio, status in objs:
         payload = payload or b""
         yield FetchObject(group_id=gid, subgroup_id=sgid, object_id=oid,
                           publisher_priority=prio, extensions=exts,
                           payload=payload, status=status)
-        _fetch_bytes[source] += len(payload)
+        src = "upstream" if (gid, oid) in upstream else source
+        _fetch_bytes[src] += len(payload)
         if track is not None:
-            track._fetch_bytes[source] += len(payload)
+            track._fetch_bytes[src] += len(payload)
 
 
 def _upstream_range(pub, msg):
@@ -7227,6 +7383,8 @@ async def _on_fetch(session, msg):
     objs = track.cached_range(start, end) if have_cache else []
     source = "cache"
     up_keys: set = set()
+    if objs:
+        objs, up_keys = await _fill_gaps(track, objs, start, end)
     props = track.properties if track is not None else {}
     end_of_track = 0
     if objs and objs[-1][6] == ObjectStatus.END_OF_TRACK:
@@ -7324,7 +7482,7 @@ async def _on_fetch(session, msg):
         hold(holder, 128 if prio is None else prio)
     try:
         await session.serve_fetch(
-            msg.request_id, _counted_fetch(objs, track, source),
+            msg.request_id, _counted_fetch(objs, track, source, up_keys),
             group_order=int(order),
             stream_priority=_stream_band(
                 session, objs[0][5] if objs else None, prio))
