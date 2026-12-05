@@ -2278,8 +2278,9 @@ async def _moq_test_attempt(name: str, host: str, port: int, path: str,
     """Subscriber first: SUBSCRIBE with RENDEZVOUS_TIMEOUT to the bare
     tuple namespace, then a second session PUBLISHes the same track and
     sends the tuple's objects; the subscriber checks what the relay
-    delivers. Also returns the problems when they are only some lost
-    datagrams, else []."""
+    delivers. Both sessions are set up before the SUBSCRIBE, so a slow
+    handshake does not spend the rendezvous wait. Also returns the
+    problems when they are only some lost datagrams, else []."""
     t0 = time.monotonic()
     loop = asyncio.get_running_loop()
     sessions = {}
@@ -2316,28 +2317,30 @@ async def _moq_test_attempt(name: str, host: str, port: int, path: str,
                                   skip_reason=f"RENDEZVOUS_TIMEOUT is "
                                               f"draft-18; negotiated "
                                               f"draft-{draft}")
-                step = "SUBSCRIBE"
-                track = SubscribedTrack(sub_session, namespace, track_name,
-                                        on_object=sub.on_object,
-                                        on_done=sub.on_done)
-                track._quiet = True
-                # None omits FORWARD and the filter on the wire.
-                omit: dict[str, Any] = {
-                    "forward": 0 if forward_zero else None,
-                    "filter_type": None}
-                subscribing = asyncio.ensure_future(track.subscribe(
-                    parameters={_RENDEZVOUS_TIMEOUT: _MOQ_TEST_RENDEZVOUS_MS},
-                    **omit))
-                subscribing.add_done_callback(_retrieved)
-                await asyncio.wait({subscribing},
-                                   timeout=_MOQ_TEST_HEAD_START_S)
-                if subscribing.done():
-                    subscribing.result()
-
                 step = "publisher SETUP"
                 async with pub_client.connect() as pub_session:
                     await pub_session.client_session_init()
                     sessions["publisher"] = _session_meta(pub_session)
+                    step = "SUBSCRIBE"
+                    track = SubscribedTrack(sub_session, namespace,
+                                            track_name,
+                                            on_object=sub.on_object,
+                                            on_done=sub.on_done)
+                    track._quiet = True
+                    # None omits FORWARD and the filter on the wire.
+                    omit: dict[str, Any] = {
+                        "forward": 0 if forward_zero else None,
+                        "filter_type": None}
+                    subscribing = asyncio.ensure_future(track.subscribe(
+                        parameters={
+                            _RENDEZVOUS_TIMEOUT: _MOQ_TEST_RENDEZVOUS_MS},
+                        **omit))
+                    subscribing.add_done_callback(_retrieved)
+                    await asyncio.wait({subscribing},
+                                       timeout=_MOQ_TEST_HEAD_START_S)
+                    if subscribing.done():
+                        subscribing.result()
+
                     step = "PUBLISH"
                     pub_track = _MoqTestTrack(
                         pub_session, namespace, track_name, params,
