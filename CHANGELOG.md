@@ -52,6 +52,7 @@
 - aiomoqt-relay closes, resets, expires and drops a subscriber's streams through that subscriber's own stream index; it scanned every subscriber's streams each time, so subscribers leaving a popular track cost time quadratic in their number.
 - aiomoqt-relay delivers the last object of a subscriber's first group when its own upstream subscription started mid-group and the publisher has no history to fetch; the stream was reset right after that object, which discarded it.
 - aiomoqt-relay `--fanout` forms fanouts when a group's End of Group marker or bare FIN arrives with the next group's first object, as publishers send them; the previous group's end held each subscriber's lane, so most groups went out per subscriber.
+- aiomoqt-relay `--fanout` leaves a track with fewer viewers than a fanout needs on the lanes path: its group ends go out as with fanout off.
 - aiomoqt-relay: a publisher joining or rejoining partway into a subgroup, ahead of the one serving the track, serves from its next subgroup instead of leaving a hole there. status.json tracks carry `feeds` (per publisher: objects taken, copies dropped, lag behind the first copy), as does the PUBLISH_DONE line.
 - `pub_media --msfts-packets N` above 7 holds a partial object up to N packets' time at the mux rate plus the longest recent arrival gap, so steady and frame-paced feeds send full objects (moq2ts's 348).
 - `FanoutPublisher` numbers catalog groups once for all relays, so each group holds the same object on every relay; a delta goes out as a new independent catalog.
