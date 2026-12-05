@@ -10,7 +10,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
-from aiomoqt.messages.data import FetchObject
+from aiomoqt.messages.data import FetchHeader, FetchObject
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import MOQTMessageType
@@ -115,6 +115,52 @@ async def test_cancel_fetch_stops_the_publisher(draft, use_quic):
     assert got["b"] == _RANGE and written["b"] == _RANGE
     # The publisher was told: FETCH_CANCEL (d16) or the request stream.
     assert "a" in cancelled and "b" not in cancelled
+
+
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", _DRAFTS)
+async def test_cancel_fetch_releases_held_receive_bytes(draft, use_quic):
+    """A FETCH stream stalled mid-object holds its partial bytes; the
+    cancel releases them and the session keeps delivering."""
+    big = 64 * 1024
+
+    def setup(server):
+        async def on_fetch(session, msg):
+            session.fetch_ok(request_id=msg.request_id, largest_group_id=0,
+                             largest_object_id=1)
+            if msg.track_name == b"done":
+                await session.serve_fetch(msg.request_id, [FetchObject(
+                    group_id=0, subgroup_id=0, object_id=0,
+                    publisher_priority=128, payload=b"y" * big)])
+                return
+            sid = await session.open_uni_stream()
+            obj = FetchObject(group_id=0, subgroup_id=0, object_id=0,
+                              publisher_priority=128, payload=b"x" * big)
+            data = (FetchHeader(request_id=msg.request_id).serialize(
+                prof=session._profile).data
+                + obj.serialize(prof=session._profile, prior=None,
+                                group_order=1).data)
+            session.stream_write(sid, data[:len(data) // 2])
+        server.register_handler(MOQTMessageType.FETCH, on_fetch)
+
+    async with _loopback(_port(18640, draft, use_quic), draft, use_quic,
+                         setup) as session:
+        base = session._rx_held_bytes
+        stalled = session.fetch("ns", "stalled", start_group=0,
+                                start_object=0, end_group=0, end_object=2,
+                                on_object=lambda *_: None)
+        async with asyncio.timeout(5.0):
+            while session._rx_held_bytes - base < big // 4:
+                await asyncio.sleep(0.01)
+        assert session.cancel_fetch(stalled.request_id)
+        assert session._rx_held_bytes == base, session._rx_held_bytes
+        got = []
+        done = session.fetch("ns", "done", start_group=0, start_object=0,
+                             end_group=0, end_object=2,
+                             on_object=lambda m, *_: got.append(len(m.payload)))
+        assert await session.await_fetch_done(done.request_id, timeout=5.0)
+        assert got == [big]
+        assert session._rx_held_bytes == base
 
 
 _GROUPS = 30
