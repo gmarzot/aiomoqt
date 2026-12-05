@@ -370,7 +370,12 @@ async def test_ts_report_lines_nest_both_views(monkeypatch, tmp_path):
     assert rc == 0
     lines = [json.loads(ln) for ln in report.read_text().splitlines()]
     assert lines and all("session_metrics" in x for x in lines)
-    last = lines[-1]["session_metrics"]
+    # Rows written after the session closed carry no path stats.
+    live = [x["session_metrics"] for x in lines
+            if (x["session_metrics"]["local"] or {}).get("rtt_us")
+            and x["session_metrics"]["peer"]]
+    assert live, "no report line from a live session"
+    last = live[-1]
     assert last["local"]["rtt_us"] > 0
     assert last["local"]["objects_received"] > 0
     assert last["peer"]["objects_sent"] > 0
