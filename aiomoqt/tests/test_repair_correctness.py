@@ -722,3 +722,103 @@ async def test_repairs_across_a_switch_with_one_request_id(first, kind, draft,
         assert got == [(0, o) for o in range(9)]
     else:
         assert sorted(got) == [(0, o) for o in range(1, 9)]
+
+
+# -- 5: a cancelled FETCH stops on the publisher -------------------------------------------
+
+# Once the publisher has written all of a FETCH, both ends close its
+# request stream at d18+: the requester's cancel is then STOP_SENDING
+# on the data stream.
+_CANCELS = [("fetch_cancel", 16, "serving"), ("fetch_cancel", 16, "written"),
+            ("request_reset", 18, "serving"),
+            ("request_reset", 22, "serving"),
+            ("stop_sending", 18, "serving"), ("stop_sending", 18, "written"),
+            ("stop_sending", 22, "serving"), ("stop_sending", 22, "written")]
+_CANCEL_DRAFTS = [16, 18, 22]
+
+
+def _signal(rx, rid, signal, request_sid):
+    """Send one cancel signal for our FETCH `rid`, nothing else."""
+    if signal == "fetch_cancel":
+        from aiomoqt.messages import FetchCancel
+        rx.send_control_message(FetchCancel(request_id=rid))
+    elif signal == "request_reset":
+        rx.stream_reset(request_sid, StreamResetCode.CANCELLED)
+    else:
+        rx.stream_stop_sending(rx._fetch_stream_by_request[rid],
+                               StreamResetCode.CANCELLED)
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("signal, draft, phase", _CANCELS,
+                         ids=[f"{s}-d{d}-{p}" for s, d, p in _CANCELS])
+async def test_cancelled_fetch_stops_on_the_publisher(signal, draft, phase,
+                                                      use_quic):
+    """serving: the publisher is still writing the FETCH's objects;
+    written: it has handed them all to the transport. Either way the
+    cancel resets the data stream, and no FETCH object is written after
+    it."""
+    case = _CANCELS.index((signal, draft, phase))
+    port = (41460 + 8 * case + 2 * _CANCEL_DRAFTS.index(draft)
+            + (not use_quic))
+    writes, resets, sids = [], [], set()
+    live = []
+    async with _loopback(port, draft, use_quic) as (pub, rx, _tracks):
+        if phase == "serving":
+            _pace_fetches(pub, 0.02, sids)
+        orig_write = pub.stream_write_drain
+
+        async def counted(sid, data, end_stream=False, **kw):
+            if sid in (pub._served_fetch_streams or {}).values():
+                sids.add(sid)
+            if phase == "written" and sid in sids and len(writes) >= 4:
+                # Written, but held back as a congested transport would.
+                writes.append(time.monotonic())
+                return
+            await orig_write(sid, data, end_stream=end_stream, **kw)
+            if sid in sids:
+                writes.append(time.monotonic())
+        pub.stream_write_drain = counted
+        orig_tx = pub._tx_op
+
+        def tx_op(sid, side, kind, arg):
+            if phase == "written" and sid in sids and kind == 'fin':
+                return
+            return orig_tx(sid, side, kind, arg)
+        pub._tx_op = tx_op
+        orig_reset = pub.stream_reset
+
+        def reset(sid, *a, **kw):
+            resets.append((time.monotonic(), sid))
+            return orig_reset(sid, *a, **kw)
+        pub.stream_reset = reset
+        await MsftsTrackSubscriber(
+            rx, _NS, "a", on_frame=lambda *a: live.append(a)).subscribe()
+        await _until(lambda: len(live) >= 2 * _PER_GROUP, 10, lambda: live)
+        got = []
+        msg = rx.fetch(_NS, "a", start_group=0, start_object=0, end_group=1,
+                       end_object=0, on_object=lambda *a: got.append(a))
+        rid = msg.request_id
+        await _until(lambda: len(got) >= 3, 5, lambda: got)
+        request_sid = rx._bidi_streams.get(rid)
+        if phase == "written":
+            await _until(lambda: len(writes) > 2 * _PER_GROUP
+                         and rid not in (pub._served_fetch_streams or {}),
+                         5, lambda: len(writes))
+        assert len(sids) == 1, sids
+        sid = next(iter(sids))
+        _signal(rx, rid, signal, request_sid)
+        await _until(lambda: any(s == sid for _, s in resets), 3,
+                     lambda: (signal, phase, resets))
+        at = min(t for t, s in resets if s == sid)
+        await asyncio.sleep(0.3)
+        after = [t for t in writes if t > at]
+        cancel_handler = rid in pub._request_cancel_handlers
+        served = rid in (pub._served_fetch_streams or {})
+
+    assert writes, "no FETCH object written"
+    assert after == [], (signal, phase, len(after))
+    if phase == "serving":
+        assert len(writes) < 2 * _PER_GROUP, len(writes)
+    assert not cancel_handler and not served, (cancel_handler, served)

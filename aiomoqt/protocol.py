@@ -1384,7 +1384,10 @@ class _MOQTSessionMixin:
             if (stream_id in (self._fetch_request_streams or ())
                     and (self._request_stream_ends or {}).get(stream_id, 0)
                     & self._LOCAL_HALF):
-                return  # a finished FETCH: nothing left to cancel
+                # A FETCH all written: only its data in flight is left.
+                self._reset_served_fetch(
+                    request_id, f"STOP_SENDING (stream {stream_id})")
+                return
             self._cancelled_request_streams.add(stream_id)
             self._bidi_streams.pop(request_id, None)
             self._notify_request_cancelled(
@@ -1452,6 +1455,8 @@ class _MOQTSessionMixin:
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
+        if self._served_fetch_streams or self._written_fetch_streams:
+            self._reset_served_fetch(request_id, why)
         cb = self._request_cancel_handlers.pop(request_id, None)
         self._requests.pop(request_id, None)
         self._peer_requests.pop(request_id, None)
@@ -3274,6 +3279,14 @@ class _MOQTSessionMixin:
             transport_log.debug(f"MOQT event: StopSendingReceived: stream {event.stream_id}")
             # RFC 9000: STOP_SENDING from peer → reciprocal RESET_STREAM.
             self.stream_reset(event.stream_id, event.error_code)
+            fetch_rid = (self._forget_served_fetch(event.stream_id)
+                         if self._served_fetch_streams else None)
+            entry = (None if fetch_rid is None
+                     else self._requests.get(fetch_rid))
+            if entry is not None and entry.role == "fetch":
+                # A FETCH's, not a fill's: the request ends with its data.
+                self._notify_request_cancelled(
+                    fetch_rid, f"STOP_SENDING (stream {event.stream_id})")
             # A request stream keeps its read chain: the peer may still send.
             bound = event.stream_id in self._bidi_stream_requests
             self._on_request_stream_terminated(
@@ -3827,6 +3840,7 @@ class _MOQTSessionMixin:
                           if self._served_fetch_streams else None)
             self._tx_op(stream_id, 'send', 'fin', data)
             if request_id is not None:
+                self._note_written_fetch(request_id, stream_id)
                 self._end_fetch_request(request_id)
             return
         try:
@@ -4116,6 +4130,11 @@ class _MOQTSessionMixin:
     # Send streams the peer stopped; the next write raises MOQTStreamStopped.
     _stopped_streams: Set[int] = frozenset()
 
+    # Served fetch streams all written and FINed, which the transport
+    # may still be sending: request id -> stream id, the newest kept.
+    _written_fetch_streams: Optional["OrderedDict[int, int]"] = None
+    WRITTEN_FETCH_STREAMS_KEPT = 64
+
     def _forget_served_fetch(self, stream_id: int) -> Optional[int]:
         """Unregister a served fetch stream; its request id, or None."""
         for rid, sid in self._served_fetch_streams.items():
@@ -4123,6 +4142,28 @@ class _MOQTSessionMixin:
                 del self._served_fetch_streams[rid]
                 return rid
         return None
+
+    def _note_written_fetch(self, request_id: int, stream_id: int) -> None:
+        written = self._written_fetch_streams
+        if written is None:
+            written = self._written_fetch_streams = OrderedDict()
+        written[request_id] = stream_id
+        while len(written) > self.WRITTEN_FETCH_STREAMS_KEPT:
+            written.popitem(last=False)
+
+    def _reset_served_fetch(self, request_id: int, why: str) -> None:
+        """A FETCH we serve is cancelled: reset its data stream, still
+        being written or written but not yet delivered, so nothing more
+        of it is sent. Its producer stops at its next object."""
+        sid = (self._served_fetch_streams or {}).pop(request_id, None)
+        if sid is None:
+            sid = (self._written_fetch_streams or {}).pop(request_id, None)
+            released = getattr(self._quic, 'stream_released', None)
+            if sid is None or (released is not None and released(sid)):
+                return
+        self.stream_reset(sid, StreamResetCode.CANCELLED)
+        fetch_log.debug(f"MOQT stream({sid}): reset on {why} for "
+                        f"request_id={request_id}")
 
     # Request streams a FETCH opened, either direction.
     _fetch_request_streams: Optional[Set[int]] = None
@@ -6182,6 +6223,8 @@ class _MOQTSessionMixin:
                         publisher_priority=(prior.publisher_priority
                                             if prior else -1))
         except asyncio.CancelledError:
+            if self._served_fetch_streams.get(request_id) == stream_id:
+                del self._served_fetch_streams[request_id]
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
@@ -7244,12 +7287,6 @@ class _MOQTSessionMixin:
         """d16 FETCH_CANCEL for a fetch we serve: reset its stream
         and tell the request's owner."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        stream_id = (self._served_fetch_streams or {}).pop(msg.request_id,
-                                                           None)
-        if stream_id is not None:
-            self.stream_reset(stream_id, StreamResetCode.CANCELLED)
-            fetch_log.debug(f"MOQT stream({stream_id}): reset on FETCH_CANCEL "
-                            f"for request_id={msg.request_id}")
         self._notify_request_cancelled(msg.request_id, "FETCH_CANCEL")
 
     async def _handle_fetch_ok(self, msg: FetchOk) -> None:
