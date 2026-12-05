@@ -396,8 +396,9 @@ async def _await_upstream(timeout: float = None) -> bool:
     return True
 
 
-async def _dial_upstream(url: str, draft) -> None:
-    """Hold a session open to an upstream origin for the process's life."""
+async def _dial_upstream(url: str, draft, auth=None) -> None:
+    """Hold a session open to an upstream origin for the process's life,
+    presenting `auth` in SETUP."""
     _upstream_urls.append(url)
     _watch_silence()
     ep = parse_relay_url(url)
@@ -406,7 +407,7 @@ async def _dial_upstream(url: str, draft) -> None:
                         use_quic=ep.use_quic, verify_tls=False,
                         supported_drafts=draft,
                         keep_alive_interval=UPSTREAM_KEEPALIVE_S,
-                        idle_timeout=UPSTREAM_IDLE_S)
+                        idle_timeout=UPSTREAM_IDLE_S, auth=auth)
     while True:
         try:
             async with client.connect() as session:
@@ -6523,7 +6524,8 @@ def transport_settings(args) -> dict:
             "stream_ring_cap": args.stream_ring_cap,
             "tx_max_inflight_bytes": args.max_inflight_bytes,
             "idle_timeout": args.idle_timeout,
-            "auth": auth_from_args(args)}
+            "auth": auth_from_args(args, listen=True,
+                                   dials=bool(args.upstream))}
 
 
 def parse_args(argv=None):
@@ -9367,8 +9369,10 @@ async def main():
 
     # Dial origins after the listeners are up: an origin may itself be
     # waiting on us, and a failed dial retries rather than aborting.
-    _background.update(asyncio.create_task(_dial_upstream(url, args.draft))
-                       for url in args.upstream)
+    upstream_auth = auth_from_args(args) if args.auth_token_file else None
+    _background.update(
+        asyncio.create_task(_dial_upstream(url, args.draft, upstream_auth))
+        for url in args.upstream)
     for url in args.upstream:
         print(f"  upstream origin: {url}")
 
