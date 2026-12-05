@@ -51,9 +51,10 @@ msf-01 for players that read only that. Subscribers read both.
   properties. The decoder config rides the catalog `initDataList` and each group's first object.
 - **cmaf** (draft-ietf-moq-cmsf): each object is one CMAF chunk, a moof+mdat holding one sample.
   Groups start at key frames. The CMAF header (ftyp+moov) rides the catalog `initDataList`.
-- **locmaf** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3): the same chunks with the moof
-  sent as a compact header, a delta of the previous one in the group. Receivers rebuild the
-  CMAF chunk byte for byte.
+- **locmaf** (draft-einarsson-moq-locmaf-02, version 0.4, `packagingMetadata: "version=0.4"`):
+  the same chunks with the moof sent as a compact header, a delta of the previous one in the
+  group. Receivers rebuild the CMAF chunk byte for byte. `--locmaf-version 0.3` publishes
+  locmaf-01 (`locmafVersion: "0.3"`); subscribers read both.
 - **mpeg2ts** (draft-gregoire-moq-msfts-02, MSFTS), `--ts ... --msfts`: the TS packets
   themselves, unmodified, as one track named from the PAT (`program-<number>`, or `mux` for a
   multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent once full

@@ -463,7 +463,7 @@ class MediaPublisher:
 class MediaSubscriber:
     """Consumes an MSF broadcast: reads the catalog track, then
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
-    LOCMAF track only with a supported locmafVersion and an init, an
+    LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
     and Object order, see MsftsTrackSubscriber).
 
@@ -646,11 +646,11 @@ class MediaSubscriber:
 
     def _locmaf_init(self, entry) -> Optional[bytes]:
         """The CMAF header of a LOCMAF track this subscriber can decode,
-        else None: a track of an unsupported locmafVersion must not be
-        subscribed."""
-        if entry.locmafVersion not in SUPPORTED_LOCMAF_VERSIONS:
+        else None: a track of an unsupported or absent version must not
+        be subscribed (locmaf-02 §5)."""
+        if entry.locmaf_version not in SUPPORTED_LOCMAF_VERSIONS:
             logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
-                           f"(locmafVersion={entry.locmafVersion!r})")
+                           f"(LOCMAF version {entry.locmaf_version!r})")
             return None
         try:
             init = self.catalog.resolve_init(entry)
@@ -715,7 +715,9 @@ class MediaSubscriber:
                 repair_s=self.repair_s)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
-                                        init=init, **callbacks)
+                                        init=init,
+                                        version=entry.locmaf_version,
+                                        **callbacks)
         else:
             sub = LocTrackSubscriber(self.session, namespace, name,
                                      **callbacks)

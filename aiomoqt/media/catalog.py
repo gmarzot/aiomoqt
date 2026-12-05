@@ -214,6 +214,7 @@ class CatalogTrack:
     accessibility: Optional[Any] = None
     accessibleWindowTime: Optional[int] = None
     keyframeSpacing: Optional[int] = None
+    # LOCMAF 0.3 (locmaf-01); 0.4 uses packagingMetadata "version=".
     locmafVersion: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -239,6 +240,23 @@ class CatalogTrack:
     def stream_mapping(self) -> str:
         """A loc track's streamMapping (§4.1.1): group unless stated."""
         return self.params.get("streamMapping", STREAM_MAPPING_GROUP)
+
+    @property
+    def locmaf_version(self) -> Optional[str]:
+        """A locmaf track's LOCMAF version: packagingMetadata "version"
+        (locmaf-02 §5), else locmafVersion (locmaf-01)."""
+        v = self.params.get("version")
+        return v if v is not None else self.locmafVersion
+
+    def set_locmaf_version(self, version: str) -> None:
+        """Signal `version` as its draft does: 0.3 in locmafVersion,
+        later ones in packagingMetadata."""
+        if version == "0.3":
+            self.set_param("version", None)
+            self.locmafVersion = version
+        else:
+            self.locmafVersion = None
+            self.set_param("version", version)
 
     def to_dict(self, version: Optional[str] = None) -> Dict[str, Any]:
         """JSON object; `version` is the catalog's MSF version."""
@@ -517,9 +535,14 @@ class Catalog:
                 issues.append(f"{tag}: malformed packagingMetadata "
                               f"{t.packagingMetadata!r}")
             if t.packaging == PACKAGING_LOCMAF:
-                if not isinstance(t.locmafVersion, str):
-                    issues.append(f"{tag}: locmaf track requires a string "
-                                  f"locmafVersion")
+                if t.locmafVersion is not None \
+                        and not isinstance(t.locmafVersion, str):
+                    issues.append(f"{tag}: locmafVersion must be a string")
+                if t.locmaf_version is None:
+                    issues.append(f"{tag}: locmaf track requires a version "
+                                  f"(packagingMetadata or locmafVersion)")
+                if "version" in t.params and t.initRef is None:
+                    issues.append(f"{tag}: locmaf track requires initRef")
             elif t.locmafVersion is not None:
                 issues.append(f"{tag}: locmafVersion on a "
                               f"{t.packaging!r} track")

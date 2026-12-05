@@ -53,7 +53,8 @@ the subscription missed, `URL URL --ha merge|failover` takes it, or the LOC/CMAF
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
-that publish one emits msf-01. Both are read.
+that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
+`pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
 
 Most tools share one flag grid from `aiomoqt.utils.cli` (listed in its module docstring):
 `-N` namespace, `-T` trackname, `-s` object size, `-g` group size, `-P` streams, `-r` rate,

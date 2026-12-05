@@ -1,6 +1,6 @@
 """LOCMAF end to end: pub_media --packaging locmaf through the interop
 relay into sub_media, over raw QUIC and WebTransport, both tracks on one
-session. Optional peer runs against a local moqlivemock build (set
+session, under MSF-02 with LOCMAF 0.4 and MSF-01 with LOCMAF 0.3. Optional peer runs against a local moqlivemock build (set
 MOQLIVEMOCK_DIR to its checkout, with bin/mlmpub and bin/mlmsub) skip
 without it."""
 import asyncio
@@ -99,12 +99,19 @@ def _argv(monkeypatch, tool, *argv):
     return (pub_media if tool == 'pub_media' else sub_media).parse_args()
 
 
+_VERSIONS = [('draft-02', '0.4'), ('draft-01', '0.3')]
+
+
+@pytest.mark.parametrize('msf,locmaf', _VERSIONS,
+                         ids=[f'{m}-{v}' for m, v in _VERSIONS])
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
-                                                capsys, use_quic):
+                                                capsys, use_quic, msf,
+                                                locmaf):
     av = pytest.importorskip('av')
     ns = 'locmaf/e2e'
-    port = _BASE_PORT + (0 if use_quic else 1)
+    port = (_BASE_PORT + (0 if use_quic else 1)
+            + (2 if msf == 'draft-01' else 0))
     url = f"{'moqt' if use_quic else 'https'}://localhost:{port}/"
     published = []
 
@@ -121,10 +128,11 @@ async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
     pub_args = _argv(monkeypatch, 'pub_media', url, '-N', ns, '--mp4', clip,
                      '--packaging', 'locmaf', '--pub-ns', '-k', '--draft',
                      '18', '-t', str(_SECONDS), '--stats', '0',
-                     '--catalog-interval', '0.5')
+                     '--catalog-interval', '0.5', '--msf-version', msf,
+                     '--locmaf-version', locmaf)
     sub_args = _argv(monkeypatch, 'sub_media', url, '-N', ns, '--packaging',
                      'locmaf', '--out', str(tmp_path), '-k', '--draft', '18',
-                     '-t', '2')
+                     '-t', '2', '--show-catalog')
     pub = asyncio.create_task(pub_media.run(pub_args))
     try:
         for _ in range(200):
@@ -141,18 +149,24 @@ async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
         relay._announced.clear()
         relay._tracks.clear()
 
-    summary = _summary(capsys.readouterr().err)
+    err = capsys.readouterr().err
+    summary = _summary(err)
+    assert f'"version": "{msf}"' in err
+    signal = ('"packagingMetadata": "version=0.4"' if locmaf == '0.4'
+              else '"locmafVersion": "0.3"')
+    assert err.count(signal) >= 2, err
     assert set(summary) == {'video', 'audio'}
     for name, (frames, rejected) in summary.items():
         assert frames > 0 and rejected == 0, (name, frames, rejected)
     assert {t.trackname for t in published} == {'video', 'audio'}
     assert all(t.raw_fallbacks == 0 for t in published)
+    assert {t.encoder.ctx.version for t in published} == {locmaf}
 
     source = _source_samples(clip)
     for name in ('video', 'audio'):
         data = (tmp_path / f'{name}.mp4').read_bytes()
         init, chunks = _chunks(data)
-        ctx = TrackContext.from_init(init)
+        ctx = TrackContext.from_init(init, locmaf)
         assert len(chunks) == summary[name][0]
         for chunk in chunks:
             eff = parse_chunk(chunk, ctx)
