@@ -2154,3 +2154,25 @@ def test_unknown_datagram_object_status_is_a_protocol_violation():
     with pytest.raises(MOQTProtocolViolation, match="unknown object status"):
         ObjectDatagram.deserialize(Buffer(data=raw), len(raw), 0x20,
                                    prof=profile_for(16))
+
+
+# -- the `.session` metrics SUBSCRIBE (d22 §6.5, d18 §3.2.2) -----------
+
+from aiomoqt.session_metrics import METRICS_NAME  # noqa: E402
+
+
+@pytest.mark.parametrize("draft", [18, 20, 22])
+def test_session_metrics_subscribe_bytes(draft):
+    session_ns = (bytes.fromhex("2e73657373696f6e"),)   # ".session", §6.5
+    body = _subscribe_body(draft, ns=session_ns, name=b"metrics")
+    got = _decode_subscribe(draft, body)
+    assert (tuple(got.track_namespace), got.track_name) == METRICS_NAME
+    raw = bytes(Subscribe(request_id=1, track_namespace=METRICS_NAME[0],
+                          track_name=METRICS_NAME[1])
+                .serialize(prof=profile_for(draft)).data)
+    assert raw[_subscribe_body_off(raw):].startswith(body[:-1])
+    # An empty name is well-formed; the session refuses it (DOES_NOT_EXIST).
+    empty = _subscribe_body(draft, ns=session_ns, name=b"")
+    assert _decode_subscribe(draft, empty).track_name == b""
+    with pytest.raises(MOQTProtocolViolation, match="overruns"):
+        _decode_subscribe(draft, body[:-4])
