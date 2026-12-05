@@ -2074,8 +2074,13 @@ class _MOQTSessionMixin:
                     e.reason_phrase, stream_id)
                 return
             except MOQTProtocolViolation as e:
-                logger.error(f"MOQT stream({stream_id}): {e.reason_phrase}"
-                             f"{getattr(e, 'log_detail', '')}")
+                # The chain starts at the failing message: earlier ones
+                # were committed.
+                head = chain.data_slice(0, min(64, chain.capacity)).hex()
+                logger.warning(
+                    f"MOQT stream({stream_id}): {e.reason_phrase}; "
+                    f"stream offset {state.bytes_total}, bytes {head}"
+                    f"{getattr(e, 'log_detail', '')}")
                 self._close_session(SessionCloseCode.PROTOCOL_VIOLATION,
                                     e.reason_phrase)
                 return
