@@ -1,27 +1,36 @@
-"""MoQT draft-18 framing inside moq-fabric data, as moqx writes it.
+"""MoQT framing inside moq-fabric data, in the draft the track's
+announcement names (ANNOUNCE_INFO encoding): 16, 18 or 22; 23 is framed
+as 22.
 
-A NEW_STREAM's inner bytes are one d18 subgroup stream: header type 0x51
-(subgroup 0) or 0x55, FIRST_OBJECT set, track alias = the track's
-fullname hash, the priority byte present and every object carrying an
-extension block, empty or not. A fabric datagram carries one d18 object
-datagram. Encoding and decoding use aiomoqt's d18 codecs.
+A NEW_STREAM's inner bytes are one subgroup stream: subgroup header
+(subgroup 0 or explicit, FIRST_OBJECT set where the draft has it), track
+alias = the track's fullname hash (cut to 62 bits at d16), the priority
+byte present and every object carrying an extension block, empty or not. A fabric datagram
+carries one object datagram. Encoding and decoding use aiomoqt's codecs
+for the draft's profile.
 """
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from aiopquic.streamchain import StreamChain
 
-from aiomoqt.context import profile_for
+from aiomoqt.context import DraftProfile, profile_for
 from aiomoqt.messages import (MOQTMalformedKVP, MOQTUnderflow, ObjectStatus,
                               SUBGROUP_ID_EXPLICIT, SUBGROUP_ID_FIRST_OBJ,
                               SUBGROUP_ID_ZERO)
 from aiomoqt.messages.data import (MOQTObjectTooLarge, ObjectDatagram,
                                    ObjectHeader, SubgroupHeader)
-from aiomoqt.moq_fabric.wire import DATAGRAM_HEADER_LEN, WireError
+from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DEFAULT_ENCODING,
+                                     ENCODINGS, WireError)
 from aiomoqt.types import MOQTProtocolViolation
 from aiomoqt.utils.buffer import Buffer, BufferReadError
 
+P16 = profile_for(16)
 P18 = profile_for(18)
-# moqx drops larger objects.
+P22 = profile_for(22)
+_PROFILES = {16: P16, 18: P18, 22: P22, 23: P22}
+# Largest track alias an RFC 9000 varint carries.
+_VARINT_MAX = (1 << 62) - 1
+# Largest object payload written or accepted.
 MAX_OBJECT = 1 << 20
 # A fabric datagram frame (header + inner) stays within aiopquic's
 # 1200-byte datagram payload cap; moq-fabric peers accept 1280.
@@ -31,6 +40,30 @@ DEFAULT_PRIORITY = 128
 
 # Even types carry an int, odd types bytes.
 Extensions = Optional[Dict[int, Any]]
+
+
+def encoding_profile(encoding: int) -> DraftProfile:
+    """The codec profile objects of an ANNOUNCE_INFO encoding use."""
+    try:
+        return _PROFILES[encoding]
+    except KeyError:
+        raise WireError(f"encoding {encoding} is not a known MoQT draft"
+                        ) from None
+
+
+def draft_encoding(draft: int) -> int:
+    """The encoding to announce for a publisher on MoQT `draft`: the
+    newest encoding not after it (d20 objects are framed as d18)."""
+    fit = [e for e in ENCODINGS if e <= int(draft)]
+    if not fit:
+        raise ValueError(f"no moq-fabric encoding for MoQT draft-{draft}")
+    return fit[-1]
+
+
+def inner_alias(fullname_hash: int, prof: DraftProfile) -> int:
+    """The inner track alias: the fullname hash, cut to 62 bits where the
+    draft's varints are RFC 9000."""
+    return fullname_hash if prof.vi64 else fullname_hash & _VARINT_MAX
 
 
 class StreamObject(NamedTuple):
@@ -55,8 +88,8 @@ class DatagramObject(NamedTuple):
     end_of_group: bool
 
 
-def is_subgroup_type(stream_type: int) -> bool:
-    return ((stream_type & ~P18.subgroup_type_mask) == 0x10
+def is_subgroup_type(stream_type: int, prof: DraftProfile = P18) -> bool:
+    return ((stream_type & ~prof.subgroup_type_mask) == 0x10
             and (stream_type >> 1) & 0x03 != 3)
 
 
@@ -67,16 +100,18 @@ class SubgroupWriter:
     since every stream of it starts at the subgroup's first object."""
 
     def __init__(self, fullname_hash: int, group_id: int, subgroup_id: int,
-                 priority: int = DEFAULT_PRIORITY):
+                 priority: int = DEFAULT_PRIORITY,
+                 encoding: int = DEFAULT_ENCODING):
+        prof = encoding_profile(encoding)
         self.group_id = group_id
         self.subgroup_id = subgroup_id
         self._h = SubgroupHeader(
-            track_alias=fullname_hash, group_id=group_id,
+            track_alias=inner_alias(fullname_hash, prof), group_id=group_id,
             subgroup_id=subgroup_id, publisher_priority=priority,
             extensions_present=True,
             subgroup_id_mode=(SUBGROUP_ID_ZERO if subgroup_id == 0
                               else SUBGROUP_ID_EXPLICIT),
-            first_object=True, prof=P18)
+            first_object=True, prof=prof)
         self.header = bytes(self._h.serialize().data)
         self.last_object_id: Optional[int] = None
 
@@ -107,12 +142,14 @@ def encode_datagram(fullname_hash: int, group_id: int, object_id: int,
                     payload: bytes = b"", extensions: Extensions = None,
                     priority: int = DEFAULT_PRIORITY,
                     end_of_group: bool = False,
-                    status: ObjectStatus = ObjectStatus.NORMAL) -> bytes:
+                    status: ObjectStatus = ObjectStatus.NORMAL,
+                    encoding: int = DEFAULT_ENCODING) -> bytes:
+    prof = encoding_profile(encoding)
     data = bytes(ObjectDatagram(
-        track_alias=fullname_hash, group_id=group_id, object_id=object_id,
-        publisher_priority=priority, extensions=extensions,
-        payload=payload, end_of_group=end_of_group,
-        status=status).serialize(prof=P18).data)
+        track_alias=inner_alias(fullname_hash, prof), group_id=group_id,
+        object_id=object_id, publisher_priority=priority,
+        extensions=extensions, payload=payload, end_of_group=end_of_group,
+        status=status).serialize(prof=prof).data)
     if len(data) > DATAGRAM_MAX_INNER:
         raise WireError(f"datagram of {len(data)} bytes over "
                         f"{DATAGRAM_MAX_INNER}")
@@ -122,18 +159,20 @@ def encode_datagram(fullname_hash: int, group_id: int, object_id: int,
 # -- decode ----------------------------------------------------------
 
 class SubgroupReader:
-    """Decodes one inner subgroup stream from its chunks.
+    """Decodes one inner subgroup stream from its chunks, in `encoding`.
 
-    Tolerates what moqx sends: an extension block on every object,
-    FIRST_OBJECT set on a stream that starts mid-subgroup, statuses 0, 3
-    and 4. Raises WireError on a non-subgroup stream type (a FETCH header,
-    say), an object over max_object, or a malformed object.
+    Tolerates an extension block on every object, FIRST_OBJECT set on a
+    stream that starts mid-subgroup, statuses 0, 3 and 4. Raises
+    WireError on a non-subgroup stream type (a FETCH header, say), an
+    object over max_object, or a malformed object.
     """
 
-    def __init__(self, max_object: int = MAX_OBJECT):
+    def __init__(self, max_object: int = MAX_OBJECT,
+                 encoding: int = DEFAULT_ENCODING):
         self.max_object = max_object
+        self.prof = encoding_profile(encoding)
         self.header: Optional[SubgroupHeader] = None
-        self._chain = StreamChain(vi64=True)
+        self._chain = StreamChain(vi64=self.prof.vi64)
         self._need = 1
 
     @property
@@ -172,17 +211,19 @@ class SubgroupReader:
         return out
 
     def _read_header(self, chain) -> None:
-        stream_type = chain.pull_uint_vi64()
-        if not is_subgroup_type(stream_type):
+        prof = self.prof
+        stream_type = chain.pull_vint()
+        if not is_subgroup_type(stream_type, prof):
             raise WireError(f"inner stream type 0x{stream_type:x} is not "
-                            f"a d18 subgroup")
+                            f"a d{int(prof.draft)} subgroup")
         self.header = SubgroupHeader.deserialize(chain, stream_type,
-                                                 prof=P18)
+                                                 prof=prof)
 
     def _read_object(self, chain, h: SubgroupHeader) -> StreamObject:
         obj = ObjectHeader(object_id=0)
         obj.deserialize_into(chain, chain.capacity, h.extensions_present,
-                             h._last_object_id, True, self.max_object)
+                             h._last_object_id, self.prof.vi64,
+                             self.max_object)
         h._last_object_id = obj.object_id
         if h.subgroup_id_mode == SUBGROUP_ID_FIRST_OBJ and h.subgroup_id is None:
             h.subgroup_id = obj.object_id
@@ -200,14 +241,16 @@ class SubgroupReader:
             raise WireError("stream ended before its subgroup header")
 
 
-def decode_datagram(data) -> DatagramObject:
+def decode_datagram(data, encoding: int = DEFAULT_ENCODING
+                    ) -> DatagramObject:
+    prof = encoding_profile(encoding)
     raw = bytes(data)
-    buf = Buffer(data=raw, vi64=True)
+    buf = Buffer(data=raw, vi64=prof.vi64)
     try:
-        dtype = buf.pull_uint_vi64()
+        dtype = buf.pull_vint()
         if dtype > 0x2F or 0x10 <= dtype < 0x20:
             raise WireError(f"inner datagram type 0x{dtype:x}")
-        d = ObjectDatagram.deserialize(buf, len(raw), dtype, prof=P18)
+        d = ObjectDatagram.deserialize(buf, len(raw), dtype, prof=prof)
     except (BufferReadError, MOQTMalformedKVP, MOQTProtocolViolation,
             ValueError) as e:
         if isinstance(e, WireError):
