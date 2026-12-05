@@ -329,7 +329,7 @@ async def _failover(case, draft, how, idle, use_quic, tmp_path, origins=2,
                 window = relay.UPSTREAM_IDLE_S + 3.0
             await asyncio.sleep(window)
             t_end = loop.time()
-            res = {"case": f"d{draft}-{how}-idle{idle}-"
+            res = {"case": f"d{draft}-{how}-idle{idle or 30:g}-"
                            f"{'quic' if use_quic else 'wt'}"
                            f"{'-1origin' if origins == 1 else ''}",
                    "victim": "AB"[victim], "victim_port": ports[victim],
@@ -495,6 +495,27 @@ async def test_returning_origin_is_rearmed_as_a_paused_standby(
     for name in _NAMES:
         sb = res["standbys_revived"][name]
         assert len(sb) == 1 and sb[0][1] == 0, res["standbys_revived"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,draft,use_quic", [
+    pytest.param(18, 18, True, id="d18-quic"),
+    pytest.param(19, 22, False, id="d22-wt")])
+async def test_objects_held_through_a_slow_gap_fetch_all_arrive(
+        case, draft, use_quic, tmp_path, monkeypatch):
+    """The gap FETCH outlasts several object periods: each live object
+    held meanwhile is forwarded."""
+    fetch = relay._fetch_one
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(3 * _STEP)
+        return await fetch(*args, **kwargs)
+
+    monkeypatch.setattr(relay, "_fetch_one", slow)
+    res = await _failover(case, draft, "sigkill", _IDLE_S, use_quic, tmp_path)
+    _assert_clean(res)
+    assert sum("gap repair" in m and "fetched" in m
+               for m in res["edge_log"]) == len(_NAMES), res["edge_log"]
 
 
 @pytest.mark.parametrize("first,want", [

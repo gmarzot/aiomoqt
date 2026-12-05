@@ -2560,7 +2560,11 @@ class _RelayedTrack:
         if rep is None or rep.feed is not feed:
             self.on_object(msg, size, ts, group_id, subgroup_id, feed=feed)
             return
-        rep.held.append((False, msg, size, ts, group_id, subgroup_id))
+        # The parser reuses msg for the stream's next object.
+        held = copy.copy(msg)
+        if isinstance(held.payload, memoryview):
+            held.payload = bytes(held.payload)
+        rep.held.append((False, held, size, ts, group_id, subgroup_id))
         if rep.first is None:
             gid = getattr(msg, "group_id", None)
             self._repair_first(rep, (group_id if gid is None else gid,
