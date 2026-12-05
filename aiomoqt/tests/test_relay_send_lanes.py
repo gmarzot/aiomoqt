@@ -290,7 +290,7 @@ async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
     # No deadline: the lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
     monkeypatch.setattr(relay, "_lag_limit", 0)
-    track = relay._RelayedTrack(("ns", "t"))
+    track = relay._RelayedTrack(((b"ns",), b"t"))
     fast, slow = _Fake(), _Fake(blocked=True)
     track.add_downstream(fast, 1, 1)
     d_slow = track.add_downstream(slow, 2, 2)
