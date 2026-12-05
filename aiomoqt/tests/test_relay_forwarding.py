@@ -1629,9 +1629,11 @@ async def test_pause_and_resume_reach_every_pushed_feed(draft, use_quic):
 async def test_a_pusher_numbered_far_behind_joins_as_a_standby(
         largest, old, draft, use_quic):
     # A second session PUBLISHing the track numbered far below Largest,
-    # its PUBLISH with or without a Largest, joins as a standby: the track
-    # is kept, and its subscriber gets no PUBLISH_DONE and nothing older
-    # than what was forwarded.
+    # its PUBLISH with or without a Largest, joins as a standby: while the
+    # old publisher sends, the track is kept and its subscriber gets no
+    # PUBLISH_DONE; once the old one is silent past a group's time, its
+    # session still open, the track restarts from the new one. Either way
+    # the subscriber gets nothing older than what was forwarded.
     port = _push_port(10 + (draft == 22) + 2 * (old == "silent")
                       + 4 * (not largest), use_quic)
     _reset_relay_state()
@@ -1654,16 +1656,21 @@ async def test_a_pusher_numbered_far_behind_joins_as_a_standby(
             olds = _mp_tracks()
             pubs.append(await _mp_pusher(port, use_quic, draft, now,
                                          largest=largest))
-            assert await _until(lambda: all(len(t.standby) == 1
-                                            for t in olds))
-            assert await _until(lambda: all(t.merge.copies for t in olds))
+            assert await _until(lambda: all(
+                (len(t.standby) == 1 and t.merge.copies)
+                or (old == "silent" and t.feed is not None)
+                for t in olds))
             seen = {n: rx.groups(n) for n in _MP_TRACKS}
-            await asyncio.sleep(8 * _MP_PERIOD)
             if old == "sending":
+                await asyncio.sleep(3 * relay.MIN_LOSS_SPAN_S)
                 assert await _until(lambda: all(rx.groups(n) >= seen[n] + 4
                                                 for n in _MP_TRACKS))
+                assert not any(rx.done.values()), rx.done
+            else:
+                assert await _until(lambda: all(rx.done.values())), rx.done
+                assert all(t.feed is not None and not t.standby
+                           for t in olds)
             assert _mp_tracks() == olds
-            assert not any(rx.done.values()), rx.done
             for objs in rx.objects.values():
                 assert min(g for g, _sg, _o in objs) > 60 / _MP_PERIOD - 10
             rx.assert_clean()
@@ -1687,7 +1694,8 @@ async def test_a_pusher_numbered_far_behind_a_paused_track_joins_as_a_standby(
     # paused; one numbered far below Largest PUBLISHes it, with or without
     # a Largest. It joins as a standby, the next subscriber's resume
     # reaches both publishers, and nothing older than what was forwarded
-    # reaches that subscriber.
+    # reaches that subscriber; a group's time on, the silent publisher is
+    # passed over and the track restarts.
     port = _push_port(22 + (draft == 22) + 2 * (not largest), use_quic)
     _reset_relay_state()
     relay._pause_after = 0.3
@@ -1715,11 +1723,9 @@ async def test_a_pusher_numbered_far_behind_a_paused_track_joins_as_a_standby(
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
             assert await _until(lambda: all(_forwards(pubs)))
-            assert await _until(lambda: all(t.merge.copies for t in olds))
-            await asyncio.sleep(8 * _MP_PERIOD)
+            assert await _until(lambda: all(rx.done.values())), rx.done
             assert _mp_tracks() == olds
-            assert all(len(t.standby) == 1 for t in olds)
-            assert not any(rx.done.values()), rx.done
+            assert all(t.feed is not None and not t.standby for t in olds)
             assert all(g > 60 / _MP_PERIOD - 10
                        for objs in rx.objects.values()
                        for g, _sg, _o in objs)

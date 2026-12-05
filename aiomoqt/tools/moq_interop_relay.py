@@ -83,7 +83,10 @@ Routing model (cross-session, single relay instance):
     fan the objects out to every downstream subscriber of that track. A
     Location's first copy is forwarded and later ones are dropped; a
     publisher joining partway into a subgroup serves from its next one.
-    When the serving publisher ends, another takes over. With no match, send
+    When the serving publisher ends, another takes over. One sending groups
+    below those the copies are told apart in has restarted the track once
+    the others have ended or sent nothing for a group's time: its
+    subscribers get PUBLISH_DONE and it starts afresh. With no match, send
     REQUEST_ERROR with DOES_NOT_EXIST (0x10) so a conformance suite sees
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
@@ -3256,9 +3259,9 @@ class _RelayedTrack:
         dgram = isinstance(msg, ObjectDatagram)
         if self._end_at is not None and (gid, msg.object_id) > self._end_at:
             return
-        if (gid < self.merge.base and feed is not None and feed is self.feed
-                and self.merge.restarted(feed, gid)):
-            self._restart(gid, msg.object_id)
+        if (gid < self.merge.floor and feed is not None and self.merge.multi
+                and feed in self.merge.feeds):
+            self._restarting(feed, gid, msg.object_id)
         if not (self.merge.take_datagram(feed, gid, msg.object_id) if dgram
                 else self.merge.take(feed, gid, subgroup_id or 0,
                                      msg.object_id)):
@@ -3319,12 +3322,41 @@ class _RelayedTrack:
             self._end_due((gid, subgroup_id or 0), 1)
         self._ensure_drain()
 
+    def _restarting(self, feed, gid, oid) -> None:
+        """`feed` sent (gid, oid) below the merge floor: its publisher
+        restarted the track once it is the only feed left, or once every
+        other has sent nothing for a group's time while it sent."""
+        m = self.merge
+        if len(m.feeds) > 1:
+            gone = m.silent_others(feed, oid == 0, time.monotonic())
+            if gone is None:
+                return
+            self._pass_over(feed, gone, gid)
+        if feed is self.feed and m.restarted(feed, gid):
+            self._restart(gid, oid)
+
+    def _pass_over(self, feed, gone, gid) -> None:
+        """The feeds `gone` sent nothing for a group's time while `feed`
+        restarted the track at group `gid`: they are dropped, and `feed`
+        serves."""
+        logger.info(f"relay: {self.key}: {len(gone)} other publisher(s) "
+                    f"silent past a group's time while one restarted at "
+                    f"group {gid}: passed over")
+        serving = self.feed
+        for f in gone:
+            if f is serving:
+                continue
+            if not self.drop_feed(f):
+                self._uncarry(f)
+        if serving is not feed and feed in self.standby:
+            self.fail_over(self.key)
+
     def _restart(self, gid, oid) -> None:
         """The only publisher left restarted the track at (gid, oid), below
-        what the relay holds: PUBLISH_DONE ends it for its subscribers, and
-        it starts afresh from that publisher, its active status kept."""
+        the merge floor: PUBLISH_DONE ends it for its subscribers, and it
+        starts afresh from that publisher, its active status kept."""
         logger.info(f"relay: {self.key}: publisher restarted at group {gid}, "
-                    f"below group {self.merge.base}; PUBLISH_DONE -> "
+                    f"below group {self.merge.floor}; PUBLISH_DONE -> "
                     f"{len(self.downstream)} subscriber(s), track restarts")
         # Nothing queued is of use to a subscriber being ended.
         while not self.queue.empty():
