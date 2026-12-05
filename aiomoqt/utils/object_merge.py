@@ -40,7 +40,8 @@ class ObjectMerge:
     first object of a subgroup lands past that is ignored for it, and its
     FIN does not end it. A feed added to a carried track (add()) may
     start partway into its first group, so it opens no subgroup of that
-    group past Object 0 while a feed that came before it is still there.
+    group past its start (Object 0, or the Object whose ID is the
+    Subgroup ID) while a feed that came before it is still there.
     With a single feed, take() only records.
 
     Feeds are any hashable values. `ended` holds the (group, subgroup)
@@ -99,9 +100,9 @@ class ObjectMerge:
         elif gid > first:
             del self._joining[feed]
 
-    def _opens(self, feed, oid: int) -> bool:
-        """`feed` may open a subgroup at `oid`."""
-        if oid == 0 or feed not in self._joining:
+    def _opens(self, feed, sgid: int, oid: int) -> bool:
+        """`feed` may open subgroup `sgid` at `oid`."""
+        if oid == 0 or oid == sgid or feed not in self._joining:
             return True
         return all(f in self._joining for f in self.feeds)
 
@@ -131,7 +132,7 @@ class ObjectMerge:
         if gid < self.floor or k in self.ended or k in self.reset:
             pass
         elif st is None or st[0] < 0:
-            if self._opens(feed, oid):
+            if self._opens(feed, sgid, oid):
                 if st is None:
                     self._subgroups[k] = [oid, {feed}, None]
                 else:
