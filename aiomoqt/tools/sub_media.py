@@ -1026,6 +1026,7 @@ class _SessionMetrics:
         self.session = session
         self.peer: Optional[dict] = None
         self._task: Optional[asyncio.Task] = None
+        self._hook = hook
         session.set_metrics_source(hook)
 
     @classmethod
@@ -1057,6 +1058,13 @@ class _SessionMetrics:
     def close(self) -> None:
         if self._task is not None:
             self._task.cancel()
+
+    def rebind(self, session) -> None:
+        """Follow a returning publisher's session."""
+        self.close()
+        self.session, self.peer = session, None
+        session.set_metrics_source(self._hook)
+        self.start()
 
 
 def _finish_analysis(analysis: MediaAnalysis, start_us: int, end_us: int,
@@ -1449,8 +1457,16 @@ async def run(args):
         catalog_tasks.append(asyncio.ensure_future(
             sub.follow_catalog(relay_session)))
 
+    metrics = None
+
+    def _publisher_back(s):
+        _catalog_via(s)
+        if metrics is not None:
+            metrics.rebind(s)
+
     rc = 0
-    opened = (_listen(args, pub_feeds, _catalog_via) if pub_feeds is not None
+    opened = (_listen(args, pub_feeds, _publisher_back)
+              if pub_feeds is not None
               else _dial_relays(args, feeds, _catalog_via)
               if feeds is not None else _dial(args))
 

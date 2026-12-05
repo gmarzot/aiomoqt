@@ -315,9 +315,13 @@ async def _tools(monkeypatch, port, draft, use_quic, pub_argv, sub_argv,
                      "-k", "--draft", str(draft), "-N", ns, "--pub-ns",
                      "--session-metrics", "-t", str(seconds + 10),
                      "--reconnect", *pub_argv)
+    async def _pub():
+        # Its source can end after sub_media closed: exit 69, not a crash.
+        with contextlib.suppress(SystemExit):
+            await pub_media.run(pub_args)
     sub = asyncio.ensure_future(sub_media.run(sub_args))
     await asyncio.sleep(1.0)
-    pub = asyncio.ensure_future(pub_media.run(pub_args))
+    pub = asyncio.ensure_future(_pub())
     try:
         return await asyncio.wait_for(sub, seconds + 20)
     finally:
@@ -350,7 +354,7 @@ async def test_tools_report_both_views(monkeypatch, capsys, tmp_path, draft,
     events = [json.loads(ln[5:]) for ln in capsys.readouterr().out.splitlines()
               if ln.startswith("@mtt ")]
     seen = [e for e in events if e["event"] == "session_metrics"
-            and e["local"]["rtt_us"] > 0 and e["peer"]]
+            and (e["local"] or {}).get("rtt_us", 0) > 0 and e["peer"]]
     assert len(seen) >= 2, events
     assert seen[-1]["peer"]["objects_received"] > 0
     assert seen[-1]["local"]["objects_sent"] > 0
@@ -379,3 +383,37 @@ async def test_ts_report_lines_nest_both_views(monkeypatch, tmp_path):
     assert last["local"]["rtt_us"] > 0
     assert last["local"]["objects_received"] > 0
     assert last["peer"]["objects_sent"] > 0
+
+
+async def test_sub_media_metrics_follow_a_returning_publisher():
+    from aiomoqt.tools.sub_media import _SessionMetrics
+
+    class _Stub:
+        def __init__(self):
+            self.source = None
+            self.followed = asyncio.Event()
+
+        def set_metrics_source(self, fn):
+            self.source = fn
+
+        async def subscribe_peer_metrics(self, on_snapshot):
+            on_snapshot({"t_ms": 1})
+            self.followed.set()
+            await asyncio.Event().wait()
+
+        def metrics_snapshot(self):
+            return {"t_ms": 2}
+
+    def hook():
+        return {}
+    first, back = _Stub(), _Stub()
+    metrics = _SessionMetrics(first, hook)
+    metrics.start()
+    await asyncio.wait_for(first.followed.wait(), 2)
+    old = metrics._task
+    metrics.rebind(back)
+    await asyncio.wait_for(back.followed.wait(), 2)
+    assert metrics.session is back and back.source is hook
+    assert old.cancelling() or old.cancelled()
+    assert metrics.nested() == {"local": {"t_ms": 2}, "peer": {"t_ms": 1}}
+    metrics.close()
