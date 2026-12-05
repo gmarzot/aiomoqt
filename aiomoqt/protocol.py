@@ -3281,9 +3281,8 @@ class _MOQTSessionMixin:
             self.stream_reset(event.stream_id, event.error_code)
             fetch_rid = (self._forget_served_fetch(event.stream_id)
                          if self._served_fetch_streams else None)
-            entry = (None if fetch_rid is None
-                     else self._requests.get(fetch_rid))
-            if entry is not None and entry.role == "fetch":
+            if (fetch_rid is not None and getattr(
+                    self._requests.get(fetch_rid), 'role', None) == "fetch"):
                 # A FETCH's, not a fill's: the request ends with its data.
                 self._notify_request_cancelled(
                     fetch_rid, f"STOP_SENDING (stream {event.stream_id})")
@@ -4158,7 +4157,8 @@ class _MOQTSessionMixin:
         sid = (self._served_fetch_streams or {}).pop(request_id, None)
         if sid is None:
             sid = (self._written_fetch_streams or {}).pop(request_id, None)
-            released = getattr(self._quic, 'stream_released', None)
+            released = getattr(getattr(self, '_quic', None),
+                               'stream_released', None)
             if sid is None or (released is not None and released(sid)):
                 return
         self.stream_reset(sid, StreamResetCode.CANCELLED)
