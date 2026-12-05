@@ -32,7 +32,7 @@ from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
                                  ObjectMerge)
 from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
-    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, is_msf01,
 )
 from .loc import LocTrackPublisher, LocTrackSubscriber
 from .locmaf import (
@@ -478,7 +478,7 @@ class MediaPublisher:
 class MediaSubscriber:
     """Consumes an MSF broadcast: reads the catalog track, then
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
-    LOCMAF track only with a supported locmafVersion and an init, an
+    LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
     and Object order, see MsftsTrackSubscriber).
 
@@ -526,6 +526,7 @@ class MediaSubscriber:
         # Location of the last catalog object applied; the joining FETCH
         # and the subscription can deliver the same or older ones late.
         self._catalog_at: Optional[tuple] = None
+        self._delta_warned = False
         self.tracks: Dict[str, LocTrackSubscriber] = {}
         self._have_catalog = asyncio.Event()
 
@@ -634,6 +635,7 @@ class MediaSubscriber:
                 logger.warning("MediaSubscriber: delta before any "
                                "independent catalog — dropped")
                 return
+            self._check_delta(update, self.catalog.version)
             self.catalog.apply(update)
         elif update.isComplete and not update.tracks and self.catalog:
             # The broadcast ended (msf-01 §11.3); its tracks stay known
@@ -646,13 +648,27 @@ class MediaSubscriber:
             self.on_catalog(self.catalog)
         self._have_catalog.set()
 
+    def _check_delta(self, update: Catalog, version: Optional[str]) -> None:
+        """msf-02 §5.3: a delta carries generatedAt and no other root
+        field. No receiver rule: tolerated, warned once."""
+        if self._delta_warned or is_msf01(version):
+            return
+        issues = update.delta_extras()
+        if update.generatedAt is None:
+            issues.append("no generatedAt")
+        if issues:
+            self._delta_warned = True
+            logger.warning(f"MediaSubscriber: {self.namespace} catalog "
+                           f"delta deviates from msf-02 §5.3: "
+                           f"{', '.join(issues)}")
+
     def _locmaf_init(self, entry) -> Optional[bytes]:
         """The CMAF header of a LOCMAF track this subscriber can decode,
-        else None: a track of an unsupported locmafVersion must not be
-        subscribed."""
-        if entry.locmafVersion not in SUPPORTED_LOCMAF_VERSIONS:
+        else None: a track of an unsupported or absent version must not
+        be subscribed (locmaf-02 §5)."""
+        if entry.locmaf_version not in SUPPORTED_LOCMAF_VERSIONS:
             logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
-                           f"(locmafVersion={entry.locmafVersion!r})")
+                           f"(LOCMAF version {entry.locmaf_version!r})")
             return None
         try:
             init = self.catalog.resolve_init(entry)
@@ -717,7 +733,9 @@ class MediaSubscriber:
                 repair_s=self.repair_s)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
-                                        init=init, **callbacks)
+                                        init=init,
+                                        version=entry.locmaf_version,
+                                        **callbacks)
         else:
             sub = LocTrackSubscriber(self.session, namespace, name,
                                      **callbacks)

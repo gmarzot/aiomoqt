@@ -240,7 +240,7 @@ aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-s
 
 ## Media
 
-`aiomoqt.media` implements MSF catalogs with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
+`aiomoqt.media` implements MSF catalogs (draft-ietf-moq-msf-02 by default, msf-01 with `--msf-version draft-01`; both are read) with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf-02, version 0.4; 0.3 with `--locmaf-version 0.3`: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
 
 The [media guide](aiomoqt/media/README.md) covers every source, packaging, timing and delivery option, with recipes.
 
@@ -314,7 +314,7 @@ sub = MediaSubscriber(session, 'demo/live', on_frame=handle, on_catalog=handle_c
 catalog = await sub.start()
 ```
 
-`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-01 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
+`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-02 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
 
 End-to-end pipeline walkthroughs — file to browser, live OBS ingest, CMAF, cross-implementation consumers — are in [docs/demo-runbook.md](docs/demo-runbook.md). Load generation, ramps to a relay ceiling and host tuning for accurate runs are in [docs/bench-runbook.md](docs/bench-runbook.md).
 

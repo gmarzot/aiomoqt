@@ -1,5 +1,6 @@
 # port of Eyevinn/locmaf v0.1.1 (MIT)
-"""LOCMAF packaging (draft-einarsson-moq-locmaf, locmafVersion 0.3).
+"""LOCMAF packaging (draft-einarsson-moq-locmaf-02, version 0.4; 0.3,
+locmaf-01, too).
 
 A LOCMAF Object carries one CMAF chunk: zero or more genBox elements
 (pre-moof boxes, verbatim), one full or delta header of (field id,
@@ -26,8 +27,10 @@ from .loc import LocTrackPublisher, LocTrackSubscriber
 
 logger = get_logger(__name__)
 
-LOCMAF_VERSION = "0.3"
-SUPPORTED_LOCMAF_VERSIONS = (LOCMAF_VERSION,)
+LOCMAF_VERSION = "0.4"
+LOCMAF_VERSION_03 = "0.3"
+# Versions read and emitted, the default first.
+SUPPORTED_LOCMAF_VERSIONS = (LOCMAF_VERSION, LOCMAF_VERSION_03)
 
 ELEMENT_GEN_BOX = 1
 ELEMENT_FULL_HEADER = 2
@@ -52,6 +55,8 @@ FIELD_CLEAR_BYTES = 13
 FIELD_SAMPLE_COUNT = 14
 FIELD_PROTECTED_BYTES = 15
 FIELD_IV_SIZE = 16
+FIELD_SEQUENCE_NUMBER = 18          # 0.4, full headers only
+FIELD_SEQUENCE_NUMBER_STEP = 20     # 0.4, delta headers only
 FIELD_DELETED = 27                  # delta headers only: ids that left
 
 # Bound on sample and subsample counts, checked before any allocation.
@@ -61,6 +66,9 @@ MAX_SAMPLE_COUNT = 1 << 24
 MAX_TRACKED_GROUPS = 8
 
 _SCALARS = frozenset((2, 4, 6, 8, 10, 12, 14, 16))
+# Carried apart from the reference fields: the mfhd sequence number.
+_SEQ_FIELDS = frozenset((FIELD_SEQUENCE_NUMBER, FIELD_SEQUENCE_NUMBER_STEP))
+_WIRE_SCALARS = _SCALARS | _SEQ_FIELDS
 _LISTS = frozenset((1, 3, 7, 11, 13, 15))
 _KNOWN = _SCALARS | _LISTS | {5, 9, 27}
 _CENC_FIELDS = (9, 11, 13, 15, 16)
@@ -68,6 +76,7 @@ _DELTA_SCALARS = (2, 4, 6, 8, 12, 16)
 
 _U16 = 0xFFFF
 _U32 = 0xFFFFFFFF
+_2_32 = 1 << 32
 _U64 = (1 << 64) - 1
 _I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1
 
@@ -113,6 +122,7 @@ class EffectiveValues:
     protected_bytes: List[int] = field(default_factory=list)
     gen_boxes: List[GenBox] = field(default_factory=list)
     mdat: bytes = b''
+    sequence_number: int = 0
 
     @property
     def sample_count(self) -> int:
@@ -221,7 +231,8 @@ def _check_raw_boxes(data: bytes, error: type) -> None:
 @dataclass(frozen=True)
 class TrackContext:
     """What a LOCMAF codec takes from the CMAF header: track id, trex
-    defaults and tenc defaults."""
+    defaults, tenc defaults, whether it is video (hdlr vide) and has an
+    edit list; and the LOCMAF version it codes."""
     track_id: int
     timescale: int
     default_sample_description_index: int
@@ -230,10 +241,16 @@ class TrackContext:
     default_sample_flags: int
     protected: bool = False
     iv_size: int = 0
+    video: bool = False
+    edit_list: bool = False
+    version: str = LOCMAF_VERSION
 
     @classmethod
-    def from_init(cls, init: bytes) -> "TrackContext":
+    def from_init(cls, init: bytes,
+                  version: str = LOCMAF_VERSION) -> "TrackContext":
         """Parse a CMAF header (ftyp + moov with exactly one trak)."""
+        if version not in SUPPORTED_LOCMAF_VERSIONS:
+            raise LocmafError(f"unsupported LOCMAF version {version!r}")
         init = bytes(init)
         root = (b'', 0, 0, len(init))
         moov = _child(init, root, b'moov')
@@ -253,6 +270,11 @@ class TrackContext:
         if mdhd[2] + off + 4 > mdhd[3]:
             raise LocmafMalformed("init: mdhd too short")
         timescale = struct.unpack_from('>I', init, mdhd[2] + off)[0]
+        hdlr = _child(init, mdia, b'hdlr', need=False)
+        video = bool(hdlr) and init[hdlr[2] + 8:hdlr[2] + 12] == b'vide'
+        edts = _child(init, trak, b'edts', need=False)
+        edit_list = bool(edts) and _child(init, edts, b'elst',
+                                          need=False) is not None
         protected, iv_size = _tenc(init, mdia)
         mvex = _child(init, moov, b'mvex')
         trex = next((b for b in _walk(init, mvex[2], mvex[3])
@@ -263,7 +285,7 @@ class TrackContext:
             raise LocmafMalformed(f"init: no trex for track {track_id}")
         sdi, dur, size, flags = struct.unpack_from('>4I', init, trex[2] + 8)
         return cls(track_id, timescale, sdi, dur, size, flags,
-                   protected, iv_size)
+                   protected, iv_size, video, edit_list, version)
 
 
 def _tenc(init: bytes, mdia: Tuple) -> Tuple[bool, int]:
@@ -326,7 +348,11 @@ def _read_chunk_boxes(chunk: bytes, ctx: TrackContext):
     if len(moofs) != 1:
         return None
     mi = moofs[0]
-    if mi + 2 != len(top) or top[mi + 1][0] != b'mdat':
+    if mi + 2 > len(top) or top[mi + 1][0] != b'mdat':
+        return None                           # no mdat right after the moof
+    # 0.4 does not carry boxes after the last mdat (locmaf-02 §8).
+    trailing = [b[0] for b in top[mi + 2:]]
+    if trailing and (ctx.version == LOCMAF_VERSION_03 or b'mdat' in trailing):
         return None
     gen = []
     for btype, start, _, end in top[:mi]:
@@ -341,6 +367,12 @@ def _read_chunk_boxes(chunk: bytes, ctx: TrackContext):
     trafs = [k for k in kids if k[0] == b'traf']
     if len(trafs) != 1:
         return None
+    mfhd = next((k for k in kids if k[0] == b'mfhd'), None)
+    seq = 0
+    if mfhd is not None:
+        if mfhd[3] - mfhd[2] < 8:
+            return None
+        seq = u32(chunk, mfhd[2] + 4)[0]
     boxes = {}
     for k in _walk(chunk, trafs[0][2], trafs[0][3]):
         if k[0] not in _TRAF_MODEL or k[0] in boxes:
@@ -425,7 +457,7 @@ def _read_chunk_boxes(chunk: bytes, ctx: TrackContext):
         return None
 
     eff = EffectiveValues(bmdt, sdi, durations, sizes, flags, ctos,
-                          gen_boxes=gen, mdat=mdat)
+                          gen_boxes=gen, mdat=mdat, sequence_number=seq)
     senc = boxes.get(b'senc')
     if senc is None:
         if ctx.protected and ctx.iv_size and n:
@@ -627,7 +659,7 @@ def _parse_props(props: bytes, full: bool) -> Dict[int, Any]:
         seen.add(fid)
         if fid % 2 == 0:
             value = buf.pull_uint_vi64()
-            if fid in _SCALARS:
+            if fid in _WIRE_SCALARS:
                 out[fid] = value
             continue
         length = buf.pull_uint_vi64()
@@ -650,7 +682,7 @@ def _props_bytes(wire: Dict[int, Any]) -> bytes:
     for fid in sorted(wire):
         v = wire[fid]
         buf.push_uint_vi64(fid)
-        if fid in _SCALARS:
+        if fid in _WIRE_SCALARS:
             buf.push_uint_vi64(v)
             continue
         if fid == FIELD_IVS:
@@ -696,25 +728,31 @@ def serialize_object(obj: LocmafObject) -> bytes:
 class GroupState:
     """The in-group reference both encoder and decoder keep per MOQT
     group: the previous chunk's represented fields, the decode time the
-    next chunk derives, and the last Object ID."""
-    __slots__ = ('fields', 'next_bmdt', 'last_object_id')
+    next chunk derives, the last Object ID, and the previous chunk's
+    sequence number and step (0.4)."""
+    __slots__ = ('fields', 'next_bmdt', 'last_object_id', 'seq', 'step')
 
     def __init__(self) -> None:
         self.fields: Optional[Dict[int, Any]] = None
         self.next_bmdt: Optional[int] = None
         self.last_object_id = -1
+        self.seq = 0
+        self.step = 0
 
     def reset(self) -> None:
         """No reference: the next moof-carrying Object must be full."""
         self.fields = None
         self.next_bmdt = None
+        self.step = 0
 
     def store(self, fields: Dict[int, Any], eff: EffectiveValues,
-              object_id: int) -> None:
+              object_id: int, step: int = 0) -> None:
         self.fields = fields
         nxt = eff.bmdt + sum(eff.durations)
         self.next_bmdt = nxt if nxt <= _U64 else None
         self.last_object_id = object_id
+        self.seq = eff.sequence_number
+        self.step = step
 
 
 # -- receiver ---------------------------------------------------------
@@ -730,8 +768,9 @@ def reconstruct(obj: LocmafObject, state: GroupState, ctx: TrackContext,
             state.reset()
             state.last_object_id = object_id
             return obj.raw_boxes, None
+        wire = {k: v for k, v in obj.fields.items() if k not in _SEQ_FIELDS}
         if obj.full:
-            fields = dict(obj.fields)
+            fields = wire
             if FIELD_COMPOSITION_OFFSETS in fields:
                 fields[FIELD_COMPOSITION_OFFSETS] = tuple(
                     _unzigzag(z) for z in fields[FIELD_COMPOSITION_OFFSETS])
@@ -745,14 +784,43 @@ def reconstruct(obj: LocmafObject, state: GroupState, ctx: TrackContext,
                 raise LocmafMalformed(
                     f"object id gap before a delta header "
                     f"({state.last_object_id} -> {object_id})")
-            fields = _apply_delta(obj.fields, state)
+            fields = _apply_delta(wire, state)
+        seq, step = _sequence(obj, state, ctx)
         eff = _expand(fields, obj.gen_boxes, obj.mdat, ctx)
+        eff.sequence_number = seq
         chunk = build_chunk(eff, ctx)
     except LocmafMalformed:
         state.reset()
         raise
-    state.store(fields, eff, object_id)
+    state.store(fields, eff, object_id, step)
     return chunk, eff
+
+
+def _sequence(obj: LocmafObject, state: GroupState,
+              ctx: TrackContext) -> Tuple[int, int]:
+    """(sequence number, step) of a moof-carrying Object (locmaf-02
+    §10.1, §12.3); (0, 0) under 0.3, where fields 18 and 20 are unknown."""
+    if ctx.version == LOCMAF_VERSION_03:
+        return 0, 0
+    f = obj.fields
+    if obj.full:
+        if FIELD_SEQUENCE_NUMBER_STEP in f:
+            raise LocmafMalformed("field 20 in a full header")
+        seq = f.get(FIELD_SEQUENCE_NUMBER, 0)
+        if seq > _U32:
+            raise LocmafMalformed(f"sequence number {seq} exceeds 32 bits")
+        return seq, 0
+    if FIELD_SEQUENCE_NUMBER in f:
+        raise LocmafMalformed("field 18 in a delta header")
+    step = state.step
+    if FIELD_SEQUENCE_NUMBER_STEP in f.get(FIELD_DELETED, ()):
+        step = 0
+    if FIELD_SEQUENCE_NUMBER_STEP in f:
+        step += _unzigzag(f[FIELD_SEQUENCE_NUMBER_STEP])
+        if step < _I32_MIN or step > _I32_MAX:
+            raise LocmafMalformed(f"sequence number step {step} outside "
+                                  f"32-bit signed range")
+    return (state.seq + step) % _2_32, step
 
 
 def _apply_delta(wire: Dict[int, Any], state: GroupState) -> Dict[int, Any]:
@@ -1014,6 +1082,8 @@ def build_chunk(eff: EffectiveValues, ctx: TrackContext) -> bytes:
             flags_p = True
         cto_p = any(eff.ctos)
         version = 1 if any(c < 0 for c in eff.ctos) else 0
+    if ctx.version != LOCMAF_VERSION_03 and ctx.video and not ctx.edit_list:
+        version = 1             # locmaf-02 §15.6: the track's version
     sdi_p = eff.sample_description_index != ctx.default_sample_description_index
     tf_opts = [v for v in (eff.sample_description_index if sdi_p else None,
                            def_dur, def_size, def_flags) if v is not None]
@@ -1046,7 +1116,8 @@ def build_chunk(eff: EffectiveValues, ctx: TrackContext) -> bytes:
             raise LocmafMalformed(f"genBox {name!r} exceeds a 32-bit box size")
         out += pack('>I4s', 8 + len(payload), bytes(name))
         out += payload
-    out += pack('>I4sI4sII', moof_size, b'moof', 16, b'mfhd', 0, 0)
+    seq = eff.sequence_number if ctx.version != LOCMAF_VERSION_03 else 0
+    out += pack('>I4sI4sII', moof_size, b'moof', 16, b'mfhd', 0, seq)
     out += pack('>I4s', traf_size, b'traf')
     tf = (0x020000 | (0x02 if sdi_p else 0) | (0x08 if def_dur is not None else 0)
           | (0x10 if def_size is not None else 0)
@@ -1100,8 +1171,8 @@ class LocmafDecoder:
     group, get canonical CMAF chunks (or rawBoxes content) back. One
     reference per recent group, so interleaved groups decode."""
 
-    def __init__(self, init: bytes):
-        self.ctx = TrackContext.from_init(init)
+    def __init__(self, init: bytes, version: str = LOCMAF_VERSION):
+        self.ctx = TrackContext.from_init(init, version)
         self._groups: "OrderedDict[int, GroupState]" = OrderedDict()
 
     def push(self, group_id: int, object_id: int, payload: bytes) -> bytes:
@@ -1149,8 +1220,21 @@ class LocmafEncoder:
                 or object_id != state.last_object_id + 1
                 or eff.bmdt != state.next_bmdt)
         wire = _full_wire(fields) if full else _delta_wire(fields, state.fields)
+        step = 0
+        if self.ctx.version == LOCMAF_VERSION_03:
+            eff.sequence_number = 0
+        elif full:
+            if eff.sequence_number:
+                wire[FIELD_SEQUENCE_NUMBER] = eff.sequence_number
+        else:
+            # locmaf-02 §12.3: the step, reduced into the signed range,
+            # is sent when it changes.
+            step = ((eff.sequence_number - state.seq - _I32_MIN) % _2_32
+                    + _I32_MIN)
+            if step != state.step:
+                wire[FIELD_SEQUENCE_NUMBER_STEP] = _zigzag(step - state.step)
         out = serialize_object(LocmafObject(full, wire, eff.gen_boxes, eff.mdat))
-        state.store(fields, eff, object_id)
+        state.store(fields, eff, object_id, step)
         return out
 
 
@@ -1190,12 +1274,12 @@ class LocmafTrackPublisher(LocTrackPublisher):
     per-group subgroup streams so each arrives after its reference."""
 
     def __init__(self, session, namespace: str, trackname: str, *,
-                 init: bytes,
+                 init: bytes, version: str = LOCMAF_VERSION,
                  mapping: StreamMapping = StreamMapping.PER_GROUP,
                  **kwargs: Any):
         if mapping is not StreamMapping.PER_GROUP:
             raise ValueError("LOCMAF objects need per-group subgroup streams")
-        self.encoder = LocmafEncoder(TrackContext.from_init(init))
+        self.encoder = LocmafEncoder(TrackContext.from_init(init, version))
         super().__init__(session, namespace, trackname, mapping=mapping,
                          **kwargs)
         self._group_state = GroupState()
@@ -1224,8 +1308,8 @@ class LocmafTrackSubscriber(LocTrackSubscriber):
     `objects_rejected` and reach no on_frame."""
 
     def __init__(self, session, namespace: str, trackname: str = None, *,
-                 init: bytes, **kwargs: Any):
-        self.decoder = LocmafDecoder(init)
+                 init: bytes, version: str = LOCMAF_VERSION, **kwargs: Any):
+        self.decoder = LocmafDecoder(init, version)
         super().__init__(session, namespace, trackname, **kwargs)
         self.objects_rejected = 0
 

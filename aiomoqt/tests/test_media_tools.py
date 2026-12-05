@@ -72,8 +72,12 @@ def test_build_catalog_for_locmaf(tmp_path):
     cat = _build_catalog(args, reader, None, {'video': chunker})
     assert cat.validate() == []
     video = cat.find("video")
-    assert (video.packaging, video.locmafVersion) == ('locmaf', '0.3')
+    assert (video.packaging, video.packagingMetadata,
+            video.locmafVersion) == ('locmaf', 'version=0.4', None)
     assert cat.resolve_init(video) == chunker.init_segment()
+    args.locmaf_version = '0.3'
+    video = _build_catalog(args, reader, None, {'video': chunker}).find("video")
+    assert (video.packagingMetadata, video.locmafVersion) == (None, '0.3')
 
 
 def _pub_args(monkeypatch, *argv):
