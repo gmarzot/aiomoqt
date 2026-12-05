@@ -78,6 +78,7 @@
 - aiomoqt-relay takes every further publisher of a track as a copy (d22 §7.3): a Location it already holds is dropped wherever the publisher's numbering sits, so a standby several groups behind no longer supersedes the track. A copy of Object 0 differing in size from the one taken is logged once per publisher, not acted on.
 - Release images: `ghcr.io/gmarzot/aiomoqt:interop` is the highest release, pre-releases included, and the interop runner tracks it; `:latest` is the highest stable release, and a patch to an older line no longer moves it.
 
+- moq_interop_client's publish-namespace-multi-publisher-retention gives a SKIP, not a failure, to a relay that keeps one publisher per namespace (§7.3) by refusing the second publisher or cancelling the first; a repeated NAMESPACE is no longer a fault.
 ## v0.15.0rc2
 
 - moq_interop_client: a moq-test datagram case that loses some but not all of its datagrams runs again, up to 3 attempts; it passes only on a clean attempt and names each earlier attempt's losses.

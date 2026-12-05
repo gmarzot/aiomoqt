@@ -11,7 +11,8 @@ import pytest
 
 from aiomoqt.tools import moq_interop_client as client
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.types import MOQTStreamStopped, ObjectStatus, RequestErrorCode
+from aiomoqt.types import (MOQTStreamStopped, ObjectStatus, RequestErrorCode,
+                           StreamResetCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -564,10 +565,81 @@ async def test_retention_through_the_relay(draft, use_quic):
     name = "publish-namespace-multi-publisher-retention"
     r = await _run_case(client.TEST_FUNCTIONS[name],
                         _lifecycle_port(name, draft, use_quic), draft, use_quic)
-    assert r.passed, f"{r.message} | {r.received}"
+    assert r.passed and not r.skipped, f"{r.message} | {r.received}"
     assert r.spec_revision == client.PUBLISH_NAMESPACE_RETENTION_REVISION
     assert set(r.sessions) == {"observer", "publisher_1", "publisher_2",
                                "subscriber_1", "subscriber_2"}
+
+
+
+def _one_publisher_relay(monkeypatch, cancel_first=False, retract=False):
+    """Our relay keeping one publisher per namespace (§7.3): it cancels
+    the earlier PUBLISH_NAMESPACE, or refuses the later one and, with
+    `retract`, also withdraws the namespace from its subscribers."""
+    original = relay._on_publish_namespace
+
+    async def one_publisher(session, msg):
+        ns = relay._ns_tuple(msg.namespace)
+        others = [s for s in relay._announced.get(ns, ()) if s is not session]
+        if others and not cancel_first:
+            session._refuse_peer_request(msg, RequestErrorCode.NOT_SUPPORTED,
+                                         "Namespace already published")
+            if retract:
+                relay._retract_namespace(ns)
+            return
+        for old in others:
+            for (sid, rid), held in list(relay._announce_requests.items()):
+                if sid == id(old) and held == ns:
+                    old.stream_stop_sending(old._bidi_streams[rid],
+                                            StreamResetCode.CANCELLED)
+                    relay._withdraw_namespace(old, request_id=rid)
+        await original(session, msg)
+
+    monkeypatch.setattr(relay, "_on_publish_namespace", one_publisher)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_retention_skips_a_relay_that_cancels_the_first_publisher(
+        monkeypatch, draft):
+    _one_publisher_relay(monkeypatch, cancel_first=True)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 101 + (draft == 22), draft, True)
+    assert r.skipped, f"{r.message} | {r.received}"
+    assert r.skip_reason == "relay keeps one publisher per namespace (d22 §7.3)"
+    assert r.message.startswith(
+        "relay cancelled publisher_1's PUBLISH_NAMESPACE; observer: "
+        "NAMESPACE shared, NAMESPACE_DONE shared, NAMESPACE shared"), r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_retention_skips_a_relay_that_refuses_the_second_publisher(
+        monkeypatch, draft):
+    _one_publisher_relay(monkeypatch)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 103 + (draft == 22), draft, True)
+    assert r.skipped, f"{r.message} | {r.received}"
+    assert r.message.startswith(
+        "relay refused publisher_2: code=3 Namespace already published; "), \
+        r.message
+    assert set(r.sessions) == {"observer", "publisher_1", "publisher_2",
+                               "subscriber_1", "subscriber_2"}
+
+
+@requires_certs
+@pytest.mark.asyncio
+async def test_retention_fails_a_refusal_that_withdraws_the_namespace(
+        monkeypatch):
+    # publisher_1 still holds the namespace the relay withdrew.
+    _one_publisher_relay(monkeypatch, retract=True)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 105, 22, True)
+    assert not r.passed and not r.skipped
+    assert r.message.startswith("observer: premature NAMESPACE_DONE shared; "), \
+        r.message
 
 
 def test_namespace_log_reports_each_deviation():
@@ -581,7 +653,6 @@ def test_namespace_log_reports_each_deviation():
     log.record((b"shared",), False)
     log.record((b"sync",), True)
     assert log.problems == [
-        "subscriber_1: NAMESPACE shared while present",
         "subscriber_1: NAMESPACE for unexpected suffix (b'other',)",
         "subscriber_1: NAMESPACE_DONE sync while absent",
         "subscriber_1: premature NAMESPACE_DONE shared",
