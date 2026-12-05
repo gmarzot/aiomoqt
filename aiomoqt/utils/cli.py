@@ -49,7 +49,7 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --cc-options --pacing-trains --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
                   --auth-key --auth-token-file --auth-token-type
-keepalive         --keepalive
+keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
@@ -505,7 +505,7 @@ def auth_from_args(args, listen=False, dials=False):
 def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
     --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive and auth flags. An
+    --max-inflight-bytes, --keepalive, --idle-timeout and auth flags. An
     unset flag is left out so the library default applies;
     --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
     as for auth_from_args."""
@@ -515,7 +515,8 @@ def transport_kwargs(args, listen=False, dials=False) -> dict:
                       ('pacing_trains', 'packet_train_mode'),
                       ('fc_window', 'flow_control_window'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
-                      ('keepalive', 'keep_alive_interval')):
+                      ('keepalive', 'keep_alive_interval'),
+                      ('idle_timeout', 'idle_timeout')):
         value = getattr(args, attr, None)
         if value is not None:
             kw[key] = value
@@ -548,14 +549,39 @@ def describe_transport(args) -> str:
             f"keepalive={'off' if not keepalive else f'{keepalive:g}s'}")
 
 
+class _Keepalive(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.keepalive = values
+        namespace.keepalive_given = True
+
+
+class _IdleTimeout(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values <= 0:
+            parser.error(f'{option_string}: seconds, more than 0')
+        namespace.idle_timeout = values
+        if not getattr(namespace, 'keepalive_given', False):
+            namespace.keepalive = values / 3
+
+
 def add_keepalive(p, default=None):
-    """default: seconds, or None for off."""
+    """--keepalive and --idle-timeout. default: keep-alive seconds, or
+    None for off."""
     p.add_argument('--keepalive', type=float, default=default,
-                   metavar='SEC',
+                   metavar='SEC', action=_Keepalive,
                    help='QUIC keep-alive interval seconds (PING), so a '
                         'flow-controlled quiet connection is not dropped '
                         'on idle timeout. 0 disables. Default: '
-                        + ('off' if default is None else f'{default:g}'))
+                        + ('off' if default is None else f'{default:g}')
+                        + ', a third of --idle-timeout when that is given')
+    p.add_argument('--idle-timeout', type=float, default=None,
+                   metavar='SEC', action=_IdleTimeout,
+                   help='QUIC idle timeout seconds; the connection uses '
+                        'the smaller of both ends\'. picoquic caps its '
+                        'retransmit backoff at idle/16, so a shorter one '
+                        'resumes delivery sooner after an outage, and a '
+                        'session is closed after SEC without a packet. '
+                        'Default: the transport\'s, 30')
 
 
 def add_fetch_history(p, default=0):
