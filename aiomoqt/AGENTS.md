@@ -50,7 +50,8 @@ modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_medi
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
 `--delivery-timeout MS` asks the publisher to drop what it can't deliver in time; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
-the subscription missed, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
+the subscription missed while it can still arrive in time (not after a `--delivery-timeout` reset;
+an mpeg2ts track's live objects wait for it no longer than their own hold), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools

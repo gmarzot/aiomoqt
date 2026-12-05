@@ -300,15 +300,25 @@ def test_totals_are_the_intervals_so_far():
 def test_arrival_log_has_a_line_per_pcr():
     log = io.StringIO()
     p = TsPlayout(200, arrival_log=log, wall_offset_ns=7)
-    feed(p, objects(cbr(100)), _on_time)
+    for k, o in enumerate(objects(cbr(100))):
+        p.push(o, BASE + _on_time(k) * MS, 0, k, rx_ns=5_000 + k,
+               src='fetch' if k % 3 == 0 else 'live')
     lines = [json.loads(ln) for ln in log.getvalue().splitlines()]
     assert len(lines) == 10
     anchor = BASE + 6 * MS + 7
     for k, rec in enumerate(lines):
-        assert set(rec) == {'pcr', 'arrival_ns', 'release_ns'}
+        assert set(rec) == {'pcr', 'arrival_ns', 'release_ns', 'src',
+                            'rx_ns'}
         assert rec['pcr'] == k * 10 * 27_000
         assert rec['release_ns'] == anchor + 200 * MS + k * 10 * MS
         assert rec['arrival_ns'] >= anchor
+        obj = k * 10 // 7                   # the object its PCR rides
+        assert rec['rx_ns'] == 5_000 + obj
+        assert rec['src'] == ('fetch' if obj % 3 == 0 else 'live')
+    log = io.StringIO()
+    feed(TsPlayout(200, arrival_log=log), objects(cbr(20)), _on_time)
+    rec = json.loads(log.getvalue().splitlines()[0])
+    assert rec['src'] is None and rec['rx_ns'] is None
 
 
 def test_report_lines_match_the_schema():
