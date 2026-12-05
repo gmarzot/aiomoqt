@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Requires aiopquic 0.8.0rc3 or later.
+- aiomoqt-relay with several `--upstream` origins keeps a paused standby (Forward State 0) of each track on the other origins and moves the track to the first, in the order listed, when its origin closes, sends GOAWAY, or goes silent past a group's time while the standby has newer objects, FETCHing the objects in between onto the same subscriptions; it kept the lost origin's subscription and subscribers stalled with no PUBLISH_DONE. Dialled origins use a 3 s QUIC idle timeout and 1 s keep-alive (`MOQTClient(idle_timeout=)`). A stale track the relay drops sends PUBLISH_DONE first.
 - `pub_media --ts --msfts` carries 192-octet M2TS source packets unchanged, the size taken from the input, as `mpeg2tsPacketSize: 192` with an opaque prefix; `sub_media` reads them after the prefix and writes them whole (msfts-02 §6.3, §6.10).
 - `pub_media --msfts` counts a source PCR step on the PCR PID (back, over 1 s ahead, or flagged; not a wrap) and logs it once at INFO with the track and Location; the packets pass unchanged (msfts-02 §5.4). `--stats` lines and `--stats-json` tracks carry `pcr_steps`.
 - `pub_media --msfts` names the PMT's SCTE-35 PID in `mpeg2tsScte35Pid` on a single-program track (msfts-02 §6.11).
