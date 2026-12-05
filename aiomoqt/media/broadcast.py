@@ -15,7 +15,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union
+from functools import partial
+from typing import (
+    Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union,
+)
 
 from ..context import profile_for
 from ..messages import SubgroupHeader
@@ -23,8 +26,8 @@ from ..track import (
     SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack, SubscribedTrack, TrackState,
 )
 from ..types import (
-    MOQTMessageType, MOQTRequestError, ObjectStatus, ParamType,
-    RequestErrorCode,
+    MOQT_DEFAULT_PRIORITY, MOQTMessageType, MOQTRequestError, ObjectStatus,
+    ParamType, RequestErrorCode,
     StreamResetCode, SubscribeDoneCode,
 )
 from ..utils.logger import get_logger
@@ -39,7 +42,9 @@ from .locmaf import (
     LocmafError, LocmafTrackSubscriber, SUPPORTED_LOCMAF_VERSIONS,
     TrackContext,
 )
-from .msfts import MsftsError, MsftsTrack, MsftsTrackSubscriber
+from .msfts import (
+    MsftsError, MsftsTrack, MsftsTrackSubscriber, _in_time, _srtt_s,
+)
 
 logger = get_logger(__name__)
 
@@ -812,10 +817,13 @@ class _FeedTrack(SubscribedTrack):
 class _LocRepair:
     """The part of a LOC, CMAF or LOCMAF track that MsftsFeeds needs and
     an mpeg2ts track plays itself: Objects the relays will not deliver
-    (the rest of a subgroup reset, groups skipped, a gap MsftsFeeds
-    names) are FETCHed, through `session` then each of repair_sources()
-    in turn, and live Objects wait behind them up to `repair_s`, so the
-    track sees each group in Object order. Everything else is the
+    (the rest of a subgroup reset other than by DELIVERY_TIMEOUT, groups
+    skipped, a gap MsftsFeeds names) are FETCHed one subscriber priority
+    below live, through `session` then each of repair_sources() in turn,
+    when `repair_s` left exceeds that session's smoothed RTT
+    (`repairs_skipped` otherwise); live Objects wait behind them up to
+    `repair_s`, so the track sees each group in Object order, and a
+    FETCH not done by then is cancelled. Everything else is the
     track's."""
 
     def __init__(self, track: LocTrackSubscriber, repair_s: float):
@@ -827,15 +835,20 @@ class _LocRepair:
         self.repairs = 0
         self.repaired = 0
         self.repairs_expired = 0
+        self.repairs_skipped = 0
+        self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
         self._top_group: Optional[int] = None
         # Group -> largest Object ID delivered, and Locations delivered.
         self._tops: Dict[int, int] = {}
         self._seen: set = set()
         self._floor = 0
         self._held: List[tuple] = []
-        # Request ID -> [span, due, sessions tried, Objects brought].
-        self._pending: Dict[int, list] = {}
+        # (session, Request ID) -> [span, due, sessions tried, Objects
+        # brought].
+        self._pending: Dict[Tuple[Any, int], list] = {}
         self._tasks: set = set()
+        # Groups whose skipped repair was logged.
+        self._skip_logged: set = set()
 
     def __getattr__(self, name):
         if name == 'track':
@@ -889,18 +902,33 @@ class _LocRepair:
         to just before {last_group, end_object} when end_object is set."""
         if not self.repair_s:
             return
+        if not _in_time(self.session, self.repair_s):
+            self._skipped(first_group, self.session)
+            return
         due = asyncio.get_running_loop().time() + self.repair_s
         self._send((first_group, first_object, last_group, end_object),
                    due, self.session, [])
+
+    def _skipped(self, group: int, session) -> None:
+        self.repairs_skipped += 1
+        if group in self._skip_logged:
+            return
+        self._skip_logged = {g for g in self._skip_logged if g > group - 8}
+        self._skip_logged.add(group)
+        rtt = _srtt_s(session)
+        logger.debug(f"MsftsFeeds: {self.track.trackname}: no repair from "
+                     f"group {group}: smoothed RTT "
+                     f"{'?' if rtt is None else f'{rtt * 1000:.0f}'} ms")
 
     def _send(self, span: tuple, due: float, session, tried: list) -> bool:
         first_group, first_object, last_group, end_object = span
         try:
             msg = session.fetch(
                 self.track.namespace, self.track.trackname,
-                subscriber_priority=0, start_group=first_group,
-                start_object=first_object, end_group=last_group,
-                end_object=end_object, on_object=self._on_fetch_object)
+                subscriber_priority=self.repair_priority,
+                start_group=first_group, start_object=first_object,
+                end_group=last_group, end_object=end_object,
+                on_object=partial(self._on_fetch_object, session))
         except Exception as e:
             logger.warning(f"MsftsFeeds: {self.track.trackname}: repair of "
                            f"groups {first_group}-{last_group} not sent: "
@@ -908,14 +936,16 @@ class _LocRepair:
             return False
         self.repairs += 1
         tried.append(session)
-        self._pending[msg.request_id] = [span, due, tried, 0]
-        task = asyncio.ensure_future(self._await(msg.request_id, session))
+        key = (session, msg.request_id)
+        self._pending[key] = [span, due, tried, 0]
+        task = asyncio.ensure_future(self._await(key))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return True
 
-    def _on_fetch_object(self, msg, size, recv_us, request_id) -> None:
-        p = self._pending.get(request_id)
+    def _on_fetch_object(self, session, msg, size, recv_us,
+                         request_id) -> None:
+        p = self._pending.get((session, request_id))
         if p is None:
             return
         p[3] += 1
@@ -925,20 +955,35 @@ class _LocRepair:
                                                      ObjectStatus.NORMAL)):
             self.repaired += 1
 
-    async def _await(self, request_id: int, session) -> None:
-        span, due, tried, _ = self._pending[request_id]
+    async def _await(self, key: Tuple[Any, int]) -> None:
+        session, request_id = key
+        p = self._pending.get(key)
+        if p is None:
+            return
+        span, due, tried, _ = p
         loop = asyncio.get_running_loop()
         done = await session.await_fetch_done(
             request_id, timeout=max(0.0, due - loop.time()))
-        got = self._pending.pop(request_id)[3]
+        p = self._pending.pop(key, None)
+        got = p[3] if p is not None else 0
         if not done:
-            session.unregister_fetch_object_handler(request_id)
-        if (not done or not got) and loop.time() < due:
+            cancel = getattr(session, 'cancel_fetch', None)
+            if cancel is not None:
+                cancel(request_id)
+        if not done or not got:
             # Refused, cut short or empty: another source may hold it.
+            left = due - loop.time()
+            late = None
             for alt in (self.repair_sources() if self.repair_sources
                         else ()):
-                if alt not in tried and self._send(span, due, alt, tried):
+                if alt in tried:
+                    continue
+                if not _in_time(alt, left):
+                    late = alt
+                elif self._send(span, due, alt, tried):
                     return
+            if late is not None:
+                self._skipped(span[0], late)
         if not done:
             self.repairs_expired += 1
         if not self._pending:
@@ -948,7 +993,7 @@ class _LocRepair:
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
-        if not clean:
+        if not clean and reset_code != StreamResetCode.DELIVERY_TIMEOUT:
             self._repair(group_id, self._tops.get(group_id, -1) + 1,
                          group_id)
 
@@ -1590,15 +1635,16 @@ class MediaFeeds:
                     lag_ms=max(lags) if lags else None)
 
     def repairs(self) -> dict:
-        """FETCHes sent, Objects they brought and FETCHes given up,
-        over the tracks."""
-        out = dict(fetches=0, objects=0, expired=0)
+        """FETCHes sent, Objects they brought, FETCHes given up and
+        repairs skipped as too late, over the tracks."""
+        out = dict(fetches=0, objects=0, expired=0, skipped=0)
         for tf in self.tracks.values():
             t = tf.track
             if t is not None:
                 out['fetches'] += t.repairs
                 out['objects'] += t.repaired
                 out['expired'] += t.repairs_expired
+                out['skipped'] += t.repairs_skipped
         return out
 
     def close(self) -> None:

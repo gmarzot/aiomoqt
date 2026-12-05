@@ -155,8 +155,8 @@ _END_QUIET_S = 0.3
 _REDIAL_MAX_S = 30.0
 # --ha: a dial that sets up no session in this long has failed.
 _DIAL_TIMEOUT_S = 4.0
-# --ha failover without --repair: how long the output waits for the
-# Objects it FETCHes after a switch.
+# --ha failover without --repair: how long each FETCH of the Objects a
+# switch skipped may take (LOC tracks wait that long for them).
 FAILOVER_REPAIR_MS = 2000
 # --ha without --keepalive: PING interval that keeps an idle standby
 # session under a relay's idle timeout.
@@ -210,9 +210,12 @@ def parse_args():
     ts_group.add_argument(
         '--repair', type=int, default=0, metavar='MS',
         help='FETCH the Objects the subscription will not deliver (the rest '
-             'of a group whose stream was reset, groups skipped over) from '
-             'the publisher, and hold the output up to MS for them. The '
-             'publisher must keep history (pub_media --fetch-history). '
+             'of a group whose stream was reset other than by '
+             '--delivery-timeout, groups skipped over) from the publisher '
+             'while they can still arrive before the output passes them, '
+             'each FETCH for up to MS; an mpeg2ts track\'s output waits for '
+             'one no longer than its own hold. The publisher must keep '
+             'history (pub_media --fetch-history). '
              'Default: 0, no repair')
     ts_group.add_argument(
         '--ha', choices=HA_MODES, default=None,
@@ -237,7 +240,8 @@ def parse_args():
     ts_group.add_argument(
         '--arrival-log', type=str, default=None, metavar='FILE',
         help='Write a JSON line per PCR: pcr (27 MHz), arrival_ns and '
-             'release_ns, wall clock')
+             'release_ns, wall clock; src (live or fetch) and rx_ns, its '
+             'object\'s network arrival, wall clock')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
                         help='Write a JSON line per LOC frame received: '
@@ -674,7 +678,7 @@ class _TsLane:
         if p is not None:
             p.push(payload, time.monotonic_ns(), group_id, object_id,
                    self._frindell_us(frame, group_id, object_id),
-                   time.time_ns())
+                   time.time_ns(), rx_ns=frame.rx_ns, src=frame.src)
             if p.release:
                 self._wake.set()
                 return
@@ -712,7 +716,9 @@ class _TsLane:
         t = self.track
         if kind != 'interval' and t is not None and t.repair_s:
             body['repair'] = dict(fetches=t.repairs, objects=t.repaired,
-                                  expired=t.repairs_expired)
+                                  expired=t.repairs_expired,
+                                  skipped=t.repairs_skipped,
+                                  late=t.repairs_late)
         if self.feeds is not None:
             body['reconnects'] = self.feeds.rejoins
             if self.args.ha:
@@ -730,7 +736,9 @@ class _TsLane:
         counts: Dict[Any, int] = {'switches': feeds.switches,
                   'fetches': t.repairs if t else 0,
                   'repaired': t.repaired if t else 0,
-                  'expired': t.repairs_expired if t else 0}
+                  'expired': t.repairs_expired if t else 0,
+                  'skipped': t.repairs_skipped if t else 0,
+                  'late': t.repairs_late if t else 0}
         relays = []
         for url in feeds.feeds:
             st = feeds.stats(url)
@@ -749,7 +757,9 @@ class _TsLane:
         return dict(mode=feeds.mode, switches=shown['switches'],
                     repair=dict(fetches=shown['fetches'],
                                 objects=shown['repaired'],
-                                expired=shown['expired']),
+                                expired=shown['expired'],
+                                skipped=shown['skipped'],
+                                late=shown['late']),
                     relays=relays)
 
     def close(self) -> None:
@@ -1704,7 +1714,8 @@ def _ha_lines(feeds) -> list:
         r = feeds.repairs()
         if r['fetches']:
             head += (f", repair {r['fetches']} FETCHes, {r['objects']} "
-                     f"objects, {r['expired']} expired")
+                     f"objects, {r['expired']} expired, {r['skipped']} "
+                     f"skipped")
     lines = [head]
     for url in feeds.feeds:
         st = feeds.stats(url)
@@ -1733,7 +1744,9 @@ def _ts_status(args, lane: _TsLane) -> int:
                  f"{track.order.late} late, {track.order.skipped} skipped")
         if track.repair_s:
             line += (f", repair {track.repairs} FETCHes, {track.repaired} "
-                     f"objects, {track.repairs_expired} expired")
+                     f"objects, {track.repairs_expired} expired, "
+                     f"{track.repairs_skipped} skipped, "
+                     f"{track.repairs_late} late")
     if lane.switches:
         line += f", {lane.switches} track switches"
     feeds = lane.feeds
