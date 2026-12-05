@@ -184,7 +184,7 @@ def test_missing_cymedia_gives_the_install_hint(monkeypatch):
 @needs_srt
 def test_a_listener_reopens_for_the_next_caller(tmp_path):
     clip = tmp_path / 'clip.ts'
-    _ffmpeg_mpeg2(clip, seconds=2)
+    _ffmpeg_mpeg2(clip, seconds=4)
     port = _port()
     reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener'))
     sent = []
@@ -203,9 +203,9 @@ def test_a_listener_reopens_for_the_next_caller(tmp_path):
         reader.wait_for(sum(map(len, sent)), 10)
     finally:
         got = reader.stop()
-    # Both muxes open alike: look for the second past the first's 90%.
-    split = got.find(sent[1][:7 * 188], int(len(sent[0]) * 0.9))
-    assert split > 0, 'second session not received'
+    # The muxes are alike: the second starts at the last copy of its opening.
+    split = got.rfind(sent[1][:7 * 188])
+    assert split > 0, f'second session not received: {len(got)} bytes, sent {len(sent[0])} twice'
     _check_prefix(got[:split], sent[0])
     _check_prefix(got[split:], sent[1])
     assert reader.fh.reconnects >= 1
@@ -214,7 +214,7 @@ def test_a_listener_reopens_for_the_next_caller(tmp_path):
 @needs_srt
 def test_a_caller_retries_until_the_listener_is_up(tmp_path):
     clip = tmp_path / 'clip.ts'
-    _ffmpeg_mpeg2(clip, seconds=2)
+    _ffmpeg_mpeg2(clip, seconds=4)
     port = _port()
     reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?connect_timeout=300'))
     ref = tmp_path / 'sent.ts'
