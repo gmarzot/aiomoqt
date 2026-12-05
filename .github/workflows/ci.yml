@@ -143,6 +143,36 @@ jobs:
           name: regression-logs-${{ matrix.os }}-py${{ matrix.python-version }}
           path: ${{ runner.temp }}/aiomoqt-regression/
 
+  srt-input:
+    name: srt input / ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # cymedia builds from source against the system FFmpeg, which reads SRT.
+      - name: FFmpeg with SRT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg pkg-config libavcodec-dev \
+            libavfilter-dev libavformat-dev libavutil-dev
+          ffmpeg -hide_banner -protocols | grep -qw srt
+      - uses: ./.github/actions/setup-aiomoqt
+        with:
+          python-version: "3.13"
+          extras: test,srt
+      - name: Generate self-signed cert for loopback
+        run: |
+          mkdir -p certs
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout certs/key.pem -out certs/cert.pem \
+            -days 1 -subj "/CN=localhost"
+      - name: pub_media --ts srt:// tests
+        timeout-minutes: 10
+        env:
+          AIOMOQT_REQUIRE_SRT: "1"
+        run: python -m pytest -q -rs aiomoqt/tests/test_srt_input.py
+
   multi-proc:
     name: pub-sub test / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

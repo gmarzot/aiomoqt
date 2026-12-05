@@ -2,6 +2,7 @@
 and MSFTS through the relay byte for byte."""
 import asyncio
 import logging
+import os
 import shutil
 import socket
 import subprocess
@@ -30,8 +31,16 @@ def _have_srt() -> bool:
     return 'srt' in r.stdout.split()
 
 
-needs_srt = pytest.mark.skipif(not _have_srt(),
+# Set in CI's srt-input job, where a missing cymedia or SRT is a failure.
+REQUIRE_SRT = os.environ.get('AIOMOQT_REQUIRE_SRT') == '1'
+
+needs_srt = pytest.mark.skipif(not REQUIRE_SRT and not _have_srt(),
                                reason='needs cymedia and ffmpeg with SRT')
+
+
+@pytest.mark.skipif(not REQUIRE_SRT, reason='AIOMOQT_REQUIRE_SRT not set')
+def test_srt_is_available_where_required():
+    assert _have_srt(), 'cymedia RawSource or ffmpeg SRT missing'
 
 
 def _port() -> int:
