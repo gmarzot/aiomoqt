@@ -140,6 +140,15 @@
     "switches": {"type": "integer", "minimum": 0},
     "reconnects": {"type": "integer", "minimum": 0},
     "repair": {"$ref": "#/$defs/repair"},
+    "session_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["local", "peer"],
+      "properties": {
+        "local": {"type": ["object", "null"]},
+        "peer": {"type": ["object", "null"]}
+      }
+    },
     "ha": {
       "type": "object",
       "additionalProperties": false,

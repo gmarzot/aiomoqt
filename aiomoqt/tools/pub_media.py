@@ -113,6 +113,7 @@ from aiomoqt.media.sources import (
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
 from aiomoqt.track import TrackState
+from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.timing import MediaTimestamps, round_us
 from aiomoqt.utils.workers import apply_compat
@@ -407,10 +408,12 @@ def parse_args():
         help='Events as "@mtt <json>" lines on stdout (ready once a relay '
              'is up, anchor with --timestamp-mapping, stats every '
              '--stats interval, endpoint_lost, '
-             'endpoint_up, done); human output goes to stderr')
+             'endpoint_up, done; session_metrics with --session-metrics); '
+             'human output goes to stderr')
     _cli.add_run(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
+    _cli.add_session_metrics(parser)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
     _cli.add_msf_version(parser)
@@ -1838,6 +1841,20 @@ class _MttEvents:
         self.fh.flush()
 
 
+async def _report_session_metrics(endpoints, interval: float,
+                                  events: _MttEvents) -> None:
+    """--session-metrics: a session_metrics event per relay session every
+    `interval` s, this end's view and the peer's latest."""
+    while True:
+        await asyncio.sleep(interval)
+        for ep in endpoints:
+            if ep.session is not None:
+                events.emit('session_metrics',
+                            t=round(time.monotonic() - events.t0, 3),
+                            url=ep.url, local=ep.session.metrics_snapshot(),
+                            peer=ep.peer_metrics)
+
+
 async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
                         events: Optional[_MttEvents] = None,
                         sent: Optional[_RelaySent] = None):
@@ -2009,6 +2026,9 @@ class _Endpoint:
         self._stack: Optional[contextlib.AsyncExitStack] = None
         # --reconnect: the session's GOAWAY New Session URI ('' = same).
         self._goaway: Optional[asyncio.Future] = None
+        # --session-metrics: the peer's latest snapshot of this session.
+        self.peer_metrics: Optional[dict] = None
+        self._metrics: Optional[asyncio.Task] = None
 
     async def open(self):
         """Dial and set up a session within _DIAL_TIMEOUT_S; None, with
@@ -2020,6 +2040,7 @@ class _Endpoint:
             supported_drafts=([self.draft] if self.draft is not None
                               else args.draft),
             debug=args.debug, keylog_filename=args.keylogfile,
+            session_metrics=args.session_metrics,
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
         stack = contextlib.AsyncExitStack()
@@ -2037,6 +2058,10 @@ class _Endpoint:
             print(f"  error: {self.url}: {str(e) or type(e).__name__}")
             return None
         self._stack, self.session = stack, session
+        self.peer_metrics = None
+        if args.session_metrics:
+            self._metrics = asyncio.ensure_future(
+                self._follow_metrics(session))
         if self.draft is None:
             self.draft = getattr(session, 'negotiated_draft', None)
         if args.reconnect:
@@ -2049,6 +2074,14 @@ class _Endpoint:
             if session.goaway_received is not None:
                 on_goaway(session.goaway_received, None)
         return session
+
+    async def _follow_metrics(self, session) -> None:
+        def take(snap):
+            self.peer_metrics = snap
+        try:
+            await session.subscribe_peer_metrics(take)
+        except MOQTRequestError as e:
+            print(f"  note: {self.url}: no session metrics ({e})")
 
     async def lost(self) -> Optional[str]:
         """Wait for the session to close (None) or, with --reconnect, for
@@ -2075,6 +2108,9 @@ class _Endpoint:
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
+        if self._metrics is not None:
+            self._metrics.cancel()
+            self._metrics = None
         if stack is not None:
             await stack.aclose()
 
@@ -2452,6 +2488,9 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
             _report_stats(stats, args.stats, pub, events,
                           _RelaySent(endpoints)))
             if args.stats > 0 and stats else None)
+        metrics_reporter = (asyncio.ensure_future(_report_session_metrics(
+            endpoints, args.stats if args.stats > 0 else 1.0, events))
+            if events is not None and args.session_metrics else None)
         refresher = (asyncio.ensure_future(
             _refresh_catalog(pub, args.catalog_interval))
             if args.catalog_interval > 0 and not args.no_catalog else None)
@@ -2520,7 +2559,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                         feed.cancel()
                         raise SystemExit(EXIT_UNAVAILABLE)
         finally:
-            for task in (reporter, refresher, stopping, *live, *redial):
+            for task in (reporter, metrics_reporter, refresher, stopping,
+                         *live, *redial):
                 if task is not None:
                     task.cancel()
         alive = [ep.session for ep in live.values()]

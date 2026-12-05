@@ -88,6 +88,14 @@ Latency (ts_skew) is receive wall clock minus the publisher timestamp:
 it carries the clock offset between publisher and subscriber when they
 run on different machines. Jitter, the playout model and cross-track
 skew are built from differences and do not.
+
+Session metrics (--session-metrics, d18+, experimental): on a direct
+session each end serves its view of it on the provisional
+.session/metrics track and reads the peer's; this end adds
+objects_received, objects_lost, objects_late, ts_packets_late and
+playout_buffer_ms where it counts them. --report rows gain local_<field>
+and peer_<field> CSV columns, or a "session_metrics": {"local", "peer"}
+object on each JSON line.
 """
 import asyncio
 import contextlib
@@ -105,6 +113,7 @@ from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
 from aiomoqt.media.broadcast import (
@@ -277,6 +286,7 @@ def parse_args():
     _cli.add_interval(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
+    _cli.add_session_metrics(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
                                              'else cancel')
@@ -944,7 +954,8 @@ def _table(report, lines) -> None:
     out.flush()
 
 
-async def _analyze(args, analysis: MediaAnalysis, closed, report) -> None:
+async def _analyze(args, analysis: MediaAnalysis, closed, report,
+                   metrics=None) -> None:
     """One interval block every -i seconds for -t seconds, or until the
     session closes."""
     _table(report, [interval_header(analysis.tracks)])
@@ -958,13 +969,14 @@ async def _analyze(args, analysis: MediaAnalysis, closed, report) -> None:
         t0, t1, rows, skew = analysis.interval(_now_us())
         _table(report, format_interval(t0, t1, rows))
         if report:
+            extra = metrics.row() if metrics is not None else []
             for r in rows:
                 report[1].writerow(csv_row('interval', t0, t1, r, skew)
-                                   + cpu_fields())
+                                   + cpu_fields() + extra)
             report[0].flush()
 
 
-def _open_report(path, csv_header: bool = True):
+def _open_report(path, csv_header: bool = True, extra=()):
     """(file, csv writer) with the header written; `-` is stdout. An
     mpeg2ts track's report is JSON lines, no header."""
     if not path:
@@ -972,20 +984,101 @@ def _open_report(path, csv_header: bool = True):
     fh = sys.stdout if path == '-' else open(path, 'w', newline='')
     w = csv.writer(fh)
     if csv_header:
-        w.writerow((*CSV_FIELDS, *CPU_FIELDS))
+        w.writerow((*CSV_FIELDS, *CPU_FIELDS, *extra))
     return fh, w
 
 
+# Fields this end adds to its session metrics, where it counts them.
+_HOOK_FIELDS = ('objects_received', 'objects_lost', 'objects_late',
+                'ts_packets_late', 'playout_buffer_ms')
+
+
+def _metrics_hook(analysis: Optional[MediaAnalysis], lane):
+    """The session metrics app hook: receive counts from the analyzer or
+    the MPEG-TS playout model, only those that exist."""
+    def hook() -> dict:
+        out = {}
+        tracks = list(analysis.tracks.values()) if analysis else []
+        if tracks:
+            out['objects_received'] = sum(t.objects for t in tracks)
+            out['objects_lost'] = sum(t.lost for t in tracks)
+            out['objects_late'] = sum(t.late for t in tracks)
+            out['playout_buffer_ms'] = max(t.cushion_ms for t in tracks)
+        if lane.objects:
+            out['objects_received'] = lane.objects
+        p = lane.player
+        if p is not None:
+            out['objects_lost'] = p.total.lost + p._win.lost
+            if p.model is not None:
+                out['ts_packets_late'] = p.model.late
+            if p.buffer_ms is not None:
+                out['playout_buffer_ms'] = p.buffer_ms
+        return out
+    return hook
+
+
+class _SessionMetrics:
+    """--session-metrics: this end's snapshots and the peer's latest."""
+
+    FIELDS = (*SNAPSHOT_FIELDS, *_HOOK_FIELDS)
+
+    def __init__(self, session, hook):
+        self.session = session
+        self.peer: Optional[dict] = None
+        self._task: Optional[asyncio.Task] = None
+        self._hook = hook
+        session.set_metrics_source(hook)
+
+    @classmethod
+    def columns(cls) -> list:
+        return [f'{side}_{f}' for side in ('local', 'peer')
+                for f in cls.FIELDS]
+
+    def start(self) -> None:
+        self._task = asyncio.ensure_future(self._follow())
+
+    async def _follow(self) -> None:
+        try:
+            await self.session.subscribe_peer_metrics(self._on_peer)
+        except MOQTRequestError as e:
+            _status(f"  note: the peer serves no session metrics ({e})")
+
+    def _on_peer(self, snap: dict) -> None:
+        self.peer = snap
+
+    def nested(self) -> dict:
+        return {'local': self.session.metrics_snapshot(), 'peer': self.peer}
+
+    def row(self) -> list:
+        local = self.session.metrics_snapshot() or {}
+        peer = self.peer or {}
+        return ([local.get(f, '') for f in self.FIELDS]
+                + [peer.get(f, '') for f in self.FIELDS])
+
+    def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+
+    def rebind(self, session) -> None:
+        """Follow a returning publisher's session."""
+        self.close()
+        self.session, self.peer = session, None
+        session.set_metrics_source(self._hook)
+        self.start()
+
+
 def _finish_analysis(analysis: MediaAnalysis, start_us: int, end_us: int,
-                     report) -> int:
+                     report, metrics=None) -> int:
     """Print the summary; exit code 1 when any track delivered nothing."""
     rows, skew = analysis.summary(end_us)
     _table(report, [*format_summary(rows, skew), f"  host: {cpu_summary()}"])
     if report:
         elapsed = (end_us - start_us) / 1e6
+        extra = metrics.row() if metrics is not None else []
         for r in rows:
             report[1].writerow(csv_row('summary', 0.0, elapsed, r,
-                                       skew['p50_ms']) + cpu_fields())
+                                       skew['p50_ms']) + cpu_fields()
+                               + extra)
         report[0].flush()
         if report[0] is not sys.stdout:
             report[0].close()
@@ -1005,7 +1098,8 @@ def _ts_forced(args) -> bool:
                 or args.arrival_log)
 
 
-async def _ts_run(args, lane: _TsLane, closed, report) -> None:
+async def _ts_run(args, lane: _TsLane, closed, report,
+                  metrics=None) -> None:
     """--analyze on an mpeg2ts track: a JSON line per -i interval and the
     summary so far, then the run's summary; else wait for the run to
     end."""
@@ -1024,10 +1118,11 @@ async def _ts_run(args, lane: _TsLane, closed, report) -> None:
                                timeout=max(0.0, due - time.monotonic()))
             now = time.monotonic() - start
             if lane.player is not None and args.analyze:
-                print(json.dumps(lane.report('interval', last, now)),
-                      file=out)
-                print(json.dumps(lane.report('summary', 0.0, now, False)),
-                      file=out, flush=True)
+                extra = _nested(metrics)
+                print(json.dumps({**lane.report('interval', last, now),
+                                  **extra}), file=out)
+                print(json.dumps({**lane.report('summary', 0.0, now, False),
+                                  **extra}), file=out, flush=True)
             last = now
     except asyncio.CancelledError:
         task = asyncio.current_task()
@@ -1037,13 +1132,18 @@ async def _ts_run(args, lane: _TsLane, closed, report) -> None:
         if lane.track is not None:
             lane.track.flush()
         now = time.monotonic() - start
+        extra = _nested(metrics)
         if now - last > 0.001:
-            print(json.dumps(lane.report('interval', last, now)),
-                  file=out, flush=True)
-        print(json.dumps(lane.report('summary', 0.0, now)), file=out,
-              flush=True)
+            print(json.dumps({**lane.report('interval', last, now),
+                              **extra}), file=out, flush=True)
+        print(json.dumps({**lane.report('summary', 0.0, now), **extra}),
+              file=out, flush=True)
     if report and report[0] is not sys.stdout:
         report[0].close()
+
+
+def _nested(metrics) -> dict:
+    return {} if metrics is None else {'session_metrics': metrics.nested()}
 
 
 def _listener_cert(args):
@@ -1071,6 +1171,7 @@ def _client(args, url, draft=None):
         use_quic=relay.use_quic, verify_tls=not args.insecure,
         supported_drafts=args.draft if draft is None else [draft],
         debug=args.debug, keylog_filename=args.keylogfile,
+        session_metrics=args.session_metrics,
         **_cli.transport_kwargs(args),
     )
 
@@ -1200,6 +1301,7 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
         host=args.bind, port=args.port, certificate=cert,
         private_key=key, path=args.path, use_quic=quic and not wt,
         supported_drafts=args.draft, debug=args.debug,
+        session_metrics=args.session_metrics,
         **_cli.transport_kwargs(args, listen=True))
 
     def on_session(session):
@@ -1355,8 +1457,16 @@ async def run(args):
         catalog_tasks.append(asyncio.ensure_future(
             sub.follow_catalog(relay_session)))
 
+    metrics = None
+
+    def _publisher_back(s):
+        _catalog_via(s)
+        if metrics is not None:
+            metrics.rebind(s)
+
     rc = 0
-    opened = (_listen(args, pub_feeds, _catalog_via) if pub_feeds is not None
+    opened = (_listen(args, pub_feeds, _publisher_back)
+              if pub_feeds is not None
               else _dial_relays(args, feeds, _catalog_via)
               if feeds is not None else _dial(args))
 
@@ -1476,7 +1586,13 @@ async def run(args):
                     + (f" of packaging {args.packaging}" if args.packaging
                        else ""))
             sys.exit(2)
-        report = _open_report(args.report, csv_header=not ts_mode)
+        metrics = None
+        if args.session_metrics:
+            metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
+            metrics.start()
+        report = _open_report(
+            args.report, csv_header=not ts_mode,
+            extra=_SessionMetrics.columns() if metrics is not None else ())
         if ts_mode:
             entry = _ts_out_track(args, catalog)[0]
             lane.start(entry, sub.tracks[entry.name],
@@ -1515,17 +1631,17 @@ async def run(args):
         stop = _either(closed, ending)
         try:
             if ts_mode:
-                await _ts_run(args, lane, stop, report)
+                await _ts_run(args, lane, stop, report, metrics)
             elif analysis is not None:
                 start_us = _now_us()
                 analysis.start(start_us)
                 try:
-                    await _analyze(args, analysis, stop, report)
+                    await _analyze(args, analysis, stop, report, metrics)
                 finally:
                     # Summary also on Ctrl-C; late arrivals stay out of it.
                     sub.on_arrival = None
                     rc = _finish_analysis(analysis, start_us, _now_us(),
-                                          report)
+                                          report, metrics)
             else:
                 try:
                     async with asyncio.timeout(
@@ -1547,6 +1663,8 @@ async def run(args):
             if writers is not None:
                 writers.close()
             lane.close()
+            if metrics is not None:
+                metrics.close()
             if frame_log is not None:
                 frame_log.close()
             for t in catalog_tasks:

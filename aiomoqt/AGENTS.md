@@ -65,6 +65,15 @@ A dialed URL's scheme selects the transport: `moqt://host:port/path` is raw QUIC
 `-W` (WebTransport), or both on one port. `moq-interop-client` follows the interop runner's
 flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
 
+## Session metrics (experimental)
+
+`MOQTClient(session_metrics=True)` / `MOQTServer(session_metrics=True)` (tools: `--session-metrics` on
+`pub_media` and `sub_media`) makes each end serve its own view of the session once a second as JSON on
+`(".session",)/metrics`: path stats, send counters and what `session.set_metrics_source(fn)` adds.
+`session.subscribe_peer_metrics(cb)` reads the peer's; `session.metrics_snapshot()` returns this end's.
+d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
+(`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
+
 ## MCP over MoQT (experimental)
 
 `aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on
