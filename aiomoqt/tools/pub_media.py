@@ -94,13 +94,14 @@ from aiomoqt.media import (
 )
 from aiomoqt.media.catalog import (
     INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
-    MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
+    MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
+    PACKAGING_LOCMAF, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
 from aiomoqt.media import msfts
-from aiomoqt.media.locmaf import LOCMAF_VERSION
+from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
     MediaTimeline, MediaTimelinePublisher, timeline_name, timeline_track,
@@ -232,6 +233,12 @@ def parse_args():
                              'compact moof headers (draft-einarsson-moq-'
                              'locmaf). cmaf and locmaf need --mp4 or '
                              '--input; --input defaults to cmaf.')
+    parser.add_argument('--locmaf-version', choices=SUPPORTED_LOCMAF_VERSIONS,
+                        default=LOCMAF_VERSION,
+                        help='LOCMAF version with --packaging locmaf: 0.4 = '
+                             'draft-einarsson-moq-locmaf-02, signaled in '
+                             'packagingMetadata; 0.3 = locmaf-01, in '
+                             f'locmafVersion (default: {LOCMAF_VERSION})')
     parser.add_argument('--freq', type=float, default=440.0,
                         help='Tone frequency Hz (default: 440)')
     parser.add_argument('--no-pace', action='store_true',
@@ -262,7 +269,7 @@ def parse_args():
                         help='Make every LOC object self-describing for '
                              'players without a catalog '
                              '(moq-encoder-player): codec string (0x11, '
-                             'proposed, not in loc-04) and, on video, '
+                             'CODEC_STRING, loc-05) and, on video, '
                              'frame marking (0x09). Timestamps stay '
                              'wall-clock µs (no timescale).')
     parser.add_argument('--loc-timescale', type=int, default=None,
@@ -406,6 +413,7 @@ def parse_args():
     _cli.add_keepalive(parser, default=10)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
+    _cli.add_msf_version(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
@@ -720,9 +728,29 @@ def _build_catalog(args, video, audio, chunkers=None) -> Catalog:
             t.targetLatency = args.target_latency
     for t in tracks:
         if t.packaging == PACKAGING_LOCMAF:
-            t.locmafVersion = LOCMAF_VERSION
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+            t.set_locmaf_version(_locmaf_version(args))
+        elif t.packaging == PACKAGING_LOC and _object_mapped(args, t):
+            t.set_param('streamMapping', STREAM_MAPPING_OBJECT)
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init or None)
+
+
+def _msf_version(args) -> str:
+    return getattr(args, 'msf_version', None) or MSF_VERSION
+
+
+def _locmaf_version(args) -> str:
+    return getattr(args, 'locmaf_version', None) or LOCMAF_VERSION
+
+
+def _object_mapped(args, track) -> bool:
+    """True for a LOC track sent one subgroup per object (msf-02
+    §4.1.1 streamMapping=object)."""
+    if track.role == 'audio':
+        return (getattr(args, 'audio_subgroups', None) == 'object'
+                and not getattr(args, 'datagram', False))
+    return getattr(args, 'video_subgroups', None) == 'object'
 
 
 def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
@@ -749,10 +777,11 @@ def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
                 bitrate=t.bitrate or 128_000, initRef=ref)
         entry.targetLatency = args.target_latency
         if packaging == PACKAGING_LOCMAF:
-            entry.locmafVersion = LOCMAF_VERSION
+            entry.set_locmaf_version(_locmaf_version(args))
         tracks.append(entry)
         init.append(InitData.from_bytes(ref, t.init))
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init)
 
 
@@ -1145,7 +1174,8 @@ class _MsftsRun:
             target_latency=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
-        return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+        return Catalog(version=_msf_version(self.args),
+                       generatedAt=int(time.time() * 1000), tracks=tracks,
                        initDataList=[InitData.from_bytes(
                            entry.initRef, self.packager.init_data)])
 
@@ -2289,7 +2319,9 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
             if args.packaging == PACKAGING_LOCMAF:
                 init = catalog.resolve_init(catalog.find(name))
                 return LocmafTrackPublisher(session, args.namespace, name,
-                                            init=init, **kwargs)
+                                            init=init,
+                                            version=args.locmaf_version,
+                                            **kwargs)
             return LocTrackPublisher(session, args.namespace, name,
                                      timescale=args.loc_timescale,
                                      config_property=cfg_at, **kwargs)

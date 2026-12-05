@@ -198,6 +198,7 @@ def parse_args(argv=None):
     _cli.add_interval(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
+    _cli.add_msf_version(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args(argv)
@@ -626,6 +627,7 @@ class _Ingest:
                                      p.rungs, configs)
         else:
             catalog = Catalog.from_json(self.catalog.to_json())
+        catalog.version = self.args.msf_version
         catalog.tracks = [t for t in catalog.tracks
                           if t.packaging == PACKAGING_LOC
                           and (t.name in self.sub.tracks

@@ -1,4 +1,4 @@
-"""MSF catalog model — draft-ietf-moq-msf-01 §5.
+"""MSF catalog model — draft-ietf-moq-msf-02 §5, reading msf-01 too.
 
 Dataclass field names mirror the spec's JSON keys exactly (camelCase) so
 serialization is identity-shaped. Unknown/custom fields round-trip via
@@ -13,21 +13,28 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from dataclasses import dataclass, field, fields as _dc_fields
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # §5.1.1: a subscriber MUST NOT parse a version it does not understand.
-# Spec examples use "1"; the I-D convention is "draft-XX".
-MSF_VERSIONS = ("1", "draft-01")
+# msf-01 examples use "1"; the I-D convention is "draft-XX".
+MSF_VERSION_01 = "draft-01"
+MSF_VERSION_02 = "draft-02"
+MSF_VERSIONS = ("1", MSF_VERSION_01, MSF_VERSION_02)
+# Versions a publisher emits, the default first.
+MSF_EMIT_VERSIONS = (MSF_VERSION_02, MSF_VERSION_01)
+MSF_VERSION = MSF_EMIT_VERSIONS[0]
+_MSF01 = frozenset(("1", MSF_VERSION_01))
 
 # §5.2.3: the catalog track's Track Name, exact and case-sensitive.
 CATALOG_TRACK_NAME = "catalog"
 
 # §5.2.4 packaging values (CMSF adds "cmaf"; "catalog" marks a track
-# that is itself a nested catalog, §5.2).
+# that is itself a catalog, msf-02 §5.6.16).
 PACKAGING_LOC = "loc"
 PACKAGING_CMAF = "cmaf"
-PACKAGING_LOCMAF = "locmaf"   # draft-einarsson-moq-locmaf, with locmafVersion
+PACKAGING_LOCMAF = "locmaf"   # draft-einarsson-moq-locmaf
 PACKAGING_CATALOG = "catalog"
 PACKAGING_MEDIA_TIMELINE = "mediatimeline"
 PACKAGING_EVENT_TIMELINE = "eventtimeline"
@@ -51,9 +58,69 @@ _PROPERTY_INIT_TYPES = frozenset({INIT_TYPE_TRACK_PROPERTY,
 
 _AV_ROLES = frozenset({"audio", "video"})
 
+# msf-02 §5.2.4.1 Table 6: fields a loc track of each role also requires.
+_LOC_ROLE_FIELDS = {
+    "audio": ("codec", "bitrate", "samplerate", "channelConfig"),
+    "video": ("codec", "bitrate", "framerate"),
+    "audiodescription": ("codec", "samplerate", "channelConfig", "lang"),
+    "signlanguage": ("codec", "framerate"),
+}
+
+# msf-02 §4.1.1 streamMapping values, a loc track's packagingMetadata key.
+STREAM_MAPPING_GROUP = "group"
+STREAM_MAPPING_OBJECT = "object"
+
+# Root fields a delta update carries (msf-02 §5.3).
+_DELTA_ROOT = frozenset(("generatedAt", "deltaUpdate"))
+
 
 class CatalogError(ValueError):
     """Malformed catalog or invalid delta operation."""
+
+
+def is_msf01(version: Optional[str]) -> bool:
+    """True for an msf-01 catalog version ("1" or "draft-01")."""
+    return version in _MSF01
+
+
+def parse_packaging_metadata(value: Optional[str]) -> Dict[str, str]:
+    """msf-02 §5.2.5 packagingMetadata ("k1=v1;k2=v2") as a dict; the
+    first occurrence of a key wins, a pair without "=" is skipped."""
+    out: Dict[str, str] = {}
+    if not isinstance(value, str):
+        return out
+    for pair in value.split(";"):
+        key, sep, val = pair.partition("=")
+        if sep and key and key not in out:
+            out[key] = val
+    return out
+
+
+def _metadata_token(text: str) -> bool:
+    return not any(c.isspace() or c in "=;" for c in text)
+
+
+def _metadata_ok(value: Any) -> bool:
+    """packagingMetadata is ";"-separated key=value pairs (§5.2.5)."""
+    if not isinstance(value, str):
+        return False
+    for pair in value.split(";"):
+        key, sep, val = pair.partition("=")
+        if not sep or not key or not _metadata_token(key) \
+                or not _metadata_token(val):
+            return False
+    return True
+
+
+def format_packaging_metadata(params: Mapping[str, str]) -> Optional[str]:
+    """packagingMetadata for `params`, None when empty. Keys and values
+    must hold no whitespace, "=" or ";" (§5.2.5)."""
+    for key, val in params.items():
+        if not key or not _metadata_token(key) or not _metadata_token(val):
+            raise CatalogError(
+                f"packagingMetadata pair {key!r}={val!r}: no whitespace, "
+                f"'=' or ';' allowed")
+    return ";".join(f"{k}={v}" for k, v in params.items()) or None
 
 
 @dataclass
@@ -104,6 +171,7 @@ class CatalogTrack:
     name: Optional[str] = None
     namespace: Optional[str] = None
     packaging: Optional[str] = None
+    packagingMetadata: Optional[str] = None
     eventType: Optional[str] = None
     isLive: Optional[bool] = None
     targetLatency: Optional[int] = None
@@ -135,8 +203,18 @@ class CatalogTrack:
     parentNamespace: Optional[str] = None
     trackDuration: Optional[int] = None
     template: Optional[List[Any]] = None
-    authInfo: Optional[Any] = None
+    # msf-02 §5.2.37; msf-01 spelled it connectionUri.
+    connectionURI: Optional[str] = None
+    # msf-02 §5.2.38-41: carried, not acted on.
+    encryptionScheme: Optional[str] = None
+    cipherSuite: Optional[str] = None
+    keyId: Optional[str] = None
+    trackBaseKey: Optional[str] = None
+    authInfo: Optional[Dict[str, Any]] = None
     accessibility: Optional[Any] = None
+    accessibleWindowTime: Optional[int] = None
+    keyframeSpacing: Optional[int] = None
+    # LOCMAF 0.3 (locmaf-01); 0.4 uses packagingMetadata "version=".
     locmafVersion: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -144,14 +222,57 @@ class CatalogTrack:
     def key(self) -> Tuple[Optional[str], str]:
         return (self.namespace, self.name)
 
-    def to_dict(self) -> Dict[str, Any]:
+    @property
+    def params(self) -> Dict[str, str]:
+        """packagingMetadata as a dict (§5.2.5)."""
+        return parse_packaging_metadata(self.packagingMetadata)
+
+    def set_param(self, key: str, value: Optional[str]) -> None:
+        """Set one packagingMetadata key; None removes it."""
+        params = self.params
+        if value is None:
+            params.pop(key, None)
+        else:
+            params[key] = value
+        self.packagingMetadata = format_packaging_metadata(params)
+
+    @property
+    def stream_mapping(self) -> str:
+        """A loc track's streamMapping (§4.1.1): group unless stated."""
+        return self.params.get("streamMapping", STREAM_MAPPING_GROUP)
+
+    @property
+    def locmaf_version(self) -> Optional[str]:
+        """A locmaf track's LOCMAF version: packagingMetadata "version"
+        (locmaf-02 §5), else locmafVersion (locmaf-01)."""
+        v = self.params.get("version")
+        return v if v is not None else self.locmafVersion
+
+    def set_locmaf_version(self, version: str) -> None:
+        """Signal `version` as its draft does: 0.3 in locmafVersion,
+        later ones in packagingMetadata."""
+        if version == "0.3":
+            self.set_param("version", None)
+            self.locmafVersion = version
+        else:
+            self.locmafVersion = None
+            self.set_param("version", version)
+
+    def to_dict(self, version: Optional[str] = None) -> Dict[str, Any]:
+        """JSON object; `version` is the catalog's MSF version."""
         d = {k: v for k in _TRACK_KEYS
              if (v := getattr(self, k)) is not None}
+        if is_msf01(version) and "connectionURI" in d:
+            d["connectionUri"] = d.pop("connectionURI")
         d.update(self.extra)
         return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CatalogTrack":
+        d = dict(d)
+        if "connectionUri" in d:
+            uri = d.pop("connectionUri")
+            d.setdefault("connectionURI", uri)
         known = {k: v for k, v in d.items() if k in _TRACK_KEYS}
         extra = {k: v for k, v in d.items() if k not in _TRACK_KEYS}
         return cls(**known, extra=extra)
@@ -168,8 +289,9 @@ class DeltaOp:
     op: str
     tracks: List[CatalogTrack] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {"op": self.op, "tracks": [t.to_dict() for t in self.tracks]}
+    def to_dict(self, version: Optional[str] = None) -> Dict[str, Any]:
+        return {"op": self.op,
+                "tracks": [t.to_dict(version) for t in self.tracks]}
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "DeltaOp":
@@ -181,8 +303,8 @@ class DeltaOp:
 @dataclass
 class Catalog:
     """Root catalog (§5.1) — independent, or a delta when deltaUpdate is
-    set (a delta carries no version and no tracks, §5.3)."""
-    version: Optional[str] = "draft-01"
+    set (a delta carries only deltaUpdate and generatedAt, §5.3)."""
+    version: Optional[str] = MSF_VERSION
     generatedAt: Optional[int] = None
     isComplete: Optional[bool] = None
     tracks: List[CatalogTrack] = field(default_factory=list)
@@ -198,11 +320,25 @@ class Catalog:
     @classmethod
     def delta(cls, ops: List[DeltaOp],
               generatedAt: Optional[int] = None) -> "Catalog":
+        """A delta update; generatedAt defaults to now (msf-02 §5.3
+        requires it)."""
+        if generatedAt is None:
+            generatedAt = int(time.time() * 1000)
         return cls(version=None, generatedAt=generatedAt, deltaUpdate=ops)
+
+    def delta_extras(self) -> List[str]:
+        """Root fields a delta carries beyond deltaUpdate and generatedAt
+        (msf-02 §5.3 allows none)."""
+        present = {"version": self.version, "isComplete": self.isComplete,
+                   "tracks": self.tracks or None,
+                   "publishTracks": self.publishTracks,
+                   "initDataList": self.initDataList}
+        return ([k for k, v in present.items() if v is not None]
+                + [k for k in self.extra if k not in _DELTA_ROOT])
 
     @classmethod
     def closing(cls, generatedAt: Optional[int] = None,
-                version: Optional[str] = "draft-01") -> "Catalog":
+                version: Optional[str] = MSF_VERSION) -> "Catalog":
         """The independent catalog that ends a live broadcast (§11.3):
         isComplete, no tracks."""
         return cls(version=version, generatedAt=generatedAt,
@@ -218,12 +354,13 @@ class Catalog:
             d["generatedAt"] = self.generatedAt
         if self.isComplete:
             d["isComplete"] = True
+        v = self.version
         if not self.is_delta:
-            d["tracks"] = [t.to_dict() for t in self.tracks]
+            d["tracks"] = [t.to_dict(v) for t in self.tracks]
         if self.publishTracks is not None:
-            d["publishTracks"] = [t.to_dict() for t in self.publishTracks]
+            d["publishTracks"] = [t.to_dict(v) for t in self.publishTracks]
         if self.is_delta:
-            d["deltaUpdate"] = [op.to_dict() for op in self.deltaUpdate]
+            d["deltaUpdate"] = [op.to_dict(v) for op in self.deltaUpdate]
         d.update(self.extra)
         if self.initDataList is not None:
             d["initDataList"] = [i.to_dict() for i in self.initDataList]
@@ -365,18 +502,26 @@ class Catalog:
                 return entry.payload
         raise CatalogError(f"initRef {track.initRef!r} not in initDataList")
 
-    def validate(self) -> List[str]:
+    def validate(self, version: Optional[str] = None) -> List[str]:
         """Spec-conformance issues (empty list = clean). Advisory: parse
-        stays tolerant; publishers should emit clean."""
+        stays tolerant; publishers should emit clean. A delta is checked
+        against `version` (default: msf-02 rules)."""
         issues = []
         if self.is_delta:
-            if self.version is not None:
-                issues.append("delta update must not carry version")
-            if self.tracks:
-                issues.append("delta update must not carry tracks")
+            if is_msf01(version):
+                if self.version is not None:
+                    issues.append("delta update must not carry version")
+                if self.tracks:
+                    issues.append("delta update must not carry tracks")
+            else:
+                if self.generatedAt is None:
+                    issues.append("delta update must carry generatedAt")
+                issues.extend(f"delta update must not carry {k}"
+                              for k in self.delta_extras())
             return issues
         if self.version not in MSF_VERSIONS:
             issues.append(f"unknown version {self.version!r}")
+        msf01 = is_msf01(self.version)
         for t in self.tracks:
             tag = t.name or "<unnamed>"
             for req in ("name", "packaging", "isLive"):
@@ -385,16 +530,33 @@ class Catalog:
             if t.packaging is not None \
                     and t.packaging not in _KNOWN_PACKAGING:
                 issues.append(f"{tag}: unknown packaging {t.packaging!r}")
+            if t.packagingMetadata is not None \
+                    and not _metadata_ok(t.packagingMetadata):
+                issues.append(f"{tag}: malformed packagingMetadata "
+                              f"{t.packagingMetadata!r}")
             if t.packaging == PACKAGING_LOCMAF:
-                if not isinstance(t.locmafVersion, str):
-                    issues.append(f"{tag}: locmaf track requires a string "
-                                  f"locmafVersion")
+                if t.locmafVersion is not None \
+                        and not isinstance(t.locmafVersion, str):
+                    issues.append(f"{tag}: locmafVersion must be a string")
+                if t.locmaf_version is None:
+                    issues.append(f"{tag}: locmaf track requires a version "
+                                  f"(packagingMetadata or locmafVersion)")
+                if "version" in t.params and t.initRef is None:
+                    issues.append(f"{tag}: locmaf track requires initRef")
             elif t.locmafVersion is not None:
                 issues.append(f"{tag}: locmafVersion on a "
                               f"{t.packaging!r} track")
             if t.targetLatency is not None and t.buffers is not None:
                 issues.append(
                     f"{tag}: targetLatency and buffers are exclusive")
+            if t.packaging == PACKAGING_EVENT_TIMELINE:
+                need = ("eventType", "depends") if msf01 else ("eventType",)
+                issues.extend(f"{tag}: event timeline requires {f}"
+                              for f in need if getattr(t, f) is None)
+            elif t.eventType is not None and not msf01:
+                issues.append(f"{tag}: eventType on a {t.packaging!r} track")
+            if t.packaging == PACKAGING_MEDIA_TIMELINE and t.depends is None:
+                issues.append(f"{tag}: media timeline requires depends")
             if t.packaging == PACKAGING_MPEG2TS:
                 from .msfts import track_issues
                 issues.extend(f"{tag}: {i}" for i in track_issues(t, self))
@@ -402,15 +564,12 @@ class Catalog:
                 if t.role in _AV_ROLES and t.bitrate is None:
                     issues.append(f"{tag}: {t.role} track requires bitrate")
                 continue
-            if t.role in _AV_ROLES:
-                if t.codec is None:
-                    issues.append(f"{tag}: {t.role} track requires codec")
-                if t.bitrate is None:
-                    issues.append(f"{tag}: {t.role} track requires bitrate")
+            need = ["codec", "bitrate"] if t.role in _AV_ROLES else []
             if t.role == "audio":
-                if t.samplerate is None:
-                    issues.append(f"{tag}: audio track requires samplerate")
-                if t.channelConfig is None:
-                    issues.append(
-                        f"{tag}: audio track requires channelConfig")
+                need += ["samplerate", "channelConfig"]
+            if not msf01 and t.packaging == PACKAGING_LOC:
+                need += [f for f in _LOC_ROLE_FIELDS.get(t.role or "", ())
+                         if f not in need]
+            issues.extend(f"{tag}: {t.role} track requires {f}"
+                          for f in need if getattr(t, f) is None)
         return issues

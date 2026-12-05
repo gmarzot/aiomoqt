@@ -337,7 +337,8 @@ composition offsets. Needs the `media` extra (Prep).
   pass through.
 
 ## Demo F — LOCMAF file → glass (manual checklist)
-LOCMAF (draft-einarsson-moq-locmaf, `locmafVersion` 0.3) carries the same
+LOCMAF (draft-einarsson-moq-locmaf-02, version 0.4; `--locmaf-version 0.3`
+for players on locmaf-01) carries the same
 CMAF chunks as demo A with each moof as a compact header, a delta of the
 previous one inside a group; the player rebuilds the chunks. Audio from
 `--mp4` rides ~1 s groups, so a late joiner waits up to 1 s for audio.

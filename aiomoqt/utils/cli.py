@@ -52,6 +52,7 @@ session           --draft -k/--insecure --keylogfile --cc-algo
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 compat            --compat
+MSF catalog       --msf-version (long only), on tools that publish a catalog
 payload check     --verify-payload [N] (long only)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
@@ -600,6 +601,16 @@ def add_compat(p):
                         'extensions block on control messages), '
                         'missing-request-credit (a d16 peer SETUP '
                         'without MAX_REQUEST_ID), libquicr, all')
+
+
+def add_msf_version(p):
+    """The MSF version of the catalogs a tool publishes."""
+    from aiomoqt.media.catalog import MSF_EMIT_VERSIONS, MSF_VERSION
+    p.add_argument('--msf-version', choices=MSF_EMIT_VERSIONS,
+                   default=MSF_VERSION,
+                   help='MSF version of published catalogs: draft-02 = '
+                        'draft-ietf-moq-msf-02, draft-01 = msf-01 for '
+                        f'older players (default: {MSF_VERSION})')
 
 
 def add_split_role(p):
