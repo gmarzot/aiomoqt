@@ -51,11 +51,11 @@ def _port() -> int:
 
 def _send(clip, port, mode, ref):
     """ffmpeg sending the clip over SRT; tee writes the same mux to `ref`,
-    and linger sends its tail before closing."""
+    fails when the SRT side does, and linger sends its tail before closing."""
     return subprocess.Popen(
         ['ffmpeg', '-v', 'error', '-y', '-re', '-i', str(clip), '-map', '0',
          '-c', 'copy', '-f', 'tee',
-         f'[f=mpegts]srt://127.0.0.1:{port}?mode={mode}&linger=5|[f=mpegts]{ref}'],
+         f'[f=mpegts:onfail=abort]srt://127.0.0.1:{port}?mode={mode}&linger=5|[f=mpegts]{ref}'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE, text=True)
 
