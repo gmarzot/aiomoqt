@@ -47,7 +47,8 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 `moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
 `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
-for a publisher that dials it with `--pub-ns`; `--ts --msfts` and
+for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
 the subscription missed, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
