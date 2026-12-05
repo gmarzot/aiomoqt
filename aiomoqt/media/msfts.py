@@ -1,8 +1,9 @@
 """MPEG-TS over MoQT: the MSF "mpeg2ts" packaging of
 draft-gregoire-moq-msfts-02 (MSFTS).
 
-An object is a run of whole source packets (§5.1). The publisher here
-uses unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
+An object is a run of whole source packets (§5.1), 188-octet TS packets
+or 192-octet M2TS source packets (§6.3). The publisher here uses
+unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
 arrival order, null packets included, so a subscriber rebuilds the
 source byte for byte. Groups start at the random access points of the
 first program (§5.2); the PAT and PMT ride the catalog initDataList
@@ -11,6 +12,7 @@ first program (§5.2); the PAT and PMT ride the catalog initDataList
 from __future__ import annotations
 
 import asyncio
+import base64
 import binascii
 import logging
 import time
@@ -25,7 +27,9 @@ from ..utils.timing import (
     OBJECT_TIMESTAMP, TIMESCALE, TIMESTAMP_MAPPING, encode_mapping,
     zigzag_encode,
 )
-from .catalog import Catalog, CatalogError, CatalogTrack, PACKAGING_MPEG2TS
+from .catalog import (
+    INIT_TYPE_INLINE, Catalog, CatalogError, CatalogTrack, PACKAGING_MPEG2TS,
+)
 from .loc import LocFrame, LocTrackPublisher, LocTrackSubscriber
 
 logger = logging.getLogger(__name__)
@@ -61,10 +65,14 @@ _AUDIO_GROUP_PTS = 90_000
 _RAP_WARN_PACKETS = 20_000
 # Longest PSI run held for the next group before it goes to the open one.
 _RUN_PACKETS = 64
+# Consecutive sync bytes that settle the source packet size.
+_SYNC_PACKETS = 5
+# A PCR this far past the last one is a source PCR step (27 MHz).
+_PCR_JUMP = 27_000_000
 
 _PMT_TABLE = 0x02
 _PAT_TABLE = 0x00
-_NULL_PID = 0x1FFF
+_CAT_PID = 0x0001
 _MAX_PID = 0x1FFF
 _PCR_WRAP = (1 << 33) * 300
 # PcrTimestamps keeps the least arrival-minus-PCR offset of this bucket
@@ -73,6 +81,7 @@ _OFFSET_WINDOW_US = 5_000_000
 _OFFSET_RESET_US = 1_000_000
 # Video stream types: MPEG-1/2, MPEG-4 Part 2, H.264, H.265, H.266.
 _VIDEO_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x33})
+_SCTE35_TYPE = 0x86
 _MPEG2_KEY = (b'\x00\x00\x01\xb3', b'\x00\x00\x01\xb8')
 _START = b'\x00\x00\x01'
 
@@ -178,6 +187,22 @@ def track_issues(t: CatalogTrack, catalog: Optional[Catalog] = None) -> List[str
     return errors + warnings
 
 
+def track_init(catalog: Catalog, t: CatalogTrack) -> Optional[bytes]:
+    """A track's initialization data (§6.12) once checked (§10): None
+    unless it is inline, strict Base64 and whole source packets of the
+    track's packet size."""
+    entry = next((e for e in catalog.initDataList or ()
+                  if t.initRef is not None and e.id == t.initRef), None)
+    if entry is None or entry.type != INIT_TYPE_INLINE:
+        return None
+    try:
+        init = base64.b64decode(entry.data, validate=True)
+        check_payload(init, t.extra.get("mpeg2tsPacketSize", TS_PACKET))
+    except (MsftsError, binascii.Error, ValueError, TypeError):
+        return None
+    return init
+
+
 @dataclass
 class MsftsTrack:
     """The MSFTS fields of a catalog track entry a subscriber may use."""
@@ -205,6 +230,7 @@ class MsftsTrack:
 def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
                   program_number: Optional[int] = None,
                   pcr_pid: Optional[int] = None,
+                  scte35_pid: Optional[int] = None,
                   random_access: Optional[bool] = None,
                   init_ref: Optional[str] = None,
                   role: Optional[str] = None,
@@ -217,6 +243,8 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
         extra["mpeg2tsProgramNumber"] = program_number
     if pcr_pid is not None:
         extra["mpeg2tsPcrPid"] = pcr_pid
+    if scte35_pid is not None:
+        extra["mpeg2tsScte35Pid"] = scte35_pid
     if random_access is not None:
         extra["mpeg2tsRandomAccess"] = random_access
     return CatalogTrack(name=name, packaging=PACKAGING_MPEG2TS, isLive=True,
@@ -259,10 +287,12 @@ def _pes_pts(data, pos: int, end: int) -> Optional[int]:
 
 class Psi:
     """The PAT and the first program's PMT, from whole TS packets on
-    their PIDs. feed() returns True when a table it completes differs
-    from the last one."""
+    their PIDs. feed() takes the TS packet's offset and returns True when
+    a table it completes differs from the last one. A table's packets are
+    kept with the `prefix` octets before each (an M2TS prefix)."""
 
-    def __init__(self):
+    def __init__(self, prefix: int = 0):
+        self.prefix = prefix
         # PAT programs as (program_number, PMT PID); the first program's
         # PMT gives the PCR PID and the streams as (stream_type, PID).
         self.programs: List[Tuple[int, int]] = []
@@ -280,7 +310,8 @@ class Psi:
         return self.pat is not None and self.pmt is not None
 
     def feed(self, data, pos: int, pid: int, pusi: int) -> bool:
-        pkt = bytes(data[pos:pos + TS_PACKET])
+        src = bytes(data[pos - self.prefix:pos + TS_PACKET])
+        pkt = src[self.prefix:]
         afc = (pkt[3] >> 4) & 3
         if not afc & 1:
             return False
@@ -290,14 +321,14 @@ class Psi:
         payload = pkt[off:]
         if pusi:
             sec = bytearray(payload[1 + payload[0]:])
-            pkts = [pkt]
+            pkts = [src]
             self._sections[pid] = (pkts, sec)
         else:
             held = self._sections.get(pid)
             if held is None:
                 return False
             pkts, sec = held
-            pkts.append(pkt)
+            pkts.append(src)
             sec += payload
         if len(sec) < 3:
             return False
@@ -345,17 +376,21 @@ class Psi:
 
 
 class TsPackager:
-    """Unmodified MSFTS carriage: whole 188-byte TS packets, in arrival
-    order, `packets` to an object.
+    """Unmodified MSFTS carriage: whole source packets, in arrival order,
+    `packets` to an object. `packet_size` None takes 188 or 192 from the
+    input (the TS sync byte at offset 0 or 4 of _SYNC_PACKETS packets in
+    a row); 192-octet packets are carried with their prefix, and the TS
+    syntax is read after it.
 
     A group opens at each random access point of the first program in
     the PAT: a video PES start with the random_access_indicator, or with
     a sequence header (MPEG-1/2 video), SPS or IDR (H.264), or VPS, SPS
     or IRAP (H.265) in its first packet; without video, the first PES
-    start of the first stream a second after the group's. A run of PSI,
-    SI, null and adaptation-only packets right before it opens the group
-    with it. Packets before the first random access point are dropped
-    (`dropped`); bytes outside a packet are skipped (`resyncs`).
+    start of the first stream a second after the group's. The PSI (PAT,
+    CAT, PMTs) right before it opens the group with it; any other packet
+    in between stays in the previous group. Packets before the first
+    random access point are dropped (`dropped`); bytes outside a packet
+    are skipped (`resyncs`).
 
     A PAT that changes a field the track declares, the mode (one program
     or several) or an unmodified-program's program number, starts the
@@ -369,6 +404,11 @@ class TsPackager:
     timeline is continuous: a PCR wrap is unwrapped, and a discontinuity
     (flagged, or a PCR going back) goes on from the last two PCRs.
 
+    A source PCR step on the PCR PID (back, more than 1 s ahead, or after
+    a discontinuity_indicator; not a wrap) is counted (`pcr_steps`) and
+    logged at INFO with `name` and the Location it lands in. The packets
+    pass unchanged (§5.4) and groups still open at random access points.
+
     feed(chunk, now_us) returns the objects the chunk completes;
     flush(now_us) the partial one once flush_due() has passed: flush_s
     after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
@@ -378,16 +418,21 @@ class TsPackager:
     raised for the caller to clear."""
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
-                 flush_s: float = FLUSH_S):
+                 flush_s: float = FLUSH_S,
+                 packet_size: Optional[int] = None):
         if packets < 1:
             raise ValueError("packets must be positive")
+        if packet_size is not None and packet_size not in PACKET_SIZES:
+            raise ValueError(f"packet_size {packet_size} is not 188 or 192")
         self.packets = packets
-        self._obj = packets * TS_PACKET
+        self.packet_size: Optional[int] = None
+        self._pre = 0
+        self._obj = 0
         self._flush_us = int(flush_s * 1_000_000)
         self._buf = bytearray()
         self._pend = bytearray()
-        # Offset in _pend of a PSI/SI run that may lead the next group,
-        # and its first packet's arrival.
+        # Offset in _pend of a PSI run that may lead the next group, and
+        # its first packet's arrival.
         self._mark: Optional[int] = None
         self._mark_at = 0
         self._old = 0
@@ -409,6 +454,15 @@ class TsPackager:
         self.dropped = 0
         self.resyncs = 0
         self.psi = Psi()
+        if packet_size is not None:
+            self._set_size(packet_size)
+        # An open group takes packets; False before the first random
+        # access point of a track.
+        self._open = False
+        self.name: Optional[str] = None
+        self.pcr_steps = 0
+        self._in_group = 0
+        self._disc_flag = False
         self.rap_pid: Optional[int] = None
         self._rap_type: Optional[int] = None
         self._rap_pts: Optional[int] = None
@@ -455,6 +509,12 @@ class TsPackager:
                         + (p.pmt[1] if p.pmt else []))
 
     @property
+    def scte35_pid(self) -> Optional[int]:
+        """The first program's SCTE-35 PID, from its PMT."""
+        return next((pid for t, pid in self.psi.streams
+                     if t == _SCTE35_TYPE), None)
+
+    @property
     def mode(self) -> str:
         return (MODE_UNMODIFIED_PROGRAM if len(self.programs) <= 1
                 else MODE_UNMODIFIED_MULTIPLEX)
@@ -473,13 +533,16 @@ class TsPackager:
     def catalog_track(self, name: str, *, bitrate: Optional[int] = None,
                       target_latency: Optional[int] = None) -> CatalogTrack:
         """The track entry for this stream. A multiplex names no
-        reference program, so it claims no random access (§6.9) and
-        takes no role, as moq2ts publishes it."""
+        reference program, so it claims no random access (§6.9), takes
+        no role, as moq2ts publishes it, and names no SCTE-35 PID (§6.11).
+        A 192-octet track names no mpeg2tsTimestampMode: its prefix is
+        opaque (§6.10)."""
         program = self.mode == MODE_UNMODIFIED_PROGRAM
         return catalog_track(
-            name, mode=self.mode,
+            name, mode=self.mode, packet_size=self.packet_size or TS_PACKET,
             program_number=self.program_number if program else None,
             pcr_pid=self.pcr_pid if program else None,
+            scte35_pid=self.scte35_pid if program else None,
             random_access=True if program else None,
             init_ref=init_data_ref(name) if self.ready else None,
             role=(('video' if self.video else 'audio') if program else None),
@@ -504,22 +567,58 @@ class TsPackager:
         out: List[TsObject] = []
         n = len(data)
         pos = 0
-        P = TS_PACKET
+        if self.packet_size is None:
+            pos = self._detect(data, False)
+            if self.packet_size is None:
+                self._buf = bytearray(data[pos:])
+                return out
+        P = self.packet_size
+        pre = self._pre
         while n - pos >= P:
-            if data[pos] != 0x47 or (n - pos >= 2 * P
-                                     and data[pos + P] != 0x47):
+            if data[pos + pre] != 0x47 or (n - pos >= 2 * P
+                                           and data[pos + P + pre] != 0x47):
                 pos += 1
                 self.resyncs += 1
                 continue
-            self._packet(data, pos, out)
+            self._packet(data, pos + pre, out)
             pos += P
         self._buf = bytearray(data[pos:])
         return out
 
+    def _set_size(self, size: int) -> None:
+        self.packet_size = size
+        self._pre = size - TS_PACKET
+        self._obj = self.packets * size
+        self.psi.prefix = self._pre
+
+    def _detect(self, data, end: bool) -> int:
+        """Settle the packet size at the first offset where _SYNC_PACKETS
+        packets of one size (at the end of the stream, all there are)
+        carry the sync byte; returns that offset, or how many bytes to
+        skip while undecided."""
+        n = len(data)
+        for pos in range(n):
+            for size in PACKET_SIZES:
+                k = _SYNC_PACKETS
+                if end:
+                    k = min(k, (n - pos) // size)
+                if not k or pos + k * size > n:
+                    continue
+                pre = size - TS_PACKET
+                if all(data[pos + pre + j * size] == 0x47 for j in range(k)):
+                    self._set_size(size)
+                    self.resyncs += pos
+                    return pos
+            if pos + _SYNC_PACKETS * M2TS_PACKET > n and not end:
+                self.resyncs += pos
+                return pos
+        self.resyncs += n
+        return n
+
     def flush_due(self) -> Optional[int]:
         """When the partial object must go, µs since the epoch; None
         when there is none, or only a PSI run waits for what follows."""
-        if not self.groups or not self._pend or self._mark == 0:
+        if not self._open or not self._pend or self._mark == 0:
             return None
         return self._pend_at + self._flush_us + self.fill_us
 
@@ -531,13 +630,14 @@ class TsPackager:
         rate is measured."""
         if self.packets <= DEFAULT_PACKETS or not self.bitrate:
             return 0
-        return self._obj * 8_000_000 // self.bitrate + max(self._gaps)
+        return (self.packets * TS_PACKET * 8_000_000 // self.bitrate
+                + max(self._gaps))
 
     def flush(self, now_us: int) -> List[TsObject]:
         """The partial object; a PSI run stays for what follows it."""
         self._now = now_us
         out: List[TsObject] = []
-        if self.groups:
+        if self._open:
             self._emit_full(out)
             head = len(self._pend) if self._mark is None else self._mark
             if head:
@@ -548,15 +648,21 @@ class TsPackager:
 
     def close(self) -> List[TsObject]:
         """Everything held, at the end of the stream."""
+        out: List[TsObject] = []
+        if self.packet_size is None and self._buf:
+            buf, self._buf = self._buf, bytearray()
+            pos = self._detect(buf, True)
+            if self.packet_size is not None:
+                out = self.feed(buf[pos:], self._now)
         self._buf = bytearray()
         self._mark = None
-        return self.flush(self._now)
+        return out + self.flush(self._now)
 
     def _packet(self, data, pos: int, out: List[TsObject]) -> None:
         b1 = data[pos + 1]
         pid = ((b1 & 0x1F) << 8) | data[pos + 2]
         self.packets_in += 1
-        if pid < 0x20 or pid in self.psi.table_pids:
+        if pid <= _CAT_PID or pid in self.psi.table_pids:
             if pid == 0 or pid == self.psi.pmt_pid:
                 if self.psi.feed(data, pos, pid, b1 & 0x40):
                     self._psi()
@@ -564,33 +670,45 @@ class TsPackager:
                 self._cut = False
                 self._next_generation(out)
             if self._mark is None:
-                if not self.groups:
-                    self._pend.clear()
+                if not self._open:
+                    self._discard()
                 self._mark = len(self._pend)
                 self._mark_at = self._now
             self._append(data, pos)
             return
-        if pid == self.pcr_pid:
-            self._pcr(data, pos)
-        if pid != _NULL_PID and data[pos + 3] & 0x10:
-            if (pid == self.rap_pid and b1 & 0x40 and self.ready
-                    and self._is_rap(data, pos)):
-                self._open_group(data, pos, out)
-                return
-            # Elementary stream data: the PSI run leads no group.
-            self._mark = None
-            if not self.groups:
-                self._pend.clear()
-        if not self.groups and self._mark is None:
+        step = self._pcr(data, pos) if pid == self.pcr_pid else None
+        if (pid == self.rap_pid and b1 & 0x40 and data[pos + 3] & 0x10
+                and self.ready and self._is_rap(data, pos)):
+            self._open_group(data, pos, out)
+            if step is not None:
+                self._log_step(step, (self.group_id, 0))
+            return
+        # Any other packet: the PSI run before it leads no group.
+        self._mark = None
+        if not self._open:
+            self._discard()
             self.dropped += 1
             if self.dropped == _RAP_WARN_PACKETS and not self._warned:
                 self._warned = True
                 logger.warning(f"msfts: no random access point in "
                                f"{_RAP_WARN_PACKETS} packets; nothing sent")
+            if step is not None:
+                self._log_step(step, None)
             return
         self._append(data, pos)
-        if self.groups:
-            self._emit_full(out)
+        if step is not None:
+            self._log_step(step, (self.group_id, self._in_group))
+        self._emit_full(out)
+
+    def _log_step(self, step: str, at: Optional[Tuple[int, int]]) -> None:
+        where = "before the first group" if at is None else f"at {at[0]}.{at[1]}"
+        logger.info(f"msfts: {self.name or 'track'}: source PCR step "
+                    f"{step} {where}")
+
+    def _discard(self) -> None:
+        """Drop what is held while no group is open."""
+        self.dropped += len(self._pend) // (self.packet_size or TS_PACKET)
+        self._pend.clear()
 
     def _psi(self) -> None:
         """A PAT or PMT that differs from the last one."""
@@ -615,13 +733,14 @@ class TsPackager:
         """End the open track before the PSI run that changed it; the
         run waits for the next track's first random access point."""
         head = len(self._pend) if self._mark is None else self._mark
-        if self.groups and head:
+        if self._open and head:
             self._emit(head, out)
         else:
             self._drop(head)
         self._mark = 0 if self._pend else None
         self.generation += 1
         self.groups = 0
+        self._open = False
         self._key = False
         self._group_pts = None
         self.psi_changed = False
@@ -633,11 +752,11 @@ class TsPackager:
         if not self._pend:
             self._pend_at = self._now
             self._pend_idx = self.packets_in - 1
-        self._pend += data[pos:pos + TS_PACKET]
+        self._pend += data[pos - self._pre:pos + TS_PACKET]
 
     def _drop(self, size: int) -> None:
         del self._pend[:size]
-        self._pend_idx += size // TS_PACKET
+        self._pend_idx += size // (TS_PACKET + self._pre)
 
     def _pcr_at(self, idx: int) -> Optional[int]:
         """Packet `idx` on the PCR timeline: between the PCRs around it,
@@ -665,7 +784,8 @@ class TsPackager:
                             self.generation, self.group_id, pts,
                             self._pcr_at(self._pend_idx)))
         del pend[:size]
-        self._pend_idx += size // TS_PACKET
+        self._pend_idx += size // (TS_PACKET + self._pre)
+        self._in_group += 1
         self._key = False
         if self._mark is not None:
             self._mark -= size
@@ -677,7 +797,8 @@ class TsPackager:
     def _emit_full(self, out: List[TsObject]) -> None:
         obj = self._obj
         if (self._mark is not None
-                and len(self._pend) - self._mark > _RUN_PACKETS * TS_PACKET):
+                and len(self._pend) - self._mark
+                > _RUN_PACKETS * (TS_PACKET + self._pre)):
             self._mark = None   # no random access point followed the PSI
         limit = len(self._pend) if self._mark is None else self._mark
         while limit >= obj:
@@ -690,12 +811,14 @@ class TsPackager:
         holds the random access point (§5.2), so a run of `packets` or
         more makes it longer."""
         head = len(self._pend) if self._mark is None else self._mark
-        if self.groups and head:
+        if self._open and head:
             self._emit(head, out)
         elif head:
             self._drop(head)
         self._mark = None
         self._key = True
+        self._open = True
+        self._in_group = 0
         self.groups += 1
         self.group_id += 1
         self._append(data, pos)
@@ -756,14 +879,18 @@ class TsPackager:
             i = seg.find(_START, i + 3)
         return False
 
-    def _pcr(self, data, pos: int) -> None:
+    def _pcr(self, data, pos: int) -> Optional[str]:
         """Keep the PCR on a continuous timeline; measure the mux rate
-        from the packets between two a second or more apart."""
-        if not data[pos + 3] & 0x20 or data[pos + 4] < 7:
-            return
+        from the packets between two a second or more apart. Returns a
+        source PCR step's size, counted in pcr_steps."""
+        if not data[pos + 3] & 0x20 or not data[pos + 4]:
+            return None
         flags = data[pos + 5]
-        if not flags & 0x10:
-            return
+        if flags & 0x80:
+            self._disc_flag = True
+        if not flags & 0x10 or data[pos + 4] < 7:
+            return None
+        flagged, self._disc_flag = self._disc_flag, False
         b = data[pos + 6:pos + 12]
         pcr = ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1 | b[4] >> 7)
                * 300 + ((b[4] & 1) << 8 | b[5]))
@@ -773,20 +900,29 @@ class TsPackager:
         if pcrs and full < pcrs[-1][0] - _PCR_WRAP // 2:
             self._pcr_base += _PCR_WRAP
             full += _PCR_WRAP
+        step = None
+        if pcrs:
+            d = (full - pcrs[-1][0]) % _PCR_WRAP
+            if d >= _PCR_WRAP // 2:
+                d -= _PCR_WRAP
+            if flagged or d < 0 or d > _PCR_JUMP:
+                self.pcr_steps += 1
+                step = f"{d // 27_000:+d} ms" + (
+                    " (discontinuity_indicator)" if flagged else "")
         if pcrs and (flags & 0x80 or full < pcrs[-1][0]):
             # A discontinuity: go on where the last two PCRs put it.
             last, at = pcrs[-1]
-            step = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
+            rate = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
                     if len(pcrs) > 1 and at > pcrs[-2][1] else 0)
-            expect = last + int((idx - at) * step)
+            expect = last + int((idx - at) * rate)
             self._pcr_base += expect - full
             full = expect
         pcrs.append((full, idx))
         if self.bitrate is not None:
-            return
+            return step
         if self._pcr0 is None or flags & 0x80:
             self._pcr0 = (pcr, self.packets_in)
-            return
+            return step
         pcr0, n0 = self._pcr0
         dt = pcr - pcr0
         if not 0 < dt <= 10 * 27_000_000:
@@ -795,6 +931,7 @@ class TsPackager:
             self.bitrate = ((self.packets_in - n0) * TS_PACKET * 8
                             * 27_000_000 // dt)
             self.bitrate_changed = True
+        return step
 
 
 # -- subscriber: objects back in order ---------------------------------
@@ -1012,7 +1149,10 @@ class MsftsTrackPublisher(LocTrackPublisher):
     """Publishes an mpeg2ts track: each send_frame() payload is one
     object of whole TS packets, a key frame opening a group at a random
     access point. No LOC property rides the objects; `frindell` (a
-    PcrTimestamps) adds the draft-frindell-moq-timestamp ones."""
+    PcrTimestamps) adds the draft-frindell-moq-timestamp ones.
+    `pcr_steps` is the source PCR steps its packager has seen."""
+
+    pcr_steps = 0
 
     def __init__(self, session, namespace: str, trackname: str, *,
                  priority: int = 128, fetch_history_bytes: int = 0,
@@ -1279,5 +1419,5 @@ __all__ = [
     "MsftsError", "MsftsTrack", "TsObject", "TsPackager", "PacketOrder",
     "PcrTimestamps", "MsftsTrackPublisher", "MsftsTrackSubscriber",
     "check_payload",
-    "catalog_track", "init_data_ref", "track_issues",
+    "catalog_track", "init_data_ref", "track_init", "track_issues",
 ]
