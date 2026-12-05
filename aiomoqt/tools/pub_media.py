@@ -94,7 +94,8 @@ from aiomoqt.media import (
 )
 from aiomoqt.media.catalog import (
     INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
-    MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
+    MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
+    PACKAGING_LOCMAF, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
@@ -406,6 +407,7 @@ def parse_args():
     _cli.add_keepalive(parser, default=10)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
+    _cli.add_msf_version(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
@@ -721,8 +723,24 @@ def _build_catalog(args, video, audio, chunkers=None) -> Catalog:
     for t in tracks:
         if t.packaging == PACKAGING_LOCMAF:
             t.locmafVersion = LOCMAF_VERSION
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+        elif t.packaging == PACKAGING_LOC and _object_mapped(args, t):
+            t.set_param('streamMapping', STREAM_MAPPING_OBJECT)
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init or None)
+
+
+def _msf_version(args) -> str:
+    return getattr(args, 'msf_version', None) or MSF_VERSION
+
+
+def _object_mapped(args, track) -> bool:
+    """True for a LOC track sent one subgroup per object (msf-02
+    §4.1.1 streamMapping=object)."""
+    if track.role == 'audio':
+        return (getattr(args, 'audio_subgroups', None) == 'object'
+                and not getattr(args, 'datagram', False))
+    return getattr(args, 'video_subgroups', None) == 'object'
 
 
 def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
@@ -752,7 +770,8 @@ def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
             entry.locmafVersion = LOCMAF_VERSION
         tracks.append(entry)
         init.append(InitData.from_bytes(ref, t.init))
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init)
 
 
@@ -1145,7 +1164,8 @@ class _MsftsRun:
             target_latency=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
-        return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+        return Catalog(version=_msf_version(self.args),
+                       generatedAt=int(time.time() * 1000), tracks=tracks,
                        initDataList=[InitData.from_bytes(
                            entry.initRef, self.packager.init_data)])
 

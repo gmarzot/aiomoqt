@@ -41,6 +41,9 @@ Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -
 
 ## Packaging
 
+Catalogs are draft-ietf-moq-msf-02 (`"version": "draft-02"`); `--msf-version draft-01` publishes
+msf-01 for players that read only that. Subscribers read both.
+
 `--packaging loc|cmaf|locmaf`; default `loc`, `cmaf` with `--input`. `cmaf` and `locmaf` need
 `--mp4` or `--input`.
 

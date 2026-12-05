@@ -34,7 +34,7 @@ from aiomoqt.context import canonical_request_error, profile_for
 from aiomoqt.media import msfts
 from aiomoqt.media.broadcast import MediaPublisher
 from aiomoqt.media.catalog import (
-    CATALOG_TRACK_NAME, PACKAGING_MPEG2TS, Catalog, InitData,
+    CATALOG_TRACK_NAME, MSF_VERSION, PACKAGING_MPEG2TS, Catalog, InitData,
 )
 from aiomoqt.media.tspacer import PcrTimeline, paced
 from aiomoqt.messages import SubgroupHeader
@@ -51,7 +51,8 @@ from aiomoqt.types import (
     GroupOrder, MOQTDraft, ObjectStatus, SessionCloseCode, parse_draft_spec,
     MOQT_DEFAULT_DRAFTS, D16MessageType,
 )
-from aiomoqt.utils.cli import add_help, add_logging, apply_logging, run
+from aiomoqt.utils.cli import (add_help, add_logging, add_msf_version,
+                               apply_logging, run)
 
 try:
     from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -2904,6 +2905,7 @@ TS_PACKAGING = "msf-mpeg2ts"
 # DRAFT replaces them.
 TS_DRAFTS = (22, 18)
 _TS_DRAFTS: Any = None
+_TS_MSF_VERSION: Any = None
 _TS_SETUP_S = 5.0
 _TS_END_S = 10.0          # delivery deadline after the fixture's end
 _TS_QUIET_S = 0.5         # streams drain this long after the track ends
@@ -2944,6 +2946,7 @@ class _TsPublisher:
                      else f"program-{probe.programs[0][0]}")
         entry = probe.catalog_track(self.name)
         self.catalog = Catalog(
+            version=_TS_MSF_VERSION or MSF_VERSION,
             generatedAt=int(time.time() * 1000), tracks=[entry],
             initDataList=[InitData.from_bytes(entry.initRef,
                                               probe.init_data)])
@@ -3737,6 +3740,7 @@ def parse_args():
             "sent); some anonymous-scope relays reject any AUTH_TOKEN."
         ),
     )
+    add_msf_version(parser)
     add_logging(parser)
     add_help(parser)
     return parser.parse_args()
@@ -3873,8 +3877,9 @@ def main():
             sys.exit(127)
         if isinstance(args.draft, list):
             args.draft = usable
-    global _TS_DRAFTS
+    global _TS_DRAFTS, _TS_MSF_VERSION
     _TS_DRAFTS = args.draft
+    _TS_MSF_VERSION = args.msf_version
 
     # Configure logging
     log_level = apply_logging(args)

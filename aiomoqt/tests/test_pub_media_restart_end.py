@@ -241,7 +241,7 @@ def test_initial_group_id_range_and_exclusions(monkeypatch, capsys):
 
 def test_closing_catalog_is_complete_with_no_tracks():
     c = Catalog.closing(1234)
-    assert c.to_dict() == {'version': 'draft-01', 'generatedAt': 1234,
+    assert c.to_dict() == {'version': 'draft-02', 'generatedAt': 1234,
                            'isComplete': True, 'tracks': []}
     assert not c.validate()
 

@@ -28,7 +28,7 @@ from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
                                  ObjectMerge)
 from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
-    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, is_msf01,
 )
 from .loc import LocTrackPublisher, LocTrackSubscriber
 from .locmaf import (
@@ -508,6 +508,7 @@ class MediaSubscriber:
         # Location of the last catalog object applied; the joining FETCH
         # and the subscription can deliver the same or older ones late.
         self._catalog_at: Optional[tuple] = None
+        self._delta_warned = False
         self.tracks: Dict[str, LocTrackSubscriber] = {}
         self._have_catalog = asyncio.Event()
 
@@ -616,6 +617,7 @@ class MediaSubscriber:
                 logger.warning("MediaSubscriber: delta before any "
                                "independent catalog — dropped")
                 return
+            self._check_delta(update, self.catalog.version)
             self.catalog.apply(update)
         elif update.isComplete and not update.tracks and self.catalog:
             # The broadcast ended (msf-01 §11.3); its tracks stay known
@@ -627,6 +629,20 @@ class MediaSubscriber:
         if self.on_catalog:
             self.on_catalog(self.catalog)
         self._have_catalog.set()
+
+    def _check_delta(self, update: Catalog, version: Optional[str]) -> None:
+        """msf-02 §5.3: a delta carries generatedAt and no other root
+        field. No receiver rule: tolerated, warned once."""
+        if self._delta_warned or is_msf01(version):
+            return
+        issues = update.delta_extras()
+        if update.generatedAt is None:
+            issues.append("no generatedAt")
+        if issues:
+            self._delta_warned = True
+            logger.warning(f"MediaSubscriber: {self.namespace} catalog "
+                           f"delta deviates from msf-02 §5.3: "
+                           f"{', '.join(issues)}")
 
     def _locmaf_init(self, entry) -> Optional[bytes]:
         """The CMAF header of a LOCMAF track this subscriber can decode,
