@@ -6,8 +6,11 @@ moqt claim (key 65000) is a CBOR byte string, the HMAC key is derived from
 the shared secret with HKDF, and a namespace match applies to the whole
 length-prefixed namespace rather than field by field.
 """
+import base64
+import binascii
 import hashlib
 import hmac
+import os
 import time
 from typing import Any, FrozenSet, Iterable, List, Optional, Tuple, Union
 
@@ -367,3 +370,59 @@ class CatAuth:
         if not isinstance(scopes, list):
             raise _malformed()
         return Grants(exp, tuple(map(_parse_scope, scopes)))
+
+
+def decode_token_file(data: bytes) -> bytes:
+    """A token file's value: text starting "base64:" or "hex:" decodes,
+    anything else is the raw value."""
+    text = data.strip()
+    for prefix in (b"base64:", b"hex:"):
+        if not text.startswith(prefix):
+            continue
+        body = b"".join(text[len(prefix):].split())
+        try:
+            if prefix == b"hex:":
+                value = bytes.fromhex(body.decode('ascii'))
+            else:
+                body = body.replace(b"-", b"+").replace(b"_", b"/")
+                value = base64.b64decode(body + b"=" * (-len(body) % 4),
+                                         validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError(f"token file: invalid {prefix[:-1].decode()} "
+                             "text") from None
+        break
+    else:
+        value = data
+    if not text or not value:
+        raise ValueError("token file: empty token")
+    if len(value) > _MAX_TOKEN_BYTES:
+        raise ValueError("token file: token too large")
+    return value
+
+
+class TokenFileAuth:
+    """A token issued elsewhere, presented in SETUP. Client side only: the
+    file is read at each mint(), so each connect presents its current
+    contents."""
+
+    def __init__(self, path: Union[str, 'os.PathLike[str]'],
+                 token_type: int = DEFAULT_TOKEN_TYPE):
+        self.path = os.fspath(path)
+        self.token_type = int(token_type)
+
+    def __repr__(self) -> str:
+        return (f"TokenFileAuth(path={self.path!r}, "
+                f"token_type={self.token_type})")
+
+    def read(self) -> bytes:
+        """The file's token value; raises ValueError if it has none."""
+        try:
+            with open(self.path, 'rb') as f:
+                data = f.read(4 * _MAX_TOKEN_BYTES + 64)
+        except OSError as e:
+            raise ValueError(f"token file: {e}") from None
+        return decode_token_file(data)
+
+    def mint(self, *_args: Any, **_kwargs: Any) -> AuthToken:
+        """The file's current token, of `token_type`."""
+        return AuthToken(self.read(), self.token_type)

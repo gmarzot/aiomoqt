@@ -174,7 +174,7 @@ print(ok.parameters.get(ParamType.AUTH_TOKEN))
 
 Auth is control-plane only; there is no per-object authentication.
 
-For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
+For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). A client given a token instead presents it with `--auth-token-file PATH` (`TokenFileAuth`), read again at each connect. Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
 
 ## Agents
 
@@ -240,7 +240,7 @@ aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-s
 
 ## Media
 
-`aiomoqt.media` implements MSF catalogs with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
+`aiomoqt.media` implements MSF catalogs (draft-ietf-moq-msf-02 by default, msf-01 with `--msf-version draft-01`; both are read) with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf-02, version 0.4; 0.3 with `--locmaf-version 0.3`: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
 
 The [media guide](aiomoqt/media/README.md) covers every source, packaging, timing and delivery option, with recipes.
 
@@ -314,7 +314,7 @@ sub = MediaSubscriber(session, 'demo/live', on_frame=handle, on_catalog=handle_c
 catalog = await sub.start()
 ```
 
-`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-01 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
+`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-02 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
 
 End-to-end pipeline walkthroughs — file to browser, live OBS ingest, CMAF, cross-implementation consumers — are in [docs/demo-runbook.md](docs/demo-runbook.md). Load generation, ramps to a relay ceiling and host tuning for accurate runs are in [docs/bench-runbook.md](docs/bench-runbook.md).
 
@@ -408,7 +408,7 @@ aiomoqt-relay --port 4443 \
     --cert cert.pem --key key.pem --dual     # raw QUIC + WT on one port
 ```
 
-`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects.
+`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects. With several, a track pulled from one holds a paused standby on the others and, when its origin is lost, moves to the next in the order given within about a second, FETCHing what it missed.
 
 ### Relay probe
 

@@ -17,17 +17,22 @@ import contextlib
 import copy
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union
 
+from ..context import profile_for
 from ..messages import SubgroupHeader
-from ..track import PublishedTrack, SubscribedTrack, TrackState
+from ..track import (
+    SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack, SubscribedTrack, TrackState,
+)
 from ..types import (
-    MOQTMessageType, MOQTRequestError, ObjectStatus, RequestErrorCode,
+    MOQTMessageType, MOQTRequestError, ObjectStatus, ParamType,
+    RequestErrorCode,
     StreamResetCode, SubscribeDoneCode,
 )
 from ..utils.logger import get_logger
-from ..utils.object_merge import LAG_GAIN, ObjectMerge
+from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
+                                 ObjectMerge)
 from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
-    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, is_msf01,
 )
 from .loc import LocTrackPublisher, LocTrackSubscriber
 from .locmaf import (
@@ -48,6 +53,17 @@ _DEFAULT_PUBLISHER_PRIORITY = 128
 
 # Catalog history kept for FETCH: players fetch the catalog.
 CATALOG_FETCH_HISTORY = 64 << 10
+
+
+def delivery_timeout_params(session, ms: int) -> Dict[int, int]:
+    """SUBSCRIBE parameters asking for delivery timeout `ms` (0: none):
+    DELIVERY_TIMEOUT, and from d18 SUBGROUP_DELIVERY_TIMEOUT too."""
+    if not ms:
+        return {}
+    params = {int(ParamType.DELIVERY_TIMEOUT): ms}
+    if profile_for(session.negotiated_draft).vi64:
+        params[SUBGROUP_DELIVERY_TIMEOUT] = ms
+    return params
 
 
 class SharedGroup(NamedTuple):
@@ -462,7 +478,7 @@ class MediaPublisher:
 class MediaSubscriber:
     """Consumes an MSF broadcast: reads the catalog track, then
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
-    LOCMAF track only with a supported locmafVersion and an init, an
+    LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
     and Object order, see MsftsTrackSubscriber).
 
@@ -475,7 +491,8 @@ class MediaSubscriber:
     media track's SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
-    With `feeds` the tracks it carries come through its relays instead of
+    `delivery_timeout` (ms, 0 for none) goes in each media track's
+    SUBSCRIBE as its object and subgroup delivery timeouts. With `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
     mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
     the catalog through another relay as well.
@@ -489,11 +506,13 @@ class MediaSubscriber:
                  on_arrival: Optional[Callable] = None,
                  timestamp_errors: str = 'cancel',
                  repair_s: float = 0.0,
-                 feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None):
+                 feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None,
+                 delivery_timeout: int = 0):
         self.session = session
         self.namespace = namespace
         self.timestamp_errors = timestamp_errors
         self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
         self.feeds = feeds
         # Treat `namespace` as a prefix and resolve it to the namespace
         # actually being published under it (§9.4), so a subscriber can
@@ -507,6 +526,7 @@ class MediaSubscriber:
         # Location of the last catalog object applied; the joining FETCH
         # and the subscription can deliver the same or older ones late.
         self._catalog_at: Optional[tuple] = None
+        self._delta_warned = False
         self.tracks: Dict[str, LocTrackSubscriber] = {}
         self._have_catalog = asyncio.Event()
 
@@ -615,6 +635,7 @@ class MediaSubscriber:
                 logger.warning("MediaSubscriber: delta before any "
                                "independent catalog — dropped")
                 return
+            self._check_delta(update, self.catalog.version)
             self.catalog.apply(update)
         elif update.isComplete and not update.tracks and self.catalog:
             # The broadcast ended (msf-01 §11.3); its tracks stay known
@@ -627,13 +648,27 @@ class MediaSubscriber:
             self.on_catalog(self.catalog)
         self._have_catalog.set()
 
+    def _check_delta(self, update: Catalog, version: Optional[str]) -> None:
+        """msf-02 §5.3: a delta carries generatedAt and no other root
+        field. No receiver rule: tolerated, warned once."""
+        if self._delta_warned or is_msf01(version):
+            return
+        issues = update.delta_extras()
+        if update.generatedAt is None:
+            issues.append("no generatedAt")
+        if issues:
+            self._delta_warned = True
+            logger.warning(f"MediaSubscriber: {self.namespace} catalog "
+                           f"delta deviates from msf-02 §5.3: "
+                           f"{', '.join(issues)}")
+
     def _locmaf_init(self, entry) -> Optional[bytes]:
         """The CMAF header of a LOCMAF track this subscriber can decode,
-        else None: a track of an unsupported locmafVersion must not be
-        subscribed."""
-        if entry.locmafVersion not in SUPPORTED_LOCMAF_VERSIONS:
+        else None: a track of an unsupported or absent version must not
+        be subscribed (locmaf-02 §5)."""
+        if entry.locmaf_version not in SUPPORTED_LOCMAF_VERSIONS:
             logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
-                           f"(locmafVersion={entry.locmafVersion!r})")
+                           f"(LOCMAF version {entry.locmaf_version!r})")
             return None
         try:
             init = self.catalog.resolve_init(entry)
@@ -698,7 +733,9 @@ class MediaSubscriber:
                 repair_s=self.repair_s)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
-                                        init=init, **callbacks)
+                                        init=init,
+                                        version=entry.locmaf_version,
+                                        **callbacks)
         else:
             sub = LocTrackSubscriber(self.session, namespace, name,
                                      **callbacks)
@@ -715,7 +752,8 @@ class MediaSubscriber:
             if self.feeds is not None and self.feeds.carries(sub):
                 await self.feeds.attach(sub)
             else:
-                await sub.subscribe()
+                await sub.subscribe(parameters=delivery_timeout_params(
+                    self.session, self.delivery_timeout))
         except BaseException:
             self.tracks.pop(name, None)
             raise
@@ -724,10 +762,6 @@ class MediaSubscriber:
 
 # Merge state kept for this many groups behind the newest.
 _KEEP_GROUPS = 8
-# Shortest silence that loses a relay: above the jitter bursts and
-# retransmission waits of a real path, below a one-second video group.
-MIN_LOSS_SPAN_S = 0.5
-
 # FAILOVER: the active relay's span until its first object, counted
 # from its SUBSCRIBE_OK.
 FIRST_OBJECT_SPAN_S = 3.0
@@ -739,42 +773,22 @@ FAILOVER = "failover"
 HA_MODES = (MERGE, FAILOVER)
 
 
-class _Feed:
+class _Feed(ArrivalClock):
     """One relay's session and, while it carries the track, its
     subscription."""
 
     def __init__(self, key):
+        super().__init__()
         self.key = key
         self.session = None
         self.sub: Optional[SubscribedTrack] = None
         self.subscribing = False
         self.ups = 0
-        # Loop time of its last object and last Object 0, the smoothed
-        # group duration, and the largest gaps between objects in the
-        # current and the previous group.
-        self.last_rx: Optional[float] = None
         # last_rx as of its SUBSCRIBE_OK: equal until its first object.
         self.ok_rx: Optional[float] = None
-        self.last_head: Optional[float] = None
-        self.group_s: Optional[float] = None
-        self.gap = 0.0
-        self.gap_prev = 0.0
         # Counts from the merge entries it has left.
         self.won = 0
         self.copies = 0
-
-    def span(self, fallback: float) -> float:
-        """No object for this long loses the feed: a group's time, or
-        four of its largest object gaps if longer, at least
-        MIN_LOSS_SPAN_S; `fallback` until a group is timed."""
-        if self.group_s is None:
-            return max(fallback, MIN_LOSS_SPAN_S)
-        return max(self.group_s, 4 * max(self.gap, self.gap_prev),
-                   MIN_LOSS_SPAN_S)
-
-    def reset_timing(self) -> None:
-        self.last_rx = self.last_head = self.group_s = None
-        self.gap = self.gap_prev = 0.0
 
 
 class _FeedTrack(SubscribedTrack):
@@ -975,18 +989,21 @@ class MsftsFeeds:
     FAILOVER starts on the first if it is up by `wait_by` (LEAD_WAIT_S
     into attach() by default), else on the first one up.
     on_subscribed(session) runs as each subscription is made; `closed`
-    resolves when the track ends."""
+    resolves when the track ends. `delivery_timeout` is as
+    MediaSubscriber's, sent in each subscription."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
                  on_lost: Optional[Callable] = None,
-                 on_subscribed: Optional[Callable] = None):
+                 on_subscribed: Optional[Callable] = None,
+                 delivery_timeout: int = 0):
         if mode not in HA_MODES:
             raise ValueError(f"mode {mode!r}")
         self.mode = mode
         self.feeds: Dict[Any, _Feed] = {k: _Feed(k) for k in keys}
         self.setup_timeout = setup_timeout
         self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
         self.on_lost = on_lost
         self.on_subscribed = on_subscribed
         self.track: Optional[Union[MsftsTrackSubscriber, _LocRepair]] = None
@@ -1162,7 +1179,8 @@ class MsftsFeeds:
         self.merge.add(f.key)
         f.sub = sub
         try:
-            await sub.subscribe()
+            await sub.subscribe(parameters=delivery_timeout_params(
+                session, self.delivery_timeout))
         except Exception as e:
             f.subscribing = False
             if f.sub is sub:
@@ -1305,22 +1323,11 @@ class MsftsFeeds:
         gid = getattr(msg, 'group_id', None)
         gid = group_id if gid is None else gid
         oid = msg.object_id
-        if f.last_rx is not None and now - f.last_rx > f.gap:
-            f.gap = now - f.last_rx
-        f.last_rx = now
         merge = self.merge
         head = oid == 0 and getattr(msg, 'status', None) in (None, 0)
-        if head:
-            if f.last_head is not None:
-                d = now - f.last_head
-                if f.group_s is None:
-                    f.group_s = d
-                    # Its span is now its own: the watch re-times it.
-                    self._wake.set()
-                else:
-                    f.group_s += (d - f.group_s) * LAG_GAIN
-            f.last_head = now
-            f.gap_prev, f.gap = f.gap, 0.0
+        if f.note(now, head):
+            # Its span is now its own: the watch re-times it.
+            self._wake.set()
         k = (gid, subgroup_id)
         filled = (self._fill(f, k, oid)
                   if self._holes and subgroup_id is not None else None)
@@ -1480,12 +1487,14 @@ class MediaFeeds:
     down() reach all of. A track losing a relay calls on_lost(key);
     on_subscribed(session) runs as each subscription is made; `closed`
     resolves once every track has ended. `repair_s` is the FETCH budget
-    of the tracks that do not repair themselves (all but mpeg2ts)."""
+    of the tracks that do not repair themselves (all but mpeg2ts);
+    `delivery_timeout` is as MsftsFeeds'."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
                  on_lost: Optional[Callable] = None,
-                 on_subscribed: Optional[Callable] = None):
+                 on_subscribed: Optional[Callable] = None,
+                 delivery_timeout: int = 0):
         if mode not in HA_MODES:
             raise ValueError(f"mode {mode!r}")
         self.mode = mode
@@ -1495,6 +1504,7 @@ class MediaFeeds:
         self.tracks: Dict[str, MsftsFeeds] = {}
         self.setup_timeout = setup_timeout
         self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
         self.on_lost = on_lost
         self.on_subscribed = on_subscribed
         self.rejoins = 0
@@ -1523,7 +1533,8 @@ class MediaFeeds:
         tf = MsftsFeeds(self.mode, self.keys,
                         setup_timeout=self.setup_timeout,
                         repair_s=self.repair_s, on_lost=self._lost,
-                        on_subscribed=self._subscribed)
+                        on_subscribed=self._subscribed,
+                        delivery_timeout=self.delivery_timeout)
         # One wait for the first relay, shared by every track.
         if self._wait_by is None:
             self._wait_by = _now() + LEAD_WAIT_S

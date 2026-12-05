@@ -34,16 +34,15 @@ from .sources import avcc_param_sets, hvcc_param_sets, lp_to_annexb
 
 logger = get_logger(__name__)
 
-# MOQ Properties registered by loc-04 §6.1.
+# MOQ Properties registered by loc-05 §6.1.
 LOC_PROP_TIMESCALE = 0x08            # vi64: timestamp units per second
 LOC_PROP_VIDEO_FRAME_MARKING = 0x09  # bytes: RFC 9626 flags
 LOC_PROP_AUDIO_LEVEL = 0x0C          # vi64: RFC 6464 level + voice activity
 LOC_PROP_VIDEO_CONFIG = 0x0D         # bytes: extradata (avcC/hvcC/av1C…)
 LOC_PROP_AUDIO_CONFIG = 0x0F         # bytes: codec config (AAC ASC…)
 LOC_PROP_TIMESTAMP = 0x10            # vi64: µs since epoch unless TIMESCALE
-
-# Codec string (UTF-8): proposed LOC property, not in loc-04. Catalog-less
-# receivers need it to configure a decoder.
+# Codec string (UTF-8, WebCodecs registry), Track and Object scope
+# (loc-05 §2.3.1.3): what a catalog-less receiver configures a decoder by.
 LOC_PROP_CODECSTRING = 0x11
 
 # RFC 9626 short-form frame marking: Start, End, Independent.

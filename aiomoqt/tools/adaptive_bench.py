@@ -2191,7 +2191,7 @@ async def run_loopback_server(args, state: BenchState):
         host="localhost", port=args.port,
         certificate=args.cert, private_key=args.key,
         path="",
-        **_cli.transport_kwargs(args),
+        **_cli.transport_kwargs(args, listen=True, dials=True),
     )
     server.register_handler(
         MOQTMessageType.SUBSCRIBE, partial(_on_subscribe))
@@ -2882,7 +2882,7 @@ async def main():
                     initial_rate_ops=args.scenario.aggregate_ops(
                         args.scenario.start_mbps),
                     debug=args.debug,
-                    **_cli.transport_kwargs(args),
+                    **_cli.transport_kwargs(args, listen=True, dials=True),
                 )
                 sub_cfg = dict(
                     sub_id=0,

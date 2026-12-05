@@ -22,7 +22,7 @@ from typing import (
     Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set, Tuple, cast,
 )
 
-from ..types import ObjectStatus
+from ..types import MOQT_DEFAULT_PRIORITY, ObjectStatus
 from ..utils.timing import (
     OBJECT_TIMESTAMP, TIMESCALE, TIMESTAMP_MAPPING, encode_mapping,
     zigzag_encode,
@@ -1265,8 +1265,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     With `repair_s`, Objects the subscription will not deliver (the rest
     of a group whose stream was reset, groups skipped over, objects the
-    order has waited `hold_s` for) are FETCHed from the publisher, ahead
-    of live objects, and the order waits up to `repair_s` for them:
+    order has waited `hold_s` for) are FETCHed from the publisher one
+    subscriber priority below the subscription, and the order waits up
+    to `repair_s` for them; one not done by then is cancelled:
     `repairs` FETCHes sent, `repaired` Objects they brought,
     `repairs_expired` given up. A FETCH refused, cut short or empty is
     sent again through each session `repair_sources()` returns, in turn,
@@ -1315,9 +1316,13 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.ended = False
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
+        self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
 
-    async def subscribe(self, *args, **kwargs):
-        await super().subscribe(*args, **kwargs)
+    async def subscribe(self, *args, priority: Optional[int] = None,
+                        **kwargs):
+        live = MOQT_DEFAULT_PRIORITY if priority is None else priority
+        self.repair_priority = min(255, live + 1)
+        await super().subscribe(*args, priority=priority, **kwargs)
         self.session.register_stream_end_handler(self.track_alias,
                                                  self._stream_ended)
 
@@ -1411,7 +1416,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         first_group, first_object, last_group, end_object = span
         try:
             msg = session.fetch(
-                self.namespace, self.trackname, subscriber_priority=0,
+                self.namespace, self.trackname,
+                subscriber_priority=self.repair_priority,
                 start_group=first_group, start_object=first_object,
                 end_group=last_group, end_object=end_object,
                 on_object=self._on_fetch_object)
@@ -1445,7 +1451,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._repairing.pop(request_id, None)
         span, tried, got = self._repair_spans.pop(request_id)
         if not done:
-            session.unregister_fetch_object_handler(request_id)
+            session.cancel_fetch(request_id)
         if (not done or not got) and _loop_time() < due:
             # Refused, cut short or empty: another source may hold it.
             for alt in (self.repair_sources() if self.repair_sources

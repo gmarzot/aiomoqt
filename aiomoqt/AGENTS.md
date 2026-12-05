@@ -47,11 +47,15 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 `moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
 `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
-for a publisher that dials it with `--pub-ns`; `--ts --msfts` and
+for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
 the subscription missed, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
+Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
+that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
+`pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
 
 Most tools share one flag grid from `aiomoqt.utils.cli` (listed in its module docstring):
 `-N` namespace, `-T` trackname, `-s` object size, `-g` group size, `-P` streams, `-r` rate,
@@ -60,6 +64,15 @@ A dialed URL's scheme selects the transport: `moqt://host:port/path` is raw QUIC
 `https://host:port/path` or bare `host:port` is WebTransport. Listeners take `-Q` (raw QUIC),
 `-W` (WebTransport), or both on one port. `moq-interop-client` follows the interop runner's
 flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
+
+## Session metrics (experimental)
+
+`MOQTClient(session_metrics=True)` / `MOQTServer(session_metrics=True)` (tools: `--session-metrics` on
+`pub_media` and `sub_media`) makes each end serve its own view of the session once a second as JSON on
+`(".session",)/metrics`: path stats, send counters and what `session.set_metrics_source(fn)` adds.
+`session.subscribe_peer_metrics(cb)` reads the peer's; `session.metrics_snapshot()` returns this end's.
+d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
+(`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
 
 ## MCP over MoQT (experimental)
 

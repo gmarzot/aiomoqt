@@ -198,6 +198,7 @@ def parse_args(argv=None):
     _cli.add_interval(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
+    _cli.add_msf_version(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args(argv)
@@ -263,7 +264,7 @@ async def _accept(args, stack: contextlib.AsyncExitStack):
         host=args.bind, port=args.port, certificate=args.cert,
         private_key=args.key, path=args.path, use_quic=quic and not wt,
         supported_drafts=args.draft, debug=args.debug,
-        **_cli.transport_kwargs(args))
+        **_cli.transport_kwargs(args, listen=True, dials=True))
     server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE, on_namespace)
     handle = await (server.serve_dual() if quic and wt else server.serve())
     stack.callback(handle.close)
@@ -626,6 +627,7 @@ class _Ingest:
                                      p.rungs, configs)
         else:
             catalog = Catalog.from_json(self.catalog.to_json())
+        catalog.version = self.args.msf_version
         catalog.tracks = [t for t in catalog.tracks
                           if t.packaging == PACKAGING_LOC
                           and (t.name in self.sub.tracks

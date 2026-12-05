@@ -34,7 +34,9 @@ from typing import Optional, Tuple
 
 from aiomoqt.moq_fabric import (FabricNode, build_report, node_id_format,
                              parse_identity, parse_track, write_report)
+from aiomoqt.moq_fabric.node import KEEPALIVE
 from aiomoqt.moq_fabric.report import summary_line
+from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, ENCODINGS
 from aiomoqt.utils import cli as grid
 from aiomoqt.utils.certs import ensure_self_signed, find_cert, find_key
 
@@ -130,7 +132,7 @@ def parse_args(argv=None):
     grid.add_run(p)
     grid.add_logging(p)
     grid.add_interval(p)
-    grid.add_keepalive(p, default=1.5)
+    grid.add_keepalive(p, default=KEEPALIVE)
     p.add_argument('-o', '--output-file', default=None, metavar='PATH',
                    help='Report JSON, written on exit and refreshed every '
                         '-i seconds')
@@ -147,6 +149,10 @@ def parse_args(argv=None):
                    help='Announce a track (last element is the name), or '
                         'with no "/" or a trailing "/" a namespace. '
                         'Repeatable; no objects are sent')
+    p.add_argument('--encoding', type=int, choices=ENCODINGS,
+                   default=DEFAULT_ENCODING,
+                   help='MoQT draft --announce names as the encoding '
+                        f'(default: {DEFAULT_ENCODING})')
     p.add_argument('--subscribe', action='append', type=subscribe_arg,
                    default=None, metavar='NS/TRACK',
                    help='Subscribe to a track and record the SNS set that '
@@ -179,7 +185,9 @@ async def run(args) -> int:
     cert, key = _listener_cert(args)
     node = FabricNode(node_id=node_id, label=label, metric=args.node_metric,
                       peers=args.peer or (), bind=args.bind, port=args.port,
-                      cert=cert, key=key, keepalive=args.keepalive)
+                      cert=cert, key=key, keepalive=args.keepalive,
+                      **({'idle_timeout': args.idle_timeout}
+                         if args.idle_timeout is not None else {}))
     cond = args.exit_on
     print(f"moq-fabric-probe: node {node_id_format(node.node_id)} "
           f"(0x{node.node_id:016x}) contact={label!r} "
@@ -212,7 +220,7 @@ async def run(args) -> int:
     try:
         await node.start()
         for ns, name in args.announce or ():
-            node.announce(ns, name)
+            node.announce(ns, name, encoding=args.encoding)
         for ns, name in args.subscribe or ():
             node.subscribe(ns, name)
         while True:

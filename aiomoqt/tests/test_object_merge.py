@@ -4,7 +4,8 @@ import random
 
 import pytest
 
-from aiomoqt.utils.object_merge import ObjectMerge
+from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
+                                        ObjectMerge)
 
 A, B = "a", "b"
 
@@ -130,6 +131,36 @@ def test_drop_resets_what_only_that_feed_carried():
     assert m.reset == {(5, 0)} and A not in m.feeds
     assert not m.take(B, 5, 0, 8)
     assert m.drop(B) == [(6, 0)]
+
+
+def test_a_handover_keeps_open_subgroups_for_the_next_object():
+    """A feed taking over a lost one's open subgroup carries it from the
+    next object due; one left unrepaired is reset once."""
+    m = _carried_by(groups=(5, 6))
+    assert m.end(A, 5, 0, True, lambda f: True)
+    m.ended = {(5, 0)}
+    assert m.carried(A) == [((6, 0), 3)]
+    m.add(B)
+    assert m.drop(A, keep={(6, 0)}) == []
+    assert not m.take(B, 6, 0, 3)
+    assert m.take(B, 6, 0, 4)
+    m.adopt(B, (6, 0))
+    assert m.end(B, 6, 0, True, lambda f: True)
+    assert m.take(B, 7, 0, 0)
+    assert m.abandon((7, 0)) and not m.abandon((7, 0))
+    assert not m.take(B, 7, 0, 1)
+
+
+def test_arrival_clock_span():
+    c = ArrivalClock()
+    assert c.span(2.0) == 2.0 and c.span(0.1) == MIN_LOSS_SPAN_S
+    for g in range(3):
+        for o in range(10):
+            c.note(g * 1.0 + o * 0.1, o == 0)
+    assert c.group_s == pytest.approx(1.0)
+    assert c.span(9.0) == pytest.approx(1.0)
+    c.note(2.0 + 0.9 + 0.5, False)
+    assert c.span(9.0) == pytest.approx(2.0)
 
 
 def test_datagrams_are_deduplicated_exactly():

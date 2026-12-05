@@ -999,8 +999,8 @@ async def test_repair_falls_back_to_a_relay_that_has_the_range():
         async def await_fetch_done(self, request_id, timeout=None):
             return False
 
-        def unregister_fetch_object_handler(self, request_id):
-            pass
+        def cancel_fetch(self, request_id):
+            return False
     a, b = Refusing(), _FakeSession()
     got = []
     track = MsftsTrackSubscriber(a, 'ns', 't', repair_s=5.0,

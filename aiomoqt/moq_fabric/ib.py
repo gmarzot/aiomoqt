@@ -3,15 +3,18 @@ selection transit shares.
 
 Who subscribes to each track, which session reaches each subscriber node
 best, and the one SUBSCRIBE_NODE_SET per egress session that follows from
-that; plus the epoch/seq rules a subscribe advertisement is accepted by.
+that; plus the epoch/seq rules a subscribe advertisement is accepted by,
+and the encoding an announcement gives a track's objects.
 Sans-I/O: reconcile() returns the SNS changes to send.
 """
+import dataclasses
 from collections import defaultdict
-from typing import (Any, Callable, Dict, Iterable, List, NamedTuple,
-                    Optional, Sequence, Tuple)
+from typing import (Any, Callable, Dict, Iterable, Iterator, List,
+                    NamedTuple, Optional, Sequence, Tuple)
 
 from aiomoqt.moq_fabric.hashing import track_hashes
-from aiomoqt.moq_fabric.wire import NodeInfo, NodeSet, SubscribeInfo
+from aiomoqt.moq_fabric.wire import (AnnounceInfo, NodeInfo, NodeSet,
+                                     SubscribeInfo)
 
 DEFAULT_TTL_MS = 5000
 
@@ -35,6 +38,39 @@ def subscribe_outcome(prev: Optional[SubscribeInfo],
     if prev.epoch != new.epoch or not seq_newer(new.seq, prev.seq):
         return "stale"
     return "updated"
+
+
+# -- announces ------------------------------------------------------
+
+def announce_order(anns: Iterable[AnnounceInfo]) -> Iterator[AnnounceInfo]:
+    """Stored announces as sent to a peer that joins: per (hash, source)
+    the track before the namespace sharing its hash, both with the first
+    encoding stored for that name."""
+    groups: Dict[Tuple[int, int], List[AnnounceInfo]] = {}
+    for ann in anns:
+        groups.setdefault((ann.fullname_hash, ann.source), []).append(ann)
+    for group in groups.values():
+        first = group[0].encoding
+        for ann in sorted(group, key=lambda a: a.is_namespace):
+            yield (ann if ann.encoding == first
+                   else dataclasses.replace(ann, encoding=first))
+
+
+def announced_encoding(anns: Iterable[AnnounceInfo], fullname_hash: int,
+                       namespace: Optional[Sequence[bytes]] = None
+                       ) -> Optional[int]:
+    """The encoding of a track's objects: its track announce, else the
+    longest namespace announce covering `namespace`; the first stored
+    wins a tie. None when none covers it."""
+    found, depth = None, -1
+    for ann in anns:
+        if not ann.is_namespace:
+            if ann.fullname_hash == fullname_hash:
+                return ann.encoding
+        elif (namespace is not None and len(ann.namespace) > depth
+              and tuple(namespace[:len(ann.namespace)]) == ann.namespace):
+            found, depth = ann.encoding, len(ann.namespace)
+    return found
 
 
 # -- origin tracks ----------------------------------------------------

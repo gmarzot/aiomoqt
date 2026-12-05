@@ -196,12 +196,12 @@ def _injecting_publisher(sent):
         hdr = SubgroupHeader(track_alias=ok.track_alias, **kw)
         bogus = SubgroupHeader(track_alias=_HUGE_ALIAS, **kw)
         sid = await session.open_uni_stream()
-        session.stream_write(sid, bytes(hdr.serialize().data)
-                             + bytes(hdr.next_object(payload=b"x" * 20,
-                                                     extensions=None,
-                                                     object_id=0).data)
-                             + bytes(bogus.serialize().data))
-        sent.append(sid)
+        head = (bytes(hdr.serialize().data)
+                + bytes(hdr.next_object(payload=b"x" * 20, extensions=None,
+                                        object_id=0).data))
+        tail = bytes(bogus.serialize().data)
+        session.stream_write(sid, head + tail)
+        sent.append((len(head), tail))
     return on_subscribe
 
 
@@ -252,7 +252,9 @@ async def test_second_subgroup_header_closes_with_the_field_named(
               f"{(1 << 62) - 1} at offset 1")
     assert closes == [(SessionCloseCode.PROTOCOL_VIOLATION, reason)]
     assert sent
+    offset, tail = sent[0]
     lines = [r.getMessage() for r in caplog.records
-             if r.getMessage().endswith(reason)]
+             if r.getMessage().endswith(
+                 f": {reason}; stream offset {offset}, bytes {tail.hex()}")]
     assert lines and lines[0].startswith("MOQT stream("), lines
     assert "Python int too large" not in caplog.text

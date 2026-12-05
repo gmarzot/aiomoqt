@@ -90,14 +90,21 @@ Routing model (cross-session, single relay instance):
     first waits for a publisher, so viewers that reconnect after a
     restart before their publishers are answered.
   - PUBLISH_NAMESPACE_DONE: drop that session's hold on the namespace.
+  - --upstream origins: a track pulled from one holds a paused standby
+    SUBSCRIBE (Forward State 0) on each other, in --upstream order. When
+    the serving origin closes, sends GOAWAY, or is silent past the
+    track's span while the first standby shows newer objects, that
+    standby is raised and serves, and the objects in between are
+    fetched through it onto the same downstream subscriptions.
 
 moq-fabric (--peer, --peer-port): the relay is also a fabric node, on its
 own UDP port, forwarding for other nodes. A track the fabric announces
 is pulled from it when no
 local publisher serves it, its objects deduplicated by Location; local
-PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric, and a
-fabric subscribe to one is served from local publishers only. The fabric
-subscribe is withdrawn at --pause-after like any upstream.
+PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric with the
+publisher's MoQT draft as the encoding, and a fabric subscribe to one is
+served from local publishers only, its objects framed in that encoding.
+The fabric subscribe is withdrawn at --pause-after like any upstream.
 
 Run on UDP/4443 with the runner's /certs convention:
 
@@ -167,7 +174,8 @@ from aiomoqt.types import (
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
-from aiomoqt.utils.object_merge import ObjectMerge
+from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
+                                        ObjectMerge)
 from aiomoqt.messages import FetchHeader, SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.data import (FETCH_FLAGS_END_TIMED_OUT, FetchObject,
@@ -191,7 +199,8 @@ from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
 from aiomoqt.tools import relay_status
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              HopRetiring, node_id_format, parse_identity)
-from aiomoqt.moq_fabric.wire import DEFAULT_NODE_METRIC
+from aiomoqt.moq_fabric.inner import draft_encoding
+from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
 from aiomoqt import delivery as _delivery
@@ -250,6 +259,21 @@ _upstreams: list = []
 # Upstream URLs the relay was asked to dial; an empty list means there is
 # nothing to wait for.
 _upstream_urls: list = []
+# id(session) -> the --upstream URL it was dialled for.
+_upstream_url: dict = {}
+# Dialled origins' QUIC idle timeout and keep-alive: the smaller idle
+# timeout of the two sides applies, so a dead origin is seen within this.
+UPSTREAM_IDLE_S = 3.0
+UPSTREAM_KEEPALIVE_S = 1.0
+# How often tracks with a paused standby are checked for silence.
+SILENCE_CHECK_S = 0.1
+# Least time a probed standby has to deliver objects newer than the last.
+PROBE_MIN_S = 1.0
+# Delay before a failed standby SUBSCRIBE is tried again, doubling on
+# each failure up to the max.
+STANDBY_RETRY_S = 2.0
+STANDBY_RETRY_MAX_S = 60.0
+_silence_watch = None
 
 # Redial delay for a lost upstream. Short: a subscriber arriving while
 # the relay has no upstream is answered with an error, so the window
@@ -279,6 +303,11 @@ FILL_UPSTREAM_S = 10.0
 # Longest a SUBSCRIBE waits on an upstream FETCH for the group head the
 # upstream subscription did not deliver.
 BACKFILL_S = 2.0
+# Most upstream FETCHes one FETCH sends for spans its cache lacks.
+GAP_FETCHES = 8
+# Spans fetched upstream remembered per track, so none is asked twice.
+GAP_FILLED_MAX = 64
+_GROUP_ENDS = (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)
 # Longest a SUBSCRIBE that resumes a paused upstream waits for its
 # REQUEST_OK and the publisher's Largest.
 RESUME_REPLY_S = 1.0
@@ -374,32 +403,117 @@ async def _await_upstream(timeout: float = None) -> bool:
     return True
 
 
-async def _dial_upstream(url: str, draft) -> None:
-    """Hold a session open to an upstream origin for the process's life."""
+async def _dial_upstream(url: str, draft, auth=None) -> None:
+    """Hold a session open to an upstream origin for the process's life,
+    presenting `auth` in SETUP."""
     _upstream_urls.append(url)
+    _watch_silence()
     ep = parse_relay_url(url)
-    # An upstream with no subscribers sends nothing, and an origin will
-    # close a silent connection on its idle timeout: PING keeps it.
+    # PING keeps a session with nothing to carry inside the idle timeout.
     client = MOQTClient(ep.host, ep.port, path=ep.path,
                         use_quic=ep.use_quic, verify_tls=False,
-                        supported_drafts=draft, keep_alive_interval=10)
+                        supported_drafts=draft,
+                        keep_alive_interval=UPSTREAM_KEEPALIVE_S,
+                        idle_timeout=UPSTREAM_IDLE_S, auth=auth)
     while True:
         try:
             async with client.connect() as session:
                 await session.client_session_init()
+                session.on_goaway = (
+                    lambda _msg, rid, s=session:
+                    _upstream_goaway(s) if rid is None else None)
+                _upstream_url[id(session)] = url
                 _upstreams.append(session)
                 logger.info(f"relay: upstream connected {url} "
                             f"draft={session.negotiated_draft}")
+                _arm_dialled(session)
                 try:
                     await session.async_closed()
                 finally:
                     if session in _upstreams:
                         _upstreams.remove(session)
+                    _forget_session(session)
+                    _upstream_url.pop(id(session), None)
         except Exception as e:
             logger.info(f"relay: upstream {url} unavailable: {e}")
         logger.info(f"relay: retrying upstream {url} in "
                     f"{UPSTREAM_REDIAL_S}s")
         await asyncio.sleep(UPSTREAM_REDIAL_S)
+
+
+def _rank(session) -> int:
+    """`session`'s place in the --upstream list."""
+    url = _upstream_url.get(id(session))
+    return (_upstream_urls.index(url) if url in _upstream_urls
+            else len(_upstream_urls))
+
+
+def _dialled() -> list:
+    """Connected dialled origins not going away, in --upstream order."""
+    return sorted(_upstreams, key=_rank)
+
+
+def _upstream_goaway(session) -> None:
+    """A dialled origin sent GOAWAY: it takes no new requests, and each
+    track it serves fails over now. With no standby a track stays on it
+    until the session closes."""
+    if session in _upstreams:
+        _upstreams.remove(session)
+    logger.info(f"relay: upstream {_upstream_url.get(id(session))} sent "
+                f"GOAWAY: failing over its tracks")
+    for key, track in list(_tracks.items()):
+        for f in [f for f in track.warm if f.session is session]:
+            track.drop_feed(f)
+        if _upstream_session(track) is session:
+            track.fail_over(key)
+
+
+def _warm_wanted(track, session) -> bool:
+    """`session`, a connected dialled origin, may hold a paused standby
+    of `track`, a live track served by another dialled origin."""
+    return (session in _upstreams and _session_live(session)
+            and not track._closed and not track.finished
+            and track.pending_publish is None and track._end_at is None
+            and id(_upstream_session(track)) in _upstream_url
+            and not track.feeds_from(session))
+
+
+def _arm_standbys(track) -> None:
+    """A paused standby of `track` on each other dialled origin."""
+    for session in _dialled():
+        if _warm_wanted(track, session):
+            _spawn(_subscribe_warm(track, session))
+
+
+def _arm_dialled(session) -> None:
+    """A dialled origin (re)connected: a paused standby on it of each
+    track another dialled origin serves."""
+    for track in list(_tracks.values()):
+        if _warm_wanted(track, session):
+            _spawn(_subscribe_warm(track, session))
+
+
+def _watch_silence() -> None:
+    global _silence_watch
+    if _silence_watch is None or _silence_watch.done():
+        _silence_watch = asyncio.ensure_future(_check_silence())
+
+
+async def _check_silence() -> None:
+    """Probe a paused standby of each track silent past its span, settle
+    probes, and retry failed standby SUBSCRIBEs."""
+    while _upstream_urls:
+        await asyncio.sleep(SILENCE_CHECK_S)
+        now = time.monotonic()
+        for track in list(_tracks.values()):
+            if track._clock is not None:
+                track.check_silence(now)
+            if track._warm_retry:
+                for session in _dialled():
+                    due = track._warm_retry.get(id(session))
+                    if due is not None and now >= due[0] and \
+                            _warm_wanted(track, session):
+                        _spawn(_subscribe_warm(track, session))
 
 
 def _announced_match(ns: tuple) -> list[tuple]:
@@ -430,7 +544,8 @@ def _track_live(track) -> bool:
     if track.pending_publish is not None:
         return _session_live(track.pending_publish[0])
     return (_session_live(_upstream_session(track))
-            or any(_session_live(f.session) for f in track.standby))
+            or any(_session_live(f.session) for f in track.standby)
+            or any(_session_live(f.session) for f in track.warm))
 
 
 def _upstream_session(track):
@@ -478,7 +593,7 @@ def _publishers_for(ns: tuple, name=None) -> list:
     # An origin we dialled advertises nothing to us, so ask it last:
     # _establish_upstream tries candidates in turn and moves on when one
     # does not serve the track.
-    for sess in _upstreams:
+    for sess in _dialled():
         if id(sess) not in seen:
             seen.add(id(sess))
             out.append(sess)
@@ -1609,10 +1724,12 @@ class _RelayDelivery:
         if not (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 ) and ((id(session), gid, sgid) not in track._streams
                        or (gid, sgid) in track._ends_due):
-            if _fanout and not _fanout_paused and status in _STREAM_ENDS:
-                # Fanout on: a stream end leaves now, so the lane is idle
-                # when the next group starts. A marker on its open stream
-                # is written with the FIN; a FIN with no stream is done.
+            if (_fanout and not _fanout_paused and status in _STREAM_ENDS
+                    and len(track.downstream) >= FANOUT_MIN):
+                # Fanout on, with viewers enough to form one: a stream end
+                # leaves now, so the lane is idle when the next group
+                # starts. A marker on its open stream is written with the
+                # FIN; a FIN with no stream is done.
                 if (id(session), gid, sgid) not in track._streams:
                     return True if oid is None and status == "END" else None
                 if oid is None:
@@ -2113,6 +2230,42 @@ class _PushedFeed(_Feed):
                 is self.handler)
 
 
+class _WarmFeed(_Feed):
+    """A paused standby SUBSCRIBE on a dialled origin (Forward State 0):
+    it carries nothing until a failover raises it."""
+
+    __slots__ = ("rx", "until")
+
+    def __init__(self):
+        super().__init__()
+        # Objects received.
+        self.rx = 0
+        # While probed: when the probe gives up.
+        self.until = None
+
+    @property
+    def url(self):
+        return _upstream_url.get(id(self.session))
+
+
+class _Repair:
+    """After a failover to a paused standby: the objects from `start` up
+    to the feed's first live one are fetched through it, and what it
+    delivers meanwhile is held."""
+
+    __slots__ = ("feed", "start", "keep", "first", "held", "task", "budget")
+
+    def __init__(self, feed, start, keep, budget):
+        self.feed = feed
+        self.start = start
+        # Subgroups the lost feed left open.
+        self.keep = keep
+        self.first = None
+        self.held: list = []
+        self.task = None
+        self.budget = budget
+
+
 def _ignore_object(*_args, **_kw) -> None:
     """A closed track's upstream on_object."""
 
@@ -2142,6 +2295,23 @@ class _RelayedTrack:
         self.feed = None
         # Sessions a standby SUBSCRIBE is outstanding on.
         self._joining: set = set()
+        # Paused standbys on other dialled origins, in --upstream order.
+        self.warm: list[_WarmFeed] = []
+        # The paused standby raised to see whether it carries newer objects.
+        self._probe = None
+        # last_rx of the silence last probed: one probe per silence.
+        self._probed_at = None
+        # Arrivals of taken objects, sampled by the silence check once a
+        # paused standby is armed, and (_objects_in, _groups_in) at the
+        # last sample.
+        self._clock = None
+        self._seen = (0, 0)
+        # A probe switches on an object past this Location.
+        self._probe_from = None
+        self._repair = None
+        # id(session) -> (when a failed standby SUBSCRIBE on it is retried,
+        # the delay that set).
+        self._warm_retry: dict = {}
         # Location of the End of Track taken: nothing past it is forwarded
         # and no standby takes over.
         self._end_at = None
@@ -2280,8 +2450,11 @@ class _RelayedTrack:
         # (group, 0) for groups whose Object 0 arrived from upstream:
         # complete from it.
         self._heads = _GroupKeys()
-        # Locations a backfill FETCH cached; the live copy is dropped.
-        self._backfilled = set()
+        # Location -> True: a backfill FETCH cached it, its live copy is
+        # dropped; False: a gap FETCH cached it, its live copy is not.
+        self._backfilled = {}
+        # [lo, hi] spans the cache lacked that upstream was asked for.
+        self._filled = []
         # Track Properties as last received from upstream (§8.4): sent on
         # every reply for the track, replaced whole, never merged.
         self.properties: dict = {}
@@ -2341,13 +2514,233 @@ class _RelayedTrack:
         for f in self.standby:
             f.release(cancel=True)
         self.standby.clear()
+        for f in self.warm:
+            f.release(cancel=True)
+            f.sub.on_object = _ignore_object
+            f.sub.on_done = None
+        self.warm.clear()
+        self._probe = None
+        rep = self._repair
+        self._repair = None
+        if rep is not None and rep.task is not None:
+            rep.task.cancel()
 
     def feeds_from(self, session) -> bool:
         """`session` feeds this track, or a standby SUBSCRIBE is
         outstanding on it."""
         return (_upstream_session(self) is session
                 or id(session) in self._joining
-                or any(f.session is session for f in self.standby))
+                or any(f.session is session for f in self.standby)
+                or any(f.session is session for f in self.warm))
+
+    def add_warm(self, feed) -> None:
+        self.warm.append(feed)
+        self.warm.sort(key=lambda f: _rank(f.session))
+        if self._clock is None:
+            self._clock = ArrivalClock()
+            self._seen = (self._objects_in, self._groups_in)
+        feed.session.register_stream_end_handler(
+            feed.sub.track_alias,
+            lambda g, sg, clean=True, reset_code=0, f=feed:
+            self.on_warm_end(f, g, sg, clean, reset_code))
+
+    def on_warm(self, feed, msg, size, ts, group_id, subgroup_id) -> None:
+        """An object from a paused standby: dropped unless it serves the
+        track, or a probe of it shows an object newer than the last."""
+        feed.rx += 1
+        if self._closed:
+            return
+        if feed is not self.feed:
+            if feed is not self._probe:
+                return
+            gid = getattr(msg, "group_id", None)
+            gid = group_id if gid is None else gid
+            if (gid, msg.object_id) <= self._probe_from:
+                return
+            self.promote(feed, "silent")
+        rep = self._repair
+        if rep is None or rep.feed is not feed:
+            self.on_object(msg, size, ts, group_id, subgroup_id, feed=feed)
+            return
+        rep.held.append((False, msg, size, ts, group_id, subgroup_id))
+        if rep.first is None:
+            gid = getattr(msg, "group_id", None)
+            self._repair_first(rep, (group_id if gid is None else gid,
+                                     msg.object_id))
+
+    def on_warm_end(self, feed, group_id, subgroup_id, clean=True,
+                    reset_code=0) -> None:
+        if feed is not self.feed:
+            return
+        rep = self._repair
+        if rep is not None and rep.feed is feed:
+            rep.held.append((True, group_id, subgroup_id, clean, reset_code))
+            return
+        self.on_stream_end(group_id, subgroup_id, clean, reset_code,
+                           feed=feed)
+
+    def check_silence(self, now) -> None:
+        """No object for the track's span while a paused standby exists:
+        raise the first to see whether it carries newer objects. A probe
+        that shows none by its deadline is paused again."""
+        clock = self._clock
+        n, g = self._objects_in, self._groups_in
+        seen_n, seen_g = self._seen
+        if n != seen_n:
+            self._seen = (n, g)
+            clock.note(now, g - seen_g)
+        p = self._probe
+        if p is not None:
+            if n != seen_n:
+                self._end_probe("the serving feed resumed")
+            elif p.until is not None and now < p.until and p in self.warm:
+                return
+            else:
+                self._end_probe("nothing newer")
+            return
+        if (self._repair is not None or self.paused or self.finished
+                or self._closed or self.attaching
+                or self._end_at is not None):
+            return
+        last = clock.last_rx
+        if last is None or last == self._probed_at or self._last_gid is None:
+            return
+        span = clock.span(MIN_LOSS_SPAN_S)
+        if now - last < span:
+            return
+        nxt = next((f for f in self.warm if _session_live(f.session)
+                    and f.session in _upstreams), None)
+        if nxt is None:
+            return
+        self._probed_at = last
+        self._probe = nxt
+        g = self._last_gid
+        opens = [o for k, o in self.merge.carried(self.feed) if k[0] == g]
+        self._probe_from = (g, max(opens) if opens else U64_MAX)
+        nxt.until = now + max(span, PROBE_MIN_S)
+        nxt.update(1)
+        logger.info(f"relay: upstream {self.key} silent "
+                    f"{now - last:.2f}s: probing the standby on {nxt.url}")
+
+    def _end_probe(self, why) -> None:
+        p, self._probe = self._probe, None
+        p.until = None
+        p.update(0)
+        logger.info(f"relay: standby {self.key} on {p.url} paused again: "
+                    f"{why}")
+
+    def promote(self, nxt, why) -> None:
+        """Paused standby `nxt` takes over: its Forward State is raised,
+        the lost feed is dropped, and the objects between the last taken
+        and its first live one are fetched through it. Subscribers keep
+        their subscriptions."""
+        if self._repair is not None:
+            self._repair_done(self._repair, None)
+        if nxt in self.warm:
+            self.warm.remove(nxt)
+        probed = self._probe is nxt
+        self._probe = None
+        nxt.until = None
+        old = self.feed
+        old_session = _upstream_session(self)
+        old_url = _upstream_url.get(id(old_session))
+        old_rid = getattr(self.upstream, "request_id", None)
+        open_ = self.merge.carried(old)
+        starts = [(k[0], last + 1) for k, last in open_]
+        if not starts and self._last_gid is not None:
+            starts.append((self._last_gid + 1, 0))
+        self.release_upstream()
+        self._unlink_upstream()
+        if old_rid is not None and _session_live(old_session):
+            _cancel_request(old_session, old_rid)
+        self.upstream = nxt.sub
+        self.upstream_alias = nxt.sub.track_alias
+        self.upstream_request_id = None
+        self.publish_msg = None
+        self.feed = nxt
+        self._upstream_ended = nxt.ended
+        self.properties = nxt.props
+        if self._done_timer is not None:
+            self._done_timer.cancel()
+            self._done_timer = None
+        self._pending_done = None
+        self.merge.add(nxt)
+        keep = {k for k, _ in open_}
+        for k in self.merge.drop(old, keep):
+            self.queue.put_nowait((k[0], k[1], None, None, None, None,
+                                   "RESET", StreamResetCode.CANCELLED))
+        if not probed:
+            nxt.update(1)
+        budget = self._clock.span(MIN_LOSS_SPAN_S)
+        rep = self._repair = _Repair(nxt, min(starts, default=None), keep,
+                                     budget)
+        asyncio.get_running_loop().call_later(
+            budget, self._repair_unstarted, rep)
+        self._clock.last_rx = time.monotonic()
+        self._ensure_drain()
+        logger.info(f"relay: upstream {self.key} failed over ({why}) from "
+                    f"{old_url} to {nxt.url}, alias={self.upstream_alias}, "
+                    f"{len(self.warm)} standby")
+        _arm_standbys(self)
+
+    def _repair_unstarted(self, rep) -> None:
+        if self._repair is rep and rep.first is None:
+            self._repair_done(rep, None)
+
+    def _repair_first(self, rep, first) -> None:
+        rep.first = first
+        if rep.start is None or rep.start >= first:
+            self._repair_done(rep, [])
+            return
+        rep.task = asyncio.ensure_future(_gap_fetch(self, rep))
+
+    def _repair_done(self, rep, objs) -> None:
+        """Apply the fetched objects `objs` in order, ending the subgroups
+        they complete, then what the feed delivered meanwhile. With None
+        the lost feed's open subgroups are reset instead."""
+        if self._repair is not rep:
+            return
+        self._repair = None
+        feed = rep.feed
+        if objs is None:
+            reset = [k for k in sorted(rep.keep) if self.merge.abandon(k)]
+            for k in reset:
+                self.queue.put_nowait((k[0], k[1], None, None, None, None,
+                                       "RESET", StreamResetCode.CANCELLED))
+            logger.info(f"relay: gap repair {self.key} from {rep.start} "
+                        f"failed: {len(reset)} subgroup(s) reset")
+        elif rep.first is not None:
+            touched = set(rep.keep)
+            for o in sorted(objs, key=lambda o: (
+                    o.group_id, o.subgroup_id or 0, o.object_id)):
+                sg = o.subgroup_id or 0
+                touched.add((o.group_id, sg))
+                self.on_object(o, len(o.payload), None, o.group_id, sg,
+                               feed=feed)
+            # Fetched objects are no sample of arrival timing.
+            self._seen = (self._objects_in, self._groups_in)
+            # The range ends at the first live object: groups before its
+            # own came whole.
+            for k in sorted(touched):
+                if k[0] >= rep.first[0]:
+                    continue
+                self.merge.adopt(feed, k)
+                if self.merge.end(feed, k[0], k[1], True, self._carried):
+                    self.queue.put_nowait((k[0], k[1], None, None, None,
+                                           None, "END", 0))
+                    self._ended.add(k)
+                    self._end_due(k, 1)
+            if objs:
+                logger.info(f"relay: gap repair {self.key} fetched "
+                            f"{len(objs)} object(s) {rep.start}.."
+                            f"{rep.first}")
+        if feed is self.feed and not self._closed:
+            for item in rep.held:
+                if item[0]:
+                    self.on_stream_end(*item[1:], feed=feed)
+                else:
+                    self.on_object(*item[1:], feed=feed)
+        self._ensure_drain()
 
     def add_standby(self, feed) -> None:
         self.standby.append(feed)
@@ -2376,6 +2769,14 @@ class _RelayedTrack:
     def drop_feed(self, feed) -> bool:
         """A standby's subscription or PUBLISH ended, or its session
         closed."""
+        if feed in self.warm:
+            self.warm.remove(feed)
+            if self._probe is feed:
+                self._probe = None
+            feed.release(cancel=True)
+            logger.info(f"relay: standby {self.key} on {feed.url} lost, "
+                        f"{len(self.warm)} standby")
+            return True
         if feed not in self.standby:
             return False
         self.standby.remove(feed)
@@ -2389,14 +2790,19 @@ class _RelayedTrack:
         if self._closed or self.pending_publish is not None:
             return False
         live = [f for f in self.standby if _session_live(f.session)]
+        warm = [f for f in self.warm
+                if _session_live(f.session) and f.session in _upstreams]
         if self._end_at is not None:
-            if live:
+            if live or warm:
                 logger.info(f"relay: upstream {key} ended after End of "
-                            f"Track {self._end_at}; {len(live)} standby "
-                            f"not taken over, ending the track")
+                            f"Track {self._end_at}; {len(live + warm)} "
+                            f"standby not taken over, ending the track")
             return False
         if not live:
-            return False
+            if not warm:
+                return False
+            self.promote(warm[0], "origin lost")
+            return True
         nxt = live[0]
         self.standby.remove(nxt)
         old = self.feed
@@ -2772,7 +3178,7 @@ class _RelayedTrack:
     def _release_done(self, status, reason, key) -> None:
         """The held PUBLISH_DONE: a standby takes over unless an End of
         Track came first, else the terminal."""
-        if self.standby and self.fail_over(key):
+        if (self.standby or self.warm) and self.fail_over(key):
             return
         self._enqueue_terminal(status, reason, key)
 
@@ -2931,7 +3337,8 @@ class _RelayedTrack:
         self.merge = ObjectMerge(self._ended)
         self._heads = _GroupKeys()
         self._opened = set()
-        self._backfilled = set()
+        self._backfilled = {}
+        self._filled = []
         self._fanout_seen = set()
         self._lost = {}
         self._gaps = []
@@ -3087,13 +3494,14 @@ class _RelayedTrack:
                 self._replay(shape)
                 continue
             if oid is not None:
-                if (gid, oid) in self._backfilled:
-                    self._backfilled.discard((gid, oid))
+                fetched = self._backfilled.pop((gid, oid), None)
+                if fetched:
                     continue
                 cost = retained_object_bytes(payload, exts)
                 born = time.monotonic()
-                self._remember(gid, sgid, oid, payload, exts, prio, status,
-                               shape, cost, born)
+                if fetched is None:
+                    self._remember(gid, sgid, oid, payload, exts, prio,
+                                   status, shape, cost, born)
             else:
                 cost = 0
                 born = None
@@ -3101,7 +3509,11 @@ class _RelayedTrack:
                          shape, {}, cost, born)
             targets = self.downstream
             first = None
-            if _fanout:
+            # A track with fewer viewers than FANOUT_MIN and no fanout
+            # state takes the lanes path alone.
+            if _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
+                            or self._fanout_first
+                            or self._fanout_dg is not None):
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
@@ -3682,6 +4094,8 @@ class _RelayedTrack:
                  else self.largest[0] if self.largest else 0)
         if self._lost:
             self._lost = {g: o for g, o in self._lost.items() if g >= floor}
+        if self._filled:
+            self._filled = [f for f in self._filled if f[1][0] >= floor]
         if self._gaps:
             oldest = head
             self._gaps = [g for g in self._gaps if g[1] is None
@@ -3701,7 +4115,8 @@ class _RelayedTrack:
             low = self._state_floor = max(first, newest - STATE_GROUPS + 1)
             self.merge.prune(low)
             self._opened = {k for k in self._opened if k[0] >= low}
-            self._backfilled = {k for k in self._backfilled if k[0] >= low}
+            self._backfilled = {k: v for k, v in self._backfilled.items()
+                                if k[0] >= low}
             self._stopped = {k for k in self._stopped if k[1] >= low}
             if _fanout:
                 for k in [k for k in self._fanouts if k[0] < low]:
@@ -3821,6 +4236,88 @@ class _RelayedTrack:
         if out:
             _budget.touch(self)
         return out
+
+    def cache_holes(self, start, end, objs) -> list:
+        """[lo, hi] spans within [start, end] the cache lacks around
+        `objs`, its cached_range(start, end): Object IDs skipped within a
+        group, a group's missing head with the tail of the group before
+        it, and skipped groups. A group's tail before a held head counts
+        as complete. Spans already asked upstream are left out."""
+        seq = [((o[0], o[2]), o[6]) for o in objs]
+        before, after = self._cached_before(start), self._cached_after(end)
+        if before is not None:
+            seq.insert(0, before)
+        if after is not None:
+            seq.append((after, None))
+        holes = []
+        for (a, status), (b, _) in zip(seq, seq[1:]):
+            if a[0] == b[0]:
+                if b[1] <= a[1] + 1:
+                    continue
+                lo, hi = (a[0], a[1] + 1), (b[0], b[1] - 1)
+            elif b[1]:
+                lo = ((a[0] + 1, 0) if status in _GROUP_ENDS
+                      else (a[0], a[1] + 1))
+                hi = (b[0], b[1] - 1)
+            elif b[0] > a[0] + 1:
+                lo, hi = (a[0] + 1, 0), (b[0] - 1, U64_MAX)
+            else:
+                continue
+            lo = max(lo, start)
+            hi = hi if end is None else min(hi, end)
+            if lo <= hi and not any(f[0] <= lo and hi <= f[1]
+                                    for f in self._filled):
+                holes.append((lo, hi))
+        return holes
+
+    def _cached_before(self, loc):
+        """(Location, status) of the last cached object before `loc`."""
+        groups = list(self._cache.groups())
+        i = bisect_right(groups, loc[0])
+        for gid in reversed(groups[:i]):
+            held = [(o, st) for o, st in self._cache.group_oids(gid)
+                    if (gid, o) < loc]
+            if held:
+                o, st = max(held)
+                return (gid, o), (None if st < 0 else st)
+        return None
+
+    def _cached_after(self, loc):
+        """Location of the first cached object after `loc`."""
+        if loc is None:
+            return None
+        groups = list(self._cache.groups())
+        for gid in groups[bisect_left(groups, loc[0]):]:
+            held = [o for o, _ in self._cache.group_oids(gid)
+                    if (gid, o) > loc]
+            if held:
+                return gid, min(held)
+        return None
+
+    def note_filled(self, lo, hi) -> None:
+        self._filled.append((lo, hi))
+        del self._filled[:-GAP_FILLED_MAX]
+
+    def cache_fetched(self, objs) -> None:
+        """Cache fetch tuples the cache does not hold; a live copy that
+        follows is forwarded, not cached again."""
+        if not objs or self._closed or self.finished:
+            return
+        held = {(c[0], c[2]) for c in self._cache.between(
+            objs[0][0], objs[-1][0])}
+        now = time.monotonic()
+        new = [(o[0], o[1], o[2], bytes(o[3] or b""), o[4] or None, o[5],
+                o[6], None, now) for o in objs if (o[0], o[2]) not in held]
+        if not new:
+            return
+        self._cache.merge(new)
+        if now < self._born_floor:
+            self._born_floor = now
+        self._sync_cache()
+        _budget.touch(self)
+        for c in new:
+            self._backfilled.setdefault((c[0], c[2]), False)
+        self._evict()
 
     def _short(self, gid, start) -> bool:
         """A subscription starting at `start` is owed objects of group
@@ -4261,6 +4758,8 @@ def _forget_session(session) -> None:
         track.drop_session(session)
         for f in [f for f in track.standby if f.session is session]:
             track.drop_feed(f)
+        for f in [f for f in track.warm if f.session is session]:
+            track.drop_feed(f)
         if _upstream_session(track) is session or (
                 track.pending_publish is not None
                 and track.pending_publish[0] is session):
@@ -4496,6 +4995,7 @@ async def _establish_upstream(ns, track_name, forward=True, sub=None,
             if _track_live(track):
                 return track, None
             logger.info(f"relay: dropping stale track {key}")
+            track.finish(reason="upstream gone")
             track.close()
             _drop_track(key, track)
         entry = _Establishing(key)
@@ -4592,7 +5092,7 @@ async def _backfill(track, msg, largest) -> None:
     track._sync_cache()
     _budget.touch(track)
     track._evict()
-    track._backfilled.update((c[0], c[2]) for c in new)
+    track._backfilled.update(((c[0], c[2]), True) for c in new)
     # Groups before complete_from's came whole: a replay FINs them.
     track._ended.update((c[0], c[1]) for c in new if c[0] < cf[0])
     track.complete_from = start
@@ -4858,6 +5358,7 @@ async def _subscribe_publishers(entry):
         for other in _announcers(ns):
             if all(other is not p for p in tried):
                 _spawn(_subscribe_standby(track, other))
+        _arm_standbys(track)
         return track, None
     return None, refusal
 
@@ -4919,6 +5420,71 @@ async def _subscribe_standby(track, pub) -> None:
     logger.info(f"relay: standby upstream established ns={ns} "
                 f"track={name} alias={feed.sub.track_alias} -> "
                 f"{1 + len(track.standby)} publisher(s)")
+
+
+async def _subscribe_warm(track, pub) -> None:
+    """A paused standby of `track` on dialled origin `pub`: SUBSCRIBE
+    with Forward State 0, raised only to take over."""
+    if not _warm_wanted(track, pub):
+        return
+    key = track.key
+    ns, track_name = key
+    name = (track_name.decode() if isinstance(track_name, bytes)
+            else track_name)
+    feed = _WarmFeed()
+    feed.sub = SubscribedTrack(
+        pub, ns, name,
+        on_object=lambda m, n, ts, g, sg, f=feed: track.on_warm(
+            f, m, n, ts, g, sg),
+        on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
+    track._joining.add(id(pub))
+    try:
+        await feed.sub.subscribe(timeout=10.0, forward=0)
+    except Exception as e:
+        logger.info(f"relay: standby subscribe {key} on "
+                    f"{_upstream_url.get(id(pub))} failed: {e}")
+        if _session_live(pub):
+            last = track._warm_retry.get(id(pub))
+            delay = (STANDBY_RETRY_S if last is None
+                     else min(last[1] * 2, STANDBY_RETRY_MAX_S))
+            track._warm_retry[id(pub)] = (time.monotonic() + delay, delay)
+        return
+    finally:
+        track._joining.discard(id(pub))
+    feed.bound = True
+    rid = getattr(feed.sub, "request_id", None)
+    feed.props = _track_properties(pub, _subscribe_ok_for(pub, rid))
+    if not _warm_wanted(track, pub) or _mandatory(pub, feed.props):
+        feed.release(cancel=True)
+        return
+    track._warm_retry.pop(id(pub), None)
+    track.add_warm(feed)
+    logger.info(f"relay: standby {key} armed on {feed.url} (paused), "
+                f"alias={feed.sub.track_alias}, {len(track.warm)} standby")
+
+
+async def _gap_fetch(track, rep) -> None:
+    """FETCH through the new serving origin the objects from rep.start up
+    to its first live one, within the repair budget."""
+    start, first = rep.start, rep.first
+    # FETCH End is the last Object plus one; Object 0 is the whole group.
+    end = first if first[1] else (first[0] - 1, 0)
+    rng = SimpleNamespace(group_order=GroupOrder.ASCENDING,
+                          start_group=start[0], start_object=start[1],
+                          end_group=end[0], end_object=end[1])
+    ns, name = track.key
+    if isinstance(name, bytes):
+        name = name.decode()
+    objs = None
+    try:
+        _, objs, _ = await asyncio.wait_for(
+            _fetch_one(rep.feed.session, ns, name, rng, rep.budget),
+            rep.budget)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"relay: gap FETCH {track.key} failed: {e!r}")
+    track._repair_done(rep, objs)
 
 
 def _joined_subscription(session, request_id):
@@ -5026,7 +5592,7 @@ def _upstream_done(track, key, done, feed=None) -> None:
                 f"{_copies_note(track)}, "
                 f"upstream streams ended={track._upstream_ended}")
     need = int(getattr(done, "stream_count", 0) or 0)
-    if track.standby and track._upstream_ended < need:
+    if (track.standby or track.warm) and track._upstream_ended < need:
         # Its End of Track may be on a stream still in flight: fail over,
         # or not, once Stream Count streams have ended.
         track.note_upstream_done(status, reason, key, need)
@@ -5370,6 +5936,8 @@ def _resume_paused(track, wanted=False):
     track.pause_reply = None
     track.paused = track.lowered = False
     track.unwatched_since = None
+    if track._clock is not None:
+        track._clock.last_rx = time.monotonic()
     if track._objects_in:
         track.complete_from = None
         track._resync = True
@@ -5720,8 +6288,13 @@ async def _serve_fill(track, d, request_id, fill, rng,
                 and track.holds_through(end)):
             return track.cached_range(start, end) or None
         return None
+    up_keys: set = set()
     try:
         objs = cached()
+        if objs and timeout_ms != 0:
+            wait = FILL_UPSTREAM_S if timeout_ms is None else min(
+                timeout_ms / 1000, FILL_UPSTREAM_S)
+            objs, up_keys = await _fill_gaps(track, objs, start, end, wait)
         if objs is None and timeout_ms != 0 and _fetch_sources(ns, name):
             wait = FILL_UPSTREAM_S if timeout_ms is None else min(
                 timeout_ms / 1000, FILL_UPSTREAM_S)
@@ -5763,7 +6336,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
         served = itertools.chain(
             () if gap is None else (gap,),
-            _counted_fetch(objs, track, source),
+            _counted_fetch(objs, track, source, up_keys),
             () if tail is None else (tail,))
         serving = True
         await session.serve_fetch(
@@ -5779,6 +6352,60 @@ async def _serve_fill(track, d, request_id, fill, rng,
                      exc_info=True)
         if not serving:
             await _fail_fill(session, request_id)
+
+
+def _gap_spans(holes) -> list:
+    """`holes` with those in one group merged, then the nearest merged
+    until GAP_FETCHES remain."""
+    spans = []
+    for lo, hi in holes:
+        if spans and spans[-1][1][0] == lo[0]:
+            spans[-1] = (spans[-1][0], hi)
+        else:
+            spans.append((lo, hi))
+    while len(spans) > GAP_FETCHES:
+        i = min(range(len(spans) - 1),
+                key=lambda i: (spans[i + 1][0][0] - spans[i][1][0],
+                               spans[i + 1][0][1] - spans[i][1][1]))
+        spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
+    return spans
+
+
+async def _fill_gaps(track, objs, start, end, timeout=10.0):
+    """`objs`, cached_range(start, end), with what upstream holds of the
+    spans the cache lacks, one FETCH per span; those fetched are cached.
+    Returns the objects in Location order and the Locations fetched."""
+    holes = track.cache_holes(start, end, objs)
+    if not holes:
+        return objs, set()
+    spans = _gap_spans(holes)
+    ns, name = track.key
+    rngs = [SimpleNamespace(
+        group_order=GroupOrder.ASCENDING, location_filter=None,
+        start_group=lo[0], start_object=lo[1], end_group=hi[0],
+        end_object=0 if hi[1] == U64_MAX else hi[1] + 1) for lo, hi in spans]
+    results = await asyncio.gather(
+        *(_fetch_upstream(ns, name, r, timeout=timeout) for r in rngs),
+        return_exceptions=True)
+    got, missed = [], 0
+    for (lo, hi), res in zip(spans, results):
+        up = None if isinstance(res, BaseException) else res[1]
+        if up is None:
+            missed += 1
+            continue
+        track.note_filled(lo, hi)
+        got += [(o.group_id, o.subgroup_id, o.object_id, o.payload,
+                 o.extensions, o.publisher_priority, o.status) for o in up
+                if lo <= (o.group_id, o.object_id) <= hi]
+    if missed:
+        logger.info(f"relay: FETCH {track.key} {start}..{end}: "
+                    f"{missed} of {len(spans)} span(s) the cache lacks "
+                    f"not served upstream")
+    if not got:
+        return objs, set()
+    got.sort(key=_LOCATION)
+    track.cache_fetched(got)
+    return _merged(got, objs), {(o[0], o[2]) for o in got}
 
 
 def _merged(objs, cached):
@@ -5984,6 +6611,7 @@ async def _relay_subscribe(session, msg):
     if track is not None and not _track_live(track):
         # Cached from an earlier cycle whose sessions have closed.
         logger.info(f"relay: dropping stale track {(ns, msg.track_name)}")
+        track.finish(reason="upstream gone")
         track.close()
         _drop_track((ns, msg.track_name), track)
         track = None
@@ -6058,7 +6686,8 @@ def transport_settings(args) -> dict:
             "stream_ring_cap": args.stream_ring_cap,
             "tx_max_inflight_bytes": args.max_inflight_bytes,
             "idle_timeout": args.idle_timeout,
-            "auth": auth_from_args(args)}
+            "auth": auth_from_args(args, listen=True,
+                                   dials=bool(args.upstream))}
 
 
 def parse_args(argv=None):
@@ -6562,17 +7191,19 @@ _fetch_bytes = {"cache": 0, "upstream": 0}
 _fetch_count = 0
 
 
-def _counted_fetch(objs, track, source):
+def _counted_fetch(objs, track, source, upstream=()):
     """FetchObjects for serve_fetch(); each payload is counted once the
-    next is asked for, i.e. written with the FETCH not cancelled."""
+    next is asked for, i.e. written with the FETCH not cancelled. The
+    Locations in `upstream` count as upstream whatever `source`."""
     for gid, sgid, oid, payload, exts, prio, status in objs:
         payload = payload or b""
         yield FetchObject(group_id=gid, subgroup_id=sgid, object_id=oid,
                           publisher_priority=prio, extensions=exts,
                           payload=payload, status=status)
-        _fetch_bytes[source] += len(payload)
+        src = "upstream" if (gid, oid) in upstream else source
+        _fetch_bytes[src] += len(payload)
         if track is not None:
-            track._fetch_bytes[source] += len(payload)
+            track._fetch_bytes[src] += len(payload)
 
 
 def _upstream_range(pub, msg):
@@ -6604,48 +7235,56 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
             else track_name)
     refusal = None
     for pub in _fetch_sources(ns, track_name):
-        rng = _upstream_range(pub, msg)
-        if rng is None:
-            logger.info(f"relay: upstream FETCH {ns}/{name}: "
-                        f"{msg.location_filter} has no "
-                        f"draft-{pub._profile.draft} form, source skipped")
-            continue
-        _install_fetch_sink(pub)
-        req = pub.fetch(
-            namespace=ns,
-            track_name=name,
-            group_order=msg.group_order or GroupOrder.ASCENDING,
-            **rng,
-        )
-        key = (id(pub), req.request_id)
-        _fetch_sinks[key] = []
-        try:
-            ok = await pub._await_response(req.request_id, timeout=timeout)
-            mandatory = _mandatory(pub, _track_properties(pub, ok))
-            if not mandatory:
-                await pub.await_fetch_done(req.request_id, timeout=timeout)
-        except asyncio.CancelledError:
-            _fetch_sinks.pop(key, None)
-            raise
-        except (MOQTRequestError, asyncio.TimeoutError) as e:
-            logger.info(f"relay: upstream FETCH declined on {ns}: {e}")
-            _fetch_sinks.pop(key, None)
-            if isinstance(e, MOQTRequestError):
-                refusal = _upstream_refusal(e, pub._profile)
-            continue
-        if mandatory:
-            logger.info(f"relay: upstream FETCH {ns}/{name} -> "
-                        f"UNSUPPORTED_EXTENSION")
-            _fetch_sinks.pop(key, None)
-            _cancel_request(pub, req.request_id)
-            refusal = _MANDATORY_REFUSAL
-            continue
-        objs = _fetch_sinks.pop(key, [])
-        logger.info(f"relay: upstream FETCH {ns}/{name} -> "
-                    f"{len(objs)} object(s) end_of_track="
-                    f"{getattr(ok, 'end_of_track', 0)}")
-        return ok, objs, None
+        ok, objs, why = await _fetch_one(pub, ns, name, msg, timeout)
+        if objs is not None:
+            return ok, objs, None
+        refusal = why or refusal
     return None, None, refusal
+
+
+async def _fetch_one(pub, ns, name, msg, timeout):
+    """FETCH the range `msg` names from `pub`: its FETCH_OK, the objects
+    and None, or (None, None, its refusal or None)."""
+    rng = _upstream_range(pub, msg)
+    if rng is None:
+        logger.info(f"relay: upstream FETCH {ns}/{name}: "
+                    f"{msg.location_filter} has no "
+                    f"draft-{pub._profile.draft} form, source skipped")
+        return None, None, None
+    _install_fetch_sink(pub)
+    req = pub.fetch(
+        namespace=ns,
+        track_name=name,
+        group_order=msg.group_order or GroupOrder.ASCENDING,
+        **rng,
+    )
+    key = (id(pub), req.request_id)
+    _fetch_sinks[key] = []
+    try:
+        ok = await pub._await_response(req.request_id, timeout=timeout)
+        mandatory = _mandatory(pub, _track_properties(pub, ok))
+        if not mandatory:
+            await pub.await_fetch_done(req.request_id, timeout=timeout)
+    except asyncio.CancelledError:
+        _fetch_sinks.pop(key, None)
+        raise
+    except (MOQTRequestError, asyncio.TimeoutError) as e:
+        logger.info(f"relay: upstream FETCH declined on {ns}: {e}")
+        _fetch_sinks.pop(key, None)
+        if isinstance(e, MOQTRequestError):
+            return None, None, _upstream_refusal(e, pub._profile)
+        return None, None, None
+    if mandatory:
+        logger.info(f"relay: upstream FETCH {ns}/{name} -> "
+                    f"UNSUPPORTED_EXTENSION")
+        _fetch_sinks.pop(key, None)
+        _cancel_request(pub, req.request_id)
+        return None, None, _MANDATORY_REFUSAL
+    objs = _fetch_sinks.pop(key, [])
+    logger.info(f"relay: upstream FETCH {ns}/{name} -> "
+                f"{len(objs)} object(s) end_of_track="
+                f"{getattr(ok, 'end_of_track', 0)}")
+    return ok, objs, None
 
 
 def _publisher_end(ok):
@@ -6750,6 +7389,8 @@ async def _on_fetch(session, msg):
     objs = track.cached_range(start, end) if have_cache else []
     source = "cache"
     up_keys: set = set()
+    if objs:
+        objs, up_keys = await _fill_gaps(track, objs, start, end)
     props = track.properties if track is not None else {}
     end_of_track = 0
     if objs and objs[-1][6] == ObjectStatus.END_OF_TRACK:
@@ -6847,7 +7488,7 @@ async def _on_fetch(session, msg):
         hold(holder, 128 if prio is None else prio)
     try:
         await session.serve_fetch(
-            msg.request_id, _counted_fetch(objs, track, source),
+            msg.request_id, _counted_fetch(objs, track, source, up_keys),
             group_order=int(order),
             stream_priority=_stream_band(
                 session, objs[0][5] if objs else None, prio))
@@ -8076,6 +8717,15 @@ def _fabric_changed() -> None:
         _fabric.changed()
 
 
+def _publisher_encoding(session) -> int:
+    """The moq-fabric encoding of a publisher session's MoQT draft."""
+    prof = getattr(session, "_profile", None)
+    try:
+        return draft_encoding(prof.draft)
+    except (AttributeError, ValueError):
+        return DEFAULT_ENCODING
+
+
 def _local_published(track) -> bool:
     """A live track a local session PUBLISHed."""
     if track.finished or track._closed:
@@ -8184,7 +8834,7 @@ class _Fabric:
     def _on_announce(self, ann, present) -> None:
         if ann.source == self.node.node_id:
             return
-        key = (ann.fullname_hash, ann.source)
+        key = ann.key
         if present:
             timer = self._expiring.pop(key, None)
             if timer is not None:
@@ -8194,9 +8844,10 @@ class _Fabric:
             if fresh:
                 logger.info(f"relay: fabric announces "
                             f"{_ns_str(ann.namespace)}"
-                            + (f" track={_name_str(ann.name)}"
-                               if ann.name else " (namespace)")
-                            + f" from {node_id_format(ann.source)}")
+                            + (" (namespace)" if ann.is_namespace
+                               else f" track={_name_str(ann.name)}")
+                            + f" from {node_id_format(ann.source)}"
+                            f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
         elif key in self.announced and key not in self._expiring:
@@ -8241,22 +8892,35 @@ class _Fabric:
         self._sync_egress()
 
     def _sync_announces(self) -> None:
-        want = {(ns, b"") for ns, holders in _announced.items()
-                if not _internal_ns(ns)
-                and any(_session_live(s) for s in holders)}
-        want.update(key for key, track in _tracks.items()
-                    if not _internal_ns(key[0]) and _local_published(track))
-        have = {(a.namespace, a.name)
+        """Announce each live local namespace and PUBLISHed track in its
+        publisher's draft (a namespace: its first live holder's);
+        withdraw the rest."""
+        want = {}
+        for ns, holders in _announced.items():
+            live = [s for s in holders if _session_live(s)]
+            if live and not _internal_ns(ns):
+                want[(ns, b"", True)] = _publisher_encoding(live[0])
+        for key, track in _tracks.items():
+            if not _internal_ns(key[0]) and _local_published(track):
+                pub = (track.pending_publish[0]
+                       if track.pending_publish is not None
+                       else track.upstream)
+                want[(key[0], key[1], False)] = _publisher_encoding(pub)
+        have = {(a.namespace, a.name, a.is_namespace)
                 for a in self.node.originated_announces()}
-        for ns, name in want - have:
-            self.node.announce(ns, name)
+        for ns, name, is_ns in [k for k in want if k not in have]:
+            encoding = want[(ns, name, is_ns)]
+            if self.node.announce(ns, name, encoding=encoding,
+                                  track=not is_ns) is None:
+                continue
             logger.info(f"relay: announcing {_ns_str(ns)}"
-                        + (f" track={_name_str(name)}" if name
-                           else " (namespace)") + " into the fabric")
-        for ns, name in have - want:
-            self.node.withdraw_announce(ns, name)
+                        + (" (namespace)" if is_ns
+                           else f" track={_name_str(name)}")
+                        + f" into the fabric, encoding={encoding}")
+        for ns, name, is_ns in have - set(want):
+            self.node.withdraw_announce(ns, name, track=not is_ns)
             logger.info(f"relay: withdrew {_ns_str(ns)}"
-                        + (f" track={_name_str(name)}" if name else "")
+                        + ("" if is_ns else f" track={_name_str(name)}")
                         + " from the fabric")
 
     def _on_subscribe(self, sub, present) -> None:
@@ -8317,7 +8981,8 @@ class _Fabric:
         e = self.egress.get(key)
         if e is None:
             e = self.egress[key] = _Egress(key, self.node.publish(
-                key[0], key[1], announce=False))
+                key[0], key[1], announce=False,
+                encoding=_publisher_encoding(_upstream_session(track))))
         e.timeout_ms = timeout_ms
         e.track = track
         logger.info(f"relay: serving {key} to the fabric")
@@ -8369,8 +9034,7 @@ class _Fabric:
                 if sid != hop.session_id):
             # A route move: the old hop finishes the group in flight.
             window = ((track.largest[0] + 1, 0), None)
-        d = track.add_downstream(hop, e.ftrack.fullname_hash, None,
-                                 window=window)
+        d = track.add_downstream(hop, hop.track_alias, None, window=window)
         d.timeout = e.timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
@@ -8476,7 +9140,8 @@ class _Fabric:
                            "name": _name_str(a.name),
                            "source": node_id_format(a.source),
                            "kind": "namespace" if a.is_namespace
-                           else "track"} for a in anns],
+                           else "track",
+                           "encoding": a.encoding} for a in anns],
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
@@ -8894,8 +9559,10 @@ async def main():
 
     # Dial origins after the listeners are up: an origin may itself be
     # waiting on us, and a failed dial retries rather than aborting.
-    _background.update(asyncio.create_task(_dial_upstream(url, args.draft))
-                       for url in args.upstream)
+    upstream_auth = auth_from_args(args) if args.auth_token_file else None
+    _background.update(
+        asyncio.create_task(_dial_upstream(url, args.draft, upstream_auth))
+        for url in args.upstream)
     for url in args.upstream:
         print(f"  upstream origin: {url}")
 
