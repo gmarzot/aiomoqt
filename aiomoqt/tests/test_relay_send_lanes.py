@@ -496,7 +496,7 @@ class _Writer:
     def tx_queued(self, floor=None):
         return self.tx
 
-    def reset_below(self, floor):
+    def reset_below(self, floor, code=StreamResetCode.CANCELLED):
         self.resets.append(floor)
 
     def reset_group(self, code=StreamResetCode.CANCELLED):

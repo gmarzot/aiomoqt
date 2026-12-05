@@ -34,12 +34,17 @@ _CLOSE = ("CLOSE",)
 
 # Bytes a send lane holds, its queued live objects plus what its streams
 # still hold in the transport, before it sheds groups: the relay's per
-# subscriber until rate and deadline set it, and a publisher's per peer.
+# subscriber without a deadline, and a publisher's per peer until its
+# deadline and the track's input rate set less.
 LANE_BYTES = 4 * 1024 * 1024
 PUBLISHER_LANE_BYTES = 16 * 1024 * 1024
 # A lane's time bound never goes under this: a low-rate track's objects
 # and bursts are not shed.
 LANE_MIN_BYTES = 64 * 1024
+# Seconds between a FanoutDelivery's input rate readings, and how many
+# readings its rate averages.
+RATE_TICK_S = 1.0
+RATE_TICKS = 4
 # Live offers between reads of a lane's transport backlog.
 LANE_TX_PROBE = 8
 # Seconds between a lane's shed log lines after its first.
@@ -1024,12 +1029,13 @@ class SubgroupDelivery:
                     total += n
         return total
 
-    def reset_below(self, floor: int) -> None:
-        """Reset the streams of groups below `floor`: the open one, and
-        FINed ones the transport has not yet sent out."""
+    def reset_below(self, floor: int,
+                    code: int = StreamResetCode.CANCELLED) -> None:
+        """Reset with `code` the streams of groups below `floor`: the open
+        one, and FINed ones the transport has not yet sent out."""
         if ((self._header is not None and self._header.group_id < floor)
                 or (self._opening is not None and self._opening < floor)):
-            self.reset_group()
+            self.reset_group(code)
         tx = self._tx_streams
         if tx:
             used = _tx_used(self.session)
@@ -1037,8 +1043,7 @@ class SubgroupDelivery:
                 if gid < floor:
                     del tx[sid]
                     if used(sid):
-                        self.session.stream_reset(
-                            sid, StreamResetCode.CANCELLED)
+                        self.session.stream_reset(sid, code)
 
 
 # send_nowait(): the item's stream end follows; hold the item for it.
@@ -1053,8 +1058,9 @@ class SendLane:
     bytes of live objects, counting what the peer's streams still hold in
     the transport, the lane sheds whole groups: their streams are reset,
     never FINed short, and delivery resumes at a newer group. `bound` is
-    `max_bytes`, or less once `rate` gives the bytes `deadline` covers.
-    Group IDs are taken to ascend.
+    `max_bytes`, or less once `rate` gives the bytes `deadline` covers;
+    a shed under that bound resets with DELIVERY_TIMEOUT (§5.2). Group
+    IDs are taken to ascend.
 
     An item is a tuple (group_id, cost, live, born, ...), the rest for
     the writer: `cost` is the object's retained_object_bytes, 0 for a
@@ -1182,6 +1188,8 @@ class SendLane:
             bound = min(bound, max(LANE_MIN_BYTES,
                                    int(self._rate * self._deadline)))
         self.bound = bound
+        self.cut_code = (StreamResetCode.DELIVERY_TIMEOUT
+                         if bound < self.max_bytes else None)
 
     @property
     def idle(self) -> bool:
@@ -1290,6 +1298,9 @@ class SendLane:
         return self.bytes + self.tx_bytes <= self.bound
 
     def _shed_reason(self) -> str:
+        if self.bound < self.max_bytes:
+            return (f"over its {self.bound}-byte send lane, "
+                    f"{self._deadline:g} s at {self._rate:.0f} B/s")
         return f"over its {self.bound}-byte send lane"
 
     def end_group(self) -> None:
@@ -1630,6 +1641,10 @@ class FanoutDelivery:
     two relays fed by this publisher finds the same content under the
     same numbers. Each peer has its own SendLane: one that cannot keep up
     loses whole groups rather than slowing the others down.
+
+    While some lane has a delivery timeout, the input byte rate is read
+    every RATE_TICK_S and handed to those lanes as their `rate`, so each
+    holds about what its deadline covers rather than `max_bytes`.
     """
 
     def __init__(self, deliveries=(), *,
@@ -1648,8 +1663,17 @@ class FanoutDelivery:
         self.error: Optional[Exception] = None
         # Group of the last object written.
         self._group: Optional[int] = None
-        # Some lane has a delivery timeout: objects are stamped when made.
+        # Some lane has a delivery timeout: objects are stamped when made
+        # and counted for the input rate.
         self._timed = False
+        # Object bytes written since the last rate reading.
+        self._in_bytes = 0
+        # Recent readings with input, (bytes, seconds); the rate they give;
+        # the open reading's start and its timer.
+        self._ticks: deque = deque(maxlen=RATE_TICKS)
+        self.rate = 0.0
+        self._rate_at = 0.0
+        self._rate_timer: Optional[asyncio.TimerHandle] = None
         # Given to each delivery added after it is set.
         self.head_trace: Optional[HeadTrace] = None
         for delivery in deliveries:
@@ -1677,7 +1701,48 @@ class FanoutDelivery:
         return lane
 
     def _retime(self) -> None:
-        self._timed = any(ln.deadline is not None for ln in self.lanes)
+        timed = any(ln.deadline is not None for ln in self.lanes)
+        self._timed = timed
+        if not timed:
+            self._stop_rate()
+            return
+        if self._rate_timer is None:
+            self._in_bytes, self._rate_at = 0, time.monotonic()
+            self._rate_timer = asyncio.get_running_loop().call_later(
+                RATE_TICK_S, self._tick)
+        rate = self.rate
+        if rate:
+            for lane in self.lanes:
+                if lane.deadline is not None and lane.rate != rate:
+                    lane.rate = rate
+
+    def _tick(self) -> None:
+        """Read the input byte rate and hand it to the lanes with a
+        deadline: the mean over recent readings, or the last when higher.
+        A reading with no input keeps the rate, so a paused source's next
+        keyframe is not shed."""
+        now = time.monotonic()
+        n, self._in_bytes = self._in_bytes, 0
+        dt, self._rate_at = now - self._rate_at, now
+        if n and dt > 0:
+            ticks = self._ticks
+            ticks.append((n, dt))
+            rate = max(sum(t[0] for t in ticks) / sum(t[1] for t in ticks),
+                       n / dt)
+            self.rate = rate
+            for lane in self.lanes:
+                if lane.deadline is not None:
+                    lane.rate = rate
+        if self._timed and not all(ln.task.done() for ln in self.lanes):
+            self._rate_timer = asyncio.get_running_loop().call_later(
+                RATE_TICK_S, self._tick)
+        else:
+            self._rate_timer = None
+
+    def _stop_rate(self) -> None:
+        if self._rate_timer is not None:
+            self._rate_timer.cancel()
+            self._rate_timer = None
 
     def _fail(self, error: Exception) -> None:
         if self.error is None:
@@ -1753,8 +1818,12 @@ class FanoutDelivery:
                     len(v) if isinstance(v, _BYTES_TYPES) else 0)
         elif extensions is not None and not callable(extensions):
             cost = retained_object_bytes(payload, extensions)
-        item = (group_id, cost, True,
-                time.monotonic() if self._timed else None, object_id,
+        if self._timed:
+            born = time.monotonic()
+            self._in_bytes += cost
+        else:
+            born = None
+        item = (group_id, cost, True, born, object_id,
                 payload, extensions, group_start, encoded, end_of_group)
         self._group = group_id
         queued = False
@@ -1782,6 +1851,7 @@ class FanoutDelivery:
 
     def abort(self) -> None:
         """Give up on every lane without waiting, resetting open groups."""
+        self._stop_rate()
         for lane in list(self.lanes):
             lane.stop()
             lane.writer.reset_group()
@@ -1799,3 +1869,4 @@ class FanoutDelivery:
         for lane in lanes:
             if not lane.task.done():
                 lane.stop()
+        self._stop_rate()

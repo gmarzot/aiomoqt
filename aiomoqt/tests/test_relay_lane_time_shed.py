@@ -313,6 +313,43 @@ async def test_bytes_held_by_the_transport_count_toward_time_behind(lanes):
         int(StreamResetCode.DELIVERY_TIMEOUT)}
 
 
+async def test_a_subscriber_delivery_timeout_bounds_its_lane_by_time(
+        lanes, monkeypatch):
+    """A subscriber's OBJECT_DELIVERY_TIMEOUT, with no --lag-limit, bounds
+    its lane by time, counting what the transport holds; an input rate
+    adds no byte bound."""
+    viewer = _Viewer()
+    track, lane = lanes(viewer)
+    monkeypatch.setattr(relay, "_lag_limit", 0)
+    lane.d.timeout = 2000
+    track.time_lane(lane.d)
+    lane.rate = 1_000_000.0
+    assert (lane.deadline, lane.bound) == (2.0, 0)
+    t0 = t = time.monotonic()
+    gid = 0
+    # The transport takes every write; the peer reads half of them.
+    while not lane.sheds and gid < 12:
+        for oid in range(_FPS):
+            _tick(t)
+            _offer(lane, _obj(gid, oid, 4000, t))
+            t += 1 / _FPS
+            if oid == 0:
+                await _settle(5)
+            if lane.sheds:
+                break
+            assert lane.bytes == 0
+            if oid % 2:
+                viewer.drain(4000)
+        else:
+            lane.offer(_end(gid))
+        gid += 1
+    # The oldest unsent object, half the elapsed time old, passes 2 s.
+    assert lane.sheds == 1 and 3.5 < t - t0 < 5.0, (lane.sheds, t - t0)
+    await _settle()
+    assert viewer.resets and set(viewer.resets.values()) == {
+        int(StreamResetCode.DELIVERY_TIMEOUT)}
+
+
 async def test_a_lane_reads_only_the_marks_taken_since_it_joined(lanes):
     track, _lane = lanes(_Viewer())
     t = time.monotonic()
