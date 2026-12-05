@@ -22,6 +22,7 @@ from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.quic.events import StreamDataReceived, StreamReset
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.delivery import LANE_MARK_S, LaneTimer
 from aiomoqt.messages.data import ObjectDatagram, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop
 from aiomoqt.tools import moq_interop_relay as relay
@@ -796,7 +797,8 @@ def fake_relay(monkeypatch):
     """A relayed track feeding fake viewers, all with alias 0, isolated
     from the relay's tables."""
     monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lane_due", [])
+    monkeypatch.setattr(relay, "_lane_timer",
+                        LaneTimer(wake=relay._wake_watch))
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     tracks = []
 
@@ -906,7 +908,7 @@ async def test_a_slow_viewer_is_shed_as_without_fanout(fake_relay):
     assert on["resets"] == off["resets"] == {
         int(StreamResetCode.DELIVERY_TIMEOUT)}
     # Within a lane mark and a frame or two of each other.
-    assert abs(on["at"] - off["at"]) <= relay.LANE_MARK_S + 3 / _FPS, (
+    assert abs(on["at"] - off["at"]) <= LANE_MARK_S + 3 / _FPS, (
         on["at"], off["at"])
     assert on["at"] > lag and off["at"] > lag
     assert on["fast"] == off["fast"]

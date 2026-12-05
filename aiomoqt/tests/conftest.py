@@ -19,7 +19,7 @@ def _release_relay_state():
     relay = sys.modules.get("aiomoqt.tools.moq_interop_relay")
     if relay is None:
         return
-    relay._lane_due.clear()
+    relay._lane_timer.cancel()
     relay._held_updates.clear()
     relay._announced.clear()
     relay._tracks.clear()
