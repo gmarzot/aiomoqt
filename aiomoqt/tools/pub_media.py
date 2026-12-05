@@ -95,6 +95,7 @@ from aiomoqt.media import (
 from aiomoqt.media.catalog import (
     INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
     MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
+    PACKAGING_MOQANALYTICS,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
@@ -125,6 +126,13 @@ EXIT_DATAGRAM_TOO_LARGE = 64
 EXIT_UNAVAILABLE = 69
 # An internal error, including a source pub_media cannot read.
 EXIT_SOFTWARE = 70
+
+# draft-marzot-moq-analytics: the publishTracks entry asking for reports.
+_ANALYTICS_TRACK = 'qoe'
+_ANALYTICS_MIME = 'application/moq-analytics+json'
+_ANALYTICS_SETS = ['session', 'transport', 'inbound-track',
+                   'inbound-media', 'playback']
+_ANALYTICS_INTERVAL_MS = 2000
 
 # A relay that has not answered by then is down.
 _DIAL_TIMEOUT_S = 4.0
@@ -290,6 +298,15 @@ def parse_args():
                         help='Publish no catalog track (LOC only): '
                              'receivers configure from the media; '
                              'implies --annexb')
+    parser.add_argument('--analytics', action='store_true',
+                        help='Ask subscribers for Metric Reports '
+                             '(draft-marzot-moq-analytics): a catalog '
+                             'publishTracks entry, reported on the '
+                             'subscriber\'s session')
+    parser.add_argument('--analytics-collector', type=str, default=None,
+                        metavar='URI',
+                        help='Report to this URI instead (the entry\'s '
+                             'connectionURI); implies --analytics')
     parser.add_argument('--annexb', action='store_true',
                         help='LOC H.264/H.265 video as Annex B: start '
                              'codes instead of length prefixes, parameter '
@@ -505,6 +522,9 @@ def parse_args():
                 parser.error(f'{flag} applies to LOC packaging only')
     if args.no_catalog and args.init_data == 'catalog':
         parser.error('--init-data catalog needs a catalog')
+    args.analytics = args.analytics or bool(args.analytics_collector)
+    if args.no_catalog and args.analytics:
+        parser.error('--analytics needs a catalog')
     return args
 
 
@@ -723,6 +743,20 @@ def _build_catalog(args, video, audio, chunkers=None) -> Catalog:
             t.locmafVersion = LOCMAF_VERSION
     return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init or None)
+
+
+def _analytics_track(namespace: str,
+                     collector: Optional[str] = None) -> CatalogTrack:
+    """The publishTracks entry asking each subscriber to report under
+    its own reporter ID; without `collector`, on its own session."""
+    extra = {'metricSets': list(_ANALYTICS_SETS),
+             'reportInterval': _ANALYTICS_INTERVAL_MS}
+    if collector:
+        extra['connectionURI'] = collector
+    return CatalogTrack(
+        namespace=f'{namespace}/analytics/%reporterId%',
+        name=_ANALYTICS_TRACK, packaging=PACKAGING_MOQANALYTICS,
+        isLive=True, role='metrics', mimeType=_ANALYTICS_MIME, extra=extra)
 
 
 def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
@@ -2218,6 +2252,10 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     else:
         catalog = _build_catalog(args, videos, mp4_audio or ts_audio,
                                  chunkers)
+    # Republished catalogs are this object, so the entry stays in them.
+    if args.analytics:
+        catalog.publishTracks = [_analytics_track(
+            args.namespace, args.analytics_collector)]
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
                      if reader else ([], None))
