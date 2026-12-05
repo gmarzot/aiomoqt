@@ -1,4 +1,4 @@
-"""moq-fabric wire codec, as Quicr/moq-fabric f10e8bc5 sends and accepts it.
+"""moq-fabric wire codec, as Quicr/moq-fabric 0.1.3 sends and accepts it.
 
 Sans-I/O. Fixed-width integers are big-endian, except NodeInfo path items:
 the library memcpy's those in host order, little-endian on every platform
@@ -23,6 +23,9 @@ DEFAULT_NODE_METRIC = 100
 MAX_MESSAGE_SIZE = 1 << 20
 
 ANNOUNCE_NAMESPACE = 0x01
+# ANNOUNCE_INFO encoding: the publisher's MoQT draft.
+ENCODINGS = (16, 18, 22, 23)
+DEFAULT_ENCODING = 18
 
 
 class MsgType(IntEnum):
@@ -303,21 +306,31 @@ class SubscribeInfo:
 
 @dataclass(frozen=True)
 class AnnounceInfo:
-    """ANNOUNCE_INFO_ADV / _WD body. flags bit 0: namespace, else track."""
+    """ANNOUNCE_INFO_ADV / _WD body. flags bit 0: namespace, else track;
+    encoding: the publisher's MoQT draft, one of ENCODINGS."""
     source: int
     fullname_hash: int
     namespace: Tuple[bytes, ...]
     name: bytes = b""
     flags: int = 0
+    encoding: int = DEFAULT_ENCODING
 
     @property
     def is_namespace(self) -> bool:
         return bool(self.flags & ANNOUNCE_NAMESPACE)
 
+    @property
+    def key(self) -> Tuple[int, int, bool]:
+        """(fullname hash, source, is_namespace). A namespace and its
+        empty-named track share the hash; each kind is kept."""
+        return self.fullname_hash, self.source, self.is_namespace
+
     def encode(self) -> bytes:
+        if self.encoding not in ENCODINGS:
+            raise WireError(f"ANNOUNCE_INFO encoding {self.encoding}")
         return (_ANN_HEAD.pack(self.source, self.fullname_hash)
                 + _encode_name(self.namespace, self.name)
-                + _U8.pack(self.flags))
+                + _U8.pack(self.flags) + _U8.pack(self.encoding))
 
     @classmethod
     def decode(cls, buf: Bytes) -> "AnnounceInfo":
@@ -326,7 +339,12 @@ class AnnounceInfo:
         namespace, name, off = _decode_name(buf, _ANN_HEAD.size,
                                             "ANNOUNCE_INFO name")
         _need(buf, off, 1, "ANNOUNCE_INFO flags")
-        return cls(source, full_hash, namespace, name, buf[off])
+        _need(buf, off + 1, 1, "ANNOUNCE_INFO encoding")
+        encoding = buf[off + 1]
+        if encoding not in ENCODINGS:
+            raise WireError(f"ANNOUNCE_INFO encoding {encoding} is not a "
+                            f"known MoQT draft")
+        return cls(source, full_hash, namespace, name, buf[off], encoding)
 
 
 @dataclass(frozen=True)

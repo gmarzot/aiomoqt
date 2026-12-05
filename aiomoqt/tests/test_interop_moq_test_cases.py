@@ -1,6 +1,7 @@
 """moq_interop_client moq-test-* cases: through aiomoqt-relay in one
 process, and the verifier against hand-built deliveries."""
 import asyncio
+import contextlib
 import gc
 from types import SimpleNamespace
 
@@ -274,6 +275,38 @@ async def test_a_stream_count_never_met_fails_inside_the_phase(monkeypatch):
     assert not r.passed
     assert r.message.startswith(
         "downstream Stream Count 4, expected 3 (1 problem(s))"), r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_slow_publisher_setup_does_not_spend_the_rendezvous(
+        monkeypatch, use_quic):
+    # The publisher's session takes longer to come up than the relay holds
+    # the SUBSCRIBE for a publisher.
+    monkeypatch.setattr(client, "_MOQ_TEST_RENDEZVOUS_MS", 300)
+    make = client._make_client
+    made = []
+
+    def publisher_late(*args, **kw):
+        c = make(*args, **kw)
+        made.append(c)
+        if len(made) == 2:
+            connect = c.connect
+
+            @contextlib.asynccontextmanager
+            async def late():
+                await asyncio.sleep(0.6)
+                async with connect() as session:
+                    yield session
+
+            c.connect = late
+        return c
+
+    monkeypatch.setattr(client, "_make_client", publisher_late)
+    r = await _run_case("moq-test-subgroup-per-object",
+                        _BASE_PORT + (56 if use_quic else 57), 22, use_quic)
+    assert r.passed and not r.skipped, r.message
 
 
 @requires_certs

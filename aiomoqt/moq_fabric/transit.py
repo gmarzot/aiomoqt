@@ -2,11 +2,12 @@
 
 Nodes learned from peers are re-advertised with this node appended to
 the path; a node's route is the session with the best path rank. Accepted
-announces and subscribes are flooded to every other session. Each ingress
-SUBSCRIBE_NODE_SET maps to one egress set per next-hop session, and data
-is forwarded as raw chunks: a stream's NEW_STREAM header and a datagram's
-header get the egress SNS id, every other byte is copied. Data that
-arrives before its SNS waits in a bounded stash.
+announces and subscribes are flooded to every other session; an announce
+is kept per (hash, source, kind), with the first encoding stored. Each
+ingress SUBSCRIBE_NODE_SET maps to one egress set per next-hop session,
+and data is forwarded as raw chunks: a stream's NEW_STREAM header and a
+datagram's header get the egress SNS id, every other byte is copied. Data
+that arrives before its SNS waits in a bounded stash.
 
 When a route moves, new streams take the new next hop and streams in
 flight finish on the old one, whose set is withdrawn once they end.
@@ -19,7 +20,7 @@ from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Deque, Dict, List, Optional, Set, Tuple
 
 from aiomoqt.moq_fabric.hashing import node_id_format
-from aiomoqt.moq_fabric.ib import best_route, seq_newer
+from aiomoqt.moq_fabric.ib import announce_order, best_route, seq_newer
 from aiomoqt.moq_fabric.session import PeerSession, SessionEvent, log
 from aiomoqt.moq_fabric.wire import (AnnounceInfo, DataHeader, MsgType, NodeInfo,
                                   NodeSet, PathItem, SubscribeInfo,
@@ -36,6 +37,8 @@ STASH_MAX_BYTES = 1 << 20
 STASH_MAX_ITEMS = 1024
 
 Key = Tuple[int, int]
+# AnnounceInfo.key: (fullname hash, source, is_namespace).
+AnnounceKey = Tuple[int, int, bool]
 
 
 class _Out:
@@ -164,8 +167,9 @@ class Transit:
         self.advertised: Dict[int, Tuple[int, NodeInfo]] = {}
         # Node id -> session id -> the advertisement it holds from us.
         self._sent: Dict[int, Dict[int, NodeInfo]] = defaultdict(dict)
-        # Accepted learned announces and subscribes, by (hash, source).
-        self.announces: Dict[Key, AnnounceInfo] = {}
+        # Accepted learned announces by AnnounceInfo.key, subscribes by
+        # (hash, source).
+        self.announces: Dict[AnnounceKey, AnnounceInfo] = {}
         self.subscribes: Dict[Key, SubscribeInfo] = {}
         # (hash, source) -> [epoch, seq, withdrawn, discard at] last
         # accepted; discarded SUB_MARK_RETAIN_S after its source is gone.
@@ -302,9 +306,9 @@ class Transit:
         and subscribes not sourced by its peer."""
         self.sync_nodes(session)
         rid = session.remote.node_id if session.remote else None
-        for (_, source), ann in self.announces.items():
-            if source != rid:
-                self._send(session, MsgType.ANNOUNCE_INFO_ADV, ann)
+        for ann in announce_order(a for a in self.announces.values()
+                                  if a.source != rid):
+            self._send(session, MsgType.ANNOUNCE_INFO_ADV, ann)
         for (_, source), sub in self.subscribes.items():
             if source != rid:
                 self._send(session, MsgType.SUBSCRIBE_INFO_ADV, sub)
@@ -325,22 +329,30 @@ class Transit:
         for key in [k for k in self.subscribes if k[1] == node_id]:
             self._flood(None, MsgType.SUBSCRIBE_INFO_WD,
                         self.subscribes.pop(key))
-        for key in [k for k in self.announces if k[1] == node_id]:
-            self._flood(None, MsgType.ANNOUNCE_INFO_WD,
-                        self.announces.pop(key))
+        gone = [self.announces.pop(k) for k in list(self.announces)
+                if k[1] == node_id]
+        for ann in announce_order(gone):
+            self._flood(None, MsgType.ANNOUNCE_INFO_WD, ann)
 
     # -- announces and subscribes -----------------------------------------
 
     def _announce(self, session: PeerSession, ann: AnnounceInfo) -> None:
-        key = (ann.fullname_hash, ann.source)
-        if ann.source == self.node_id or key in self.announces:
+        if ann.source == self.node_id:
             return
-        self.announces[key] = ann
+        held = self.announces.get(ann.key)
+        if held is not None:
+            if held.encoding != ann.encoding:
+                log.warning(f"fabric transit: {session.tag} announce "
+                            f"0x{ann.fullname_hash:016x} in encoding "
+                            f"{ann.encoding} ignored; its publisher uses "
+                            f"{held.encoding}")
+            return
+        self.announces[ann.key] = ann
         self._flood(session, MsgType.ANNOUNCE_INFO_ADV, ann)
 
     def _announce_withdrawn(self, session: PeerSession,
                             ann: AnnounceInfo) -> None:
-        if self.announces.pop((ann.fullname_hash, ann.source), None) is None:
+        if self.announces.pop(ann.key, None) is None:
             return
         self._flood(session, MsgType.ANNOUNCE_INFO_WD, ann)
 
@@ -373,9 +385,9 @@ class Transit:
         session: on toward each publisher of the track, one hop, so the
         publisher's side sets up its path again (moq-fabric
         RelayLiveSubscribe)."""
-        for (h, source) in self.announces:
-            if h != sub.fullname_hash or source in (self.node_id,
-                                                     sub.source, 0):
+        for source in dict.fromkeys(k[1] for k in self.announces
+                                    if k[0] == sub.fullname_hash):
+            if source in (self.node_id, sub.source, 0):
                 continue
             s = self._route(source)
             if s is not None and s is not origin:
