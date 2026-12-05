@@ -1,5 +1,6 @@
-"""MoQT d18 inner framing of moq-fabric data: moqx's bytes both ways,
-aiomoqt's own d18 decoder on what we write, moqx's quirks, bad input.
+"""MoQT inner framing of moq-fabric data: moqx's d18 bytes both ways,
+aiomoqt's own d18 decoder on what we write, moqx's quirks, bad input;
+each announce encoding (d16, d18, d22, 23 as d22) round trip.
 
 Vectors are moqx 7b67019's PeeringObject encoding (wire-spec §10.1).
 """
@@ -7,10 +8,13 @@ import pytest
 
 from aiomoqt.messages import ObjectStatus
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader, SubgroupHeader
-from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, MAX_OBJECT, P18,
-                                   DatagramObject, StreamObject,
+from aiomoqt.context import profile_for
+from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, MAX_OBJECT, P16,
+                                   P18, P22, DatagramObject, StreamObject,
                                    SubgroupReader, SubgroupWriter,
-                                   decode_datagram, encode_datagram)
+                                   decode_datagram, draft_encoding,
+                                   encode_datagram, encoding_profile,
+                                   inner_alias)
 from aiomoqt.moq_fabric.wire import (DataHeader, DataType, WireError,
                                   parse_data_header, rewrite_sns)
 from aiomoqt.types import LOC_TIMESTAMP
@@ -214,3 +218,88 @@ def test_datagram_cap():
         == DATAGRAM_MAX_INNER
     with pytest.raises(WireError):
         encode_datagram(H, 1, 1, b"d" * (DATAGRAM_MAX_INNER - 12))
+
+
+# -- encodings ---------------------------------------------------------
+
+ENCODINGS = [(16, P16, 0x11), (18, P18, 0x51), (22, P22, 0x51),
+             (23, P22, 0x51)]
+
+
+def test_encoding_profiles_and_publisher_drafts():
+    assert [encoding_profile(e) for e, _, _ in ENCODINGS] == [
+        p for _, p, _ in ENCODINGS]
+    assert P22 is profile_for(22)
+    with pytest.raises(WireError):
+        encoding_profile(20)
+    assert [draft_encoding(d) for d in (16, 18, 20, 22, 23)] == [
+        16, 18, 18, 22, 23]
+    with pytest.raises(ValueError):
+        draft_encoding(14)
+
+
+def test_d16_vectors():
+    """RFC 9000 varints, no FIRST_OBJECT bit; small fields as in d18."""
+    w = SubgroupWriter(H, 5, 0, encoding=16)
+    assert w.header.hex() == "11f9deacf2c69f506d0580"
+    assert w.object(0, b"hello").hex() == OBJ_HELLO
+    assert w.status(1, ObjectStatus.END_OF_GROUP).hex() == OBJ_EOG
+    assert SubgroupWriter(H, 5, 7, encoding=16).header.hex() == (
+        "15f9deacf2c69f506d050780")
+    assert encode_datagram(H, 7, 0, b"hi", encoding=16).hex() == (
+        "04f9deacf2c69f506d07806869")
+
+
+def test_d16_alias_fits_an_rfc9000_varint():
+    h = 0x96a63ad613d4b4ef
+    assert inner_alias(h, P16) == 0x16a63ad613d4b4ef
+    assert inner_alias(h, P18) == inner_alias(h, P22) == h
+    assert SubgroupWriter(h, 1, 0, encoding=16).header.hex() == (
+        "11d6a63ad613d4b4ef0180")
+
+
+@pytest.mark.parametrize("encoding,prof,stype", ENCODINGS)
+def test_stream_round_trip_per_encoding(encoding, prof, stype):
+    w = SubgroupWriter(H, 9, 0, encoding=encoding)
+    objs = [(0, b"a" * 10, {LOC_TIMESTAMP: 1794777763064534}),
+            (4, b"b" * 300, None)]
+    wire = w.header + b"".join(w.object(o, p, e) for o, p, e in objs)
+    wire += w.status(5, ObjectStatus.END_OF_GROUP)
+    assert wire[0] == stype
+    r = SubgroupReader(encoding=encoding)
+    got = []
+    for i in range(len(wire)):
+        got += r.feed(wire[i:i + 1])
+    r.finish()
+    assert got == [_obj(0, b"a" * 10, group=9,
+                        ext={LOC_TIMESTAMP: 1794777763064534}),
+                   _obj(4, b"b" * 300, group=9),
+                   _obj(5, status=ObjectStatus.END_OF_GROUP, group=9)]
+    buf = Buffer(data=wire, vi64=prof.vi64)
+    h = SubgroupHeader.deserialize(buf, buf.pull_vint(), prof=prof)
+    assert (h.track_alias, h.group_id, h.first_object) == (
+        inner_alias(H, prof), 9, prof.vi64)
+
+
+@pytest.mark.parametrize("encoding,prof,stype", ENCODINGS)
+def test_datagram_round_trip_per_encoding(encoding, prof, stype):
+    data = encode_datagram(H, 2, 6, b"xyz", {LOC_TIMESTAMP: 42},
+                           end_of_group=True, encoding=encoding)
+    assert decode_datagram(data, encoding) == DatagramObject(
+        2, 6, ObjectStatus.NORMAL, {LOC_TIMESTAMP: 42}, b"xyz", 128, True)
+    buf = Buffer(data=data, vi64=prof.vi64)
+    d = ObjectDatagram.deserialize(buf, len(data), buf.pull_vint(),
+                                   prof=prof)
+    assert (d.track_alias, d.payload) == (inner_alias(H, prof), b"xyz")
+
+
+def test_encoding_23_is_framed_as_22():
+    for build in (lambda e: SubgroupWriter(H, 5, 7, encoding=e).header,
+                  lambda e: encode_datagram(H, 7, 3, b"hi", encoding=e)):
+        assert build(23) == build(22) == build(18)
+
+
+def test_reader_in_another_encoding_rejects_the_stream():
+    w = SubgroupWriter(H, 5, 0)
+    with pytest.raises(WireError):
+        SubgroupReader(encoding=16).feed(w.header + w.object(0, b"hello"))

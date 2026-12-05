@@ -14,9 +14,11 @@ from aiomoqt.messages import (SUBGROUP_ID_EXPLICIT, SUBGROUP_ID_ZERO,
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader, SubgroupHeader
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              relay_object, track_hashes)
-from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, P18, DatagramObject,
-                                   StreamObject, SubgroupWriter,
-                                   encode_datagram)
+from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, P16, P18, P22,
+                                   DatagramObject, StreamObject,
+                                   SubgroupReader, SubgroupWriter,
+                                   decode_datagram, encode_datagram,
+                                   inner_alias)
 from aiomoqt.moq_fabric.node import _PeerProtocol
 from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (ANNOUNCE_NAMESPACE, AnnounceInfo,
@@ -134,6 +136,7 @@ class _Wire:
 
     def __init__(self, node, sid, remote, dial_key=None):
         self.node = node
+        self.sent = []
         self.quic = _Quic()
         self.proto = _Proto(self.quic, self)
         self.proto.dial_key = dial_key
@@ -141,6 +144,7 @@ class _Wire:
                                        session_id=sid, peer=f"peer{sid}",
                                        on_event=node._event)
         s.decode = node._sinks
+        s.encoding_of = node.inner_encoding
         s.on_object = node._on_object
         s.on_stream_end = node._on_stream_end
         self.proto.session = s
@@ -151,6 +155,7 @@ class _Wire:
         node._flush(self.proto)
 
     def control(self, data):
+        self.sent.append(bytes(data))
         self.remote.control_data(0, data)
         for out in self.remote.take_output():
             self.session.control_data(0, out)
@@ -181,26 +186,27 @@ def _sub(source, ns, name, seq=1, forward=1):
                          forward=forward)
 
 
-def _ann(source, ns, name=b""):
+def _ann(source, ns, name=b"", encoding=18, track=None):
+    is_track = bool(name) if track is None else track
     return AnnounceInfo(source, track_hashes(ns, name).fullname, ns, name,
-                        0 if name else ANNOUNCE_NAMESPACE)
+                        0 if is_track else ANNOUNCE_NAMESPACE, encoding)
 
 
-def _relay_header(alias, gid, sgid=0, first_object=True):
-    """A d18 subgroup header written by aiomoqt's codec, shaped as moqx's."""
+def _relay_header(alias, gid, sgid=0, first_object=True, prof=P18):
+    """A subgroup header written by aiomoqt's codec, shaped as moqx's."""
     return SubgroupHeader(track_alias=alias, group_id=gid, subgroup_id=sgid,
                           publisher_priority=128, extensions_present=True,
                           end_of_group=False, first_object=first_object,
                           subgroup_id_mode=(SUBGROUP_ID_ZERO if sgid == 0
                                             else SUBGROUP_ID_EXPLICIT),
-                          prof=P18)
+                          prof=prof)
 
 
 async def _relay_group(hop, alias, gid, payloads, sgid=0):
-    """One subgroup the way a relay forwards it: header and first object
-    open the stream, objects nowait (drained when refused), then the
-    END_OF_GROUP marker with the FIN."""
-    h = _relay_header(alias, gid, sgid)
+    """One subgroup the way a relay forwards it, in the hop's draft:
+    header and first object open the stream, objects nowait (drained when
+    refused), then the END_OF_GROUP marker with the FIN."""
+    h = _relay_header(alias, gid, sgid, prof=hop._profile)
     initial = h.serialize().data + h.next_object_bytes(
         payload=payloads[0], extensions=None, object_id=0)
     sid = await hop.open_uni_stream(initial=initial, priority=4)
@@ -266,6 +272,48 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
                            publisher_priority=128, payload=b"hi")
     assert hop.send_dgram_message(dgram.serialize(prof=P18)) == 14
     assert [d.hex() for d in wire.quic.datagrams] == [_vec(DGRAM_OBJ0)] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding,prof", [(16, P16), (22, P22), (23, P22)])
+async def test_hop_frames_in_the_track_encoding(encoding, prof):
+    node, wire, far, _, hops, _ = _subscribed_edge()
+    track = node.publish(NS, b"video", encoding=encoding)
+    wire.send(MsgType.SUBSCRIBE_INFO_ADV, _sub(far, NS, b"video"))
+    assert node.originated_announces()[0].encoding == encoding
+    hop = hops[(H, 1)]
+    assert hop._profile is prof and track.encoding == encoding
+    assert hop.track_alias == inner_alias(H, prof)
+    await track.write(5, 0, 0, b"hello")
+    await track.end_subgroup(5, 0, end_of_group=1)
+    hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
+    tsid = min(wire.quic.data)
+    for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
+        data = bytes(wire.quic.data[sid])[19:]
+        reader = SubgroupReader(encoding=encoding)
+        objs = reader.feed(data)
+        reader.finish()
+        assert [(o.group_id, o.object_id) for o in objs] == [
+            (gid, i) for i in range(n + 1)]
+    assert track.datagram(7, 0, b"hi") == 1
+    assert decode_datagram(wire.quic.datagrams[0][14:],
+                           encoding).payload == b"hi"
+
+
+@pytest.mark.asyncio
+async def test_hop_follows_the_encoding_the_node_announced():
+    """Objects take the encoding stored for the name: a later announce in
+    another draft does not change it."""
+    node, wire, far, _, hops, _ = _subscribed_edge()
+    node.announce(NS, encoding=16)
+    track = node.publish(NS, b"video", announce=False, encoding=22)
+    wire.send(MsgType.SUBSCRIBE_INFO_ADV, _sub(far, NS, b"video"))
+    assert track.encoding == 16 and hops[(H, 1)]._profile is P16
+    assert node.announce(NS, b"video", encoding=22) is not None
+    assert track.encoding == 22
+    assert node.announce(NS, encoding=18) is None
+    assert {(a.name, a.encoding) for a in node.originated_announces()} == {
+        (b"", 16), (b"video", 22)}
 
 
 @pytest.mark.asyncio
@@ -448,10 +496,136 @@ def test_learned_announces_and_subscribes_aggregate_across_sessions():
     assert not node.remote_subscribes()
 
 
+def test_namespace_and_empty_track_announces_are_both_kept():
+    """An empty track name has its namespace's hash: each kind is learned,
+    reported and withdrawn on its own."""
+    node = _node()
+    pub = 0x0e0e0e0e0f0f0f0f
+    w = _Wire(node, 1, _remote(pub, "p"))
+    anns = []
+    node.on_announce = lambda a, up: anns.append((a.is_namespace, up))
+    ns, track = _ann(pub, NS), _ann(pub, NS, track=True)
+    assert ns.fullname_hash == track.fullname_hash
+    w.send(MsgType.ANNOUNCE_INFO_ADV, ns)
+    w.send(MsgType.ANNOUNCE_INFO_ADV, track)
+    assert anns == [(True, True), (False, True)]
+    assert len(node.remote_announces()) == 2
+    w.send(MsgType.ANNOUNCE_INFO_WD, ns)
+    assert anns[-1] == (True, False)
+    assert [a.is_namespace for a in node.remote_announces()] == [False]
+
+
+def test_a_source_keeps_the_first_encoding_stored_for_a_name():
+    node = _node()
+    pub = 0x0e0e0e0e0f0f0f0f
+    w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
+    w1.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, b"video", 16))
+    w1.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, b"video", 22))
+    w2.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, b"video", 22))
+    assert w1.session.duplicates == 1
+    assert [a.encoding for a in node.remote_announces()] == [16]
+    assert node.inner_encoding(H) == 16
+    w1.close()
+    assert [a.encoding for a in node.remote_announces()] == [16]
+
+    node = _node()
+    node.announce(NS, b"video", encoding=16)
+    assert node.announce(NS, b"video", encoding=22) is None
+    assert node.announce(NS, b"video", track=True, encoding=16) is not None
+    w = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    node.withdraw_announce(NS, b"video")
+    assert [(m.encoding, wd) for m, wd in _announce_msgs(w)] == [
+        (16, False), (16, True)]
+
+
+def _announce_msgs(wire):
+    """ANNOUNCE_INFO bodies the remote end parsed, with withdraw flags,
+    in order."""
+    out = []
+    reader = type(wire.remote.reader)(strict=True)
+    for data in wire.sent:
+        for m in reader.feed(data):
+            if m.type in (MsgType.ANNOUNCE_INFO_ADV,
+                          MsgType.ANNOUNCE_INFO_WD):
+                out.append((m.body, m.type == MsgType.ANNOUNCE_INFO_WD))
+    return out
+
+
+def test_encoding_of_a_received_track_follows_its_announces():
+    """A track announce gives the encoding, else the longest namespace
+    announce covering it; with none, 18."""
+    node = _node()
+    pub = 0x0e0e0e0e0f0f0f0f
+    w = _Wire(node, 1, _remote(pub, "p"))
+    node.pull(NS, b"video", _Rec())
+    assert node.inner_encoding(H) == 18
+    w.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS[:1], encoding=16))
+    assert node.inner_encoding(H) == 16
+    w.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, encoding=22))
+    assert node.inner_encoding(H) == 22
+    w.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, b"video", 23))
+    assert node.inner_encoding(H) == 23
+    w.send(MsgType.ANNOUNCE_INFO_WD, _ann(pub, NS, b"video", 23))
+    assert node.inner_encoding(H) == 22
+
+
+class _Rec:
+    """A pull sink: objects and stream ends with their session."""
+
+    def __init__(self):
+        self.objects = []
+        self.ends = []
+
+    def on_object(self, where, obj):
+        self.objects.append((where.session.id, where.stream_id,
+                             obj.group_id, obj.object_id))
+
+    def on_stream_end(self, session_id, stream_id, how):
+        self.ends.append((session_id, stream_id, how))
+
+
+@pytest.mark.parametrize("encoding", [16, 18, 22, 23])
+def test_received_objects_decode_in_the_announced_encoding(encoding):
+    node = _node()
+    pub = 0x0e0e0e0e0f0f0f0f
+    w = _Wire(node, 1, _remote(pub, "p"))
+    w.send(MsgType.ANNOUNCE_INFO_ADV, _ann(pub, NS, b"video", encoding))
+    rec = _Rec()
+    node.pull(NS, b"video", rec)
+    data = _stream_bytes(1, H, 3, [b"a", b"b"], encoding=encoding)
+    w.session.stream_data(3, data, True)
+    frame = DataHeader(DataType.DATAGRAM, 1, H).encode() + encode_datagram(
+        H, 4, 0, b"d", encoding=encoding)
+    w.session.datagram(frame)
+    assert rec.objects == [(1, 3, 3, 0), (1, 3, 3, 1), (1, 3, 3, 2),
+                           (1, None, 4, 0)]
+    assert rec.ends == [(1, 3, "fin")] and w.session.bad_data == 0
+
+
+def test_stream_ids_are_per_session_and_a_purge_resets_open_ones():
+    node = _node()
+    w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
+    rec = _Rec()
+    node.pull(NS, b"video", rec)
+    for w, gid in ((w1, 1), (w2, 2)):
+        w.session.stream_data(3, _stream_bytes(1, H, gid, [b"x"], eog=False),
+                              False)
+    assert rec.objects == [(1, 3, 1, 0), (2, 3, 2, 0)]
+    w1.close()
+    assert rec.ends == [(1, 3, "reset")]
+    w2.session.stream_data(3, b"", True)
+    assert rec.ends == [(1, 3, "reset"), (2, 3, "fin")]
+    w2.close()
+    assert len(rec.ends) == 2
+
+
 # -- FabricSource ------------------------------------------------------
 
-def _stream_bytes(sns_id, alias, gid, payloads, sgid=0, eog=True):
-    w = SubgroupWriter(alias, gid, sgid)
+def _stream_bytes(sns_id, alias, gid, payloads, sgid=0, eog=True,
+                  encoding=18):
+    w = SubgroupWriter(alias, gid, sgid, encoding=encoding)
     out = DataHeader(DataType.NEW_STREAM, sns_id, alias, 128,
                      5000).encode() + w.header
     for oid, p in enumerate(payloads):

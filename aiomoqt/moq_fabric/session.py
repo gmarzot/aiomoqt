@@ -14,11 +14,11 @@ from aiomoqt.moq_fabric.hashing import node_id_format, track_hashes
 from aiomoqt.moq_fabric.ib import subscribe_outcome
 from aiomoqt.moq_fabric.inner import SubgroupReader, decode_datagram
 from aiomoqt.moq_fabric.report import describe, hash_text
-from aiomoqt.moq_fabric.wire import (AnnounceInfo, Connect, ConnectCode,
-                                  ConnectResponse, ControlReader, DataHeader,
-                                  Message, MsgType, NodeInfo, NodeSet,
-                                  SubscribeInfo, WireError, encode_message,
-                                  parse_data_header)
+from aiomoqt.moq_fabric.wire import (DEFAULT_ENCODING, AnnounceInfo, Connect,
+                                  ConnectCode, ConnectResponse, ControlReader,
+                                  DataHeader, Message, MsgType, NodeInfo,
+                                  NodeSet, SubscribeInfo, WireError,
+                                  encode_message, parse_data_header)
 from aiomoqt.utils.logger import TRACE, get_category_logger
 
 log = get_category_logger("moq_fabric")
@@ -111,6 +111,8 @@ class PeerSession:
         # Inner objects of the hashes in `decode` go to on_object; their
         # streams' ends ("fin", "reset" or "bad") to on_stream_end.
         self.decode: Container[int] = ()
+        # Fullname hash -> the encoding its inner objects are framed in.
+        self.encoding_of: Callable[[int], int] = lambda _h: DEFAULT_ENCODING
         self.on_object: Optional[Callable[[Inbound, Any], None]] = None
         self.on_stream_end: Optional[
             Callable[["PeerSession", int, int, str], None]] = None
@@ -127,7 +129,8 @@ class PeerSession:
         self.rx_msgs: Counter = Counter()
         self.tx_msgs: Counter = Counter()
         self.nodes: Dict[int, Learned] = {}
-        self.announces: Dict[Tuple[int, int], Learned] = {}
+        # AnnounceInfo.key -> the first advertisement of that kind.
+        self.announces: Dict[Tuple[int, int, bool], Learned] = {}
         self.subscribes: Dict[Tuple[int, int], Learned] = {}
         self.sns_in: Dict[int, Learned] = {}
         self.flows: Dict[int, DataFlow] = {}
@@ -254,7 +257,7 @@ class PeerSession:
                   withdraw) -> str:
         ok = track_hashes(ann.namespace, ann.name).fullname \
             == ann.fullname_hash
-        key = (ann.fullname_hash, ann.source)
+        key = ann.key
         if withdraw:
             if self.announces.pop(key, None) is None:
                 return "unknown"
@@ -262,8 +265,11 @@ class PeerSession:
             return "withdrawn"
         if not ok:
             self.hash_mismatches += 1
-        if key in self.announces:
+        held = self.announces.get(key)
+        if held is not None:
             self.duplicates += 1
+            if held.body.encoding != ann.encoding:
+                return f"duplicate, keeps encoding {held.body.encoding}"
             return "duplicate"
         self.announces[key] = Learned(ann, *stamp, hash_ok=ok)
         events.append(SessionEvent("announce", stamp, ann, ok))
@@ -371,7 +377,8 @@ class PeerSession:
                 flow.bytes += len(inner)
                 st.buf = bytearray()
                 if self.on_object is not None and hdr.fullname_hash in self.decode:
-                    st.reader = SubgroupReader()
+                    st.reader = SubgroupReader(
+                        encoding=self.encoding_of(hdr.fullname_hash))
         if st.reader is not None and inner:
             self._decode(st, stream_id, inner, stamp)
         if fin:
@@ -430,7 +437,8 @@ class PeerSession:
         flow.bytes += len(data) - offset
         if self.on_object is not None and hdr.fullname_hash in self.decode:
             try:
-                obj = decode_datagram(data[offset:])
+                obj = decode_datagram(data[offset:],
+                                      self.encoding_of(hdr.fullname_hash))
             except WireError as e:
                 self.bad_data += 1
                 log.debug(f"fabric: {self.tag} datagram ignored: {e}")
@@ -442,7 +450,11 @@ class PeerSession:
     # -- close -------------------------------------------------------
 
     def close(self, reason: str) -> SessionEvent:
-        """Forget everything learned through this peer."""
+        """Forget everything learned through this peer. Its open decoded
+        streams end as reset: they will not close on their own."""
+        for stream_id, st in list(self._streams.items()):
+            if st.reader is not None:
+                self._stream_end(st, stream_id, "reset")
         stamp = self._clock()
         purged = (f"nodes={len(self.nodes)} announces={len(self.announces)} "
                   f"subscribes={len(self.subscribes)} sns={len(self.sns_in)}")
