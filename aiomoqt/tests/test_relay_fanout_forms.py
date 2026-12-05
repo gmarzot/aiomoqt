@@ -181,14 +181,18 @@ async def test_fanout_forms_when_a_group_ends_with_the_next_ones_start(
 
 
 @pytest.mark.parametrize("end", _ENDS)
-@pytest.mark.parametrize("off", ["flag", "switch"])
+@pytest.mark.parametrize("off", ["flag", "switch", "one viewer"])
 async def test_fanout_off_lanes_hold_the_group_end_as_before(
         end, off, fake_relay, monkeypatch):
+    """Fanout off, or on with a single viewer on the track: each lane holds
+    its group end as without fanout."""
     groups, objects = 4, 5
     t = _FakeTransport()
-    viewers = [_FakeViewer(t) for _ in range(3)]
+    viewers = [_FakeViewer(t) for _ in range(1 if off == "one viewer" else 3)]
     if off == "flag":
         track = fake_relay(viewers, fanout=False)
+    elif off == "one viewer":
+        track = fake_relay(viewers, fanout=True)
     else:
         track = fake_relay(viewers, fanout=True)
         monkeypatch.setattr(relay, "_DestSet", _NoDestSet)

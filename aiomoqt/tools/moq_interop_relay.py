@@ -1717,10 +1717,12 @@ class _RelayDelivery:
         if not (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 ) and ((id(session), gid, sgid) not in track._streams
                        or (gid, sgid) in track._ends_due):
-            if _fanout and not _fanout_paused and status in _STREAM_ENDS:
-                # Fanout on: a stream end leaves now, so the lane is idle
-                # when the next group starts. A marker on its open stream
-                # is written with the FIN; a FIN with no stream is done.
+            if (_fanout and not _fanout_paused and status in _STREAM_ENDS
+                    and len(track.downstream) >= FANOUT_MIN):
+                # Fanout on, with viewers enough to form one: a stream end
+                # leaves now, so the lane is idle when the next group
+                # starts. A marker on its open stream is written with the
+                # FIN; a FIN with no stream is done.
                 if (id(session), gid, sgid) not in track._streams:
                     return True if oid is None and status == "END" else None
                 if oid is None:
@@ -3495,7 +3497,11 @@ class _RelayedTrack:
                          shape, {}, cost, born)
             targets = self.downstream
             first = None
-            if _fanout:
+            # A track with fewer viewers than FANOUT_MIN and no fanout
+            # state takes the lanes path alone.
+            if _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
+                            or self._fanout_first
+                            or self._fanout_dg is not None):
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
