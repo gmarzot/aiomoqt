@@ -2205,6 +2205,8 @@ class _MOQTSessionMixin:
                         now = int(time.time() * 1_000_000)
                         self._call_object_cb(cb, msg_obj, consumed, now,
                                              request_id)
+                        if stream_id in self._stream_torn_down:
+                            return  # the handler cancelled the FETCH
                 elif self.on_fetch_gap is not None:
                     self._call_object_cb(self.on_fetch_gap, msg_obj,
                                          request_id)
@@ -5939,6 +5941,47 @@ class _MOQTSessionMixin:
         if on_object is not None:
             return self._await_routed(request_id)
         return self._await_response(request_id)
+
+    def cancel_fetch(self, request_id: int) -> bool:
+        """Cancel a FETCH this end sent: FETCH_CANCEL at d16; from d18
+        its request stream is terminated (§3.3.2). Its data stream is
+        stopped, objects still in flight are dropped, its object handler
+        is unregistered and await_fetch_done() returns False. Returns
+        False, doing nothing, for an unknown or finished FETCH."""
+        stream_id = self._fetch_stream_by_request.get(request_id)
+        fut = self._fetch_done_futures.get(request_id)
+        if stream_id is None and (fut is None or fut.done()):
+            return False
+        if not any(isinstance(m, Fetch)
+                   for m in self._subscriptions.get(request_id) or ()):
+            return False
+        # A data stream that opens later is refused at admission.
+        self._subscriptions.pop(request_id, None)
+        if self._profile.control_uni_pair:
+            sid = self._bidi_streams.pop(request_id, None)
+            if sid is not None:
+                self._forget_fetch_stream(sid)
+                if not (self._request_stream_ends or {}).get(
+                        sid, 0) & self._LOCAL_HALF:
+                    self.stream_reset(sid, StreamResetCode.CANCELLED)
+                self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+            self._fail_waiting_updates(request_id, "cancelled")
+        else:
+            self.send_control_message(FetchCancel(request_id=request_id))
+        self._fetch_object_handlers.pop(request_id, None)
+        if stream_id is not None:
+            self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
+            self._cleanup_stream(stream_id, StreamResetCode.CANCELLED,
+                                 StreamResetCode.CANCELLED)
+        self._fetch_stream_by_request.pop(request_id, None)
+        fut = self._fetch_done_futures.pop(request_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(False)
+        self._fetch_done_results[request_id] = False
+        while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
+            self._fetch_done_results.popitem(last=False)
+        control_log.info(f"MOQT: fetch cancelled: request_id={request_id}")
+        return True
 
     @staticmethod
     def _joining_filter(fetch_type: int, joining_start: int) -> LocationFilter:

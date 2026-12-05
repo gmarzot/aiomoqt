@@ -62,7 +62,7 @@ def test_a_reset_group_and_a_skipped_group_are_fetched():
         sub._stream_ended(0, 0, clean=False,
                           reset_code=StreamResetCode.DELIVERY_TIMEOUT)
         arrive(2, 0)
-        assert sent == [('t', 0, 2, 0, 0, 0), ('t', 1, 0, 1, 0, 0)]
+        assert sent == [('t', 0, 2, 0, 0, 129), ('t', 1, 0, 1, 0, 129)]
         assert got == [(0, 0), (0, 1)] and sub.repairs == 2
         m = obj()
         m.group_id, m.object_id, m.payload = 0, 2, _payload(0, 2)
