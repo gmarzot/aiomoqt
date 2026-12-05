@@ -39,6 +39,7 @@ from .locmaf import (
     LocmafError, LocmafTrackSubscriber, SUPPORTED_LOCMAF_VERSIONS,
     TrackContext,
 )
+from .msfts import HOLD_S as MSFTS_HOLD_S
 from .msfts import MsftsError, MsftsTrack, MsftsTrackSubscriber
 
 logger = get_logger(__name__)
@@ -492,7 +493,8 @@ class MediaSubscriber:
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
     `delivery_timeout` (ms, 0 for none) goes in each media track's
-    SUBSCRIBE as its object and subgroup delivery timeouts. With `feeds` the tracks it carries come through its relays instead of
+    SUBSCRIBE as its object and subgroup delivery timeouts, and bounds
+    how long an mpeg2ts track's reorder waits for a missing object. With `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
     mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
     the catalog through another relay as well.
@@ -686,6 +688,13 @@ class MediaSubscriber:
             return None
         return init
 
+    def _reorder_hold(self) -> float:
+        """An mpeg2ts track's wait for a missing object: no longer than
+        the delivery timeout, past which it is not delivered."""
+        if self.delivery_timeout:
+            return min(MSFTS_HOLD_S, self.delivery_timeout / 1000)
+        return MSFTS_HOLD_S
+
     async def _subscribe_media(self) -> None:
         for entry in list(self.catalog.tracks):
             await self.subscribe_track(entry)
@@ -730,7 +739,7 @@ class MediaSubscriber:
                 self.session, namespace, name, packet_size=ts.packet_size,
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
-                repair_s=self.repair_s)
+                repair_s=self.repair_s, hold_s=self._reorder_hold())
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,

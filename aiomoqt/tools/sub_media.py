@@ -276,8 +276,9 @@ def parse_args():
                         help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
                              'the publisher in every media track SUBSCRIBE '
                              '(MOQT §8): it resets a subgroup MS late '
-                             'instead of delivering it; 0 sets none. '
-                             'Default: 0')
+                             'instead of delivering it, and the mpeg2ts '
+                             'reorder waits no longer than MS for a missing '
+                             'object; 0 sets none. Default: 0')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '

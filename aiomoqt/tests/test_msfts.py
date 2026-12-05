@@ -1419,3 +1419,27 @@ def test_track_names_follow_the_pat():
                      ('program-2', 'feed-program-2'),
                      ('mux', 'feed-mux'),
                      ('program-1', 'feed-program-1')]
+
+
+@pytest.mark.parametrize("delivery_timeout, hold", [
+    (0, msfts.HOLD_S), (200, 0.2), (5000, msfts.HOLD_S)])
+async def test_delivery_timeout_bounds_the_reorder_hold(
+        monkeypatch, delivery_timeout, hold):
+    from aiomoqt.media import broadcast
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(broadcast, "MsftsTrackSubscriber", fake)
+    sub = MediaSubscriber(None, "ns", delivery_timeout=delivery_timeout)
+    entry = CatalogTrack.from_dict(
+        {**_TRACK, "mpeg2tsMode": "unmodified-program",
+         "mpeg2tsProgramNumber": 1, "mpeg2tsRandomAccess": True})
+    with pytest.raises(Stop):
+        await sub.subscribe_track(entry)
+    assert seen["hold_s"] == hold
