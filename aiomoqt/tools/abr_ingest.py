@@ -263,7 +263,7 @@ async def _accept(args, stack: contextlib.AsyncExitStack):
         host=args.bind, port=args.port, certificate=args.cert,
         private_key=args.key, path=args.path, use_quic=quic and not wt,
         supported_drafts=args.draft, debug=args.debug,
-        **_cli.transport_kwargs(args))
+        **_cli.transport_kwargs(args, listen=True, dials=True))
     server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE, on_namespace)
     handle = await (server.serve_dual() if quic and wt else server.serve())
     stack.callback(handle.close)
