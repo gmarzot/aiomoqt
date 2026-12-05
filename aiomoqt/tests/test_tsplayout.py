@@ -1,7 +1,8 @@
 """PCR-locked playout and TS analysis (aiomoqt.media.tsplayout) against
 synthetic PCR schedules: release times, late and lost objects and the
 breaks they make, the buffers recomputed in one run, PCR discontinuities
-and wrap, CC errors, and the JSON lines' schema."""
+and wrap, CC errors, 192-octet source packets, initialization data, and
+the JSON lines' schema."""
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import jsonschema
 import pytest
 
 from aiomoqt.media.tsplayout import BUFFERS_MS, TsPlayout
-from aiomoqt.tests.test_msfts import null, ts
+from aiomoqt.tests.test_msfts import m2ts, null, ts
 
 MS = 1_000_000
 BASE = 10 ** 12
@@ -43,9 +44,9 @@ def objects(pkts, size=7):
     return [b''.join(pkts[i:i + size]) for i in range(0, len(pkts), size)]
 
 
-def feed(p, objs, avail_ms, skip=()):
-    """Object k available at BASE + avail_ms(k) ms."""
-    for k, o in enumerate(objs):
+def feed(p, objs, avail_ms, skip=(), start=0):
+    """Object k (from `start`) available at BASE + avail_ms(k) ms."""
+    for k, o in enumerate(objs, start):
         if k in skip:
             continue
         p.push(o, BASE + int(avail_ms(k) * MS), 0, k)
@@ -121,8 +122,8 @@ def test_one_run_answers_every_buffer():
         feed(alone, objs, lambda k: _on_time(k) + jitter[k],
              skip=range(200, 230))
         play = alone.summary()['playout']
-        assert got[str(ms)] == {k: play[k] for k in ('late', 'breaks',
-                                                    'break_ms')}, ms
+        assert got[str(ms)] == {k: play[k] for k in (
+            'late', 'breaks', 'break_ms', 'rebuffers')}, ms
     assert got['100']['late'] > got['1000']['late']
 
 
@@ -151,6 +152,47 @@ def test_pcr_discontinuity_is_rebased(jump):
     assert s['pcr']['discontinuities'] == 1
     assert s['playout']['late'] == 0 and s['playout']['breaks'] == 0
     assert s['buffers']['100']['breaks'] == 0
+
+
+def _held_then_lost(k):
+    # Objects 300-400 arrive in a burst at 4 s, 1.2 s behind; 401-614
+    # (1.5 s of media) never arrive; 615 on are on time again.
+    return 4000 if 300 <= k <= 400 else _on_time(k)
+
+
+def test_missing_media_after_a_catch_up_burst_is_lost_not_rebased():
+    p = TsPlayout(300)
+    objs = objects(cbr(7000))
+    feed(p, objs[:615], _held_then_lost, skip=range(401, 615))
+    stall = p.interval()
+    assert stall['buffers']['1000']['late'] > 0
+    feed(p, objs[615:], _on_time, start=615)
+    after = p.interval()
+    assert after['pcr']['discontinuities'] == 0
+    assert {b: c['late'] for b, c in after['buffers'].items()} == {
+        str(b): 0 for b in BUFFERS_MS}
+    assert after['playout']['late'] == 0
+
+
+def _late_from_300(k):
+    # From object 300 on, every object arrives 1.5 s behind.
+    return _on_time(k) + 1500 if k >= 300 else _on_time(k)
+
+
+def test_lateness_without_end_rebuffers_each_buffer_once():
+    p = TsPlayout(300)
+    objs = objects(cbr(15_000))
+    late = _late_from_300
+    feed(p, objs[:2000], late)
+    first = p.interval()
+    assert {b: c['rebuffers'] for b, c in first['buffers'].items()} == {
+        str(b): 1 for b in BUFFERS_MS}
+    assert first['playout']['rebuffers'] == 1
+    assert all(c['breaks'] >= 1 for c in first['buffers'].values())
+    feed(p, objs[2000:], late, start=2000)
+    rest = p.interval()
+    assert {b: (c['late'], c['rebuffers']) for b, c in rest['buffers'].items()} == {
+        str(b): (0, 0) for b in BUFFERS_MS}
 
 
 def test_pcr_wrap_is_not_a_discontinuity():
@@ -361,3 +403,43 @@ def test_a_switch_starts_the_next_track_clean():
     assert s['objects']['groups'] == 2
     assert s['playout']['late'] == 0
     assert s['pcr']['discontinuities'] == 0
+
+
+def test_m2ts_packets_are_read_after_their_prefix_and_released_whole():
+    pkts = cbr(3000)
+    p188, p192 = TsPlayout(100), TsPlayout(100, packet_size=192)
+    feed(p188, objects(pkts), _stalled, skip=LOST)
+    feed(p192, [m2ts(o, k * 7000) for k, o in enumerate(objects(pkts))],
+         _stalled, skip=LOST)
+    out = []
+    while p192.due() is not None:
+        assert p192.due() == p188.due()
+        out.append((p192.pop(p192.due()), p188.pop(p188.due())))
+    assert all(len(a) == len(b) // 188 * 192 for a, b in out)
+    assert all(a[4::192] == b'\x47' * (len(a) // 192) for a, _ in out)
+    assert p188.due() is None
+    assert p192.summary() == p188.summary()
+    with pytest.raises(ValueError):
+        TsPlayout(100, packet_size=204)
+
+
+def test_initialization_data_names_the_pcr_pid_before_the_stream():
+    from aiomoqt.tests.test_msfts import pat, pmt
+    other = 0x200
+    pkts = []
+    for j in range(200):
+        pcr = j * 27_000 if j % 10 == 0 else None
+        pkts.append(ts(other, b'\x11' * (176 if pcr is not None else 184),
+                       cc=j & 15, pcr=pcr))
+        pkts.append(ts(PID, b'', cc=0, pcr=10 ** 12))   # a decoy PCR
+    for size, wrap in ((188, bytes), (192, m2ts)):
+        init = wrap(pat() + pmt(((0x02, other),), pcr_pid=other))
+        p = TsPlayout(100, pcr_pid=PID, packet_size=size, init=init)
+        for k, o in enumerate(objects(pkts, 14)):
+            p.push(wrap(o), BASE + int(_on_time(k) * MS), 0, k)
+        s = p.summary()
+        assert s['pcr']['pid'] == other and s['pcr']['count'] == 20, size
+        assert s['ts_packets'] == 400
+    # Initialization data that is not whole packets is left unused.
+    p = TsPlayout(100, pcr_pid=PID, init=b'\x47' * 100)
+    assert p.pcr_pid == PID

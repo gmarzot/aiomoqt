@@ -1,9 +1,21 @@
 """Agent-layer exceptions."""
 from __future__ import annotations
 
+from typing import Optional
+
 
 class AgentError(Exception):
-    """Base for every aiomoqt.agent failure."""
+    """Base for every aiomoqt.agent failure.
+
+    A refused request (SUBSCRIBE, FETCH, PUBLISH_NAMESPACE) sets `code`
+    and `reason` from its MOQTRequestError; otherwise both are None.
+    """
+
+    def __init__(self, *args: object, code: Optional[int] = None,
+                 reason: Optional[str] = None) -> None:
+        super().__init__(*args)
+        self.code = code
+        self.reason = reason
 
 
 class SpecError(AgentError, ValueError):

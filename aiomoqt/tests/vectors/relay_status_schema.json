@@ -728,6 +728,9 @@
   ".relay": [
    "object"
   ],
+  ".relay.fanout": [
+   "bool"
+  ],
   ".relay.started": [
    "float"
   ],
@@ -1019,6 +1022,9 @@
   ".tracks[]": [
    "object"
   ],
+  ".tracks[].active": [
+   "bool"
+  ],
   ".tracks[].bytes_in": [
    "int"
   ],
@@ -1036,6 +1042,9 @@
   ],
   ".tracks[].drops": [
    "int"
+  ],
+  ".tracks[].feeds": [
+   "array"
   ],
   ".tracks[].fetch_cache_bytes": [
    "int"

@@ -1,6 +1,8 @@
 """pub_media --ts --msfts and sub_media --ts-out / --frame-log end to end
-through the interop relay over raw QUIC and WebTransport, TS in and out
-over UDP, and the flags' checks."""
+through the interop relay over raw QUIC and WebTransport, in 188- and
+192-octet packets, TS in and out over UDP, an encoder restart, group
+shapes captured from moq2ts and pub_media through the receiver, and the
+flags' checks."""
 import asyncio
 import contextlib
 import hashlib
@@ -12,19 +14,27 @@ import threading
 import time
 
 import jsonschema
+import logging
 import pytest
 
+from aiomoqt.context import profile_for
 from aiomoqt.media.mpegts import TsDemuxer
 from aiomoqt.media.udp import UdpInput, UdpOutput, parse_udp_url
 from aiomoqt.tests import test_mpegts as mts
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.media import Catalog
 from aiomoqt.media.broadcast import MediaSubscriber
-from aiomoqt.media.msfts import TsPackager
+from aiomoqt.media.msfts import MsftsTrackSubscriber, TsPackager
+from aiomoqt.media.msfts import catalog_track as msfts_catalog_track
 from aiomoqt.media.timeline import MediaTimeline
+from aiomoqt.media.tsplayout import TsPlayout
+from aiomoqt.messages.data import SubgroupHeader
 from aiomoqt.tests.test_msfts import (
-    ONE, P, PMT_PID, VIDEO_PID, _ffmpeg_mpeg2, changing_stream, gop_stream,
+    MOQ2TS, ONE, P, PMT_PID, VIDEO_PID, _ffmpeg_mpeg2, changing_stream,
+    gop_stream, m2ts, moq2ts_init, vector,
 )
+from aiomoqt.tests.test_received_object import _stub
+from aiomoqt.types import ObjectStatus
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
 from aiomoqt.tests.test_pub_media_service import (
@@ -72,13 +82,23 @@ async def _through_relay(monkeypatch, port, use_quic, pub_argv, sub_argv,
     return rc
 
 
+def _past_catalog_psi(out: bytes, data: bytes, size: int = P) -> bytes:
+    """`out` past the catalog PAT and PMT that sub_media writes first when
+    the first group opens at its key frame."""
+    if out in data:
+        return out
+    pre = size - P
+    assert out[pre + 1:pre + 3] == b'\x40\x00'
+    return out[2 * size:]
+
+
 def _check_suffix(data: bytes, out: bytes, min_groups: int) -> None:
     """The source from a group start to its end, byte for byte."""
     assert out, "no objects delivered"
     assert len(out) % P == 0
     assert data.endswith(out)
-    # A group opens on its PSI run: SDT or PAT first.
-    assert out[1:3] in (b'\x40\x00', b'\x40\x11')
+    # A group opens with the PSI right before its key frame.
+    assert out[1:3] == b'\x40\x00'
     pats = sum(1 for i in range(0, len(out), P) if out[i + 1:i + 3] == b'\x40\x00')
     assert pats >= min_groups
 
@@ -95,6 +115,24 @@ async def test_fifo_ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
         ['--ts-out', str(out), '-t', '30'])
     assert rc == 0
     _check_suffix(data, out.read_bytes(), 4)
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_m2ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
+                                              use_quic):
+    data = m2ts(gop_stream(12, frames=10, lead=False)[0])
+    out = tmp_path / 'out.ts'
+    rc = await _through_relay(
+        monkeypatch, _PORT + 16 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts'],
+        ['--ts-out', str(out), '--analyze', '-i', '1', '-t', '30'])
+    assert rc == 0
+    got = out.read_bytes()
+    assert got and len(got) % 192 == 0 and data.endswith(got)
+    assert got[5:7] == b'\x40\x00'
+    assert sum(1 for i in range(0, len(got), 192)
+               if got[i + 5:i + 7] == b'\x40\x00') >= 4
 
 
 @requires_certs
@@ -128,16 +166,20 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
     assert summary['e2e_ms']['source'] == 'media-timeline'
     # Played out on the PCR, the packets are the source's, in order.
     played = out.read_bytes()
-    assert played and data.endswith(played)
+    assert played and data.endswith(_past_catalog_psi(played, data))
     pcrs = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert len(pcrs) == summary['pcr']['count']
     assert all(r['release_ns'] - r['arrival_ns'] >= 0 for r in pcrs)
 
 
 @requires_certs
-async def test_udp_in_and_out(monkeypatch, tmp_path):
+@pytest.mark.parametrize('size', [188, 192])
+async def test_udp_in_and_out(monkeypatch, tmp_path, size):
     data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=5)
-    port_in, port_out = _PORT + 2, _PORT + 3
+    if size == 192:
+        data = m2ts(data)
+    k = 0 if size == 188 else 16
+    port_in, port_out = _PORT + 2 + k, _PORT + 3 + k
     rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rx.bind(('127.0.0.1', port_out))
     rx.settimeout(0.2)
@@ -152,7 +194,7 @@ async def test_udp_in_and_out(monkeypatch, tmp_path):
 
     def send():
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        step = 7 * P
+        step = 7 * size
         chunks = [data[i:i + step] for i in range(0, len(data), step)]
         time.sleep(0.3)
         t0 = time.monotonic()
@@ -168,7 +210,7 @@ async def test_udp_in_and_out(monkeypatch, tmp_path):
         t.start()
     try:
         rc = await _through_relay(
-            monkeypatch, _PORT + 4, True,
+            monkeypatch, _PORT + 4 + k, True,
             ['--ts', f'udp://@:{port_in}', '--msfts'],
             ['--ts-out', f'udp://127.0.0.1:{port_out}', '-t', '30'],
             seconds=6)
@@ -178,12 +220,153 @@ async def test_udp_in_and_out(monkeypatch, tmp_path):
         threads[0].join()
         rx.close()
     assert rc == 0
-    assert got and all(len(d) % P == 0 and len(d) <= 7 * P for d in got)
+    assert got and all(len(d) % size == 0 and len(d) <= 7 * size
+                       for d in got)
     out = b''.join(got)
     # UDP has no end of stream: the run ends on -t, so the output is a
     # contiguous run of the source from a group start.
-    assert out and out[1:3] in (b'\x40\x00', b'\x40\x11')
-    assert out in data and len(out) > len(data) // 3
+    pre = size - P
+    assert out and out[pre + 1:pre + 3] == b'\x40\x00'
+    run = _past_catalog_psi(out, data, size)
+    assert run in data and len(run) > len(data) // 3
+
+
+@requires_certs
+async def test_an_encoder_restart_over_udp_passes_unchanged(
+        monkeypatch, tmp_path, caplog, capsys):
+    """The encoder stops and starts again, its PCR back at the start:
+    the output is the input from a group start, byte for byte, and the
+    step is logged once and counted in the stats line."""
+    data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=3)
+    port_in = _PORT + 20
+    feed = data + data
+
+    def send():
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        step = 7 * P
+        chunks = [feed[i:i + step] for i in range(0, len(feed), step)]
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        for n, chunk in enumerate(chunks):
+            delay = t0 + 6 * n / len(chunks) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            tx.sendto(chunk, ('127.0.0.1', port_in))
+        tx.close()
+    out = tmp_path / 'out.ts'
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        rc = await _through_relay(
+            monkeypatch, _PORT + 21, True,
+            ['--ts', f'udp://@:{port_in}', '--msfts', '--stats', '1'],
+            ['--ts-out', str(out), '-t', '30'], seconds=8)
+    sender.join()
+    assert rc == 0
+    got = _past_catalog_psi(out.read_bytes(), feed)
+    assert got and feed.endswith(got) and len(got) > len(data)
+    lines = [r.getMessage() for r in caplog.records
+             if 'source PCR step' in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert lines[0].startswith('msfts: program-1: source PCR step -')
+    stats = [ln for ln in capsys.readouterr().out.splitlines()
+             if '[pub ' in ln]
+    assert stats and 'pcr steps 1' in stats[-1], stats[-1:]
+
+
+# -- captured group shapes through the receiver (msfts-02 §5.1, §5.2) -------
+
+def _shape_payload(size, first16):
+    """`size` octets of whole packets, the first opening with the
+    captured `first16`, the rest null packets."""
+    head = bytes.fromhex(first16)
+    first = head + b'\xff' * (P - len(head))
+    null = b'\x47\x1f\xff\x10' + b'\xff' * 184
+    return first + null * (size // P - 1)
+
+
+@pytest.mark.parametrize('shape', ['moq2ts', 'pub_media'])
+async def test_captured_group_shapes_through_the_receiver(monkeypatch,
+                                                          tmp_path, shape):
+    """moq2ts: the group opens with a video packet, its PSI only in the
+    catalog, and ends with the END_OF_GROUP header bit and a bare FIN.
+    pub_media: the group opens with the PAT and ends with an END_OF_GROUP
+    status object. Either ends the group at once: the next group's first
+    object, already held, follows the last without waiting out a hold."""
+    spec = json.loads(vector('groups.json'))[shape]
+    cat = Catalog.from_json(MOQ2TS)
+    entry = cat.find('program-1')
+    init = moq2ts_init()
+    s = _stub(18)
+    out = tmp_path / 'out.ts'
+    args = _sub(monkeypatch, '--ts-out', str(out), '--analyze')
+    lane = sub_media._TsLane(args)
+    sub = MsftsTrackSubscriber(
+        s, 'ns', 'program-1', hold_s=30,
+        on_frame=lambda f, g, o: lane.on_frame('program-1', f, g, o))
+    s._object_handlers[7] = sub._on_object
+    s._stream_end_handlers[7] = sub._stream_ended
+    lane.start(entry, sub, sub_media.msfts.track_init(cat, entry))
+    g = spec['group']
+    head = spec['subgroup_header']
+    prof = profile_for(18)
+    hdr = SubgroupHeader(track_alias=7, group_id=g, subgroup_id=0,
+                         prof=prof, end_of_group=head['end_of_group'],
+                         first_object=head['first_object'])
+    nxt = SubgroupHeader(track_alias=7, group_id=g + 1, subgroup_id=0,
+                         prof=prof, end_of_group=head['end_of_group'])
+    s._on_stream_data(3, bytes(hdr.serialize().data), False)
+    sent = []
+    for oid, status, size, first16 in spec['objects']:
+        if status == ObjectStatus.END_OF_GROUP:
+            last = bytes(hdr.end_group(object_id=oid).data)
+            continue
+        payload = _shape_payload(size, first16)
+        sent.append(payload)
+        s._on_stream_data(3, bytes(hdr.next_object(
+            payload=payload, object_id=oid).data), False)
+        if oid == 0:
+            # The next group's first object arrives while this one is open.
+            following = _shape_payload(size, first16)
+            s._on_stream_data(7, bytes(nxt.serialize().data)
+                              + bytes(nxt.next_object(
+                                  payload=following).data), False)
+    assert lane.objects == len(sent)
+    if spec['end'].startswith('END_OF_GROUP'):
+        s._on_stream_data(3, last, True)
+    else:
+        assert head['end_of_group']
+        s._on_stream_data(3, b'', True)
+    assert not s.closed
+    assert lane.objects == len(sent) + 1
+    assert sub.order.skipped == 0 and sub.objects_rejected == 0
+    body = b''.join(sent) + following
+    summary = lane.report('summary', 0, 1)
+    lane.close()
+    rx = out.read_bytes()
+    # The catalog's PAT and PMT lead a group that does not.
+    leads_with_pat = sent[0][1:3] == b'\x40\x00'
+    assert leads_with_pat == (shape == 'pub_media')
+    assert rx == (body if leads_with_pat else init + body)
+    # Only moq2ts's object 0 opens with a PCR, in each of the two groups.
+    assert summary['pcr']['pid'] == 100
+    assert summary['pcr']['count'] == 2 * (shape == 'moq2ts')
+    assert summary['objects']['groups'] == 2
+    assert summary['objects']['received'] == len(sent) + 1
+
+
+def test_captured_timeline_dates_its_groups():
+    records = json.loads(vector('timeline.json'))
+    assert records and all(len(r) == 3 and r[1][1] == 0 for r in records)
+    groups = [r[1][0] for r in records]
+    assert groups == sorted(groups)
+    p = TsPlayout(None)
+    p.timeline(records)
+    g, wall_ms = records[-1][1][0], records[-1][2]
+    p.push(b'', 0, g, 0, wall_ns=(wall_ms + 250) * 10 ** 6)
+    s = p.summary()
+    assert s['e2e_ms']['source'] == 'media-timeline'
+    assert 250.0 <= s['e2e_ms']['p50'] <= 250.1
 
 
 @requires_certs
@@ -282,6 +465,21 @@ def _pub(monkeypatch, *argv):
 
 def _sub(monkeypatch, *argv):
     return _argv(monkeypatch, 'sub_media', 'moqt://localhost:1/', *argv)
+
+
+@pytest.mark.parametrize('mode,ok', [
+    ('unmodified-program', True), ('per-program', True),
+    ('unmodified-multiplex', True), ('es-packets', False),
+])
+def test_ts_out_takes_a_program_or_a_multiplex(monkeypatch, mode, ok):
+    """msfts-02 §6.2: a subscriber that outputs a transport stream takes
+    unmodified-program and per-program tracks."""
+    extra = {'mpeg2tsEsPid': 256} if mode == 'es-packets' else {}
+    entry = msfts_catalog_track('p', mode=mode)
+    entry.extra.update(extra)
+    args = _sub(monkeypatch, '--ts-out', 'x.ts')
+    got, why = sub_media._ts_out_track(args, Catalog(tracks=[entry]))
+    assert (got is entry) == ok and (why is None) == ok
 
 
 def test_flag_defaults(monkeypatch):
@@ -438,8 +636,8 @@ async def test_end_to_end_delay(monkeypatch, capsys, tmp_path, pub_argv,
     timings = []
     orig = sub_media._TsLane.start
 
-    def spy(self, entry, track):
-        orig(self, entry, track)
+    def spy(self, entry, track, init=None):
+        orig(self, entry, track, init)
         timings.append(track.timing)
     monkeypatch.setattr(sub_media._TsLane, 'start', spy)
     data, _ = gop_stream(10, frames=10, lead=False)
@@ -628,3 +826,38 @@ async def test_a_name_comes_back_and_group_ids_go_on(monkeypatch, capsys,
     (_, c1), (s2, c2), (s3, _) = marks
     tail = data[s2 * P:c2 * P] + data[s3 * P:]
     assert got.endswith(tail) and data[:c1 * P].endswith(got[:-len(tail)])
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_initial_group_id_numbers_the_track_and_its_timeline(
+        monkeypatch, tmp_path, use_quic):
+    """--initial-group-id: the mpeg2ts track's groups and the media
+    timeline's records start there."""
+    base = 5000
+    groups, records = [], []
+    on_frame, timeline = sub_media._TsLane.on_frame, sub_media._TsLane.timeline
+
+    def frame_spy(self, name, frame, group_id, object_id):
+        if object_id == 0:
+            groups.append(group_id)
+        on_frame(self, name, frame, group_id, object_id)
+
+    def timeline_spy(self, name, recs):
+        records.extend(recs)
+        timeline(self, name, recs)
+    monkeypatch.setattr(sub_media._TsLane, 'on_frame', frame_spy)
+    monkeypatch.setattr(sub_media._TsLane, 'timeline', timeline_spy)
+    data, _ = gop_stream(12, frames=10, lead=False)
+    out = tmp_path / 'out.ts'
+    rc = await _through_relay(
+        monkeypatch, _PORT + 16 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts',
+         '--initial-group-id', str(base)],
+        ['--ts-out', str(out), '--ts-playout', '300', '-t', '30'])
+    assert rc == 0
+    _check_suffix(data, out.read_bytes(), 4)
+    assert len(groups) >= 4 and min(groups) >= base, groups
+    assert groups == list(range(groups[0], groups[0] + len(groups)))
+    assert records and {g for _, (g, _o), _w in records} <= set(
+        range(base, base + 12)), records

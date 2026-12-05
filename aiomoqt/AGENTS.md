@@ -8,17 +8,30 @@ Guide for agents using the installed `aiomoqt` package: an asyncio implementatio
 Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
 (`PublishedTrack`, `SubscribedTrack`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
 (its `__all__`), `aiomoqt.types` (`MOQTMessageType`, `ParamType`, `SetupParamType`,
-`MOQTRequestError`), and `aiomoqt.messages` when building frames explicitly.
-
-`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs that round-trip
-through JSON, run by `AgentSession` as `Reader` / `Writer` handles. It is provisional through
-0.13.x: names and fields may change without a deprecation cycle.
+`MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
+(its `__all__`; see Agent API below).
 
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
 `aiomoqt.utils.workers`. Prefer the track layer over hand-driving the session:
 `PublishedTrack` owns stream setup, subgroup writing, pacing and the TX budget;
 `SubscribedTrack` owns reassembly and FETCH/JOIN. The package ships `py.typed`.
+
+## Agent API
+
+`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs (`SubscribeSpec`,
+`FetchSpec`, `PublishSpec`) that round-trip through JSON, run by `AgentSession` on one connection
+as bounded `Reader` and push `Writer` handles. `aiomoqt.agent.schema.json_schema()` and
+`tool_schema()` emit the specs' JSON Schema. `python -m aiomoqt.examples.agent_example` runs it
+over loopback (`-Q` for raw QUIC). It is provisional: names and fields may change without a
+deprecation cycle. `aiomoqt.agent.mcp` is MCP over MoQT, experimental, and `aiomoqt.agent.a2a`
+A2A over MoQT, alpha (both below).
+
+Every `aiomoqt.agent` exception is an `AgentError`. A refused SUBSCRIBE (`reader()`), FETCH (`fetch()`) or
+PUBLISH_NAMESPACE (`Writer.start()`) raises `AgentError` whose `code` and `reason` are the
+`MOQTRequestError`'s (also its `__cause__`); they are None on other failures. A spec that does not
+parse raises `SpecError` (a `ValueError`); a field set to a value the runtime does not implement
+raises `Unsupported` (a `NotImplementedError`) instead of being ignored.
 
 ## Drafts
 
@@ -31,11 +44,12 @@ plain ints (`draft=18`, `supported_drafts=[18, 16]`). Clients offer newest-first
 Console scripts: `moq-pub-bench`, `moq-sub-bench`, `moq-loopback-bench`, `moq-adaptive-bench`,
 `moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-fabric-probe` (a leaf node on a
 moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
-`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`. Others run as
+`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
+`aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`; `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
-the subscription missed; `--input` ingest needs
+the subscription missed, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 
@@ -46,6 +60,32 @@ A dialed URL's scheme selects the transport: `moqt://host:port/path` is raw QUIC
 `https://host:port/path` or bare `host:port` is WebTransport. Listeners take `-Q` (raw QUIC),
 `-W` (WebTransport), or both on one port. `moq-interop-client` follows the interop runner's
 flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
+
+## MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on
+MoQT draft 20 or 22 (older drafts raise `McpError`): `McpMoqtServer(server_id, handler)` serves
+the catalog and answers request tracks, through a relay (`attach(session)`) or directly
+(`serve(moqt_server)`); `McpMoqtClient(session, server_id, key=)` sends JSON-RPC requests as
+dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
+skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
+stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
+not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
+client scope.
+
+## A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 on
+MoQT draft 20 or 22, without PACE's dialog layer: agents of one dialog ID publish
+`(pace, dialogs, D, agent, a2a, request|response|task) -- id`. `A2aAgent(session, dialog_id,
+agent_id, handler=)` sends `send_message()`, `send_streaming_message()` (ends at the response
+track's PUBLISH_DONE), `cancel_task()`, `get_task(agent, id)` (FETCH) and
+`subscribe_to_task(agent, id)` (SUBSCRIBE with a fill); with `handler` it serves requests,
+creating tasks through `ctx.create_task()`. Alpha: no API stability promise, and nothing else
+speaks A2A over MoQT yet. aiomoqt-relay pauses a track nobody subscribes to, so it holds task
+state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/a2a/task'`.
 
 ## Logging
 
@@ -74,6 +114,8 @@ SIGUSR1.
   default. moqx defaults to BBR2. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`,
   `fast`, `newreno`, `prague` and `reno`. `--cc-options` / `congestion_control_options=`
   passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
+  `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
+  connection, starting from its previous window; False if not applied.
   `--pacing-trains` / `packet_train_mode=True` lets paced sends release up to 10 packets
   at once (off by default; needs aiopquic with `QuicConfiguration.packet_train_mode`).
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
@@ -105,10 +147,13 @@ SIGUSR1.
   recent-object cache (8 groups / 32 MiB per track, all tracks under one `--cache-bytes` budget,
   least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each request), no rate limiting; a per-stream TX budget
   and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
-  behind, and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
+  behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
+  `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link limit may get slightly less video and be shed
+  more often than with lanes), and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
   per-session caps on namespace requests and SUBSCRIBEs (`--max-namespaces-per-session`,
   `--max-subscriptions-per-session`), refused past them with EXCESSIVE_LOAD; tracks no subscriber
-  has forwarded for `--pause-after` (60 s) paused upstream until the next one; objects past the
-  OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or live ones past `--lag-limit` (5 s) when
-  neither is set, dropped with their subgroup reset; cached objects past MAX_CACHE_DURATION
-  are fetched upstream, not served. Its module docstring has the details.
+  has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
+  `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or
+  live ones past `--lag-limit` (5 s) when neither is set, dropped with their subgroup reset;
+  cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
+  has the details.

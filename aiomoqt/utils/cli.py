@@ -20,7 +20,9 @@ addressing
                        https://host[:port][/path]  WebTransport
                        host[:port]                 WebTransport
                      There is no -q: an address you dial already says
-                     how to reach it.
+                     how to reach it. Several on tools that dial several
+                     peers (add_endpoints, or add_optional_endpoints on
+                     one that may listen instead).
   -Q/--quic          on tools that LISTEN (no URL to imply it); abr_ingest
                      listens for its source and dials its outputs. Both
   -W/--wt            together = serve both on one port via per-connection
@@ -46,7 +48,7 @@ interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
                   --cc-options --pacing-trains --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
-                  --auth-key --auth-token-type
+                  --auth-key --auth-token-file --auth-token-type
 keepalive         --keepalive
 fetch history     --fetch-history (long only)
 compat            --compat
@@ -74,7 +76,7 @@ import os
 import signal
 import threading
 
-from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth
+from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth, TokenFileAuth
 from aiomoqt.moq_fabric.node import LEAF_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
@@ -245,6 +247,16 @@ def add_endpoints(p):
                         'WebTransport; host[:port] = WebTransport. The '
                         'scheme selects the transport, per URL. Several '
                         'URLs: the same work to each.')
+
+
+def add_optional_endpoints(p):
+    """add_endpoints for tools that dial or listen: args.url is a list,
+    empty when listening (see check_url_vs_listener)."""
+    p.add_argument('url', metavar='URL', nargs='*', type=endpoint_url,
+                   help='Endpoint(s). moqt://host[:port][/path] = raw '
+                        'QUIC; https://host[:port][/path] = '
+                        'WebTransport; host[:port] = WebTransport. The '
+                        'scheme selects the transport, per URL.')
 
 
 def add_listener(p, port=4433):
@@ -447,33 +459,55 @@ def add_auth(p):
                         'in SETUP; a listener requires one and checks each '
                         'request against its grants. Also '
                         f'{AUTH_KEY_ENV}. Default: no auth')
+    p.add_argument('--auth-token-file', type=str, default=None,
+                   metavar='PATH',
+                   help='Present the token in PATH in SETUP instead of minting '
+                        'one: raw bytes, or text starting base64: or hex:. '
+                        'Read again at each connect. Client side only; not '
+                        'with --auth-key')
     p.add_argument('--auth-token-type', type=int, default=None, metavar='N',
                    help="MOQT Auth Token Type of that CAT; must match the "
                         f"relay's. Also {AUTH_TYPE_ENV}. "
                         f"Default: {DEFAULT_TOKEN_TYPE}")
 
 
-def auth_from_args(args):
-    """The CatAuth from --auth-key / --auth-token-type or their environment
-    variables, or None."""
+def auth_from_args(args, listen=False, dials=False):
+    """The auth from --auth-key, --auth-token-file and --auth-token-type or
+    their environment variables, or None. `listen`: for a MOQTServer, which
+    takes no token file; `dials`: the tool also dials, presenting it."""
     spec = getattr(args, 'auth_key', None) or os.environ.get(AUTH_KEY_ENV)
-    if not spec:
+    path = getattr(args, 'auth_token_file', None)
+    if path and spec:
+        raise SystemExit("--auth-token-file: not with --auth-key "
+                         f"(or {AUTH_KEY_ENV})")
+    if not (spec or path):
+        return None
+    if path and listen:
+        if not dials:
+            raise SystemExit("--auth-token-file: client side only; a "
+                             "listener cannot verify with it")
         return None
     token_type = getattr(args, 'auth_token_type', None)
+    flag = '--auth-token-file' if path else '--auth-key'
     try:
         if token_type is None:
             token_type = int(os.environ.get(AUTH_TYPE_ENV, DEFAULT_TOKEN_TYPE))
+        if path:
+            auth = TokenFileAuth(path, token_type)
+            auth.read()
+            return auth
         return CatAuth.parse(spec, token_type)
     except ValueError as e:
-        raise SystemExit(f"--auth-key: {e}") from None
+        raise SystemExit(f"{flag}: {e}") from None
 
 
-def transport_kwargs(args) -> dict:
+def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
     --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive and --auth-key flags. An
+    --max-inflight-bytes, --keepalive and auth flags. An
     unset flag is left out so the library default applies;
-    --max-inflight-bytes 0 maps to None (disabled)."""
+    --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
+    as for auth_from_args."""
     kw = {}
     for attr, key in (('cc_algo', 'congestion_control_algorithm'),
                       ('cc_options', 'congestion_control_options'),
@@ -487,7 +521,7 @@ def transport_kwargs(args) -> dict:
     inflight = getattr(args, 'max_inflight_bytes', None)
     if inflight is not None:
         kw['tx_max_inflight_bytes'] = inflight or None
-    auth = auth_from_args(args)
+    auth = auth_from_args(args, listen, dials)
     if auth is not None:
         kw['auth'] = auth
     return kw

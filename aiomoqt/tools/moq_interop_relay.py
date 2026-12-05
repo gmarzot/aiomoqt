@@ -42,6 +42,9 @@ Limits:
   * Upstream Forward State is raised for a forwarding subscriber and
     lowered again once none has forwarded for --pause-after seconds;
     a --catalog-probe catalog keeps flowing.
+  * A track matching an --active-tracks rule is never paused: it keeps
+    flowing, and cached, with no subscriber until its publisher ends it.
+    One PUBLISHed with FORWARD 0 waits for its first forwarding subscriber.
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
     and the subscriber's), else live objects past --lag-limit seconds,
@@ -57,6 +60,16 @@ Limits:
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
     subscriber's delivery timeouts are not sent upstream (§10.2.3-10.2.4).
+  * With --fanout (experimental, off by default), the subscribers in step
+    at a subgroup's first object (lane idle, Forward State 1, no Range
+    Filters, inside their window) are written its later objects by one
+    aiopquic fanout() per draft profile per worker. One refused, late or
+    updated finishes the subgroup on its lane and rejoins at a later one.
+    Datagram objects go to the subscribers in step on the track by one
+    fanout_datagram() per draft profile and alias per worker; one refused
+    takes that object on its lane and may rejoin at the next.
+    A subscriber at its link limit may get slightly less video and be shed
+    more often than with lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
 
 Routing model (cross-session, single relay instance):
@@ -68,14 +81,21 @@ Routing model (cross-session, single relay instance):
     of it (§2.4 Namespace Prefix Matching), subscribe each upstream once
     per Full Track Name, answer SUBSCRIBE_OK on the first to accept and
     fan the objects out to every downstream subscriber of that track. A
-    Location's first copy is forwarded and later ones are dropped. When
-    the serving publisher ends, another takes over. With no match, send
+    Location's first copy is forwarded and later ones are dropped; a
+    publisher joining partway into a subgroup serves from its next one.
+    When the serving publisher ends, another takes over. With no match, send
     REQUEST_ERROR with DOES_NOT_EXIST (0x10) so a conformance suite sees
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
     first waits for a publisher, so viewers that reconnect after a
     restart before their publishers are answered.
   - PUBLISH_NAMESPACE_DONE: drop that session's hold on the namespace.
+  - --upstream origins: a track pulled from one holds a paused standby
+    SUBSCRIBE (Forward State 0) on each other, in --upstream order. When
+    the serving origin closes, sends GOAWAY, or is silent past the
+    track's span while the first standby shows newer objects, that
+    standby is raised and serves, and the objects in between are
+    fetched through it onto the same downstream subscriptions.
 
 moq-fabric (--peer, --peer-port): the relay is also a fabric node, on its
 own UDP port, forwarding for other nodes. A track the fabric announces
@@ -114,6 +134,8 @@ import atexit
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 import contextlib
+import copy
+from fnmatch import fnmatchcase
 import datetime
 import faulthandler
 import gc
@@ -151,6 +173,8 @@ from aiomoqt.types import (
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
+from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
+                                        ObjectMerge)
 from aiomoqt.messages import FetchHeader, SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.data import (FETCH_FLAGS_END_TIMED_OUT, FetchObject,
@@ -188,6 +212,11 @@ from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
                                add_fabric_node, add_help, add_logging,
                                apply_logging, auth_from_args)
 from aiomoqt.utils.url import parse_relay_url
+
+try:
+    from aiopquic.fanout import DestSet as _DestSet
+except ImportError:  # aiopquic without fanout(): --fanout is refused
+    _DestSet = None
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
 # PR #95) — or older MOQT_DRAFT — to pin the relay to one draft; the client
@@ -228,6 +257,21 @@ _upstreams: list = []
 # Upstream URLs the relay was asked to dial; an empty list means there is
 # nothing to wait for.
 _upstream_urls: list = []
+# id(session) -> the --upstream URL it was dialled for.
+_upstream_url: dict = {}
+# Dialled origins' QUIC idle timeout and keep-alive: the smaller idle
+# timeout of the two sides applies, so a dead origin is seen within this.
+UPSTREAM_IDLE_S = 3.0
+UPSTREAM_KEEPALIVE_S = 1.0
+# How often tracks with a paused standby are checked for silence.
+SILENCE_CHECK_S = 0.1
+# Least time a probed standby has to deliver objects newer than the last.
+PROBE_MIN_S = 1.0
+# Delay before a failed standby SUBSCRIBE is tried again, doubling on
+# each failure up to the max.
+STANDBY_RETRY_S = 2.0
+STANDBY_RETRY_MAX_S = 60.0
+_silence_watch = None
 
 # Redial delay for a lost upstream. Short: a subscriber arriving while
 # the relay has no upstream is answered with an error, so the window
@@ -297,6 +341,9 @@ _catalog_probe = False
 # subscriber before its upstream Forward State drops to 0; 0 = never.
 PAUSE_AFTER_S = 60.0
 _pause_after = PAUSE_AFTER_S
+# --active-tracks: (namespace fields, track glob) rules; a matching track
+# keeps flowing with no subscriber.
+_active_rules: list = []
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
@@ -312,6 +359,15 @@ LANE_MARK_S = 0.05
 LANE_MARKS = 100
 # --trace-subscribers: count what each subscription is sent.
 _trace_subscribers = False
+# --fanout: in-step subscribers share one aiopquic fanout() per object.
+_fanout = False
+# POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
+# a member still counts its fanout bytes until the marks pass them.
+_fanout_paused = False
+# In-step subscribers a subgroup needs for its fanout.
+FANOUT_MIN = 2
+# _SubgroupFanout.key of a track's datagram fanout.
+_DGRAM_FO = (None, "DGRAM")
 _pause_sweep = None
 
 
@@ -340,32 +396,117 @@ async def _await_upstream(timeout: float = None) -> bool:
     return True
 
 
-async def _dial_upstream(url: str, draft) -> None:
-    """Hold a session open to an upstream origin for the process's life."""
+async def _dial_upstream(url: str, draft, auth=None) -> None:
+    """Hold a session open to an upstream origin for the process's life,
+    presenting `auth` in SETUP."""
     _upstream_urls.append(url)
+    _watch_silence()
     ep = parse_relay_url(url)
-    # An upstream with no subscribers sends nothing, and an origin will
-    # close a silent connection on its idle timeout: PING keeps it.
+    # PING keeps a session with nothing to carry inside the idle timeout.
     client = MOQTClient(ep.host, ep.port, path=ep.path,
                         use_quic=ep.use_quic, verify_tls=False,
-                        supported_drafts=draft, keep_alive_interval=10)
+                        supported_drafts=draft,
+                        keep_alive_interval=UPSTREAM_KEEPALIVE_S,
+                        idle_timeout=UPSTREAM_IDLE_S, auth=auth)
     while True:
         try:
             async with client.connect() as session:
                 await session.client_session_init()
+                session.on_goaway = (
+                    lambda _msg, rid, s=session:
+                    _upstream_goaway(s) if rid is None else None)
+                _upstream_url[id(session)] = url
                 _upstreams.append(session)
                 logger.info(f"relay: upstream connected {url} "
                             f"draft={session.negotiated_draft}")
+                _arm_dialled(session)
                 try:
                     await session.async_closed()
                 finally:
                     if session in _upstreams:
                         _upstreams.remove(session)
+                    _forget_session(session)
+                    _upstream_url.pop(id(session), None)
         except Exception as e:
             logger.info(f"relay: upstream {url} unavailable: {e}")
         logger.info(f"relay: retrying upstream {url} in "
                     f"{UPSTREAM_REDIAL_S}s")
         await asyncio.sleep(UPSTREAM_REDIAL_S)
+
+
+def _rank(session) -> int:
+    """`session`'s place in the --upstream list."""
+    url = _upstream_url.get(id(session))
+    return (_upstream_urls.index(url) if url in _upstream_urls
+            else len(_upstream_urls))
+
+
+def _dialled() -> list:
+    """Connected dialled origins not going away, in --upstream order."""
+    return sorted(_upstreams, key=_rank)
+
+
+def _upstream_goaway(session) -> None:
+    """A dialled origin sent GOAWAY: it takes no new requests, and each
+    track it serves fails over now. With no standby a track stays on it
+    until the session closes."""
+    if session in _upstreams:
+        _upstreams.remove(session)
+    logger.info(f"relay: upstream {_upstream_url.get(id(session))} sent "
+                f"GOAWAY: failing over its tracks")
+    for key, track in list(_tracks.items()):
+        for f in [f for f in track.warm if f.session is session]:
+            track.drop_feed(f)
+        if _upstream_session(track) is session:
+            track.fail_over(key)
+
+
+def _warm_wanted(track, session) -> bool:
+    """`session`, a connected dialled origin, may hold a paused standby
+    of `track`, a live track served by another dialled origin."""
+    return (session in _upstreams and _session_live(session)
+            and not track._closed and not track.finished
+            and track.pending_publish is None and track._end_at is None
+            and id(_upstream_session(track)) in _upstream_url
+            and not track.feeds_from(session))
+
+
+def _arm_standbys(track) -> None:
+    """A paused standby of `track` on each other dialled origin."""
+    for session in _dialled():
+        if _warm_wanted(track, session):
+            _spawn(_subscribe_warm(track, session))
+
+
+def _arm_dialled(session) -> None:
+    """A dialled origin (re)connected: a paused standby on it of each
+    track another dialled origin serves."""
+    for track in list(_tracks.values()):
+        if _warm_wanted(track, session):
+            _spawn(_subscribe_warm(track, session))
+
+
+def _watch_silence() -> None:
+    global _silence_watch
+    if _silence_watch is None or _silence_watch.done():
+        _silence_watch = asyncio.ensure_future(_check_silence())
+
+
+async def _check_silence() -> None:
+    """Probe a paused standby of each track silent past its span, settle
+    probes, and retry failed standby SUBSCRIBEs."""
+    while _upstream_urls:
+        await asyncio.sleep(SILENCE_CHECK_S)
+        now = time.monotonic()
+        for track in list(_tracks.values()):
+            if track._clock is not None:
+                track.check_silence(now)
+            if track._warm_retry:
+                for session in _dialled():
+                    due = track._warm_retry.get(id(session))
+                    if due is not None and now >= due[0] and \
+                            _warm_wanted(track, session):
+                        _spawn(_subscribe_warm(track, session))
 
 
 def _announced_match(ns: tuple) -> list[tuple]:
@@ -396,7 +537,8 @@ def _track_live(track) -> bool:
     if track.pending_publish is not None:
         return _session_live(track.pending_publish[0])
     return (_session_live(_upstream_session(track))
-            or any(_session_live(f.session) for f in track.standby))
+            or any(_session_live(f.session) for f in track.standby)
+            or any(_session_live(f.session) for f in track.warm))
 
 
 def _upstream_session(track):
@@ -444,7 +586,7 @@ def _publishers_for(ns: tuple, name=None) -> list:
     # An origin we dialled advertises nothing to us, so ask it last:
     # _establish_upstream tries candidates in turn and moves on when one
     # does not serve the track.
-    for sess in _upstreams:
+    for sess in _dialled():
         if id(sess) not in seen:
             seen.add(id(sess))
             out.append(sess)
@@ -663,7 +805,7 @@ class _Downstream:
                  "joined_at", "replaying", "location_filter", "group_order",
                  "fills", "range_params", "filters", "lane", "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
-                 "bytes_sent", "largest_sent", "priority")
+                 "bytes_sent", "largest_sent", "priority", "reply_start")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -677,6 +819,9 @@ class _Downstream:
         # Filter window (§5.1.2): (start Location, End Group or None[,
         # last Object of the End Group]).
         self.window = window
+        # Start implied by the Largest its SUBSCRIBE_OK reported, when that
+        # differs from the window's.
+        self.reply_start = None
         # Joining Location (§5.1): Largest when Forward State became 1.
         self.joined_at = None
         # Waiting for the cache replay queued for it; live objects skip it
@@ -753,6 +898,12 @@ class _Downstream:
     def start(self):
         """Start Location; {0, 0} when unfiltered (d18 §5.1.2)."""
         return self.window[0]
+
+    @property
+    def owed_from(self):
+        """Where its groups must be whole or reset (§11.3.2): the start
+        its reply implied, else the window's."""
+        return self.window[0] if self.reply_start is None else self.reply_start
 
 
 # Records per cache block; a block also seals at CACHE_BLOCK_BYTES of
@@ -1549,7 +1700,7 @@ class _RelayDelivery:
             track._objects_out += 1
         rest = track._forward_one(self.session, d.alias, gid, sgid, oid,
                                   payload, exts, prio, status, shape, encoded,
-                                  start=d.start, lost=d.lost, lane=self.lane,
+                                  start=d.owed_from, lost=d.lost, lane=self.lane,
                                   end=None if end is None else (end[5], end[9]))
         return True if rest is None else rest
 
@@ -1566,15 +1717,25 @@ class _RelayDelivery:
         if not (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 ) and ((id(session), gid, sgid) not in track._streams
                        or (gid, sgid) in track._ends_due):
-            # A stream end queued behind leaves with the lane's last write.
-            if ((id(session), gid, sgid) not in track._streams
-                    and (gid, sgid) in track._ends_due and oid is not None
-                    and status not in _STREAM_ENDS):
-                return END_DUE
-            return None
+            if _fanout and not _fanout_paused and status in _STREAM_ENDS:
+                # Fanout on: a stream end leaves now, so the lane is idle
+                # when the next group starts. A marker on its open stream
+                # is written with the FIN; a FIN with no stream is done.
+                if (id(session), gid, sgid) not in track._streams:
+                    return True if oid is None and status == "END" else None
+                if oid is None:
+                    return None
+            else:
+                # A stream end queued behind leaves with the lane's last
+                # write.
+                if ((id(session), gid, sgid) not in track._streams
+                        and (gid, sgid) in track._ends_due
+                        and oid is not None and status not in _STREAM_ENDS):
+                    return END_DUE
+                return None
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               nowait=True) is _NOT_SENT:
             return None
         if oid is not None:
@@ -1594,7 +1755,7 @@ class _RelayDelivery:
         track, d, session = self.track, self.d, self.session
         if track._forward_one(session, d.alias, gid, sgid, oid, payload,
                               exts, prio, status, shape, encoded,
-                              start=d.start, lost=d.lost,
+                              start=d.owed_from, lost=d.lost,
                               end=(end[5], end[9]),
                               nowait=True) is _NOT_SENT:
             return False
@@ -1652,6 +1813,121 @@ class _TracedRelayDelivery(_RelayDelivery):
         return rest
 
 
+class _FanoutMember:
+    """A subscriber's subgroup stream written by its variant's fanout()."""
+
+    __slots__ = ("d", "lane", "skey", "header", "fanout", "variant",
+                 "transport", "index", "base", "join_n", "leave_n")
+
+    def __init__(self, d, lane, skey, header, fanout, variant, transport,
+                 index, base, join_n):
+        self.d = d
+        self.lane = lane
+        self.skey = skey
+        # The stream's own header, brought up to date when it leaves.
+        self.header = header
+        self.fanout = fanout
+        self.variant = variant
+        self.transport = transport
+        self.index = index
+        # variant.bytes at the join; track mark numbers at join and leave.
+        self.base = base
+        self.join_n = join_n
+        self.leave_n = None
+
+
+class _FanoutVariant:
+    """Members whose object bytes are the same: one draft profile and
+    encoding state. One DestSet per shard transport."""
+
+    __slots__ = ("header", "dests", "n", "bytes", "born", "prof", "alias",
+                 "limit")
+
+    def __init__(self, header, prof=None, alias=None, limit=0):
+        # None for datagrams: prof and alias give their bytes, and `limit`
+        # is the smallest datagram payload limit among the members.
+        self.header = copy.copy(header) if header is not None else None
+        self.prof = prof
+        self.alias = alias
+        self.limit = limit
+        # transport -> (DestSet, {index: _FanoutMember})
+        self.dests = {}
+        self.n = 0
+        # Bytes written to each member, cumulative; newest object's arrival.
+        self.bytes = 0
+        self.born = None
+
+
+class _SubgroupFanout:
+    """One live subgroup's fanout, or a track's datagram fanout: its
+    variants, the candidates still to join, and the subscribers it leaves
+    to their lanes."""
+
+    __slots__ = ("key", "pending", "outsiders", "variants", "ver", "lo",
+                 "never")
+
+    def __init__(self, key, pending, downstream, ver):
+        self.key = key
+        # In step at the subgroup's first object; each joins once its lane
+        # has opened the stream and is idle.
+        self.pending = pending
+        # id(d) -> d: the subscribers its objects are offered to.
+        self.outsiders = {id(d): d for d in downstream}
+        self.variants: dict = {}
+        # The track's _ds_ver that `outsiders` follows.
+        self.ver = ver
+        # Datagrams: the latest member start, and id(d) of subscribers
+        # that cannot join.
+        self.lo = (0, 0)
+        self.never = set()
+
+
+def _add_dest(dests, session, stream_id=None):
+    """Add `session`'s stream `stream_id`, or its datagrams for None, to
+    its shard's DestSet in `dests` (transport -> (DestSet, {index:
+    member})); (transport, (DestSet, members), index), or None when it
+    cannot be added."""
+    if isinstance(session, FabricHop):
+        # Its writes count the fabric session's bytes.
+        return None
+    conn = getattr(session, "_quic", None)
+    transport = getattr(conn, "transport", None)
+    if transport is None:
+        return None
+    pair = dests.get(transport)
+    try:
+        if stream_id is None:
+            if pair is None:
+                pair = dests[transport] = (_DestSet(transport, datagram=True),
+                                           {})
+            index = pair[0].add_datagram(conn)
+        else:
+            if pair is None:
+                pair = dests[transport] = (_DestSet(transport), {})
+            index = pair[0].add(conn, stream_id)
+    except (TypeError, ValueError):
+        return None
+    return None if index is None else (transport, pair, index)
+
+
+def _in_step(lane, gid, tail=False) -> bool:
+    """`lane` holds and writes nothing, keeps no byte bound, is not late,
+    and sends group `gid`. With `tail`, it may hold the end of earlier
+    groups' streams: live items of lower groups, the last a stream end."""
+    items = lane.items
+    if tail and items:
+        last = items[-1]
+        if (last[0].__class__ is str or last[9] not in _STREAM_ENDS
+                or not all(it[0].__class__ is not str and it[0] < gid
+                           and it[2] for it in items)):
+            return False
+        items = None
+    return not (items or lane.busy or lane._held is not None
+                or lane.late or lane.bound or lane.stopped or lane.final
+                or not lane.gate
+                or (lane.floor is not None and lane.floor > gid))
+
+
 class _RelayLane(SendLane):
     """One subscriber's SendLane, registered for the lane checks and the
     status page. It sheds once the oldest live object its subscriber has
@@ -1692,6 +1968,11 @@ class _RelayLane(SendLane):
         # 0: no byte bound.
         self.bound = (LANE_BYTES if _lanes_over_budget
                       or self._deadline is None else 0)
+        # A fanout member has no byte bound.
+        track = getattr(self, "track", None)
+        if (_fanout and self.bound and track is not None
+                and track._fanout_members):
+            track._fanout_leave_lane(self)
 
     @SendLane.deadline.setter
     def deadline(self, value) -> None:
@@ -1715,14 +1996,18 @@ class _RelayLane(SendLane):
         most one mark late. Else the oldest queued, None for none."""
         if self.tx_bytes:
             track, sid = self.track, self._sid
-            unsent = track._tx_written.get(sid, 0) - self.tx_bytes
             marks = track._marks
             # Older marks may hold another session's count under a reused id.
             lo = max(0, self._mark0 - track._marks_n + len(marks))
-            i = bisect_right(marks, unsent, lo,
-                             key=lambda m: m[0].get(sid, 0))
-            born = (marks[i][1] if i < len(marks)
-                    else track._tx_born).get(sid)
+            hist = _fanout and track._fanout_hist.get(sid)
+            if hist:
+                born = track._fanout_oldest(sid, hist, self.tx_bytes, lo)
+            else:
+                unsent = track._tx_written.get(sid, 0) - self.tx_bytes
+                i = bisect_right(marks, unsent, lo,
+                                 key=lambda m: m[0].get(sid, 0))
+                born = (marks[i][1] if i < len(marks)
+                        else track._tx_born).get(sid)
             if born is not None:
                 return born
         for it in self.items:
@@ -1752,8 +2037,11 @@ class _RelayLane(SendLane):
             return now + deadline
         at = oldest + deadline
         if now > at:
-            # The next object offered reschedules.
+            # The next object offered reschedules. A fanout member leaves
+            # now, so that object reaches its lane.
             self.late = True
+            if _fanout and self.track._fanout_members:
+                self.track._fanout_leave_lane(self)
             return now + deadline
         return at if at > now else math.nextafter(now, math.inf)
 
@@ -1807,6 +2095,8 @@ class _RelayLane(SendLane):
     def _exit(self) -> None:
         _lanes.discard(self)
         self._time_due = None
+        if _fanout and self.track._fanout_members:
+            self.track._fanout_leave_lane(self)
         # stop() and the task's exit both land here: transfer once.
         if self in self.track._lanes:
             self.track._lanes.discard(self)
@@ -1931,6 +2221,42 @@ class _PushedFeed(_Feed):
                 is self.handler)
 
 
+class _WarmFeed(_Feed):
+    """A paused standby SUBSCRIBE on a dialled origin (Forward State 0):
+    it carries nothing until a failover raises it."""
+
+    __slots__ = ("rx", "until")
+
+    def __init__(self):
+        super().__init__()
+        # Objects received.
+        self.rx = 0
+        # While probed: when the probe gives up.
+        self.until = None
+
+    @property
+    def url(self):
+        return _upstream_url.get(id(self.session))
+
+
+class _Repair:
+    """After a failover to a paused standby: the objects from `start` up
+    to the feed's first live one are fetched through it, and what it
+    delivers meanwhile is held."""
+
+    __slots__ = ("feed", "start", "keep", "first", "held", "task", "budget")
+
+    def __init__(self, feed, start, keep, budget):
+        self.feed = feed
+        self.start = start
+        # Subgroups the lost feed left open.
+        self.keep = keep
+        self.first = None
+        self.held: list = []
+        self.task = None
+        self.budget = budget
+
+
 def _ignore_object(*_args, **_kw) -> None:
     """A closed track's upstream on_object."""
 
@@ -1958,29 +2284,25 @@ class _RelayedTrack:
         # The standby now serving as primary; None while the first
         # upstream does.
         self.feed = None
-        # A standby has been asked: objects are deduplicated by Location.
-        self._multi = False
         # Sessions a standby SUBSCRIBE is outstanding on.
         self._joining: set = set()
-        # (group, subgroup) -> [largest Object ID taken, feeds carrying
-        # it]; None stands for the first upstream.
-        self._subgroups: dict = {}
-        # (group, subgroup) reset downstream.
-        self._reset = set()
-        # (group, object) of datagrams taken; with one publisher, only the
-        # newest two groups', for a standby joining later.
-        self._dgrams = set()
-        self._dgram_gid = -1
-        # Groups below this are pruned: another copy of them is dropped.
-        self._floor = 0
-        # Copies dropped as already taken from another publisher.
-        self._copies = 0
-        # With several publishers, group -> Object 0's payload size.
-        self._head_sizes: dict = {}
-        # Copies of an Object 0 differing in size from the one taken; id()
-        # of each feed already logged for one.
-        self._changed = 0
-        self._changed_from: set = set()
+        # Paused standbys on other dialled origins, in --upstream order.
+        self.warm: list[_WarmFeed] = []
+        # The paused standby raised to see whether it carries newer objects.
+        self._probe = None
+        # last_rx of the silence last probed: one probe per silence.
+        self._probed_at = None
+        # Arrivals of taken objects, sampled by the silence check once a
+        # paused standby is armed, and (_objects_in, _groups_in) at the
+        # last sample.
+        self._clock = None
+        self._seen = (0, 0)
+        # A probe switches on an object past this Location.
+        self._probe_from = None
+        self._repair = None
+        # id(session) -> (when a failed standby SUBSCRIBE on it is retried,
+        # the delay that set).
+        self._warm_retry: dict = {}
         # Location of the End of Track taken: nothing past it is forwarded
         # and no standby takes over.
         self._end_at = None
@@ -2005,6 +2327,11 @@ class _RelayedTrack:
         self.publish_msg = None
         # Loop time since which no subscriber has forwarded, else None.
         self.unwatched_since = None
+        # Never paused once flowing, until its publisher ends it.
+        self.active = _active_match(key)
+        if self.active:
+            logger.info(f"relay: active track {key}: once flowing, never "
+                        f"paused until its publisher ends it")
         # Resumed after a pause: the next object sets complete_from.
         self._resync = False
         self.downstream: list[_Downstream] = []
@@ -2042,6 +2369,20 @@ class _RelayedTrack:
         self._marks_n = 0
         # id(session) -> subgroup streams opened (PUBLISH_DONE count)
         self._sent_streams = {}
+        # (group, subgroup) -> its _SubgroupFanout; -> candidates taken at
+        # its first object; subgroups past their first object.
+        self._fanouts: dict = {}
+        self._fanout_first: dict = {}
+        self._fanout_seen: set = set()
+        # The datagram fanout, once a datagram object meets FANOUT_MIN
+        # subscribers.
+        self._fanout_dg = None
+        # (id(session), group, subgroup) -> _FanoutMember, while a member.
+        self._fanout_members: dict = {}
+        # id(session) -> its _FanoutMembers the marks still span.
+        self._fanout_hist: dict = {}
+        # Bumped when `downstream` changes.
+        self._ds_ver = 0
         # (id(session), group, subgroup) whose stream the subscriber
         # stopped: its later objects are skipped, never reopened (§11.3.2).
         self._stopped = set()
@@ -2072,6 +2413,9 @@ class _RelayedTrack:
         # (group, subgroup) whose upstream stream ended cleanly; a replay
         # FINs them on the subscriber it serves.
         self._ended = _GroupKeys()
+        # Objects from every publisher, deduplicated by Location once a
+        # standby is asked; None stands for the first upstream.
+        self.merge = ObjectMerge(self._ended)
         # (group, subgroup) whose first upstream object has arrived.
         self._opened = set()
         # Alias the upstream gave this track. A publisher may reuse one
@@ -2158,17 +2502,237 @@ class _RelayedTrack:
         for f in self.standby:
             f.release(cancel=True)
         self.standby.clear()
+        for f in self.warm:
+            f.release(cancel=True)
+            f.sub.on_object = _ignore_object
+            f.sub.on_done = None
+        self.warm.clear()
+        self._probe = None
+        rep = self._repair
+        self._repair = None
+        if rep is not None and rep.task is not None:
+            rep.task.cancel()
 
     def feeds_from(self, session) -> bool:
         """`session` feeds this track, or a standby SUBSCRIBE is
         outstanding on it."""
         return (_upstream_session(self) is session
                 or id(session) in self._joining
-                or any(f.session is session for f in self.standby))
+                or any(f.session is session for f in self.standby)
+                or any(f.session is session for f in self.warm))
+
+    def add_warm(self, feed) -> None:
+        self.warm.append(feed)
+        self.warm.sort(key=lambda f: _rank(f.session))
+        if self._clock is None:
+            self._clock = ArrivalClock()
+            self._seen = (self._objects_in, self._groups_in)
+        feed.session.register_stream_end_handler(
+            feed.sub.track_alias,
+            lambda g, sg, clean=True, reset_code=0, f=feed:
+            self.on_warm_end(f, g, sg, clean, reset_code))
+
+    def on_warm(self, feed, msg, size, ts, group_id, subgroup_id) -> None:
+        """An object from a paused standby: dropped unless it serves the
+        track, or a probe of it shows an object newer than the last."""
+        feed.rx += 1
+        if self._closed:
+            return
+        if feed is not self.feed:
+            if feed is not self._probe:
+                return
+            gid = getattr(msg, "group_id", None)
+            gid = group_id if gid is None else gid
+            if (gid, msg.object_id) <= self._probe_from:
+                return
+            self.promote(feed, "silent")
+        rep = self._repair
+        if rep is None or rep.feed is not feed:
+            self.on_object(msg, size, ts, group_id, subgroup_id, feed=feed)
+            return
+        rep.held.append((False, msg, size, ts, group_id, subgroup_id))
+        if rep.first is None:
+            gid = getattr(msg, "group_id", None)
+            self._repair_first(rep, (group_id if gid is None else gid,
+                                     msg.object_id))
+
+    def on_warm_end(self, feed, group_id, subgroup_id, clean=True,
+                    reset_code=0) -> None:
+        if feed is not self.feed:
+            return
+        rep = self._repair
+        if rep is not None and rep.feed is feed:
+            rep.held.append((True, group_id, subgroup_id, clean, reset_code))
+            return
+        self.on_stream_end(group_id, subgroup_id, clean, reset_code,
+                           feed=feed)
+
+    def check_silence(self, now) -> None:
+        """No object for the track's span while a paused standby exists:
+        raise the first to see whether it carries newer objects. A probe
+        that shows none by its deadline is paused again."""
+        clock = self._clock
+        n, g = self._objects_in, self._groups_in
+        seen_n, seen_g = self._seen
+        if n != seen_n:
+            self._seen = (n, g)
+            clock.note(now, g - seen_g)
+        p = self._probe
+        if p is not None:
+            if n != seen_n:
+                self._end_probe("the serving feed resumed")
+            elif p.until is not None and now < p.until and p in self.warm:
+                return
+            else:
+                self._end_probe("nothing newer")
+            return
+        if (self._repair is not None or self.paused or self.finished
+                or self._closed or self.attaching
+                or self._end_at is not None):
+            return
+        last = clock.last_rx
+        if last is None or last == self._probed_at or self._last_gid is None:
+            return
+        span = clock.span(MIN_LOSS_SPAN_S)
+        if now - last < span:
+            return
+        nxt = next((f for f in self.warm if _session_live(f.session)
+                    and f.session in _upstreams), None)
+        if nxt is None:
+            return
+        self._probed_at = last
+        self._probe = nxt
+        g = self._last_gid
+        opens = [o for k, o in self.merge.carried(self.feed) if k[0] == g]
+        self._probe_from = (g, max(opens) if opens else U64_MAX)
+        nxt.until = now + max(span, PROBE_MIN_S)
+        nxt.update(1)
+        logger.info(f"relay: upstream {self.key} silent "
+                    f"{now - last:.2f}s: probing the standby on {nxt.url}")
+
+    def _end_probe(self, why) -> None:
+        p, self._probe = self._probe, None
+        p.until = None
+        p.update(0)
+        logger.info(f"relay: standby {self.key} on {p.url} paused again: "
+                    f"{why}")
+
+    def promote(self, nxt, why) -> None:
+        """Paused standby `nxt` takes over: its Forward State is raised,
+        the lost feed is dropped, and the objects between the last taken
+        and its first live one are fetched through it. Subscribers keep
+        their subscriptions."""
+        if self._repair is not None:
+            self._repair_done(self._repair, None)
+        if nxt in self.warm:
+            self.warm.remove(nxt)
+        probed = self._probe is nxt
+        self._probe = None
+        nxt.until = None
+        old = self.feed
+        old_session = _upstream_session(self)
+        old_url = _upstream_url.get(id(old_session))
+        old_rid = getattr(self.upstream, "request_id", None)
+        open_ = self.merge.carried(old)
+        starts = [(k[0], last + 1) for k, last in open_]
+        if not starts and self._last_gid is not None:
+            starts.append((self._last_gid + 1, 0))
+        self.release_upstream()
+        self._unlink_upstream()
+        if old_rid is not None and _session_live(old_session):
+            _cancel_request(old_session, old_rid)
+        self.upstream = nxt.sub
+        self.upstream_alias = nxt.sub.track_alias
+        self.upstream_request_id = None
+        self.publish_msg = None
+        self.feed = nxt
+        self._upstream_ended = nxt.ended
+        self.properties = nxt.props
+        if self._done_timer is not None:
+            self._done_timer.cancel()
+            self._done_timer = None
+        self._pending_done = None
+        self.merge.add(nxt)
+        keep = {k for k, _ in open_}
+        for k in self.merge.drop(old, keep):
+            self.queue.put_nowait((k[0], k[1], None, None, None, None,
+                                   "RESET", StreamResetCode.CANCELLED))
+        if not probed:
+            nxt.update(1)
+        budget = self._clock.span(MIN_LOSS_SPAN_S)
+        rep = self._repair = _Repair(nxt, min(starts, default=None), keep,
+                                     budget)
+        asyncio.get_running_loop().call_later(
+            budget, self._repair_unstarted, rep)
+        self._clock.last_rx = time.monotonic()
+        self._ensure_drain()
+        logger.info(f"relay: upstream {self.key} failed over ({why}) from "
+                    f"{old_url} to {nxt.url}, alias={self.upstream_alias}, "
+                    f"{len(self.warm)} standby")
+        _arm_standbys(self)
+
+    def _repair_unstarted(self, rep) -> None:
+        if self._repair is rep and rep.first is None:
+            self._repair_done(rep, None)
+
+    def _repair_first(self, rep, first) -> None:
+        rep.first = first
+        if rep.start is None or rep.start >= first:
+            self._repair_done(rep, [])
+            return
+        rep.task = asyncio.ensure_future(_gap_fetch(self, rep))
+
+    def _repair_done(self, rep, objs) -> None:
+        """Apply the fetched objects `objs` in order, ending the subgroups
+        they complete, then what the feed delivered meanwhile. With None
+        the lost feed's open subgroups are reset instead."""
+        if self._repair is not rep:
+            return
+        self._repair = None
+        feed = rep.feed
+        if objs is None:
+            reset = [k for k in sorted(rep.keep) if self.merge.abandon(k)]
+            for k in reset:
+                self.queue.put_nowait((k[0], k[1], None, None, None, None,
+                                       "RESET", StreamResetCode.CANCELLED))
+            logger.info(f"relay: gap repair {self.key} from {rep.start} "
+                        f"failed: {len(reset)} subgroup(s) reset")
+        elif rep.first is not None:
+            touched = set(rep.keep)
+            for o in sorted(objs, key=lambda o: (
+                    o.group_id, o.subgroup_id or 0, o.object_id)):
+                sg = o.subgroup_id or 0
+                touched.add((o.group_id, sg))
+                self.on_object(o, len(o.payload), None, o.group_id, sg,
+                               feed=feed)
+            # Fetched objects are no sample of arrival timing.
+            self._seen = (self._objects_in, self._groups_in)
+            # The range ends at the first live object: groups before its
+            # own came whole.
+            for k in sorted(touched):
+                if k[0] >= rep.first[0]:
+                    continue
+                self.merge.adopt(feed, k)
+                if self.merge.end(feed, k[0], k[1], True, self._carried):
+                    self.queue.put_nowait((k[0], k[1], None, None, None,
+                                           None, "END", 0))
+                    self._ended.add(k)
+                    self._end_due(k, 1)
+            if objs:
+                logger.info(f"relay: gap repair {self.key} fetched "
+                            f"{len(objs)} object(s) {rep.start}.."
+                            f"{rep.first}")
+        if feed is self.feed and not self._closed:
+            for item in rep.held:
+                if item[0]:
+                    self.on_stream_end(*item[1:], feed=feed)
+                else:
+                    self.on_object(*item[1:], feed=feed)
+        self._ensure_drain()
 
     def add_standby(self, feed) -> None:
         self.standby.append(feed)
-        self._multi = True
+        self.merge.add(feed)
         feed.session.register_stream_end_handler(
             feed.sub.track_alias,
             lambda g, sg, clean=True, reset_code=0, f=feed:
@@ -2185,13 +2749,7 @@ class _RelayedTrack:
     def _uncarry(self, feed) -> None:
         """`feed` has gone: reset downstream each open subgroup no other
         publisher carries."""
-        for k, st in list(self._subgroups.items()):
-            if feed not in st[1]:
-                continue
-            st[1].discard(feed)
-            if st[1] or k in self._ended or k in self._reset:
-                continue
-            self._reset.add(k)
+        for k in self.merge.drop(feed):
             self.queue.put_nowait((k[0], k[1], None, None, None, None,
                                    "RESET", StreamResetCode.CANCELLED))
         self._ensure_drain()
@@ -2199,6 +2757,14 @@ class _RelayedTrack:
     def drop_feed(self, feed) -> bool:
         """A standby's subscription or PUBLISH ended, or its session
         closed."""
+        if feed in self.warm:
+            self.warm.remove(feed)
+            if self._probe is feed:
+                self._probe = None
+            feed.release(cancel=True)
+            logger.info(f"relay: standby {self.key} on {feed.url} lost, "
+                        f"{len(self.warm)} standby")
+            return True
         if feed not in self.standby:
             return False
         self.standby.remove(feed)
@@ -2212,14 +2778,19 @@ class _RelayedTrack:
         if self._closed or self.pending_publish is not None:
             return False
         live = [f for f in self.standby if _session_live(f.session)]
+        warm = [f for f in self.warm
+                if _session_live(f.session) and f.session in _upstreams]
         if self._end_at is not None:
-            if live:
+            if live or warm:
                 logger.info(f"relay: upstream {key} ended after End of "
-                            f"Track {self._end_at}; {len(live)} standby "
-                            f"not taken over, ending the track")
+                            f"Track {self._end_at}; {len(live + warm)} "
+                            f"standby not taken over, ending the track")
             return False
         if not live:
-            return False
+            if not warm:
+                return False
+            self.promote(warm[0], "origin lost")
+            return True
         nxt = live[0]
         self.standby.remove(nxt)
         old = self.feed
@@ -2247,8 +2818,7 @@ class _RelayedTrack:
         self._uncarry(old)
         logger.info(f"relay: upstream {key} failed over to another "
                     f"publisher, alias={alias}, "
-                    f"{len(self.standby)} standby, {self._copies} copies "
-                    f"dropped, {self._changed} differing")
+                    f"{len(self.standby)} standby{_copies_note(self)}")
         return True
 
     def close(self) -> None:
@@ -2279,6 +2849,10 @@ class _RelayedTrack:
     def _release_downstream(self) -> None:
         """Forget the subscribers; lanes draining to their PUBLISH_DONE
         keep their streams, the rest stop and their open streams reset."""
+        for key in list(self._fanouts):
+            self._fanout_close(key)
+        self._fanout_close_dgram()
+        self._fanout_first.clear()
         for lane in list(self._lanes):
             if not lane.final:
                 lane.stop()
@@ -2288,6 +2862,8 @@ class _RelayedTrack:
                 self._close_streams(d.session, StreamResetCode.CANCELLED)
             self._hold_priority(d, release=True)
         self.downstream.clear()
+        self._ds_ver += 1
+        self._fanout_hist.clear()
         for k in [k for k in self._streams if k[0] not in draining]:
             self._streams.pop(k, None)
         for k in [k for k in self._tx_streams if k not in draining]:
@@ -2370,10 +2946,15 @@ class _RelayedTrack:
         DELIVERY_TIMEOUT. True, skipping the rest of the group, unless the
         track sends datagrams: those are only dropped."""
         sk = id(session)
+        self._fanout_leave_session(sk)
         streamed = False
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] == group_id:
-                session.stream_reset(sid, StreamResetCode.DELIVERY_TIMEOUT)
+        for group_key in list(self._tx_streams.get(sk, ())):
+            if group_key[0] != group_id:
+                continue
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is not None:
+                session.stream_reset(entry[0], StreamResetCode.DELIVERY_TIMEOUT)
                 self._streams.pop(k, None)
                 streamed = True
         return streamed or not self._datagrams
@@ -2437,6 +3018,7 @@ class _RelayedTrack:
             return
         if d in self.downstream:
             self.downstream.remove(d)
+            self._ds_ver += 1
             self._hold_priority(d, release=True)
             if self._queued(d):
                 d.lane.finish(SubscribeDoneCode.SUBSCRIPTION_ENDED,
@@ -2448,33 +3030,47 @@ class _RelayedTrack:
     def _close_streams(self, session, reset_code=None) -> None:
         """FIN the session's open streams, or reset them with
         `reset_code`."""
+        sk = id(session)
+        self._fanout_leave_session(sk)
+        # Every open stream is in the session's index too.
+        for group_key in list(self._tx_streams.get(sk, ())):
+            k = (sk, *group_key)
+            entry = self._streams.get(k)
+            if entry is None:
+                continue
+            sid = entry[0]
+            if reset_code is None:
+                session.stream_write(sid, b"", end_stream=True)
+                self._fin(session, sid)
+            else:
+                session.stream_reset(sid, int(reset_code))
+            self._streams.pop(k, None)
         if reset_code is not None:
-            self._tx_streams.pop(id(session), None)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == id(session):
-                if reset_code is None:
-                    session.stream_write(sid, b"", end_stream=True)
-                    self._fin(session, sid)
-                else:
-                    session.stream_reset(sid, int(reset_code))
-                self._streams.pop(k, None)
+            self._tx_streams.pop(sk, None)
 
     def _reset_streams(self, session, below,
                        code=StreamResetCode.CANCELLED) -> None:
         """Reset the session's streams of groups below `below` with `code`:
         open ones, and FINed ones the transport has not yet sent out."""
         sk = id(session)
+        self._fanout_leave_session(sk)
         tx = self._tx_streams.get(sk) or {}
         used = _tx_used(session)
+        open_streams = []
         for k, sid in list(tx.items()):
-            if k[0] < below:
-                del tx[k]
-                if (sk, *k) not in self._streams and used(sid):
-                    session.stream_reset(sid, code)
-        for k, (sid, _hdr) in list(self._streams.items()):
-            if k[0] == sk and k[1] < below:
+            if k[0] >= below:
+                continue
+            entry = self._streams.get((sk, *k))
+            if entry is not None:
+                open_streams.append((k, entry[0]))
+                continue
+            if used(sid):
                 session.stream_reset(sid, code)
-                self._streams.pop(k, None)
+            del tx[k]
+        for k, sid in open_streams:
+            session.stream_reset(sid, code)
+            self._streams.pop((sk, *k), None)
+            tx.pop(k, None)
 
     def _tx_queued(self, session, floor=None) -> int:
         """Bytes the transport still holds on the session's streams of
@@ -2570,7 +3166,7 @@ class _RelayedTrack:
     def _release_done(self, status, reason, key) -> None:
         """The held PUBLISH_DONE: a standby takes over unless an End of
         Track came first, else the terminal."""
-        if self.standby and self.fail_over(key):
+        if (self.standby or self.warm) and self.fail_over(key):
             return
         self._enqueue_terminal(status, reason, key)
 
@@ -2594,35 +3190,19 @@ class _RelayedTrack:
             self.close()
             return
         k = (group_id, subgroup_id or 0)
-        if self._mirrors_end(k, clean, feed):
+        if self.merge.end(feed, k[0], k[1], clean, self._carried):
             self.queue.put_nowait(
                 (group_id, subgroup_id or 0, None, None, None, None,
                  "END" if clean else "RESET", reset_code))
             if clean:
                 self._ended.add(k)
                 self._end_due(k, 1)
-            elif self._multi:
-                self._reset.add(k)
         self._ensure_drain()
         if feed is self.feed:
             self._upstream_ended += 1
             self._check_pending_done()
         elif feed is not None:
             feed.ended += 1
-
-    def _mirrors_end(self, k, clean, feed) -> bool:
-        """One publisher's stream of subgroup `k` ended: the first FIN
-        ends it downstream; a reset does only once no other publisher
-        carries it."""
-        st = self._subgroups.get(k)
-        if st is not None:
-            st[1].discard(feed)
-        if not self._multi:
-            return True
-        if k in self._ended or k in self._reset:
-            return False
-        return clean or not any(self._carried(c)
-                                for c in (st[1] if st else ()))
 
     def _canonical_reset(self, wire, feed=None) -> StreamResetCode:
         """An upstream reset code by meaning, so each subscriber gets it
@@ -2641,48 +3221,15 @@ class _RelayedTrack:
                                      or tuple(location) > self.largest):
             self.largest = tuple(location)
 
-    def _copy(self, feed, gid, sgid, oid, dgram) -> bool:
-        """§7.3: True for an object already taken from another publisher,
-        or one of a subgroup already ended; else it is recorded."""
-        if dgram:
-            # Below the record, which one publisher keeps for two groups,
-            # a copy cannot be told apart: dropped.
-            if self._multi and gid < max(self._floor, self._dgram_gid - 1):
-                return True
-            if (gid, oid) in self._dgrams:
-                return self._multi
-            self._dgrams.add((gid, oid))
-            if not self._multi and gid > self._dgram_gid:
-                self._dgram_gid = gid
-                self._dgrams = {k for k in self._dgrams if k[0] >= gid - 1}
-            return False
-        k = (gid, sgid)
-        if self._multi and (gid < self._floor or k in self._ended
-                            or k in self._reset):
-            return True
-        st = self._subgroups.get(k)
-        if st is None:
-            self._subgroups[k] = [oid, {feed}]
-            return False
-        st[1].add(feed)
-        if self._multi and oid <= st[0]:
-            return True
-        st[0] = oid
-        return False
-
-    def _check_copy(self, feed, gid, msg) -> None:
+    def _copy_of_head(self, feed, gid, msg) -> None:
         """§2.1: a copy of Object 0 differing in size from the one taken is
         counted and logged once per feed. The first copy stays."""
-        size = self._head_sizes.get(gid)
-        if size is None or size == len(msg.payload):
-            return
-        self._changed += 1
-        if id(feed) not in self._changed_from:
-            self._changed_from.add(id(feed))
+        size = len(msg.payload)
+        if self.merge.head(feed, gid, size, time.monotonic(), False):
             logger.warning(f"relay: {self.key}: a publisher's copy of object "
                            f"{gid}.0 differs from the one taken "
-                           f"({len(msg.payload)} vs {size} bytes); keeping "
-                           f"the first")
+                           f"({size} vs {self.merge.heads[gid][0]} bytes); "
+                           f"keeping the first")
 
     def on_object(self, msg, size, ts, group_id, subgroup_id, feed=None):
         """Upstream delivery callback (sync) — hand off to the drain."""
@@ -2693,10 +3240,14 @@ class _RelayedTrack:
         dgram = isinstance(msg, ObjectDatagram)
         if self._end_at is not None and (gid, msg.object_id) > self._end_at:
             return
-        if self._copy(feed, gid, subgroup_id or 0, msg.object_id, dgram):
-            self._copies += 1
-            if msg.object_id == 0:
-                self._check_copy(feed, gid, msg)
+        if (gid < self.merge.base and feed is not None and feed is self.feed
+                and self.merge.restarted(feed, gid)):
+            self._restart(gid, msg.object_id)
+        if not (self.merge.take_datagram(feed, gid, msg.object_id) if dgram
+                else self.merge.take(feed, gid, subgroup_id or 0,
+                                     msg.object_id)):
+            if msg.object_id == 0 and self.merge.multi:
+                self._copy_of_head(feed, gid, msg)
             return
         if getattr(msg, "status", None) == ObjectStatus.END_OF_TRACK:
             self._end_at = (gid, msg.object_id)
@@ -2708,8 +3259,9 @@ class _RelayedTrack:
             self._last_gid = gid
         if msg.object_id == 0:
             self._heads.add((gid, 0))
-            if self._multi:
-                self._head_sizes[gid] = len(payload)
+            if self.merge.multi:
+                self.merge.head(feed, gid, len(payload), time.monotonic(),
+                                True)
         if self._gaps and self._gaps[-1][1] is None and not self.paused:
             self._gaps[-1][1] = (gid, msg.object_id)
         if self._resync:
@@ -2751,6 +3303,38 @@ class _RelayedTrack:
             self._end_due((gid, subgroup_id or 0), 1)
         self._ensure_drain()
 
+    def _restart(self, gid, oid) -> None:
+        """The only publisher left restarted the track at (gid, oid), below
+        what the relay holds: PUBLISH_DONE ends it for its subscribers, and
+        it starts afresh from that publisher, its active status kept."""
+        logger.info(f"relay: {self.key}: publisher restarted at group {gid}, "
+                    f"below group {self.merge.base}; PUBLISH_DONE -> "
+                    f"{len(self.downstream)} subscriber(s), track restarts")
+        # Nothing queued is of use to a subscriber being ended.
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        self._ends_due.clear()
+        self.finish(reason="publisher restarted")
+        self._finished = False
+        self._release_downstream()
+        self._drop_cache()
+        live = {id(lane.d.session) for lane in self._lanes}
+        self._sent_streams = {k: n for k, n in self._sent_streams.items()
+                              if k in live}
+        self._ended = _GroupKeys()
+        self.merge = ObjectMerge(self._ended)
+        self._heads = _GroupKeys()
+        self._opened = set()
+        self._backfilled = set()
+        self._fanout_seen = set()
+        self._lost = {}
+        self._gaps = []
+        self.fence = self.largest = self._end_at = self._uncached = None
+        self._last_gid = self.new_group_request = None
+        self._resync = False
+        self._pruned_to = self._state_to = self._state_floor = 0
+        self.complete_from = (gid, oid)
+
     def _ensure_drain(self) -> None:
         """Drain from the first object, subscribers or not; objects for a
         subscriber still attaching wait for it."""
@@ -2782,6 +3366,7 @@ class _RelayedTrack:
             # A joining FETCH from this subscriber backfills to here.
             d.joined_at = self.largest
         self.downstream.append(d)
+        self._ds_ver += 1
         self._peak_subs = max(self._peak_subs, len(self.downstream))
         if replay:
             d.replaying = True
@@ -2831,6 +3416,7 @@ class _RelayedTrack:
                                      else 128])
 
     def drop_session(self, session):
+        self._fanout_leave_session(id(session))
         for lane in [lane for lane in self._lanes
                      if lane.d.session is session]:
             lane.stop()
@@ -2842,19 +3428,21 @@ class _RelayedTrack:
                 self._hold_priority(d, release=True)
         self.downstream = [d for d in self.downstream
                            if d.session is not session]
+        self._ds_ver += 1
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
-        for k in [k for k in self._streams if k[0] == id(session)]:
-            self._streams.pop(k, None)
-        self._stopped = {k for k in self._stopped if k[0] != id(session)}
-        self._sent_streams.pop(id(session), None)
-        self._tx_streams.pop(id(session), None)
+        sk = id(session)
+        for group_key in self._tx_streams.pop(sk, ()):
+            self._streams.pop((sk, *group_key), None)
+        self._stopped = {k for k in self._stopped if k[0] != sk}
+        self._sent_streams.pop(sk, None)
         t = self._subgroup_timers.pop(id(session), None)
         if t is not None:
             t.cancel()
         self._tx_written.pop(id(session), None)
         self._tx_born.pop(id(session), None)
+        self._fanout_hist.pop(id(session), None)
 
     def _end_due(self, k, n) -> None:
         n += self._ends_due.get(k, 0)
@@ -2905,7 +3493,65 @@ class _RelayedTrack:
                 born = None
             item = _item(gid, True, sgid, oid, payload, exts, prio, status,
                          shape, {}, cost, born)
-            for d in list(self.downstream):
+            targets = self.downstream
+            first = None
+            if _fanout:
+                dgram = (shape.__class__ is tuple and shape
+                         and shape[0] == "DGRAM")
+                if dgram and oid is not None:
+                    fo = self._fanout_dg
+                    if (fo is None and not _fanout_paused
+                            and len(self.downstream) >= FANOUT_MIN):
+                        fo = self._fanout_dg = _SubgroupFanout(
+                            _DGRAM_FO, [], self.downstream, self._ds_ver)
+                    if fo is not None:
+                        if fo.ver != self._ds_ver:
+                            self._fanout_rebuild(fo)
+                        self._fanout_dgram_join(fo, gid, oid)
+                        if fo.variants and (gid, oid) >= fo.lo:
+                            extra = self._fanout_dgram_write(
+                                fo, gid, oid, payload, exts, prio, status,
+                                shape)
+                            targets = list(fo.outsiders.values())
+                            targets += extra
+                        elif fo.variants:
+                            # Before a member's start: all by lane.
+                            targets = self.downstream
+                        else:
+                            targets = fo.outsiders.values()
+                elif (self._fanouts or self._fanout_first) and not dgram:
+                    key = (gid, sgid)
+                    if oid is None or status in _STREAM_ENDS:
+                        # Each subscriber's stream ends on its own lane.
+                        self._fanout_first.pop(key, None)
+                        if key in self._fanouts:
+                            self._fanout_close(key)
+                    else:
+                        fo = self._fanouts.get(key)
+                        if fo is None and key in self._fanout_first:
+                            fo = self._fanout_open(key)
+                        if fo is not None:
+                            if fo.ver != self._ds_ver:
+                                self._fanout_rebuild(fo)
+                            if fo.pending:
+                                self._fanout_join(fo)
+                            if fo.variants:
+                                self._fanout_write(fo, payload, exts, oid, born,
+                                                   item[11])
+                                targets = fo.outsiders.values()
+                            elif fo.pending:
+                                targets = fo.outsiders.values()
+                            else:
+                                del self._fanouts[key]
+                if (oid is not None and not _fanout_paused
+                        and len(self.downstream) >= FANOUT_MIN
+                        and status not in _STREAM_ENDS and not dgram
+                        and (gid, sgid) not in self._fanout_seen):
+                    self._fanout_seen.add((gid, sgid))
+                    # A stream whose end is already queued is written whole.
+                    if (gid, sgid) not in self._ends_due:
+                        first = []
+            for d in list(targets):
                 if d.replaying:
                     continue
                 if not _session_live(d.session):
@@ -2925,10 +3571,15 @@ class _RelayedTrack:
                         # A filtered-out end marker still ends its stream.
                         out = _item(gid, True, sgid, None, None, None, prio,
                                     "END", None)
+                    elif first is not None and self._fanout_ready(d, gid,
+                                                                  sgid):
+                        first.append(d)
                 self._lane(d).offer(out)
                 if (oid is not None and d.window[1] == gid and status in (
                         ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)):
                     self.end_downstream(d)
+            if first is not None and len(first) >= FANOUT_MIN:
+                self._fanout_first[(gid, sgid)] = first
             if born is not None and born >= self._mark_at:
                 self.mark_lanes(born)
 
@@ -2939,11 +3590,386 @@ class _RelayedTrack:
         if not self._lanes:
             return
         marks = self._marks
-        marks.append((self._tx_written.copy(), self._tx_born.copy()))
+        if _fanout:
+            # Fanout members' bytes are their variant's, copied here.
+            snap = None
+            if self._fanouts:
+                snap = {v: (v.bytes, v.born) for fo in self._fanouts.values()
+                        for v in fo.variants.values() if v.n}
+            marks.append((self._tx_written.copy(), self._tx_born.copy(),
+                          snap))
+        else:
+            marks.append((self._tx_written.copy(), self._tx_born.copy()))
         self._marks_n += 1
         # LANE_MARKS span the longest deadline.
         if len(marks) > LANE_MARKS + 2:
             del marks[0]
+
+    # Fanout: the subgroup streams of subscribers in step are written by one
+    # aiopquic fanout() per variant per shard; the rest take their lanes.
+
+    def _fanout_ready(self, d, gid, sgid) -> bool:
+        """At the subgroup's first object, before it is offered: `d` takes
+        every object of it, unchanged, and its lane is in step but for
+        the end of an earlier group, which leaves before it joins."""
+        lane = d.lane
+        skey = (id(d.session), gid, sgid)
+        end_group = d.window[1]
+        return (d.filters is None
+                and (end_group is None or gid < end_group)
+                and (lane is None or _in_step(lane, gid, tail=True))
+                and skey not in self._streams and skey not in self._stopped
+                and gid not in d.lost and not self._short(gid, d.start))
+
+    def _fanout_open(self, key):
+        """The subgroup's fanout, at its second object."""
+        cands = self._fanout_first.pop(key)
+        fo = self._fanouts[key] = _SubgroupFanout(key, cands, self.downstream,
+                                                  self._ds_ver)
+        logger.debug(f"relay: fanout {self.key} {key[0]}.{key[1]}: "
+                     f"{len(cands)} candidate(s)")
+        return fo
+
+    def _fanout_rebuild(self, fo) -> None:
+        """`downstream` has changed: the outsiders again, and no member
+        that has left it."""
+        gid, sgid = fo.key
+        members = self._fanout_members
+        out = {}
+        kept = set()
+        for d in self.downstream:
+            m = members.get((id(d.session), gid, sgid))
+            if m is None or m.d is not d:
+                out[id(d)] = d
+            else:
+                kept.add(id(d))
+        for v in fo.variants.values():
+            for _ds, mine in list(v.dests.values()):
+                for m in list(mine.values()):
+                    if id(m.d) not in kept:
+                        self._fanout_drop(m)
+        fo.outsiders = out
+        fo.pending = [d for d in fo.pending if id(d) in out]
+        fo.never.intersection_update(out)
+        fo.ver = self._ds_ver
+
+    def _fanout_join(self, fo) -> None:
+        """Add the candidates whose lane has written the subgroup so far
+        and is idle; drop those that can no longer join."""
+        gid, sgid = fo.key
+        waiting = []
+        for d in fo.pending:
+            lane = d.lane
+            if (lane is None or lane.stopped or lane.final
+                    or d.filters is not None or not d.forward):
+                continue
+            if lane.busy or lane.items or lane._held is not None:
+                waiting.append(d)
+                continue
+            skey = (id(d.session), gid, sgid)
+            entry = self._streams.get(skey)
+            # No entry: written whole, or not opened.
+            if (entry is not None and entry[1] is not None
+                    and _in_step(lane, gid) and skey not in self._stopped
+                    and skey not in self._fanout_members):
+                self._fanout_add(fo, d, lane, skey, entry)
+        fo.pending = waiting
+
+    def _fanout_add(self, fo, d, lane, skey, entry) -> bool:
+        """`d`'s open stream into the variant its header's encoding state
+        selects; False when that state or the stream does not fit."""
+        stream_id, header = entry
+        state = header.encoding_state()
+        vkey = (id(header.prof), state[:-1])
+        v = fo.variants.get(vkey)
+        if v is None:
+            v = fo.variants[vkey] = _FanoutVariant(header)
+        elif not v.n:
+            v.header = copy.copy(header)
+        elif v.header.encoding_state() != state:
+            return False
+        added = _add_dest(v.dests, d.session, stream_id)
+        if added is None:
+            return False
+        self._fanout_enrol(fo, d, lane, skey, header, v, added)
+        return True
+
+    def _fanout_enrol(self, fo, d, lane, skey, header, v, added) -> None:
+        """`d`, added to a DestSet of variant `v`, as a member."""
+        transport, pair, index = added
+        m = _FanoutMember(d, lane, skey, header, fo, v, transport, index,
+                          v.bytes, self._marks_n)
+        pair[1][index] = m
+        v.n += 1
+        self._fanout_members[skey] = m
+        fo.outsiders.pop(id(d), None)
+        hist = self._fanout_hist.get(skey[0])
+        if hist is None:
+            hist = self._fanout_hist[skey[0]] = []
+        else:
+            n0 = self._marks_n - len(self._marks)
+            hist[:] = [h for h in hist if h.leave_n is None or h.leave_n > n0]
+        hist.append(m)
+
+    def _fanout_dgram_join(self, fo, gid, oid) -> None:
+        """Before datagram object (gid, oid) is offered: the outsiders that
+        take it and every later one unchanged, with their lane idle and in
+        step, join."""
+        never, members = fo.never, self._fanout_members
+        for d in list(fo.outsiders.values()):
+            lane = d.lane
+            if (id(d) not in never and d.filters is None
+                    and d.window[1] is None and d.forward
+                    and d.window[0] <= (gid, oid)
+                    and not d.replaying and lane is not None
+                    and _in_step(lane, gid) and _session_live(d.session)
+                    and (id(d.session), None, "DGRAM") not in members):
+                self._fanout_add_dgram(fo, d)
+
+    def _fanout_add_dgram(self, fo, d) -> None:
+        """`d`'s datagrams into the variant of its profile and alias; a
+        session without datagram TX never joins."""
+        session = d.session
+        try:
+            limit = session.datagram_max_payload()
+        except Exception:
+            limit = 0
+        if limit <= 0:
+            fo.never.add(id(d))
+            return
+        prof = session._profile
+        vkey = (id(prof), d.alias)
+        v = fo.variants.get(vkey)
+        if v is None:
+            v = fo.variants[vkey] = _FanoutVariant(None, prof, d.alias, limit)
+        elif not v.n:
+            v.limit = limit
+        added = _add_dest(v.dests, session)
+        if added is None:
+            fo.never.add(id(d))
+            return
+        v.limit = min(v.limit, limit)
+        if d.start > fo.lo:
+            fo.lo = d.start
+        self._fanout_enrol(fo, d, d.lane, (id(session), None, "DGRAM"), None,
+                           v, added)
+
+    def _fanout_dgram_write(self, fo, gid, oid, payload, exts, prio, status,
+                            shape) -> list:
+        """One fanout_datagram() of the object per variant per shard. A
+        refused member leaves and its lane takes the object; the members
+        of a variant whose limit it exceeds are returned for their lanes."""
+        n = 0
+        extra = []
+        size = len(payload or b"")
+        for v in fo.variants.values():
+            if not v.n:
+                continue
+            try:
+                data = ObjectDatagram(
+                    track_alias=v.alias, group_id=gid, object_id=oid,
+                    publisher_priority=prio, extensions=exts,
+                    payload=payload or b"", end_of_group=bool(shape[1]),
+                    status=status or ObjectStatus.NORMAL
+                ).serialize(prof=v.prof).data
+            except Exception:
+                for _ds, members in list(v.dests.values()):
+                    for m in list(members.values()):
+                        self._fanout_leave(m, None, 0)
+                continue
+            if len(data) > v.limit:
+                for _ds, members in v.dests.values():
+                    extra.extend(m.d for m in members.values())
+                continue
+            for transport, (ds, members) in v.dests.items():
+                live = len(ds)
+                if not live:
+                    continue
+                try:
+                    refused = transport.fanout_datagram(ds, data)
+                except Exception:
+                    logger.warning(f"relay: fanout_datagram {self.key} "
+                                   f"failed", exc_info=True)
+                    refused = [(i, 0) for i in members]
+                if refused:
+                    live -= len(refused)
+                    for index, code in refused:
+                        logger.debug(f"relay: fanout {self.key} datagram "
+                                     f"{gid}.{oid} refused ({code}), on "
+                                     f"its lane")
+                        self._fanout_leave(members[index], None, 0)
+                n += live
+        if n:
+            self._objects_out += n
+            self._bytes_out += n * size
+        return extra
+
+    def _fanout_write(self, fo, payload, exts, oid, born, encoded) -> None:
+        """One fanout() of the object per variant per shard. A refused
+        member leaves before the object, which its lane then takes."""
+        n = 0
+        for v in fo.variants.values():
+            if not v.n:
+                continue
+            header = v.header
+            last = header._last_object_id
+            try:
+                data = _object_data(header, payload, exts, oid, encoded)
+            except Exception:
+                # Each lane then fails it for its own subscriber.
+                for _ds, members in list(v.dests.values()):
+                    for m in list(members.values()):
+                        self._fanout_leave(m, last, v.bytes)
+                continue
+            for transport, (ds, members) in v.dests.items():
+                live = len(ds)
+                if not live:
+                    continue
+                try:
+                    refused = transport.fanout(ds, data)
+                except Exception:
+                    # Raised before any write: all of this set take lanes.
+                    logger.warning(f"relay: fanout {self.key} failed",
+                                   exc_info=True)
+                    refused = [(i, 0) for i in members]
+                if refused:
+                    live -= len(refused)
+                    for index, code in refused:
+                        m = members[index]
+                        logger.debug(f"relay: fanout {self.key} "
+                                     f"{fo.key[0]}.{fo.key[1]}: stream "
+                                     f"{ds.stream_id(index)} "
+                                     f"refused ({code}), on its lane")
+                        self._fanout_leave(m, last, v.bytes)
+                n += live
+            v.bytes += len(data)
+            v.born = born
+        if n:
+            self._objects_out += n
+            self._bytes_out += n * len(payload or b"")
+
+    def _fanout_leave(self, m, last, total) -> None:
+        """`m` back on its lane, with its stream's header state after
+        Object `last` and the `total` bytes its variant had written."""
+        v = m.variant
+        ds, members = v.dests[m.transport]
+        if members.pop(m.index, None) is None:
+            return
+        ds.remove(m.index)
+        v.n -= 1
+        if self._fanout_members.get(m.skey) is m:
+            del self._fanout_members[m.skey]
+        m.leave_n = self._marks_n
+        if last is not None:
+            m.header.advance(last)
+        m.fanout.outsiders[id(m.d)] = m.d
+        # Kept only for the marks: no links back to the track.
+        m.d = m.lane = m.fanout = None
+        if total > m.base:
+            sk = m.skey[0]
+            tx = self._tx_written
+            tx[sk] = tx.get(sk, 0) + total - m.base
+            born, tb = v.born, self._tx_born
+            if born is not None and (tb.get(sk) is None or born > tb[sk]):
+                tb[sk] = born
+
+    def _fanout_drop(self, m) -> None:
+        """`m` back on its lane, with its variant's state now."""
+        v = m.variant
+        self._fanout_leave(m, None if v.header is None
+                           else v.header._last_object_id, v.bytes)
+
+    def _fanout_leave_lane(self, lane) -> None:
+        for m in self._fanout_hist.get(lane._sid, ()):
+            if m.leave_n is None and m.lane is lane:
+                self._fanout_drop(m)
+
+    def _fanout_leave_session(self, sk) -> None:
+        """Every stream of session `sk` back on its lane, and none to join."""
+        if not (self._fanout_members or self._fanouts or self._fanout_first):
+            return
+        for m in self._fanout_hist.get(sk, ()):
+            if m.leave_n is None:
+                self._fanout_drop(m)
+        for fo in self._fanouts.values():
+            if fo.pending:
+                fo.pending = [d for d in fo.pending if id(d.session) != sk]
+        for key, cands in list(self._fanout_first.items()):
+            self._fanout_first[key] = [d for d in cands
+                                       if id(d.session) != sk]
+
+    def _fanout_close(self, key) -> None:
+        """End subgroup `key`'s fanout: its members back on their lanes."""
+        fo = self._fanouts.pop(key, None)
+        if fo is None:
+            return
+        for v in fo.variants.values():
+            if not v.n:
+                continue
+            last, total = v.header._last_object_id, v.bytes
+            for ds, members in list(v.dests.values()):
+                for m in list(members.values()):
+                    self._fanout_leave(m, last, total)
+
+    def _fanout_end_all(self) -> int:
+        """End every fanout of the track, members back on their lanes;
+        returns how many ended."""
+        n = len(self._fanouts) + (self._fanout_dg is not None)
+        for key in list(self._fanouts):
+            self._fanout_close(key)
+        self._fanout_close_dgram()
+        self._fanout_first.clear()
+        return n
+
+    def _fanout_close_dgram(self) -> None:
+        """End the datagram fanout: its members back on their lanes."""
+        fo, self._fanout_dg = self._fanout_dg, None
+        if fo is None:
+            return
+        for v in fo.variants.values():
+            for _ds, members in list(v.dests.values()):
+                for m in list(members.values()):
+                    self._fanout_leave(m, None, 0)
+
+    def _fanout_oldest(self, sid, hist, tx_bytes, lo):
+        """_RelayLane._oldest_born() for a session with fanout members:
+        while a member, a stream's bytes are its variant's, which each
+        mark took a copy of."""
+        marks = self._marks
+        n0 = self._marks_n - len(marks)
+        hist[:] = [m for m in hist if m.leave_n is None or m.leave_n > n0]
+        written = self._tx_written.get(sid, 0)
+        for m in hist:
+            if m.leave_n is None:
+                written += m.variant.bytes - m.base
+
+        def taken(i):
+            # Members at mark i, and the variant's (bytes, born) then.
+            snap = marks[i][2] if len(marks[i]) > 2 else None
+            if not snap:
+                return ()
+            n = n0 + i
+            return [(m, snap[m.variant]) for m in hist
+                    if m.join_n <= n and (m.leave_n is None or n < m.leave_n)
+                    and m.variant in snap]
+
+        def written_at(i):
+            return marks[i][0].get(sid, 0) + sum(s[0] - m.base
+                                                 for m, s in taken(i))
+
+        i = bisect_right(range(len(marks)), written - tx_bytes, lo,
+                         key=written_at)
+        if i < len(marks):
+            born = marks[i][1].get(sid)
+            got = [s[1] for m, s in taken(i) if s[0] > m.base]
+        else:
+            born = self._tx_born.get(sid)
+            got = [m.variant.born for m in hist
+                   if m.leave_n is None and m.variant.bytes > m.base]
+        for b in got:
+            if b is not None and (born is None or b > born):
+                born = b
+        return born
 
     def _remember(self, gid, sgid, oid, payload, exts, prio, status,
                   shape=None, cost=None, born=None) -> None:
@@ -3041,9 +4067,10 @@ class _RelayedTrack:
         self._prune()
 
     def _prune(self) -> None:
-        """Forget per-group state below the oldest cached group, and what
-        only live arrivals consult below STATE_GROUPS behind the newest;
-        an empty cache leaves the budget's LRU."""
+        """Forget per-group state below the oldest cached group (with
+        none cached, STATE_GROUPS behind the newest), and what only live
+        arrivals consult below STATE_GROUPS behind the newest; an empty
+        cache leaves the budget's LRU."""
         head = self._cache.head() if self._cache else None
         floor = (head[0] if head is not None
                  else self.largest[0] if self.largest else 0)
@@ -3055,31 +4082,38 @@ class _RelayedTrack:
                           or (oldest is not None and g[1] > oldest)]
         if head is None:
             _budget.forget(self)
-            return
-        first = head[0]
+            if self.largest is None:
+                return
+            first = max(self.largest[0] - STATE_GROUPS + 1, 0)
+        else:
+            first = head[0]
         newest = max(first, self.largest[0]) if self.largest else first
         if newest >= self._state_to:
             # Swept every STATE_GROUPS groups, so each holds at most
             # twice that.
             self._state_to = newest + STATE_GROUPS
             low = self._state_floor = max(first, newest - STATE_GROUPS + 1)
-            self._subgroups = {k: v for k, v in self._subgroups.items()
-                               if k[0] >= low}
-            self._reset = {k for k in self._reset if k[0] >= low}
-            self._dgrams = {k for k in self._dgrams if k[0] >= low}
-            self._head_sizes = {g: n for g, n in self._head_sizes.items()
-                                if g >= low}
+            self.merge.prune(low)
             self._opened = {k for k in self._opened if k[0] >= low}
             self._backfilled = {k for k in self._backfilled if k[0] >= low}
             self._stopped = {k for k in self._stopped if k[1] >= low}
+            if _fanout:
+                for k in [k for k in self._fanouts if k[0] < low]:
+                    self._fanout_close(k)
+                self._fanout_first = {k: v for k, v
+                                      in self._fanout_first.items()
+                                      if k[0] >= low}
+                self._fanout_seen = {k for k in self._fanout_seen
+                                     if k[0] >= low}
         # Copies below the swept state cannot be told apart: dropped.
-        self._floor = max(first, self._state_floor)
+        self.merge.floor = max(first, self._state_floor)
+        self.merge.base = first
         if first < self._pruned_to:
             return
         # Replays of cached groups need these. Swept once the floor has
         # moved past as many groups as are cached, so the cost per
         # object stays flat.
-        self._pruned_to = first + self._cache.group_count()
+        self._pruned_to = first + (self._cache.group_count() or STATE_GROUPS)
         self._ended.drop_below(first)
         self._heads.drop_below(first)
 
@@ -3121,11 +4155,14 @@ class _RelayedTrack:
         """True when the cache still holds the start of the range. The
         oldest object is the boundary: anything before it was evicted
         and has to come from the publisher, or the subscriber gets a
-        short answer with no way to tell."""
+        short answer with no way to tell. Subgroups of a group arrive in
+        any order, so its lowest Object ID is the boundary, not its first
+        arrival."""
         self._expire_cache()
         if not self._cache:
             return False
-        return start >= self._cache.head()
+        gid = self._cache.head()[0]
+        return start >= (gid, min(o for o, _ in self._cache.group_oids(gid)))
 
     def holds_through(self, end) -> bool:
         """The cache reaches `end`: it holds an object at or past it, the
@@ -3210,6 +4247,10 @@ class _RelayedTrack:
             _send_datagram(session, dgram.serialize(prof=prof), alias, gid, oid)
             return
         skey = (id(session), gid, sgid)
+        if _fanout and self._fanout_members:
+            m = self._fanout_members.get(skey)
+            if m is not None:
+                self._fanout_drop(m)
         if skey in self._stopped:
             return
         entry = self._streams.get(skey)
@@ -3614,6 +4655,8 @@ def _forget_session(session) -> None:
         track.drop_session(session)
         for f in [f for f in track.standby if f.session is session]:
             track.drop_feed(f)
+        for f in [f for f in track.warm if f.session is session]:
+            track.drop_feed(f)
         if _upstream_session(track) is session or (
                 track.pending_publish is not None
                 and track.pending_publish[0] is session):
@@ -3849,6 +4892,7 @@ async def _establish_upstream(ns, track_name, forward=True, sub=None,
             if _track_live(track):
                 return track, None
             logger.info(f"relay: dropping stale track {key}")
+            track.finish(reason="upstream gone")
             track.close()
             _drop_track(key, track)
         entry = _Establishing(key)
@@ -3952,6 +4996,37 @@ async def _backfill(track, msg, largest) -> None:
     track.upstream_from = min(track.upstream_from or cf, start)
     logger.info(f"relay: backfilled {len(new)} object(s) of {track.key} "
                 f"{start}..{cf}")
+
+
+def _active_rule(text):
+    """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
+    field and a final ** any remaining ones; an empty TRACK matches every
+    track."""
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) > 2:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected NS[,TRACK]")
+    ns, track = parts + [""] * (2 - len(parts))
+    fields = tuple(f.encode() for f in ns.split("/"))
+    if not ns or not all(fields) or b"**" in fields[:-1]:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: namespace needs non-empty fields, ** only last")
+    return fields, track.encode()
+
+
+def _active_match(key) -> bool:
+    """Whether some --active-tracks rule matches `key`."""
+    ns, name = key
+    if isinstance(name, str):
+        name = name.encode()
+    for fields, glob in _active_rules:
+        rest = fields[-1] == b"**"
+        head = fields[:-1] if rest else fields
+        if len(ns) < len(head) or (not rest and len(ns) > len(head)):
+            continue
+        if (all(map(fnmatchcase, ns, head))
+                and (not glob or fnmatchcase(name, glob))):
+            return True
+    return False
 
 
 def _probe_wanted(ns) -> bool:
@@ -4180,6 +5255,7 @@ async def _subscribe_publishers(entry):
         for other in _announcers(ns):
             if all(other is not p for p in tried):
                 _spawn(_subscribe_standby(track, other))
+        _arm_standbys(track)
         return track, None
     return None, refusal
 
@@ -4218,13 +5294,14 @@ async def _subscribe_standby(track, pub) -> None:
             m, n, ts, g, sg, feed=f),
         on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
     # Its objects may land before the SUBSCRIBE_OK is handled here.
-    track._multi = True
+    track.merge.add(feed)
     track._joining.add(id(pub))
     try:
         await feed.sub.subscribe(timeout=10.0,
                                  forward=0 if track.paused else 1)
     except Exception as e:
         logger.info(f"relay: standby subscribe {key} failed: {e}")
+        track._uncarry(feed)
         return
     finally:
         track._joining.discard(id(pub))
@@ -4234,11 +5311,77 @@ async def _subscribe_standby(track, pub) -> None:
     if (track._closed or track.finished or not _session_live(pub)
             or _mandatory(pub, feed.props)):
         feed.release(cancel=True)
+        track._uncarry(feed)
         return
     track.add_standby(feed)
     logger.info(f"relay: standby upstream established ns={ns} "
                 f"track={name} alias={feed.sub.track_alias} -> "
                 f"{1 + len(track.standby)} publisher(s)")
+
+
+async def _subscribe_warm(track, pub) -> None:
+    """A paused standby of `track` on dialled origin `pub`: SUBSCRIBE
+    with Forward State 0, raised only to take over."""
+    if not _warm_wanted(track, pub):
+        return
+    key = track.key
+    ns, track_name = key
+    name = (track_name.decode() if isinstance(track_name, bytes)
+            else track_name)
+    feed = _WarmFeed()
+    feed.sub = SubscribedTrack(
+        pub, ns, name,
+        on_object=lambda m, n, ts, g, sg, f=feed: track.on_warm(
+            f, m, n, ts, g, sg),
+        on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
+    track._joining.add(id(pub))
+    try:
+        await feed.sub.subscribe(timeout=10.0, forward=0)
+    except Exception as e:
+        logger.info(f"relay: standby subscribe {key} on "
+                    f"{_upstream_url.get(id(pub))} failed: {e}")
+        if _session_live(pub):
+            last = track._warm_retry.get(id(pub))
+            delay = (STANDBY_RETRY_S if last is None
+                     else min(last[1] * 2, STANDBY_RETRY_MAX_S))
+            track._warm_retry[id(pub)] = (time.monotonic() + delay, delay)
+        return
+    finally:
+        track._joining.discard(id(pub))
+    feed.bound = True
+    rid = getattr(feed.sub, "request_id", None)
+    feed.props = _track_properties(pub, _subscribe_ok_for(pub, rid))
+    if not _warm_wanted(track, pub) or _mandatory(pub, feed.props):
+        feed.release(cancel=True)
+        return
+    track._warm_retry.pop(id(pub), None)
+    track.add_warm(feed)
+    logger.info(f"relay: standby {key} armed on {feed.url} (paused), "
+                f"alias={feed.sub.track_alias}, {len(track.warm)} standby")
+
+
+async def _gap_fetch(track, rep) -> None:
+    """FETCH through the new serving origin the objects from rep.start up
+    to its first live one, within the repair budget."""
+    start, first = rep.start, rep.first
+    # FETCH End is the last Object plus one; Object 0 is the whole group.
+    end = first if first[1] else (first[0] - 1, 0)
+    rng = SimpleNamespace(group_order=GroupOrder.ASCENDING,
+                          start_group=start[0], start_object=start[1],
+                          end_group=end[0], end_object=end[1])
+    ns, name = track.key
+    if isinstance(name, bytes):
+        name = name.decode()
+    objs = None
+    try:
+        _, objs, _ = await asyncio.wait_for(
+            _fetch_one(rep.feed.session, ns, name, rng, rep.budget),
+            rep.budget)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"relay: gap FETCH {track.key} failed: {e!r}")
+    track._repair_done(rep, objs)
 
 
 def _joined_subscription(session, request_id):
@@ -4291,10 +5434,39 @@ async def _await_joined(session, request_id):
 
 
 def _copies_note(track) -> str:
-    """Copy counts for a PUBLISH_DONE line, with several publishers."""
-    if not track._multi:
+    """Copy counts for a PUBLISH_DONE line, with several publishers: in
+    total, then objects taken, copies dropped and lag (ms) per feed."""
+    m = track.merge
+    if not m.multi:
         return ""
-    return f", copies dropped={track._copies} differing={track._changed}"
+    feeds = " ".join(f"{s.won}/{s.copies}/"
+                     f"{'-' if s.lag_s is None else round(s.lag_s * 1000)}"
+                     for s in m.feeds.values())
+    return (f", copies dropped={m.copies} differing={m.changed}, "
+            f"feeds won/copies/lag ms=[{feeds}]")
+
+
+def _feed_rows(track) -> list:
+    """status.json: per publisher of a track that has several, the
+    objects taken from it, its copies dropped and its lag behind the
+    first copy."""
+    m = track.merge
+    if not m.multi:
+        return []
+    rows = []
+    for feed, s in list(m.feeds.items()):
+        session = (_upstream_session(track) if feed is None
+                   else feed.session)
+        info = _sessions.get(id(session)) if session is not None else None
+        rows.append({
+            "session": info["id"] if info else None,
+            "addr": (relay_status.display_addr(_addr_of(session))
+                     if session is not None else None),
+            "serving": feed is track.feed,
+            "won": s.won, "copies": s.copies,
+            "lag_ms": (None if s.lag_s is None
+                       else round(s.lag_s * 1000, 2))})
+    return rows
 
 
 def _upstream_done(track, key, done, feed=None) -> None:
@@ -4317,7 +5489,7 @@ def _upstream_done(track, key, done, feed=None) -> None:
                 f"{_copies_note(track)}, "
                 f"upstream streams ended={track._upstream_ended}")
     need = int(getattr(done, "stream_count", 0) or 0)
-    if track.standby and track._upstream_ended < need:
+    if (track.standby or track.warm) and track._upstream_ended < need:
         # Its End of Track may be on a stream still in flight: fail over,
         # or not, once Stream Count streams have ended.
         track.note_upstream_done(status, reason, key, need)
@@ -4452,6 +5624,9 @@ async def _on_publish(session, msg):
     _watch_session(session, ns)
     track.pending_publish = (session, msg)
     track.properties = props
+    # §9.20.17: the relay's Largest includes the PUBLISH's, answered or not.
+    if getattr(msg, "content_exists", 0):
+        track.note_largest((msg.largest_group_id, msg.largest_object_id))
     # §9.4: a bare PUBLISH is the only notice d18 prefix subscribers get
     # that this namespace exists.
     _announce_namespace(ns)
@@ -4460,15 +5635,17 @@ async def _on_publish(session, msg):
     _fabric_changed()
     offered = _offer_to_track_subs(track)
     if crossing:
-        _answer_publish(track, forward=any(entry.forwards))
+        _answer_publish(track, forward=bool(
+            any(entry.forwards) or _starts_active(track, msg)))
         entry.resolve((track, None))
         return
-    if track.downstream or not offered:
+    if track.downstream or not offered or _starts_active(track, msg):
         # With nobody to offer this track to, no reply is coming from
         # anywhere: answer now rather than hold. A publisher that
         # blocks on PUBLISH_OK before subscribing (§9.5 publish-first)
         # would otherwise deadlock — it cannot subscribe until we
-        # answer, and we would not answer until it subscribed.
+        # answer, and we would not answer until it subscribed. An
+        # active track flows from the start unless FORWARD is 0.
         _answer_publish(track)
         if _probing(track) and not track.downstream:
             _spawn(_probe_catalog_head(track))
@@ -4505,7 +5682,7 @@ def _add_publisher(track, session, msg, props) -> None:
     feed.props = props
     forward = not track.paused
     # Before the handler: it replays objects that arrived ahead of it.
-    track._multi = True
+    track.merge.add(feed)
     session._track_aliases[msg.track_alias] = msg.request_id
     session.register_object_handler(msg.track_alias, feed.handler)
     feed.bound = True
@@ -4525,14 +5702,22 @@ def _forwarding(track) -> bool:
             or any(_held_forwards.get(track.key, ())))
 
 
+def _starts_active(track, msg) -> bool:
+    """`track` is active and its PUBLISH `msg` did not set FORWARD 0, which
+    holds it until a subscriber forwards (§3.1.1)."""
+    return track.active and msg.forward != 0
+
+
 def _answer_publish(track, forward=None) -> None:
     """Answer a held PUBLISH and start taking objects: Forward State 1
-    when a subscriber forwards (§9.5), else 0 until one does."""
+    when a subscriber forwards (§9.5) or the track starts active, else 0
+    until a subscriber forwards."""
     if track.pending_publish is None or track.upstream is not None:
         return
     session, msg = track.pending_publish
     if forward is None:
-        forward = _forwarding(track) or _probing(track)
+        forward = bool(_forwarding(track) or _probing(track)
+                       or _starts_active(track, msg))
     session._track_aliases[msg.track_alias] = msg.request_id
     session.register_object_handler(msg.track_alias, track.on_object)
     session.register_stream_end_handler(msg.track_alias, track.on_stream_end)
@@ -4648,6 +5833,8 @@ def _resume_paused(track, wanted=False):
     track.pause_reply = None
     track.paused = track.lowered = False
     track.unwatched_since = None
+    if track._clock is not None:
+        track._clock.last_rx = time.monotonic()
     if track._objects_in:
         track.complete_from = None
         track._resync = True
@@ -4791,10 +5978,11 @@ async def _take_pause_largest(track, reply):
 
 
 def _pausable(track) -> bool:
-    """Pulled from upstream with no subscriber forwarding it."""
+    """Pulled from upstream with no subscriber forwarding it, and not
+    active."""
     if (track.paused or track.finished or track._closed or track.attaching
             or track.pending_publish is not None or track.upstream is None
-            or track.key in _establishing or _probing(track)):
+            or track.key in _establishing or _probing(track) or track.active):
         return False
     return not (any(d.forward and _session_live(d.session)
                     for d in track.downstream)
@@ -4922,6 +6110,12 @@ def _attach_subscriber(session, msg, track, largest) -> bool:
     d = track.add_downstream(session, ok.track_alias, msg.request_id,
                              forward=forward, window=window, replay=replay,
                              priority=getattr(msg, "priority", None))
+    # A relative filter resolved before the relay knew a Largest still
+    # owes only what follows the Largest the reply reports.
+    told = _subscription_window(
+        msg, _window_largest(msg, track.largest, track))[0]
+    if told > window[0]:
+        d.reply_start = told
     d.location_filter = getattr(msg, "location_filter", None)
     d.group_order = getattr(msg, "group_order", None)
     d.set_filters(merge_range_filters({}, msg.parameters or {}),
@@ -5135,6 +6329,8 @@ async def _release_held_updates(session, rid) -> None:
 def _apply_update(session, msg, found) -> None:
     """Apply an update to a joined downstream subscription and answer it."""
     key, track, d = found
+    # Its stream goes on from its lane.
+    track._fanout_leave_session(id(d.session))
     rid = msg.existing_request_id
     if not _update_filters(session, msg, track, d):
         return
@@ -5142,6 +6338,7 @@ def _apply_update(session, msg, found) -> None:
     window = _reply_window(session, msg, track.largest)
     if window is not None:
         d.window = window
+        d.reply_start = None
     lf = (msg.parameters or {}).get(ParamType.SUBSCRIPTION_FILTER)
     if isinstance(lf, LocationFilter):
         d.location_filter = lf
@@ -5186,6 +6383,7 @@ def _update_filters(session, msg, track, d) -> bool:
             retry_interval=0, reason=why))
         if d in track.downstream:
             track.downstream.remove(d)
+            track._ds_ver += 1
             track._hold_priority(d, release=True)
         track._end(d, SubscribeDoneCode.UPDATE_FAILED, None, why)
         return False
@@ -5251,6 +6449,7 @@ async def _relay_subscribe(session, msg):
     if track is not None and not _track_live(track):
         # Cached from an earlier cycle whose sessions have closed.
         logger.info(f"relay: dropping stale track {(ns, msg.track_name)}")
+        track.finish(reason="upstream gone")
         track.close()
         _drop_track((ns, msg.track_name), track)
         track = None
@@ -5325,7 +6524,8 @@ def transport_settings(args) -> dict:
             "stream_ring_cap": args.stream_ring_cap,
             "tx_max_inflight_bytes": args.max_inflight_bytes,
             "idle_timeout": args.idle_timeout,
-            "auth": auth_from_args(args)}
+            "auth": auth_from_args(args, listen=True,
+                                   dials=bool(args.upstream))}
 
 
 def parse_args(argv=None):
@@ -5397,8 +6597,19 @@ def parse_args(argv=None):
                         help="Pause a track upstream (Forward State 0) once "
                              "no subscriber has forwarded it for SEC "
                              "seconds; the next subscriber resumes it. "
-                             "--catalog-probe catalogs keep flowing. "
+                             "--catalog-probe catalogs and --active-tracks "
+                             "matches keep flowing. "
                              f"0 = never. Default: {PAUSE_AFTER_S:g}")
+    parser.add_argument("--active-tracks", action="append", default=[],
+                        type=_active_rule, metavar="NS[,TRACK]",
+                        help="Keep matching tracks flowing upstream, and "
+                             "cached, with no subscriber until their "
+                             "publisher ends them. NS is a /-separated "
+                             "namespace pattern: * matches one field, a "
+                             "final ** any remaining ones. TRACK is a "
+                             "glob; empty matches every track. A track "
+                             "PUBLISHed with FORWARD 0 waits for its first "
+                             "forwarding subscriber. Repeat for several.")
     parser.add_argument("--startup-hold", type=float,
                         default=STARTUP_HOLD_S, metavar="SEC",
                         help="For SEC seconds after start, hold a SUBSCRIBE "
@@ -5411,6 +6622,19 @@ def parse_args(argv=None):
                         help="Count the objects and bytes each subscription "
                              "is sent, for status and GET /sessions; off, "
                              "nothing is counted per object")
+    parser.add_argument("--fanout", action="store_true",
+                        help="Experimental: write a subgroup's later objects "
+                             "to the subscribers in step on it with one "
+                             "aiopquic fanout() per draft profile per "
+                             "worker, and datagram objects with one "
+                             "fanout_datagram(), the rest by their send "
+                             "lanes. A "
+                             "subscriber at its link limit may get slightly "
+                             "less video and be shed more often than with "
+                             "lanes. POST /fanout on the --control socket "
+                             "switches it while running. Needs aiopquic "
+                             "with fanout(); off with --trace-subscribers. "
+                             "Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
                         metavar="SEC",
                         help="Drop a subscriber's live objects older than "
@@ -5436,6 +6660,8 @@ def parse_args(argv=None):
     parser.add_argument("--control", type=str, default=None, metavar="PATH",
                         help="Serve HTTP on the Unix socket PATH: GET /debug "
                              "reports DEBUG logging, POST /debug toggles it, "
+                             "GET /fanout reports --fanout, POST /fanout "
+                             "toggles it, "
                              "GET /sessions reports each session's transport "
                              "state (and, with --trace-subscribers, what each "
                              "subscription was sent); with the fabric on, "
@@ -5816,8 +7042,27 @@ def _counted_fetch(objs, track, source):
             track._fetch_bytes[source] += len(payload)
 
 
+def _upstream_range(pub, msg):
+    """pub.fetch() range arguments for `msg`: its location_filter to a
+    d20+ source, that filter's d16-d18 form to an older one (None when
+    that form cannot say it), else its d16-d18 fields."""
+    location_filter = getattr(msg, "location_filter", None)
+    if location_filter is None:
+        return {"start_group": msg.start_group or 0,
+                "start_object": msg.start_object or 0,
+                "end_group": msg.end_group or 0,
+                "end_object": msg.end_object or 0}
+    if pub._profile.fetch_location_filter:
+        return {"location_filter": location_filter}
+    legacy = location_filter.fetch_range()
+    if legacy is None or legacy[2] is None:
+        return None
+    return dict(zip(("start_group", "start_object", "end_group",
+                     "end_object"), legacy))
+
+
 async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
-    """Ask each source of the track for the requested range. Returns its
+    """Ask each source of the track for the range `msg` asks. Returns its
     FETCH_OK, the objects and None, or (None, None, the last upstream
     refusal or None) when nobody serves it —
     the relay keeps only recent objects, so a historical range has to
@@ -5826,45 +7071,56 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0):
             else track_name)
     refusal = None
     for pub in _fetch_sources(ns, track_name):
-        _install_fetch_sink(pub)
-        req = pub.fetch(
-            namespace=ns,
-            track_name=name,
-            group_order=msg.group_order or GroupOrder.ASCENDING,
-            start_group=msg.start_group or 0,
-            start_object=msg.start_object or 0,
-            end_group=msg.end_group or 0,
-            end_object=msg.end_object or 0,
-        )
-        key = (id(pub), req.request_id)
-        _fetch_sinks[key] = []
-        try:
-            ok = await pub._await_response(req.request_id, timeout=timeout)
-            mandatory = _mandatory(pub, _track_properties(pub, ok))
-            if not mandatory:
-                await pub.await_fetch_done(req.request_id, timeout=timeout)
-        except asyncio.CancelledError:
-            _fetch_sinks.pop(key, None)
-            raise
-        except (MOQTRequestError, asyncio.TimeoutError) as e:
-            logger.info(f"relay: upstream FETCH declined on {ns}: {e}")
-            _fetch_sinks.pop(key, None)
-            if isinstance(e, MOQTRequestError):
-                refusal = _upstream_refusal(e, pub._profile)
-            continue
-        if mandatory:
-            logger.info(f"relay: upstream FETCH {ns}/{name} -> "
-                        f"UNSUPPORTED_EXTENSION")
-            _fetch_sinks.pop(key, None)
-            _cancel_request(pub, req.request_id)
-            refusal = _MANDATORY_REFUSAL
-            continue
-        objs = _fetch_sinks.pop(key, [])
-        logger.info(f"relay: upstream FETCH {ns}/{name} -> "
-                    f"{len(objs)} object(s) end_of_track="
-                    f"{getattr(ok, 'end_of_track', 0)}")
-        return ok, objs, None
+        ok, objs, why = await _fetch_one(pub, ns, name, msg, timeout)
+        if objs is not None:
+            return ok, objs, None
+        refusal = why or refusal
     return None, None, refusal
+
+
+async def _fetch_one(pub, ns, name, msg, timeout):
+    """FETCH the range `msg` names from `pub`: its FETCH_OK, the objects
+    and None, or (None, None, its refusal or None)."""
+    rng = _upstream_range(pub, msg)
+    if rng is None:
+        logger.info(f"relay: upstream FETCH {ns}/{name}: "
+                    f"{msg.location_filter} has no "
+                    f"draft-{pub._profile.draft} form, source skipped")
+        return None, None, None
+    _install_fetch_sink(pub)
+    req = pub.fetch(
+        namespace=ns,
+        track_name=name,
+        group_order=msg.group_order or GroupOrder.ASCENDING,
+        **rng,
+    )
+    key = (id(pub), req.request_id)
+    _fetch_sinks[key] = []
+    try:
+        ok = await pub._await_response(req.request_id, timeout=timeout)
+        mandatory = _mandatory(pub, _track_properties(pub, ok))
+        if not mandatory:
+            await pub.await_fetch_done(req.request_id, timeout=timeout)
+    except asyncio.CancelledError:
+        _fetch_sinks.pop(key, None)
+        raise
+    except (MOQTRequestError, asyncio.TimeoutError) as e:
+        logger.info(f"relay: upstream FETCH declined on {ns}: {e}")
+        _fetch_sinks.pop(key, None)
+        if isinstance(e, MOQTRequestError):
+            return None, None, _upstream_refusal(e, pub._profile)
+        return None, None, None
+    if mandatory:
+        logger.info(f"relay: upstream FETCH {ns}/{name} -> "
+                    f"UNSUPPORTED_EXTENSION")
+        _fetch_sinks.pop(key, None)
+        _cancel_request(pub, req.request_id)
+        return None, None, _MANDATORY_REFUSAL
+    objs = _fetch_sinks.pop(key, [])
+    logger.info(f"relay: upstream FETCH {ns}/{name} -> "
+                f"{len(objs)} object(s) end_of_track="
+                f"{getattr(ok, 'end_of_track', 0)}")
+    return ok, objs, None
 
 
 def _publisher_end(ok):
@@ -5950,7 +7206,16 @@ async def _on_fetch(session, msg):
         logger.info(f"relay: joining FETCH {key} groups {start_group}.."
                     f"{anchor[0]} (anchor {anchor})")
     track = _tracks.get((ns, track_name))
-    start, end = _fetch_range(msg, None if track is None else track.largest)
+    largest = None if track is None else track.largest
+    start, end = _fetch_range(msg, largest)
+    # d20+: the range resolved against the relay's Largest (§3.2) goes
+    # upstream; with none known, the filter as sent.
+    up_filter, up_msg = None, msg
+    if session._profile.fetch_location_filter:
+        up_filter = (msg.location_filter
+                     or LocationFilter.none()).resolved_fetch(largest)
+        up_msg = copy.copy(msg)
+        up_msg.location_filter = up_filter
     # Unclamped: while paused, Largest is stale and the range may reach
     # past it into the pause's gap.
     asked = _fetch_range(msg, None)[1]
@@ -5968,7 +7233,8 @@ async def _on_fetch(session, msg):
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
-        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name, msg)
+        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name,
+                                                         up_msg)
         if (not upstream and track is not None and _track_live(track)
                 and track.cache_covers(start)
                 and (not track.paused
@@ -5998,6 +7264,12 @@ async def _on_fetch(session, msg):
             objs = [(o.group_id, o.subgroup_id, o.object_id, o.payload,
                      o.extensions, o.publisher_priority, o.status)
                     for o in upstream]
+            if up_filter is not None:
+                # §3.3.1: nothing outside the requested range; an
+                # open-ended one ends at the source's End (its Largest).
+                lo, hi = up_filter.resolve(_publisher_end(up_ok), fetch=True)
+                objs = [o for o in objs if lo <= (o[0], o[2])
+                        and (hi is None or (o[0], o[2]) <= hi)]
             up_keys = {(o[0], o[2]) for o in objs}
             if gapped and track.cache_covers(start):
                 objs = _merged(objs, track.cached_range(start, end))
@@ -6784,6 +8056,8 @@ class _Status:
                 "cache_seconds": t.cache_span_s(),
                 "cache_bytes": t._cache_bytes,
                 "state": _track_state(t, t._bytes_in > p_in),
+                "active": t.active,
+                "feeds": _feed_rows(t),
                 "origin": (f"{_transport(owner)} d{_draft(owner)}"
                            if owner is not None else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(owner))
@@ -6967,7 +8241,8 @@ class _Status:
         return {
             "generated": wall, "interval_s": STATUS_INTERVAL_S,
             "relay": dict(self.relay,
-                          uptime_s=round(wall - self.relay["started"])),
+                          uptime_s=round(wall - self.relay["started"]),
+                          fanout=_fanout_on()),
             "totals": totals,
             "namespaces": sorted(spaces.values(),
                                  key=lambda r: r["namespace"]),
@@ -7216,6 +8491,29 @@ def _step_log_level() -> None:
     logger.info(f"relay: log level {logging.getLevelName(level)}")
 
 
+def _fanout_on() -> bool:
+    return _fanout and not _fanout_paused
+
+
+def _set_fanout(on: bool) -> tuple[str, dict]:
+    """POST /fanout: start or stop forming fanouts. Off ends every live
+    fanout; on, each subgroup that starts afterwards can form one."""
+    global _fanout, _fanout_paused
+    if on:
+        why = ("this aiopquic has no fanout()" if _DestSet is None
+               else "off with --trace-subscribers" if _trace_subscribers
+               else None)
+        if why:
+            return "409 Conflict", {"fanout": False, "error": why}
+        _fanout, _fanout_paused = True, False
+        logger.info("relay: fanout on")
+    else:
+        _fanout_paused = True
+        ended = sum(t._fanout_end_all() for t in list(_tracks.values()))
+        logger.info(f"relay: fanout off, {ended} fanouts ended")
+    return "200 OK", {"fanout": _fanout_on()}
+
+
 def _toggle_debug() -> None:
     """POST /debug: switch aiomoqt logging between DEBUG and INFO."""
     if _debug_on():
@@ -7268,7 +8566,7 @@ def _subscribe_fabric(key, source):
     ns, name = key
     track = _RelayedTrack(key)
     track.attaching = True
-    track._multi = True
+    track.merge.multi = True
     pull = source.subscribe(ns, name)
     track.upstream = pull
     track.upstream_alias = pull.track_alias
@@ -7801,6 +9099,11 @@ async def _on_control(reader, writer) -> None:
                 status, body = "200 OK", relay_status.gc_census(int(top))
             else:
                 status, body = "400 Bad Request", {"error": "top: a count"}
+        elif path == "/fanout" and method in ("GET", "POST"):
+            if method == "POST":
+                status, body = _set_fanout(not _fanout_on())
+            else:
+                status, body = "200 OK", {"fanout": _fanout_on()}
         elif path != "/debug" or method not in ("GET", "POST"):
             status, body = "404 Not Found", {"error": "not found"}
         else:
@@ -7942,9 +9245,15 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
+    global _active_rules, _fanout
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
+    if args.fanout and _DestSet is None:
+        sys.exit("error: --fanout needs aiopquic with fanout() "
+                 "(aiopquic.fanout); this aiopquic has none")
+    _fanout = args.fanout and not _trace_subscribers
     _catalog_probe = args.catalog_probe
+    _active_rules = args.active_tracks
     if args.pause_after < 0:
         sys.exit("error: --pause-after must be 0 or above")
     _pause_after = args.pause_after
@@ -8060,8 +9369,10 @@ async def main():
 
     # Dial origins after the listeners are up: an origin may itself be
     # waiting on us, and a failed dial retries rather than aborting.
-    _background.update(asyncio.create_task(_dial_upstream(url, args.draft))
-                       for url in args.upstream)
+    upstream_auth = auth_from_args(args) if args.auth_token_file else None
+    _background.update(
+        asyncio.create_task(_dial_upstream(url, args.draft, upstream_auth))
+        for url in args.upstream)
     for url in args.upstream:
         print(f"  upstream origin: {url}")
 
