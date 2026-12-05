@@ -4549,75 +4549,85 @@ class _MOQTSessionMixin:
         return sched
 
     # Subscriber priorities of this session's requests (§5.1.1): holder ->
-    # (priority, on_change). Their distinct values rank the data bands.
+    # ((fetch, priority), on_change). Their distinct keys rank the data
+    # bands, every FETCH after every subscription.
     _prio_holders: Optional[dict] = None
     _prio_ranks: Optional[dict] = None
-    # (subscriber priority, discipline) -> band_table() result.
+    # ((fetch, subscriber priority), discipline) -> band_table() result.
     _band_tables: Optional[dict] = None
 
     def data_stream_band(self, publisher_priority: int,
-                         subscriber_priority: int = 128) -> int:
+                         subscriber_priority: int = 128, *,
+                         fetch: bool = False) -> int:
         """Transport band for a data stream of this publisher priority under
-        a request of this subscriber priority."""
+        a request of this subscriber priority, a FETCH with `fetch`."""
         if not 0 <= publisher_priority <= 255:
             raise ValueError(
                 f"MoQT priority must be 0-255, got {publisher_priority}")
-        return self.band_table(subscriber_priority)[publisher_priority]
+        return self.band_table(subscriber_priority,
+                               fetch=fetch)[publisher_priority]
 
     def band_table(self, subscriber_priority: int = 128,
-                   discipline: Optional[str] = None) -> bytes:
+                   discipline: Optional[str] = None, *,
+                   fetch: bool = False) -> bytes:
         """Bands by publisher priority for a request of this subscriber
         priority: the session's distinct subscriber priorities each take a
-        slice of the data bands (§5.1.2); one keeps to_stream_priority's."""
+        slice of the data bands (§5.1.2), FETCHes (`fetch`) the slices
+        after every subscription's, so their streams are never more urgent
+        than the session's live ones; one rank keeps to_stream_priority's."""
         disc = discipline or self.stream_scheduling
-        key = (subscriber_priority, disc)
+        key = (bool(fetch), subscriber_priority)
         tables = self._band_tables
         if tables is not None:
-            table = tables.get(key)
+            table = tables.get((key, disc))
             if table is not None:
                 return table
         ranks = self._prio_ranks or {}
-        rank = ranks.get(subscriber_priority)
+        rank = ranks.get(key)
         if rank is None:
             # A priority no request holds yet: ranked as if held, not kept.
-            values = sorted({*ranks, subscriber_priority})
-            return stream_band_table(values.index(subscriber_priority),
-                                     len(values), discipline=disc)
+            values = sorted({*ranks, key})
+            return stream_band_table(values.index(key), len(values),
+                                     discipline=disc)
         table = stream_band_table(rank, len(ranks), discipline=disc)
         if tables is None:
             tables = self._band_tables = {}
-        tables[key] = table
+        tables[(key, disc)] = table
         return table
 
     def hold_subscriber_priority(self, holder, priority: Optional[int],
-                                 on_change: Optional[Callable] = None) -> None:
-        """Record the subscriber priority `holder` (a subscription or FETCH
-        served on this session) sends under; None releases it. When the
-        bands move, on_change() runs for each holder they move for."""
+                                 on_change: Optional[Callable] = None, *,
+                                 fetch: bool = False) -> None:
+        """Record the subscriber priority `holder` (a subscription, or a
+        FETCH with `fetch`, served on this session) sends under; None
+        releases it. When the bands move, on_change() runs for each holder
+        they move for."""
         holders = self._prio_holders
         if holders is None:
             holders = self._prio_holders = {}
         old = holders.get(holder)
-        if priority is None:
+        key = None if priority is None else (bool(fetch), priority)
+        if key is None:
             if old is None:
                 return
             del holders[holder]
         else:
-            if old is not None and old[0] == priority:
-                holders[holder] = (priority, on_change)
+            if old is not None and old[0] == key:
+                holders[holder] = (key, on_change)
                 return
-            holders[holder] = (priority, on_change)
-        values = sorted({p for p, _ in holders.values()})
-        ranks = {p: i for i, p in enumerate(values)}
+            holders[holder] = (key, on_change)
+        values = sorted({k for k, _ in holders.values()})
+        ranks = {k: i for i, k in enumerate(values)}
         prev = self._prio_ranks or {}
         self._prio_ranks = ranks
+        if ranks != prev:
+            self._band_tables = None
         if len(ranks) <= 1 and len(prev) <= 1:
             # One rank or none: every table is to_stream_priority's.
             return
         if ranks != prev:
-            self._band_tables = None
-            moved = [cb for _p, cb in holders.values() if cb is not None]
-        elif priority is not None and on_change is not None:
+            moved = [cb for _k, cb in holders.values() if cb is not None]
+        elif key is not None and on_change is not None:
             moved = [on_change]
         else:
             return

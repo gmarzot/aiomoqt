@@ -841,7 +841,7 @@ async def test_failover_fetches_exactly_the_gap():
     for o in (4, 5, 6):
         m = _Obj(0, o)
         m.subgroup_id = 0
-        track._on_fetch_object(m, TS_PACKET, 0, 1)
+        track._on_fetch_object(session, m, TS_PACKET, 0, 1)
     assert got == [(0, o) for o in range(8)]
 
 
@@ -992,7 +992,7 @@ async def test_repair_falls_back_to_a_relay_that_has_the_range():
     for o in range(2):
         m = _Obj(1, o)
         m.subgroup_id = 0
-        track._on_fetch_object(m, TS_PACKET, 0, 1)
+        track._on_fetch_object(b, m, TS_PACKET, 0, 1)
     assert got[:5] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
     for t in asyncio.all_tasks() - {asyncio.current_task()}:
         t.cancel()
