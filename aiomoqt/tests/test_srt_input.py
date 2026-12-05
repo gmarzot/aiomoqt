@@ -2,6 +2,7 @@
 and MSFTS through the relay byte for byte."""
 import asyncio
 import logging
+import os
 import shutil
 import socket
 import subprocess
@@ -30,8 +31,16 @@ def _have_srt() -> bool:
     return 'srt' in r.stdout.split()
 
 
-needs_srt = pytest.mark.skipif(not _have_srt(),
+# Set in CI's srt-input job, where a missing cymedia or SRT is a failure.
+REQUIRE_SRT = os.environ.get('AIOMOQT_REQUIRE_SRT') == '1'
+
+needs_srt = pytest.mark.skipif(not REQUIRE_SRT and not _have_srt(),
                                reason='needs cymedia and ffmpeg with SRT')
+
+
+@pytest.mark.skipif(not REQUIRE_SRT, reason='AIOMOQT_REQUIRE_SRT not set')
+def test_srt_is_available_where_required():
+    assert _have_srt(), 'cymedia RawSource or ffmpeg SRT missing'
 
 
 def _port() -> int:
@@ -42,24 +51,62 @@ def _port() -> int:
 
 def _send(clip, port, mode, ref):
     """ffmpeg sending the clip over SRT; tee writes the same mux to `ref`,
-    and linger sends its tail before closing."""
+    fails when the SRT side does, and linger sends its tail before closing."""
     return subprocess.Popen(
         ['ffmpeg', '-v', 'error', '-y', '-re', '-i', str(clip), '-map', '0',
          '-c', 'copy', '-f', 'tee',
-         f'[f=mpegts]srt://127.0.0.1:{port}?mode={mode}&linger=5|[f=mpegts]{ref}'],
+         f'[f=mpegts:onfail=abort]srt://127.0.0.1:{port}?mode={mode}&linger=5|[f=mpegts]{ref}'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+        stderr=subprocess.PIPE, text=True)
 
 
-def _read(fh, size, timeout=30.0) -> bytes:
-    out = bytearray()
-    deadline = time.monotonic() + timeout
-    while len(out) < size:
-        assert time.monotonic() < deadline, f'{len(out)} of {size} bytes'
-        chunk = fh.read1(65536)
-        assert chunk, 'input closed'
-        out += chunk
-    return bytes(out)
+def _call(clip, port, ref, attempts):
+    """Calls until an ffmpeg caller gets through, as an encoder retries;
+    each attempt's (start s, rc, stderr tail) goes to
+    `attempts`."""
+    t0 = time.monotonic()
+    for _ in range(20):
+        start = time.monotonic() - t0
+        proc = _send(clip, port, 'caller', ref)
+        _, err = proc.communicate(timeout=30)
+        attempts.append((round(start, 1), proc.returncode, err[-160:].strip()))
+        if proc.returncode == 0:
+            return
+        time.sleep(0.5)
+    pytest.fail(f'no caller got through: {attempts}')
+
+
+class _Reader:
+    """Reads an SrtInput on a thread; stop() closes it, so no read outlives
+    the test."""
+
+    def __init__(self, fh):
+        self.fh = fh
+        self.data = bytearray()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while chunk := self.fh.read1(65536):
+            self.data.extend(chunk)
+
+    def wait_for(self, size, timeout):
+        deadline = time.monotonic() + timeout
+        while len(self.data) < size and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def stop(self) -> bytes:
+        self.fh.close()
+        self.thread.join(5)
+        assert not self.thread.is_alive(), 'read1 did not return after close'
+        return bytes(self.data)
+
+
+def _check_prefix(got: bytes, sent: bytes) -> None:
+    """SRT may drop what the sender still holds when it closes: the input
+    is an exact prefix of the mux, missing at most its last 10%."""
+    assert sent.startswith(got), f'received {len(got)} of {len(sent)} bytes, not a prefix'
+    assert len(got) >= len(sent) * 0.9, f'received {len(got)} of {len(sent)} bytes'
 
 
 class _FakeRaw:
@@ -153,59 +200,50 @@ def test_missing_cymedia_gives_the_install_hint(monkeypatch):
 @needs_srt
 def test_a_listener_reopens_for_the_next_caller(tmp_path):
     clip = tmp_path / 'clip.ts'
-    _ffmpeg_mpeg2(clip, seconds=2)
+    _ffmpeg_mpeg2(clip, seconds=4)
     port = _port()
-    fh = srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener')
-    got = bytearray()
-
-    def read():
-        while chunk := fh.read1(65536):
-            got.extend(chunk)
-    reader = threading.Thread(target=read)
-    reader.start()
-    sent = b''
+    reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener'))
+    sent, attempts = [], []
     try:
         for k in range(2):
             ref = tmp_path / f'sent{k}.ts'
-            # Until the last session's end is detected there is no listener:
-            # the caller retries, as an encoder does.
-            for _ in range(20):
-                if _send(clip, port, 'caller', ref).wait(30) == 0:
-                    break
-                time.sleep(0.5)
-            else:
-                pytest.fail('no caller got through')
-            sent += ref.read_bytes()
-        deadline = time.monotonic() + 10
-        while len(got) < len(sent) and time.monotonic() < deadline:
-            time.sleep(0.1)
+            # Until the last session's end is detected there is no listener.
+            _call(clip, port, ref, attempts)
+            attempts.append(('received', len(reader.data)))
+            sent.append(ref.read_bytes())
+        reader.wait_for(sum(map(len, sent)), 10)
     finally:
-        fh.close()
-        reader.join(5)
-    assert got and bytes(got) == sent
-    assert fh.reconnects >= 1
+        got = reader.stop()
+    # The muxes are alike: the second starts at the last copy of its opening.
+    split = got.rfind(sent[1][:7 * 188])
+    assert split > 0, (f'second session not received: {len(got)} bytes, sent '
+                       f'{len(sent[0])} twice; attempts {attempts}')
+    _check_prefix(got[:split], sent[0])
+    _check_prefix(got[split:], sent[1])
+    assert reader.fh.reconnects >= 1
 
 
 @needs_srt
 def test_a_caller_retries_until_the_listener_is_up(tmp_path):
     clip = tmp_path / 'clip.ts'
-    _ffmpeg_mpeg2(clip, seconds=2)
+    _ffmpeg_mpeg2(clip, seconds=4)
     port = _port()
-    fh = srt.SrtInput(f'srt://127.0.0.1:{port}?connect_timeout=300')
+    reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?connect_timeout=300'))
     ref = tmp_path / 'sent.ts'
     proc = None
     try:
         time.sleep(1.5)
         proc = _send(clip, port, 'listener', ref)
-        data = _read(fh, 188)
-        assert proc.wait(30) == 0
+        # The caller's backoff reaches at most 30 s before it connects.
+        assert proc.wait(60) == 0
         sent = ref.read_bytes()
-        data += _read(fh, len(sent) - len(data))
-        assert data == sent and fh.reconnects >= 1
+        reader.wait_for(len(sent), 10)
     finally:
-        fh.close()
+        got = reader.stop()
         if proc is not None and proc.poll() is None:
             proc.kill()
+    _check_prefix(got, sent)
+    assert reader.fh.reconnects >= 1
 
 
 @needs_srt
