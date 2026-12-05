@@ -57,7 +57,23 @@ def _send(clip, port, mode, ref):
          '-c', 'copy', '-f', 'tee',
          f'[f=mpegts]srt://127.0.0.1:{port}?mode={mode}&linger=5|[f=mpegts]{ref}'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+        stderr=subprocess.PIPE, text=True)
+
+
+def _call(clip, port, ref, attempts):
+    """Calls until an ffmpeg caller gets through, as an encoder retries;
+    each attempt's (start s, rc, stderr tail) goes to
+    `attempts`."""
+    t0 = time.monotonic()
+    for _ in range(20):
+        start = time.monotonic() - t0
+        proc = _send(clip, port, 'caller', ref)
+        _, err = proc.communicate(timeout=30)
+        attempts.append((round(start, 1), proc.returncode, err[-160:].strip()))
+        if proc.returncode == 0:
+            return
+        time.sleep(0.5)
+    pytest.fail(f'no caller got through: {attempts}')
 
 
 class _Reader:
@@ -187,25 +203,21 @@ def test_a_listener_reopens_for_the_next_caller(tmp_path):
     _ffmpeg_mpeg2(clip, seconds=4)
     port = _port()
     reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener'))
-    sent = []
+    sent, attempts = [], []
     try:
         for k in range(2):
             ref = tmp_path / f'sent{k}.ts'
-            # Until the last session's end is detected there is no listener:
-            # the caller retries, as an encoder does.
-            for _ in range(20):
-                if _send(clip, port, 'caller', ref).wait(30) == 0:
-                    break
-                time.sleep(0.5)
-            else:
-                pytest.fail('no caller got through')
+            # Until the last session's end is detected there is no listener.
+            _call(clip, port, ref, attempts)
+            attempts.append(('received', len(reader.data)))
             sent.append(ref.read_bytes())
         reader.wait_for(sum(map(len, sent)), 10)
     finally:
         got = reader.stop()
     # The muxes are alike: the second starts at the last copy of its opening.
     split = got.rfind(sent[1][:7 * 188])
-    assert split > 0, f'second session not received: {len(got)} bytes, sent {len(sent[0])} twice'
+    assert split > 0, (f'second session not received: {len(got)} bytes, sent '
+                       f'{len(sent[0])} twice; attempts {attempts}')
     _check_prefix(got[:split], sent[0])
     _check_prefix(got[split:], sent[1])
     assert reader.fh.reconnects >= 1
