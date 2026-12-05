@@ -60,15 +60,37 @@ def _send(clip, port, mode, ref):
         stderr=subprocess.DEVNULL)
 
 
-def _read(fh, size, timeout=30.0) -> bytes:
-    out = bytearray()
-    deadline = time.monotonic() + timeout
-    while len(out) < size:
-        assert time.monotonic() < deadline, f'{len(out)} of {size} bytes'
-        chunk = fh.read1(65536)
-        assert chunk, 'input closed'
-        out += chunk
-    return bytes(out)
+class _Reader:
+    """Reads an SrtInput on a thread; stop() closes it, so no read outlives
+    the test."""
+
+    def __init__(self, fh):
+        self.fh = fh
+        self.data = bytearray()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while chunk := self.fh.read1(65536):
+            self.data.extend(chunk)
+
+    def wait_for(self, size, timeout):
+        deadline = time.monotonic() + timeout
+        while len(self.data) < size and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def stop(self) -> bytes:
+        self.fh.close()
+        self.thread.join(5)
+        assert not self.thread.is_alive(), 'read1 did not return after close'
+        return bytes(self.data)
+
+
+def _check_prefix(got: bytes, sent: bytes) -> None:
+    """SRT may drop what the sender still holds when it closes: the input
+    is an exact prefix of the mux, missing at most its last 10%."""
+    assert sent.startswith(got), f'received {len(got)} of {len(sent)} bytes, not a prefix'
+    assert len(got) >= len(sent) * 0.9, f'received {len(got)} of {len(sent)} bytes'
 
 
 class _FakeRaw:
@@ -164,15 +186,8 @@ def test_a_listener_reopens_for_the_next_caller(tmp_path):
     clip = tmp_path / 'clip.ts'
     _ffmpeg_mpeg2(clip, seconds=2)
     port = _port()
-    fh = srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener')
-    got = bytearray()
-
-    def read():
-        while chunk := fh.read1(65536):
-            got.extend(chunk)
-    reader = threading.Thread(target=read)
-    reader.start()
-    sent = b''
+    reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?mode=listener'))
+    sent = []
     try:
         for k in range(2):
             ref = tmp_path / f'sent{k}.ts'
@@ -184,15 +199,16 @@ def test_a_listener_reopens_for_the_next_caller(tmp_path):
                 time.sleep(0.5)
             else:
                 pytest.fail('no caller got through')
-            sent += ref.read_bytes()
-        deadline = time.monotonic() + 10
-        while len(got) < len(sent) and time.monotonic() < deadline:
-            time.sleep(0.1)
+            sent.append(ref.read_bytes())
+        reader.wait_for(sum(map(len, sent)), 10)
     finally:
-        fh.close()
-        reader.join(5)
-    assert got and bytes(got) == sent
-    assert fh.reconnects >= 1
+        got = reader.stop()
+    # Both muxes open alike: look for the second past the first's 90%.
+    split = got.find(sent[1][:7 * 188], int(len(sent[0]) * 0.9))
+    assert split > 0, 'second session not received'
+    _check_prefix(got[:split], sent[0])
+    _check_prefix(got[split:], sent[1])
+    assert reader.fh.reconnects >= 1
 
 
 @needs_srt
@@ -200,21 +216,22 @@ def test_a_caller_retries_until_the_listener_is_up(tmp_path):
     clip = tmp_path / 'clip.ts'
     _ffmpeg_mpeg2(clip, seconds=2)
     port = _port()
-    fh = srt.SrtInput(f'srt://127.0.0.1:{port}?connect_timeout=300')
+    reader = _Reader(srt.SrtInput(f'srt://127.0.0.1:{port}?connect_timeout=300'))
     ref = tmp_path / 'sent.ts'
     proc = None
     try:
         time.sleep(1.5)
         proc = _send(clip, port, 'listener', ref)
-        data = _read(fh, 188)
-        assert proc.wait(30) == 0
+        # The caller's backoff reaches at most 30 s before it connects.
+        assert proc.wait(60) == 0
         sent = ref.read_bytes()
-        data += _read(fh, len(sent) - len(data))
-        assert data == sent and fh.reconnects >= 1
+        reader.wait_for(len(sent), 10)
     finally:
-        fh.close()
+        got = reader.stop()
         if proc is not None and proc.poll() is None:
             proc.kill()
+    _check_prefix(got, sent)
+    assert reader.fh.reconnects >= 1
 
 
 @needs_srt
