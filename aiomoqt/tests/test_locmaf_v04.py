@@ -17,8 +17,8 @@ from aiomoqt.media.locmaf import (
     FIELD_DELETED, FIELD_SEQUENCE_NUMBER as SEQ,
     FIELD_SEQUENCE_NUMBER_STEP as STEP, LOCMAF_VERSION, LOCMAF_VERSION_03,
     SUPPORTED_LOCMAF_VERSIONS, GroupState, LocmafDecoder, LocmafEncoder,
-    LocmafError, LocmafMalformed, LocmafObject, TrackContext, parse_object,
-    reconstruct, serialize_object, _vi64, _zigzag,
+    LocmafError, LocmafMalformed, LocmafObject, TrackContext, parse_chunk,
+    parse_object, reconstruct, serialize_object, _vi64, _zigzag,
 )
 
 SYNC = 0x02000000
@@ -377,6 +377,54 @@ def test_random_video_group_round_trips_under_both_versions():
     assert [mfhd_seq(c) for c in v03] == [0] * 12
     assert [trun_version(c) for c in v03] == [
         1 if i % 3 == 2 else 0 for i in range(12)]
+
+
+# -- composition offset range (locmaf-01/-02 §15.6) ----------------------
+
+_BIG = (0x80000000, 0xFFFFFFFF)
+
+
+def _big_chunk(ctos):
+    return build_chunk([(3000, 4, SYNC if i == 0 else NON_SYNC, c)
+                        for i, c in enumerate(ctos)], seq=0,
+                       tfhd=dict(duration=3000, size=4))
+
+
+def _big_wire(version, ctos):
+    """A full object carrying `ctos` as field 5, built directly."""
+    obj = LocmafObject(True, {4: 3000, 5: tuple(_zigzag(c) for c in ctos),
+                              6: 4, 8: SYNC, 10: 0, 14: len(ctos)},
+                       mdat=bytes(4 * len(ctos)))
+    return serialize_object(obj)
+
+
+def test_0_3_carries_unsigned_offsets_in_a_version_0_trun():
+    context = ctx(V03)
+    [(obj, _, rebuilt)] = round_trip([_big_chunk(_BIG)], context)
+    assert obj.raw_boxes is None
+    assert tuple(obj.fields[5]) == tuple(_zigzag(c) for c in _BIG)
+    assert trun_version(rebuilt) == 0
+    assert parse_chunk(rebuilt, context).ctos == list(_BIG)
+    out = LocmafDecoder(build_init(), V03).push(0, 0, _big_wire(V03, _BIG))
+    assert trun_version(out) == 0
+    assert parse_chunk(out, context).ctos == list(_BIG)
+
+
+def test_0_4_keeps_offsets_signed():
+    encoder = LocmafEncoder(ctx(V04, edit_list=True))
+    wire = encoder.encode(_big_chunk(_BIG), GroupState(), 0)
+    assert parse_object(wire).raw_boxes is not None
+    assert encoder.raw_fallbacks == 1
+    with pytest.raises(LocmafMalformed):
+        reconstruct(parse_object(_big_wire(V04, _BIG)), GroupState(),
+                    ctx(V04, edit_list=True), 0)
+
+
+def test_0_3_rejects_offsets_no_trun_version_carries():
+    for ctos in ((-1, 0x80000000), (1 << 32,), (-(1 << 31) - 1,)):
+        with pytest.raises(LocmafMalformed):
+            reconstruct(parse_object(_big_wire(V03, ctos)), GroupState(),
+                        ctx(V03), 0)
 
 
 # -- catalog signal (locmaf-02 §5) -------------------------------------
