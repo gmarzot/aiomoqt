@@ -2144,8 +2144,36 @@ def test_d18_fetch_object_id_past_2_64_is_a_protocol_violation():
     raw = bytes(first.serialize(prof=profile_for(18)).data)
     # Next object: same group, Object ID = prior + 1 (no Object ID field).
     nxt = ref_vi64(0x01) + ref_vi64(1) + b"y"
-    with pytest.raises(MOQTProtocolViolation, match="object id past"):
+    with pytest.raises(MOQTProtocolViolation, match="object id past") as e:
         _fetch_stream(raw + nxt, 18)
+    assert e.value.reason_phrase.endswith(
+        f"(prior 1.{(1 << 64) - 1}, delta 1)")
+
+
+@pytest.mark.parametrize("draft", [18, 20, 22])
+def test_fetch_group_id_past_2_64_names_prior_and_delta(draft):
+    # Group 3, then a Group ID Delta of 2^64-1 (a peer's -1).
+    first = bytes.fromhex("1f" "03" "00" "00" "07" "0161")
+    nxt = ref_vi64(0x0d) + ref_vi64((1 << 64) - 1) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="group id past") as e:
+        _fetch_stream(first + nxt, draft)
+    assert e.value.reason_phrase.endswith(
+        f"(prior 3.0, delta {(1 << 64) - 1})")
+    # After an End of Non-Existent Range marker, the marker is the prior.
+    marker = ref_vi64(0x8C) + ref_vi64((1 << 64) - 1) + ref_vi64(4)
+    nxt = ref_vi64(0x0d) + ref_vi64(0) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="group id past") as e:
+        _fetch_stream(first + marker + nxt, draft)
+    assert e.value.reason_phrase.endswith(
+        f"(prior {(1 << 64) - 1}.4 marker 0x8c, delta 0)")
+
+
+def test_fetch_descending_group_underflow_names_prior_and_delta():
+    first = bytes.fromhex("1f" "03" "00" "00" "07" "0161")
+    nxt = ref_vi64(0x0d) + ref_vi64(3) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="underflow") as e:
+        _fetch_stream(first + nxt, 22, group_order=0x2)
+    assert e.value.reason_phrase.endswith("(prior 3.0, delta 3)")
 
 
 def test_unknown_datagram_object_status_is_a_protocol_violation():

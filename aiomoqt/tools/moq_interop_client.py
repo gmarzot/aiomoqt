@@ -2133,7 +2133,9 @@ def _moq_test_problems(p, objects, done, streams_ended, streams_reset,
             continue
         size = p.size0 if oid == p.start_object else p.size_gt0
         if payload != _DATA_FILL * size:
-            problems.append(f"object {loc}: {len(payload)}-byte payload, "
+            more = ".." if len(payload) > 8 else ""
+            problems.append(f"object {loc}: {len(payload)}-byte payload "
+                            f"{bytes(payload[:8]).hex()}{more}, "
                             f"expected {size} bytes of {_DATA_FILL!r}")
         if exts != ext_ids:
             problems.append(f"object {loc} extensions {sorted(exts)}, "
@@ -2275,19 +2277,20 @@ async def _moq_test_attempt(name: str, host: str, port: int, path: str,
                             use_quic: bool, tls_disable_verify: bool,
                             debug: bool, supported_drafts
                             ) -> tuple[TestResult, list]:
-    """Subscriber first: SUBSCRIBE with RENDEZVOUS_TIMEOUT to the bare
-    tuple namespace, then a second session PUBLISHes the same track and
-    sends the tuple's objects; the subscriber checks what the relay
-    delivers. Both sessions are set up before the SUBSCRIBE, so a slow
-    handshake does not spend the rendezvous wait. Also returns the
-    problems when they are only some lost datagrams, else []."""
+    """Subscriber first: SUBSCRIBE with RENDEZVOUS_TIMEOUT to the tuple
+    under the routing prefix ("moq-test", name, run id), then a second
+    session PUBLISHes the same track and sends the tuple's objects; the
+    subscriber checks what the relay delivers. Both sessions are set up
+    before the SUBSCRIBE, so a slow handshake does not spend the
+    rendezvous wait. Also returns the problems when they are only some
+    lost datagrams, else []."""
     t0 = time.monotonic()
     loop = asyncio.get_running_loop()
     sessions = {}
     fields = ("moq-test-00", *MOQ_TEST_CASES[name])
     params = parse_moq_test(fields)
     forward_zero = name == _MOQ_TEST_FORWARD_ZERO
-    namespace = "/".join((*_NS_PREFIX, *fields))
+    namespace = "/".join((*_NS_PREFIX, "moq-test", name, _run_id(), *fields))
     track_name = f"moq-test-{secrets.token_hex(8)}"
     sub = _MoqTestSubscriber(forward_zero)
     pub_track = reply = subscribing = None

@@ -7,12 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.messages import SubgroupHeader
 from aiomoqt.tools import moq_interop_client as client
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools.moqtest_origin import priority_for
-from aiomoqt.types import ObjectStatus, RequestErrorCode, SubscribeDoneCode
+from aiomoqt.types import (MOQTMessageType, ObjectStatus, RequestErrorCode,
+                           SubscribeDoneCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -161,6 +163,46 @@ async def test_case_skips_below_draft_18():
     assert r.passed and r.skipped
     assert r.skip_reason == ("RENDEZVOUS_TIMEOUT is draft-18; "
                              "negotiated draft-16")
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_case_is_not_routed_to_another_moq_test_publisher(draft):
+    # A MoQT Test publisher of "moq-test-00" on the same relay refuses
+    # every SUBSCRIBE; the case's routing prefix keeps it out of reach.
+    port = _BASE_PORT + 60 + (draft == 22)
+    refused = []
+
+    async def refuse(session, msg):
+        refused.append(msg)
+        session.subscribe_error(msg.request_id,
+                                error_code=RequestErrorCode.NOT_SUPPORTED,
+                                reason="Invalid Parameters")
+
+    relay._announced.clear()
+    relay._tracks.clear()
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=True, draft=draft)
+    handle = await server.serve()
+    try:
+        other = MOQTClient("localhost", port, path="/", use_quic=True,
+                           verify_tls=False, supported_drafts=draft)
+        other.register_handler(MOQTMessageType.SUBSCRIBE, refuse)
+        async with other.connect() as session:
+            await session.client_session_init()
+            await session.publish_namespace(namespace="moq-test-00",
+                                            wait_response=True)
+            r = await client.TEST_FUNCTIONS["moq-test-subgroup-per-group-eog"](
+                "localhost", port, "/", True, True, False,
+                supported_drafts=draft)
+    finally:
+        await server.close_sessions()
+        handle.close()
+        relay._announced.clear()
+        relay._tracks.clear()
+    assert r.passed and not r.skipped, r.message
+    assert refused == []
 
 
 @requires_certs
@@ -400,7 +442,8 @@ def test_verifier_reports_each_deviation():
     assert _problems(name, bad, done=_done(2, 0x0), reset=1) == [
         "object 0.0 on subgroup 1, expected 0",
         f"object 0.0 priority {prio + 1}, expected {prio}",
-        "object 0.0: 63-byte payload, expected 64 bytes of b't'",
+        "object 0.0: 63-byte payload 7474747474747474.., "
+        "expected 64 bytes of b't'",
         "object 0.0 extensions [2], expected [2, 5]",
         "missing 1 object(s): 0.1",
         "missing End of Group at 1.5",

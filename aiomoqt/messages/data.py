@@ -583,6 +583,13 @@ FETCH_FLAGS_END_UNKNOWN = 0x10C      # End of Unknown Range
 FETCH_FLAGS_END_TIMED_OUT = 0x20C    # End of Timed-Out Range (d20+)
 
 
+def _fetch_prior(prior: 'FetchObject', delta: int) -> str:
+    """Prior location and delta, for an out-of-range FETCH ID reason."""
+    marker = (f" marker 0x{prior.end_of_range:x}"
+              if prior.end_of_range is not None else "")
+    return f" (prior {prior.group_id}.{prior.object_id}{marker}, delta {delta})"
+
+
 def _end_of_range_flags(prof: DraftProfile) -> tuple:
     if prof.fetch_timed_out_range:
         return (FETCH_FLAGS_END_NON_EXISTENT, FETCH_FLAGS_END_UNKNOWN,
@@ -802,12 +809,15 @@ class FetchObject(MOQTMessage):
             elif group_order == 0x2:
                 group_id = prior.group_id - gd - 1
                 if group_id < 0:
-                    raise MOQTProtocolViolation("FetchObject: group id underflow")
+                    raise MOQTProtocolViolation(
+                        "FetchObject: group id underflow"
+                        + _fetch_prior(prior, gd))
             else:
                 group_id = prior.group_id + gd + 1
                 if group_id > _U64_MAX:
                     raise MOQTProtocolViolation(
-                        "FetchObject: group id past 2^64-1")
+                        "FetchObject: group id past 2^64-1"
+                        + _fetch_prior(prior, gd))
         else:
             group_id = prior.group_id
 
@@ -837,9 +847,11 @@ class FetchObject(MOQTMessage):
             object_id = od if (prior is None or group_changed) \
                 else prior.object_id + od
         else:
+            od = 1
             object_id = prior.object_id + 1
         if object_id > _U64_MAX:
-            raise MOQTProtocolViolation("FetchObject: object id past 2^64-1")
+            raise MOQTProtocolViolation(
+                "FetchObject: object id past 2^64-1" + _fetch_prior(prior, od))
 
         if flags & FETCH_FLAG_PRIORITY_PRESENT:
             publisher_priority = buf.pull_uint8()
