@@ -13,7 +13,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset, profile_for
-from aiomoqt.delivery import LANE_MIN_BYTES, SendLane
+from aiomoqt.delivery import SendLane
 from aiomoqt.messages.data import ObjectDatagram
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
@@ -479,7 +479,7 @@ async def test_a_failed_forward_to_a_live_session_is_a_drop():
     assert track._drops == 1
 
 
-# -- the lane's time bound -------------------------------------------------
+# -- the lane's byte bound -------------------------------------------------
 class _Writer:
     """Holds `tx` bytes in the transport, and every send waits on `gate`."""
 
@@ -519,25 +519,20 @@ def _item(gid, cost=1000):
     return (gid, cost, True, None)
 
 
-@pytest.mark.parametrize("deadline,rate,expected", [
-    (None, 100_000, 4_000_000),  # no deadline: bytes alone
-    (2.0, 0.0, 4_000_000),       # rate unknown
-    (2.0, 125_000, 250_000),     # 1 Mbps for 2 s
-    (2.0, 1_000, LANE_MIN_BYTES),   # a slow track keeps the floor
-    (60.0, 125_000, 4_000_000),  # never past max_bytes
-])
-async def test_the_bound_is_the_deadline_at_the_input_rate(deadline, rate, expected):
+async def test_a_deadline_takes_the_byte_bound_off():
     lane = SendLane(_Writer(), max_bytes=4_000_000)
-    lane.deadline, lane.rate = deadline, rate
-    assert lane.bound == expected
+    assert lane.bound == 4_000_000
+    lane.deadline = 2.0
+    assert lane.bound == 0
+    lane.deadline = None
+    assert lane.bound == 4_000_000
     lane.stop()
     await _settle()
 
 
-async def test_transport_backlog_counts_against_the_time_bound():
+async def test_transport_backlog_counts_against_the_byte_bound():
     writer = _Writer()
-    lane = SendLane(writer, max_bytes=4_000_000)
-    lane.deadline, lane.rate = 1.0, 100_000
+    lane = SendLane(writer, max_bytes=100_000)
     writer.tx = 90_000
     lane.offer(_item(1, 5_000))   # read tx_bytes; under the bound with this
     assert lane.sheds == 0
@@ -550,8 +545,7 @@ async def test_transport_backlog_counts_against_the_time_bound():
 
 async def test_shed_bytes_count_what_the_transport_held():
     writer = _Writer()
-    lane = SendLane(writer, max_bytes=4_000_000)
-    lane.deadline, lane.rate = 1.0, 100_000
+    lane = SendLane(writer, max_bytes=100_000)
     writer.tx_queued = lambda floor=None: 95_000 if floor is None else 0
     writer.gate.set()
     lane.offer(_item(1, 1_000))
@@ -566,7 +560,7 @@ async def test_shed_bytes_count_what_the_transport_held():
     await _settle()
 
 
-async def test_no_rate_leaves_the_byte_bound_alone():
+async def test_a_lane_with_a_deadline_sheds_no_bytes():
     writer = _Writer()
     lane = SendLane(writer, max_bytes=4_000_000)
     lane.deadline = 1.0

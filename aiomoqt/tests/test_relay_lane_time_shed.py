@@ -14,6 +14,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset, profile_for
+from aiomoqt.delivery import LANE_MARK_S, LANE_MARKS, LaneTimer
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import StreamResetCode
@@ -128,7 +129,8 @@ def lanes(monkeypatch):
     """Relay tracks with one lane each to a viewer, isolated from the
     relay's tables; `_DEADLINE` is the lag limit."""
     monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lane_due", [])
+    monkeypatch.setattr(relay, "_lane_timer",
+                        LaneTimer(wake=relay._wake_watch))
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     monkeypatch.setattr(relay, "_lag_limit", _DEADLINE)
     tracks = []
@@ -285,7 +287,7 @@ async def test_bytes_held_by_the_transport_count_toward_time_behind(lanes):
     lane._probe(lane.floor)
     unsent = written() - viewer.held
     oldest = max(b for at, b in starts if at <= unsent)
-    late_by = relay.LANE_MARK_S + 1 / _FPS + 1e-6
+    late_by = LANE_MARK_S + 1 / _FPS + 1e-6
     assert oldest <= lane._oldest <= oldest + late_by, (
         oldest - t0, lane._oldest - t0)
     # Past the deadline with the queue still empty, the lane sheds.
@@ -316,14 +318,13 @@ async def test_bytes_held_by_the_transport_count_toward_time_behind(lanes):
 async def test_a_subscriber_delivery_timeout_bounds_its_lane_by_time(
         lanes, monkeypatch):
     """A subscriber's OBJECT_DELIVERY_TIMEOUT, with no --lag-limit, bounds
-    its lane by time, counting what the transport holds; an input rate
-    adds no byte bound."""
+    its lane by time, counting what the transport holds, with no byte
+    bound."""
     viewer = _Viewer()
     track, lane = lanes(viewer)
     monkeypatch.setattr(relay, "_lag_limit", 0)
     lane.d.timeout = 2000
     track.time_lane(lane.d)
-    lane.rate = 1_000_000.0
     assert (lane.deadline, lane.bound) == (2.0, 0)
     t0 = t = time.monotonic()
     gid = 0
@@ -357,7 +358,7 @@ async def test_a_lane_reads_only_the_marks_taken_since_it_joined(lanes):
     viewer = _Viewer()
     for n in range(20):
         track._marks.append(({id(viewer): 10**9 + n}, {id(viewer): t - 60}))
-    track._marks_n += 20
+    track.lane_marks.n += 20
     lane = track._lane(track.add_downstream(viewer, 2, 2))
     for oid in range(_FPS):
         _tick(t)
@@ -481,8 +482,9 @@ async def test_a_viewer_keeping_up_costs_no_lane_check_per_object(
     assert track._objects_out == 10 * _FPS and lane.sheds == 0
     assert len(calls) == 2 and not lane.late, calls
     # A mark per LANE_MARK_S of arrivals, none per object; LANE_MARKS kept.
-    assert track._marks_n <= (t - t0) / relay.LANE_MARK_S + 1, track._marks_n
-    assert len(track._marks) <= relay.LANE_MARKS + 2, len(track._marks)
+    assert track.lane_marks.n <= (t - t0) / LANE_MARK_S + 1, (
+        track.lane_marks.n)
+    assert len(track._marks) <= LANE_MARKS + 2, len(track._marks)
 
 
 async def test_the_late_mark_clears_without_a_deadline(lanes):

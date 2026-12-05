@@ -9,7 +9,11 @@ ids.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
+import math
 import time
+from bisect import bisect_right
 from collections import Counter, deque
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
@@ -32,19 +36,15 @@ _END_GROUP = ("END_GROUP",)
 _CUT = ("CUT",)
 _CLOSE = ("CLOSE",)
 
-# Bytes a send lane holds, its queued live objects plus what its streams
-# still hold in the transport, before it sheds groups: the relay's per
-# subscriber without a deadline, and a publisher's per peer until its
-# deadline and the track's input rate set less.
+# Bytes a send lane without a deadline holds, its queued live objects
+# plus what its streams still hold in the transport, before it sheds
+# groups: the relay's per subscriber, and a publisher's per peer.
 LANE_BYTES = 4 * 1024 * 1024
 PUBLISHER_LANE_BYTES = 16 * 1024 * 1024
-# A lane's time bound never goes under this: a low-rate track's objects
-# and bursts are not shed.
-LANE_MIN_BYTES = 64 * 1024
-# Seconds between a FanoutDelivery's input rate readings, and how many
-# readings its rate averages.
-RATE_TICK_S = 1.0
-RATE_TICKS = 4
+# A track marks each lane's bytes written once per LANE_MARK_S of its
+# arrivals, wider apart when LANE_MARKS have to span a longer deadline.
+LANE_MARK_S = 0.05
+LANE_MARKS = 100
 # Live offers between reads of a lane's transport backlog.
 LANE_TX_PROBE = 8
 # Seconds between a lane's shed log lines after its first.
@@ -623,6 +623,27 @@ class SubgroupDelivery:
         self.head_trace: Optional[HeadTrace] = None
         # SUBGROUP_DELIVERY_TIMEOUT (§8), set through subgroup_timeout.
         self._subgroups: Optional[SubgroupTimer] = None
+        # Bytes handed to the transport's streams while counted
+        # (count_wire()), None while not.
+        self.wire_sent: Optional[int] = None
+
+    def count_wire(self, on: bool) -> None:
+        """Count in `wire_sent` the bytes handed to the transport's
+        streams, or stop counting."""
+        write = getattr(self.session, "stream_write_nowait", None)
+        if not on:
+            self.wire_sent = None
+            self._write_nowait = write
+            return
+        if self.wire_sent is None:
+            self.wire_sent = 0
+        if write is not None:
+            def counted(sid, data, end_stream=False):
+                ok = write(sid, data, True) if end_stream else write(sid, data)
+                if ok:
+                    self.wire_sent = (self.wire_sent or 0) + len(data)
+                return ok
+            self._write_nowait = counted
 
     @property
     def subgroup_timeout(self) -> Optional[float]:
@@ -660,9 +681,10 @@ class SubgroupDelivery:
         FIN. No-op when no stream is open."""
         if self._stream_id is None:
             return
-        self.session.stream_write(self._stream_id,
-                                  self._end_bytes(self._header),
-                                  end_stream=True)
+        data = self._end_bytes(self._header)
+        self.session.stream_write(self._stream_id, data, end_stream=True)
+        if self.wire_sent is not None:
+            self.wire_sent += len(data)
         self._ended(self._stream_id, self._header.group_id)
 
     def _end_bytes(self, hdr: SubgroupHeader) -> bytes:
@@ -701,6 +723,8 @@ class SubgroupDelivery:
                                   status=ObjectStatus.END_OF_TRACK)
             self.session.stream_write(self._stream_id, buf.data,
                                       end_stream=True)
+            if self.wire_sent is not None:
+                self.wire_sent += len(buf.data)
             self._ended(self._stream_id, hdr.group_id)
             return
         group_id = 0 if largest is None else largest[0] + 1
@@ -730,6 +754,8 @@ class SubgroupDelivery:
         data = hdr.serialize().data + hdr.next_object(
             payload=b"", object_id=0, status=ObjectStatus.END_OF_TRACK).data
         self.session.stream_write(sid, data, end_stream=True)
+        if self.wire_sent is not None:
+            self.wire_sent += len(data)
         self._ended(sid, group_id)
 
     async def write(self, group_id: int, object_id: int, payload: bytes, *,
@@ -785,6 +811,8 @@ class SubgroupDelivery:
                         initial=first, priority=self.stream_priority,
                         end_stream=True, chain=self.chain, order=group_id)
                 self.stream_count += 1
+                if self.wire_sent is not None:
+                    self.wire_sent += len(first)
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
                 self._ended(sid, group_id)
@@ -820,6 +848,8 @@ class SubgroupDelivery:
                     finally:
                         self._opening = None
                     self.stream_count += 1
+                    if self.wire_sent is not None:
+                        self.wire_sent += len(first)
                     if lane is not None:
                         lane.sid = sid
                     if self._epoch != epoch:
@@ -842,6 +872,8 @@ class SubgroupDelivery:
                         data += self._end_bytes(hdr)
                     await self.session.stream_write_drain(
                         sid, data, end_stream=end_of_group)
+                    if self.wire_sent is not None:
+                        self.wire_sent += len(data)
                     if self._epoch != epoch:
                         return False
                     if end_of_group:
@@ -1050,17 +1082,139 @@ class SubgroupDelivery:
 END_DUE = object()
 
 
+class LaneMarks:
+    """One track's bytes written to each lane's streams, keyed by lane,
+    the arrival time of the newest object among them, and copies of both
+    taken LANE_MARK_S of arrivals apart. A lane maps the oldest byte the
+    transport still holds back to its arrival through them."""
+
+    __slots__ = ("written", "born", "marks", "n", "mark_s", "newest")
+
+    def __init__(self):
+        self.written: dict = {}
+        self.born: dict = {}
+        # Copies of (written, born[, extra]), oldest first; marks[0] is
+        # mark number n - len(marks).
+        self.marks: list = []
+        self.n = 0
+        # Seconds of arrivals between marks.
+        self.mark_s = LANE_MARK_S
+        # Arrival time of the newest object offered, where the owner does
+        # not keep `born` per write.
+        self.newest: Optional[float] = None
+
+    def span(self, deadline: float) -> None:
+        """Space the marks so LANE_MARKS cover `deadline`."""
+        self.mark_s = max(self.mark_s, deadline / LANE_MARKS)
+
+    def take(self, *extra) -> None:
+        """Copy `written` and `born` into a new mark."""
+        marks = self.marks
+        marks.append((self.written.copy(), self.born.copy(), *extra))
+        self.n += 1
+        if len(marks) > LANE_MARKS + 2:
+            del marks[0]
+
+    def oldest(self, key, tx_bytes: int, lo: int = 0) -> Optional[float]:
+        """Arrival time of the oldest of `key`'s bytes still in the
+        transport, `tx_bytes` of them, which sends them oldest first: the
+        first mark from `lo` past them gives it, at most one mark late."""
+        marks = self.marks
+        unsent = self.written.get(key, 0) - tx_bytes
+        i = bisect_right(marks, unsent, lo, key=lambda m: m[0].get(key, 0))
+        return (marks[i][1] if i < len(marks) else self.born).get(key)
+
+
+class LaneTimer:
+    """Runs send lanes' check_time(now) when due; each returns when to
+    run next, None for never. With `wake`, wake(at) is told of each check
+    set and the owner calls run(now); else it arms itself on the running
+    loop."""
+
+    def __init__(self, wake: Optional[Callable[[float], None]] = None):
+        # (time, n, lane), soonest first; stale once lane._time_due differs.
+        self.heap: list = []
+        self._seq = itertools.count()
+        self.wake = wake
+        self._handle: Optional[asyncio.TimerHandle] = None
+        self._handle_at: Optional[float] = None
+        self._running = False
+
+    def due(self, lane, at: float) -> None:
+        """Run `lane`'s check at `at`, in place of any earlier one set."""
+        lane._time_due = at
+        heapq.heappush(self.heap, (at, next(self._seq), lane))
+        if self.wake is not None:
+            self.wake(at)
+        elif not self._running and (self._handle_at is None
+                                    or at < self._handle_at):
+            self._arm(at)
+
+    def next_at(self) -> Optional[float]:
+        return self.heap[0][0] if self.heap else None
+
+    def run(self, now: float) -> None:
+        """Run the checks due by `now`."""
+        heap = self.heap
+        self._running = True
+        try:
+            while heap and heap[0][0] <= now:
+                at, _n, lane = heapq.heappop(heap)
+                if at != lane._time_due:
+                    continue
+                try:
+                    nxt = lane.check_time(now)
+                except Exception:
+                    lane.log.debug(f"{lane.prefix}lane time check failed",
+                                   exc_info=True)
+                    nxt = now + LANE_STALL_S
+                if nxt is not None:
+                    self.due(lane, nxt)
+        finally:
+            self._running = False
+
+    def _arm(self, at: float) -> None:
+        if self._handle is not None:
+            self._handle.cancel()
+        self._handle_at = at
+        self._handle = asyncio.get_running_loop().call_later(
+            max(0.0, at - time.monotonic()), self._fire)
+
+    def _fire(self) -> None:
+        self._handle = self._handle_at = None
+        self.run(time.monotonic())
+        heap = self.heap
+        while heap and heap[0][2]._time_due != heap[0][0]:
+            heapq.heappop(heap)
+        if heap:
+            self._arm(heap[0][0])
+
+    def cancel(self) -> None:
+        """Drop every check set."""
+        if self._handle is not None:
+            self._handle.cancel()
+        self._handle = self._handle_at = None
+        self.heap.clear()
+
+
 class SendLane:
     """One peer's objects behind its own FIFO and writer task.
 
     The source hands each object to every lane without waiting, so a
-    peer held up by its transport holds up only itself. Past `bound`
-    bytes of live objects, counting what the peer's streams still hold in
-    the transport, the lane sheds whole groups: their streams are reset,
-    never FINed short, and delivery resumes at a newer group. `bound` is
-    `max_bytes`, or less once `rate` gives the bytes `deadline` covers;
-    a shed under that bound resets with DELIVERY_TIMEOUT (§5.2). Group
-    IDs are taken to ascend.
+    peer held up by its transport holds up only itself. A lane that falls
+    behind sheds whole groups: their streams are reset, never FINed short,
+    and delivery resumes at a newer group. Group IDs are taken to ascend.
+
+    With a `deadline` (§8 OBJECT_DELIVERY_TIMEOUT) the lane has no byte
+    bound: it sheds once the oldest live object its peer has not been
+    sent, queued or still in the transport, is more than `deadline` old,
+    resetting with DELIVERY_TIMEOUT. `marks` (the track's LaneMarks) map
+    the oldest byte the transport holds back to its arrival; check_time(),
+    run by `timer` (a LaneTimer) when that object reaches the deadline,
+    marks the lane late, and the next live object offered confirms.
+    Without a deadline, `bound` is `max_bytes` of live objects, counting
+    what the peer's streams still hold in the transport, and a shed
+    resets with CANCELLED.
 
     An item is a tuple (group_id, cost, live, born, ...), the rest for
     the writer: `cost` is the object's retained_object_bytes, 0 for a
@@ -1079,12 +1233,11 @@ class SendLane:
     inline from offer() while the lane is empty and under its bound; it
     is queued only when the writer would wait, so order is kept.
 
-    A subclass may replace the byte bound through _probe(), _over(),
-    _keeps() and _shed_reason(), and set `cut_code`, the reset code of
-    shed streams handed to reset_below() (None: the writer's). With
-    `bound` 0 there is no byte bound: offer() neither probes the
-    transport nor limits write-through by bytes. A subclass sets `late`
-    to stop write-through until its _over() decides.
+    A subclass may replace _set_bound(), _tx_oldest(), _went_late(),
+    _keeps() and _shed_reason(). `cut_code` is the reset code of shed
+    streams handed to reset_below() (None: the writer's). With `bound` 0
+    offer() neither probes the transport nor limits write-through by
+    bytes; `late` stops write-through until _over() decides.
     """
 
     log = logger
@@ -1092,12 +1245,25 @@ class SendLane:
     write_through = True
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
-                 name: str = ""):
+                 name: str = "", marks: Optional[LaneMarks] = None,
+                 timer: Optional[LaneTimer] = None, key=None):
         self.writer = writer
         self.max_bytes = max_bytes
-        self.bound = max_bytes   # bytes held before shedding
-        self._rate = 0.0         # the track's input bytes/s, 0 for unknown
+        self.bound = max_bytes   # bytes held before shedding, 0 for none
         self.name = name         # the track's, for logs
+        self.marks = marks
+        self.timer = timer
+        # The lane's key in `marks`; the marks from _mark0 on are its own.
+        self._sk = id(self) if key is None else key
+        self._mark0 = 0 if marks is None else marks.n
+        # Arrival time of the oldest live object held, as last read.
+        self._oldest: Optional[float] = None
+        # When check_time() is due, None for never.
+        self._time_due: Optional[float] = None
+        # The last shed's cause: byte cap, else seconds behind; bytes held.
+        self._capped = False
+        self._behind = 0.0
+        self._held_bytes = 0
         self.items: deque = deque()
         self.bytes = 0           # live object bytes queued
         self.replay_bytes = 0    # replay bytes queued, not bounded
@@ -1172,24 +1338,18 @@ class SendLane:
         self._set_bound()
         if self.on_deadline is not None:
             self.on_deadline()
-
-    @property
-    def rate(self) -> float:
-        return self._rate
-
-    @rate.setter
-    def rate(self, value: float) -> None:
-        self._rate = value
-        self._set_bound()
+        if self._deadline is not None and self.marks is not None:
+            self.marks.span(self._deadline)
+        # The crossing may come sooner.
+        self._due(time.monotonic())
 
     def _set_bound(self) -> None:
-        bound = self.max_bytes
-        if self._deadline is not None and self._rate > 0:
-            bound = min(bound, max(LANE_MIN_BYTES,
-                                   int(self._rate * self._deadline)))
-        self.bound = bound
-        self.cut_code = (StreamResetCode.DELIVERY_TIMEOUT
-                         if bound < self.max_bytes else None)
+        # 0: no byte bound.
+        self.bound = self.max_bytes if self._deadline is None else 0
+
+    def _due(self, at: float) -> None:
+        if self.timer is not None:
+            self.timer.due(self, at)
 
     @property
     def idle(self) -> bool:
@@ -1286,22 +1446,122 @@ class SendLane:
             self._wake.set()
 
     def _probe(self, floor) -> None:
-        """Read what the transport holds of the lane's groups from `floor`."""
+        """Read what the transport holds of the lane's groups from
+        `floor`, and with a deadline the oldest live object held."""
         self.tx_bytes = self.writer.tx_queued(floor)
+        if self._deadline is not None:
+            self._oldest = self._oldest_born()
+
+    def _oldest_born(self) -> Optional[float]:
+        """Arrival time of the oldest live object not yet sent: through
+        the marks while the transport holds some of the lane's bytes, else
+        the oldest queued; None for none."""
+        if self.tx_bytes and self.marks is not None:
+            born = self._tx_oldest()
+            if born is not None:
+                return born
+        for it in self.items:
+            if it[0].__class__ is not str and it[3] is not None and it[2]:
+                return it[3]
+        return None
+
+    def _mark_lo(self) -> int:
+        """Index of the lane's first mark: older ones may hold another
+        lane's count under a reused key."""
+        marks = self.marks
+        if marks is None:
+            return 0
+        return max(0, self._mark0 - marks.n + len(marks.marks))
+
+    def _tx_oldest(self) -> Optional[float]:
+        """Arrival time of the oldest byte the transport holds of the
+        lane's streams, through the marks."""
+        marks = self.marks
+        if marks is None:
+            return None
+        self._note_marks()
+        return marks.oldest(self._sk, self.tx_bytes, self._mark_lo())
+
+    def _note_marks(self) -> None:
+        """Bring the lane's entries in `marks` up to date: what its writer
+        has handed the transport (`wire_sent`), and the arrival of the
+        newest of it, at most that of the first object still queued."""
+        marks, sk = self.marks, self._sk
+        if marks is None:
+            return
+        marks.written[sk] = getattr(self.writer, "wire_sent", None) or 0
+        for it in self.items:
+            if it[0].__class__ is not str and it[3] is not None:
+                marks.born[sk] = it[3]
+                return
+        marks.born[sk] = marks.newest
+
+    def _late(self, item) -> bool:
+        """The oldest live object held is past the deadline at `item`'s
+        arrival."""
+        oldest, born = self._oldest, item[3]
+        return (oldest is not None and born is not None
+                and born - oldest > self._deadline)
+
+    def check_time(self, now: float) -> Optional[float]:
+        """Mark the lane late if the oldest live object it holds arrived
+        more than `deadline` before `now`. When to check next: when that
+        object reaches the deadline, else a deadline from now; None
+        without a deadline."""
+        deadline = self._deadline
+        if deadline is None or self.stopped:
+            self.late = False
+            return None
+        self._probe(self.floor)
+        oldest = self._oldest
+        if oldest is None:
+            return now + deadline
+        at = oldest + deadline
+        if now > at:
+            # The next object offered reschedules.
+            self.late = True
+            self._went_late()
+            return now + deadline
+        return at if at > now else math.nextafter(now, math.inf)
+
+    def _went_late(self) -> None:
+        """check_time() has just marked the lane late."""
 
     def _over(self, item) -> bool:
         """Shed, live `item` just queued."""
-        return self.bytes + self.tx_bytes > self.bound
+        held = self.bytes + self.tx_bytes
+        if self.bound and held > self.bound:
+            self._capped, self._held_bytes = True, held
+            self.cut_code = StreamResetCode.CANCELLED
+            return True
+        if not self.late or self._deadline is None or item[3] is None:
+            return False
+        self._probe(self.floor)
+        self.late = False
+        if not self._late(item):
+            oldest = self._oldest
+            self._due((item[3] if oldest is None else oldest)
+                      + self._deadline)
+            return False
+        # Once shed, what is held is newer.
+        self._due(item[3])
+        self._capped, self._held_bytes = False, self.bytes + self.tx_bytes
+        self._behind = item[3] - self._oldest
+        # Past the deadline the expiry path enforces (§8).
+        self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
+        return True
 
     def _keeps(self, item) -> bool:
         """`item`'s group stays once the groups before it are shed."""
-        return self.bytes + self.tx_bytes <= self.bound
+        if self.bound and self.bytes + self.tx_bytes > self.bound:
+            return False
+        return self._deadline is None or not self._late(item)
 
     def _shed_reason(self) -> str:
-        if self.bound < self.max_bytes:
-            return (f"over its {self.bound}-byte send lane, "
-                    f"{self._deadline:g} s at {self._rate:.0f} B/s")
-        return f"over its {self.bound}-byte send lane"
+        if self._capped:
+            return f"over its {self.bound}-byte send lane"
+        return (f"{self._behind:.2f} s behind (deadline "
+                f"{self._deadline:.1f} s), {self._held_bytes} bytes held")
 
     def end_group(self) -> None:
         """Close the writer's open group once what is queued is out."""
@@ -1454,6 +1714,7 @@ class SendLane:
         return lost
 
     def _exit(self) -> None:
+        self._time_due = None
         if self._stalled:
             self._stalled = False
             self.log.info(f"{self.prefix}lane ended stalled after "
@@ -1640,11 +1901,9 @@ class FanoutDelivery:
     sees the same group and object ids — a subscriber that moves between
     two relays fed by this publisher finds the same content under the
     same numbers. Each peer has its own SendLane: one that cannot keep up
-    loses whole groups rather than slowing the others down.
-
-    While some lane has a delivery timeout, the input byte rate is read
-    every RATE_TICK_S and handed to those lanes as their `rate`, so each
-    holds about what its deadline covers rather than `max_bytes`.
+    loses whole groups rather than slowing the others down. While some
+    lane has a delivery timeout, objects are stamped when written and the
+    timed lanes' marks taken, for their time checks.
     """
 
     def __init__(self, deliveries=(), *,
@@ -1663,17 +1922,13 @@ class FanoutDelivery:
         self.error: Optional[Exception] = None
         # Group of the last object written.
         self._group: Optional[int] = None
-        # Some lane has a delivery timeout: objects are stamped when made
-        # and counted for the input rate.
+        # Some lane has a delivery timeout: objects are stamped when made.
         self._timed = False
-        # Object bytes written since the last rate reading.
-        self._in_bytes = 0
-        # Recent readings with input, (bytes, seconds); the rate they give;
-        # the open reading's start and its timer.
-        self._ticks: deque = deque(maxlen=RATE_TICKS)
-        self.rate = 0.0
-        self._rate_at = 0.0
-        self._rate_timer: Optional[asyncio.TimerHandle] = None
+        # The lanes' marks and time checks; arrival time of the next
+        # object that marks.
+        self.marks = LaneMarks()
+        self.timer = LaneTimer()
+        self._mark_at = 0.0
         # Given to each delivery added after it is set.
         self.head_trace: Optional[HeadTrace] = None
         for delivery in deliveries:
@@ -1686,7 +1941,8 @@ class FanoutDelivery:
         boundary, which is where a mid-stream arrival can start. `gate`
         and `deadline` set the lane's Forward State and delivery timeout
         in seconds; the owner updates them on the lane."""
-        lane = SendLane(delivery, max_bytes=self.max_bytes, name=self.name)
+        lane = SendLane(delivery, max_bytes=self.max_bytes, name=self.name,
+                        marks=self.marks, timer=self.timer)
         lane.gate = gate
         lane.on_sent = self._sent
         lane.on_fatal = self._fail
@@ -1701,48 +1957,23 @@ class FanoutDelivery:
         return lane
 
     def _retime(self) -> None:
-        timed = any(ln.deadline is not None for ln in self.lanes)
-        self._timed = timed
-        if not timed:
-            self._stop_rate()
-            return
-        if self._rate_timer is None:
-            self._in_bytes, self._rate_at = 0, time.monotonic()
-            self._rate_timer = asyncio.get_running_loop().call_later(
-                RATE_TICK_S, self._tick)
-        rate = self.rate
-        if rate:
-            for lane in self.lanes:
-                if lane.deadline is not None and lane.rate != rate:
-                    lane.rate = rate
+        self._timed = any(ln.deadline is not None for ln in self.lanes)
+        for lane in self.lanes:
+            writer, timed = lane.writer, lane.deadline is not None
+            count = getattr(writer, "count_wire", None)
+            if count is not None and timed != (writer.wire_sent is not None):
+                count(timed)
+                if timed:
+                    lane._mark0 = self.marks.n
 
-    def _tick(self) -> None:
-        """Read the input byte rate and hand it to the lanes with a
-        deadline: the mean over recent readings, or the last when higher.
-        A reading with no input keeps the rate, so a paused source's next
-        keyframe is not shed."""
-        now = time.monotonic()
-        n, self._in_bytes = self._in_bytes, 0
-        dt, self._rate_at = now - self._rate_at, now
-        if n and dt > 0:
-            ticks = self._ticks
-            ticks.append((n, dt))
-            rate = max(sum(t[0] for t in ticks) / sum(t[1] for t in ticks),
-                       n / dt)
-            self.rate = rate
-            for lane in self.lanes:
-                if lane.deadline is not None:
-                    lane.rate = rate
-        if self._timed and not all(ln.task.done() for ln in self.lanes):
-            self._rate_timer = asyncio.get_running_loop().call_later(
-                RATE_TICK_S, self._tick)
-        else:
-            self._rate_timer = None
-
-    def _stop_rate(self) -> None:
-        if self._rate_timer is not None:
-            self._rate_timer.cancel()
-            self._rate_timer = None
+    def _mark(self, born: float) -> None:
+        """Take the timed lanes' marks, mark_s of arrivals apart."""
+        marks = self.marks
+        self._mark_at = born + marks.mark_s
+        for lane in self.lanes:
+            if lane.deadline is not None:
+                lane._note_marks()
+        marks.take()
 
     def _fail(self, error: Exception) -> None:
         if self.error is None:
@@ -1820,7 +2051,9 @@ class FanoutDelivery:
             cost = retained_object_bytes(payload, extensions)
         if self._timed:
             born = time.monotonic()
-            self._in_bytes += cost
+            if born >= self._mark_at:
+                self._mark(born)
+            self.marks.newest = born
         else:
             born = None
         item = (group_id, cost, True, born, object_id,
@@ -1851,7 +2084,7 @@ class FanoutDelivery:
 
     def abort(self) -> None:
         """Give up on every lane without waiting, resetting open groups."""
-        self._stop_rate()
+        self.timer.cancel()
         for lane in list(self.lanes):
             lane.stop()
             lane.writer.reset_group()
@@ -1869,4 +2102,4 @@ class FanoutDelivery:
         for lane in lanes:
             if not lane.task.done():
                 lane.stop()
-        self._stop_rate()
+        self.timer.cancel()

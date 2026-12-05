@@ -1,9 +1,10 @@
-"""A publisher's send lanes under a delivery timeout hold about what the
-deadline covers at the track's input rate (§5.2): FanoutDelivery reads
-the input byte rate on a timer and hands it to the lanes with a deadline,
-whose bound becomes rate x deadline. A lane past it sheds whole groups,
-their streams reset with DELIVERY_TIMEOUT, so what the transport holds
-stays within about the deadline. Without a deadline nothing changes."""
+"""A publisher's send lanes under a delivery timeout shed by time behind,
+as the relay's do (§5.2): once the oldest live object a peer has not been
+sent, queued or still in the transport, is older than the deadline, the
+lane sheds whole groups and resets their streams with DELIVERY_TIMEOUT.
+FanoutDelivery keeps the lanes' marks while some lane has a deadline;
+there is no byte bound then, so a large keyframe a peer keeps up with is
+never shed. Without a deadline nothing changes."""
 import asyncio
 import time
 from collections import defaultdict, deque
@@ -14,9 +15,8 @@ import pytest
 from aiomoqt import delivery as delivery_mod
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset, profile_for
-from aiomoqt.delivery import (LANE_MIN_BYTES, OBJECT_RECORD_BYTES,
-                              PUBLISHER_LANE_BYTES, FanoutDelivery, SendLane,
-                              SubgroupDelivery)
+from aiomoqt.delivery import (LANE_MARK_S, PUBLISHER_LANE_BYTES,
+                              FanoutDelivery, SubgroupDelivery)
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import MOQTMessageType, ParamType, StreamResetCode
@@ -35,6 +35,7 @@ class _Session:
     def __init__(self):
         self._next = 3
         self.ring = {}       # sid -> bytes the transport holds
+        self.written = 0     # bytes handed to the transport
         self.resets = {}     # sid -> code
         self._quic = SimpleNamespace(
             tx_data_ring_used=lambda sid: self.ring.get(sid, 0))
@@ -45,6 +46,7 @@ class _Session:
     def _put(self, sid, data):
         if data:
             self.ring[sid] = self.ring.get(sid, 0) + len(data)
+            self.written += len(data)
 
     async def open_uni_stream(self, initial=b"", priority=None,
                               end_stream=False, **_kw):
@@ -80,37 +82,18 @@ def _out(session, deadline, alias=1):
     return out, lane
 
 
-def _reading(out, n):
-    """One rate reading of `n` bytes over a second, by hand."""
-    out._in_bytes, out._rate_at = n, time.monotonic() - 1.0
-    out._tick()
-    out._stop_rate()
-    return out.rate
-
-
-@pytest.mark.parametrize("deadline, rate, bound, code", [
-    (None, 500_000.0, PUBLISHER_LANE_BYTES, None),     # no deadline
-    (0.5, 0.0, PUBLISHER_LANE_BYTES, None),            # rate unknown
-    (0.5, 500_000.0, 250_000, _DT),
-    (0.5, 1_000.0, LANE_MIN_BYTES, _DT),               # a slow track's floor
-    (60.0, 500_000.0, PUBLISHER_LANE_BYTES, None),     # never past max_bytes
-])
-async def test_the_bound_follows_rate_times_the_deadline(deadline, rate,
-                                                         bound, code):
-    out, lane = _out(_Session(), deadline)
-    lane.rate = rate
-    assert (lane.bound, lane.cut_code) == (bound, code)
-    if deadline is not None and rate:
-        lane.deadline = 0.25
-        assert lane.bound == min(PUBLISHER_LANE_BYTES,
-                                 max(LANE_MIN_BYTES, int(rate * 0.25)))
-        lane.deadline = None
-        assert (lane.bound, lane.cut_code) == (PUBLISHER_LANE_BYTES, None)
+async def test_a_deadline_takes_the_byte_bound_off():
+    session = _Session()
+    out, lane = _out(session, 0.5)
+    plain = out.add(SubgroupDelivery(session, 2), joining=False)
+    assert (lane.bound, plain.bound) == (0, PUBLISHER_LANE_BYTES)
+    lane.deadline = None
+    plain.deadline = 0.25
+    assert (lane.bound, plain.bound) == (PUBLISHER_LANE_BYTES, 0)
     out.abort()
 
 
-async def test_no_deadline_measures_and_stamps_nothing(monkeypatch):
-    monkeypatch.setattr(delivery_mod, "RATE_TICK_S", 0.02)
+async def test_no_deadline_marks_stamps_and_counts_nothing():
     session = _Session()
     out, lane = _out(session, None)
     offered = []
@@ -118,105 +101,64 @@ async def test_no_deadline_measures_and_stamps_nothing(monkeypatch):
     lane.offer = lambda item: offered.append(item) or offer(item)
     for oid in range(20):
         await out.write(0, oid, b"x" * 1000, group_start=oid == 0)
-    await asyncio.sleep(0.1)
-    assert out._rate_timer is None and out._in_bytes == 0 and not out.rate
-    assert (lane.rate, lane.bound, lane.cut_code) == (
-        0, PUBLISHER_LANE_BYTES, None)
+        await asyncio.sleep(0.01)
+    await out.close()
     assert len(offered) == 20 and all(it[3] is None for it in offered)
-    await out.close()
-
-
-async def test_the_rate_is_read_on_the_timer_not_per_object(monkeypatch):
-    tick = 0.1
-    monkeypatch.setattr(delivery_mod, "RATE_TICK_S", tick)
-    sets = []
-    rate = SendLane.rate
-    monkeypatch.setattr(SendLane, "rate", property(
-        rate.fget, lambda self, v: (sets.append(v), rate.fset(self, v))))
-    session = _Session()
-    out, lane = _out(session, 0.5)
-    size, n = 2000, 0
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 3.5 * tick:
-        await out.write(n // 10, n % 10, b"x" * size,
-                        group_start=n % 10 == 0)
-        n += 1
-        session.ring.clear()          # the peer keeps up
-        await asyncio.sleep(0.002)
-    elapsed = time.monotonic() - t0
-    await out.close()
-    assert 2 <= len(sets) <= 4 and n > 10 * len(sets), (len(sets), n)
-    want = n * (OBJECT_RECORD_BYTES + size) / elapsed
-    assert want / 2 < lane.rate < want * 2, (lane.rate, want)
-    assert lane.bound == max(LANE_MIN_BYTES, int(lane.rate * 0.5))
+    assert out.marks.n == 0 and out.marks.newest is None
+    assert lane.writer.wire_sent is None
+    assert lane.writer._write_nowait == session.stream_write_nowait
     assert lane.sheds == 0 and not session.resets
 
 
-async def test_the_rate_takes_a_rise_at_once_and_holds_through_a_pause():
-    out, lane = _out(_Session(), 1.0)
-    out._stop_rate()
-    assert _reading(out, 100_000) == pytest.approx(100_000, rel=0.01)
-    assert _reading(out, 100_000) == pytest.approx(100_000, rel=0.01)
-    assert _reading(out, 400_000) == pytest.approx(400_000, rel=0.01)
-    # A fall follows the mean of the last RATE_TICKS (4) readings.
-    assert _reading(out, 100_000) == pytest.approx(175_000, rel=0.01)
-    # A reading with no input keeps the rate.
-    assert _reading(out, 0) == pytest.approx(175_000, rel=0.01)
-    assert lane.rate == out.rate
-    out.abort()
-
-
-async def test_a_lane_with_a_deadline_takes_the_known_rate_at_once():
+async def test_marks_are_taken_per_interval_and_count_the_wire():
     session = _Session()
-    out, first = _out(session, 1.0)
-    _reading(out, 200_000)
-    second = out.add(SubgroupDelivery(session, 2), joining=False,
-                     deadline=0.5)
-    plain = out.add(SubgroupDelivery(session, 3), joining=False)
-    assert first.rate == second.rate == out.rate > 0
-    assert second.bound == int(out.rate * 0.5)
-    assert (plain.rate, plain.bound) == (0, PUBLISHER_LANE_BYTES)
-    plain.deadline = 0.4
-    assert plain.bound == int(out.rate * 0.4)
-    # The timer runs while some lane has a deadline.
-    assert out._rate_timer is not None
-    out.drop(first.writer)
-    out.drop(second.writer)
-    assert out._rate_timer is not None
-    plain.deadline = None
-    assert out._rate_timer is None and not out._timed
-    out.abort()
+    out, lane = _out(session, 1.0)
+    n = 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 0.3:
+        await out.write(n // 10, n % 10, b"x" * 500,
+                        group_start=n % 10 == 0)
+        n += 1
+        await asyncio.sleep(0.002)
+    elapsed = time.monotonic() - t0
+    await out.close()
+    assert n > 50 and 2 <= out.marks.n <= elapsed / LANE_MARK_S + 2, (
+        n, out.marks.n)
+    assert lane.writer.wire_sent == session.written
+    # Off with the deadline: the session's own write, nothing counted.
+    lane.deadline = None
+    assert lane.writer.wire_sent is None
+    assert lane.writer._write_nowait == session.stream_write_nowait
 
 
-async def test_the_transport_holds_about_the_deadline_on_the_timed_track():
+async def test_the_backlog_past_the_deadline_is_reset_on_the_timed_track():
     """Two tracks on one session whose peer reads nothing: the timed one
-    sheds older groups with DELIVERY_TIMEOUT once its streams hold more
-    than rate x deadline; the other holds everything."""
+    sheds older groups with DELIVERY_TIMEOUT once what its streams hold
+    is older than the deadline; the other holds everything."""
+    deadline = 0.2
     session = _Session()
     outs, lanes = {}, {}
-    for alias, (name, deadline) in enumerate(
-            (("timed", 0.5), ("plain", None)), 1):
-        outs[name], lanes[name] = _out(session, deadline, alias)
-    outs["timed"]._stop_rate()
-    lanes["timed"].rate = 200_000.0
+    for alias, (name, d) in enumerate((("timed", deadline),
+                                       ("plain", None)), 1):
+        outs[name], lanes[name] = _out(session, d, alias)
     timed, plain = lanes["timed"], lanes["plain"]
-    assert timed.bound == 100_000
-    size = 4_000
-    for gid in range(10):
-        for oid in range(10):
-            for out in outs.values():
-                await out.write(gid, oid, b"x" * size,
-                                group_start=oid == 0)
-        await _settle()
+    size, n = 2_000, 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 4 * deadline:
+        for out in outs.values():
+            await out.write(n // 5, n % 5, b"x" * size,
+                            group_start=n % 5 == 0)
+        n += 1
+        await asyncio.sleep(0.01)
     await _settle()
     assert timed.sheds >= 1 and timed.floor is not None
     assert session.resets and set(session.resets.values()) == {_DT}
-    held = timed.writer.tx_queued()
-    cost = OBJECT_RECORD_BYTES + size
-    assert held <= timed.bound + delivery_mod.LANE_TX_PROBE * cost, held
-    assert timed.writer.open_group == 9
+    assert timed.cut_code == _DT and timed.expired == 0
+    timed._probe(timed.floor)
+    age = time.monotonic() - timed._oldest
+    assert age < deadline + 0.15, age
     assert plain.sheds == 0 and plain.shed == 0 and plain.expired == 0
-    assert plain.writer.tx_queued() >= 100 * size
+    assert plain.writer.tx_queued() >= n * size
     for out in outs.values():
         out.abort()
 
@@ -346,7 +288,6 @@ class _SlowPath:
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_a_stalled_path_delivers_nothing_older_than_the_deadline(
         draft, use_quic, monkeypatch):
-    monkeypatch.setattr(delivery_mod, "RATE_TICK_S", 0.2)
     port = 16780 + 2 * (draft == 22) + (0 if use_quic else 1)
     server = MOQTServer(host="localhost", port=port, certificate=CERT,
                         private_key=KEY, path="/", use_quic=use_quic,
@@ -425,10 +366,10 @@ async def test_a_stalled_path_delivers_nothing_older_than_the_deadline(
     assert plain.sheds == 0 and plain.expired == 0
     assert plain.bound == PUBLISHER_LANE_BYTES
     assert StreamResetCode.DELIVERY_TIMEOUT not in resets["plain"]
-    # The timed track's lane held about the deadline at its input rate;
-    # nothing it delivers is much older than that.
-    assert timed.bound < PUBLISHER_LANE_BYTES and timed.cut_code == _DT
-    assert timed.sheds >= 1, (timed.bound, timed.rate)
+    # The timed track's lane shed by time behind; nothing it delivers is
+    # much older than its deadline.
+    assert timed.bound == 0 and timed.cut_code == _DT
+    assert timed.sheds >= 1, timed.sheds
     assert got["timed"] and len(got["timed"]) < total
     assert max(ages["timed"]) < _D_MS / 1000 + 0.4, max(ages["timed"])
     assert max(g for g, _ in got["timed"]) == _GROUPS - 1
@@ -438,3 +379,98 @@ async def test_a_stalled_path_delivers_nothing_older_than_the_deadline(
     assert path.resets and set(path.resets) == {_DT}, path.resets
     assert StreamResetCode.DELIVERY_TIMEOUT in resets["timed"], resets
     assert StreamResetCode.CANCELLED not in resets["timed"], resets
+
+
+# -- loopback: a quiet scene, then a large keyframe the peer keeps up with --
+
+_FPS = 30
+_QUIET_S = 2
+_SCENE_S = 1
+_KEYFRAMES = {"scene-a": 256_000, "scene-b": 400_000}
+
+
+class _Scene(PublishedTrack):
+    """A quiet scene (2 KB keyframes, 300-byte frames, 1 s groups), then
+    a scene change: a `keyframe`-byte frame and 30 KB frames."""
+
+    def __init__(self, *args, keyframe=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.keyframe = keyframe
+        self.count = 0
+
+    async def produce(self, out):
+        frames = ([(2000 if i % _FPS == 0 else 300) for i in
+                   range(_QUIET_S * _FPS)]
+                  + [(self.keyframe if i == 0 else 30_000) for i in
+                     range(_SCENE_S * _FPS)])
+        for i, size in enumerate(frames):
+            await out.write(i // _FPS, i % _FPS, bytes(size),
+                            group_start=i % _FPS == 0)
+            self.count += 1
+            await asyncio.sleep(1 / _FPS)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_a_large_keyframe_after_a_quiet_scene_is_not_shed(draft,
+                                                                use_quic):
+    """Far over max(64 KiB, input rate x deadline), the keyframes reach a
+    peer that keeps up, on both tracks of one session."""
+    port = 16784 + 2 * (draft == 22) + (0 if use_quic else 1)
+    server = MOQTServer(host="localhost", port=port, certificate=CERT,
+                        private_key=KEY, path="/", use_quic=use_quic,
+                        supported_drafts=draft)
+    rx = {}
+
+    async def on_publish_namespace(session, msg):
+        rx["session"] = session
+        session.publish_namespace_ok(msg)
+    server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE,
+                            on_publish_namespace)
+    quic_server = await server.serve()
+    got = {name: {} for name in _KEYFRAMES}
+    resets = {name: [] for name in _KEYFRAMES}
+    tracks = {}
+    total = (_QUIET_S + _SCENE_S) * _FPS
+    try:
+        client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
+                            verify_tls=False, supported_drafts=draft)
+        async with client.connect() as session:
+            await session.client_session_init()
+            for name, size in _KEYFRAMES.items():
+                tracks[name] = _Scene(session, _NS, name, keyframe=size)
+                tracks[name].attach()
+            await session.publish_namespace(namespace=_NS,
+                                            wait_response=True)
+            sub = rx["session"]
+            for name in _KEYFRAMES:
+                def on_object(obj, _n, _t, group_id, *_, name=name):
+                    if obj.payload:
+                        got[name][(group_id, obj.object_id)] = len(
+                            obj.payload)
+                ok = await sub.subscribe(
+                    _NS, name, forward=1, on_object=on_object,
+                    parameters={ParamType.DELIVERY_TIMEOUT: _D_MS},
+                    wait_response=True)
+                sub.register_stream_end_handler(
+                    ok.track_alias,
+                    lambda g, _s, clean=True, code=0, name=name:
+                        clean or resets[name].append(code))
+            for _ in range(300):
+                if all(len(g) >= total for g in got.values()):
+                    break
+                await asyncio.sleep(0.02)
+            lanes = {name: tracks[name]._out.lanes[0] for name in _KEYFRAMES}
+    finally:
+        quic_server.close()
+
+    for name, size in _KEYFRAMES.items():
+        lane = lanes[name]
+        assert lane.deadline == _D_MS / 1000 and lane.bound == 0
+        assert tracks[name].count == total
+        assert len(got[name]) == total, (name, len(got[name]))
+        assert got[name][(_QUIET_S, 0)] == size
+        assert (lane.sheds, lane.shed, lane.expired) == (0, 0, 0), name
+        assert not resets[name], (name, resets[name])

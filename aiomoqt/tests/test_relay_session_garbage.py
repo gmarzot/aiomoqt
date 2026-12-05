@@ -95,7 +95,7 @@ async def test_closed_sessions_leave_no_cyclic_garbage(use_quic):
                 # The relay tears the sessions down and their lanes finish.
                 await asyncio.sleep(0.5)
                 # Stopped lanes' time checks would lapse at their deadline.
-                relay._lane_due.clear()
+                relay._lane_timer.cancel()
                 gc.set_debug(gc.DEBUG_SAVEALL)
                 gc.collect()
                 left = [o for o in _relay_side(gc.garbage)
@@ -183,7 +183,7 @@ async def test_ended_tracks_leave_no_cyclic_garbage(churn, use_quic,
             try:
                 await churn(port, use_quic, stack, viewers)
                 await asyncio.sleep(0.3)
-                relay._lane_due.clear()
+                relay._lane_timer.cancel()
                 # The viewers are still up: nothing of the ended tracks
                 # may stay reachable or wait for a GC pass.
                 held = [o for o in gc.get_objects()

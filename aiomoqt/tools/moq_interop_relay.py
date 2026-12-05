@@ -11,12 +11,12 @@ Limits:
   * Authorization only with --auth-key: SETUP and each request are
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet or while the lanes
-    together hold more than --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
-    streams reset.
+    subscriber. With a deadline (below) it sheds whole groups once the
+    oldest live object its subscriber has not been sent, queued or still
+    in the transport, is past it; without one, or while the lanes
+    together hold more than --cache-bytes, past LANE_BYTES of queued live
+    objects and what its streams still hold in the transport. Shed
+    groups' streams are reset.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -141,12 +141,10 @@ import datetime
 import faulthandler
 import gc
 from functools import lru_cache, partial
-import heapq
 import itertools
 import json
 import logging
 import marshal
-import math
 from operator import itemgetter
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
@@ -171,7 +169,8 @@ from aiomoqt.types import (
     SubscribeDoneCode,
     parse_draft_spec, to_stream_priority,
 )
-from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
+from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, LaneMarks,
+                              LaneTimer, SendLane,
                               SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
 from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
@@ -360,10 +359,6 @@ _hold_until = None
 # with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
 _lag_limit = LAG_LIMIT_S
-# A track marks each session's bytes written once per LANE_MARK_S of its
-# arrivals, wider apart when LANE_MARKS have to span a longer deadline.
-LANE_MARK_S = 0.05
-LANE_MARKS = 100
 # --trace-subscribers: count what each subscription is sent.
 _trace_subscribers = False
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
@@ -732,10 +727,8 @@ def _check_lanes() -> None:
         lane.check(now, LANE_STALL_S)
 
 
-def _due_lane(lane, at) -> None:
-    """Run `lane`'s time check at `at`, in place of any earlier one set."""
-    lane._time_due = at
-    heapq.heappush(_lane_due, (at, next(_lane_seq), lane))
+def _wake_watch(at) -> None:
+    """A lane time check set for `at`: wake _watch_lanes() if sooner."""
     wake = _lane_wake
     if wake is not None and at < wake[0] and not wake[1].done():
         wake[1].set_result(None)
@@ -743,18 +736,7 @@ def _due_lane(lane, at) -> None:
 
 def _time_lanes(now) -> None:
     """Run the lane time checks due by `now`."""
-    due = _lane_due
-    while due and due[0][0] <= now:
-        at, _n, lane = heapq.heappop(due)
-        if at != lane._time_due or lane not in _lanes:
-            continue
-        try:
-            nxt = lane.check_time(now)
-        except Exception:
-            logger.debug("relay: lane time check failed", exc_info=True)
-            nxt = now + LANE_STALL_S
-        if nxt is not None:
-            _due_lane(lane, nxt)
+    _lane_timer.run(now)
 
 
 def _wake_lanes(fut) -> None:
@@ -771,7 +753,8 @@ async def _watch_lanes() -> None:
     stall_at = time.monotonic() + every
     while True:
         now = time.monotonic()
-        at = min(_lane_due[0][0], stall_at) if _lane_due else stall_at
+        nxt = _lane_timer.next_at()
+        at = stall_at if nxt is None else min(nxt, stall_at)
         if at > now:
             fut = loop.create_future()
             _lane_wake = (at, fut)
@@ -1652,10 +1635,8 @@ def _free_some() -> None:
 
 # Send lanes still running, including those draining past their track.
 _lanes: set = set()
-# (time, n, lane): lane time checks, soonest first; stale once the lane's
-# _time_due differs.
-_lane_due: list = []
-_lane_seq = itertools.count()
+# The lanes' time checks, run by _watch_lanes().
+_lane_timer = LaneTimer(wake=_wake_watch)
 # (time, future) the lane timer sleeps to, None while it runs.
 _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
@@ -1939,12 +1920,9 @@ def _in_step(lane, gid, tail=False) -> bool:
 
 class _RelayLane(SendLane):
     """One subscriber's SendLane, registered for the lane checks and the
-    status page. It sheds once the oldest live object its subscriber has
-    not been sent is more than `deadline` old, counting what the
-    transport still holds of the track's streams: check_time(), run when
-    that object reaches the deadline, marks it late, the next object
-    offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. A failed write drops the
+    status page, on its track's marks. With a deadline it sheds by time
+    behind (SendLane); by bytes, past LANE_BYTES, only without one or
+    while the lanes are over budget. A failed write drops the
     subscriber."""
 
     log = logger
@@ -1954,17 +1932,9 @@ class _RelayLane(SendLane):
         writer = (_TracedRelayDelivery if _trace_subscribers
                   else _RelayDelivery)(track, d)
         self._sid = id(d.session)
-        # The track's marks from this one on are the lane's own.
-        self._mark0 = track._marks_n
-        # Arrival time of the oldest live object held, as last read.
-        self._oldest = None
-        # When check_time() is due, None for never.
-        self._time_due = None
-        # The last shed's cause: byte cap, else seconds behind; bytes held.
-        self._capped = False
-        self._behind = 0.0
-        self._held = 0
-        super().__init__(writer, max_bytes=LANE_BYTES)
+        super().__init__(writer, max_bytes=LANE_BYTES,
+                         marks=track.lane_marks, timer=_lane_timer,
+                         key=self._sid)
         writer.lane = self
         self.track = track
         # None once the lane has stopped (_ended).
@@ -1983,115 +1953,33 @@ class _RelayLane(SendLane):
                 and track._fanout_members):
             track._fanout_leave_lane(self)
 
-    @SendLane.deadline.setter
-    def deadline(self, value) -> None:
-        SendLane.deadline.fset(self, value)
-        if self._deadline is not None:
-            track = self.track
-            track._mark_s = max(track._mark_s, self._deadline / LANE_MARKS)
-        # The crossing may come sooner.
-        _due_lane(self, time.monotonic())
+    def _tx_oldest(self):
+        """The track keeps each session's bytes written and newest arrival
+        per write; a fanout member's bytes are its variant's."""
+        track, sid = self.track, self._sid
+        hist = _fanout and track._fanout_hist.get(sid)
+        if hist:
+            return track._fanout_oldest(sid, hist, self.tx_bytes,
+                                        self._mark_lo())
+        return track.lane_marks.oldest(sid, self.tx_bytes, self._mark_lo())
 
-    def _probe(self, floor) -> None:
-        super()._probe(floor)
-        if self._deadline is not None:
-            self._oldest = self._oldest_born()
-
-    def _oldest_born(self):
-        """Arrival time of the oldest live object not yet sent. The
-        transport sends a session's streams of the track oldest first, so
-        its oldest unsent byte is `tx_bytes` before the end of what was
-        written; the first of the track's marks past it gives its time, at
-        most one mark late. Else the oldest queued, None for none."""
-        if self.tx_bytes:
-            track, sid = self.track, self._sid
-            marks = track._marks
-            # Older marks may hold another session's count under a reused id.
-            lo = max(0, self._mark0 - track._marks_n + len(marks))
-            hist = _fanout and track._fanout_hist.get(sid)
-            if hist:
-                born = track._fanout_oldest(sid, hist, self.tx_bytes, lo)
-            else:
-                unsent = track._tx_written.get(sid, 0) - self.tx_bytes
-                i = bisect_right(marks, unsent, lo,
-                                 key=lambda m: m[0].get(sid, 0))
-                born = (marks[i][1] if i < len(marks)
-                        else track._tx_born).get(sid)
-            if born is not None:
-                return born
-        for it in self.items:
-            if it[0].__class__ is not str and it[3] is not None and it[2]:
-                return it[3]
-        return None
-
-    def _late(self, item) -> bool:
-        """The oldest live object held is past the deadline at `item`'s
-        arrival."""
-        oldest, born = self._oldest, item[3]
-        return (oldest is not None and born is not None
-                and born - oldest > self._deadline)
-
-    def check_time(self, now) -> float | None:
-        """Mark the lane late if the oldest live object it holds arrived
-        more than `deadline` before `now`. When to check next: when that
-        object reaches the deadline, else a deadline from now; None
-        without a deadline."""
-        deadline = self._deadline
-        if deadline is None or self.stopped:
-            self.late = False
-            return None
-        self._probe(self.floor)
-        oldest = self._oldest
-        if oldest is None:
-            return now + deadline
-        at = oldest + deadline
-        if now > at:
-            # The next object offered reschedules. A fanout member leaves
-            # now, so that object reaches its lane.
-            self.late = True
-            if _fanout and self.track._fanout_members:
-                self.track._fanout_leave_lane(self)
-            return now + deadline
-        return at if at > now else math.nextafter(now, math.inf)
-
-    def _over(self, item) -> bool:
-        held = self.bytes + self.tx_bytes
-        if self.bound and held > self.bound:
-            self._capped, self._held = True, held
-            self.cut_code = StreamResetCode.CANCELLED
-            return True
-        if not self.late or self._deadline is None or item[3] is None:
-            return False
-        self._probe(self.floor)
-        self.late = False
-        if not self._late(item):
-            oldest = self._oldest
-            _due_lane(self, (item[3] if oldest is None else oldest)
-                      + self._deadline)
-            return False
-        # Once shed, what is held is newer.
-        _due_lane(self, item[3])
-        self._capped, self._held = False, self.bytes + self.tx_bytes
-        self._behind = item[3] - self._oldest
-        # Past the deadline the expiry path enforces (§8).
-        self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
-        return True
+    def _went_late(self) -> None:
+        # A fanout member leaves now, so the next object reaches its lane.
+        if _fanout and self.track._fanout_members:
+            self.track._fanout_leave_lane(self)
 
     def _keeps(self, item) -> bool:
         if self._catalog:
             return True
-        if self.bound and self.bytes + self.tx_bytes > self.bound:
-            return False
-        return self._deadline is None or not self._late(item)
+        return super()._keeps(item)
 
     def _shed_reason(self) -> str:
         if self._capped:
             why = (" (send lanes over --cache-bytes)" if _lanes_over_budget
                    else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
-                    f"held")
-        return (f"{self._behind:.2f} s behind (deadline "
-                f"{self._deadline:.1f} s), {self._held} bytes held")
+            return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} "
+                    f"bytes held")
+        return super()._shed_reason()
 
     def _ended(self, task) -> None:
         super()._ended(task)
@@ -2103,7 +1991,6 @@ class _RelayLane(SendLane):
 
     def _exit(self) -> None:
         _lanes.discard(self)
-        self._time_due = None
         if _fanout and self.track._fanout_members:
             self.track._fanout_leave_lane(self)
         # stop() and the task's exit both land here: transfer once.
@@ -2349,8 +2236,6 @@ class _RelayedTrack:
         self._lanes: set = set()
         # Arrival time of the next object that marks.
         self._mark_at = 0.0
-        # Seconds of arrivals between marks.
-        self._mark_s = LANE_MARK_S
         self.queue = asyncio.Queue()
         # (group, subgroup) -> stream ends queued for the forward loop.
         self._ends_due: dict = {}
@@ -2368,14 +2253,13 @@ class _RelayedTrack:
         # id(session) -> SubgroupTimer, for subscribers with a
         # SUBGROUP_DELIVERY_TIMEOUT.
         self._subgroup_timers: dict = {}
-        # id(session) -> bytes written to its streams of the track.
-        self._tx_written: dict = {}
-        # id(session) -> arrival time of the newest object among them.
-        self._tx_born: dict = {}
-        # Copies of (_tx_written, _tx_born), oldest first; _marks[0] is
-        # mark number _marks_n - len(_marks).
-        self._marks: list = []
-        self._marks_n = 0
+        # The lanes' marks: id(session) -> bytes written to its streams of
+        # the track (_tx_written), and arrival time of the newest object
+        # among them (_tx_born), both kept per write; copies in _marks.
+        self.lane_marks = LaneMarks()
+        self._tx_written = self.lane_marks.written
+        self._tx_born = self.lane_marks.born
+        self._marks = self.lane_marks.marks
         # id(session) -> subgroup streams opened (PUBLISH_DONE count)
         self._sent_streams = {}
         # (group, subgroup) -> its _SubgroupFanout; -> candidates taken at
@@ -3603,25 +3487,19 @@ class _RelayedTrack:
 
     def mark_lanes(self, born) -> None:
         """Mark each session's bytes written and the newest arrival among
-        them, _mark_s of arrivals apart."""
-        self._mark_at = born + self._mark_s
+        them, the marks' mark_s of arrivals apart."""
+        self._mark_at = born + self.lane_marks.mark_s
         if not self._lanes:
             return
-        marks = self._marks
         if _fanout:
             # Fanout members' bytes are their variant's, copied here.
             snap = None
             if self._fanouts:
                 snap = {v: (v.bytes, v.born) for fo in self._fanouts.values()
                         for v in fo.variants.values() if v.n}
-            marks.append((self._tx_written.copy(), self._tx_born.copy(),
-                          snap))
+            self.lane_marks.take(snap)
         else:
-            marks.append((self._tx_written.copy(), self._tx_born.copy()))
-        self._marks_n += 1
-        # LANE_MARKS span the longest deadline.
-        if len(marks) > LANE_MARKS + 2:
-            del marks[0]
+            self.lane_marks.take()
 
     # Fanout: the subgroup streams of subscribers in step are written by one
     # aiopquic fanout() per variant per shard; the rest take their lanes.
@@ -3716,7 +3594,7 @@ class _RelayedTrack:
         """`d`, added to a DestSet of variant `v`, as a member."""
         transport, pair, index = added
         m = _FanoutMember(d, lane, skey, header, fo, v, transport, index,
-                          v.bytes, self._marks_n)
+                          v.bytes, self.lane_marks.n)
         pair[1][index] = m
         v.n += 1
         self._fanout_members[skey] = m
@@ -3725,7 +3603,7 @@ class _RelayedTrack:
         if hist is None:
             hist = self._fanout_hist[skey[0]] = []
         else:
-            n0 = self._marks_n - len(self._marks)
+            n0 = self.lane_marks.n - len(self._marks)
             hist[:] = [h for h in hist if h.leave_n is None or h.leave_n > n0]
         hist.append(m)
 
@@ -3877,7 +3755,7 @@ class _RelayedTrack:
         v.n -= 1
         if self._fanout_members.get(m.skey) is m:
             del self._fanout_members[m.skey]
-        m.leave_n = self._marks_n
+        m.leave_n = self.lane_marks.n
         if last is not None:
             m.header.advance(last)
         m.fanout.outsiders[id(m.d)] = m.d
@@ -3950,11 +3828,11 @@ class _RelayedTrack:
                     self._fanout_leave(m, None, 0)
 
     def _fanout_oldest(self, sid, hist, tx_bytes, lo):
-        """_RelayLane._oldest_born() for a session with fanout members:
+        """_RelayLane._tx_oldest() for a session with fanout members:
         while a member, a stream's bytes are its variant's, which each
         mark took a copy of."""
         marks = self._marks
-        n0 = self._marks_n - len(marks)
+        n0 = self.lane_marks.n - len(marks)
         hist[:] = [m for m in hist if m.leave_n is None or m.leave_n > n0]
         written = self._tx_written.get(sid, 0)
         for m in hist:
