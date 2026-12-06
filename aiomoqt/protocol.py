@@ -5646,6 +5646,7 @@ class _MOQTSessionMixin:
         if alias is not None:
             self._establish_alias(alias, self._msg_track(request_msg),
                                   request_msg.request_id)
+            self._bind_track_alias(alias, request_msg.request_id)
         if self._profile.publish_ok_expires_only:
             message = PublishOk(request_id=request_msg.request_id,
                                 parameters=dict(parameters or {}))
@@ -6928,8 +6929,7 @@ class _MOQTSessionMixin:
         # The publisher's alias assignment is authoritative — SUBSCRIBE
         # carries no Track Alias; the registry is keyed from the reply.
         if msg.track_alias is not None:
-            self._track_aliases[msg.track_alias] = msg.request_id
-            self._resolve_unbound_alias(msg.track_alias)
+            self._bind_track_alias(msg.track_alias, msg.request_id)
             self._latch_track_priority(msg.track_alias,
                                        msg.track_extensions)
         self._resolve_request(msg.request_id, msg)
@@ -6987,6 +6987,12 @@ class _MOQTSessionMixin:
         # Terminal for that subscription only: the session stays up.
         # Owners learn of it through register_publish_done_handler().
         self._subscriptions.pop(msg.request_id, None)
+
+    def _bind_track_alias(self, alias: int, request_id: int) -> None:
+        """Key received track `alias` to the subscription SUBSCRIBE_OK or
+        PUBLISH_OK established; the grace release looks it up here."""
+        self._track_aliases[alias] = request_id
+        self._resolve_unbound_alias(alias)
 
     def _release_track_later(self, request_id: int) -> Optional[int]:
         """Schedule the release of the request's receive track after
