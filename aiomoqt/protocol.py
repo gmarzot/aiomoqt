@@ -1293,6 +1293,14 @@ class _MOQTSessionMixin:
                 SessionCloseCode.DUPLICATE_TRACK_ALIAS,
                 f"Track Alias {alias} already in use by request {held[1]}")
 
+    def _reissued_alias(self, alias: int, request_id: int) -> None:
+        """A finished subscription's alias, reissued within its grace: the
+        old track's end bounds do not apply to the new one."""
+        prev = self._track_aliases.get(alias)
+        if (prev is not None and prev != request_id
+                and alias not in (self._established_aliases or ())):
+            self._forget_track_bounds(alias)
+
     # Aliases of PUBLISHes received, answered or not: data may precede
     # PUBLISH_OK. Bounded; the oldest are forgotten.
     _offered_aliases: Optional["OrderedDict[int, None]"] = None
@@ -1334,11 +1342,13 @@ class _MOQTSessionMixin:
                 msg.request_id, ()) if isinstance(m, Subscribe)), None)
             track = None if sent is None else self._msg_track(sent)
             self._check_alias(msg.track_alias, track, msg.request_id)
+            self._reissued_alias(msg.track_alias, msg.request_id)
             self._establish_alias(msg.track_alias, track, msg.request_id)
         elif (isinstance(msg, Publish)
               and getattr(msg, 'track_alias', None) is not None):
             self._check_alias(msg.track_alias, self._msg_track(msg),
                               msg.request_id)
+            self._reissued_alias(msg.track_alias, msg.request_id)
             self._offer_alias(msg.track_alias)
         if isinstance(msg, SubscribeOk):
             hook = self._pending_reply_hooks.pop(msg.request_id, None)
@@ -6990,10 +7000,7 @@ class _MOQTSessionMixin:
 
     def _bind_track_alias(self, alias: int, request_id: int) -> None:
         """Key received track `alias` to the subscription SUBSCRIBE_OK or
-        PUBLISH_OK established; the grace release looks it up here. A
-        reused alias drops the previous track's end bounds."""
-        if self._track_aliases.get(alias, request_id) != request_id:
-            self._forget_track_bounds(alias)
+        PUBLISH_OK established; the grace release looks it up here."""
         self._track_aliases[alias] = request_id
         self._resolve_unbound_alias(alias)
 

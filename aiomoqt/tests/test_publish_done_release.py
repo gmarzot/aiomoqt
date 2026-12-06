@@ -9,6 +9,7 @@ from collections import defaultdict
 
 import pytest
 
+from aiomoqt.agent.mcp.pairs import accept_publish
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import StreamMapping
 from aiomoqt.server import MOQTServer
@@ -216,12 +217,23 @@ async def test_subscribe_started_subscriptions_are_released(draft, use_quic):
 
 
 @_CASES
-async def test_reused_alias_survives_the_old_release(draft, use_quic):
+@pytest.mark.parametrize("prewrite", [False, True],
+                         ids=["publish_ok", "accept_publish"])
+async def test_reused_alias_survives_the_old_release(draft, use_quic,
+                                                     prewrite):
     # The publisher reissues a finished subscription's alias within the
-    # grace: the old release must leave the new subscription alone.
-    async with _peers(3, draft, use_quic) as (tx, rx):
+    # grace: the old release must leave the new subscription alone, and
+    # the old End of Track must not bound the new track. accept_publish()
+    # keys the alias itself before publish_ok().
+    async with _peers(3 + prewrite, draft, use_quic) as (tx, rx):
         rx.PUBLISH_DONE_GRACE_S = 0.5
         recv = _Receiver(rx)
+        if prewrite:
+            def accept(msg):
+                rid = msg.request_id
+                accept_publish(rx, msg, recv.on_object(rid),
+                               on_done=recv.on_done(rid))
+            recv.accept = accept
         await _Short(tx, "churn/reuse", "old").publish()
         old = await rx.await_publish(timeout=5.0)
         recv.accept(old)
