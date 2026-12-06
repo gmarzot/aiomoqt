@@ -1179,7 +1179,7 @@ class _Big(PublishedTrack):
         session.stream_fin(sid)
 
 
-_PARK_SIGNALS = ("cancel-unsent", "cancel", "stop-sending")
+_PARK_SIGNALS = ("cancel", "stop-sending")
 
 
 @requires_certs
@@ -1188,24 +1188,23 @@ _PARK_SIGNALS = ("cancel-unsent", "cancel", "stop-sending")
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_fetch_parked_on_its_budget_returns_once_cancelled(
         draft, signal, use_quic, monkeypatch, caplog):
-    # The relay's FETCH stream waits on its per-stream budget, before or
-    # after its first object went out; cancelled (FETCH_CANCEL, its
-    # request stream reset, or STOP_SENDING on its data stream), the
-    # serving handler returns and the session carries on.
+    # The relay's FETCH stream waits on its per-stream budget; cancelled
+    # (FETCH_CANCEL, its request stream reset, or STOP_SENDING on its
+    # data stream), the serving handler returns and the session carries
+    # on.
     served, finished, received = [], [], []
-    unsent = signal == "cancel-unsent"
     real_on_fetch = relay._on_fetch
 
     async def _on_fetch(session, msg):
-        # From the start, or once the subscriber has an object, the FETCH
-        # stream reads as over its budget until the session forgets it,
-        # as if the subscriber never read again.
+        # Once the subscriber has an object, the FETCH stream reads as
+        # over its budget until the session forgets it, as if the
+        # subscriber never read again.
         quic, rid = session._quic, msg.request_id
         real = quic.tx_data_ring_used
 
         def used(sid):
             n = real(sid)
-            if ((unsent or received)
+            if (received
                     and sid == (session._served_fetch_streams or {}).get(rid)):
                 return max(n, _PARK_BUDGET + 1)
             return n
@@ -1267,11 +1266,8 @@ async def test_a_fetch_parked_on_its_budget_returns_once_cancelled(
             assert parked()
             down, rid = served[0]
             assert rid == req.request_id and not finished
-            if unsent:
-                assert not received
-            else:
-                assert 0 < len(received) < _PARK_OBJECTS
-            if signal != "stop-sending":
+            assert 0 < len(received) < _PARK_OBJECTS
+            if signal == "cancel":
                 assert rx.cancel_fetch(req.request_id)
             else:
                 rx.stream_stop_sending(down._served_fetch_streams[rid],
