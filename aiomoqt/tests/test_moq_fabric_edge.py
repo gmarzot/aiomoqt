@@ -122,6 +122,7 @@ class _Proto:
         self.dialer = True
         self.terminated = asyncio.Event()
         self.dial_key = None
+        self.accepted_host = None
         self.tx_streams = self.tx_bytes = self.tx_datagrams = 0
 
     def write_control(self, data):

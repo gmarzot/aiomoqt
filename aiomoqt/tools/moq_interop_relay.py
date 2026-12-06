@@ -9329,11 +9329,19 @@ def _fabric_peer_op(fabric, query: str) -> tuple:
         return "400 Bad Request", {
             "error": "op=add|remove|metric|restart&host=H&port=P"
                      "[&metric=M]"}
+    if "/" in host:
+        return "400 Bad Request", {
+            "error": f"host {host!r}: a name or address, not a URL"}
     node = fabric.node
     try:
         if op == "add":
-            node.add_peer(host, port, metric)
-            peer_log.info(f"fabric: peer {_addr_text(host, port)} added")
+            if not node.add_peer(host, port, metric):
+                return "409 Conflict", {
+                    "error": f"duplicate peer {_addr_text(host, port)}"}
+            peer_log.info(f"fabric: peer {_addr_text(host, port)} added"
+                          + ("" if (host, port) in node.peers else
+                             "; accepted from that host, dialed once that "
+                             "session closes"))
         elif op == "remove":
             if not node.remove_peer(host, port):
                 return "404 Not Found", {"error": "no such peer"}

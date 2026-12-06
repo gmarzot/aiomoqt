@@ -3,20 +3,25 @@ around the fabric's state: a SUBSCRIBE before the track's announcement
 (PUBLISH and namespace) held, then served or refused DOES_NOT_EXIST;
 a track the fabric announces offered to SUBSCRIBE_TRACKS subscribers,
 before and after they subscribe; an empty-named track and another,
-each way across the fabric. Two tracks on one session, raw QUIC and
-WebTransport."""
+each way across the fabric; POST /moq-fabric/peer?op=add refusing a URL
+host and a peer already dialed, and remembering one accepted from its
+host until that session closes. Two tracks on one session, raw QUIC
+and WebTransport."""
 import asyncio
+import os
+import tempfile
 
 import pytest
 
+from aiomoqt.moq_fabric import FabricNode
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.types import MOQTRequestError, RequestErrorCode
 
-from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests.test_relay_moq_fabric import (  # noqa: F401
-    NAMES, NS, NS_T, _Feeder, _Sink, _Viewer, _complete, _no_dups, _pub_node,
-    _relay, _relay_knobs, _until)
+    NAMES, NS, NS_T, _Feeder, _Sink, _Viewer, _complete, _http, _no_dups,
+    _pub_node, _relay, _relay_knobs, _until)
 from aiomoqt.tests._relay_wait import until_published
 
 pytestmark = requires_certs
@@ -192,3 +197,56 @@ async def test_an_empty_named_local_track_reaches_a_fabric_subscriber(
             for n in _EMPTY:
                 _no_dups(sinks[n].got)
                 assert fabric.egress[(NS_T, n.encode())].hops
+
+
+# -- POST /moq-fabric/peer?op=add ----------------------------------------
+
+@pytest.fixture
+def short_dir():
+    # macOS caps AF_UNIX paths near 104 bytes; pytest's tmp_path is longer.
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        yield d
+
+
+@pytest.mark.asyncio
+async def test_peer_add_refuses_urls_and_duplicates_and_remembers_accepted(
+        short_dir):
+    sock = os.path.join(short_dir, "relay.sock")
+    server = await asyncio.start_unix_server(relay._on_control, path=sock)
+    port, fport, bport = _PORT + 14, _FABRIC_PORT + 14, _FABRIC_PORT + 15
+    key = ("127.0.0.1", bport)
+    q = f"host=127.0.0.1&port={bport}"
+
+    async def add(query):
+        return await _http(sock, "POST", "/moq-fabric/peer?op=add&" + query)
+
+    def b_row():
+        return next((r for r in fabric.node.peer_table()
+                     if r["port"] == bport), None)
+
+    b = FabricNode(label="b", bind="127.0.0.1", port=bport, cert=CERT,
+                   key=KEY)
+    try:
+        async with b, _relay(port, fabric_port=fport) as (fabric, _c):
+            async with _pub_node(fport) as pub:
+                await _until(lambda: pub.connected()
+                             and fabric.node.connected())
+                for url in ("moqt://127.0.0.1", "https://127.0.0.1/"):
+                    assert (await add(f"host={url}&port={bport}"))[0] == 400
+                # Accepted from that host: remembered, not dialed.
+                assert (await add(q + "&metric=170"))[0] == 200
+                await asyncio.sleep(0.5)
+                assert not b.connected() and key not in fabric.node.peers
+                (row,) = fabric.node.peer_table()
+                assert row["origin"] == "accepted" and row["metric"] == 170
+            # Its accepted session closed: the peer is dialed.
+            await _until(lambda: len(b.connected()) == 1)
+            await _until(lambda: b_row() and b_row()["status"] == "connected")
+            assert b_row()["origin"] == "dialed" and b_row()["metric"] == 170
+            # Already dialed: refused, nothing changes.
+            status, body = await add(q + "&metric=300")
+            assert status == 409 and "duplicate peer" in body["error"]
+            assert fabric.node.peers.count(key) == 1
+            assert b_row()["metric"] == 170
+    finally:
+        server.close()
