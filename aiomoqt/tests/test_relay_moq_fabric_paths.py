@@ -2,11 +2,13 @@
 the relay's subscribers watch a track loses no more than what was in
 flight on the closed session; an on-path node stopping likewise. Viewers
 wait while the source is unreachable and resume when a path returns; a
-source back without its announce ends that track. Two tracks on one
+source back without its announce ends that track. --peer-idle-timeout
+notices a killed peer, and a killed relay, within it. Two tracks on one
 session, over raw QUIC and WebTransport; every case counts objects and
 duplicates."""
 import asyncio
 import contextlib
+import time
 
 import pytest
 
@@ -328,3 +330,42 @@ async def test_a_source_back_without_its_announce_ends_the_track(
                 await feeder.stop()
     finally:
         await pub.stop()
+
+
+# -- --peer-idle-timeout ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_peer_idle_timeout_notices_a_killed_peer_on_both_ends(
+        tmp_path):
+    """The relay's 1.5 s idle timeout, against peers on the 20 s default:
+    a killed peer is noticed by the relay, and a killed relay by its
+    peer, within it."""
+    fport = free_udp_port()
+    rlog, plog = tmp_path / "relay.log", tmp_path / "probe.log"
+    proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port",
+                 free_udp_port(), "--quic", "--cert", CERT, "--key", KEY,
+                 "--peer-port", fport, "--peer-idle-timeout", 1.5, log=rlog)
+    probe = None
+    near = FabricNode(label="near", peers=[("127.0.0.1", fport)],
+                      redial_interval=60)
+    try:
+        await asyncio.to_thread(wait_for, rlog, "Listening on", proc)
+        probe = spawn("moq_fabric_probe", "--peer", f"127.0.0.1:{fport}",
+                      "-p", 0, "--log-level", "info", log=plog)
+        async with near:
+            await _until(lambda: rlog.read_text().count("fabric: connected")
+                         == 2)
+            await _until(lambda: near.connected())
+            probe.kill()
+            t0 = time.monotonic()
+            await _until(lambda: "fabric: closed" in rlog.read_text())
+            assert time.monotonic() - t0 < 4.0
+            (session,) = near.connected()
+            proc.kill()
+            t0 = time.monotonic()
+            await _until(lambda: session.state == "closed")
+            assert time.monotonic() - t0 < 4.0
+    finally:
+        for p in (probe, proc):
+            if p is not None:
+                await asyncio.to_thread(stop, p)

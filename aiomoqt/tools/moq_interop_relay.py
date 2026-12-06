@@ -205,6 +205,8 @@ from aiomoqt.tools import relay_status
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              HopRetiring, node_id_format, parse_identity)
 from aiomoqt.moq_fabric.inner import draft_encoding
+from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
+from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -6965,6 +6967,13 @@ def parse_args(argv=None):
                              "--cert and --key; 0 = do not listen. The "
                              "fabric is on with --peer or --peer-port. "
                              f"Default with the fabric on: {MOQ_FABRIC_PORT}")
+    parser.add_argument("--peer-idle-timeout", type=float, default=None,
+                        metavar="SEC",
+                        help="QUIC idle timeout of the moq-fabric sessions, "
+                             "seconds; a session uses the lower of both "
+                             "ends', so a peer's loss is noticed within it. "
+                             "Keep-alive: the lower of 1 s and a third of it. "
+                             f"Default: {FABRIC_IDLE_S:g}")
     add_auth(parser)
     add_logging(parser)
     add_help(parser)
@@ -9311,6 +9320,14 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
     return fabric
 
 
+def _peer_idle_kw(idle) -> dict:
+    """FabricNode idle_timeout and keepalive for --peer-idle-timeout."""
+    if idle is None:
+        return {}
+    return {"idle_timeout": idle,
+            "keepalive": min(FABRIC_KEEPALIVE_S, idle / 3)}
+
+
 async def _stop_fabric() -> None:
     """Withdraw from the fabric and close its sessions."""
     global _fabric
@@ -9647,6 +9664,8 @@ async def main():
         sys.exit(2)
     if args.peer_port is not None and not 0 <= args.peer_port < 65536:
         sys.exit("error: --peer-port must be 0 to 65535")
+    if args.peer_idle_timeout is not None and args.peer_idle_timeout <= 0:
+        sys.exit("error: --peer-idle-timeout must be above 0")
     if args.node_metric < 0:
         sys.exit("error: --node-metric must be 0 or above")
     try:
@@ -9690,7 +9709,8 @@ async def main():
             peers=args.peer or (),
             port=MOQ_FABRIC_PORT if args.peer_port is None else args.peer_port,
             bind=args.bind, cert=cert, key=key, node_id=fabric_id,
-            label=fabric_label, metric=args.node_metric)
+            label=fabric_label, metric=args.node_metric,
+            **_peer_idle_kw(args.peer_idle_timeout))
 
     # Dial origins after the listeners are up: an origin may itself be
     # waiting on us, and a failed dial retries rather than aborting.
