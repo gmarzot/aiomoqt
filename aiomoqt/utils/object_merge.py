@@ -126,6 +126,9 @@ class ObjectMerge:
         self._joining: Dict[Any, Optional[int]] = {}
         # The feed seen before the first add().
         self._sole: Any = _UNSEEN
+        # Feed sending below the floor -> (its arrivals; other feed ->
+        # [objects seen from it, seconds silent while that feed sent]).
+        self._quiet: Dict[Any, Tuple[ArrivalClock, Dict[Any, list]]] = {}
 
     def add(self, feed) -> None:
         """`feed` joins; the feeds already seen carry the track."""
@@ -158,11 +161,47 @@ class ObjectMerge:
         return all(f in self._joining for f in self.feeds)
 
     def restarted(self, feed, gid: int) -> bool:
-        """`feed`, the only feed left, sent group `gid` below any the
-        caller holds: its publisher started the track again, so it is no
-        copy."""
-        return (self.multi and gid < self.base and len(self.feeds) == 1
+        """`feed`, the only feed left, sent group `gid` below the floor,
+        where a copy could not be told apart: its publisher started the
+        track again, so it is no copy."""
+        return (self.multi and gid < self.floor and len(self.feeds) == 1
                 and feed in self.feeds)
+
+    def silent_others(self, feed, head: bool, now: float) -> Optional[list]:
+        """`feed` sent an object below the floor, opening a group when
+        `head`, at `now` (seconds): the other feeds, once each has sent
+        nothing while `feed` sent for its span (ArrivalClock.span, a
+        group's time); else None. A gap of `feed`'s own past its span
+        starts their silence again."""
+        w = self._quiet.get(feed)
+        if w is None:
+            w = self._quiet[feed] = (ArrivalClock(), {})
+        clock, quiet = w
+        last = clock.last_rx
+        dt = 0.0 if last is None else now - last
+        if dt > clock.span(MIN_LOSS_SPAN_S):
+            dt = 0.0
+            quiet.clear()
+            if clock.group_s is not None:
+                clock.reset_timing()
+        clock.note(now, head)
+        span = clock.span(MIN_LOSS_SPAN_S)
+        silent = clock.group_s is not None
+        others = []
+        for f, s in self.feeds.items():
+            if f is feed:
+                continue
+            others.append(f)
+            n = s.won + s.copies
+            q = quiet.get(f)
+            if q is None or q[0] != n:
+                quiet[f] = [n, 0.0]
+                silent = False
+                continue
+            q[1] += dt
+            if q[1] < span:
+                silent = False
+        return others if silent and others else None
 
     def take(self, feed, gid: int, sgid: int, oid: int) -> bool:
         """True to forward subgroup object (gid, sgid, oid) from `feed`;
@@ -317,6 +356,9 @@ class ObjectMerge:
         taken from are forgotten, so a remaining feed may open them."""
         self.feeds.pop(feed, None)
         self._joining.pop(feed, None)
+        self._quiet.pop(feed, None)
+        for _clock, quiet in self._quiet.values():
+            quiet.pop(feed, None)
         out = []
         for k, st in list(self._subgroups.items()):
             if st[2]:
