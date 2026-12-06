@@ -1406,13 +1406,11 @@ class FabricNode:
         `encoding`. Objects are framed in the encoding this node announced
         the track or its namespace in, else in `encoding`."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("publish names a track")
         track = FabricTrack(self, OriginTrack(ns, nm, priority, ttl_ms),
                             announced=announce, encoding=encoding)
         self._origins[track.fullname_hash] = track
         if announce:
-            self.announce(ns, nm, encoding=encoding)
+            self.announce(ns, nm, encoding=encoding, track=True)
         self._reconcile(track)
         return track
 
@@ -1435,7 +1433,8 @@ class FabricNode:
                 self.on_sns(track, sid, None)
         if track.announced and (track.fullname_hash, self.node_id,
                                 False) in self._announces:
-            self.withdraw_announce(track.origin.namespace, track.origin.name)
+            self.withdraw_announce(track.origin.namespace, track.origin.name,
+                                   track=True)
 
     def receive(self, namespace: Name, name: Union[str, bytes], *,
                 verify_every: int = 0, stats: Optional[dict] = None,
@@ -1457,8 +1456,6 @@ class FabricNode:
         unsubscribe() and subscribe() withdraw and re-advertise while it
         stays bound; unpull() unbinds and withdraws."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("a pull names a track")
         h = track_hashes(ns, nm).fullname
         held = self._sinks.get(h)
         if held is not None and held is not sink:
@@ -1503,8 +1500,6 @@ class FabricNode:
         """Subscribe from this node; again for the same track, an update
         at the next seq. The same seq goes on every session."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("a subscribe names a track")
         th = track_hashes(ns, nm)
         epoch, last = self._last_seq.get(th.fullname, (0, 0))
         sub = SubscribeInfo(
