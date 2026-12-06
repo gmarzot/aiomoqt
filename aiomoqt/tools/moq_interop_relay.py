@@ -108,6 +108,8 @@ PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric with the
 publisher's MoQT draft as the encoding, and a fabric subscribe to one is
 served from local publishers only, its objects framed in that encoding.
 The fabric subscribe is withdrawn at --pause-after like any upstream.
+A withdrawn announce ends its tracks 3 s later; one lost because its
+source became unreachable keeps them until a path returns.
 
 Run on UDP/4443 with the runner's /certs convention:
 
@@ -8778,6 +8780,9 @@ FABRIC_LABEL = "aiomoqt-relay"
 # A learned announce outlives its last withdraw this long, so a redial or
 # a path change does not end the tracks it covers.
 FABRIC_WITHDRAW_GRACE_S = 3.0
+# How often an announce lost with its source is checked: once the source
+# is reachable again without it, it was withdrawn.
+FABRIC_UNREACHABLE_CHECK_S = 1.0
 # Redial delay for a lost fabric peer.
 FABRIC_REDIAL_S = 2.0
 
@@ -8837,6 +8842,11 @@ def _subscribe_fabric(key, source):
     return track
 
 
+def _same_announce(a, b) -> bool:
+    return (a.namespace, a.name, a.is_namespace) == (b.namespace, b.name,
+                                                     b.is_namespace)
+
+
 def _addr_text(host, port) -> str:
     return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
 
@@ -8871,6 +8881,9 @@ class _Fabric:
         # its withdraw grace.
         self.announced: dict = {}
         self._expiring: dict = {}
+        # Keys of announces lost with their source, kept until it returns.
+        self.unreachable: set = set()
+        self._check = None
         # (ns, name) -> _Egress.
         self.egress: dict = {}
         self._attaching: set = set()
@@ -8888,6 +8901,8 @@ class _Fabric:
         every session at once; then the hops close and the relay's
         fabric-fed tracks end downstream."""
         await self.node.stop()
+        if self._check is not None:
+            self._check.cancel()
         for e in list(self.egress.values()):
             for sid in list(e.hops):
                 self._drop_hop(e, sid)
@@ -8919,6 +8934,12 @@ class _Fabric:
             timer = self._expiring.pop(key, None)
             if timer is not None:
                 timer.cancel()
+            self.unreachable.discard(key)
+            # Another source of it replaces one lost unreachable.
+            for k in [k for k in self.unreachable
+                      if _same_announce(self.announced[k], ann)]:
+                self.unreachable.discard(k)
+                del self.announced[k]
             fresh = key not in self.announced
             self.announced[key] = ann
             if fresh:
@@ -8930,9 +8951,43 @@ class _Fabric:
                             f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
-        elif key in self.announced and key not in self._expiring:
-            self._expiring[key] = asyncio.get_running_loop().call_later(
-                FABRIC_WITHDRAW_GRACE_S, self._expire, key)
+        elif (key in self.announced and key not in self._expiring
+                and key not in self.unreachable):
+            if self._reachable(ann.source):
+                self._grace(key)
+                return
+            # Its tracks wait for a path back; our subscribes go out on it.
+            self.unreachable.add(key)
+            logger.info(f"relay: fabric source "
+                        f"{node_id_format(ann.source)} unreachable; keeping "
+                        f"{_ns_str(ann.namespace)}"
+                        + (f" track={_name_str(ann.name)}" if ann.name
+                           else "") + " until it returns")
+            if self._check is None:
+                self._check = asyncio.get_running_loop().call_later(
+                    FABRIC_UNREACHABLE_CHECK_S, self._check_unreachable)
+
+    def _reachable(self, node_id) -> bool:
+        return any(node_id in s.nodes for s in self.node.connected())
+
+    def _grace(self, key) -> None:
+        self._expiring[key] = asyncio.get_running_loop().call_later(
+            FABRIC_WITHDRAW_GRACE_S, self._expire, key)
+
+    def _check_unreachable(self) -> None:
+        """A source back without its announce withdrew it: the grace
+        starts."""
+        self._check = None
+        for key in list(self.unreachable):
+            ann = self.announced.get(key)
+            if ann is None:
+                self.unreachable.discard(key)
+            elif self._reachable(ann.source):
+                self.unreachable.discard(key)
+                self._grace(key)
+        if self.unreachable and not self.node._stopping:
+            self._check = asyncio.get_running_loop().call_later(
+                FABRIC_UNREACHABLE_CHECK_S, self._check_unreachable)
 
     def _expire(self, key) -> None:
         self._expiring.pop(key, None)

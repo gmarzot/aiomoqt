@@ -1,8 +1,10 @@
 """aiomoqt-relay's fabric paths: a direct peer removed or restarted while
 the relay's subscribers watch a track loses no more than what was in
-flight on the closed session; an on-path relay stopping likewise.
-Two tracks on one session, over raw QUIC and WebTransport; every case
-counts objects and duplicates."""
+flight on the closed session; an on-path node stopping likewise. Viewers
+wait while the source is unreachable and resume when a path returns; a
+source back without its announce ends that track. Two tracks on one
+session, over raw QUIC and WebTransport; every case counts objects and
+duplicates."""
 import asyncio
 import contextlib
 
@@ -15,7 +17,8 @@ from aiomoqt.track import PublishedTrack, SubscribedTrack
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
-from aiomoqt.tests.test_relay_moq_fabric import _reset, _until
+from aiomoqt.tests.test_relay_moq_fabric import (_Feeder, _no_dups, _reset,
+                                                 _until)
 
 pytestmark = requires_certs
 
@@ -224,3 +227,104 @@ async def test_an_on_path_node_stop_moves_the_group_in_flight(tmp_path,
                     missing = _missing(viewer.got[n])
                     assert len(missing) <= 5, (n, missing[:20])
                     assert viewer.done[n] is None
+
+
+# -- the source unreachable, then back -----------------------------------
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_viewers_wait_while_the_source_is_unreachable(monkeypatch,
+                                                            use_quic):
+    monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 0.3)
+    monkeypatch.setattr(relay, "FABRIC_UNREACHABLE_CHECK_S", 0.1)
+    tport = free_udp_port()
+
+    def transit():
+        return FabricNode(label="transit", bind="127.0.0.1", port=tport,
+                          cert=CERT, key=KEY, transit=True)
+    via = transit()
+    await via.start()
+    pub = FabricNode(label="pub", peers=[("127.0.0.1", tport)],
+                     redial_interval=0.2)
+    try:
+        async with pub, _relay(free_udp_port(), use_quic,
+                               peers=[("127.0.0.1", tport)]) as (
+                fabric, connect):
+            await _until(lambda: len(via.connected()) == 2)
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            feeder = _Feeder(tracks)
+            try:
+                viewer = _Viewer(await connect())
+                for n in NAMES:
+                    await viewer.subscribe(n)
+                await _until(lambda: all(len(v) > 10
+                                         for v in viewer.got.values()))
+                await via.stop()
+                await _until(lambda: not fabric.node.connected())
+                # Past the withdraw grace.
+                await asyncio.sleep(1.0)
+                assert all(d is None for d in viewer.done.values())
+                assert all((NS_T, n.encode()) in relay._tracks
+                           for n in NAMES)
+                n0 = {n: len(v) for n, v in viewer.got.items()}
+                via = transit()
+                await via.start()
+                await _until(lambda: all(len(viewer.got[n]) > n0[n] + 10
+                                         for n in NAMES))
+                assert not fabric.unreachable
+                for n in NAMES:
+                    _no_dups(viewer.got[n])
+                    assert viewer.done[n] is None
+            finally:
+                await feeder.stop()
+    finally:
+        await via.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_source_back_without_its_announce_ends_the_track(
+        monkeypatch):
+    monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 0.3)
+    monkeypatch.setattr(relay, "FABRIC_UNREACHABLE_CHECK_S", 0.1)
+    pport = free_udp_port()
+
+    def publisher():
+        return FabricNode(node_id=0x0505050506060606, label="pub",
+                          bind="127.0.0.1", port=pport, cert=CERT, key=KEY)
+    pub = publisher()
+    await pub.start()
+    try:
+        async with _relay(free_udp_port(), True,
+                          peers=[("127.0.0.1", pport)]) as (fabric, connect):
+            await _until(lambda: fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(len(v) > 10 for v in viewer.got.values()))
+            await feeder.stop()
+            for proto in list(pub._protocols.values()):
+                proto.close()
+            await pub.stop()
+            await _until(lambda: not fabric.node.connected())
+            await asyncio.sleep(0.6)
+            assert all(d is None for d in viewer.done.values())
+            assert len(fabric.unreachable) == 2
+            # Back under its id, publishing only audio.
+            pub = publisher()
+            await pub.start()
+            audio = pub.publish(NS, "audio")
+            feeder = _Feeder({"audio": audio})
+            try:
+                await _until(lambda: viewer.done["video"] is not None)
+                assert viewer.done["audio"] is None
+                assert (NS_T, b"video") not in relay._tracks
+            finally:
+                await feeder.stop()
+    finally:
+        await pub.stop()
