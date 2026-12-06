@@ -1,0 +1,82 @@
+"""aiomoqt-relay as a moq-fabric node, requests that arrive ahead of or
+around the fabric's state: a SUBSCRIBE before the track's announcement
+(PUBLISH and namespace) held, then served or refused DOES_NOT_EXIST.
+Two tracks on one session, raw QUIC and WebTransport."""
+import asyncio
+
+import pytest
+
+from aiomoqt.track import SubscribedTrack
+from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.types import MOQTRequestError, RequestErrorCode
+
+from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests.test_relay_moq_fabric import (  # noqa: F401
+    NAMES, NS, NS_T, _Feeder, _Viewer, _complete, _pub_node, _relay,
+    _relay_knobs, _until)
+
+pytestmark = requires_certs
+
+_PORT = 34700
+_FABRIC_PORT = 34800
+_TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
+                                      ids=["quic", "wt"])
+
+
+# -- a SUBSCRIBE ahead of the announcement -------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow", ["publish", "announce"])
+@_TRANSPORTS
+async def test_a_subscribe_before_the_announcement_is_held(flow, use_quic,
+                                                           monkeypatch):
+    monkeypatch.setattr(relay, "_hold_s", 3.0)
+    case = 2 * (flow == "announce") + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            viewer = _Viewer(await connect())
+            subs = [asyncio.create_task(viewer.subscribe(n)) for n in NAMES]
+            await asyncio.sleep(0.5)
+            assert not any(t.done() for t in subs)
+            if flow == "announce":
+                pub.announce(NS)
+            tracks = {n: pub.publish(NS, n, announce=flow == "publish")
+                      for n in NAMES}
+            await asyncio.gather(*subs)
+            feeder = _Feeder(tracks)
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            g0 = feeder.groups
+            await _until(lambda: feeder.groups >= g0 + 4)
+            await feeder.stop()
+            await asyncio.sleep(0.2)
+            for n in NAMES:
+                _complete(viewer.got[n])
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_subscribe_nothing_announces_is_refused_after_the_hold(
+        use_quic, monkeypatch):
+    monkeypatch.setattr(relay, "_hold_s", 0.5)
+    case = 4 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (_f, connect):
+        session = await connect()
+        loop = asyncio.get_running_loop()
+
+        async def refused(name):
+            sub = SubscribedTrack(session, NS, name)
+            sub._quiet = True
+            t0 = loop.time()
+            with pytest.raises(MOQTRequestError) as e:
+                await sub.subscribe(timeout=5.0)
+            return e.value.error_code, loop.time() - t0
+
+        for code, waited in await asyncio.gather(*map(refused, NAMES)):
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert 0.4 <= waited < 3.0
+        assert (NS_T, b"video") not in relay._tracks
