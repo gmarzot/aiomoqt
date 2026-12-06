@@ -5,13 +5,14 @@ in its replies (§10.2.11)."""
 import asyncio
 import contextlib
 import gc
+import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import (
-    MAX_OBJECT_ID, OBJECT_RECORD_BYTES, FanoutDelivery, ObjectHistory,
-    properties_charge, retained_object_bytes,
+    _SLACK_MAX, MAX_OBJECT_ID, OBJECT_RECORD_BYTES, FanoutDelivery,
+    ObjectHistory, properties_charge, retained_object_bytes,
 )
 from aiomoqt.media.msfts import MsftsTrackPublisher, PcrTimestamps
 from aiomoqt.messages.data import FETCH_FLAGS_END_UNKNOWN
@@ -210,6 +211,27 @@ def test_a_long_group_compacts_its_evicted_records():
 # A large FETCH history of 7-packet mpeg2ts objects.
 _LARGE = 75_000_000
 _TS_OBJECT = bytes(7 * 188)
+
+
+def test_a_large_history_evicts_in_bounded_batches():
+    evicts = []
+
+    class Timed(ObjectHistory):
+        __slots__ = ()
+
+        def _evict(self, cap):
+            held, t0 = self.bytes, time.perf_counter()
+            super()._evict(cap)
+            evicts.append((held - self.bytes, time.perf_counter() - t0))
+
+    h = Timed(_LARGE)
+    cost = OBJECT_RECORD_BYTES + len(_TS_OBJECT)
+    for o in range(2 * _LARGE // cost):
+        h.add(o // 3800, o % 3800, _TS_OBJECT)
+        assert h.bytes <= _LARGE + _SLACK_MAX
+    assert len(evicts) > 10
+    assert max(n for n, _ in evicts) <= 2 * (_SLACK_MAX + cost)
+    assert max(s for _, s in evicts) < 0.05
 
 
 async def _msfts_history(objects, frindell):
