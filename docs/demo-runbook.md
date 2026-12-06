@@ -72,9 +72,9 @@ export RELAY_WT=https://aiomoqt-relay.marzresearch.net:4443/
 export RELAY_QUIC=moqt://aiomoqt-relay.marzresearch.net:4443
 ```
 
-It negotiates drafts 14 to 22. Draft 22 is a `--draft 22` on the tools,
+It negotiates drafts 16 to 22. Draft 22 is a `--draft 22` on the tools,
 against a relay that serves it (aiomoqt-relay does; moqx-main serves 16
-and 18). The browser player's `v=` takes 14, 16 and 18, so a draft-22
+and 18). The browser player's `v=` takes 16, 18 and 22; this draft-22
 run is tool to tool: publisher first, then the wire check.
 
 ```
@@ -337,7 +337,8 @@ composition offsets. Needs the `media` extra (Prep).
   pass through.
 
 ## Demo F — LOCMAF file → glass (manual checklist)
-LOCMAF (draft-einarsson-moq-locmaf, `locmafVersion` 0.3) carries the same
+LOCMAF (draft-einarsson-moq-locmaf-02, version 0.4; `--locmaf-version 0.3`
+for players on locmaf-01) carries the same
 CMAF chunks as demo A with each moof as a compact header, a delta of the
 previous one inside a group; the player rebuilds the chunks. Audio from
 `--mp4` rides ~1 s groups, so a late joiner waits up to 1 s for audio.

@@ -4,14 +4,17 @@ INVALID_RANGE or INVALID_JOINING_REQUEST_ID, and reporting LARGEST_OBJECT
 in its replies (§10.2.11)."""
 import asyncio
 import contextlib
+import gc
+import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import (
-    MAX_OBJECT_ID, OBJECT_RECORD_BYTES, ObjectHistory, properties_charge,
-    retained_object_bytes,
+    _SLACK_MAX, MAX_OBJECT_ID, OBJECT_RECORD_BYTES, FanoutDelivery,
+    ObjectHistory, properties_charge, retained_object_bytes,
 )
+from aiomoqt.media.msfts import MsftsTrackPublisher, PcrTimestamps
 from aiomoqt.messages.data import FETCH_FLAGS_END_UNKNOWN
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack
@@ -204,6 +207,77 @@ def test_a_long_group_compacts_its_evicted_records():
     assert _locations(h.fetch((0, 4990), (0, 4999))) == [
         (0, o) for o in range(4990, 5000)]
 
+
+# A large FETCH history of 7-packet mpeg2ts objects.
+_LARGE = 75_000_000
+_TS_OBJECT = bytes(7 * 188)
+
+
+def test_a_large_history_evicts_in_bounded_batches():
+    evicts = []
+
+    class Timed(ObjectHistory):
+        __slots__ = ()
+
+        def _evict(self, cap):
+            held, t0 = self.bytes, time.perf_counter()
+            super()._evict(cap)
+            evicts.append((held - self.bytes, time.perf_counter() - t0))
+
+    h = Timed(_LARGE)
+    cost = OBJECT_RECORD_BYTES + len(_TS_OBJECT)
+    for o in range(2 * _LARGE // cost):
+        h.add(o // 3800, o % 3800, _TS_OBJECT)
+        assert h.bytes <= _LARGE + _SLACK_MAX
+    assert len(evicts) > 10
+    assert max(n for n, _ in evicts) <= 2 * (_SLACK_MAX + cost)
+    assert max(s for _, s in evicts) < 0.05
+
+
+async def _msfts_history(objects, frindell):
+    """The FETCH history of an mpeg2ts track whose produce() numbered
+    `objects` objects, groups of 1000; the capture times used."""
+    t = MsftsTrackPublisher(None, "ns", "program-1",
+                            fetch_history_bytes=_LARGE)
+    if frindell:
+        t.frindell = PcrTimestamps(0, 1_000_000)
+    t._subs[0]._generating = True
+    out = FanoutDelivery()
+    out.on_write = t._on_produced
+    production = asyncio.ensure_future(t.produce(out))
+    captured = [2_000_000 + 400 * i for i in range(objects)]
+    for i, at in enumerate(captured):
+        await t.send_frame(_TS_OBJECT, key_frame=i % 1000 == 0,
+                           capture_us=at)
+    await t.finish()
+    await production
+    return t, captured
+
+
+@pytest.mark.parametrize("frindell", [False, True], ids=["plain", "mapped"])
+async def test_mpeg2ts_history_holds_no_frame_for_the_collector(frindell):
+    # Records hold no frame: at most the properties dict for the cyclic GC.
+    t, captured = await _msfts_history(20_000, frindell)
+    h = t._history
+    gc.collect()
+    recs = [r for g in h._groups.values() for _, r in g.held()]
+    assert len(recs) == len(captured)
+    for r in recs:
+        if frindell:
+            assert r[3].__class__ is dict
+            walked = [o for o in gc.get_referents(r) if gc.is_tracked(o)]
+            assert walked in ([], [r[3]])
+        else:
+            assert r[3] is None and not gc.is_tracked(r)
+    got = h.fetch((3, 0), (4, 999))
+    assert [(o.group_id, o.object_id) for o in got] == [
+        (g, o) for g in (3, 4) for o in range(1000)]
+    for o in got:
+        at = captured[o.group_id * 1000 + o.object_id]
+        assert o.payload == _TS_OBJECT
+        assert o.extensions == (t.frindell.object_properties(
+            o.group_id, o.object_id, at) if frindell else None)
+
 # -- over a real session -------------------------------------------------
 
 _BASE_PORT = 16200
@@ -366,9 +440,9 @@ async def test_a_whole_group_fetch_of_an_evicted_group_completes(use_quic,
 
 @requires_certs
 @_TRANSPORTS
-@pytest.mark.parametrize("draft", [14, 16, 18, 22])
+@pytest.mark.parametrize("draft", [16, 18, 22])
 async def test_a_track_without_history_refuses_fetch(use_quic, draft):
-    port = _port(10 + [14, 16, 18, 22].index(draft), use_quic)
+    port = _port(10 + [16, 18, 22].index(draft), use_quic)
     async with _loopback(port, use_quic, prefill=0, draft=draft,
                          history=False) as (tracks, rx, _):
         assert tracks["video"]._history is None
@@ -479,12 +553,12 @@ def _fetch_stub(draft):
     return _Stub()
 
 
-@pytest.mark.parametrize("draft,served", [(14, 3), (16, 2), (18, 2),
+@pytest.mark.parametrize("draft,served", [(16, 2), (18, 2),
                                            (20, 2), (22, 2)])
 async def test_serve_fetch_drops_object_status_where_fetch_has_none(draft,
                                                                     served):
-    # d16+: Objects delivered by FETCH carry no Object Status, so a
-    # cached END_OF_GROUP is not one of them; d14 sends it.
+    # Objects delivered by FETCH carry no Object Status, so a cached
+    # END_OF_GROUP is not one of them.
     from aiomoqt.messages.data import FetchObject
     from aiomoqt.protocol import _MOQTSessionMixin
     from aiomoqt.types import ObjectStatus

@@ -39,6 +39,20 @@ sequenceDiagram
     R-->>S: objects
 ```
 
+## Issued tokens, from a file
+
+A client that does not hold the key presents a token an issuer gave it:
+`--auth-token-file PATH`, with `--auth-token-type` as for `--auth-key` (default 1). The file
+holds the token value as raw bytes, or as text starting `base64:` (standard or URL-safe
+alphabet) or `hex:`. It is read again at each connect, so a token replaced in the file is
+presented on the next reconnect (`pub_media --reconnect`, `sub_media --ha`, the relay's
+upstream redial); a running session keeps the token it set up with.
+
+It is client side only and cannot be combined with `--auth-key`. A listener cannot verify with
+it, so a listener-only run with it is an error; aiomoqt-relay presents it to its `--upstream`
+origins and admits its own clients without auth. From the library,
+`MOQTClient(auth=TokenFileAuth(path, token_type))`.
+
 ## Narrow sessions, track tokens named by the catalog
 
 An issuer holds the key and scopes each token. The publisher's session covers its namespace;
@@ -101,12 +115,12 @@ flowchart LR
 ```
 
 - A joining FETCH is checked against the track of the subscription it joins.
-- REQUEST_UPDATE is not checked; at d14 only SETUP is.
+- REQUEST_UPDATE is not checked.
 - A running subscription is not re-checked when its token expires.
 - moqx also accepts a request its `anonymous_claim` covers, and ignores request tokens under
   `allow_request_token_override: false`; aiomoqt-relay has neither setting.
 
-aiomoqt's tools mint session tokens only; `MediaSubscriber` keeps `authInfo` but does not act
+aiomoqt's tools present session tokens only, minted or from a file; `MediaSubscriber` keeps `authInfo` but does not act
 on it. From the library, pass a track token as a request parameter:
 
 ```python

@@ -20,7 +20,9 @@ addressing
                        https://host[:port][/path]  WebTransport
                        host[:port]                 WebTransport
                      There is no -q: an address you dial already says
-                     how to reach it.
+                     how to reach it. Several on tools that dial several
+                     peers (add_endpoints, or add_optional_endpoints on
+                     one that may listen instead).
   -Q/--quic          on tools that LISTEN (no URL to imply it); abr_ingest
                      listens for its source and dials its outputs. Both
   -W/--wt            together = serve both on one port via per-connection
@@ -28,6 +30,7 @@ addressing
   --bind, -p/--port, --path      listener address. The path is shared by
                      both transports: WT CONNECT path / raw-QUIC PATH
                      setup parameter.
+  --cert --key       listener TLS (add_tls; also in peering)
   udp://[@][HOST]:PORT  MPEG-TS in or out (pub_media --ts, sub_media
                      --ts-out), not a MoQT address: no grid flag takes it.
 
@@ -45,15 +48,22 @@ interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
                   --cc-options --pacing-trains --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
-                  --auth-key --auth-token-type
-keepalive         --keepalive
+                  --auth-key --auth-token-file --auth-token-type
+keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
+session metrics   --session-metrics (long only): serve this end's `.session`
+                  metrics track and subscribe to the peer's (d18+,
+                  experimental; a relay refuses it)
 compat            --compat
+MSF catalog       --msf-version (long only), on tools that publish a catalog
 payload check     --verify-payload [N] (long only)
-peering           --peer HOST[:PORT] (repeatable) --bind -p/--port
-                  --node-id --node-metric --cert --key: a moq-peering
-                  fabric node. Dials raw QUIC, ALPN moq-peering; no -k,
-                  peering never verifies certificates
+fabric node       --peer HOST[:PORT] (repeatable) --node-id
+                  --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
+                  moq-fabric; no -k, moq-fabric never verifies certificates.
+                  aiomoqt-relay adds --peer-port and reuses its own --bind
+                  --cert --key
+fabric listener   --bind -p/--port --cert --key, on the fabric tools
+fabric            fabric node + fabric listener
 help              -h/-?/--help on every tool (-? is a shell glob: quote it)
 entry point       run(main) in place of asyncio.run: Ctrl-C reaches the
                   main task through the event loop, between callbacks;
@@ -70,9 +80,9 @@ import os
 import signal
 import threading
 
-from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth
-from aiomoqt.peering.node import LEAF_METRIC
-from aiomoqt.peering.wire import DEFAULT_PORT as PEERING_PORT
+from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth, TokenFileAuth
+from aiomoqt.moq_fabric.node import LEAF_METRIC
+from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
 from aiomoqt.utils.logger import (CATEGORIES, LEVELS, configure_logging,
                                   parse_log_spec)
@@ -213,13 +223,23 @@ def endpoint_url(value):
     return value
 
 
-def add_endpoint(p):
-    """Positional URL for tools that dial. Scheme picks the transport."""
-    p.add_argument('url', metavar='URL', type=endpoint_url,
+def _endpoint(p, nargs):
+    p.add_argument('url', metavar='URL', nargs=nargs, type=endpoint_url,
                    help='Endpoint. moqt://host[:port][/path] = raw QUIC; '
                         'https://host[:port][/path] = WebTransport; '
                         'host[:port] = WebTransport. The scheme selects '
                         'the transport.')
+
+
+def add_endpoint(p):
+    """Positional URL for tools that dial. Scheme picks the transport."""
+    _endpoint(p, None)
+
+
+def add_optional_endpoint(p):
+    """add_endpoint for tools that dial or listen: args.url may be None
+    (see check_url_vs_listener)."""
+    _endpoint(p, '?')
 
 
 def add_endpoints(p):
@@ -231,6 +251,16 @@ def add_endpoints(p):
                         'WebTransport; host[:port] = WebTransport. The '
                         'scheme selects the transport, per URL. Several '
                         'URLs: the same work to each.')
+
+
+def add_optional_endpoints(p):
+    """add_endpoints for tools that dial or listen: args.url is a list,
+    empty when listening (see check_url_vs_listener)."""
+    p.add_argument('url', metavar='URL', nargs='*', type=endpoint_url,
+                   help='Endpoint(s). moqt://host[:port][/path] = raw '
+                        'QUIC; https://host[:port][/path] = '
+                        'WebTransport; host[:port] = WebTransport. The '
+                        'scheme selects the transport, per URL.')
 
 
 def add_listener(p, port=4433):
@@ -433,47 +463,70 @@ def add_auth(p):
                         'in SETUP; a listener requires one and checks each '
                         'request against its grants. Also '
                         f'{AUTH_KEY_ENV}. Default: no auth')
+    p.add_argument('--auth-token-file', type=str, default=None,
+                   metavar='PATH',
+                   help='Present the token in PATH in SETUP instead of minting '
+                        'one: raw bytes, or text starting base64: or hex:. '
+                        'Read again at each connect. Client side only; not '
+                        'with --auth-key')
     p.add_argument('--auth-token-type', type=int, default=None, metavar='N',
                    help="MOQT Auth Token Type of that CAT; must match the "
                         f"relay's. Also {AUTH_TYPE_ENV}. "
                         f"Default: {DEFAULT_TOKEN_TYPE}")
 
 
-def auth_from_args(args):
-    """The CatAuth from --auth-key / --auth-token-type or their environment
-    variables, or None."""
+def auth_from_args(args, listen=False, dials=False):
+    """The auth from --auth-key, --auth-token-file and --auth-token-type or
+    their environment variables, or None. `listen`: for a MOQTServer, which
+    takes no token file; `dials`: the tool also dials, presenting it."""
     spec = getattr(args, 'auth_key', None) or os.environ.get(AUTH_KEY_ENV)
-    if not spec:
+    path = getattr(args, 'auth_token_file', None)
+    if path and spec:
+        raise SystemExit("--auth-token-file: not with --auth-key "
+                         f"(or {AUTH_KEY_ENV})")
+    if not (spec or path):
+        return None
+    if path and listen:
+        if not dials:
+            raise SystemExit("--auth-token-file: client side only; a "
+                             "listener cannot verify with it")
         return None
     token_type = getattr(args, 'auth_token_type', None)
+    flag = '--auth-token-file' if path else '--auth-key'
     try:
         if token_type is None:
             token_type = int(os.environ.get(AUTH_TYPE_ENV, DEFAULT_TOKEN_TYPE))
+        if path:
+            auth = TokenFileAuth(path, token_type)
+            auth.read()
+            return auth
         return CatAuth.parse(spec, token_type)
     except ValueError as e:
-        raise SystemExit(f"--auth-key: {e}") from None
+        raise SystemExit(f"{flag}: {e}") from None
 
 
-def transport_kwargs(args) -> dict:
+def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
     --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive and --auth-key flags. An
+    --max-inflight-bytes, --keepalive, --idle-timeout and auth flags. An
     unset flag is left out so the library default applies;
-    --max-inflight-bytes 0 maps to None (disabled)."""
+    --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
+    as for auth_from_args."""
     kw = {}
     for attr, key in (('cc_algo', 'congestion_control_algorithm'),
                       ('cc_options', 'congestion_control_options'),
                       ('pacing_trains', 'packet_train_mode'),
                       ('fc_window', 'flow_control_window'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
-                      ('keepalive', 'keep_alive_interval')):
+                      ('keepalive', 'keep_alive_interval'),
+                      ('idle_timeout', 'idle_timeout')):
         value = getattr(args, attr, None)
         if value is not None:
             kw[key] = value
     inflight = getattr(args, 'max_inflight_bytes', None)
     if inflight is not None:
         kw['tx_max_inflight_bytes'] = inflight or None
-    auth = auth_from_args(args)
+    auth = auth_from_args(args, listen, dials)
     if auth is not None:
         kw['auth'] = auth
     return kw
@@ -499,14 +552,39 @@ def describe_transport(args) -> str:
             f"keepalive={'off' if not keepalive else f'{keepalive:g}s'}")
 
 
+class _Keepalive(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.keepalive = values
+        namespace.keepalive_given = True
+
+
+class _IdleTimeout(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values <= 0:
+            parser.error(f'{option_string}: seconds, more than 0')
+        namespace.idle_timeout = values
+        if not getattr(namespace, 'keepalive_given', False):
+            namespace.keepalive = values / 3
+
+
 def add_keepalive(p, default=None):
-    """default: seconds, or None for off."""
+    """--keepalive and --idle-timeout. default: keep-alive seconds, or
+    None for off."""
     p.add_argument('--keepalive', type=float, default=default,
-                   metavar='SEC',
+                   metavar='SEC', action=_Keepalive,
                    help='QUIC keep-alive interval seconds (PING), so a '
                         'flow-controlled quiet connection is not dropped '
                         'on idle timeout. 0 disables. Default: '
-                        + ('off' if default is None else f'{default:g}'))
+                        + ('off' if default is None else f'{default:g}')
+                        + ', a third of --idle-timeout when that is given')
+    p.add_argument('--idle-timeout', type=float, default=None,
+                   metavar='SEC', action=_IdleTimeout,
+                   help='QUIC idle timeout seconds; the connection uses '
+                        'the smaller of both ends\'. picoquic caps its '
+                        'retransmit backoff at idle/16, so a shorter one '
+                        'resumes delivery sooner after an outage, and a '
+                        'session is closed after SEC without a packet. '
+                        'Default: the transport\'s, 30')
 
 
 def add_fetch_history(p, default=0):
@@ -519,13 +597,32 @@ def add_fetch_history(p, default=0):
                         f'Default: {default}')
 
 
+def add_session_metrics(p):
+    p.add_argument('--session-metrics', action='store_true',
+                   help='Experimental, d18+: serve this end\'s view of the '
+                        'session (RTT, cwnd, loss, rates, objects) once a '
+                        'second on the provisional .session/metrics track, '
+                        'and subscribe to the peer\'s. Direct sessions only: '
+                        'a relay refuses it.')
+
+
 def add_compat(p):
     p.add_argument('--compat', type=str, default='',
                    help='Comma-separated relay compat tolerances: '
                         'lenient-extensions (truncated trailing-'
                         'extensions block on control messages), '
-                        'missing-request-credit (a d14/d16 peer SETUP '
+                        'missing-request-credit (a d16 peer SETUP '
                         'without MAX_REQUEST_ID), libquicr, all')
+
+
+def add_msf_version(p):
+    """The MSF version of the catalogs a tool publishes."""
+    from aiomoqt.media.catalog import MSF_EMIT_VERSIONS, MSF_VERSION
+    p.add_argument('--msf-version', choices=MSF_EMIT_VERSIONS,
+                   default=MSF_VERSION,
+                   help='MSF version of published catalogs: draft-02 = '
+                        'draft-ietf-moq-msf-02, draft-01 = msf-01 for '
+                        f'older players (default: {MSF_VERSION})')
 
 
 def add_split_role(p):
@@ -564,12 +661,12 @@ def add_timestamp_checking(p, default='cancel', default_help=None):
                         f'receiving (default: {default_help or default})')
 
 
-# -- peering ---------------------------------------------------------
+# -- fabric ----------------------------------------------------------
 
 def peer_address(value):
     """argparse type for --peer HOST[:PORT], [V6]:PORT for IPv6:
     (host, port)."""
-    host, port = value, str(PEERING_PORT)
+    host, port = value, str(MOQ_FABRIC_PORT)
     if value.startswith('['):
         host, sep, rest = value[1:].partition(']')
         if not sep or (rest and not rest.startswith(':')):
@@ -583,32 +680,48 @@ def peer_address(value):
     return host, int(port)
 
 
-def add_peering(p, port=PEERING_PORT):
-    """moq-peering fabric node: peers to dial, listener, identity."""
+def add_fabric_node(p, metric=LEAF_METRIC):
+    """moq-fabric node: peers to dial and identity."""
     p.add_argument('--peer', action='append', type=peer_address,
                    default=None, metavar='HOST[:PORT]',
-                   help=f'Peer to dial, raw QUIC (ALPN moq-peering); '
+                   help=f'Peer to dial, raw QUIC (ALPN moq-fabric); '
                         f'repeatable. Re-dialed after a close. Default '
-                        f'port {PEERING_PORT}')
+                        f'port {MOQ_FABRIC_PORT}')
+    p.add_argument('--node-id', type=str, default=None, metavar='ID|LABEL',
+                   help='Node id as high:low (each a uint32 or u16.u16, '
+                        'e.g. 9.9:1), or a contact LABEL, whose id is the '
+                        'one moq-fabric derives from it, the same on every '
+                        "start. Default: the tool's label with a fresh id "
+                        'each start')
+    p.add_argument('--node-metric', type=int, default=metric,
+                   help=f'Metric advertised for this node; peers prefer '
+                        f'lower path sums (default: {metric}; '
+                        f'{LEAF_METRIC} routes no path through it)')
+
+
+def add_moq_fabric_listener(p, port=MOQ_FABRIC_PORT):
+    """moq-fabric listener: address and TLS identity."""
     p.add_argument('--bind', type=str, default=None,
                    help='Bind address (default: all interfaces, IPv4 and IPv6)')
     p.add_argument('-p', '--port', type=int, default=port,
                    help=f'Listen port; 0: do not listen (default: {port})')
-    p.add_argument('--node-id', type=str, default=None, metavar='ID|LABEL',
-                   help='Node id as high:low (each a uint32 or u16.u16, '
-                        'e.g. 9.9:1), or a contact LABEL. Default: label '
-                        'aiomoqt-peer; without an ID the id is fresh on '
-                        'every start')
-    p.add_argument('--node-metric', type=int, default=LEAF_METRIC,
-                   help=f'Metric advertised for this node; peers prefer '
-                        f'lower path sums (default: {LEAF_METRIC}, so no '
-                        f'path runs through it)')
+    add_tls(p)
+
+
+def add_tls(p):
+    """Listener certificate and key."""
     p.add_argument('--cert', type=str, default=None,
                    help='Listener TLS certificate (default: certs/cert.pem '
                         'in the source tree, else a generated self-signed '
                         'one)')
     p.add_argument('--key', type=str, default=None,
                    help='Listener TLS key (default: beside --cert)')
+
+
+def add_moq_fabric(p, port=MOQ_FABRIC_PORT):
+    """A standalone moq-fabric leaf: node flags and its own listener."""
+    add_fabric_node(p)
+    add_moq_fabric_listener(p, port=port)
 
 
 # -- validation ------------------------------------------------------

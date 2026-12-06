@@ -16,20 +16,21 @@ installed package. Keep its API boundary and traps consistent with this file.
 | `aiomoqt/track.py` | `Track`, `PublishedTrack`, `SubscribedTrack`, `VideoTrack` |
 | `aiomoqt/delivery.py` | `StreamMapping`, `ObjectHistory`, `SubgroupDelivery`, `SendLane`, `FanoutDelivery` |
 | `aiomoqt/fanout.py` | `FanoutPublisher`: one MSF broadcast on several relays |
-| `aiomoqt/peering/` | moq-peering fabric (moqx, LAPS) as a leaf node: wire codec, track hashes, `FabricNode`, d18 inner framing (`inner.py`), SNS per session (`ib.py`); `moq-peer-probe` (`tools/peer_probe.py`) observes and originates; `moq-peer-bench` (`tools/peer_bench.py`) sends and measures a track through the fabric |
+| `aiomoqt/moq_fabric/` | moq-fabric mesh (moqx, LAPS) as a leaf node: wire codec, track hashes, `FabricNode`, d18 inner framing (`inner.py`), SNS per session (`ib.py`); `moq-fabric-probe` (`tools/moq_fabric_probe.py`) observes and originates; `moq-fabric-bench` (`tools/moq_fabric_bench.py`) sends and measures a track through the fabric |
 | `aiomoqt/messages/` | sans-I/O encode/decode; `messages/d18/`, `messages/d20/` for draft-specific shapes (d22 shares d20's) |
-| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer` |
+| `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental), `agent/a2a/`: A2A over MoQT (alpha), both below |
+| `aiomoqt/session_metrics.py` | each end's view of a direct session on `(".session",)/metrics`, once a second (experimental, provisional name) |
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |
-| `aiomoqt/media/` | MSF catalog, `broadcast.py` composer, LOC, CMAF, LOCMAF packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`); ingest (PyAV, DASH, MPEG-TS, TS over UDP) and synthetic sources; `abr.py` ABR ladder on cymedia |
+| `aiomoqt/media/` | MSF catalog (msf-02, reads msf-01), `broadcast.py` composer, LOC, CMAF, LOCMAF (0.4, reads 0.3) packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`, a TS file paced to its PCR in `tspacer.py`); ingest (PyAV, DASH, MPEG-TS, TS over UDP, TS over SRT via cymedia in `srt.py`) and synthetic sources; `abr.py` ABR ladder on cymedia |
 | `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`; `scenarios/` for `load_sim` |
-| `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers |
-| `aiomoqt/examples/` | minimal pub, sub, join and server examples; ship in the wheel |
+| `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers; `object_merge.py` (`ObjectMerge`: first copy of each object of a track several feeds carry, for the relay) |
+| `aiomoqt/examples/` | minimal pub, sub, join, server and agent examples; ship in the wheel |
 | `aiomoqt/versions.py` | `aiomoqt-versions`: aiomoqt, aiopquic, picoquic and picotls build info |
 | `aiomoqt/tests/` | the pytest tree, **inside** the package dir, left out of the wheel |
 | `tests/` | `release_regression_test.py` (tier runner) + `relays.json`; `contrib/` = contribution-runner sweep; `moqdev-smoke/` = moq-dev's relay smoke in Docker. No pytest files |
 | `deploy/aiomoqt-relay/` | compose, nginx and runbook for the public aiomoqt-relay |
-| `docs/` | bench and demo runbooks; CAT auth flows (`cat-auth.md`) |
+| `docs/` | bench and demo runbooks; CAT auth flows (`cat-auth.md`); `.session` metrics (`session-metrics.md`) |
 
 ## Setup
 
@@ -155,11 +156,10 @@ track or a request (SUBSCRIBE, PUBLISH_OK, updates) route through the session's 
 request tables (`PublishedTrack.attach()`, `_bind_request()`), which take precedence over app
 handlers. `test_published_tracks_take_no_session_handler_slot` enforces this for `track.py`.
 
-**Drafts.** 14, 16, 18, 20 and 22 are all live; odd-numbered drafts are not supported. 14 is
-deprecated and will be removed in 0.15.0.
+**Drafts.** 16, 18, 20 and 22 are all live; odd-numbered drafts are not supported.
 Draft numbers are plain ints everywhere (`MOQTDraft`, the `draft=` kwarg, `supported_drafts`); the
-IETF code `0xff0000NN` and the ALPN (`moq-00` for d14, `moqt-NN` for d16+) exist only at the
-wire boundary. Default offer is newest-first `MOQT_DEFAULT_DRAFTS = (22, 20, 18, 16, 14)`.
+IETF code `0xff0000NN` and the ALPN (`moqt-NN`) exist only at the
+wire boundary. Default offer is newest-first `MOQT_DEFAULT_DRAFTS = (22, 20, 18, 16)`.
 Route behavior differences through `profile_for(draft)` / `DraftProfile` in `context.py`
 rather than scattering version checks. New wire shapes need a case in
 `test_wire_conformance.py`, including malformed ones: aiopquic's Cython codecs and our Python
@@ -173,18 +173,44 @@ message already logged, transport plumbing, per-stream lifecycle (open, close, r
 or track bookkeeping; its volume does not grow with the object count. TRACE (`TRACE = 5` in
 `aiomoqt.utils.logger`, registered by name only) is per object, per chunk, per datagram and wire
 hex: emit it as `log.log(TRACE, …)`, behind `log.isEnabledFor(TRACE)` on hot paths. WARNING is a
-tolerated peer deviation or a bound hit; ERROR ends a session.
+tolerated peer deviation, a bound hit, or a session we close for the peer's error; ERROR is a
+session we end for our own failure (INTERNAL_ERROR).
 
 Category loggers, stable names: `aiomoqt.control` (control messages, requests), `aiomoqt.data`
 (subgroup streams, datagrams, objects in and out), `aiomoqt.fetch` (FETCH streams and objects),
 `aiomoqt.transport` (QUIC and WebTransport events, stream ops, ALPN), `aiomoqt.relay` (the
-relay), `aiomoqt.peering` (moq-peering fabric sessions). A line that belongs to none uses its
+relay), `aiomoqt.moq_fabric` (moq-fabric sessions). A line that belongs to none uses its
 module logger. Tools take `--log-level {error,warning,info,debug,trace}` (`-d`/`--debug` =
 `debug`) and `--log CAT=LEVEL[,…]` from the
 grid (`add_logging`, `apply_logging`); `AIOMOQT_LOG` takes the same spec, where a bare `LEVEL`
 sets every logger, and the flags win. `MOQTServer(quiet_peers=…)` logs a health probe's sessions
 at DEBUG. The relay's SIGUSR1 steps INFO → DEBUG → TRACE → INFO; its `--control` socket's
 `POST /debug` toggles DEBUG.
+
+**Agent layer.** `aiomoqt.agent` is provisional: names and fields may change without a
+deprecation cycle. Its error contract: a refused SUBSCRIBE, FETCH or PUBLISH_NAMESPACE raises
+`AgentError` carrying the `MOQTRequestError`'s `code` and `reason`, raised `from` it; a spec that
+does not parse raises `SpecError`; a field the runtime does not implement raises `Unsupported`
+instead of being ignored. A new `AgentSession` request keeps the contract and gets a refusal test
+(the stub in `test_agent_session.py`, and over QUIC and WT in `test_agent_loopback.py`).
+`aiomoqt/examples/agent_example.py` is the source of the README's agent snippet and is run by
+`test_agent_loopback.py`: change them together.
+
+**MCP over MoQT (experimental).** `aiomoqt/agent/mcp/` follows
+draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on d20 and d22 only (FILL_PARAMETERS,
+PUBLISH_SKIPPED); no API stability promise and no MCP SDK dependency. Its stdio CLIs
+(`bridge`, `connect`) are on the grid and in `test_cli_grid.py`. Inbound PUBLISHes reach it
+through `register_publish_route(prefix, handler)`, so `await_publish()` users on the session
+are unaffected; a PUBLISH_SKIPPED under `subscribe_tracks()` is followed by an explicit
+SUBSCRIBE. Request/response tracks are PER_OBJECT so concurrent requests' groups interleave.
+Tests (`test_mcp_*.py`) run every case over raw QUIC and WT at d20 and d22. aiomoqt-relay does
+not enforce §9 client-scope isolation; docs say so.
+
+**A2A over MoQT (alpha).** `aiomoqt/agent/a2a/` follows the A2A binding of
+draft-nandakumar-agentproto-pace-01 §8.5 (PACE cites MoQT d23; we run it on d20 and d22),
+reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
+against, so docs say alpha and experimental. `examples/a2a_example.py` is on the grid.
+`test_a2a_relay.py` runs the relay with `--active-tracks` for task tracks.
 
 **CHANGELOG, commits, comments.** One short CHANGELOG line per user-visible change; commits
 `area: short imperative summary`; comments say what or why in few words, never history.

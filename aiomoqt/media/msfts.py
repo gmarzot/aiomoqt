@@ -1,8 +1,9 @@
 """MPEG-TS over MoQT: the MSF "mpeg2ts" packaging of
 draft-gregoire-moq-msfts-02 (MSFTS).
 
-An object is a run of whole source packets (§5.1). The publisher here
-uses unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
+An object is a run of whole source packets (§5.1), 188-octet TS packets
+or 192-octet M2TS source packets (§6.3). The publisher here uses
+unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
 arrival order, null packets included, so a subscriber rebuilds the
 source byte for byte. Groups start at the random access points of the
 first program (§5.2); the PAT and PMT ride the catalog initDataList
@@ -11,22 +12,27 @@ first program (§5.2); the PAT and PMT ride the catalog initDataList
 from __future__ import annotations
 
 import asyncio
+import base64
 import binascii
 import logging
 import time
 from dataclasses import dataclass
 from collections import deque
+from functools import partial
 from typing import (
     Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set, Tuple, cast,
 )
 
-from ..types import ObjectStatus
+from ..types import MOQT_DEFAULT_PRIORITY, ObjectStatus, StreamResetCode
 from ..utils.timing import (
     OBJECT_TIMESTAMP, TIMESCALE, TIMESTAMP_MAPPING, encode_mapping,
     zigzag_encode,
 )
-from .catalog import Catalog, CatalogError, CatalogTrack, PACKAGING_MPEG2TS
+from .catalog import (
+    INIT_TYPE_INLINE, Catalog, CatalogError, CatalogTrack, PACKAGING_MPEG2TS,
+)
 from .loc import LocFrame, LocTrackPublisher, LocTrackSubscriber
+from .order import HOLD_S, MediaClock, MediaOrder
 
 logger = logging.getLogger(__name__)
 
@@ -46,21 +52,26 @@ _UNMODIFIED = (MODE_UNMODIFIED_PROGRAM, MODE_UNMODIFIED_MULTIPLEX)
 # Seven packets, 1316 bytes: an SRT or RIST datagram's payload.
 DEFAULT_PACKETS = 7
 # Longest a partial object waits for more packets, well under a frame
-# interval; a feed above 2.1 Mb/s fills seven packets sooner.
+# interval; a feed above 2.1 Mb/s fills seven packets sooner. An object
+# of more packets also waits its fill time at the measured mux rate and
+# the longest recent gap between arrivals (a feed sent a frame at a time).
 FLUSH_S = 0.005
-# Longest a later group waits on the open one: long enough for a group
-# tail retransmitted at a few hundred ms RTT. Its stream end releases it.
-HOLD_S = 0.5
+# That gap is the longest in this window and the last.
+_GAP_WINDOW_US = 1_000_000
 # Without video, groups a second apart (90 kHz).
 _AUDIO_GROUP_PTS = 90_000
 # Warn when no random access point has started a group by then.
 _RAP_WARN_PACKETS = 20_000
 # Longest PSI run held for the next group before it goes to the open one.
 _RUN_PACKETS = 64
+# Consecutive sync bytes that settle the source packet size.
+_SYNC_PACKETS = 5
+# A PCR this far past the last one is a source PCR step (27 MHz).
+_PCR_JUMP = 27_000_000
 
 _PMT_TABLE = 0x02
 _PAT_TABLE = 0x00
-_NULL_PID = 0x1FFF
+_CAT_PID = 0x0001
 _MAX_PID = 0x1FFF
 _PCR_WRAP = (1 << 33) * 300
 # PcrTimestamps keeps the least arrival-minus-PCR offset of this bucket
@@ -69,6 +80,7 @@ _OFFSET_WINDOW_US = 5_000_000
 _OFFSET_RESET_US = 1_000_000
 # Video stream types: MPEG-1/2, MPEG-4 Part 2, H.264, H.265, H.266.
 _VIDEO_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x33})
+_SCTE35_TYPE = 0x86
 _MPEG2_KEY = (b'\x00\x00\x01\xb3', b'\x00\x00\x01\xb8')
 _START = b'\x00\x00\x01'
 
@@ -174,6 +186,22 @@ def track_issues(t: CatalogTrack, catalog: Optional[Catalog] = None) -> List[str
     return errors + warnings
 
 
+def track_init(catalog: Catalog, t: CatalogTrack) -> Optional[bytes]:
+    """A track's initialization data (§6.12) once checked (§10): None
+    unless it is inline, strict Base64 and whole source packets of the
+    track's packet size."""
+    entry = next((e for e in catalog.initDataList or ()
+                  if t.initRef is not None and e.id == t.initRef), None)
+    if entry is None or entry.type != INIT_TYPE_INLINE:
+        return None
+    try:
+        init = base64.b64decode(entry.data, validate=True)
+        check_payload(init, t.extra.get("mpeg2tsPacketSize", TS_PACKET))
+    except (MsftsError, binascii.Error, ValueError, TypeError):
+        return None
+    return init
+
+
 @dataclass
 class MsftsTrack:
     """The MSFTS fields of a catalog track entry a subscriber may use."""
@@ -201,6 +229,7 @@ class MsftsTrack:
 def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
                   program_number: Optional[int] = None,
                   pcr_pid: Optional[int] = None,
+                  scte35_pid: Optional[int] = None,
                   random_access: Optional[bool] = None,
                   init_ref: Optional[str] = None,
                   role: Optional[str] = None,
@@ -213,6 +242,8 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
         extra["mpeg2tsProgramNumber"] = program_number
     if pcr_pid is not None:
         extra["mpeg2tsPcrPid"] = pcr_pid
+    if scte35_pid is not None:
+        extra["mpeg2tsScte35Pid"] = scte35_pid
     if random_access is not None:
         extra["mpeg2tsRandomAccess"] = random_access
     return CatalogTrack(name=name, packaging=PACKAGING_MPEG2TS, isLive=True,
@@ -255,10 +286,12 @@ def _pes_pts(data, pos: int, end: int) -> Optional[int]:
 
 class Psi:
     """The PAT and the first program's PMT, from whole TS packets on
-    their PIDs. feed() returns True when a table it completes differs
-    from the last one."""
+    their PIDs. feed() takes the TS packet's offset and returns True when
+    a table it completes differs from the last one. A table's packets are
+    kept with the `prefix` octets before each (an M2TS prefix)."""
 
-    def __init__(self):
+    def __init__(self, prefix: int = 0):
+        self.prefix = prefix
         # PAT programs as (program_number, PMT PID); the first program's
         # PMT gives the PCR PID and the streams as (stream_type, PID).
         self.programs: List[Tuple[int, int]] = []
@@ -276,7 +309,8 @@ class Psi:
         return self.pat is not None and self.pmt is not None
 
     def feed(self, data, pos: int, pid: int, pusi: int) -> bool:
-        pkt = bytes(data[pos:pos + TS_PACKET])
+        src = bytes(data[pos - self.prefix:pos + TS_PACKET])
+        pkt = src[self.prefix:]
         afc = (pkt[3] >> 4) & 3
         if not afc & 1:
             return False
@@ -286,14 +320,14 @@ class Psi:
         payload = pkt[off:]
         if pusi:
             sec = bytearray(payload[1 + payload[0]:])
-            pkts = [pkt]
+            pkts = [src]
             self._sections[pid] = (pkts, sec)
         else:
             held = self._sections.get(pid)
             if held is None:
                 return False
             pkts, sec = held
-            pkts.append(pkt)
+            pkts.append(src)
             sec += payload
         if len(sec) < 3:
             return False
@@ -341,17 +375,21 @@ class Psi:
 
 
 class TsPackager:
-    """Unmodified MSFTS carriage: whole 188-byte TS packets, in arrival
-    order, `packets` to an object.
+    """Unmodified MSFTS carriage: whole source packets, in arrival order,
+    `packets` to an object. `packet_size` None takes 188 or 192 from the
+    input (the TS sync byte at offset 0 or 4 of _SYNC_PACKETS packets in
+    a row); 192-octet packets are carried with their prefix, and the TS
+    syntax is read after it.
 
     A group opens at each random access point of the first program in
     the PAT: a video PES start with the random_access_indicator, or with
     a sequence header (MPEG-1/2 video), SPS or IDR (H.264), or VPS, SPS
     or IRAP (H.265) in its first packet; without video, the first PES
-    start of the first stream a second after the group's. A run of PSI,
-    SI, null and adaptation-only packets right before it opens the group
-    with it. Packets before the first random access point are dropped
-    (`dropped`); bytes outside a packet are skipped (`resyncs`).
+    start of the first stream a second after the group's. The PSI (PAT,
+    CAT, PMTs) right before it opens the group with it; any other packet
+    in between stays in the previous group. Packets before the first
+    random access point are dropped (`dropped`); bytes outside a packet
+    are skipped (`resyncs`).
 
     A PAT that changes a field the track declares, the mode (one program
     or several) or an unmodified-program's program number, starts the
@@ -365,29 +403,44 @@ class TsPackager:
     timeline is continuous: a PCR wrap is unwrapped, and a discontinuity
     (flagged, or a PCR going back) goes on from the last two PCRs.
 
+    A source PCR step on the PCR PID (back, more than 1 s ahead, or after
+    a discontinuity_indicator; not a wrap) is counted (`pcr_steps`) and
+    logged at INFO with `name` and the Location it lands in. The packets
+    pass unchanged (§5.4) and groups still open at random access points.
+
     feed(chunk, now_us) returns the objects the chunk completes;
-    flush(now_us) the partial one once flush_due() has passed; close()
+    flush(now_us) the partial one once flush_due() has passed: flush_s
+    after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
     the rest at the end of the stream. The PAT, the first program's PMT
     and the mux rate measured from its PCR are kept for the catalog;
     `psi_changed` (a change within the track) and `bitrate_changed` are
     raised for the caller to clear."""
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
-                 flush_s: float = FLUSH_S):
+                 flush_s: float = FLUSH_S,
+                 packet_size: Optional[int] = None):
         if packets < 1:
             raise ValueError("packets must be positive")
+        if packet_size is not None and packet_size not in PACKET_SIZES:
+            raise ValueError(f"packet_size {packet_size} is not 188 or 192")
         self.packets = packets
-        self._obj = packets * TS_PACKET
+        self.packet_size: Optional[int] = None
+        self._pre = 0
+        self._obj = 0
         self._flush_us = int(flush_s * 1_000_000)
         self._buf = bytearray()
         self._pend = bytearray()
-        # Offset in _pend of a PSI/SI run that may lead the next group,
-        # and its first packet's arrival.
+        # Offset in _pend of a PSI run that may lead the next group, and
+        # its first packet's arrival.
         self._mark: Optional[int] = None
         self._mark_at = 0
         self._old = 0
         self._pend_at = 0
         self._now = 0
+        # Longest gap between chunks in this window and the last, µs.
+        self._gaps = [0, 0]
+        self._gaps_at = 0
+        self._fed_at: Optional[int] = None
         self._key = False
         self._pend_idx = 0
         self.generation = 1
@@ -400,6 +453,15 @@ class TsPackager:
         self.dropped = 0
         self.resyncs = 0
         self.psi = Psi()
+        if packet_size is not None:
+            self._set_size(packet_size)
+        # An open group takes packets; False before the first random
+        # access point of a track.
+        self._open = False
+        self.name: Optional[str] = None
+        self.pcr_steps = 0
+        self._in_group = 0
+        self._disc_flag = False
         self.rap_pid: Optional[int] = None
         self._rap_type: Optional[int] = None
         self._rap_pts: Optional[int] = None
@@ -446,6 +508,12 @@ class TsPackager:
                         + (p.pmt[1] if p.pmt else []))
 
     @property
+    def scte35_pid(self) -> Optional[int]:
+        """The first program's SCTE-35 PID, from its PMT."""
+        return next((pid for t, pid in self.psi.streams
+                     if t == _SCTE35_TYPE), None)
+
+    @property
     def mode(self) -> str:
         return (MODE_UNMODIFIED_PROGRAM if len(self.programs) <= 1
                 else MODE_UNMODIFIED_MULTIPLEX)
@@ -464,13 +532,16 @@ class TsPackager:
     def catalog_track(self, name: str, *, bitrate: Optional[int] = None,
                       target_latency: Optional[int] = None) -> CatalogTrack:
         """The track entry for this stream. A multiplex names no
-        reference program, so it claims no random access (§6.9) and
-        takes no role, as moq2ts publishes it."""
+        reference program, so it claims no random access (§6.9), takes
+        no role, as moq2ts publishes it, and names no SCTE-35 PID (§6.11).
+        A 192-octet track names no mpeg2tsTimestampMode: its prefix is
+        opaque (§6.10)."""
         program = self.mode == MODE_UNMODIFIED_PROGRAM
         return catalog_track(
-            name, mode=self.mode,
+            name, mode=self.mode, packet_size=self.packet_size or TS_PACKET,
             program_number=self.program_number if program else None,
             pcr_pid=self.pcr_pid if program else None,
+            scte35_pid=self.scte35_pid if program else None,
             random_access=True if program else None,
             init_ref=init_data_ref(name) if self.ready else None,
             role=(('video' if self.video else 'audio') if program else None),
@@ -479,6 +550,12 @@ class TsPackager:
     # -- packets --
 
     def feed(self, chunk, now_us: int) -> List[TsObject]:
+        if self._fed_at is not None:
+            if now_us - self._gaps_at >= _GAP_WINDOW_US:
+                self._gaps = [self._gaps[1], 0]
+                self._gaps_at = now_us
+            self._gaps[1] = max(self._gaps[1], now_us - self._fed_at)
+        self._fed_at = now_us
         self._now = now_us
         self._old = len(self._pend)
         if self._buf:
@@ -489,30 +566,77 @@ class TsPackager:
         out: List[TsObject] = []
         n = len(data)
         pos = 0
-        P = TS_PACKET
+        if self.packet_size is None:
+            pos = self._detect(data, False)
+            if self.packet_size is None:
+                self._buf = bytearray(data[pos:])
+                return out
+        P = self.packet_size
+        pre = self._pre
         while n - pos >= P:
-            if data[pos] != 0x47 or (n - pos >= 2 * P
-                                     and data[pos + P] != 0x47):
+            if data[pos + pre] != 0x47 or (n - pos >= 2 * P
+                                           and data[pos + P + pre] != 0x47):
                 pos += 1
                 self.resyncs += 1
                 continue
-            self._packet(data, pos, out)
+            self._packet(data, pos + pre, out)
             pos += P
         self._buf = bytearray(data[pos:])
         return out
 
+    def _set_size(self, size: int) -> None:
+        self.packet_size = size
+        self._pre = size - TS_PACKET
+        self._obj = self.packets * size
+        self.psi.prefix = self._pre
+
+    def _detect(self, data, end: bool) -> int:
+        """Settle the packet size at the first offset where _SYNC_PACKETS
+        packets of one size (at the end of the stream, all there are)
+        carry the sync byte; returns that offset, or how many bytes to
+        skip while undecided."""
+        n = len(data)
+        for pos in range(n):
+            for size in PACKET_SIZES:
+                k = _SYNC_PACKETS
+                if end:
+                    k = min(k, (n - pos) // size)
+                if not k or pos + k * size > n:
+                    continue
+                pre = size - TS_PACKET
+                if all(data[pos + pre + j * size] == 0x47 for j in range(k)):
+                    self._set_size(size)
+                    self.resyncs += pos
+                    return pos
+            if pos + _SYNC_PACKETS * M2TS_PACKET > n and not end:
+                self.resyncs += pos
+                return pos
+        self.resyncs += n
+        return n
+
     def flush_due(self) -> Optional[int]:
         """When the partial object must go, µs since the epoch; None
         when there is none, or only a PSI run waits for what follows."""
-        if not self.groups or not self._pend or self._mark == 0:
+        if not self._open or not self._pend or self._mark == 0:
             return None
-        return self._pend_at + self._flush_us
+        return self._pend_at + self._flush_us + self.fill_us
+
+    @property
+    def fill_us(self) -> int:
+        """How much longer an object of more than DEFAULT_PACKETS waits
+        to fill: its time at the measured mux rate plus the longest
+        recent gap between arrivals; 0 for one no larger, or before the
+        rate is measured."""
+        if self.packets <= DEFAULT_PACKETS or not self.bitrate:
+            return 0
+        return (self.packets * TS_PACKET * 8_000_000 // self.bitrate
+                + max(self._gaps))
 
     def flush(self, now_us: int) -> List[TsObject]:
         """The partial object; a PSI run stays for what follows it."""
         self._now = now_us
         out: List[TsObject] = []
-        if self.groups:
+        if self._open:
             self._emit_full(out)
             head = len(self._pend) if self._mark is None else self._mark
             if head:
@@ -523,15 +647,21 @@ class TsPackager:
 
     def close(self) -> List[TsObject]:
         """Everything held, at the end of the stream."""
+        out: List[TsObject] = []
+        if self.packet_size is None and self._buf:
+            buf, self._buf = self._buf, bytearray()
+            pos = self._detect(buf, True)
+            if self.packet_size is not None:
+                out = self.feed(buf[pos:], self._now)
         self._buf = bytearray()
         self._mark = None
-        return self.flush(self._now)
+        return out + self.flush(self._now)
 
     def _packet(self, data, pos: int, out: List[TsObject]) -> None:
         b1 = data[pos + 1]
         pid = ((b1 & 0x1F) << 8) | data[pos + 2]
         self.packets_in += 1
-        if pid < 0x20 or pid in self.psi.table_pids:
+        if pid <= _CAT_PID or pid in self.psi.table_pids:
             if pid == 0 or pid == self.psi.pmt_pid:
                 if self.psi.feed(data, pos, pid, b1 & 0x40):
                     self._psi()
@@ -539,33 +669,45 @@ class TsPackager:
                 self._cut = False
                 self._next_generation(out)
             if self._mark is None:
-                if not self.groups:
-                    self._pend.clear()
+                if not self._open:
+                    self._discard()
                 self._mark = len(self._pend)
                 self._mark_at = self._now
             self._append(data, pos)
             return
-        if pid == self.pcr_pid:
-            self._pcr(data, pos)
-        if pid != _NULL_PID and data[pos + 3] & 0x10:
-            if (pid == self.rap_pid and b1 & 0x40 and self.ready
-                    and self._is_rap(data, pos)):
-                self._open_group(data, pos, out)
-                return
-            # Elementary stream data: the PSI run leads no group.
-            self._mark = None
-            if not self.groups:
-                self._pend.clear()
-        if not self.groups and self._mark is None:
+        step = self._pcr(data, pos) if pid == self.pcr_pid else None
+        if (pid == self.rap_pid and b1 & 0x40 and data[pos + 3] & 0x10
+                and self.ready and self._is_rap(data, pos)):
+            self._open_group(data, pos, out)
+            if step is not None:
+                self._log_step(step, (self.group_id, 0))
+            return
+        # Any other packet: the PSI run before it leads no group.
+        self._mark = None
+        if not self._open:
+            self._discard()
             self.dropped += 1
             if self.dropped == _RAP_WARN_PACKETS and not self._warned:
                 self._warned = True
                 logger.warning(f"msfts: no random access point in "
                                f"{_RAP_WARN_PACKETS} packets; nothing sent")
+            if step is not None:
+                self._log_step(step, None)
             return
         self._append(data, pos)
-        if self.groups:
-            self._emit_full(out)
+        if step is not None:
+            self._log_step(step, (self.group_id, self._in_group))
+        self._emit_full(out)
+
+    def _log_step(self, step: str, at: Optional[Tuple[int, int]]) -> None:
+        where = "before the first group" if at is None else f"at {at[0]}.{at[1]}"
+        logger.info(f"msfts: {self.name or 'track'}: source PCR step "
+                    f"{step} {where}")
+
+    def _discard(self) -> None:
+        """Drop what is held while no group is open."""
+        self.dropped += len(self._pend) // (self.packet_size or TS_PACKET)
+        self._pend.clear()
 
     def _psi(self) -> None:
         """A PAT or PMT that differs from the last one."""
@@ -590,13 +732,14 @@ class TsPackager:
         """End the open track before the PSI run that changed it; the
         run waits for the next track's first random access point."""
         head = len(self._pend) if self._mark is None else self._mark
-        if self.groups and head:
+        if self._open and head:
             self._emit(head, out)
         else:
             self._drop(head)
         self._mark = 0 if self._pend else None
         self.generation += 1
         self.groups = 0
+        self._open = False
         self._key = False
         self._group_pts = None
         self.psi_changed = False
@@ -608,11 +751,11 @@ class TsPackager:
         if not self._pend:
             self._pend_at = self._now
             self._pend_idx = self.packets_in - 1
-        self._pend += data[pos:pos + TS_PACKET]
+        self._pend += data[pos - self._pre:pos + TS_PACKET]
 
     def _drop(self, size: int) -> None:
         del self._pend[:size]
-        self._pend_idx += size // TS_PACKET
+        self._pend_idx += size // (TS_PACKET + self._pre)
 
     def _pcr_at(self, idx: int) -> Optional[int]:
         """Packet `idx` on the PCR timeline: between the PCRs around it,
@@ -640,7 +783,8 @@ class TsPackager:
                             self.generation, self.group_id, pts,
                             self._pcr_at(self._pend_idx)))
         del pend[:size]
-        self._pend_idx += size // TS_PACKET
+        self._pend_idx += size // (TS_PACKET + self._pre)
+        self._in_group += 1
         self._key = False
         if self._mark is not None:
             self._mark -= size
@@ -652,7 +796,8 @@ class TsPackager:
     def _emit_full(self, out: List[TsObject]) -> None:
         obj = self._obj
         if (self._mark is not None
-                and len(self._pend) - self._mark > _RUN_PACKETS * TS_PACKET):
+                and len(self._pend) - self._mark
+                > _RUN_PACKETS * (TS_PACKET + self._pre)):
             self._mark = None   # no random access point followed the PSI
         limit = len(self._pend) if self._mark is None else self._mark
         while limit >= obj:
@@ -665,12 +810,14 @@ class TsPackager:
         holds the random access point (§5.2), so a run of `packets` or
         more makes it longer."""
         head = len(self._pend) if self._mark is None else self._mark
-        if self.groups and head:
+        if self._open and head:
             self._emit(head, out)
         elif head:
             self._drop(head)
         self._mark = None
         self._key = True
+        self._open = True
+        self._in_group = 0
         self.groups += 1
         self.group_id += 1
         self._append(data, pos)
@@ -731,14 +878,18 @@ class TsPackager:
             i = seg.find(_START, i + 3)
         return False
 
-    def _pcr(self, data, pos: int) -> None:
+    def _pcr(self, data, pos: int) -> Optional[str]:
         """Keep the PCR on a continuous timeline; measure the mux rate
-        from the packets between two a second or more apart."""
-        if not data[pos + 3] & 0x20 or data[pos + 4] < 7:
-            return
+        from the packets between two a second or more apart. Returns a
+        source PCR step's size, counted in pcr_steps."""
+        if not data[pos + 3] & 0x20 or not data[pos + 4]:
+            return None
         flags = data[pos + 5]
-        if not flags & 0x10:
-            return
+        if flags & 0x80:
+            self._disc_flag = True
+        if not flags & 0x10 or data[pos + 4] < 7:
+            return None
+        flagged, self._disc_flag = self._disc_flag, False
         b = data[pos + 6:pos + 12]
         pcr = ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1 | b[4] >> 7)
                * 300 + ((b[4] & 1) << 8 | b[5]))
@@ -748,20 +899,29 @@ class TsPackager:
         if pcrs and full < pcrs[-1][0] - _PCR_WRAP // 2:
             self._pcr_base += _PCR_WRAP
             full += _PCR_WRAP
+        step = None
+        if pcrs:
+            d = (full - pcrs[-1][0]) % _PCR_WRAP
+            if d >= _PCR_WRAP // 2:
+                d -= _PCR_WRAP
+            if flagged or d < 0 or d > _PCR_JUMP:
+                self.pcr_steps += 1
+                step = f"{d // 27_000:+d} ms" + (
+                    " (discontinuity_indicator)" if flagged else "")
         if pcrs and (flags & 0x80 or full < pcrs[-1][0]):
             # A discontinuity: go on where the last two PCRs put it.
             last, at = pcrs[-1]
-            step = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
+            rate = ((last - pcrs[-2][0]) / (at - pcrs[-2][1])
                     if len(pcrs) > 1 and at > pcrs[-2][1] else 0)
-            expect = last + int((idx - at) * step)
+            expect = last + int((idx - at) * rate)
             self._pcr_base += expect - full
             full = expect
         pcrs.append((full, idx))
         if self.bitrate is not None:
-            return
+            return step
         if self._pcr0 is None or flags & 0x80:
             self._pcr0 = (pcr, self.packets_in)
-            return
+            return step
         pcr0, n0 = self._pcr0
         dt = pcr - pcr0
         if not 0 < dt <= 10 * 27_000_000:
@@ -770,124 +930,13 @@ class TsPackager:
             self.bitrate = ((self.packets_in - n0) * TS_PACKET * 8
                             * 27_000_000 // dt)
             self.bitrate_changed = True
+        return step
 
 
 # -- subscriber: objects back in order ---------------------------------
 
-class PacketOrder:
-    """Objects of an mpeg2ts track released in Group ID and Object ID
-    order (§5.1), each as soon as that order allows.
-
-    The first object pushed sets the start. Objects of a later group wait
-    while the current group is open; end_group() (its stream ended, or an
-    End of Group) releases them, and so does timeout() once they have
-    waited `hold_s` with no progress, skipping what is missing
-    (`skipped`). An object behind what was released is dropped (`late`).
-    Items are opaque; None stands for a rejected object."""
-
-    def __init__(self, hold_s: float = HOLD_S):
-        self.hold_s = hold_s
-        self._started = False
-        self._group = 0
-        self._next = 0
-        self._done = False
-        self._held: Dict[int, Dict[int, Any]] = {}
-        self._ended: Set[int] = set()
-        self._since: Optional[float] = None
-        self.late = 0
-        self.skipped = 0
-
-    @property
-    def deadline(self) -> Optional[float]:
-        """When timeout() gives up waiting; None when nothing waits."""
-        return None if self._since is None else self._since + self.hold_s
-
-    @property
-    def held(self) -> int:
-        return sum(len(h) for h in self._held.values())
-
-    def push(self, group: int, obj: int, item, now: float) -> List[tuple]:
-        """(group, object, item) of each object this one releases."""
-        out: List[tuple] = []
-        if not self._started:
-            self._started = True
-            self._group, self._next = group, obj
-        cur = self._group
-        if group < cur or (group == cur and obj < self._next):
-            self.late += 1
-            return out
-        if group == cur and obj == self._next:
-            out.append((group, obj, item))
-            self._next += 1
-        elif (self._done and obj == 0 and group > cur
-              and not any(g < group for g in self._held)):
-            self._group, self._next, self._done = group, 1, False
-            out.append((group, obj, item))
-        else:
-            self._held.setdefault(group, {})[obj] = item
-        self._settle(now, out)
-        return out
-
-    def end_group(self, group: int, now: float) -> List[tuple]:
-        """Group `group` delivers nothing more."""
-        out: List[tuple] = []
-        if not self._started or group < self._group:
-            return out
-        if group == self._group:
-            self._done = True
-        else:
-            self._ended.add(group)
-        self._settle(now, out)
-        return out
-
-    def timeout(self, now: float) -> List[tuple]:
-        """Past the deadline, skip to the next object held."""
-        out: List[tuple] = []
-        due = self.deadline
-        if due is None or now < due or not self._held:
-            return out
-        g = min(self._held)
-        if g != self._group:
-            self._group, self._done = g, False
-        self._next = min(self._held[g])
-        self.skipped += 1
-        self._since = None
-        self._settle(now, out)
-        return out
-
-    def drain(self) -> List[tuple]:
-        """Everything held, in order."""
-        out = [(g, o, self._held[g][o]) for g in sorted(self._held)
-               for o in sorted(self._held[g])]
-        self._held.clear()
-        self._since = None
-        return out
-
-    def _settle(self, now: float, out: List[tuple]) -> None:
-        progressed = bool(out)
-        while True:
-            g = self._group
-            h = self._held.get(g)
-            while h and self._next in h:
-                out.append((g, self._next, h.pop(self._next)))
-                self._next += 1
-                progressed = True
-            if h is not None and not h:
-                del self._held[g]
-            if g in self._ended:
-                self._ended.discard(g)
-                self._done = True
-            if self._done and self._held:
-                nxt = min(self._held)
-                if 0 in self._held[nxt]:
-                    self._group, self._next, self._done = nxt, 0, False
-                    continue
-            break
-        self._ended = {e for e in self._ended if e > self._group}
-        if not self._held:
-            self._since = None
-        elif progressed or self._since is None:
-            self._since = now
+# The order a subscriber releases objects in, shared by every packaging.
+PacketOrder = MediaOrder
 
 
 # -- tracks ---------------------------------------------------------------
@@ -955,7 +1004,11 @@ class MsftsTrackPublisher(LocTrackPublisher):
     """Publishes an mpeg2ts track: each send_frame() payload is one
     object of whole TS packets, a key frame opening a group at a random
     access point. No LOC property rides the objects; `frindell` (a
-    PcrTimestamps) adds the draft-frindell-moq-timestamp ones."""
+    PcrTimestamps) adds the draft-frindell-moq-timestamp ones.
+    `pcr_steps` is the source PCR steps its packager has seen."""
+
+    pcr_steps = 0
+    _session_properties = False
 
     def __init__(self, session, namespace: str, trackname: str, *,
                  priority: int = 128, fetch_history_bytes: int = 0,
@@ -976,20 +1029,40 @@ class MsftsTrackPublisher(LocTrackPublisher):
 
     def _object_extensions(self, frame: LocFrame, group_start: bool,
                            session=None) -> Dict[int, Any]:
-        """The object's own properties, shared by every peer; none on
-        d14, which has no TIMESCALE to give OBJECT_TIMESTAMP."""
-        exts = frame.extensions
-        if not exts or not (session or self.session)._profile.track_properties:
-            return {}
-        return exts
+        """The object's own properties, shared by every peer."""
+        return frame.extensions or {}
 
 
 class MsftsTrackSubscriber(LocTrackSubscriber):
     """Subscribes to an mpeg2ts track. on_frame(frame, group_id,
     object_id) gets the objects in Group ID and Object ID order through
-    a PacketOrder; on_arrival sees them as they arrive. An object that is
-    not whole source packets of `packet_size` is rejected
-    (`objects_rejected`). `order` counts late and skipped objects."""
+    a MediaOrder; on_arrival sees them as they arrive. Each frame
+    carries `rx_ns`, its object's network arrival, and `src`, "live" or
+    "fetch". An object that is not whole source packets of
+    `packet_size` is rejected (`objects_rejected`). `order` counts late
+    and skipped objects.
+
+    With `deadline_s` (the subscription's delivery timeout) each object
+    is due its media time plus that budget: its PCR, or the last one
+    before it, through `playout_clock` (raw 27 MHz PCR to monotonic ns,
+    None while unknown; a TsPlayout's pcr_wall_ns()) when set, else a
+    MediaClock. Without it the order holds `hold_s` from its last
+    progress.
+
+    With `repair_s`, Objects the subscription will not deliver (the rest
+    of a group whose stream was reset other than by DELIVERY_TIMEOUT,
+    groups skipped over but not right after such a reset, objects the
+    order has waited half its hold or budget for)
+    are FETCHed from the publisher one subscriber priority below the
+    subscription, when the time before the order passes them exceeds the
+    session's smoothed RTT (`repairs_skipped` otherwise). The order waits
+    for a repair only until its own deadline, which repaired Objects do
+    not extend: one is placed if the order has not passed it, else
+    dropped (`repairs_late`). A FETCH not
+    done in `repair_s` is cancelled: `repairs` FETCHes sent, `repaired`
+    Objects placed, `repairs_expired` given up. A FETCH refused, cut
+    short or empty is sent again through each session `repair_sources()`
+    returns, in turn, within the same budget."""
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -997,31 +1070,80 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                  on_frame: Optional[Callable] = None,
                  on_arrival: Optional[Callable] = None,
                  auth_token: Optional[bytes] = None,
-                 timestamp_errors: str = 'cancel'):
+                 timestamp_errors: str = 'cancel',
+                 repair_s: float = 0.0, deadline_s: float = 0.0):
         super().__init__(session, namespace, cast(str, trackname),
                          on_frame=on_frame, auth_token=auth_token,
                          on_arrival=on_arrival,
                          timestamp_errors=timestamp_errors)
         self.packet_size = packet_size
-        self.order = PacketOrder(hold_s)
+        self.order = MediaOrder(hold_s, budget_s=deadline_s or None)
+        self.playout_clock: Optional[Callable[[int], Optional[int]]] = None
+        self._clock = MediaClock()
+        # The last live PCR (27 MHz, unwrapped); the media time of the
+        # last live and last fetched object, for objects with no PCR.
+        self._pcr: Optional[int] = None
+        self._media_at: Dict[bool, float] = {}
+        self.repair_s = repair_s
+        self.repairs = 0
+        self.repaired = 0
+        self.repairs_expired = 0
+        self.repairs_skipped = 0
+        self._top: Dict[int, int] = {}
+        self._top_group: Optional[int] = None
+        # The last group a DELIVERY_TIMEOUT reset ended at the top.
+        self._dt_group: Optional[int] = None
+        # (session, Request ID) -> [span, groups, due, sessions tried,
+        # Objects brought].
+        self._repairs: Dict[Tuple[Any, int], list] = {}
+        # Gaps already FETCHed after a stall.
+        self._stalls: Set[Tuple[int, int]] = set()
+        # Groups whose skipped repair was logged.
+        self._skip_logged: Set[int] = set()
+        # Other sessions a repair may try when `session` cannot serve it.
+        self.repair_sources: Optional[Callable[[], list]] = None
         self._timer = None
         self._due: Optional[float] = None
+        # The object being handled: its receive time (µs) and source.
+        self._rx_us: Optional[int] = None
+        self._src = 'live'
         # Set at End of Track or PUBLISH_DONE; on_end() is then called.
         self.ended = False
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
+        self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
 
-    async def subscribe(self, *args, **kwargs):
-        await super().subscribe(*args, **kwargs)
+    @property
+    def repairs_late(self) -> int:
+        return self.order.late_fetched
+
+    async def subscribe(self, *args, priority: Optional[int] = None,
+                        **kwargs):
+        live = MOQT_DEFAULT_PRIORITY if priority is None else priority
+        self.repair_priority = min(255, live + 1)
+        await super().subscribe(*args, priority=priority, **kwargs)
         self.session.register_stream_end_handler(self.track_alias,
                                                  self._stream_ended)
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
+        if not clean and self.repair_s:
+            if reset_code == StreamResetCode.DELIVERY_TIMEOUT:
+                # Too late to repair, as are the groups the publisher
+                # skips right after it.
+                if self._top_group is None or group_id >= self._top_group:
+                    self._top_group = self._dt_group = group_id
+            elif self._repair(group_id, self._top.get(group_id, -1) + 1,
+                              group_id):
+                return
         self._release(self.order.end_group(group_id, _loop_time()))
 
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
         status = getattr(msg, "status", None)
+        if self.repair_s and status in (None, ObjectStatus.NORMAL):
+            gid = getattr(msg, 'group_id', None)
+            self._seen(group_id if gid is None else gid, msg.object_id)
+        self._rx_us = recv_us
         super()._on_object(msg, size, recv_us, group_id, subgroup_id)
         if status in (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK):
             gid = getattr(msg, 'group_id', None)
@@ -1029,6 +1151,125 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._release(self.order.end_group(gid, _loop_time()))
         if status == ObjectStatus.END_OF_TRACK:
             self._done(None)
+
+    def _seen(self, group: int, obj: int) -> None:
+        """Track the highest Object per group; a jump over whole groups
+        repairs them."""
+        top = self._top_group
+        if top is not None and group > top + 1 and top != self._dt_group:
+            self._repair(top + 1, 0, group - 1)
+        if top is None or group > top:
+            self._top_group = group
+            for g in [g for g in self._top if g < group - 8]:
+                del self._top[g]
+        if obj > self._top.get(group, -1):
+            self._top[group] = obj
+
+    def _repair(self, first_group: int, first_object: int,
+                last_group: int, end_object: int = 0) -> bool:
+        """FETCH {first_group, first_object} to the end of last_group, or
+        to just before {last_group, end_object} when end_object is set,
+        if it can arrive before the order passes it, and have the order
+        wait for those groups. A group the FETCH ends partway through is
+        not ended by it. False when not sent."""
+        groups = range(first_group, last_group + (0 if end_object else 1))
+        now = _loop_time()
+        left = self.order.left(first_group, first_object, now)
+        if not _in_time(self.session, left):
+            self._skipped(first_group, left, self.session)
+            return False
+        self.order.wait(groups)
+        span = (first_group, first_object, last_group, end_object)
+        if self._send_repair(span, groups, now + self.repair_s,
+                             self.session, []):
+            return True
+        self._end_repair(groups)
+        return False
+
+    def _skipped(self, group: int, left: float, session) -> None:
+        self.repairs_skipped += 1
+        if group in self._skip_logged:
+            return
+        self._skip_logged = {g for g in self._skip_logged if g > group - 8}
+        self._skip_logged.add(group)
+        rtt = _srtt_s(session)
+        logger.debug(f"msfts: {self.trackname}: no repair from group "
+                     f"{group}: {left * 1000:.0f} ms left, smoothed RTT "
+                     f"{'?' if rtt is None else f'{rtt * 1000:.0f}'} ms")
+
+    def _send_repair(self, span: tuple, groups: range, due: float,
+                     session, tried: list) -> bool:
+        """FETCH `span` through `session`; False when it cannot be sent."""
+        first_group, first_object, last_group, end_object = span
+        try:
+            msg = session.fetch(
+                self.namespace, self.trackname,
+                subscriber_priority=self.repair_priority,
+                start_group=first_group, start_object=first_object,
+                end_group=last_group, end_object=end_object,
+                on_object=partial(self._on_fetch_object, session))
+        except Exception as e:
+            logger.warning(f"msfts: {self.trackname}: repair of groups "
+                           f"{first_group}-{last_group} not sent: {e}")
+            return False
+        self.repairs += 1
+        tried.append(session)
+        key = (session, msg.request_id)
+        self._repairs[key] = [span, groups, due, tried, 0]
+        asyncio.ensure_future(self._await_repair(key))
+        return True
+
+    def _on_fetch_object(self, session, msg, size, recv_us,
+                         request_id) -> None:
+        rep = self._repairs.get((session, request_id))
+        if rep is None:
+            return
+        if getattr(msg, "status", None) in (None, ObjectStatus.NORMAL):
+            rep[4] += 1
+        self._src = 'fetch'
+        try:
+            self._on_object(msg, size, recv_us, msg.group_id,
+                            getattr(msg, 'subgroup_id', 0))
+        finally:
+            self._src = 'live'
+
+    async def _await_repair(self, key: Tuple[Any, int]) -> None:
+        session, request_id = key
+        rep = self._repairs.get(key)
+        if rep is None:
+            return
+        span, groups, due, tried, _ = rep
+        done = await session.await_fetch_done(
+            request_id, timeout=max(0.0, due - _loop_time()))
+        rep = self._repairs.pop(key, None)
+        got = rep[4] if rep is not None else 0
+        if not done:
+            cancel = getattr(session, 'cancel_fetch', None)
+            if cancel is not None:
+                cancel(request_id)
+        if not done or not got:
+            # Refused, cut short or empty: another source may hold it.
+            now = _loop_time()
+            left = min(due - now, self.order.left(span[0], span[1], now))
+            late = None
+            for alt in (self.repair_sources() if self.repair_sources
+                        else ()):
+                if alt in tried:
+                    continue
+                if not _in_time(alt, left):
+                    late = alt
+                elif self._send_repair(span, groups, due, alt, tried):
+                    return
+            if late is not None:
+                self._skipped(span[0], left, late)
+        if not done:
+            self.repairs_expired += 1
+        self._end_repair(groups)
+
+    def _end_repair(self, groups: range) -> None:
+        now = _loop_time()
+        for g in groups:
+            self._release(self.order.end_group(g, now))
 
     def _done(self, msg) -> None:
         if self.ended:
@@ -1047,15 +1288,27 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             if self.objects_rejected <= 3:
                 logger.warning(f"msfts: {self.trackname}: object "
                                f"{group_id}.{msg.object_id} rejected: {e}")
-            self._release(self.order.push(group_id, msg.object_id, None,
-                                          _loop_time()))
+            now = _loop_time()
+            self._release(self.order.push(
+                group_id, msg.object_id, None, now,
+                fetched=self._src == 'fetch',
+                media_at=self._media_time(payload, now)))
             return None
         return payload
 
     def _deliver(self, frame: LocFrame, group_id: int,
                  object_id: int) -> None:
-        self._release(self.order.push(group_id, object_id, frame,
-                                      _loop_time()))
+        fetched = self._src == 'fetch'
+        frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
+        frame.src = self._src
+        order = self.order
+        dropped = order.late_fetched + order.early
+        now = _loop_time()
+        out = order.push(group_id, object_id, frame, now, fetched=fetched,
+                         media_at=self._media_time(frame.payload, now))
+        if fetched and order.late_fetched + order.early == dropped:
+            self.repaired += 1
+        self._release(out)
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""
@@ -1067,6 +1320,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 if frame is not None:
                     self.on_frame(frame, g, o)
         due = self.order.deadline
+        if due is not None and self._stall() is not None:
+            # A stall is FETCHed halfway, while it can still arrive.
+            due -= self.order.span / 2
         if due == self._due:
             return
         if self._timer is not None:
@@ -1077,15 +1333,92 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._timer = asyncio.get_running_loop().call_at(due,
                                                              self._on_timer)
 
+    def _stall(self) -> Optional[Tuple[int, int, int]]:
+        """The gap the order waits for, if no repair has asked for it."""
+        gap = self.order.gap() if self.repair_s else None
+        if gap is None or gap[:2] in self._stalls:
+            return None
+        at = gap[:2]
+        for (fg, fo, lg, eo), *_ in self._repairs.values():
+            if (fg, fo) <= at and (at[0] < lg or (at[0] == lg and (
+                    not eo or at[1] < eo))):
+                return None
+        return gap
+
     def _on_timer(self) -> None:
         self._timer = None
         self._due = None
+        gap = self._stall()
+        if gap is not None:
+            g, first, end = gap
+            self._stalls = {k for k in self._stalls if k[0] > g - 8}
+            self._stalls.add((g, first))
+            if self._repair(g, first, g, end_object=end):
+                logger.info(f"msfts: {self.trackname}: no object "
+                            f"{g}.{first} in {self.order.span / 2:g} s; "
+                            f"fetching it")
+            self._release([])
+            return
         released = self.order.timeout(_loop_time())
         if released:
+            why = ("past its deadline" if self.order.budget_s
+                   else f"in {self.order.hold_s:g} s")
             logger.warning(f"msfts: {self.trackname}: no end of the open "
-                           f"group in {self.order.hold_s:g} s; skipped "
-                           f"ahead")
+                           f"group {why}; skipped ahead")
         self._release(released)
+
+    def _media_time(self, payload, now: float) -> Optional[float]:
+        """The object's media time on the loop clock, s: by its first
+        PCR, or the last one before it; None without a budget or a PCR
+        yet, or when the playout clock puts it implausibly far off."""
+        if self.order.budget_s is None:
+            return None
+        fetched = self._src == 'fetch'
+        raw = first_pcr(payload, self.packet_size)
+        if raw is None:
+            return self._media_at.get(fetched)
+        last = self._pcr
+        full = raw if last is None else last + (raw - last) % _PCR_WRAP
+        if last is not None and full - last >= _PCR_WRAP // 2:
+            full -= _PCR_WRAP
+        if not fetched:
+            self._pcr = full
+        at = None
+        clock = self.playout_clock
+        if clock is not None:
+            ns = clock(raw)
+            if ns is not None and abs(ns / 1e9 - now) < MediaClock.JUMP_S:
+                at = ns / 1e9
+        if at is None:
+            at = self._clock.at(full / 27_000_000, now, not fetched)
+        self._media_at[fetched] = at
+        return at
+
+
+def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
+    """The first PCR (27 MHz) among an object's packets, or None."""
+    pre = packet_size - TS_PACKET
+    for i in range(pre, len(payload) - TS_PACKET + 1, packet_size):
+        if (payload[i + 3] & 0x20 and payload[i + 4] >= 7
+                and payload[i + 5] & 0x10):
+            b = payload[i + 6:i + 12]
+            return ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
+                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]))
+    return None
+
+
+def _srtt_s(session) -> Optional[float]:
+    """The session's smoothed RTT in seconds; None when unknown."""
+    stats = getattr(session, '_path_stats', None)
+    rtt = stats().get('rtt') if callable(stats) else None
+    return rtt / 1e6 if rtt else None
+
+
+def _in_time(session, left: float) -> bool:
+    """A FETCH through `session` can arrive in the `left` seconds before
+    its data is passed: more than the smoothed RTT, or any when unknown."""
+    rtt = _srtt_s(session)
+    return left > (rtt or 0.0)
 
 
 def _loop_time() -> float:
@@ -1100,7 +1433,8 @@ __all__ = [
     "HOLD_S", "MODES", "MODE_UNMODIFIED_PROGRAM",
     "MODE_UNMODIFIED_MULTIPLEX", "MODE_PER_PROGRAM", "MODE_ES_PACKETS",
     "MsftsError", "MsftsTrack", "TsObject", "TsPackager", "PacketOrder",
+    "first_pcr",
     "PcrTimestamps", "MsftsTrackPublisher", "MsftsTrackSubscriber",
     "check_payload",
-    "catalog_track", "init_data_ref", "track_issues",
+    "catalog_track", "init_data_ref", "track_init", "track_issues",
 ]

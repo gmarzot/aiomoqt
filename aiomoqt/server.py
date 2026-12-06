@@ -3,7 +3,8 @@ import errno
 import socket
 import weakref
 from asyncio.futures import Future
-from typing import Any, Coroutine, Iterable, List, Optional, Tuple, Union
+from typing import (Any, Callable, Coroutine, Iterable, List, Optional,
+                    Tuple, Union)
 
 from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.asyncio.dispatch import serve_dispatch
@@ -104,16 +105,20 @@ class MOQTServer(MOQTPeer):
         max_filter_ranges: int = 0,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         auth: Optional[CatAuth] = None,
+        session_metrics: Optional[bool] = False,
     ):
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
+        # Serve the `.session` metrics track to each peer (d18+,
+        # experimental).
+        self.session_metrics = bool(session_metrics)
         self.host = host
         self.port = port
         self.path = path
         self.use_quic = use_quic
         # Public API: supported_drafts is the set of IETF draft numbers
-        # (e.g. 16, or [16, 14]) this server accepts; None means "accept
+        # (e.g. 16, or [18, 16]) this server accepts; None means "accept
         # every supported draft". Stored as a non-empty list of draft
         # numbers, newest first; the wire forms (ALPN / IETF version
         # code) are only translated when building ALPN or (de)serializing
@@ -161,6 +166,8 @@ class MOQTServer(MOQTPeer):
         self.quiet_peers = tuple(quiet_peers)
         # Requires a token in SETUP and checks requests against it; None
         # admits everything.
+        if auth is not None and not callable(getattr(auth, 'admit', None)):
+            raise ValueError(f"auth: {auth!r} cannot verify tokens")
         self.auth = auth
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.
@@ -173,6 +180,7 @@ class MOQTServer(MOQTPeer):
         self._refusal: Optional[str] = None
         # Sessions this server closed, until their connections end.
         self._closing: weakref.WeakSet = weakref.WeakSet()
+        self._session_handlers: List[Callable[[Any], None]] = []
 
     def serve(self) -> Coroutine[Any, Any, Any]:
         """Start the MOQT server."""
@@ -270,11 +278,8 @@ class MOQTServer(MOQTPeer):
 
         # WT-Protocol allowlist in supported_drafts order, as for raw-QUIC
         # ALPN: aiopquic selects the first one the client offered and
-        # refuses an offer with no match. Drafts >= 15 negotiate this way
-        # ("moqt-NN"); d14 uses the legacy in-band CLIENT_SETUP path.
-        wt_supported = [f"moqt-{d}"
-                        for d in self.supported_drafts
-                        if d >= 15] or None
+        # refuses an offer with no match.
+        wt_supported = [f"moqt-{d}" for d in self.supported_drafts]
         return serve_webtransport(
             self.host, self.port, self.path or "",
             handler=handler,
@@ -352,11 +357,30 @@ class MOQTServer(MOQTPeer):
         # Omitted at 1, so an aiopquic without workers= still serves.
         return {"workers": self.workers} if self.workers != 1 else {}
 
+    def register_session_handler(self,
+                                 handler: Callable[[Any], None]) -> None:
+        """Call handler(session) as each session arriving from now on
+        completes setup."""
+        self._session_handlers.append(handler)
+
     def _adopt(self, session):
         self._live.add(session)
         if self._refusal is not None:
             self._loop.call_soon(self.refuse, session)
+        if self._session_handlers:
+            session._moqt_session_setup.add_done_callback(
+                lambda fut: self._setup_done(session, fut))
         return session
+
+    def _setup_done(self, session, fut) -> None:
+        if (fut.cancelled() or fut.exception() is not None
+                or fut.result() is not True):
+            return
+        for handler in self._session_handlers:
+            try:
+                handler(session)
+            except Exception:
+                logger.exception("session handler failed")
 
     def refuse_sessions(self, reason: str = "server shutting down") -> None:
         """Close every session that arrives from now on (NO_ERROR) before

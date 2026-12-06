@@ -1,10 +1,13 @@
 """MSFTS (draft-gregoire-moq-msfts-02): object and catalog vectors, valid
-and malformed; the publisher's packager against a stream built in-test
-from ISO 13818-1; the subscriber's reordering; and two mpeg2ts tracks on
-one session through the relay over raw QUIC and WebTransport."""
+and malformed, and a catalog captured from moq2ts; the publisher's
+packager against a stream built in-test from ISO 13818-1, in 188- and
+192-octet packets, across source PCR steps; the subscriber's
+reordering; and two mpeg2ts tracks on one session through the relay over
+raw QUIC and WebTransport."""
 import asyncio
-import base64
 import json
+import logging
+import os
 import shutil
 import struct
 import subprocess
@@ -123,7 +126,7 @@ class Mux:
         self.out.append(pkt)
 
     def pes(self, pid, es, pts, *, key=False, rai=None, pcr=None,
-            stream_id=0xE0):
+            stream_id=0xE0, disc=False):
         data = pes_head(stream_id, pts) + es
         chunks = [data[i:i + 184] for i in range(0, len(data), 184)]
         if rai or pcr is not None:
@@ -131,7 +134,7 @@ class Mux:
             room = 184 - 2 - (6 if pcr is not None else 0)
             chunks = [data[:room]] + [data[i:i + 184]
                                       for i in range(room, len(data), 184)]
-        self.put(pid, chunks, rai=bool(rai), pcr=pcr)
+        self.put(pid, chunks, rai=bool(rai), pcr=pcr, disc=disc)
 
     def data(self):
         return b''.join(self.out)
@@ -143,10 +146,12 @@ MPEG2_P = b'\x00\x00\x01\x00\x00\x17'
 
 def gop_stream(gops=3, frames=6, *, rai=True, lead=True, video=MPEG2_I,
                other=MPEG2_P, streams=((0x02, VIDEO_PID), (0x03, AUDIO_PID)),
-               programs=((1, PMT_PID),), size=900):
-    """A CBR-like stream: each GOP opens with SDT, PAT, PMT, a null and a
-    PCR-only packet, then a key frame; audio and nulls between frames.
-    Returns (bytes, packet index of each GOP's SDT, of its key frame)."""
+               programs=((1, PMT_PID),), size=900,
+               pre=('sdt', 'null', 'pcr', 'pat', 'pmt')):
+    """A CBR-like stream: each GOP opens with the `pre` packets (SDT, null,
+    PCR-only, PAT, the PMTs), then a key frame; audio and nulls between
+    frames. Returns (bytes, packet index of each group's start: the PSI
+    right before its key frame, else the key frame; of its key frame)."""
     m = Mux()
     if lead:
         m.pes(VIDEO_PID, other + b'\x55' * size, 0)      # before any PSI
@@ -154,19 +159,32 @@ def gop_stream(gops=3, frames=6, *, rai=True, lead=True, video=MPEG2_I,
     starts = []
     raps = []
     pts = 90_000
+
+    def table(pid, make):
+        m.raw(make(m.cc.get(pid, 0)))
+        m.cc[pid] = (m.cc.get(pid, 0) + 1) & 0xF
+
     for g in range(gops):
-        starts.append(len(m.out))
-        m.raw(sdt(m.cc.get(SDT_PID, 0)))
-        m.cc[SDT_PID] = (m.cc.get(SDT_PID, 0) + 1) & 0xF
-        m.raw(pat(programs, m.cc.get(0, 0)))
-        m.cc[0] = (m.cc.get(0, 0) + 1) & 0xF
-        for n, pmt_pid in programs:
-            m.raw(pmt(streams, cc=m.cc.get(pmt_pid, 0), pid=pmt_pid,
-                      program=n))
-            m.cc[pmt_pid] = (m.cc.get(pmt_pid, 0) + 1) & 0xF
-        m.raw(null())
-        m.put(VIDEO_PID, [b''], pcr=pts * 300, pusi=False)  # PCR only
+        run = None
+        for kind in pre:
+            if kind in ('pat', 'pmt'):
+                run = len(m.out) if run is None else run
+            else:
+                run = None
+            if kind == 'sdt':
+                table(SDT_PID, sdt)
+            elif kind == 'null':
+                m.raw(null())
+            elif kind == 'pcr':
+                m.put(VIDEO_PID, [b''], pcr=pts * 300, pusi=False)
+            elif kind == 'pat':
+                table(0, lambda cc: pat(programs, cc))
+            else:
+                for n, pmt_pid in programs:
+                    table(pmt_pid, lambda cc: pmt(streams, cc=cc, pid=pmt_pid,
+                                                  program=n))
         raps.append(len(m.out))
+        starts.append(raps[-1] if run is None else run)
         for f in range(frames):
             es = (video if f == 0 else other) + bytes([g, f]) * (size // 2)
             m.pes(VIDEO_PID, es, pts, rai=rai and f == 0,
@@ -193,6 +211,20 @@ def objects_of(data, groups, n):
             i += size
             size = n * P
     return out
+
+
+def from_first_group(data, groups):
+    """The stream from its first group's start, and the indices in it."""
+    k = groups[0][0]
+    return data[k * P:], tuple([i - k for i in g] for g in groups)
+
+
+def m2ts(data, t0=0):
+    """188-octet packets as 192-octet M2TS source packets, each behind a
+    four-octet stamp."""
+    return b''.join(struct.pack('>I', (t0 + k * 1013) & 0x3FFFFFFF)
+                    + data[i:i + P]
+                    for k, i in enumerate(range(0, len(data), P)))
 
 
 def pack(data, n=7, step=1316, packager=None):
@@ -274,23 +306,17 @@ DRAFT_TRACKS = [
 ]
 
 
-def _psi_init():
-    return pat() + pmt()
+VECTORS = os.path.join(os.path.dirname(__file__), 'vectors', 'moq2ts')
 
 
-# moq2ts MsftsMuxer::catalogJson for `--unmodified` on a live pipe: Qt
-# sorts each object's keys; the initDataList follows the tracks.
-MOQ2TS = ('{"generatedAt":1763300000000,"tracks":[{"accessibleWindowTime":'
-          '300000,"initRef":"init-program-1","isLive":true,"mimeType":'
-          '"video/mp2t","mpeg2tsMode":"unmodified-program",'
-          '"mpeg2tsPacketSize":188,"mpeg2tsPcrPid":256,'
-          '"mpeg2tsProgramNumber":1,"mpeg2tsRandomAccess":true,"name":'
-          '"program-1","packaging":"mpeg2ts","role":"video","targetLatency":'
-          '1000},{"depends":["program-1"],"isLive":true,"mimeType":'
-          '"application/json","name":"program-1.timeline","packaging":'
-          '"mediatimeline"}],"version":"draft-01","initDataList":[{"id":'
-          '"init-program-1","type":"inline","data":"'
-          + base64.b64encode(_psi_init()).decode() + '"}]}')
+def vector(name):
+    with open(os.path.join(VECTORS, name), 'rb') as fh:
+        return fh.read()
+
+
+# A moq2ts --unmodified catalog, captured live: Qt sorts each object's
+# keys; the initDataList follows the tracks.
+MOQ2TS = vector('catalog.json').decode()
 
 
 def test_draft_example_parses_clean():
@@ -311,27 +337,68 @@ def test_draft_track_objects_are_valid(track):
     assert msfts.track_issues(t) == []
 
 
+def moq2ts_init():
+    cat = Catalog.from_json(MOQ2TS)
+    return cat.resolve_init(cat.find('program-1'))
+
+
 def test_moq2ts_catalog_parses_and_resolves_its_psi():
     cat = Catalog.from_json(MOQ2TS)
     t = cat.find('program-1')
     info = MsftsTrack.from_entry(t)
-    assert info.mode == 'unmodified-program' and info.pcr_pid == 256
-    init = cat.resolve_init(t)
-    assert init == _psi_init()
+    assert info.mode == 'unmodified-program' and info.pcr_pid == 100
+    assert msfts.track_issues(t, cat) == []
+    init = msfts.track_init(cat, t)
     check_payload(init)
-    assert cat.validate() == ['program-1: video track requires bitrate']
+    psi = msfts.Psi()
+    for i in range(0, len(init), P):
+        pid = ((init[i + 1] & 0x1F) << 8) | init[i + 2]
+        psi.feed(init, i, pid, init[i + 1] & 0x40)
+    assert psi.ready and psi.programs == [(1, 101)]
+    assert psi.pcr_pid == 100 and psi.streams[0] == (0x24, 100)
+    assert cat.validate() == []
+    assert cat.find('program-1.timeline').depends == ['program-1']
+
+
+def moq2ts_stream(gops=2):
+    """The captured PAT and PMT (HEVC on PID 100 carrying the PCR, then
+    audio, data and SCTE-35 PIDs), then GOPs on PID 100."""
+    m = Mux()
+    pts = 90_000
+    init = moq2ts_init()
+    for g in range(gops):
+        m.raw(init[:P])
+        m.raw(init[P:])
+        for f in range(4):
+            es = (b'\x00\x00\x01\x40\x01' if f == 0
+                  else b'\x00\x00\x01\x02\x01') + bytes([g, f]) * 200
+            m.pes(100, es, pts, rai=f == 0, pcr=pts * 300)
+            m.raw(null())
+            pts += 3600
+    return m.data()
 
 
 def test_our_catalog_has_moq2ts_fields():
-    data, _ = gop_stream(1)
-    p, _ = pack(data)
-    entry = p.catalog_track('program-1', bitrate=6_000_000,
+    p, objs = pack(moq2ts_stream())
+    assert sum(o.key for o in objs) == 2
+    entry = p.catalog_track('program-1', bitrate=20_000_000,
                             target_latency=1000)
     ours = entry.to_dict()
     theirs = Catalog.from_json(MOQ2TS).find('program-1').to_dict()
+    # moq2ts sends accessibleWindowTime; we name the PMT's SCTE-35 PID
+    # (msfts-02 §6.11), which moq2ts leaves out.
     theirs.pop('accessibleWindowTime')
-    assert ours.pop('bitrate') == 6_000_000
+    assert ours.pop('mpeg2tsScte35Pid') == 503
     assert ours == theirs
+    assert p.init_data == moq2ts_init()
+
+
+def test_a_multiplex_names_no_scte35_pid():
+    data, _ = gop_stream(1, programs=((1, PMT_PID), (2, PMT_PID + 1)),
+                         streams=((0x02, VIDEO_PID), (0x86, 0x1F0)))
+    p, _ = pack(data)
+    assert p.scte35_pid == 0x1F0
+    assert 'mpeg2tsScte35Pid' not in p.catalog_track('mux').extra
 
 
 _BAD = [
@@ -387,6 +454,27 @@ def test_publisher_rule_breaks_are_reported_not_rejected(fields, why):
     assert len(issues) == 1 and why in issues[0]
 
 
+@pytest.mark.parametrize('size,init_ref,item', [
+    (188, 'i', InitData(id='i', data='R0AAEA==')),
+    (188, 'i', InitData(id='i', data='not base64!')),
+    (192, 'i', InitData.from_bytes('i', pat() + pmt())),
+    (188, 'i', InitData(id='i', type='timeline', data='')),
+    (188, 'j', InitData.from_bytes('i', pat() + pmt())),
+    (188, None, InitData.from_bytes('i', pat() + pmt())),
+], ids=['partial', 'base64', 'size', 'not-inline', 'no-entry', 'no-ref'])
+def test_a_subscriber_uses_only_valid_init_data(size, init_ref, item):
+    t = CatalogTrack.from_dict({**_TRACK, "mpeg2tsMode": "unmodified-program",
+                                "mpeg2tsPacketSize": size,
+                                "initRef": init_ref})
+    assert msfts.track_init(Catalog(tracks=[t], initDataList=[item]),
+                            t) is None
+    good = InitData.from_bytes('i', pat() + pmt())
+    t.initRef = 'i'
+    t.extra['mpeg2tsPacketSize'] = 188
+    assert msfts.track_init(Catalog(tracks=[t], initDataList=[good]),
+                            t) == pat() + pmt()
+
+
 @pytest.mark.parametrize('data,why', [
     (b'\x47' * 100, 'whole number'),
     (null() + b'\x00' * 188, 'packet 1 lacks'),
@@ -410,20 +498,50 @@ def test_objects_are_runs_of_packets_from_each_group_start(n, step):
     want = objects_of(data, groups, n)
     assert [(o.payload, o.key) for o in objs] == want
     assert p.groups == 4
-    # The lead-in before the first SDT is dropped, nothing else.
+    # The lead-in before the first PAT is dropped, nothing else.
     assert p.dropped == groups[0][0]
     assert data.endswith(b''.join(o.payload for o in objs))
 
 
-def test_each_group_opens_with_its_psi_run_then_the_key_frame():
-    data, starts = gop_stream(3)
-    _, objs = pack(data)
-    for o in objs:
-        if o.key:
-            pids = [((o.payload[i + 1] & 0x1F) << 8) | o.payload[i + 2]
-                    for i in range(0, len(o.payload), P)]
-            assert pids == [SDT_PID, 0, PMT_PID, NULL_PID, VIDEO_PID,
-                            VIDEO_PID, VIDEO_PID]
+def pids_of(payload, size=P):
+    return [((payload[i + 1] & 0x1F) << 8) | payload[i + 2]
+            for i in range(size - P, len(payload), size)]
+
+
+@pytest.mark.parametrize('pre,head,tail', [
+    (('sdt', 'pat', 'pmt'), ['pat', 'pmt'], SDT_PID),
+    (('sdt', 'null', 'pcr', 'pat', 'pmt'), ['pat', 'pmt'], VIDEO_PID),
+    (('sdt', 'pat', 'pmt', 'null'), [], NULL_PID),
+    (('sdt', 'pat', 'pmt', 'pcr'), [], VIDEO_PID),
+    (('pat', 'pmt', 'sdt'), [], SDT_PID),
+    (('null', 'pat', 'null', 'pmt'), ['pmt'], NULL_PID),
+], ids=['sdt-psi', 'sdt-null-pcr-psi', 'null-after-psi',
+        'adaptation-after-psi', 'sdt-after-psi', 'pmt-only'])
+@pytest.mark.parametrize('programs', [((1, PMT_PID),),
+                                      ((1, PMT_PID), (2, PMT_PID + 1))],
+                         ids=['program', 'multiplex'])
+@pytest.mark.parametrize('size', [P, 192])
+def test_each_group_opens_with_the_psi_right_before_its_key_frame(
+        pre, head, tail, programs, size):
+    data, groups = gop_stream(3, pre=pre, programs=programs)
+    src = m2ts(data) if size == 192 else data
+    p, objs = pack(src, step=7 * size)
+    assert p.groups == 3
+    psi = {'pat': [0], 'pmt': [pid for _, pid in programs]}
+    lead = [pid for kind in head for pid in psi[kind]] + [VIDEO_PID]
+    keys = [k for k, o in enumerate(objs) if o.key]
+    assert len(keys) == 3
+    for k in keys:
+        assert pids_of(objs[k].payload, size)[:len(lead)] == lead
+    for k in keys[1:]:
+        # What precedes that PSI ends the previous group.
+        assert objs[k - 1].group == objs[k].group - 1
+        assert pids_of(objs[k - 1].payload, size)[-1] == tail
+    strip = [(b''.join(o.payload[i + size - P:i + size]
+                       for i in range(0, len(o.payload), size)), o.key)
+             for o in objs]
+    assert strip == objects_of(data, groups, 7)
+    assert src.endswith(b''.join(o.payload for o in objs))
 
 
 @pytest.mark.parametrize('stype,key,other', [
@@ -453,7 +571,7 @@ def test_a_frame_without_indicator_or_key_syntax_opens_no_group():
 
 
 def test_a_slow_feed_flushes_a_partial_object_on_time():
-    data, _ = gop_stream(1, lead=False)
+    data, _ = from_first_group(*gop_stream(1, lead=False))
     p = TsPackager(7, flush_s=0.005)
     head = data[:10 * P]
     objs = p.feed(head, 1_000)
@@ -467,8 +585,66 @@ def test_a_slow_feed_flushes_a_partial_object_on_time():
     assert more == [] and p.flush_due() == 14_000
 
 
+@pytest.mark.parametrize('n,rate,wait', [
+    (7, 20_000_000, 5_000),       # a datagram's worth: as before
+    (348, None, 5_000),           # mux rate not yet measured
+    (348, 20_000_000, 5_000 + 348 * P * 8_000_000 // 20_000_000),
+])
+def test_a_large_object_also_waits_its_fill_time(n, rate, wait):
+    data, _ = from_first_group(*gop_stream(1, lead=False))
+    p = TsPackager(n)
+    p.feed(data[:10 * P], 1_000)
+    p.bitrate = rate
+    assert p.flush_due() == 1_000 + wait
+
+
+def test_a_steady_feed_fills_every_object():
+    # 20 Mb/s in 7-packet datagrams, up to 2 ms late, flushed the way
+    # pub_media does: only a group's last object is short.
+    data, groups = from_first_group(*gop_stream(3, frames=120))
+    p = TsPackager(348)
+    p.bitrate = 20_000_000
+    step = 7 * P
+    gap = step * 8_000_000 // p.bitrate
+    jitter = [0, 1_500, 300, 2_000, 0, 800]
+    out, now = [], 0
+    for k, i in enumerate(range(0, len(data), step)):
+        now = max(now, k * gap + jitter[k % len(jitter)])
+        due = p.flush_due()
+        if due is not None and due < now:
+            out += p.flush(due)
+        out += p.feed(data[i:i + step], now)
+    out += p.close()
+    assert [o.payload for o in out] == [d for d, _ in
+                                        objects_of(data, groups, 348)]
+    assert max(len(o.payload) for o in out) == 348 * P
+
+
+def test_a_feed_sent_a_frame_at_a_time_fills_every_object():
+    # 20 Mb/s, each 30 fps frame's 443 packets at once (ffmpeg -re): once
+    # a gap between frames is seen, only a group's last object is short.
+    data, groups = gop_stream(3, frames=120)
+    data = data[groups[0][0] * P:]
+    p = TsPackager(348)
+    p.bitrate = 20_000_000
+    burst = 443 * P
+    out = []
+    for k, i in enumerate(range(0, len(data), burst)):
+        now = k * 33_333
+        due = p.flush_due()
+        if due is not None and due < now:
+            out += p.flush(due)
+        out += p.feed(data[i:i + burst], now)
+    out += p.close()
+    assert b''.join(o.payload for o in out) == data
+    inner = [len(o.payload) // P for o, nxt in zip(out, out[1:])
+             if nxt.group == o.group]
+    assert inner[:2] == [348, 95]        # before the first gap
+    assert inner[2:] == [348] * len(inner[2:]) and len(inner) > 6
+
+
 def test_a_flush_leaves_the_psi_run_for_its_group():
-    data, groups = gop_stream(3, lead=False)
+    data, groups = from_first_group(*gop_stream(3, lead=False))
     p = TsPackager(7)
     objs = []
     t = 0
@@ -514,7 +690,7 @@ def test_object_stamp_is_its_first_packet_arrival():
 
 def test_bytes_between_packets_are_skipped():
     data, (starts, _) = gop_stream(2)
-    cut = starts[1] * P + 3 * P
+    cut = starts[1] * P
     dirty = data[:cut] + b'\x00\x47\x12' + data[cut:]
     p, objs = pack(dirty)
     assert p.resyncs == 3
@@ -522,18 +698,18 @@ def test_bytes_between_packets_are_skipped():
 
 
 def test_psi_and_mux_rate_for_the_catalog():
-    data, _ = gop_stream(1, lead=False)
+    data, _ = from_first_group(*gop_stream(1, lead=False))
     p, _ = pack(data[:6 * P])
     assert p.ready and p.mode == 'unmodified-program'
     assert (p.program_number, p.pcr_pid, p.rap_pid) == (1, VIDEO_PID,
                                                         VIDEO_PID)
     assert p.streams == [(0x02, VIDEO_PID), (0x03, AUDIO_PID)]
-    assert p.init_data == data[P:3 * P]
+    assert p.init_data == data[:2 * P]
     assert not p.psi_changed
     m = Mux()
     m.raw(pmt(((0x02, VIDEO_PID),), version=1))
     p.feed(m.data(), 0)
-    assert p.psi_changed and p.init_data == data[P:2 * P] + m.data()
+    assert p.psi_changed and p.init_data == data[:P] + m.data()
 
 
 def test_mux_rate_is_measured_between_pcrs_a_second_apart():
@@ -561,7 +737,7 @@ def test_a_multiplex_names_no_reference_program():
         assert key not in d
     assert d['mpeg2tsMode'] == 'unmodified-multiplex'
     assert d['initRef'] == 'init-mux-1'
-    assert p.init_data == data[(starts[0] + 1) * P:(starts[0] + 3) * P]
+    assert p.init_data == data[starts[0] * P:(starts[0] + 2) * P]
     assert [(o.payload, o.key) for o in objs] == objects_of(data, groups, 7)
 
 
@@ -570,7 +746,7 @@ def test_long_psi_run_makes_object_0_longer():
         (n, PMT_PID + n) for n in range(1, 10)))
     _, objs = pack(data)
     first = [o for o in objs if o.key]
-    assert len(first[0].payload) // P == 9 + 5
+    assert len(first[0].payload) // P == 1 + 9 + 1
     assert [(o.payload, o.key) for o in objs] == objects_of(data, groups, 7)
 
 
@@ -615,8 +791,10 @@ def _ffmpeg_mpeg2(path, seconds=3):
 def test_ffmpeg_mpeg2_cbr_stream(tmp_path):
     data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts')
     p, objs = pack(data)
-    assert p.groups == 3 and p.dropped == 0
-    assert b''.join(o.payload for o in objs) == data
+    # The SDT before the first PAT leads no group.
+    assert data[1:3] == b'\x40\x11'
+    assert p.groups == 3 and p.dropped == 1
+    assert b''.join(o.payload for o in objs) == data[P:]
     assert p.bitrate == 2_000_000
     assert p.streams[0][0] == 0x02 and p.rap_pid == p.streams[0][1]
     nulls = sum(1 for i in range(0, len(data), P)
@@ -625,7 +803,8 @@ def test_ffmpeg_mpeg2_cbr_stream(tmp_path):
     for o in objs:
         if o.key:
             assert b'\x00\x00\x01\xb3' in o.payload
-            assert o.payload[1:3] in (b'\x40\x00', b'\x40\x11')
+            # The PAT, or the key frame when other packets follow the PMT.
+            assert pids_of(o.payload)[0] in (0, p.rap_pid)
 
 
 # -- subscriber order ---------------------------------------------------
@@ -681,6 +860,77 @@ def test_order_starts_mid_group_and_drains_in_order():
     assert o.held == 0 and o.deadline is None
 
 
+def test_order_waits_for_a_repaired_group_within_its_hold():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    o.push(0, 1, 'b', 0)
+    o.wait([0])                             # its stream was reset
+    assert o.push(1, 0, 'c', 0.1) == [] and o.deadline == 0.6
+    assert o.push(0, 2, 'r', 0.2, fetched=True) == [(0, 2, 'r')]
+    assert o.deadline == 0.6
+    assert o.end_group(0, 0.3) == [(1, 0, 'c')]
+
+
+def test_order_stops_at_skipped_groups_under_repair():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    o.wait(range(1, 3))
+    o.push(3, 0, 'd', 0.1)
+    assert o.end_group(0, 0.2) == []        # groups 1 and 2 are on the way
+    assert o.push(2, 0, 'c', 0.3) == []
+    assert o.push(1, 0, 'b', 0.4) == [(1, 0, 'b')]
+    assert o.end_group(1, 0.5) == [(2, 0, 'c')]
+    assert o.end_group(2, 0.6) == [(3, 0, 'd')]
+    o.wait([1])                             # behind the order: ignored
+    assert o.end_group(3, 0.7) == []
+
+
+def test_order_stops_at_a_repair_sent_after_its_group_ended():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    assert o.end_group(0, 0.1) == []
+    o.wait(range(1, 3))
+    assert o.push(3, 0, 'd', 0.2) == []
+    assert o.push(1, 0, 'b', 0.3) == [(1, 0, 'b')]
+    assert o.end_group(1, 0.4) == []
+    assert o.end_group(2, 0.5) == [(3, 0, 'd')] and o.late == 0
+
+
+def test_order_skips_a_repair_at_its_own_hold():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    o.wait([0])
+    o.push(1, 0, 'c', 0.1)
+    assert o.timeout(0.5) == []
+    assert o.timeout(0.6) == [(1, 0, 'c')] and o.skipped == 1
+    assert o.push(0, 1, 'r', 0.7, fetched=True) == []
+    assert (o.late, o.late_fetched) == (0, 1)
+
+
+def test_repaired_objects_do_not_extend_the_hold():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    assert o.push(0, 5, 'f', 0.1) == [] and o.deadline == 0.6
+    assert o.push(0, 1, 'r1', 0.3, fetched=True) == [(0, 1, 'r1')]
+    assert o.push(0, 2, 'r2', 0.4, fetched=True) == [(0, 2, 'r2')]
+    assert o.deadline == 0.6                # repairs are not progress
+    assert o.left(0, 3, 0.4) == pytest.approx(0.2)
+    assert o.timeout(0.6) == [(0, 5, 'f')] and o.skipped == 1
+    assert o.passed(0, 4) and o.left(0, 3, 0.7) == 0.0
+    assert o.push(0, 3, 'r3', 0.7, fetched=True) == []
+    assert o.late_fetched == 1
+    # A repaired object that releases held live ones is progress for them.
+    assert o.end_group(0, 0.75) == []
+    assert o.push(1, 0, 'g', 0.8) == [(1, 0, 'g')]
+    o.push(1, 2, 'i', 0.8)
+    o.push(1, 4, 'k', 0.8)
+    assert o.deadline == pytest.approx(1.3)
+    assert o.push(1, 1, 'h', 0.9, fetched=True) == [(1, 1, 'h'), (1, 2, 'i')]
+    assert o.deadline == pytest.approx(1.4)
+    assert o.drain() == [(1, 4, 'k')]
+    assert o.deadline is None and o.left(2, 0, 2.0) == 0.5
+
+
 # -- two tracks on one session, through the relay -------------------------
 
 _PORT = 32000
@@ -711,10 +961,15 @@ async def test_two_mpeg2ts_tracks_on_one_session(use_quic):
     ns = f'msfts/two/{port}'
     streams = {}
     catalog = Catalog(generatedAt=0, tracks=[], initDataList=[])
-    for name, frames in (('program-1', 6), ('program-2', 9)):
+    # One track of 188-octet packets and one of 192: the packet size is
+    # per track.
+    for name, frames, size in (('program-1', 6, 188), ('program-2', 9, 192)):
         data, (starts, _) = gop_stream(4, frames=frames)
+        if size == 192:
+            data = m2ts(data)
         p, objs = pack(data)
-        streams[name] = (data, starts, objs)
+        assert p.packet_size == size
+        streams[name] = (data, starts, objs, size)
         entry = p.catalog_track(name, bitrate=1_000_000)
         catalog.tracks.append(entry)
         catalog.initDataList.append(InitData.from_bytes(entry.initRef,
@@ -744,7 +999,7 @@ async def test_two_mpeg2ts_tracks_on_one_session(use_quic):
                     assert time.monotonic() < deadline
                     await asyncio.sleep(0.02)
             for k in range(max(len(s[2]) for s in streams.values())):
-                for name, (_, _, objs) in streams.items():
+                for name, (_, _, objs, _) in streams.items():
                     if k < len(objs):
                         await tracks[name].send_frame(
                             objs[k].payload, key_frame=objs[k].key,
@@ -760,11 +1015,13 @@ async def test_two_mpeg2ts_tracks_on_one_session(use_quic):
     finally:
         await srv.close_sessions()
         handle.close()
-    for name, (data, starts, objs) in streams.items():
+    for name, (data, starts, objs, size) in streams.items():
         rx = got[name]
         assert rx, name
         assert [(g, o) for g, o, _ in rx] == sorted((g, o) for g, o, _ in rx)
-        assert b''.join(p for _, _, p in rx) == data[starts[0] * P:], name
+        assert b''.join(p for _, _, p in rx) == data[starts[0] * size:], name
+        assert sub.tracks[name].packet_size == size
+        assert sub.tracks[name].objects_rejected == 0
         assert sum(1 for _, o, _ in rx if o == 0) == 4
 
 
@@ -772,11 +1029,11 @@ async def test_two_mpeg2ts_tracks_on_one_session(use_quic):
 
 def changing_stream(segments, frames=6, mid=3):
     """GOPs whose PSI follows `segments`, a list of (gops, programs,
-    video PID): each segment's PAT and PMT open its GOPs, and the next
-    segment's arrive mid-GOP, `mid` frames into the last GOP before it.
-    Returns (bytes, [(first GOP start, change)], ...) per segment: the
-    packet index of its first GOP's SDT, and of the changed PAT that
-    ends it (None for the last)."""
+    video PID): an SDT, a null, then each segment's PAT and PMT open its
+    GOPs, and the next segment's arrive mid-GOP, `mid` frames into the
+    last GOP before it. Returns (bytes, [(first GOP start, change)], ...)
+    per segment: the packet index of its first GOP's PAT, and of the
+    changed PAT that ends it (None for the last)."""
     m = Mux()
     pts = 90_000
     marks = []
@@ -792,13 +1049,13 @@ def changing_stream(segments, frames=6, mid=3):
                 m.cc[pmt_pid] = (m.cc.get(pmt_pid, 0) + 1) & 0xF
 
     for k, (gops, programs, vpid) in enumerate(segments):
-        start = len(m.out)
+        start = len(m.out) + 2
         change = None
         for g in range(gops):
             m.raw(sdt(m.cc.get(SDT_PID, 0)))
             m.cc[SDT_PID] = (m.cc.get(SDT_PID, 0) + 1) & 0xF
-            psi(programs, vpid)
             m.raw(null())
+            psi(programs, vpid)
             for f in range(frames):
                 if (g == gops - 1 and f == mid
                         and k + 1 < len(segments)):
@@ -865,18 +1122,19 @@ def test_an_es_pid_change_keeps_the_track():
     assert {o.track for o in objs} == {1}
     assert p.psi_changed
     assert p.rap_pid == p.pcr_pid == VIDEO_PID + 0x10
-    # Every packet goes on, the change's included.
-    assert b''.join(o.payload for o in objs) == data
+    # Every packet from the first PAT goes on, the change's included.
+    assert b''.join(o.payload for o in objs) == data[marks[0][0] * P:]
     assert sum(o.key for o in objs) == 6
     assert p.catalog_track('t').to_dict()['mpeg2tsPcrPid'] == VIDEO_PID + 0x10
 
 
 def test_a_new_program_in_a_multiplex_keeps_the_track():
     three = TWO + ((3, PMT_PID + 2),)
-    data, _ = changing_stream([(3, TWO, VIDEO_PID), (3, three, VIDEO_PID)])
+    data, marks = changing_stream([(3, TWO, VIDEO_PID),
+                                   (3, three, VIDEO_PID)])
     _, objs = pack(data)
     assert {o.track for o in objs} == {1}
-    assert b''.join(o.payload for o in objs) == data
+    assert b''.join(o.payload for o in objs) == data[marks[0][0] * P:]
 
 
 def test_key_objects_carry_their_pts():
@@ -895,10 +1153,9 @@ def test_objects_are_placed_on_the_pcr_timeline():
     m.raw(pat())
     m.raw(pmt())
     tick = 27_000                                   # 1 ms a packet
-    m.put(VIDEO_PID, [b''], pcr=0, pusi=False)
-    for j in range(1, 400):
+    for j in range(400):
         pcr = j * tick if j % 10 == 0 else None
-        rai = j % 60 == 1
+        rai = j % 60 == 0
         size = 176 if pcr is not None else 182 if rai else 184
         m.out.append(ts(VIDEO_PID, b'\x05' * size, pusi=rai, cc=j & 15,
                         pcr=pcr, rai=rai))
@@ -927,13 +1184,12 @@ def test_the_pcr_timeline_goes_on_across_a_discontinuity(back, disc):
     m.raw(pat())
     m.raw(pmt())
     tick = 27_000
-    m.put(VIDEO_PID, [b''], pcr=0, pusi=False)
-    for j in range(1, 400):
+    for j in range(400):
         pcr = None
         if j % 10 == 0:
             pcr = j * tick if j < 200 else (
                 (j - 200) * tick if back else (j + 5000) * tick)
-        rai = j % 60 == 1
+        rai = j % 60 == 0
         size = 176 if pcr is not None else 182 if rai else 184
         m.out.append(ts(VIDEO_PID, b'\x05' * size, pusi=rai, cc=j & 15,
                         pcr=pcr, rai=rai, disc=disc and j == 200))
@@ -947,6 +1203,172 @@ def test_the_pcr_timeline_goes_on_across_a_discontinuity(back, disc):
     for o in objs:
         assert o.pcr == max(0, at - 2) * tick
         at += len(o.payload) // P
+    assert p.pcr_steps == 1 and b''.join(o.payload for o in objs) == data
+
+
+def stepped_stream(step=None, *, gops=3, frames=6, pts0=90_000,
+                   disc=False):
+    """GOPs as gop_stream's, a PCR on each frame. `step` = (gop, frame,
+    ticks): from that frame on, the PTS and PCR move by `ticks` (90 kHz),
+    with `disc` the discontinuity_indicator on its PCR. Returns (bytes,
+    each GOP's PAT, each key frame's, the step's)."""
+    m = Mux()
+    starts, raps, at = [], [], None
+    pts = pts0
+    wrap = 1 << 33
+    for g in range(gops):
+        m.raw(sdt(m.cc.get(SDT_PID, 0)))
+        m.cc[SDT_PID] = (m.cc.get(SDT_PID, 0) + 1) & 0xF
+        m.raw(null())
+        starts.append(len(m.out))
+        m.raw(pat(cc=m.cc.get(0, 0)))
+        m.cc[0] = (m.cc.get(0, 0) + 1) & 0xF
+        m.raw(pmt(cc=m.cc.get(PMT_PID, 0)))
+        m.cc[PMT_PID] = (m.cc.get(PMT_PID, 0) + 1) & 0xF
+        raps.append(len(m.out))
+        for f in range(frames):
+            flag = False
+            if step is not None and (g, f) == step[:2]:
+                pts += step[2]
+                at, flag = len(m.out), disc
+            t = pts % wrap
+            es = (MPEG2_I if f == 0 else MPEG2_P) + bytes([g, f]) * 300
+            m.pes(VIDEO_PID, es, t, rai=f == 0, pcr=t * 300, disc=flag)
+            m.pes(AUDIO_PID, b'\xff\xfd' + bytes([f]) * 300, t,
+                  stream_id=0xC0)
+            m.raw(null())
+            pts += 3600
+    return m.data(), starts, raps, at
+
+
+def _steps(caplog):
+    return [r.getMessage() for r in caplog.records
+            if 'source PCR step' in r.getMessage()]
+
+
+@pytest.mark.parametrize('ticks,disc,size', [
+    (-900_000, False, '-9960 ms'),
+    (95_000, False, '+1095 ms'),
+    (3600, True, '+80 ms (discontinuity_indicator)'),
+], ids=['back', 'ahead', 'flagged'])
+def test_a_source_pcr_step_is_counted_and_passes_unchanged(
+        ticks, disc, size, caplog):
+    """msfts-02 §5.4: a source discontinuity reaches the subscriber
+    unchanged. Nothing is dropped and groups open at the random access
+    points as without the step; it is counted and logged once."""
+    data, starts, raps, at = stepped_stream((1, 3, ticks), disc=disc)
+    p = TsPackager(7)
+    p.name = 'program-1'
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        _, objs = pack(data, packager=p)
+    assert [(o.payload, o.key) for o in objs] == objects_of(
+        data, (starts, raps), 7)
+    assert b''.join(o.payload for o in objs) == data[starts[0] * P:]
+    assert [o.group for o in objs if o.key] == [0, 1, 2]
+    assert p.pcr_steps == 1 and p.dropped == starts[0]
+    assert _steps(caplog) == [f"msfts: program-1: source PCR step {size} "
+                              f"at 1.{(at - starts[1]) // 7}"]
+
+
+@pytest.mark.parametrize('pts0,ticks', [
+    ((1 << 33) - 7 * 3600, 0),
+    (90_000, 45_000),
+], ids=['wrap', 'ahead-under-1s'])
+def test_a_pcr_wrap_or_a_short_step_is_no_step(pts0, ticks, caplog):
+    data, starts, raps, _ = stepped_stream((1, 3, ticks), pts0=pts0)
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        p, objs = pack(data)
+    assert p.pcr_steps == 0 and not _steps(caplog)
+    assert [(o.payload, o.key) for o in objs] == objects_of(
+        data, (starts, raps), 7)
+
+
+def test_an_encoder_restart_passes_unchanged(caplog):
+    """A second encode after the first, its PCR back at its start: the
+    output is both, byte for byte; the step lands on the next group's
+    key frame."""
+    pre = ('sdt', 'null', 'pat', 'pmt')
+    a, ga = gop_stream(2, lead=False, pre=pre)
+    b, gb = gop_stream(2, lead=False, pre=pre)
+    k = len(a) // P
+    groups = tuple(x + [i + k for i in y] for x, y in zip(ga, gb))
+    with caplog.at_level(logging.INFO, logger='aiomoqt.media.msfts'):
+        p, objs = pack(a + b)
+    assert b''.join(o.payload for o in objs) == (a + b)[ga[0][0] * P:]
+    assert [(o.payload, o.key) for o in objs] == objects_of(a + b, groups, 7)
+    assert p.pcr_steps == 1
+    assert _steps(caplog) == ["msfts: track: source PCR step -240 ms "
+                              "at 2.0"]
+
+
+def test_m2ts_pcr_step_passes_unchanged():
+    data, starts, raps, _ = stepped_stream((1, 3, -900_000))
+    p, objs = pack(m2ts(data))
+    assert p.packet_size == 192 and p.pcr_steps == 1
+    assert b''.join(o.payload for o in objs) == m2ts(data)[starts[0] * 192:]
+
+
+# -- 192-octet source packets (§5.1, §6.3, §6.10) ----------------------------
+
+@pytest.mark.parametrize('step', [1316, 192 * 7, 100, 65536])
+def test_m2ts_packets_are_carried_with_their_prefix(step):
+    data, groups = gop_stream(4)
+    want = objects_of(data, groups, 7)
+    junk = b'\x00\x47\x11' * 30
+    d192 = m2ts(data)
+    p, objs = pack(junk + d192, step=step)
+    assert p.packet_size == 192 and p.resyncs == len(junk)
+    at = groups[0][0]
+    for o, (w, key) in zip(objs, want):
+        n = len(w) // P
+        assert o.payload == d192[at * 192:(at + n) * 192] and o.key == key
+        check_payload(o.payload, 192)
+        at += n
+    assert len(objs) == len(want)
+    assert p.groups == 4 and p.dropped == groups[0][0]
+    init = p.init_data
+    check_payload(init, 192)
+    assert init[4::192] == b'\x47\x47' and init[4:192] == pat()
+    entry = p.catalog_track('program-1', bitrate=1_000_000)
+    assert entry.extra['mpeg2tsPacketSize'] == 192
+    assert 'mpeg2tsTimestampMode' not in entry.extra
+    cat = Catalog(tracks=[entry], initDataList=[
+        InitData.from_bytes(entry.initRef, init)])
+    assert msfts.track_issues(entry, cat) == []
+    assert msfts.track_init(cat, entry) == init
+
+
+def test_a_short_stream_settles_its_packet_size_at_its_end():
+    p = TsPackager()
+    assert p.feed(pat() + pmt(), 0) == [] and p.packet_size is None
+    p.close()
+    assert p.packet_size == 188 and p.ready
+    q = TsPackager()
+    q.feed(m2ts(pat() + pmt()), 0)
+    q.close()
+    assert q.packet_size == 192 and q.ready
+    assert q.init_data == m2ts(pat() + pmt())
+
+
+def test_a_packet_size_given_is_kept():
+    with pytest.raises(ValueError):
+        TsPackager(packet_size=204)
+    p, objs = pack(m2ts(gop_stream(2)[0]),
+                   packager=TsPackager(packet_size=192))
+    assert p.packet_size == 192 and p.resyncs == 0 and objs
+
+
+def test_the_subscriber_rejects_partial_m2ts_packets():
+    got = []
+    sub = MsftsTrackSubscriber(object(), 'ns', 't', packet_size=192,
+                               on_frame=lambda f, g, o: got.append(o))
+    obj = type('Obj', (), {'status': None, 'extensions': None})
+    for oid, payload in enumerate([m2ts(null() * 2), null() * 2,
+                                   m2ts(null())[:-4], m2ts(null())]):
+        m = obj()
+        m.group_id, m.object_id, m.payload = 0, oid, payload
+        sub._on_object(m, len(payload), 0, 0, 0)
+    assert got == [0, 3] and sub.objects_rejected == 2
 
 
 def test_pcr_timestamps_follow_a_wall_clock_step():
@@ -1013,7 +1435,7 @@ def test_track_names_follow_the_pat():
     from aiomoqt.tools.pub_media import _msfts_name
     names = []
     for programs in (ONE, ((2, PMT_PID),), TWO, ONE):
-        p = TsPackager()
+        p = TsPackager(packet_size=P)
         p.feed(pat(programs), 0)
         names.append((_msfts_name(NS(trackname=None), p),
                       _msfts_name(NS(trackname='feed'), p)))

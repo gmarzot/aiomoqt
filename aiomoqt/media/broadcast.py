@@ -13,25 +13,39 @@ higher objects are deltas; a new independent catalog starts a new group.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, Optional
+import contextlib
+import copy
+from functools import partial
+from typing import (
+    Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union,
+)
 
+from ..context import profile_for
 from ..messages import SubgroupHeader
-from ..track import PublishedTrack, TrackState
+from ..track import (
+    SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack, SubscribedTrack, TrackState,
+)
 from ..types import (
-    MOQTMessageType, MOQTRequestError, ObjectStatus, RequestErrorCode,
-    StreamResetCode,
+    MOQT_DEFAULT_PRIORITY, MOQTMessageType, MOQTRequestError, ObjectStatus,
+    ParamType, RequestErrorCode,
+    StreamResetCode, SubscribeDoneCode,
 )
 from ..utils.logger import get_logger
+from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
+                                 ObjectMerge)
 from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
-    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, is_msf01,
 )
 from .loc import LocTrackPublisher, LocTrackSubscriber
 from .locmaf import (
     LocmafError, LocmafTrackSubscriber, SUPPORTED_LOCMAF_VERSIONS,
     TrackContext,
 )
-from .msfts import MsftsError, MsftsTrack, MsftsTrackSubscriber
+from .msfts import (
+    MsftsError, MsftsTrack, MsftsTrackSubscriber, _in_time, _srtt_s,
+)
+from .order import MediaClock, MediaOrder
 
 logger = get_logger(__name__)
 
@@ -47,6 +61,23 @@ _DEFAULT_PUBLISHER_PRIORITY = 128
 CATALOG_FETCH_HISTORY = 64 << 10
 
 
+def delivery_timeout_params(session, ms: int) -> Dict[int, int]:
+    """SUBSCRIBE parameters asking for delivery timeout `ms` (0: none):
+    DELIVERY_TIMEOUT, and from d18 SUBGROUP_DELIVERY_TIMEOUT too."""
+    if not ms:
+        return {}
+    params = {int(ParamType.DELIVERY_TIMEOUT): ms}
+    if profile_for(session.negotiated_draft).vi64:
+        params[SUBGROUP_DELIVERY_TIMEOUT] = ms
+    return params
+
+
+class SharedGroup(NamedTuple):
+    """A catalog group opened on every publisher of a fan-out."""
+    group_id: int
+    payload: bytes
+
+
 class CatalogTrackPublisher(PublishedTrack):
     """Publishes the "catalog" track: the current independent catalog
     opens each group; queued deltas follow as Objects >= 1.
@@ -56,6 +87,11 @@ class CatalogTrackPublisher(PublishedTrack):
     when forwarding resumes, and is cancelled with its open stream reset
     when the subscription ends (§5.1.1); the next SUBSCRIBE starts a new
     one. Group IDs continue across subscriptions.
+
+    With `shared` set, a fan-out numbers the groups: it opens each one on
+    every publisher serving it (open_shared), so a group holds the same
+    object on every relay; the emitter asks it for a group where it would
+    open one itself.
     """
 
     # Queued when forwarding resumes: send the current catalog.
@@ -67,13 +103,16 @@ class CatalogTrackPublisher(PublishedTrack):
                          fetch_history_bytes=CATALOG_FETCH_HISTORY)
         self.catalog = catalog
         # The catalog track has content by construction: the current
-        # independent catalog is emitted as (0, 0) on first demand, so
-        # SUBSCRIBE_OK must say ContentExists even before generation.
+        # independent catalog stands at (next_group, 0) until the first
+        # group goes out, so SUBSCRIBE_OK says ContentExists and a joining
+        # FETCH relative to Largest finds it.
         self._largest = (0, 0)
         self._updates: asyncio.Queue = asyncio.Queue()
         # A relay holding later groups would read a restarted 0 as stale.
         self._next_group = 0
         self._emitter: Optional[asyncio.Task] = None
+        # The fan-out that opens this track's groups; see open_shared.
+        self.shared: Optional[Any] = None
 
     @property
     def next_group(self) -> int:
@@ -83,9 +122,19 @@ class CatalogTrackPublisher(PublishedTrack):
     @next_group.setter
     def next_group(self, group_id: int) -> None:
         self._next_group = group_id
+        if not self._total_sent and not (self._history is not None
+                                         and len(self._history)):
+            self._largest = (group_id, 0)
 
     def _serving(self) -> bool:
         return self._emitter is not None and not self._emitter.done()
+
+    def open_shared(self, group: SharedGroup) -> None:
+        """Open `group` as every publisher of the fan-out does; one not
+        serving, or at Forward State 0, only numbers on past it."""
+        self._next_group = max(self._next_group, group.group_id + 1)
+        if self._serving():
+            self._updates.put_nowait(group)
 
     def _fold(self, update: Catalog) -> None:
         """Make `update` part of the current catalog without sending it."""
@@ -121,6 +170,18 @@ class CatalogTrackPublisher(PublishedTrack):
         if resumed and self._serving():
             self._updates.put_nowait(self._RESUME)
 
+    async def _on_subscribe(self, session, msg):
+        # One emitter serves the catalog: a second concurrent SUBSCRIBE on
+        # the session is refused (d20 allows it, §3.1).
+        if session._profile.param_table >= 20 and any(
+                s.session is session and s.subscribers
+                for s in self.subscriptions):
+            session.subscribe_error(
+                msg.request_id, error_code=RequestErrorCode.NOT_SUPPORTED,
+                reason="catalog already subscribed in this session")
+            return
+        await super()._on_subscribe(session, msg)
+
     async def generate(self, session, track_alias: int):
         """Serve the catalog to the subscription under `track_alias`,
         replacing any earlier emitter."""
@@ -134,10 +195,14 @@ class CatalogTrackPublisher(PublishedTrack):
 
     async def _on_fetch(self, session, msg) -> None:
         """FETCH from the catalog objects published; before any was, the
-        current catalog stands at (0, 0)."""
+        current catalog is put at (next_group, 0) and groups go on past
+        it."""
         if self._history is not None and not len(self._history):
-            self._history.add(0, 0, self.catalog.to_json().encode(),
+            group = self._next_group
+            self._history.add(group, 0, self.catalog.to_json().encode(),
                               priority=self.priority)
+            self._note_largest(group, 0)
+            self._next_group = group + 1
         await super()._on_fetch(session, msg)
 
     async def _end_track(self, session, track_alias: int, header,
@@ -167,7 +232,8 @@ class CatalogTrackPublisher(PublishedTrack):
         # Deltas may follow only in a group that has seen every update.
         can_append = False
 
-        async def _emit(payload: bytes, new_group: bool):
+        async def _emit(payload: bytes, new_group: bool,
+                        group_id: Optional[int] = None):
             nonlocal header, stream_id
             if new_group:
                 if stream_id is not None:
@@ -179,11 +245,12 @@ class CatalogTrackPublisher(PublishedTrack):
                 session.set_stream_priority(stream_id,
                                             self._stream_band(session))
                 self._stream_count += 1
+                gid = self._next_group if group_id is None else group_id
                 header = SubgroupHeader(
-                    track_alias=track_alias, group_id=self._next_group,
+                    track_alias=track_alias, group_id=gid,
                     subgroup_id=0, publisher_priority=self.priority,
                     prof=prof)
-                self._next_group += 1
+                self._next_group = max(self._next_group, gid + 1)
                 await session.stream_write_drain(stream_id,
                                                  header.serialize().data)
             buf = header.next_object(payload=payload)
@@ -193,9 +260,18 @@ class CatalogTrackPublisher(PublishedTrack):
 
         async def _emit_catalog():
             nonlocal can_append
+            if self.shared is not None:
+                self.shared.open_group()
+                return
             # A joining subscriber needs a complete catalog first (§11.2).
             await _emit(self.catalog.to_json().encode(), new_group=True)
             can_append = True
+
+        def _end_bare():
+            # A FIN, no object: another relay may hold one at the next ID.
+            nonlocal stream_id
+            session.stream_write(stream_id, b"", end_stream=True)
+            stream_id = None
 
         try:
             if sub.forward:
@@ -207,6 +283,13 @@ class CatalogTrackPublisher(PublishedTrack):
                 if update is self._RESUME:
                     if sub.forward:
                         await _emit_catalog()
+                    continue
+                if isinstance(update, SharedGroup):
+                    if sub.forward:
+                        await _emit(update.payload, new_group=True,
+                                    group_id=update.group_id)
+                    elif stream_id is not None:
+                        _end_bare()
                     continue
                 if not sub.forward:
                     # §5.1: no Objects at Forward State 0.
@@ -233,6 +316,8 @@ class CatalogTrackPublisher(PublishedTrack):
                 await self._end_track(session, track_alias, header, stream_id)
             except Exception as e:
                 logger.debug(f"Catalog: End of Track not sent: {e!r}")
+        elif stream_id is not None and self.shared is not None:
+            _end_bare()
         elif stream_id is not None:
             buf = header.end_group(object_id=header.next_object_id)
             session.stream_write(stream_id, buf.data, end_stream=True)
@@ -248,8 +333,10 @@ class MediaPublisher:
 
     def __init__(self, session, namespace: str,
                  catalog: Optional[Catalog]):
+        from ..protocol import _MOQTSessionMixin
         self.session = session
         self.namespace = namespace
+        self._ns = _MOQTSessionMixin._make_namespace_tuple(namespace)
         self.catalog_track = CatalogTrackPublisher(session, namespace,
                                                    catalog)
         self._by_name: Dict[str, PublishedTrack] = (
@@ -327,9 +414,20 @@ class MediaPublisher:
                 return track
         return None
 
+    def _ours(self, namespace) -> bool:
+        """`namespace` is this broadcast's: a relay also routes names under
+        it here by prefix match (§2.4.2)."""
+        return tuple(p.encode() if isinstance(p, str) else bytes(p)
+                     for p in namespace or ()) == self._ns
+
     async def _demux_subscribe(self, session, msg) -> None:
         name = msg.track_name
         name = name.decode() if isinstance(name, bytes) else name
+        if not self._ours(msg.track_namespace):
+            session.subscribe_error(
+                msg.request_id,
+                RequestErrorCode.DOES_NOT_EXIST, "track not published here")
+            return
         track = self._by_name.get(name)
         if track is None:
             logger.warning(f"MediaPublisher: SUBSCRIBE for unknown "
@@ -350,7 +448,7 @@ class MediaPublisher:
         has published; FETCH_OK's End is the end of that range."""
         track = None
         name = msg.track_name
-        if name is not None:
+        if name is not None and self._ours(msg.namespace):
             name = name.decode() if isinstance(name, bytes) else name
             track = self._by_name.get(name)
         if track is None and msg.joining_request_id is not None:
@@ -370,8 +468,7 @@ class MediaPublisher:
         from ..messages import RequestUpdate
         # d16 REQUEST_UPDATE references the original request via
         # existing_request_id (its request_id is the update's own);
-        # d18 dropped that field — its request_id IS the reference —
-        # and d14 SUBSCRIBE_UPDATE keys on request_id directly.
+        # d18 dropped that field — its request_id IS the reference.
         rid = (msg.existing_request_id
                if isinstance(msg, RequestUpdate)
                and msg.existing_request_id is not None
@@ -381,16 +478,13 @@ class MediaPublisher:
             logger.warning(f"MediaPublisher: update for unknown "
                            f"request_id={rid}")
             return
-        if isinstance(msg, RequestUpdate):
-            await track._on_request_update(session, msg)
-        else:
-            await track._on_subscribe_update(session, msg)
+        await track._on_request_update(session, msg)
 
 
 class MediaSubscriber:
     """Consumes an MSF broadcast: reads the catalog track, then
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
-    LOCMAF track only with a supported locmafVersion and an init, an
+    LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
     and Object order, see MsftsTrackSubscriber).
 
@@ -398,9 +492,18 @@ class MediaSubscriber:
     on_arrival(track_name, msg, recv_us, group_id, subgroup_id, frame)
     sees every media-track object first (see LocTrackSubscriber);
     on_catalog(catalog) fires on every independent catalog or applied
-    delta. `timestamp_errors` is each media track's
-    SubscribedTrack policy. A media track's Track Properties are its
+    delta; a closing one (isComplete, no tracks) sets isComplete on the
+    current catalog, which keeps its tracks. `timestamp_errors` is each
+    media track's SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
+    budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
+    `delivery_timeout` (ms, 0 for none) goes in each media track's
+    SUBSCRIBE as its object and subgroup delivery timeouts, and is the
+    budget of an mpeg2ts track's receiver deadline (MediaOrder). With
+    `feeds` the tracks it carries come through its relays instead of
+    `session`, which then carries only the catalog: MsftsFeeds the
+    mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
+    the catalog through another relay as well.
     """
 
     def __init__(self, session, namespace: str, *,
@@ -409,10 +512,16 @@ class MediaSubscriber:
                  track_filter: Optional[Callable] = None,
                  discover: bool = False,
                  on_arrival: Optional[Callable] = None,
-                 timestamp_errors: str = 'cancel'):
+                 timestamp_errors: str = 'cancel',
+                 repair_s: float = 0.0,
+                 feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None,
+                 delivery_timeout: int = 0):
         self.session = session
         self.namespace = namespace
         self.timestamp_errors = timestamp_errors
+        self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
+        self.feeds = feeds
         # Treat `namespace` as a prefix and resolve it to the namespace
         # actually being published under it (§9.4), so a subscriber can
         # find a broadcast whose name it was never told.
@@ -425,6 +534,7 @@ class MediaSubscriber:
         # Location of the last catalog object applied; the joining FETCH
         # and the subscription can deliver the same or older ones late.
         self._catalog_at: Optional[tuple] = None
+        self._delta_warned = False
         self.tracks: Dict[str, LocTrackSubscriber] = {}
         self._have_catalog = asyncio.Event()
 
@@ -491,6 +601,26 @@ class MediaSubscriber:
                         f"prefix '{self.namespace}'")
         self.namespace = full
 
+    async def follow_catalog(self, session, retry_s: float = 1.0) -> None:
+        """Take the catalog through `session` too, another relay carrying
+        the broadcast, so it keeps coming when the first one is lost. A
+        refusal, as before the publisher reaches that relay, is retried
+        every `retry_s`; any other failure ends it."""
+        while True:
+            track = SubscribedTrack(session, self.namespace,
+                                    CATALOG_TRACK_NAME,
+                                    on_object=self._on_catalog_object,
+                                    timestamp_errors='report')
+            try:
+                await track.subscribe()
+                return
+            except MOQTRequestError:
+                await asyncio.sleep(retry_s)
+            except Exception as e:
+                logger.info(f"MediaSubscriber: catalog through another "
+                            f"relay: {e}")
+                return
+
     def _on_catalog_fetch_object(self, msg, size, ts,
                                  request_id) -> None:
         self._on_catalog_object(msg, size, ts, None, None)
@@ -513,7 +643,12 @@ class MediaSubscriber:
                 logger.warning("MediaSubscriber: delta before any "
                                "independent catalog — dropped")
                 return
+            self._check_delta(update, self.catalog.version)
             self.catalog.apply(update)
+        elif update.isComplete and not update.tracks and self.catalog:
+            # The broadcast ended (msf-01 §11.3); its tracks stay known
+            # for the objects still in flight.
+            self.catalog.isComplete = True
         else:
             self.catalog = update
         self._catalog_at = at
@@ -521,13 +656,27 @@ class MediaSubscriber:
             self.on_catalog(self.catalog)
         self._have_catalog.set()
 
+    def _check_delta(self, update: Catalog, version: Optional[str]) -> None:
+        """msf-02 §5.3: a delta carries generatedAt and no other root
+        field. No receiver rule: tolerated, warned once."""
+        if self._delta_warned or is_msf01(version):
+            return
+        issues = update.delta_extras()
+        if update.generatedAt is None:
+            issues.append("no generatedAt")
+        if issues:
+            self._delta_warned = True
+            logger.warning(f"MediaSubscriber: {self.namespace} catalog "
+                           f"delta deviates from msf-02 §5.3: "
+                           f"{', '.join(issues)}")
+
     def _locmaf_init(self, entry) -> Optional[bytes]:
         """The CMAF header of a LOCMAF track this subscriber can decode,
-        else None: a track of an unsupported locmafVersion must not be
-        subscribed."""
-        if entry.locmafVersion not in SUPPORTED_LOCMAF_VERSIONS:
+        else None: a track of an unsupported or absent version must not
+        be subscribed (locmaf-02 §5)."""
+        if entry.locmaf_version not in SUPPORTED_LOCMAF_VERSIONS:
             logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
-                           f"(locmafVersion={entry.locmafVersion!r})")
+                           f"(LOCMAF version {entry.locmaf_version!r})")
             return None
         try:
             init = self.catalog.resolve_init(entry)
@@ -588,13 +737,18 @@ class MediaSubscriber:
             sub = MsftsTrackSubscriber(
                 self.session, namespace, name, packet_size=ts.packet_size,
                 on_frame=on_frame, on_arrival=on_arrival,
-                timestamp_errors=self.timestamp_errors)
+                timestamp_errors=self.timestamp_errors,
+                repair_s=self.repair_s,
+                deadline_s=self.delivery_timeout / 1000)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
-                                        init=init, **callbacks)
+                                        init=init,
+                                        version=entry.locmaf_version,
+                                        **callbacks)
         else:
             sub = LocTrackSubscriber(self.session, namespace, name,
                                      **callbacks)
+        sub.catalog_timescale = entry.timescale
         if entry.packaging == PACKAGING_LOC:
             # cmaf init is a CMAF header consumed by the sink, not
             # decoder extradata — leave config unset there.
@@ -605,8 +759,1021 @@ class MediaSubscriber:
         # returns.
         self.tracks[name] = sub
         try:
-            await sub.subscribe()
+            if self.feeds is not None and self.feeds.carries(sub):
+                await self.feeds.attach(sub)
+            else:
+                await sub.subscribe(parameters=delivery_timeout_params(
+                    self.session, self.delivery_timeout))
         except BaseException:
             self.tracks.pop(name, None)
             raise
         return sub
+
+
+# Merge state kept for this many groups behind the newest.
+_KEEP_GROUPS = 8
+# FAILOVER: the active relay's span until its first object, counted
+# from its SUBSCRIBE_OK.
+FIRST_OBJECT_SPAN_S = 3.0
+# FAILOVER: how long attach() waits for the first relay listed to come up.
+LEAD_WAIT_S = 2.0
+
+MERGE = "merge"
+FAILOVER = "failover"
+HA_MODES = (MERGE, FAILOVER)
+
+
+class _Feed(ArrivalClock):
+    """One relay's session and, while it carries the track, its
+    subscription."""
+
+    def __init__(self, key):
+        super().__init__()
+        self.key = key
+        self.session = None
+        self.sub: Optional[SubscribedTrack] = None
+        self.subscribing = False
+        self.ups = 0
+        # last_rx as of its SUBSCRIBE_OK: equal until its first object.
+        self.ok_rx: Optional[float] = None
+        # Counts from the merge entries it has left.
+        self.won = 0
+        self.copies = 0
+
+
+class _FeedTrack(SubscribedTrack):
+    """A feed's subscription; the first Track Properties also go to the
+    merged track."""
+
+    def __init__(self, *args, out=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.out = out
+
+    def take_track_properties(self, msg) -> None:
+        super().take_track_properties(msg)
+        out = self.out
+        if out is not None and out.track_properties is None:
+            session = out.session
+            out.session = self.session
+            out.take_track_properties(msg)
+            out.session = session
+
+
+class _LocRepair:
+    """The part of a LOC, CMAF or LOCMAF track that MsftsFeeds needs and
+    an mpeg2ts track plays itself: Objects the relays will not deliver
+    (the rest of a subgroup reset other than by DELIVERY_TIMEOUT, groups
+    skipped, a gap MsftsFeeds names) are FETCHed one subscriber priority
+    below live, through `session` then each of repair_sources() in turn,
+    when `repair_s` left exceeds that session's smoothed RTT
+    (`repairs_skipped` otherwise); live Objects wait behind them, so the
+    track sees each group in Object order, and a FETCH not done in
+    `repair_s` is cancelled. Without `deadline_s` the wait is up to
+    `repair_s`. With it (the subscription's delivery timeout), while a
+    repair is pending objects go through a MediaOrder, each due its media
+    time (the track's media_s(), on a MediaClock) plus that budget, and
+    the RTT gate counts to the gap's deadline. Everything else is the
+    track's."""
+
+    def __init__(self, track: LocTrackSubscriber, repair_s: float,
+                 deadline_s: float = 0.0):
+        self.track = track
+        self.repair_s = repair_s
+        self.order = (MediaOrder(budget_s=deadline_s) if deadline_s
+                      else None)
+        self._clock = MediaClock()
+        # Objects go through `order` while repairs are pending or it
+        # holds any.
+        self._ordering = False
+        self._timer: Optional[asyncio.TimerHandle] = None
+        self.ended = False
+        self.on_end: Optional[Callable[[], None]] = None
+        self.repair_sources: Optional[Callable[[], list]] = None
+        self.repairs = 0
+        self.repaired = 0
+        self.repairs_expired = 0
+        self.repairs_skipped = 0
+        self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
+        self._top_group: Optional[int] = None
+        # Group -> largest Object ID delivered, and Locations delivered.
+        self._tops: Dict[int, int] = {}
+        self._seen: set = set()
+        self._floor = 0
+        self._held: List[tuple] = []
+        # (session, Request ID) -> [span, due, sessions tried, Objects
+        # brought].
+        self._pending: Dict[Tuple[Any, int], list] = {}
+        self._tasks: set = set()
+        # Groups whose skipped repair was logged.
+        self._skip_logged: set = set()
+
+    def __getattr__(self, name):
+        if name == 'track':
+            raise AttributeError(name)
+        return getattr(self.track, name)
+
+    @property
+    def session(self):
+        return self.track.session
+
+    @session.setter
+    def session(self, value) -> None:
+        self.track.session = value
+
+    def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
+        if self.order is not None:
+            self._on_ordered(msg, size, recv_us, group_id, subgroup_id)
+            return
+        if not self._pending:
+            top = self._top_group
+            if self.repair_s and top is not None and group_id > top + 1:
+                self._repair(top + 1, 0, group_id - 1)
+        if self._pending:
+            self._held.append((_held_copy(msg), size, recv_us, group_id,
+                               subgroup_id))
+            return
+        self._deliver(msg, size, recv_us, group_id, subgroup_id)
+
+    def _on_ordered(self, msg, size, recv_us, group_id, subgroup_id,
+                    fetched: bool = False) -> None:
+        order = self.order
+        assert order is not None
+        now = asyncio.get_running_loop().time()
+        media = self.track.media_s(msg)
+        at = None if media is None else self._clock.at(media, now,
+                                                       not fetched)
+        if not fetched and not self._ordering:
+            top = self._top_group
+            if self.repair_s and top is not None and group_id > top + 1:
+                self._repair(top + 1, 0, group_id - 1)
+        if not self._ordering:
+            if not fetched:
+                order.note(now, at)
+            self._release([(group_id, msg.object_id, (
+                msg, size, recv_us, group_id, subgroup_id, fetched))])
+            return
+        if not order.in_order(group_id, msg.object_id):
+            # The parser reuses a stream's message object: hold a copy.
+            msg = _held_copy(msg)
+        self._release(order.push(
+            group_id, msg.object_id,
+            (msg, size, recv_us, group_id, subgroup_id, fetched), now,
+            fetched=fetched, media_at=at))
+
+    def _release(self, released: List[tuple]) -> None:
+        for _g, _o, item in released:
+            msg, size, recv_us, group_id, subgroup_id, fetched = item
+            if (self._deliver(msg, size, recv_us, group_id, subgroup_id)
+                    and fetched and getattr(msg, 'status', None)
+                    in (None, ObjectStatus.NORMAL)):
+                self.repaired += 1
+        order = self.order
+        if order is None:
+            return
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._ordering and not self._pending and not order.held:
+            self._ordering = False
+            return
+        due = order.deadline
+        if due is not None:
+            self._timer = asyncio.get_running_loop().call_at(
+                due, self._on_timer)
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        order = self.order
+        if order is not None:
+            self._release(order.timeout(asyncio.get_running_loop().time()))
+
+    def _end_repair(self, groups: range) -> None:
+        order = self.order
+        if order is None or not self._ordering:
+            return
+        now = asyncio.get_running_loop().time()
+        out: List[tuple] = []
+        for g in groups:
+            out += order.end_group(g, now)
+        self._release(out)
+
+    def _deliver(self, msg, size, recv_us, group_id, subgroup_id) -> bool:
+        oid = msg.object_id
+        at = (group_id, oid)
+        if group_id < self._floor or at in self._seen:
+            return False
+        self._seen.add(at)
+        if self._top_group is None or group_id > self._top_group:
+            self._top_group = group_id
+            if group_id - _KEEP_GROUPS > self._floor:
+                low = self._floor = group_id - _KEEP_GROUPS
+                self._seen = {s for s in self._seen if s[0] >= low}
+                self._tops = {g: o for g, o in self._tops.items()
+                              if g >= low}
+        if oid > self._tops.get(group_id, -1):
+            self._tops[group_id] = oid
+        self.track._on_object(msg, size, recv_us, group_id, subgroup_id)
+        return True
+
+    def _repair(self, first_group: int, first_object: int,
+                last_group: int, end_object: int = 0) -> bool:
+        """FETCH {first_group, first_object} to the end of last_group, or
+        to just before {last_group, end_object} when end_object is set.
+        False when not sent."""
+        if not self.repair_s:
+            return False
+        order = self.order
+        span = (first_group, first_object, last_group, end_object)
+        now = asyncio.get_running_loop().time()
+        if order is None:
+            if not _in_time(self.session, self.repair_s):
+                self._skipped(first_group, self.session)
+                return False
+            return self._send(span, now + self.repair_s, self.session, [])
+        if not self._ordering:
+            order.start_at(first_group, first_object)
+        if not _in_time(self.session,
+                        order.left(first_group, first_object, now)):
+            self._skipped(first_group, self.session)
+            return False
+        self._ordering = True
+        groups = range(first_group, last_group + (0 if end_object else 1))
+        order.wait(groups)
+        if self._send(span, now + self.repair_s, self.session, []):
+            return True
+        self._end_repair(groups)
+        return False
+
+    def _skipped(self, group: int, session) -> None:
+        self.repairs_skipped += 1
+        if group in self._skip_logged:
+            return
+        self._skip_logged = {g for g in self._skip_logged if g > group - 8}
+        self._skip_logged.add(group)
+        rtt = _srtt_s(session)
+        logger.debug(f"MsftsFeeds: {self.track.trackname}: no repair from "
+                     f"group {group}: smoothed RTT "
+                     f"{'?' if rtt is None else f'{rtt * 1000:.0f}'} ms")
+
+    def _send(self, span: tuple, due: float, session, tried: list) -> bool:
+        first_group, first_object, last_group, end_object = span
+        try:
+            msg = session.fetch(
+                self.track.namespace, self.track.trackname,
+                subscriber_priority=self.repair_priority,
+                start_group=first_group, start_object=first_object,
+                end_group=last_group, end_object=end_object,
+                on_object=partial(self._on_fetch_object, session))
+        except Exception as e:
+            logger.warning(f"MsftsFeeds: {self.track.trackname}: repair of "
+                           f"groups {first_group}-{last_group} not sent: "
+                           f"{e}")
+            return False
+        self.repairs += 1
+        tried.append(session)
+        key = (session, msg.request_id)
+        self._pending[key] = [span, due, tried, 0]
+        task = asyncio.ensure_future(self._await(key))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return True
+
+    def _on_fetch_object(self, session, msg, size, recv_us,
+                         request_id) -> None:
+        p = self._pending.get((session, request_id))
+        if p is None:
+            return
+        p[3] += 1
+        if self.order is not None:
+            self._on_ordered(msg, size, recv_us, msg.group_id,
+                             getattr(msg, 'subgroup_id', 0), fetched=True)
+            return
+        if (self._deliver(msg, size, recv_us, msg.group_id,
+                          getattr(msg, 'subgroup_id', 0))
+                and getattr(msg, 'status', None) in (None,
+                                                     ObjectStatus.NORMAL)):
+            self.repaired += 1
+
+    async def _await(self, key: Tuple[Any, int]) -> None:
+        session, request_id = key
+        p = self._pending.get(key)
+        if p is None:
+            return
+        span, due, tried, _ = p
+        loop = asyncio.get_running_loop()
+        done = await session.await_fetch_done(
+            request_id, timeout=max(0.0, due - loop.time()))
+        p = self._pending.pop(key, None)
+        got = p[3] if p is not None else 0
+        if not done:
+            cancel = getattr(session, 'cancel_fetch', None)
+            if cancel is not None:
+                cancel(request_id)
+        if not done or not got:
+            # Refused, cut short or empty: another source may hold it.
+            left = due - loop.time()
+            late = None
+            for alt in (self.repair_sources() if self.repair_sources
+                        else ()):
+                if alt in tried:
+                    continue
+                if not _in_time(alt, left):
+                    late = alt
+                elif self._send(span, due, alt, tried):
+                    return
+            if late is not None:
+                self._skipped(span[0], late)
+        if not done:
+            self.repairs_expired += 1
+        if self.order is not None:
+            first_group, _, last_group, end_object = span
+            self._end_repair(range(first_group,
+                                   last_group + (0 if end_object else 1)))
+            return
+        if not self._pending:
+            held, self._held = self._held, []
+            for item in held:
+                self._on_object(*item)
+
+    def _stream_ended(self, group_id, subgroup_id, clean=True,
+                      reset_code=0) -> None:
+        if (not clean and reset_code != StreamResetCode.DELIVERY_TIMEOUT
+                and self._repair(group_id, self._tops.get(group_id, -1) + 1,
+                                 group_id)):
+            return
+        self._end_repair(range(group_id, group_id + 1))
+
+    def _done(self, msg) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        held, self._held = self._held, []
+        for item in held:
+            self._deliver(*item)
+        if self.order is not None:
+            self._release(self.order.drain())
+        if self.on_end is not None:
+            self.on_end()
+
+
+def _held_copy(msg):
+    """A copy of a received object that outlives the parser's reuse of
+    its message."""
+    held = copy.copy(msg)
+    held.payload = bytes(msg.payload or b'')
+    if msg.extensions:
+        held.extensions = dict(msg.extensions)
+    return held
+
+
+class MsftsFeeds:
+    """One media track through several relays, delivered as one track's
+    objects (`track`, see attach()): an MsftsTrackSubscriber, or a LOC,
+    CMAF or LOCMAF track through MediaFeeds, which `repair_s` repairs
+    as an mpeg2ts track repairs itself (_LocRepair).
+
+    MERGE subscribes through every relay whose session is up and keeps
+    the first copy of each Object (ObjectMerge). FAILOVER subscribes
+    through one and keeps the others as standbys; when the active relay
+    is lost the first standby up, in `keys` order, subscribes, and the track's repair
+    FETCHes through it what the lost one left undelivered: the rest of
+    its open subgroups, groups skipped, and the head of a group joined
+    partway. A repair the relay cannot serve (it never had the range)
+    falls back to the other live relays. FAILOVER needs the track's
+    `repair_s`.
+
+    A relay is lost when its session goes (down()), when a subscription
+    through it ends early, or when it delivers no object for its span
+    (_Feed.span): in MERGE only while another feed delivers, in
+    FAILOVER only with a standby up (FIRST_OBJECT_SPAN_S until the
+    active relay's first object). on_lost(key) then asks the caller
+    to close and re-dial that session; up(key, session) brings it back,
+    as a feed (MERGE) or a standby (FAILOVER). `keys` order the relays:
+    FAILOVER starts on the first if it is up by `wait_by` (LEAD_WAIT_S
+    into attach() by default), else on the first one up.
+    on_subscribed(session) runs as each subscription is made; `closed`
+    resolves when the track ends. `delivery_timeout` is as
+    MediaSubscriber's, sent in each subscription, and the budget of a
+    LOC, CMAF or LOCMAF track's repair hold (_LocRepair)."""
+
+    def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
+                 repair_s: float = 0.0,
+                 on_lost: Optional[Callable] = None,
+                 on_subscribed: Optional[Callable] = None,
+                 delivery_timeout: int = 0):
+        if mode not in HA_MODES:
+            raise ValueError(f"mode {mode!r}")
+        self.mode = mode
+        self.feeds: Dict[Any, _Feed] = {k: _Feed(k) for k in keys}
+        self.setup_timeout = setup_timeout
+        self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
+        self.on_lost = on_lost
+        self.on_subscribed = on_subscribed
+        self.track: Optional[Union[MsftsTrackSubscriber, _LocRepair]] = None
+        self._ended: set = set()
+        self.merge = ObjectMerge(self._ended)
+        # (group, subgroup) -> the largest Object ID forwarded.
+        self._taken: Dict[tuple, int] = {}
+        # Subgroups a lost feed left open -> the next Object ID due; the
+        # first feed to deliver it or a later one takes them over.
+        self._holes: Dict[tuple, int] = {}
+        # Subgroups taken over -> the feed carrying them.
+        self._adopted: Dict[tuple, Any] = {}
+        self.active = None
+        self.wait_by: Optional[float] = None
+        self._upped = asyncio.Event()
+        self.switches = 0
+        self.rejoins = 0
+        loop = asyncio.get_running_loop()
+        self.closed = loop.create_future()
+        self._first = loop.create_future()
+        self._top = -1
+        # Set while no feed carries the track: the next to deliver may
+        # join a group partway.
+        self._gap = False
+        self._wake = asyncio.Event()
+        self._watch: Optional[asyncio.Task] = None
+        self._tasks: set = set()
+        self._closing = False
+
+    # -- relays --
+
+    def up(self, key, session) -> None:
+        """`key`'s session is up: subscribe through it, or keep it as a
+        standby."""
+        f = self.feeds[key]
+        if f.session is not None:
+            self.down(key)
+        f.session = session
+        f.ups += 1
+        if f.ups > 1:
+            self.rejoins += 1
+        self._upped.set()
+        if self.track is None or self._closing:
+            return
+        if self.mode == MERGE:
+            self._subscribe(f)
+        elif self.active is None:
+            self._activate(f)
+        else:
+            logger.info(f"MsftsFeeds: {key} standing by")
+
+    def down(self, key) -> None:
+        """`key`'s session is gone."""
+        f = self.feeds[key]
+        if f.session is None:
+            return
+        self._lose(f, "session closed")
+        f.session = None
+        if self.active == key:
+            self._failover(f)
+
+    def role(self, key) -> str:
+        """active, standby, feed or down."""
+        f = self.feeds[key]
+        if f.session is None:
+            return "down"
+        if self.mode == MERGE:
+            return "feed" if f.sub is not None else "standby"
+        return "active" if self.active == key else "standby"
+
+    def stats(self, key) -> dict:
+        """Objects taken from `key`, copies of it dropped, and its
+        smoothed lag behind the first copy in ms (None without a
+        sample)."""
+        f = self.feeds[key]
+        s = self.merge.feeds.get(key) if f.sub is not None else None
+        lag = None if s is None else s.lag_s
+        return dict(objects=f.won + (s.won if s else 0),
+                    copies=f.copies + (s.copies if s else 0),
+                    lag_ms=None if lag is None else round(lag * 1000, 1))
+
+    # -- the track --
+
+    def carries(self, track) -> bool:
+        """MediaSubscriber: whether attach() takes `track`."""
+        return isinstance(track, MsftsTrackSubscriber)
+
+    async def attach(self, track: LocTrackSubscriber) -> None:
+        """Carry `track`'s objects. Returns once a relay subscribes;
+        raises the refusal when none can."""
+        if self.track is not None:
+            raise RuntimeError("MsftsFeeds carries one track")
+        if self.mode == FAILOVER:
+            await self._await_lead()
+        out: Union[MsftsTrackSubscriber, _LocRepair] = (
+            track if isinstance(track, MsftsTrackSubscriber)
+            else _LocRepair(track, self.repair_s,
+                            self.delivery_timeout / 1000))
+        self.track = out
+        out.on_end = self._chain_end(out.on_end)
+        out.repair_sources = self._repair_sources
+        ups = [f for f in self.feeds.values() if f.session is not None]
+        if not ups:
+            raise RuntimeError("no relay session up")
+        out.session = ups[0].session
+        self._watch = asyncio.ensure_future(self._watch_loop())
+        if self.mode == MERGE:
+            for f in ups:
+                self._subscribe(f)
+        else:
+            self.active = ups[0].key
+            self._subscribe(ups[0])
+        try:
+            await asyncio.wait_for(asyncio.shield(self._first),
+                                   self.setup_timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"no relay subscribed in "
+                               f"{self.setup_timeout:g} s") from None
+
+    async def _await_lead(self) -> None:
+        """Wait until the first relay listed is up or `wait_by`."""
+        lead = next(iter(self.feeds.values()))
+        if self.wait_by is None:
+            self.wait_by = _now() + LEAD_WAIT_S
+        while lead.session is None and not self._closing:
+            left = self.wait_by - _now()
+            if left <= 0:
+                return
+            self._upped.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._upped.wait(), left)
+
+    def _chain_end(self, prev):
+        def on_end():
+            if not self.closed.done():
+                self.closed.set_result(None)
+            if prev is not None:
+                prev()
+        return on_end
+
+    def close(self) -> None:
+        """Stop watching and subscribing; the sessions stay the
+        caller's."""
+        self._closing = True
+        if self._watch is not None:
+            self._watch.cancel()
+        for t in list(self._tasks):
+            t.cancel()
+        if not self.closed.done():
+            self.closed.set_result(None)
+
+    # -- subscriptions --
+
+    def _subscribe(self, f: _Feed) -> None:
+        if f.sub is not None or f.subscribing or f.session is None:
+            return
+        task = asyncio.ensure_future(self._subscribe_now(f))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _subscribe_now(self, f: _Feed) -> None:
+        out = self.track
+        session = f.session
+        if out is None or session is None or f.sub is not None:
+            return
+        f.subscribing = True
+        sub = _FeedTrack(session, out.namespace, out.trackname,
+                         on_object=lambda *a, _f=f: self._on_object(_f, *a),
+                         timestamp_errors=out.timestamp_errors, out=out)
+        sub.on_done = lambda msg, _f=f, _s=sub: self._on_done(_f, _s, msg)
+        f.reset_timing()
+        if not self._carried():
+            self._gap = self._top >= 0
+        self.merge.add(f.key)
+        f.sub = sub
+        try:
+            await sub.subscribe(parameters=delivery_timeout_params(
+                session, self.delivery_timeout))
+        except Exception as e:
+            f.subscribing = False
+            if f.sub is sub:
+                f.sub = None
+                self._fold(f)
+                self.merge.drop(f.key)
+            logger.warning(f"MsftsFeeds: {f.key}: subscribe failed: {e}")
+            self._refused(f, session, e)
+            return
+        f.subscribing = False
+        if f.sub is not sub or f.session is not session:
+            return
+        session.register_stream_end_handler(
+            sub.track_alias,
+            lambda g, sg, clean=True, reset_code=0, _f=f, _s=sub:
+                self._stream_ended(_f, _s, g, sg, clean, reset_code))
+        f.last_rx = f.ok_rx = _now()
+        if not self._carrying(out.session):
+            out.session = session
+        logger.info(f"MsftsFeeds: {f.key}: subscribed ({self.mode})")
+        self._wake.set()
+        if not self._first.done():
+            self._first.set_result(None)
+        if self.on_subscribed is not None:
+            self.on_subscribed(session)
+
+    def _refused(self, f: _Feed, session, err: Exception) -> None:
+        """A subscription through `f` failed: try a standby (FAILOVER),
+        and re-dial `f` to retry it later."""
+        if self._closing:
+            return
+        if self.mode == FAILOVER and self.active == f.key:
+            self._failover(f)
+        if not self._first.done() and not any(
+                g.sub is not None or g.subscribing
+                for g in self.feeds.values()):
+            self._first.set_exception(err)
+        if f.session is session and self.on_lost is not None:
+            self.on_lost(f.key)
+
+    def _repair_sources(self) -> list:
+        """Sessions a repair may fall back to: carrying feeds first, then
+        standbys, in `keys` order."""
+        up = [f for f in self.feeds.values() if f.session is not None]
+        return ([f.session for f in up if f.sub is not None]
+                + [f.session for f in up if f.sub is None])
+
+    def _carried(self) -> bool:
+        return any(f.sub is not None for f in self.feeds.values())
+
+    def _carrying(self, session) -> bool:
+        return session is not None and any(
+            f.sub is not None and f.session is session
+            for f in self.feeds.values())
+
+    def _activate(self, f: _Feed) -> None:
+        """FAILOVER: `f` becomes the active relay."""
+        self.active = f.key
+        if self.track is not None:
+            self.track.session = f.session
+        if self._first.done():
+            self.switches += 1
+            logger.info(f"MsftsFeeds: failover to {f.key}")
+        self._subscribe(f)
+
+    def _failover(self, lost: _Feed) -> None:
+        """FAILOVER: the active relay `lost` is gone; the first standby
+        up takes over, or the next relay to come up."""
+        self.active = None
+        if self._closing:
+            return
+        nxt = next((g for g in self.feeds.values()
+                    if g is not lost and g.session is not None), None)
+        if nxt is not None:
+            self._activate(nxt)
+
+    def _fold(self, f: _Feed) -> None:
+        s = self.merge.feeds.get(f.key)
+        if s is not None:
+            f.won += s.won
+            f.copies += s.copies
+            s.won = s.copies = 0
+
+    def _lose(self, f: _Feed, why: str) -> None:
+        """`f` no longer carries the track: drop it from the merge; what
+        only it carried becomes holes, filled from the next feed to
+        deliver them, FETCHing up to that."""
+        out, sub = self.track, f.sub
+        if out is None or sub is None or self._closing:
+            return
+        logger.warning(f"MsftsFeeds: {f.key}: lost ({why})")
+        f.sub = None
+        if f.session is not None:
+            with contextlib.suppress(Exception):
+                f.session.unregister_stream_end_handler(sub.track_alias)
+        if why != "session closed":
+            with contextlib.suppress(Exception):
+                sub.unsubscribe()
+        if out.session is f.session:
+            carrier = next((g for g in self.feeds.values()
+                            if g.sub is not None), None)
+            if carrier is not None:
+                out.session = carrier.session
+        self._fold(f)
+        for k in self.merge.drop(f.key):
+            self._holes[k] = self._taken.get(k, -1) + 1
+        for k in [k for k, c in self._adopted.items() if c == f.key]:
+            del self._adopted[k]
+            self._holes[k] = self._taken.get(k, -1) + 1
+        if not self._carried():
+            self._gap = self._top >= 0
+
+    def _lost(self, f: _Feed, why: str) -> None:
+        """`f` is lost while its session is up: drop it, fail over, and
+        have the caller re-dial it."""
+        active = self.active == f.key
+        self._lose(f, why)
+        if active:
+            self._failover(f)
+        if self.on_lost is not None:
+            self.on_lost(f.key)
+
+    def _on_done(self, f: _Feed, sub, msg) -> None:
+        if f.sub is not sub:
+            return
+        code = getattr(msg, 'status_code', None)
+        if code == SubscribeDoneCode.TRACK_ENDED and self.track is not None:
+            self.track._done(msg)
+            return
+        self._lost(f, "PUBLISH_DONE")
+
+    # -- objects --
+
+    def _on_object(self, f: _Feed, msg, size, recv_us, group_id,
+                   subgroup_id) -> None:
+        out = self.track
+        if out is None or f.sub is None:
+            return
+        now = _now()
+        gid = getattr(msg, 'group_id', None)
+        gid = group_id if gid is None else gid
+        oid = msg.object_id
+        merge = self.merge
+        head = oid == 0 and getattr(msg, 'status', None) in (None, 0)
+        if f.note(now, head):
+            # Its span is now its own: the watch re-times it.
+            self._wake.set()
+        k = (gid, subgroup_id)
+        filled = (self._fill(f, k, oid)
+                  if self._holes and subgroup_id is not None else None)
+        if subgroup_id is None:
+            taken = merge.take_datagram(f.key, gid, oid)
+        elif filled is not None:
+            taken = filled
+        elif k in self._adopted:
+            taken = self._adopted[k] == f.key
+            if taken:
+                f.won += 1
+            else:
+                f.copies += 1
+        else:
+            taken = merge.take(f.key, gid, subgroup_id, oid)
+        if head:
+            merge.head(f.key, gid, len(msg.payload or b''), now, taken)
+        if not taken:
+            return
+        if self._gap:
+            self._gap = False
+            top = out._top_group
+            if top is not None and gid > top and oid > 0 and out.repair_s:
+                out._repair(gid, 0, gid, end_object=oid)
+        if gid > self._top:
+            self._prune(gid - _KEEP_GROUPS)
+            self._top = gid
+        if subgroup_id is not None:
+            self._taken[k] = oid
+        out._on_object(msg, size, recv_us, gid, subgroup_id)
+
+    def _fill(self, f: _Feed, k: tuple, oid: int) -> Optional[bool]:
+        """Holes against `f`'s object `oid` of subgroup `k`. A hole in
+        `k` becomes `f`'s from the next Object due, FETCHing those before
+        `oid` (True: take it); an object before that is a copy (False).
+        Holes in earlier groups are FETCHed to their group's end (None:
+        not settled here)."""
+        holes, out = self._holes, self.track
+        if out is None:
+            return None
+        due = holes.get(k)
+        if due is None:
+            for h in [h for h in holes if h[0] < k[0]]:
+                del holes[h]
+                out._stream_ended(h[0], h[1], clean=False)
+            return None
+        if oid < due:
+            f.copies += 1
+            return False
+        del holes[k]
+        self._adopted[k] = f.key
+        f.won += 1
+        if oid > due and out.repair_s:
+            out._repair(k[0], due, k[0], end_object=oid)
+        return True
+
+    def _prune(self, low: int) -> None:
+        merge = self.merge
+        if low <= merge.floor:
+            return
+        merge.floor = low
+        merge.prune(low)
+        for d in (self._taken, self._holes, self._adopted):
+            for k in [k for k in d if k[0] < low]:
+                del d[k]
+        self._ended.difference_update([k for k in self._ended
+                                       if k[0] < low])
+
+    def _stream_ended(self, f: _Feed, sub, group_id, subgroup_id, clean,
+                      code) -> None:
+        if f.sub is not sub or self.track is None:
+            return
+        k = (group_id, subgroup_id)
+        carrier = self._adopted.get(k)
+        if carrier is not None:
+            if carrier != f.key:
+                return
+        elif not self.merge.end(f.key, group_id, subgroup_id, clean,
+                                self._live):
+            return
+        if clean:
+            self._ended.add(k)
+        self.track._stream_ended(group_id, subgroup_id, clean, code)
+
+    def _live(self, key) -> bool:
+        f = self.feeds.get(key)
+        return f is not None and f.sub is not None
+
+    # -- loss by silence --
+
+    def _check_silence(self) -> Optional[float]:
+        """Lose each feed silent past its span; the next time one could
+        be, None for none."""
+        now = _now()
+        due = None
+        for f in list(self.feeds.values()):
+            if f.sub is None or f.subscribing or f.last_rx is None:
+                continue
+            span = (FIRST_OBJECT_SPAN_S
+                    if self.mode == FAILOVER and f.last_rx == f.ok_rx
+                    else f.span(self.setup_timeout))
+            if now - f.last_rx >= span and self._silent(f):
+                self._lost(f, f"no object for {span:.2f} s")
+                continue
+            at = f.last_rx + span
+            due = at if due is None else min(due, at)
+        return due
+
+    async def _watch_loop(self) -> None:
+        while not self._closing:
+            due = self._check_silence()
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(
+                    self._wake.wait(),
+                    None if due is None else max(0.0, due - _now()))
+            except asyncio.TimeoutError:
+                pass
+
+    def _silent(self, f: _Feed) -> bool:
+        """`f`'s silence loses it: in MERGE once another feed delivers
+        after it, in FAILOVER while a standby is up."""
+        if self.track is not None and self.track.ended:
+            return False
+        if self.mode == MERGE:
+            last = f.last_rx
+            return last is not None and any(
+                g is not f and g.sub is not None
+                and g.last_rx is not None and g.last_rx > last
+                for g in self.feeds.values())
+        return any(g is not f and g.session is not None
+                   for g in self.feeds.values())
+
+
+class _Relay:
+    """MediaFeeds: one relay's session, and a subscription through it
+    (`sub`) while any track's feed has one."""
+
+    def __init__(self, hub: "MediaFeeds", key):
+        self.hub = hub
+        self.key = key
+        self.session = None
+        self.ups = 0
+
+    @property
+    def sub(self):
+        return next((tf.feeds[self.key].sub for tf in self.hub.tracks.values()
+                     if tf.feeds[self.key].sub is not None), None)
+
+
+class MediaFeeds:
+    """Every media track of a broadcast through several relays: an
+    MsftsFeeds per track over the same relay sessions, which up() and
+    down() reach all of. A track losing a relay calls on_lost(key);
+    on_subscribed(session) runs as each subscription is made; `closed`
+    resolves once every track has ended. `repair_s` is the FETCH budget
+    of the tracks that do not repair themselves (all but mpeg2ts);
+    `delivery_timeout` is as MsftsFeeds'."""
+
+    def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
+                 repair_s: float = 0.0,
+                 on_lost: Optional[Callable] = None,
+                 on_subscribed: Optional[Callable] = None,
+                 delivery_timeout: int = 0):
+        if mode not in HA_MODES:
+            raise ValueError(f"mode {mode!r}")
+        self.mode = mode
+        self.keys = list(keys)
+        self.feeds: Dict[Any, _Relay] = {k: _Relay(self, k)
+                                         for k in self.keys}
+        self.tracks: Dict[str, MsftsFeeds] = {}
+        self.setup_timeout = setup_timeout
+        self.repair_s = repair_s
+        self.delivery_timeout = delivery_timeout
+        self.on_lost = on_lost
+        self.on_subscribed = on_subscribed
+        self.rejoins = 0
+        self.closed = asyncio.get_running_loop().create_future()
+        self._closing = False
+        self._wait_by: Optional[float] = None
+
+    def carries(self, track) -> bool:
+        return True
+
+    def up(self, key, session) -> None:
+        r = self.feeds[key]
+        r.session = session
+        r.ups += 1
+        if r.ups > 1:
+            self.rejoins += 1
+        for tf in list(self.tracks.values()):
+            tf.up(key, session)
+
+    def down(self, key) -> None:
+        self.feeds[key].session = None
+        for tf in list(self.tracks.values()):
+            tf.down(key)
+
+    async def attach(self, track: LocTrackSubscriber) -> None:
+        tf = MsftsFeeds(self.mode, self.keys,
+                        setup_timeout=self.setup_timeout,
+                        repair_s=self.repair_s, on_lost=self._lost,
+                        on_subscribed=self._subscribed,
+                        delivery_timeout=self.delivery_timeout)
+        # One wait for the first relay, shared by every track.
+        if self._wait_by is None:
+            self._wait_by = _now() + LEAD_WAIT_S
+        tf.wait_by = self._wait_by
+        for k, r in self.feeds.items():
+            if r.session is not None:
+                tf.up(k, r.session)
+        name = track.trackname
+        self.tracks[name] = tf
+        try:
+            await tf.attach(track)
+        except BaseException:
+            if self.tracks.get(name) is tf:
+                del self.tracks[name]
+            tf.close()
+            raise
+        tf.closed.add_done_callback(self._track_closed)
+
+    def _lost(self, key) -> None:
+        if self.on_lost is not None:
+            self.on_lost(key)
+
+    def _subscribed(self, session) -> None:
+        if self.on_subscribed is not None:
+            self.on_subscribed(session)
+
+    def _track_closed(self, _fut) -> None:
+        if (not self._closing and not self.closed.done()
+                and all(tf.closed.done() for tf in self.tracks.values())):
+            self.closed.set_result(None)
+
+    @property
+    def active(self):
+        """FAILOVER: the relay the first track comes through."""
+        return next((tf.active for tf in self.tracks.values()), None)
+
+    @property
+    def switches(self) -> int:
+        return max((tf.switches for tf in self.tracks.values()), default=0)
+
+    def role(self, key) -> str:
+        """active, standby, feed or down."""
+        if self.feeds[key].session is None:
+            return "down"
+        roles = {tf.role(key) for tf in self.tracks.values()}
+        if self.mode == MERGE:
+            return "feed" if "feed" in roles else "standby"
+        return "active" if "active" in roles else "standby"
+
+    def stats(self, key) -> dict:
+        """MsftsFeeds.stats() summed over the tracks; the largest lag."""
+        per = [tf.stats(key) for tf in self.tracks.values()]
+        lags = [s['lag_ms'] for s in per if s['lag_ms'] is not None]
+        return dict(objects=sum(s['objects'] for s in per),
+                    copies=sum(s['copies'] for s in per),
+                    lag_ms=max(lags) if lags else None)
+
+    def repairs(self) -> dict:
+        """FETCHes sent, Objects they brought, FETCHes given up and
+        repairs skipped as too late, over the tracks."""
+        out = dict(fetches=0, objects=0, expired=0, skipped=0)
+        for tf in self.tracks.values():
+            t = tf.track
+            if t is not None:
+                out['fetches'] += t.repairs
+                out['objects'] += t.repaired
+                out['expired'] += t.repairs_expired
+                out['skipped'] += t.repairs_skipped
+        return out
+
+    def close(self) -> None:
+        self._closing = True
+        for tf in self.tracks.values():
+            tf.close()
+        if not self.closed.done():
+            self.closed.set_result(None)
+
+
+def _now() -> float:
+    return asyncio.get_running_loop().time()

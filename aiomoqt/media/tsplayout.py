@@ -7,6 +7,8 @@ discontinuities; packets between them are placed at the rate of the
 last two PCRs, which is exact for a constant-rate mux. A packet that
 becomes available after it is due is late: dropped, or emitted at once.
 A gap of `break_ms` or more in the released media is an output break.
+A model late for RESYNC_MS with no packet on time re-buffers from the
+next object, as a player re-syncs (`rebuffers`).
 
 The model runs for the configured buffer and for each of BUFFERS_MS at
 once, so one run answers every buffer size. Times are monotonic ns; each
@@ -26,11 +28,14 @@ from .msfts import Psi
 TS_PACKET = 188
 BUFFERS_MS = (100, 200, 300, 500, 1000)
 BREAK_MS = 200
+RESYNC_MS = 10_000
 _NULL_PID = 0x1FFF
 _WRAP = (1 << 33) * 300
 # A PCR that goes back, or ahead by this much more than the time since
 # the last one arrived, is a discontinuity; a jump the arrival time
-# explains is lost media.
+# explains is lost media. Over objects known missing, a jump that keeps
+# the media within this much of the wall clock since the anchor is lost
+# media too (a catch-up burst shortens the arrival time).
 _JUMP_NS = 1_000_000_000
 # Histogram bin: 0.1 ms.
 _BIN_NS = 100_000
@@ -80,15 +85,19 @@ class _Hist:
 
 
 class _Model:
-    """The playout model at one buffer size: late packets and output
-    breaks, the latest released packet's due time in `last`."""
-    __slots__ = ('ns', 'late', 'breaks', 'break_ns', 'last', 'keep', 'log')
+    """The playout model at one buffer size: late packets, output breaks
+    and re-syncs, the latest released packet's due time in `last`."""
+    __slots__ = ('ns', 'late', 'breaks', 'break_ns', 'rebuffers', 'shift',
+                 'late_since', 'last', 'keep', 'log')
 
     def __init__(self, ms: int, keep: bool = False):
         self.ns = ms * 1_000_000
         self.late = 0
         self.breaks = 0
         self.break_ns = 0
+        self.rebuffers = 0
+        self.shift = 0
+        self.late_since: Optional[int] = None
         self.last: Optional[int] = None
         self.keep = keep
         self.log: List[Tuple[int, int]] = []
@@ -98,8 +107,19 @@ class _Model:
         """Release one object whose packets are due at due0 + buffer +
         taus; the late ones, a prefix, are counted and with `emit`
         released at `avail`. Returns how many were late."""
-        due0 += self.ns
+        due0 += self.ns + self.shift
         k = bisect.bisect_left(taus, avail - due0)
+        if k < len(taus):
+            self.late_since = None
+        elif self.late_since is None:
+            self.late_since = avail
+        elif avail - self.late_since >= RESYNC_MS * 1_000_000:
+            shift = avail + self.ns - taus[0] - due0
+            self.shift += shift
+            due0 += shift
+            self.rebuffers += 1
+            self.late_since = None
+            k = 0
         self.late += k
         if emit and k:
             self._out(avail, break_ns)
@@ -145,7 +165,7 @@ class _Window:
         self.lost = 0
         self.groups = 0
         self.groups_missing = 0
-        self.base = {ms: (0, 0, 0) for ms in buffers}
+        self.base = {ms: (0, 0, 0, 0) for ms in buffers}
         self.dups0 = 0
         self.switches0 = 0
         self.breaks: List[Tuple[int, int]] = []
@@ -157,22 +177,31 @@ class TsPlayout:
     with `buffer_ms` and `release`, due() / pop() give the packets to
     release.
 
-    `pcr_pid` (the catalog's mpeg2tsPcrPid) holds until the stream's PMT
-    names one, which takes precedence (msfts-02 §6); None takes the
-    first PID seen carrying a PCR. A PCR PID change is a discontinuity.
+    `packet_size` is the track's (188, or 192 for M2TS source packets,
+    read after their prefix and released whole). `pcr_pid` (the catalog's
+    mpeg2tsPcrPid) holds until the stream's PMT names one, which takes
+    precedence (msfts-02 §6); `init` (the catalog's initialization data)
+    gives the PAT and PMT before the stream repeats them (§6.12). None
+    takes the first PID seen carrying a PCR. A PCR PID change is a
+    discontinuity.
     `late` is 'drop' or 'emit'. switch() moves on to the next track of
     the stream (`switches`). `arrival_log` gets a JSON line per PCR: the PCR,
-    its arrival and its release time, wall-clock ns. Without an object's
-    wall clock, `wall_offset_ns` from monotonic stands in."""
+    its arrival and its release time, wall-clock ns, then its object's
+    `src` and `rx_ns` as push() was given them (null if not). Without an
+    object's wall clock, `wall_offset_ns` from monotonic stands in."""
 
     def __init__(self, buffer_ms: Optional[int] = None, *,
                  late: str = 'drop', break_ms: int = BREAK_MS,
                  buffers=BUFFERS_MS, pcr_pid: Optional[int] = None,
                  wall_offset_ns: int = 0,
                  arrival_log: Optional[IO[str]] = None,
-                 release: bool = True):
+                 release: bool = True, packet_size: int = TS_PACKET,
+                 init: Optional[bytes] = None):
         if late not in ('drop', 'emit'):
             raise ValueError(f"late {late!r}")
+        if packet_size not in (TS_PACKET, TS_PACKET + 4):
+            raise ValueError(f"packet_size {packet_size}")
+        self.packet_size = packet_size
         self.buffer_ms = buffer_ms
         self.release = release and buffer_ms is not None
         self.emit_late = late == 'emit'
@@ -189,6 +218,8 @@ class TsPlayout:
         self.reconnects = 0
         self.switches = 0
         self._psi = Psi()
+        self._init = init
+        self._feed_init()
         self._repcr = False
         self.dups = 0
         self.e2e_source: Optional[str] = None
@@ -201,6 +232,8 @@ class TsPlayout:
         self._tau = 0
         self._wall = 0
         self._off = wall_offset_ns
+        self._rx_ns: Optional[int] = None
+        self._src: Optional[str] = None
         self._jitter = 0.0
         # Objects whose packets wait for a PCR to place them: until two
         # give the rate, and after missing media (`_lost`), which no
@@ -220,11 +253,15 @@ class TsPlayout:
 
     def push(self, payload, avail: int, group: Optional[int] = None,
              obj: Optional[int] = None, wall_us: Optional[int] = None,
-             wall_ns: Optional[int] = None) -> None:
+             wall_ns: Optional[int] = None, rx_ns: Optional[int] = None,
+             src: Optional[str] = None) -> None:
         """One object of whole TS packets, available at `avail`, at
         `wall_ns` on the wall clock; `wall_us` is the publisher's wall
-        clock for it (its draft-frindell timestamp), if known."""
+        clock for it (its draft-frindell timestamp), if known. `rx_ns`
+        (its network arrival, wall clock) and `src` ("live" or "fetch")
+        go to the arrival log."""
         self._wall = avail + self.wall_offset_ns if wall_ns is None else wall_ns
+        self._rx_ns, self._src = rx_ns, src
         self._off = self._wall - avail
         w = self._win
         if group is not None and obj is not None and self._location(
@@ -242,18 +279,34 @@ class TsPlayout:
         self._held = []
         self._release(payload, avail, taus)
 
-    def switch(self) -> None:
-        """The stream goes on in the next track: its groups start over,
-        and the packets the publisher dropped before its first random
-        access point are no CC error."""
+    def switch(self, init: Optional[bytes] = None) -> None:
+        """The stream goes on in the next track, whose initialization
+        data is `init`: its groups start over, and the packets the
+        publisher dropped before its first random access point are no CC
+        error."""
         self.switches += 1
         self._loc = None
         self._cc = {}
         self._psi = Psi()
+        self._init = init
+        self._feed_init()
         self._hold = self._lost = True
         self._groups.clear()
         self._timeline.clear()
         self._timeline_floor = 0
+
+    def _feed_init(self) -> None:
+        """The PAT and PMT of the initialization data into the PSI."""
+        init, size = self._init, self.packet_size
+        if not init or len(init) % size:
+            return
+        pre = size - TS_PACKET
+        for i in range(pre, len(init), size):
+            pid = ((init[i + 1] & 0x1F) << 8) | init[i + 2]
+            if init[i] == 0x47 and (pid == 0 or pid == self._psi.pmt_pid):
+                self._psi.feed(init, i, pid, init[i + 1] & 0x40)
+        if self._psi.pcr_pid is not None:
+            self.pcr_pid = self._psi.pcr_pid
 
     def timeline(self, records) -> None:
         """MSF media timeline records [media ms, [group, object], wall
@@ -314,7 +367,8 @@ class TsPlayout:
         cc_map = self._cc
         n = len(payload)
         idx = self._idx
-        for i in range(0, n - TS_PACKET + 1, TS_PACKET):
+        size = self.packet_size
+        for i in range(size - TS_PACKET, n - TS_PACKET + 1, size):
             b1 = payload[i + 1]
             pid = ((b1 & 0x1F) << 8) | payload[i + 2]
             b3 = payload[i + 3]
@@ -393,8 +447,10 @@ class TsPlayout:
             self._offset += _WRAP
             adj += _WRAP
         repcr, self._repcr = self._repcr, False
-        if (disc or repcr or adj < prev
-                or _ns(adj - prev) > avail - prev_avail + _JUMP_NS):
+        ahead = _ns(adj - prev) > avail - prev_avail + _JUMP_NS
+        if ahead and self._lost:
+            ahead = _ns(adj) > avail - (self._anchor or 0) + _JUMP_NS
+        if disc or repcr or adj < prev or ahead:
             w.discontinuities += 1
             expect = prev + int((idx - at) * (self._rate or 0))
             self._offset += expect - adj
@@ -413,15 +469,32 @@ class TsPlayout:
         self._log(raw, avail, tau)
         return tau
 
+    def pcr_wall_ns(self, raw: int) -> Optional[int]:
+        """When the playout clock puts PCR `raw` (27 MHz), on the clock
+        `avail` is read on, ns: the first PCR's arrival plus the media
+        time since it, without the playout buffer; None before a PCR.
+        The PCRs seen so far set the timebase; nothing changes."""
+        last = self._last
+        if last is None:
+            return None
+        adj = raw + self._offset
+        if adj < last[0] - _WRAP // 2:
+            adj += _WRAP
+        elif adj > last[0] + _WRAP // 2:
+            adj -= _WRAP
+        m = self.model
+        return (self._anchor or 0) + _ns(adj) + (m.shift if m else 0)
+
     def _log(self, raw: int, avail: int, tau: int) -> None:
         if self.arrival_log is None:
             return
-        release = (None if self.buffer_ms is None else
-                   (self._anchor or 0) + self.buffer_ms * 1_000_000 + tau
-                   + self._off)
+        m = self.model
+        release = (None if m is None else
+                   (self._anchor or 0) + m.ns + m.shift + tau + self._off)
         self.arrival_log.write(json.dumps(
             {"pcr": raw, "arrival_ns": avail + self._off,
-             "release_ns": release}, separators=(',', ':')) + '\n')
+             "release_ns": release, "src": self._src, "rx_ns": self._rx_ns},
+            separators=(',', ':')) + '\n')
 
     # -- the model --
 
@@ -439,7 +512,7 @@ class TsPlayout:
         breaks = len(m.log)
         k = m.take(avail, due0, taus, self.emit_late, self.break_ns)
         w.breaks.extend((at + self._off, d) for at, d in m.log[breaks:])
-        depth = due0 + m.ns + taus[-1] - avail
+        depth = due0 + m.ns + m.shift + taus[-1] - avail
         lo, hi = w.depth_min, w.depth_max
         w.depth_min = depth if lo is None else min(lo, depth)
         w.depth_max = depth if hi is None else max(hi, depth)
@@ -450,7 +523,8 @@ class TsPlayout:
         if not self.release:
             return
         q = self.queue
-        due0 += m.ns
+        size = self.packet_size
+        due0 += m.ns + m.shift
         for j, tau in enumerate(taus):
             if j < k:
                 if not self.emit_late:
@@ -460,7 +534,7 @@ class TsPlayout:
                 at = due0 + tau
             if q and at < q[-1][0]:
                 at = q[-1][0]
-            q.append((at, payload[j * TS_PACKET:(j + 1) * TS_PACKET]))
+            q.append((at, payload[j * size:(j + 1) * size]))
 
     # -- output --
 
@@ -519,19 +593,21 @@ class TsPlayout:
     def totals(self) -> Dict[str, Any]:
         """The run up to the last interval."""
         t = self.total
-        t.base = {ms: (0, 0, 0) for ms in self.buffers}
-        t.base[None] = (0, 0, 0)
+        t.base = {ms: (0, 0, 0, 0) for ms in self.buffers}
+        t.base[None] = (0, 0, 0, 0)
         return self._report(t)
 
-    def _counts(self, ms) -> Tuple[int, int, int]:
+    def _counts(self, ms) -> Tuple[int, int, int, int]:
         m = self.model if ms is None else self.models[ms]
-        return (0, 0, 0) if m is None else (m.late, m.breaks, m.break_ns)
+        return ((0, 0, 0, 0) if m is None
+                else (m.late, m.breaks, m.break_ns, m.rebuffers))
 
     def _delta(self, w: _Window, ms) -> Dict[str, Any]:
-        late, breaks, bns = self._counts(ms)
-        b = w.base.get(ms, (0, 0, 0))
+        late, breaks, bns, rebuffers = self._counts(ms)
+        b = w.base.get(ms, (0, 0, 0, 0))
         return {"late": late - b[0], "breaks": breaks - b[1],
-                "break_ms": round((bns - b[2]) / 1e6, 1)}
+                "break_ms": round((bns - b[2]) / 1e6, 1),
+                "rebuffers": rebuffers - b[3]}
 
     def _report(self, w: _Window) -> Dict[str, Any]:
         delay = w.delay.summary(0, 50, 99, 99.9, 100)
