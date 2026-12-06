@@ -1185,11 +1185,17 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         if clean:
             return
         first = self._sg_top.get((group, subgroup), subgroup - 1) + 1
-        if self.repair_s and reset_code != StreamResetCode.DELIVERY_TIMEOUT:
-            later = [s for g, s in self._sg_top if g == group and s > subgroup]
-            if self._repair(group, first, group,
-                            end_object=min(later) if later else 0):
-                return
+        if self.repair_s:
+            if reset_code == StreamResetCode.DELIVERY_TIMEOUT:
+                # Too late to repair, as is what the publisher skips next.
+                if self._top_group is None or group >= self._top_group:
+                    self._top_group = self._dt_group = group
+            else:
+                later = [s for g, s in self._sg_top
+                         if g == group and s > subgroup]
+                if self._repair(group, first, group,
+                                end_object=min(later) if later else 0):
+                    return
         self._release(self.order.cut(group, first, _loop_time()))
 
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
@@ -1229,7 +1235,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         top = self._top_group
         if top is not None and group > top + 1 and top != self._dt_group:
             self._repair(top + 1, 0, group - 1)
-        if top is not None and group > top and obj and self.sliced:
+        if (top is not None and group > top and obj and self.sliced
+                and top != self._dt_group):
             self._repair(group, 0, group, end_object=obj)
         if top is None or group > top:
             self._top_group = group

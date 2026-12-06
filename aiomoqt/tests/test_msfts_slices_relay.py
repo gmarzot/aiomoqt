@@ -11,7 +11,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
-from aiomoqt.types import MOQTMessageType
+from aiomoqt.types import MOQTMessageType, StreamResetCode
 from aiomoqt.tests._certs import CERT, KEY
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
 from aiomoqt.track import PublishedTrack
@@ -177,10 +177,10 @@ async def test_a_timed_out_slice_is_lost_alone(draft, use_quic):
 @requires_certs
 @_DRAFTS
 @_TRANSPORTS
-async def test_a_timed_out_slice_is_repaired(draft, use_quic):
-    # From the publisher directly: a relay serves a FETCH from its cache
-    # when that holds part of the range, so what it never received does
-    # not come back that way.
+async def test_a_timed_out_slice_is_not_repaired(draft, use_quic):
+    """A slice the subscriber sees reset with DELIVERY_TIMEOUT is too late
+    to FETCH: it is cut. A gap it cannot attribute may be FETCHed. The
+    rest arrives in order, byte-exact."""
     port = _PORT + 20 + 2 * (draft == 22) + (not use_quic)
     server = MOQTServer(host='localhost', port=port, certificate=CERT,
                         private_key=KEY, path='/', use_quic=use_quic,
@@ -195,7 +195,10 @@ async def test_a_timed_out_slice_is_repaired(draft, use_quic):
     handle = await server.serve()
     names = ('a', 'b')
     got = {n: [] for n in names}
+    resets = {n: [] for n in names}
+    spans = {n: [] for n in names}
     subs = {}
+    last = [(_GROUPS - 1, o) for o in range(_PER_GROUP)]
     try:
         client = MOQTClient('localhost', port, path='/', use_quic=use_quic,
                             verify_tls=False, supported_drafts=draft)
@@ -208,28 +211,48 @@ async def test_a_timed_out_slice_is_repaired(draft, use_quic):
                 t.attach()
             await ps.publish_namespace(namespace=_NS, wait_response=True)
             _stall_once(ps, after=24, seconds=0.3)
+            fetch = rx['session'].fetch
+
+            def recorded(namespace, track, **kw):
+                spans[track].append((kw['start_group'], kw['start_object'],
+                                     kw['end_group'], kw['end_object']))
+                return fetch(namespace, track, **kw)
+            rx['session'].fetch = recorded
             for n in names:
-                subs[n] = MsftsTrackSubscriber(
+                sub = subs[n] = MsftsTrackSubscriber(
                     rx['session'], _NS, n, repair_s=2.0,
                     on_frame=lambda f, g, o, n=n: got[n].append(
                         (g, o, bytes(f.payload))))
-                await subs[n].subscribe()
-            total = _GROUPS * _PER_GROUP
+                ended = sub._stream_ended
+
+                def note(g, sg, clean=True, reset_code=0, n=n, ended=ended):
+                    if not clean:
+                        resets[n].append((g, sg, reset_code))
+                    ended(g, sg, clean, reset_code)
+                sub._stream_ended = note
+                await sub.subscribe()
             deadline = time.monotonic() + 20
-            while (any(len(v) < total for v in got.values())
+            while (any([(g, o) for g, o, _ in got[n][-_PER_GROUP:]] != last
+                       for n in names)
                    and time.monotonic() < deadline):
                 await asyncio.sleep(0.05)
     finally:
         handle.close()
-    want = [(g, o, _payload(g, o)) for g in range(_GROUPS)
-            for o in range(_PER_GROUP)]
     for n in names:
         sub = subs[n]
-        state = dict(track=n, got=len(got[n]), repairs=sub.repairs,
-                     repaired=sub.repaired, late=sub.order.late,
+        locs = [(g, o) for g, o, _ in got[n]]
+        dt = [(g, sg) for g, sg, c in resets[n]
+              if c == StreamResetCode.DELIVERY_TIMEOUT]
+        state = dict(track=n, got=len(locs), resets=resets[n],
+                     spans=spans[n], late=sub.order.late,
                      skipped=sub.order.skipped)
-        assert sub.sliced and sub.repairs >= 1 and sub.repaired >= 1, state
-        assert got[n] == want, state
+        assert sub.sliced and (dt or spans[n]), state
+        for g, sg in dt:
+            assert not any(
+                (fg, fo) <= (g, sg) and (g < lg or (g == lg and (
+                    not eo or sg < eo))) for fg, fo, lg, eo in spans[n]), state
+        assert locs == sorted(set(locs)) and locs[-_PER_GROUP:] == last, state
+        assert all(p == _payload(g, o) for g, o, p in got[n]), state
 
 
 # -- two publishers ---------------------------------------------------------
