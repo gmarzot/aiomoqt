@@ -1950,9 +1950,10 @@ def _add_dest(dests, session, stream_id=None):
 
 
 def _in_step(lane, gid, tail=False) -> bool:
-    """`lane` holds and writes nothing, keeps no byte bound, is not late,
-    and sends group `gid`. With `tail`, it may hold the end of earlier
-    groups' streams: live items of lower groups, the last a stream end."""
+    """`lane` holds and writes nothing, keeps no byte bound, has not been
+    late or shed within its deadline, and sends group `gid`. With `tail`,
+    it may hold the end of earlier groups' streams: live items of lower
+    groups, the last a stream end."""
     items = lane.items
     if tail and items:
         last = items[-1]
@@ -1964,7 +1965,8 @@ def _in_step(lane, gid, tail=False) -> bool:
     return not (items or lane.busy or lane._held is not None
                 or lane.late or lane.bound or lane.stopped or lane.final
                 or not lane.gate
-                or (lane.floor is not None and lane.floor > gid))
+                or (lane.floor is not None and lane.floor > gid)
+                or (lane._cold_until and lane._cold_until > time.monotonic()))
 
 
 class _RelayLane(SendLane):
@@ -1990,6 +1992,8 @@ class _RelayLane(SendLane):
         self._oldest = None
         # When check_time() is due, None for never.
         self._time_due = None
+        # Until when it joins no fanout, having fallen behind; 0 for none.
+        self._cold_until = 0.0
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2086,6 +2090,7 @@ class _RelayLane(SendLane):
             # The next object offered reschedules. A fanout member leaves
             # now, so that object reaches its lane.
             self.late = True
+            self._cool(now)
             if _fanout and self.track._fanout_members:
                 self.track._fanout_leave_lane(self)
             return now + deadline
@@ -2096,6 +2101,7 @@ class _RelayLane(SendLane):
         if self.bound and held > self.bound:
             self._capped, self._held = True, held
             self.cut_code = StreamResetCode.CANCELLED
+            self._cool(time.monotonic())
             return True
         if not self.late or self._deadline is None or item[3] is None:
             return False
@@ -2112,7 +2118,14 @@ class _RelayLane(SendLane):
         self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
+        self._cool(time.monotonic())
         return True
+
+    def _cool(self, now) -> None:
+        # Fell behind: no fanout candidacy for a deadline. Without one the
+        # byte bound already keeps it out.
+        if self._deadline is not None:
+            self._cold_until = now + self._deadline
 
     def _keeps(self, item) -> bool:
         if self._catalog:
@@ -2420,6 +2433,11 @@ class _RelayedTrack:
         self._fanouts: dict = {}
         self._fanout_first: dict = {}
         self._fanout_seen: set = set()
+        # A subgroup ended at its first object, and none has run longer
+        # since: first objects take no candidates.
+        self._fanout_short = False
+        # Rotates where each object's per-viewer writes start.
+        self._turn = 0
         # The datagram fanout, once a datagram object meets FANOUT_MIN
         # subscribers.
         self._fanout_dg = None
@@ -3410,6 +3428,7 @@ class _RelayedTrack:
         self._backfilled = {}
         self._filled = []
         self._fanout_seen = set()
+        self._fanout_short = False
         self._lost = {}
         self._gaps = []
         self.fence = self.largest = self._end_at = self._uncached = None
@@ -3581,9 +3600,10 @@ class _RelayedTrack:
             first = None
             # A track with fewer viewers than FANOUT_MIN and no fanout
             # state takes the lanes path alone.
-            if _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
-                            or self._fanout_first
-                            or self._fanout_dg is not None):
+            fanned = _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
+                                  or self._fanout_first
+                                  or self._fanout_dg is not None)
+            if fanned:
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
@@ -3611,7 +3631,8 @@ class _RelayedTrack:
                     key = (gid, sgid)
                     if oid is None or status in _STREAM_ENDS:
                         # Each subscriber's stream ends on its own lane.
-                        self._fanout_first.pop(key, None)
+                        if self._fanout_first.pop(key, None) is not None:
+                            self._fanout_short = True
                         if key in self._fanouts:
                             self._fanout_close(key)
                     else:
@@ -3633,13 +3654,25 @@ class _RelayedTrack:
                                 del self._fanouts[key]
                 if (oid is not None and not _fanout_paused
                         and len(self.downstream) >= FANOUT_MIN
-                        and status not in _STREAM_ENDS and not dgram
-                        and (gid, sgid) not in self._fanout_seen):
-                    self._fanout_seen.add((gid, sgid))
-                    # A stream whose end is already queued is written whole.
-                    if (gid, sgid) not in self._ends_due:
-                        first = []
-            for d in list(targets):
+                        and status not in _STREAM_ENDS and not dgram):
+                    if (gid, sgid) in self._fanout_seen:
+                        self._fanout_short = False
+                    else:
+                        self._fanout_seen.add((gid, sgid))
+                        # A stream whose end is already queued is written
+                        # whole.
+                        if ((gid, sgid) not in self._ends_due
+                                and not self._fanout_short):
+                            first = []
+            order = list(targets)
+            if fanned and len(order) > 1:
+                # On a fanout track the last write of each object moves
+                # between viewers.
+                k = self._turn % len(order)
+                self._turn += 1
+                if k:
+                    order = order[k:] + order[:k]
+            for d in order:
                 if d.replaying:
                     continue
                 if not _session_live(d.session):
