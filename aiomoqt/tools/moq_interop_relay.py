@@ -1988,9 +1988,16 @@ class _RelayLane(SendLane):
         self.track = track
         # None once the lane has stopped (_ended).
         self.d: Any = d
+        if isinstance(d.session, FabricHop) and not _trace_subscribers:
+            # GET /moq-fabric counts each fabric session's objects.
+            self.on_sent = self._count_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
         track._lanes.add(self)
+
+    def _count_sent(self, _item) -> None:
+        if self.d is not None:
+            self.d.objects_sent += 1
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
@@ -6879,7 +6886,9 @@ def parse_args(argv=None):
                              "GET /sessions reports each session's transport "
                              "state (and, with --trace-subscribers, what each "
                              "subscription was sent); with the fabric on, "
-                             "GET /moq-fabric reports the node and POST "
+                             "GET /moq-fabric reports the node, GET "
+                             "/moq-fabric/events?since=N its events after "
+                             "seq N, and POST "
                              "/moq-fabric/peer?op=add|remove|metric|restart"
                              "&host=H&port=P[&metric=M] changes its peers")
     parser.add_argument("--status-dir", type=str, default=None, metavar="DIR",
@@ -8794,6 +8803,10 @@ FABRIC_WITHDRAW_GRACE_S = 3.0
 FABRIC_UNREACHABLE_CHECK_S = 1.0
 # Redial delay for a lost fabric peer.
 FABRIC_REDIAL_S = 2.0
+# Fabric events kept for GET /moq-fabric/events, and the most one answer
+# carries.
+FABRIC_EVENTS = 10_000
+FABRIC_EVENTS_PAGE = 1000
 
 
 def _fabric_covers(ns: tuple, name=None) -> bool:
@@ -8851,6 +8864,10 @@ def _subscribe_fabric(key, source):
     return track
 
 
+def _track_text(key) -> str:
+    return f"{_ns_str(key[0])}/{_name_str(key[1])}"
+
+
 def _same_announce(a, b) -> bool:
     return (a.namespace, a.name, a.is_namespace) == (b.namespace, b.name,
                                                      b.is_namespace)
@@ -8897,6 +8914,8 @@ class _Fabric:
         self.egress: dict = {}
         self._attaching: set = set()
         self._sync_due = False
+        # Fabric session id -> objects sent on its dropped hops.
+        self._tx_objects: Counter = Counter()
         node.on_announce = self._on_announce
         node.on_subscribe = self._on_subscribe
         node.on_sns = self._on_sns
@@ -9183,6 +9202,7 @@ class _Fabric:
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
                     f"-> fanout={len(track.downstream)}")
+        self._hop_event("hop_joined", e, hop.session_id)
         _resume_paused(track)
 
     def _drop_hop(self, e, sid) -> None:
@@ -9191,10 +9211,20 @@ class _Fabric:
             return
         hop.close()
         if e.track is not None:
+            d = e.track.find(hop, None)
+            if d is not None:
+                self._tx_objects[sid] += d.objects_sent
             e.track.drop_session(hop)
         if e.track is not None:
             logger.info(f"relay: fabric session {sid} leaves {e.key} "
                         f"-> fanout={len(e.track.downstream)}")
+            self._hop_event("hop_left", e, sid)
+
+    def _hop_event(self, kind, e, sid) -> None:
+        self.node.record(kind, self.node.sessions.get(sid),
+                         track=_track_text(e.key),
+                         hash=f"0x{e.ftrack.fullname_hash:016x}",
+                         fanout=len(e.track.downstream))
 
     def track_dropped(self, key, track) -> None:
         e = self.egress.get(key)
@@ -9209,15 +9239,63 @@ class _Fabric:
 
     # -- report --------------------------------------------------------
 
+    def _hops(self):
+        """(fabric session id, its downstream, egress key) per live hop."""
+        for e in list(self.egress.values()):
+            if e.track is None:
+                continue
+            for sid, hop in list(e.hops.items()):
+                d = e.track.find(hop, None)
+                if d is not None:
+                    yield sid, d, e.key
+
     def _peer_rows(self) -> list:
-        keys = ("host", "port", "origin", "status", "identified", "contact",
-                "remote_node_id", "srtt_us", "metric", "node_metric",
-                "connect_time_us", "subscribe_tracks", "publishes",
-                "active_streams", "tx_streams", "rx_streams", "tx_bytes",
-                "rx_bytes", "tx_datagrams", "rx_datagrams")
+        keys = ("host", "port", "session", "origin", "status", "identified",
+                "contact", "remote_node_id", "srtt_us", "metric",
+                "node_metric", "connect_time_us", "subscribe_tracks",
+                "publishes", "active_streams", "tx_streams", "rx_streams",
+                "tx_bytes", "rx_bytes", "tx_datagrams", "rx_datagrams")
         for s in self.node.connected():
             self.node.sample_srtt(s)
-        return [{k: row[k] for k in keys} for row in self.node.peer_table()]
+        tx = Counter(self._tx_objects)
+        for sid, d, _key in self._hops():
+            tx[sid] += d.objects_sent
+        rows = []
+        for row in self.node.peer_table():
+            out = {k: row[k] for k in keys}
+            sid = row["session"]
+            out["tx_objects"] = tx[sid] if sid is not None else 0
+            out["rx_objects"] = self._rx_objects(sid)
+            rows.append(out)
+        return rows
+
+    def _rx_objects(self, sid) -> int:
+        if sid is None:
+            return 0
+        return sum(p.per_session[sid] for p in self.source._pulls.values())
+
+    def _closed_rows(self) -> list:
+        """Closed sessions the node keeps (MAX_CLOSED_SESSIONS)."""
+        rows = []
+        for s in list(self.node.sessions.values()):
+            if s.state != "closed":
+                continue
+            remote = s.remote
+            rows.append({
+                "session": s.id, "peer": s.peer,
+                "origin": "dialed" if s.dialer else "accepted",
+                "contact": remote.contact if remote else None,
+                "remote_node_id": (node_id_format(remote.node_id)
+                                   if remote else None),
+                "up_unix_ns": s.start_unix_ns,
+                "closed_unix_ns": s.closed_stamp[1] if s.closed_stamp
+                else None,
+                "reason": s.close_reason,
+                "tx_objects": self._tx_objects[s.id],
+                "rx_objects": self._rx_objects(s.id),
+                "rx_streams": sum(f.streams for f in s.flows.values()),
+                "rx_bytes": sum(f.bytes for f in s.flows.values())})
+        return rows
 
     def _node_rows(self) -> list:
         node = self.node
@@ -9229,6 +9307,7 @@ class _Fabric:
                 rows.append({"node_id": node_id_format(n),
                              "contact": info.contact,
                              "best_peer": s.peer if s is not None else None,
+                             "best_session": sid,
                              "path_metric": info.sum_metric() + cost,
                              "hops": len(info.path) + 1})
             return rows
@@ -9248,52 +9327,104 @@ class _Fabric:
                 out = node.sessions.get(sid)
                 egress.append({
                     "peer": out.peer if out is not None else None,
+                    "session": sid,
                     "sns_id": eg.sns.sns_id,
                     "nodes": [node_id_format(n) for n in eg.sns.nodes]})
             for h in sorted(ing.hashes) or [None]:
                 rows.append({
                     "fullname_hash": None if h is None else f"0x{h:016x}",
                     "ingress": s.peer if s is not None else None,
+                    "ingress_session": ing.session_id,
                     "sns_id": ing.sns.sns_id, "local": ing.local,
                     "egress": egress, "streams": ing.streams,
                     "bytes": ing.bytes})
         return rows
 
-    def report(self) -> dict:
+    def _held_on(self, table, key) -> list:
+        """Ids of the live sessions holding `key` in `table`."""
+        return [s.id for s in list(self.node.sessions.values())
+                if s.state != "closed" and key in getattr(s, table)]
+
+    def _announce_rows(self) -> list:
         node = self.node
-        anns = [*node.originated_announces(), *self.announced.values()]
-        subs = [*node.originated_subscribes(), *node.remote_subscribes()]
-        tracks = []
+        now = asyncio.get_running_loop().time()
+        rows = []
+        for a in node.originated_announces():
+            rows.append((a, "local", None, []))
+        for key, a in self.announced.items():
+            timer = self._expiring.get(key)
+            if timer is not None:
+                rows.append((a, "withdrawing",
+                             round(max(0.0, timer.when() - now), 3),
+                             self._held_on("announces", key)))
+            else:
+                rows.append((a, "unreachable" if key in self.unreachable
+                             else "live", None,
+                             self._held_on("announces", key)))
+        return [{"namespace": _ns_str(a.namespace), "name": _name_str(a.name),
+                 "source": node_id_format(a.source),
+                 "kind": "namespace" if a.is_namespace else "track",
+                 "encoding": a.encoding, "state": state, "grace_s": grace,
+                 "learned_on": held} for a, state, grace, held in rows]
+
+    def _track_rows(self) -> list:
+        served: dict = {}
+        for sid, d, key in self._hops():
+            served.setdefault(key, []).append(
+                {"session": sid, "objects_sent": d.objects_sent})
+        rows = []
         for key, t in list(_tracks.items()):
             fed = _fabric_fed(t)
-            tracks.append({
+            pull = t.upstream if fed else None
+            rows.append({
                 "namespace": _ns_str(key[0]), "name": _name_str(key[1]),
                 "local_viewers": sum(1 for d in t.downstream
                                      if d.forward and not isinstance(
                                          d.session, FabricHop)),
                 "fabric": ("none" if not fed
-                           else "paused" if t.paused else "subscribed")})
+                           else "paused" if t.paused else "subscribed"),
+                "objects_in": t._objects_in,
+                "feed_session": getattr(pull, "feed_session", None),
+                "served_to": served.get(key, [])})
+        return rows
+
+    def report(self) -> dict:
+        node = self.node
+        subs = [*node.originated_subscribes(), *node.remote_subscribes()]
         return {
             "node_id": node_id_format(node.node_id),
             "label": node.local.contact,
             "metric": node.local.metric,
             "listen": node.listen_text(),
+            "latest_event": node.event_seq,
             "peers": self._peer_rows(),
+            "closed_sessions": self._closed_rows(),
             "nodes": self._node_rows(),
-            "announces": [{"namespace": _ns_str(a.namespace),
-                           "name": _name_str(a.name),
-                           "source": node_id_format(a.source),
-                           "kind": "namespace" if a.is_namespace
-                           else "track",
-                           "encoding": a.encoding} for a in anns],
+            "announces": self._announce_rows(),
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
-                            "fullname_hash": f"0x{s.fullname_hash:016x}"}
+                            "fullname_hash": f"0x{s.fullname_hash:016x}",
+                            "learned_on": self._held_on(
+                                "subscribes", (s.fullname_hash, s.source))}
                            for s in subs],
             "transit": self._transit_rows(),
-            "tracks": tracks,
+            "tracks": self._track_rows(),
         }
+
+    def events(self, query: str) -> tuple:
+        """GET /moq-fabric/events?since=N: (HTTP status, body)."""
+        q = urllib.parse.parse_qs(query)
+        try:
+            since = int(q.get("since", ["0"])[-1])
+        except ValueError:
+            return "400 Bad Request", {"error": "since: an event_seq"}
+        node = self.node
+        events = node.events_since(since, FABRIC_EVENTS_PAGE)
+        return "200 OK", {
+            "next": events[-1]["event_seq"] if events else max(since, 0),
+            "latest": node.event_seq, "dropped": node.events_dropped,
+            "events": events}
 
 
 async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
@@ -9304,6 +9435,7 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
     (0: do not)."""
     global _fabric
     node_kw.setdefault("redial_interval", FABRIC_REDIAL_S)
+    node_kw.setdefault("event_ring", FABRIC_EVENTS)
     node = FabricNode(node_id=node_id, label=label, metric=metric,
                       bind=bind, port=port, cert=cert, key=key,
                       transit=True, **node_kw)
@@ -9371,6 +9503,7 @@ def _fabric_peer_op(fabric, query: str) -> tuple:
     except ValueError as e:
         # The host has several peers and none at this port.
         return "409 Conflict", {"error": str(e)}
+    node.record("peer_op", op=op, peer=_addr_text(host, port), metric=metric)
     return "200 OK", {"ok": True}
 
 
@@ -9435,6 +9568,9 @@ async def _on_control(reader, writer) -> None:
             status, body = "200 OK", fabric.report()
         elif target.path == "/moq-fabric/peer" and method == "POST" and fabric:
             status, body = _fabric_peer_op(fabric, target.query)
+        elif (target.path == "/moq-fabric/events" and method == "GET"
+              and fabric):
+            status, body = fabric.events(target.query)
         elif target.path == "/gc" and method == "GET":
             top = urllib.parse.parse_qs(target.query).get("top", ["40"])[0]
             if top.isdigit():

@@ -17,13 +17,14 @@ import asyncio
 import dataclasses
 import functools
 import ipaddress
+import itertools
 import os
 import ssl
 import tempfile
 import time
-from collections import Counter
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Sequence,
-                    Set, Tuple, Union, cast)
+from collections import Counter, deque
+from typing import (Any, Callable, Deque, Dict, Iterator, List, Optional,
+                    Sequence, Set, Tuple, Union, cast)
 
 from aiopquic.asyncio import QuicConnectionProtocol
 from aiopquic.asyncio import connect as quic_connect
@@ -626,6 +627,7 @@ class FabricNode:
                  engine: Optional[QuicClientEngine] = None,
                  transit: bool = False,
                  subscribe_seq_file: Optional[str] = None,
+                 event_ring: Optional[int] = None,
                  clock: Callable[[], Stamp] = now_stamp):
         if metric is None:
             metric = DEFAULT_NODE_METRIC if transit else LEAF_METRIC
@@ -646,8 +648,12 @@ class FabricNode:
         self.start_mono_ns, self.start_unix_ns = clock()
         self.last_rx_mono_ns = self.start_mono_ns
         self.sessions: Dict[int, PeerSession] = {}
-        self.events: List[dict] = []
+        # Events numbered by "event_seq" from 1: the first MAX_EVENTS, or
+        # with `event_ring` the latest that many.
+        self.events: Union[List[dict], Deque[dict]] = (
+            [] if event_ring is None else deque(maxlen=event_ring))
         self.events_dropped = 0
+        self.event_seq = 0
         self.dial_failures: Counter = Counter()
         self._announces: Dict[AnnounceKey, AnnounceInfo] = {}
         self._subscribes: Dict[int, SubscribeInfo] = {}
@@ -1023,7 +1029,9 @@ class FabricNode:
     def _record(self, kind: str, session: Optional[PeerSession] = None,
                 stamp: Optional[Stamp] = None, **fields) -> None:
         mono, unix = stamp or self.clock()
-        ev = {"t_ms": round((mono - self.start_mono_ns) / 1e6, 3),
+        self.event_seq += 1
+        ev = {"event_seq": self.event_seq,
+              "t_ms": round((mono - self.start_mono_ns) / 1e6, 3),
               "t_unix_ns": unix, "kind": kind}
         if session is not None:
             ev["session"] = session.id
@@ -1032,11 +1040,30 @@ class FabricNode:
                 ev["remote_node"] = node_id_format(session.remote.node_id)
                 ev["remote_contact"] = session.remote.contact
         ev.update(fields)
-        if len(self.events) < MAX_EVENTS:
-            self.events.append(ev)
+        events = self.events
+        if isinstance(events, deque):
+            if len(events) == events.maxlen:
+                self.events_dropped += 1
+            events.append(ev)
+        elif len(events) < MAX_EVENTS:
+            events.append(ev)
         else:
             self.events_dropped += 1
         self._changed.set()
+
+    def record(self, kind: str, session: Optional[PeerSession] = None,
+               **fields) -> None:
+        """Add an event of the caller's to the log."""
+        self._record(kind, session, **fields)
+
+    def events_since(self, seq: int, limit: int) -> List[dict]:
+        """Up to `limit` events held with an event_seq above `seq`, oldest
+        first."""
+        events = self.events
+        if not events:
+            return []
+        start = max(0, seq - events[0]["event_seq"] + 1)
+        return list(itertools.islice(events, start, start + limit))
 
     def _spawn(self, coro) -> None:
         task = asyncio.ensure_future(coro)
@@ -1142,6 +1169,8 @@ class FabricNode:
             return
         log.info(f"fabric: {session.tag} metric "
                  f"{self.advertised_metric(session_id)} (was {before})")
+        self._record("metric", session,
+                     metric=self.advertised_metric(session_id), was=before)
         session.send(MsgType.NODE_INFO_ADV, dataclasses.replace(
             self.local, metric=self.advertised_metric(session_id)))
         self._flush(self._protocols[session_id])

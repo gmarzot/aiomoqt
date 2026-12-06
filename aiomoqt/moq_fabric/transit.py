@@ -452,6 +452,7 @@ class Transit:
                 eg.sns = NodeSet(eg.sns.sns_id, ing.sns.priority, members)
                 eg.drain = False
             self._send(session, MsgType.SNS_ADV, eg.sns)
+            self._sns_event("sns_forwarded", session, ing, eg.sns)
         for sid, eg in list(ing.egress.items()):
             if sid in want:
                 continue
@@ -466,9 +467,17 @@ class Transit:
         session = self.node.sessions.get(eg.session_id)
         if session is not None:
             self._send(session, MsgType.SNS_WD, eg.sns)
+            self._sns_event("sns_withdrawn_forwarded", session, ing, eg.sns)
         if ing.withdrawn and not ing.egress and \
                 self.ingress.get((ing.session_id, ing.sns.sns_id)) is ing:
             del self.ingress[(ing.session_id, ing.sns.sns_id)]
+
+    def _sns_event(self, kind: str, session: PeerSession, ing: Ingress,
+                   sns: NodeSet) -> None:
+        self.node._record(kind, session, sns=sns.sns_id,
+                          ingress_session=ing.session_id,
+                          ingress_sns=ing.sns.sns_id,
+                          nodes=[node_id_format(n) for n in sns.nodes])
 
     def _sns_withdrawn(self, session: PeerSession, sns: NodeSet) -> None:
         key = (session.id, sns.sns_id)

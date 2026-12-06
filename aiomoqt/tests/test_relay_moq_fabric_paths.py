@@ -3,11 +3,16 @@ the relay's subscribers watch a track loses no more than what was in
 flight on the closed session; an on-path node stopping likewise. Viewers
 wait while the source is unreachable and resume when a path returns; a
 source back without its announce ends that track. --peer-idle-timeout
-notices a killed peer, and a killed relay, within it. Two tracks on one
+notices a killed peer, and a killed relay, within it. GET /moq-fabric
+shows sessions, closed ones, object counts, each track's feed and fabric
+subscribers, and each announce's sessions and grace state; GET
+/moq-fabric/events pages the event log by event_seq. Two tracks on one
 session, over raw QUIC and WebTransport; every case counts objects and
 duplicates."""
 import asyncio
 import contextlib
+import os
+import tempfile
 import time
 
 import pytest
@@ -19,8 +24,9 @@ from aiomoqt.track import PublishedTrack, SubscribedTrack
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
-from aiomoqt.tests.test_relay_moq_fabric import (_Feeder, _no_dups, _reset,
-                                                 _until)
+from aiomoqt.tests._relay_wait import until_published
+from aiomoqt.tests.test_relay_moq_fabric import (_Feeder, _http, _no_dups,
+                                                 _reset, _Sink, _until)
 
 pytestmark = requires_certs
 
@@ -369,3 +375,149 @@ async def test_peer_idle_timeout_notices_a_killed_peer_on_both_ends(
         for p in (probe, proc):
             if p is not None:
                 await asyncio.to_thread(stop, p)
+
+
+# -- GET /moq-fabric and /moq-fabric/events --------------------------------
+
+@pytest.fixture
+def short_dir():
+    # macOS caps AF_UNIX paths near 104 bytes; pytest's tmp_path is longer.
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        yield d
+
+
+def test_the_event_ring_keeps_the_latest_and_pages_by_seq():
+    node = FabricNode(label="ring", event_ring=3)
+    for i in range(5):
+        node.record("note", i=i)
+    assert [e["event_seq"] for e in node.events] == [3, 4, 5]
+    assert node.events_dropped == 2 and node.event_seq == 5
+    assert [e["i"] for e in node.events_since(0, 10)] == [2, 3, 4]
+    assert [e["event_seq"] for e in node.events_since(3, 1)] == [4]
+    assert node.events_since(5, 10) == []
+    first = FabricNode(label="list")
+    first.record("note")
+    assert [e["event_seq"] for e in first.events_since(0, 10)] == [1]
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
+    monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 5.0)
+    sock = os.path.join(short_dir, "relay.sock")
+    server = await asyncio.start_unix_server(relay._on_control, path=sock)
+    fport = free_udp_port()
+    try:
+        async with _relay(free_udp_port(), use_quic,
+                          fabric_port=fport) as (fabric, connect):
+            pub = FabricNode(label="pub", peers=[("127.0.0.1", fport)],
+                             redial_interval=0.2)
+            far = FabricNode(label="far", peers=[("127.0.0.1", fport)],
+                             redial_interval=60)
+            async with pub, far:
+                await _until(lambda: len(fabric.node.connected()) == 2
+                             and pub.connected() and far.connected())
+                sid = {s.remote.contact: s.id
+                       for s in fabric.node.connected()}
+                # video: fabric -> the relay's viewer; audio: a local
+                # publisher -> the far node.
+                video = pub.publish(NS, "video")
+                await _until(lambda: fabric.covers(NS_T, b"video"))
+                feeder = _Feeder({"video": video})
+                local = await connect()
+                t = PublishedTrack(local, namespace=NS, trackname="audio",
+                                   object_size=200, group_size=5, rate=200)
+                await t.publish(announce_namespace=False,
+                                publish_track=True)
+                await until_published(NS, ["audio"])
+                try:
+                    viewer = _Viewer(await connect())
+                    await viewer.subscribe("video")
+                    sink, through = _Sink(), _Sink()
+                    far.pull(NS, "audio", sink)
+                    # video also transits the relay to the far node.
+                    far.pull(NS, "video", through)
+                    await _until(lambda: len(viewer.got["video"]) > 10
+                                 and len(sink.got) > 10
+                                 and len(through.got) > 10)
+
+                    status, rep = await _http(sock, "GET", "/moq-fabric")
+                    assert status == 200
+                    peers = {r["contact"]: r for r in rep["peers"]}
+                    assert peers["pub"]["session"] == sid["pub"]
+                    assert peers["pub"]["rx_objects"] > 10
+                    assert peers["far"]["tx_objects"] > 10
+                    tracks = {r["name"]: r for r in rep["tracks"]}
+                    assert tracks["video"]["feed_session"] == sid["pub"]
+                    assert tracks["video"]["objects_in"] > 10
+                    assert tracks["video"]["served_to"] == []
+                    (out,) = tracks["audio"]["served_to"]
+                    assert out["session"] == sid["far"]
+                    assert out["objects_sent"] > 10
+                    assert tracks["audio"]["feed_session"] is None
+                    anns = {r["name"]: r for r in rep["announces"]}
+                    assert anns["video"]["state"] == "live"
+                    assert anns["video"]["learned_on"] == [sid["pub"]]
+                    assert anns["audio"]["state"] == "local"
+                    subs = {(r["name"], r["source"]): r
+                            for r in rep["subscribes"]}
+                    far_id = relay.node_id_format(far.node_id)
+                    assert subs[("audio", far_id)]["learned_on"] == [
+                        sid["far"]]
+                    assert rep["closed_sessions"] == []
+
+                    q = (f"host={peers['far']['host']}"
+                         f"&port={peers['far']['port']}")
+                    assert (await _http(sock, "POST", "/moq-fabric/peer?"
+                                        "op=metric&" + q + "&metric=300")
+                            )[0] == 200
+                    assert (await _http(sock, "POST", "/moq-fabric/peer?"
+                                        "op=restart&" + q))[0] == 200
+                    await _until(lambda: fabric.node.sessions[
+                        sid["far"]].state == "closed")
+                    pub.unpublish(video)
+                    await _until(lambda: bool(fabric._expiring))
+
+                    status, rep = await _http(sock, "GET", "/moq-fabric")
+                    (closed,) = rep["closed_sessions"]
+                    assert closed["session"] == sid["far"]
+                    assert closed["contact"] == "far" and closed["reason"]
+                    assert closed["tx_objects"] > 10
+                    ann = next(r for r in rep["announces"]
+                               if r["name"] == "video")
+                    assert ann["state"] == "withdrawing"
+                    assert 0 < ann["grace_s"] <= 5.0
+
+                    status, page = await _http(
+                        sock, "GET", "/moq-fabric/events?since=0")
+                    assert status == 200
+                    seqs = [e["event_seq"] for e in page["events"]]
+                    assert seqs == list(range(1, len(seqs) + 1))
+                    assert page["next"] == seqs[-1]
+                    assert page["latest"] >= page["next"]
+                    kinds = [e["kind"] for e in page["events"]]
+                    for k in ("connected", "feed_moved", "hop_joined",
+                              "sns_forwarded", "metric", "peer_op",
+                              "hop_left", "closed"):
+                        assert k in kinds, k
+                    moved = next(e for e in page["events"]
+                                 if e["kind"] == "feed_moved")
+                    assert moved["session"] == sid["pub"]
+                    assert moved["track"] == f"{NS}/video"
+                    ops = [e["op"] for e in page["events"]
+                           if e["kind"] == "peer_op"]
+                    assert ops == ["metric", "restart"]
+                    status, rest = await _http(
+                        sock, "GET",
+                        f"/moq-fabric/events?since={page['latest']}")
+                    assert status == 200 and rest["events"] == []
+                    assert (await _http(sock, "GET",
+                                        "/moq-fabric/events?since=x")
+                            )[0] == 400
+                    _no_dups(viewer.got["video"])
+                    _no_dups(sink.got)
+                    _no_dups(through.got)
+                finally:
+                    await feeder.stop()
+    finally:
+        server.close()

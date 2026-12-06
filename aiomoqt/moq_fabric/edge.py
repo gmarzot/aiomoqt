@@ -10,6 +10,7 @@ announce names, reach the handlers registered under its fullname hash as
 aiomoqt message objects (relay_object()).
 """
 import asyncio
+from collections import Counter
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from aiomoqt.context import stream_reset_code
@@ -20,6 +21,7 @@ from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_FRAME, P18, DatagramObject,
                                    inner_alias)
 from aiomoqt.moq_fabric.node import (FabricNode, FabricTrack, Name, _bytes,
                                   namespace_tuple)
+from aiomoqt.moq_fabric.report import track_text
 from aiomoqt.moq_fabric.session import Inbound, log
 from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
                                   WireError)
@@ -368,10 +370,20 @@ class FabricPull:
         # timer that ends it as reset unless another session carries it.
         self._held: Dict[Tuple[int, int], asyncio.TimerHandle] = {}
         self.objects = 0
+        # Fabric session id -> objects received on it.
+        self.per_session: Counter = Counter()
+        # The session of the newest stream (or datagram): the feed.
+        self.feed_session: Optional[int] = None
 
     def on_object(self, where: Inbound,
                   obj: Union[StreamObject, DatagramObject]) -> None:
         self.objects += 1
+        sid = where.session.id
+        self.per_session[sid] += 1
+        if sid != self.feed_session and (
+                where.stream_id is None
+                or (sid, where.stream_id) not in self._streams):
+            self._feed_moved(where.session)
         cb = self.session._object_handlers.get(self.track_alias)
         if cb is None:
             return
@@ -388,6 +400,12 @@ class FabricPull:
             if held is not None:
                 held.cancel()
         cb(msg, len(obj.payload), ts_us, obj.group_id, obj.subgroup_id)
+
+    def _feed_moved(self, session) -> None:
+        was, self.feed_session = self.feed_session, session.id
+        self.session.node.record(
+            "feed_moved", session, hash=f"0x{self.track_alias:016x}",
+            track=track_text(self.namespace, self.name), was=was)
 
     def on_stream_end(self, session_id: int, stream_id: int, how: str
                       ) -> None:
