@@ -732,7 +732,8 @@ def _budget_lanes() -> None:
     _lanes_over_budget = over
     if over:
         logger.warning(f"relay: send lanes hold {_lane_bytes} bytes, over "
-                       f"--cache-bytes: each is back to {LANE_BYTES} bytes")
+                       f"--cache-bytes: each is back to {LANE_BYTES} bytes"
+                       f"{_stream_backlog_note()}")
     else:
         logger.info(f"relay: send lanes hold {_lane_bytes} bytes: back to "
                     f"their deadlines")
@@ -1676,6 +1677,8 @@ _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
 _lane_bytes = 0
 _lanes_over_budget = False
+# The listeners' serve() handles, for the transport readout in lane warnings.
+_listeners: list = []
 
 
 def _tightest(*limits):
@@ -7966,6 +7969,33 @@ def transport_counters(handles) -> list:
     return out
 
 
+def stream_backlog(handles) -> dict:
+    """aiopquic streams not yet released (process-wide) and RX events the
+    listeners have not drained; None where the installed aiopquic lacks
+    the counter."""
+    unreleased = backlog = None
+    for handle in handles:
+        for transport in _transports_of(handle):
+            try:
+                counters = getattr(transport, "counters", None) or {}
+            except Exception:
+                continue
+            if unreleased is None:
+                unreleased = counters.get("sc_alive_total")
+            for key in ("rx_event_ring_count_now", "rx_overflow_depth_now"):
+                if counters.get(key) is not None:
+                    backlog = (backlog or 0) + counters[key]
+    return {"unreleased_streams": unreleased, "rx_backlog": backlog}
+
+
+def _stream_backlog_note() -> str:
+    b = stream_backlog(_listeners)
+    if b["unreleased_streams"] is None and b["rx_backlog"] is None:
+        return ""
+    return (f"; aiopquic streams unreleased {b['unreleased_streams']}, "
+            f"RX events undrained {b['rx_backlog']}")
+
+
 def _kick_rx(transport) -> bool:
     """Wake asyncio's reader for the transport once, as the network thread
     does. Linux only: elsewhere the wake fd's write end is not exposed."""
@@ -8601,6 +8631,7 @@ class _Status:
                           "spurious_pct": totals["spurious_pct"]},
             "loop_lag_ms": lag,
             "transport": transport_counters(self.handles),
+            "streams": stream_backlog(self.handles),
             "history": self.platform_history.to_json(),
         }
 
@@ -9629,6 +9660,7 @@ async def main():
 
     handles = [await (server.serve_dual() if args.dual else server.serve())
                for server, _port, _label in listeners]
+    _listeners[:] = handles
     _begin_startup_hold(args.startup_hold)
     if args.peer or args.peer_port is not None:
         await _start_fabric(
