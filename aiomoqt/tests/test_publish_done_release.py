@@ -221,10 +221,9 @@ async def test_subscribe_started_subscriptions_are_released(draft, use_quic):
                          ids=["publish_ok", "accept_publish"])
 async def test_reused_alias_survives_the_old_release(draft, use_quic,
                                                      prewrite):
-    # The publisher reissues a finished subscription's alias within the
-    # grace: the old release must leave the new subscription alone, and
-    # the old End of Track must not bound the new track. accept_publish()
-    # keys the alias itself before publish_ok().
+    # A finished subscription's alias reissued within the grace: neither
+    # the old release nor the old End of Track may touch the new track.
+    # accept_publish() keys the alias itself before publish_ok().
     async with _peers(3 + prewrite, draft, use_quic) as (tx, rx):
         rx.PUBLISH_DONE_GRACE_S = 0.5
         recv = _Receiver(rx)
