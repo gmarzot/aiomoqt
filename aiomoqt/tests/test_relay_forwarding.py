@@ -1425,9 +1425,9 @@ async def test_a_d18_subscription_ended_reaches_a_d22_subscriber(use_quic):
 async def test_a_standby_numbered_far_behind_sends_nothing_older(draft,
                                                                  use_quic):
     # A publisher announcing the track numbered far below what the relay
-    # holds is still a copy: the serving one ending fails over to it
-    # without a PUBLISH_DONE, and nothing older than what was forwarded
-    # reaches the subscriber.
+    # holds is a copy while the serving one lives. Once it is the only
+    # feed it has restarted the track: the subscriber gets PUBLISH_DONE,
+    # and nothing older than what was forwarded before it.
     port = _flow_port(18 + (draft == 22), use_quic)
     _reset_relay_state()
     server = relay._build_server("localhost", port, CERT, KEY,
@@ -1446,14 +1446,13 @@ async def test_a_standby_numbered_far_behind_sends_nothing_older(draft,
             assert await _until(lambda: all(len(t.standby) == 1
                                             for t in _mp_tracks()))
             olds = _mp_tracks()
-            assert await _until(lambda: all(t._copies for t in olds))
+            assert await _until(lambda: all(t.merge.copies for t in olds))
             first = pubs.pop(0)
             await first[0].__aexit__(None, None, None)
             assert await _until(lambda: all(
                 t.feed is not None and not t.standby for t in olds))
-            await asyncio.sleep(8 * _MP_PERIOD)
+            assert await _until(lambda: all(rx.done.values())), rx.done
             assert _mp_tracks() == olds
-            assert not any(rx.done.values()), rx.done
             rx.assert_clean()
             for objs in rx.objects.values():
                 assert min(g for g, _sg, _o in objs) > 60 / _MP_PERIOD - 10
@@ -1472,11 +1471,12 @@ def _push_port(case, use_quic):
 
 
 async def _mp_pusher(port, use_quic, draft, epoch, largest=False, lag=0.0,
-                     tag=b""):
-    """A session PUBLISHing both _MP_TRACKS under _MP_NS, announcing no
-    namespace, each group `lag` seconds late and payloads ending `tag`;
-    with `largest`, each PUBLISH carries the clock's Largest. Returns its
-    connection context, session and tracks."""
+                     tag=b"", cls=None):
+    """A session PUBLISHing both _MP_TRACKS under _MP_NS as `cls` tracks
+    (_Clocked), announcing no namespace, each group `lag` seconds late and
+    payloads ending `tag`; with `largest`, each PUBLISH carries the
+    clock's Largest. Returns its connection context, session and
+    tracks."""
     client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
                         verify_tls=False, supported_drafts=draft)
     cm = client.connect()
@@ -1485,7 +1485,7 @@ async def _mp_pusher(port, use_quic, draft, epoch, largest=False, lag=0.0,
     tracks = {}
     now = asyncio.get_running_loop().time()
     for name in _MP_TRACKS:
-        tracks[name] = _Clocked(s, _MP_NS, name)
+        tracks[name] = (cls or _Clocked)(s, _MP_NS, name)
         tracks[name].epoch = epoch
         tracks[name].lag = lag
         tracks[name].tag = tag
@@ -1540,7 +1540,7 @@ async def test_pushed_tracks_merge_and_fail_over(which, how, draft,
             assert await _until(lambda: all(rx.groups(n) >= 4
                                             for n in _MP_TRACKS))
             # Both deliver: the overlap is dropped as copies.
-            assert await _until(lambda: all(t._copies for t in _mp_tracks()))
+            assert await _until(lambda: all(t.merge.copies for t in _mp_tracks()))
             gone, kept = pubs if which == "first" else pubs[::-1]
             dropped_at = max(g for objs in rx.objects.values()
                              for g, _sg, _o in objs)
@@ -1592,13 +1592,13 @@ async def test_pause_and_resume_reach_every_pushed_feed(draft, use_quic):
             assert await _until(lambda: all(_forwards(pubs)))
             assert await _until(lambda: all(rx.groups(n) >= 4
                                             for n in _MP_TRACKS))
-            assert await _until(lambda: all(t._copies for t in _mp_tracks()))
+            assert await _until(lambda: all(t.merge.copies for t in _mp_tracks()))
         assert await _until(lambda: all(t.paused for t in _mp_tracks()))
         assert await _until(lambda: not any(_forwards(pubs))), _forwards(pubs)
         await asyncio.sleep(2 * _MP_PERIOD)
-        taken = [(t._objects_in, t._copies) for t in _mp_tracks()]
+        taken = [(t._objects_in, t.merge.copies) for t in _mp_tracks()]
         await asyncio.sleep(4 * _MP_PERIOD)
-        assert [(t._objects_in, t._copies) for t in _mp_tracks()] == taken
+        assert [(t._objects_in, t.merge.copies) for t in _mp_tracks()] == taken
         async with contextlib.AsyncExitStack() as stack:
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
@@ -1609,7 +1609,7 @@ async def test_pause_and_resume_reach_every_pushed_feed(draft, use_quic):
             assert await _until(lambda: all(rx.groups(n) >= 4
                                             for n in _MP_TRACKS))
             assert await _until(lambda: all(
-                t._copies > c for t, (_n, c) in zip(_mp_tracks(), taken)))
+                t.merge.copies > c for t, (_n, c) in zip(_mp_tracks(), taken)))
             rx.assert_clean()
     finally:
         relay._pause_after = relay.PAUSE_AFTER_S
@@ -1629,9 +1629,11 @@ async def test_pause_and_resume_reach_every_pushed_feed(draft, use_quic):
 async def test_a_pusher_numbered_far_behind_joins_as_a_standby(
         largest, old, draft, use_quic):
     # A second session PUBLISHing the track numbered far below Largest,
-    # its PUBLISH with or without a Largest, joins as a standby: the track
-    # is kept, and its subscriber gets no PUBLISH_DONE and nothing older
-    # than what was forwarded.
+    # its PUBLISH with or without a Largest, joins as a standby: while the
+    # old publisher sends, the track is kept and its subscriber gets no
+    # PUBLISH_DONE; once the old one is silent past a group's time, its
+    # session still open, the track restarts from the new one. Either way
+    # the subscriber gets nothing older than what was forwarded.
     port = _push_port(10 + (draft == 22) + 2 * (old == "silent")
                       + 4 * (not largest), use_quic)
     _reset_relay_state()
@@ -1654,16 +1656,21 @@ async def test_a_pusher_numbered_far_behind_joins_as_a_standby(
             olds = _mp_tracks()
             pubs.append(await _mp_pusher(port, use_quic, draft, now,
                                          largest=largest))
-            assert await _until(lambda: all(len(t.standby) == 1
-                                            for t in olds))
-            assert await _until(lambda: all(t._copies for t in olds))
+            assert await _until(lambda: all(
+                (len(t.standby) == 1 and t.merge.copies)
+                or (old == "silent" and t.feed is not None)
+                for t in olds))
             seen = {n: rx.groups(n) for n in _MP_TRACKS}
-            await asyncio.sleep(8 * _MP_PERIOD)
             if old == "sending":
+                await asyncio.sleep(3 * relay.MIN_LOSS_SPAN_S)
                 assert await _until(lambda: all(rx.groups(n) >= seen[n] + 4
                                                 for n in _MP_TRACKS))
+                assert not any(rx.done.values()), rx.done
+            else:
+                assert await _until(lambda: all(rx.done.values())), rx.done
+                assert all(t.feed is not None and not t.standby
+                           for t in olds)
             assert _mp_tracks() == olds
-            assert not any(rx.done.values()), rx.done
             for objs in rx.objects.values():
                 assert min(g for g, _sg, _o in objs) > 60 / _MP_PERIOD - 10
             rx.assert_clean()
@@ -1687,7 +1694,8 @@ async def test_a_pusher_numbered_far_behind_a_paused_track_joins_as_a_standby(
     # paused; one numbered far below Largest PUBLISHes it, with or without
     # a Largest. It joins as a standby, the next subscriber's resume
     # reaches both publishers, and nothing older than what was forwarded
-    # reaches that subscriber.
+    # reaches that subscriber; a group's time on, the silent publisher is
+    # passed over and the track restarts.
     port = _push_port(22 + (draft == 22) + 2 * (not largest), use_quic)
     _reset_relay_state()
     relay._pause_after = 0.3
@@ -1715,11 +1723,9 @@ async def test_a_pusher_numbered_far_behind_a_paused_track_joins_as_a_standby(
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
             assert await _until(lambda: all(_forwards(pubs)))
-            assert await _until(lambda: all(t._copies for t in olds))
-            await asyncio.sleep(8 * _MP_PERIOD)
+            assert await _until(lambda: all(rx.done.values())), rx.done
             assert _mp_tracks() == olds
-            assert all(len(t.standby) == 1 for t in olds)
-            assert not any(rx.done.values()), rx.done
+            assert all(t.feed is not None and not t.standby for t in olds)
             assert all(g > 60 / _MP_PERIOD - 10
                        for objs in rx.objects.values()
                        for g, _sg, _o in objs)
@@ -1764,7 +1770,7 @@ async def test_a_pusher_joining_a_paused_track_is_not_taken_for_a_restart(
         assert await _until(lambda: all(
             t is not None and len(t.standby) == 1 for t in _mp_tracks()))
         assert _mp_tracks() == olds
-        copies = [t._copies for t in olds]
+        copies = [t.merge.copies for t in olds]
         async with contextlib.AsyncExitStack() as stack:
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
@@ -1772,7 +1778,7 @@ async def test_a_pusher_joining_a_paused_track_is_not_taken_for_a_restart(
             assert await _until(lambda: all(rx.groups(n) >= 4
                                             for n in _MP_TRACKS))
             assert await _until(lambda: all(
-                t._copies > c for t, c in zip(olds, copies)))
+                t.merge.copies > c for t, c in zip(olds, copies)))
             assert _mp_tracks() == olds
             assert all(len(t.standby) == 1 for t in olds)
             assert not any(rx.done.values()), rx.done
@@ -1830,7 +1836,7 @@ async def test_pushers_starting_together_both_feed_an_offered_track(
             assert await _until(lambda: all(_generating(p[2]) for p in pubs))
             assert await _until(lambda: all(got.groups(n) >= 4
                                             for n in _MP_TRACKS))
-            assert await _until(lambda: all(t._copies for t in _mp_tracks()))
+            assert await _until(lambda: all(t.merge.copies for t in _mp_tracks()))
             assert rx._publish_announcements.empty()
             dropped_at = max(g for objs in got.objects.values()
                              for g, _sg, _o in objs)
@@ -1883,7 +1889,7 @@ async def test_a_standby_groups_behind_is_a_copy(lag, draft, use_quic):
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
             assert await _until(lambda: all(_generating(p[2]) for p in pubs))
-            assert await _until(lambda: all(t._copies for t in olds),
+            assert await _until(lambda: all(t.merge.copies for t in olds),
                                 lag + 4.0)
             seen = {n: rx.groups(n) for n in _MP_TRACKS}
             assert await _until(lambda: all(rx.groups(n) >= seen[n] + 8
@@ -1904,6 +1910,130 @@ async def test_a_standby_groups_behind_is_a_copy(lag, draft, use_quic):
             assert not any(rx.done.values()), rx.done
             rx.assert_clean()
             rx.assert_complete_after(dropped_at + 1)
+    finally:
+        for cm, _s, _t in [p for p in pubs if p not in closed]:
+            await cm.__aexit__(None, None, None)
+        handle.close()
+        _reset_relay_state()
+
+
+_PACED_PERIOD = 0.2
+_PACED_STEP = _PACED_PERIOD / _MP_OBJECTS
+
+
+class _Paced(_Clocked):
+    """_Clocked with each group's objects spread across its period, the
+    first one written being the next object due, partway into its group.
+    Once `stopped`, the open stream gets nothing more and stays open."""
+
+    async def generate(self, session, track_alias):
+        from aiomoqt.messages import SubgroupHeader
+        loop = asyncio.get_running_loop()
+        sub = self._sub_for(session)
+        start = self.epoch + self.lag
+        n = max(_MP_OBJECTS, int((loop.time() - start) / _PACED_STEP) + 1)
+        sid = hdr = None
+        while not sub.done and relay._session_live(session):
+            await asyncio.sleep(max(0.0, start + n * _PACED_STEP
+                                    - loop.time()))
+            if sub.done or not relay._session_live(session):
+                return
+            group, i = divmod(n, _MP_OBJECTS)
+            n += 1
+            if self.stopped:
+                continue
+            last = i == _MP_OBJECTS - 1
+            try:
+                if sid is None or hdr.group_id != group:
+                    sid = await session.open_uni_stream()
+                    hdr = SubgroupHeader(
+                        track_alias=track_alias, group_id=group,
+                        subgroup_id=0, publisher_priority=128,
+                        extensions_present=True, prof=session._profile)
+                    session.stream_write(sid, hdr.serialize().data)
+                buf = hdr.next_object(payload=b"%d.%d%s" % (
+                                          group, i, self.tag),
+                                      extensions=None, object_id=i)
+                await session.stream_write_drain(sid, buf.data,
+                                                 end_stream=last)
+            except Exception:
+                return
+            if last:
+                sid = None
+            self._largest = (group, i)
+
+
+async def _into_group(epoch, steps):
+    """Sleep until `steps` objects into the next group of the clock."""
+    loop = asyncio.get_running_loop()
+    t = loop.time() - epoch
+    await asyncio.sleep((int(t / _PACED_PERIOD) + 1) * _PACED_PERIOD
+                        + steps * _PACED_STEP - t)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@_MP_DRAFTS
+@_TRANSPORTS
+async def test_a_publisher_joining_ahead_mid_group_leaves_no_hole(draft,
+                                                                  use_quic):
+    # A further publisher 2.5 objects ahead of the serving one, joining
+    # partway into a group, serves from its next group: the objects in
+    # between still come from the serving one. So again when it goes
+    # silent mid-group, closes and rejoins mid-group.
+    port = _push_port(34 + (draft == 22), use_quic)
+    _reset_relay_state()
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=use_quic, draft=draft)
+    handle = await server.serve()
+    epoch = asyncio.get_running_loop().time()
+    pubs, closed = [], []
+    try:
+        pubs.append(await _mp_pusher(port, use_quic, draft, epoch,
+                                     lag=2.5 * _PACED_STEP, cls=_Paced))
+        await until_published(_MP_NS, _MP_TRACKS)
+        olds = _mp_tracks()
+        async with contextlib.AsyncExitStack() as stack:
+            rx = _MpRx()
+            await rx.subscribe(port, use_quic, draft, stack)
+            assert await _until(lambda: all(rx.groups(n) >= 2
+                                            for n in _MP_TRACKS))
+            first = max(min(g for g, _sg, _o in objs)
+                        for objs in rx.objects.values())
+            for _ in range(2):
+                await _into_group(epoch, 1.25)
+                pubs.append(await _mp_pusher(port, use_quic, draft, epoch,
+                                             cls=_Paced))
+                assert await _until(lambda: all(len(t.standby) == 1
+                                                for t in olds))
+                seen = {n: rx.groups(n) for n in _MP_TRACKS}
+                assert await _until(lambda: all(rx.groups(n) >= seen[n] + 4
+                                                for n in _MP_TRACKS))
+                for t in olds:
+                    feed = t.standby[0]
+                    won = t.merge.feeds[feed].won
+                    assert won and t.merge.feeds[None].copies, (
+                        won, t.merge.feeds[None].copies)
+                    assert t.merge.feeds[feed].lag_s == 0.0
+                    assert t.merge.feeds[None].lag_s > 0.02
+                    rows = relay._feed_rows(t)
+                    assert [r["serving"] for r in rows] == [True, False]
+                    assert rows[1]["won"] == won, rows
+                await _into_group(epoch, 1.25)
+                for tr in pubs[-1][2].values():
+                    tr.stopped = True
+                await asyncio.sleep(2 * _PACED_PERIOD)
+                closed.append(pubs[-1])
+                await pubs[-1][0].__aexit__(None, None, None)
+                assert await _until(lambda: not any(t.standby
+                                                    for t in olds))
+            seen = {n: rx.groups(n) for n in _MP_TRACKS}
+            assert await _until(lambda: all(rx.groups(n) >= seen[n] + 2
+                                            for n in _MP_TRACKS))
+            assert _mp_tracks() == olds
+            assert not any(rx.done.values()), rx.done
+            rx.assert_clean()
+            rx.assert_complete_after(first)
     finally:
         for cm, _s, _t in [p for p in pubs if p not in closed]:
             await cm.__aexit__(None, None, None)
@@ -1938,7 +2068,7 @@ async def test_a_copy_that_differs_is_dropped_and_logged_once(draft, use_quic,
         async with contextlib.AsyncExitStack() as stack:
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
-            assert await _until(lambda: all(t._changed >= 4
+            assert await _until(lambda: all(t.merge.changed >= 4
                                             for t in _mp_tracks()))
             rx.assert_clean()
             assert not any(p.endswith(b"+") for ps in rx.payloads.values()
@@ -2108,7 +2238,7 @@ def test_end_of_track_fences_standby_objects():
     feed.sub = SimpleNamespace(session=SimpleNamespace(), track_alias=2,
                                largest=(6, 0), request_id=None)
     track.standby.append(feed)
-    track._multi = True
+    track.merge.multi = True
     end = _Obj(group_id=6, object_id=0)
     end.status = ObjectStatus.END_OF_TRACK
     track.on_object(end, 0, 0, 6, 0)
@@ -2129,9 +2259,9 @@ def test_a_late_standby_cannot_repeat_a_datagram():
     feed = relay._Feed()
     feed.sub = SimpleNamespace(session=SimpleNamespace(), track_alias=2,
                                largest=(1, 0))
-    track._multi = True
+    track.merge.multi = True
     track.on_object(msg, 1, 0, 1, 0, feed=feed)
-    assert track._objects_in == 1 and track._copies == 1
+    assert track._objects_in == 1 and track.merge.copies == 1
     track.close()
 
 
@@ -2142,7 +2272,7 @@ def test_one_publishers_datagram_record_keeps_two_groups():
         track.on_object(ObjectDatagram(
             track_alias=1, group_id=gid, object_id=0,
             publisher_priority=128, payload=b"x"), 1, 0, gid, 0)
-    assert track._dgrams == {(48, 0), (49, 0)}
+    assert track.merge._dgrams == {(48, 0), (49, 0)}
     track.close()
 
 
@@ -2160,10 +2290,10 @@ def test_a_standby_datagram_below_the_record_is_a_copy():
     feed.sub = SimpleNamespace(session=SimpleNamespace(), track_alias=2,
                                largest=None, request_id=None)
     track.standby.append(feed)
-    track._multi = True
+    track.merge.multi = True
     for gid in (3, 47, 48, 49):
         track.on_object(dg(gid), 1, 0, gid, 0, feed=feed)
-    assert track._objects_in == 50 and track._copies == 4
+    assert track._objects_in == 50 and track.merge.copies == 4
     track.on_object(dg(50), 1, 0, 50, 0, feed=feed)
     assert track._objects_in == 51
     track.close()

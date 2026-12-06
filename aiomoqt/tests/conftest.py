@@ -1,12 +1,29 @@
 import inspect
 import os
+import sys
 from dataclasses import fields
 
+import pytest
 
 from aiomoqt.messages import MOQTMessageType
 from aiomoqt.types import D16MessageType
 from aiomoqt.context import get_major_version, profile_for
 from aiomoqt.utils.certs import generate_self_signed
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_relay_state():
+    """Drop the in-process relay's module state after each test module:
+    it holds closed sessions, and through them their stopped transports."""
+    yield
+    relay = sys.modules.get("aiomoqt.tools.moq_interop_relay")
+    if relay is None:
+        return
+    relay._lane_due.clear()
+    relay._held_updates.clear()
+    relay._announced.clear()
+    relay._tracks.clear()
+    relay._budget = relay._CacheBudget()
 
 
 def pytest_configure(config):

@@ -20,6 +20,7 @@ from aiomoqt.types import (FilterType, MOQTMessageType, MOQTRequestError,
                            ParamType, RequestErrorCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._relay_wait import until_published
 
 pytestmark = requires_certs
 
@@ -380,6 +381,7 @@ async def test_relay_refuses_a_second_downstream_subscribe(draft, use_quic):
             await ss.client_session_init()
             for n in ("audio", "video"):
                 await _track(ps, n, "generate").publish(forward=1)
+            await until_published(_NS, ("audio", "video"))
             peer = _Peer()
             peer.session = ss
             _, audio = await peer.subscribe("audio")
@@ -470,7 +472,12 @@ async def test_subscriber_priority_is_per_subscription(draft, kind,
         def banded(sub) -> bool:
             want = video._stream_band(session, video.priority, sub=sub)
             return _bands(sub) == {want}
-        assert await _until(lambda: banded(sub_a) and banded(sub_b))
+
+        def state():
+            return [(_bands(s), video._stream_band(session, video.priority,
+                                                   sub=s), s.priority)
+                    for s in (sub_a, sub_b)]
+        assert await _until(lambda: banded(sub_a) and banded(sub_b)), state()
         band_a = video._stream_band(session, video.priority, sub=sub_a)
         band_b = video._stream_band(session, video.priority, sub=sub_b)
         assert band_a < band_b, (band_a, band_b)
@@ -478,7 +485,7 @@ async def test_subscriber_priority_is_per_subscription(draft, kind,
             ok_a.request_id, wait_response=True,
             parameters={ParamType.SUBSCRIBER_PRIORITY: 250})
         assert (sub_a.priority, sub_b.priority) == (250, 200)
-        assert await _until(lambda: banded(sub_a) and banded(sub_b))
+        assert await _until(lambda: banded(sub_a) and banded(sub_b)), state()
         assert (video._stream_band(session, video.priority, sub=sub_a)
                 > video._stream_band(session, video.priority, sub=sub_b))
         for rx in (a, b, audio):

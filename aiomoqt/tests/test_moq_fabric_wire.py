@@ -1,6 +1,6 @@
 """moq-fabric wire codec, byte-exact both ways, plus malformed input.
 
-Vectors are the output of moq-fabric f10e8bc5's own serializers (its unit-test inputs), compiled with g++ 11.4 -std=c++20.
+Vectors are the output of moq-fabric f10e8bc5's own serializers (its unit-test inputs), compiled with g++ 11.4 -std=c++20; ANNOUNCE_INFO vectors are 0.1.3's (5c42bb4d).
 """
 import struct
 
@@ -9,10 +9,10 @@ from aiopquic.buffer import Buffer
 
 from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (
-    AnnounceInfo, Connect, ConnectCode, ConnectResponse, ControlReader,
-    DataHeader, DataType, MsgType, NodeInfo, NodeSet, NodeType, PathItem,
-    SubscribeInfo, WireError, decode_body, decode_varint, encode_message,
-    encode_varint, parse_data_header, rewrite_sns)
+    ENCODINGS, AnnounceInfo, Connect, ConnectCode, ConnectResponse,
+    ControlReader, DataHeader, DataType, MsgType, NodeInfo, NodeSet, NodeType,
+    PathItem, SubscribeInfo, WireError, decode_body, decode_varint,
+    encode_message, encode_varint, parse_data_header, rewrite_sns)
 
 # value -> moq-fabric UintVar bytes
 VARINTS = [
@@ -67,13 +67,15 @@ SNS_WD_HEX = "01000b0000000400001234"
 ANNOUNCE = AnnounceInfo(0xff00aabbcc, 0x9876543210,
                         (b"abc", b"12345", b"third tuple",
                          b"now the final tuple"), bytes(range(9)), 0)
-ANNOUNCE_BODY = (
+# ... flags, then the encoding byte (18 = 0x12).
+ANNOUNCE_HEAD = (
     "000000ff00aabbcc000000987654321004000361626300053132333435000b7468697264"
     "207475706c6500136e6f77207468652066696e616c207475706c6500090001020304050607"
     "0800")
+ANNOUNCE_BODY = ANNOUNCE_HEAD + "12"
 ANNOUNCE_NS = AnnounceInfo(LEAF_ID, 0xf7260bfde8a2eee9, (b"demo",), b"", 1)
-ANNOUNCE_NS_HEX = ("0100080000001a0009000900000001f7260bfde8a2eee901000464656d"
-                   "6f000001")
+ANNOUNCE_NS_HEX = ("0100080000001b0009000900000001f7260bfde8a2eee901000464656d"
+                   "6f00000112")
 
 
 def _sub(seq, new_group):
@@ -154,8 +156,8 @@ def test_node_info_messages(msg_type, head):
      "010002000000020001"),
     (MsgType.SNS_ADV, SNS, SNS_ADV_HEX),
     (MsgType.SNS_WD, NodeSet(0x1234), SNS_WD_HEX),
-    (MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE, "0100080000004b" + ANNOUNCE_BODY),
-    (MsgType.ANNOUNCE_INFO_WD, ANNOUNCE, "0100090000004b" + ANNOUNCE_BODY),
+    (MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE, "0100080000004c" + ANNOUNCE_BODY),
+    (MsgType.ANNOUNCE_INFO_WD, ANNOUNCE, "0100090000004c" + ANNOUNCE_BODY),
     (MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE_NS, ANNOUNCE_NS_HEX),
     (MsgType.SUBSCRIBE_INFO_ADV, _sub(1, 42), SUB_NG_HEX),
     (MsgType.SUBSCRIBE_INFO_ADV, _sub(1, None), SUB_HEX),
@@ -167,6 +169,21 @@ def test_message_both_ways(msg_type, body, hexed):
     msgs = ControlReader(strict=True).feed(wire)
     assert msgs == [(msg_type, body, 1)]
     assert encode_message(msg_type, msgs[0].body) == wire
+
+
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_announce_encoding_both_ways(encoding):
+    ann = AnnounceInfo(ANNOUNCE.source, ANNOUNCE.fullname_hash,
+                       ANNOUNCE.namespace, ANNOUNCE.name, 0, encoding)
+    body = ann.encode()
+    assert body.hex() == ANNOUNCE_HEAD + f"{encoding:02x}"
+    assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body) == ann
+
+
+def test_announce_key_separates_namespace_and_empty_track():
+    track = AnnounceInfo(7, 0x99, (b"ns",), b"", 0)
+    ns = AnnounceInfo(7, 0x99, (b"ns",), b"", 1)
+    assert track.key == (0x99, 7, False) and ns.key == (0x99, 7, True)
 
 
 def test_sns_nodes_go_out_ascending():
@@ -255,7 +272,11 @@ MALFORMED = {
     "announce_name": _header(MsgType.ANNOUNCE_INFO_ADV,
                              _h(ANNOUNCE_BODY)[:-3]),
     "announce_flags": _header(MsgType.ANNOUNCE_INFO_ADV,
-                              _h(ANNOUNCE_BODY)[:-1]),
+                              _h(ANNOUNCE_BODY)[:-2]),
+    "announce_encoding": _header(MsgType.ANNOUNCE_INFO_ADV,
+                                 _h(ANNOUNCE_BODY)[:-1]),
+    "announce_encoding_unknown": _header(MsgType.ANNOUNCE_INFO_ADV,
+                                         _h(ANNOUNCE_HEAD + "14")),
     "subscribe": _header(MsgType.SUBSCRIBE_INFO_ADV, _h(SUB_HEX)[7:-1]),
     "subscribe_head": _header(MsgType.SUBSCRIBE_INFO_ADV, _h(SUB_HEX)[7:40]),
     "connect_empty": _header(MsgType.CONNECT, b""),
@@ -322,7 +343,22 @@ def test_declared_length_past_the_data_waits():
                                                   NodeSet(0x1234), 1)]
 
 
+@pytest.mark.parametrize("encoding", [0, 14, 17, 20, 24, 255])
+def test_announce_rejects_unknown_encoding(encoding):
+    body = _h(ANNOUNCE_HEAD) + bytes([encoding])
+    with pytest.raises(WireError, match="not a known MoQT draft"):
+        decode_body(MsgType.ANNOUNCE_INFO_ADV, body)
+
+
+@pytest.mark.parametrize("cut,what", [(1, "encoding"), (2, "flags")])
+def test_announce_rejects_missing_flags_or_encoding(cut, what):
+    with pytest.raises(WireError, match=f"ANNOUNCE_INFO {what}"):
+        decode_body(MsgType.ANNOUNCE_INFO_ADV, _h(ANNOUNCE_BODY)[:-cut])
+
+
 def test_encoders_refuse_what_cannot_be_framed():
+    with pytest.raises(WireError):
+        AnnounceInfo(1, 2, (b"x",), encoding=20).encode()
     with pytest.raises(WireError):
         ConnectResponse(ConnectCode.OK).encode()
     with pytest.raises(WireError):

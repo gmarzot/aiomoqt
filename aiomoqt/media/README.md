@@ -41,6 +41,9 @@ Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -
 
 ## Packaging
 
+Catalogs are draft-ietf-moq-msf-02 (`"version": "draft-02"`); `--msf-version draft-01` publishes
+msf-01 for players that read only that. Subscribers read both.
+
 `--packaging loc|cmaf|locmaf`; default `loc`, `cmaf` with `--input`. `cmaf` and `locmaf` need
 `--mp4` or `--input`.
 
@@ -48,13 +51,16 @@ Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -
   properties. The decoder config rides the catalog `initDataList` and each group's first object.
 - **cmaf** (draft-ietf-moq-cmsf): each object is one CMAF chunk, a moof+mdat holding one sample.
   Groups start at key frames. The CMAF header (ftyp+moov) rides the catalog `initDataList`.
-- **locmaf** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3): the same chunks with the moof
-  sent as a compact header, a delta of the previous one in the group. Receivers rebuild the
-  CMAF chunk byte for byte.
+- **locmaf** (draft-einarsson-moq-locmaf-02, version 0.4, `packagingMetadata: "version=0.4"`):
+  the same chunks with the moof sent as a compact header, a delta of the previous one in the
+  group. Receivers rebuild the CMAF chunk byte for byte. `--locmaf-version 0.3` publishes
+  locmaf-01 (`locmafVersion: "0.3"`); subscribers read both.
 - **mpeg2ts** (draft-gregoire-moq-msfts-02, MSFTS), `--ts ... --msfts`: the TS packets
   themselves, unmodified, as one track named from the PAT (`program-<number>`, or `mux` for a
-  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent as they
-  arrive or 5 ms after an object's first packet. Groups start at the first program's random
+  multi-program stream; `-T NAME` prefixes it), `--msfts-packets` (7) to an object, sent once full
+  or 5 ms after an object's first packet; above 7, plus N packets' time at the measured mux rate
+  and the longest recent gap between arrivals, so a steady or frame-paced feed fills objects of
+  moq2ts's 348 packets. Groups start at the first program's random
   access points, led by the PSI right before them; the PAT and PMT ride the catalog
   `initDataList`. The catalog matches moq2ts `--unmodified`, with an MSF media timeline track,
   `<name>.timeline`: a record per group at its first packet's arrival on the wall clock, 300 s
@@ -196,14 +202,15 @@ python -m aiomoqt.tools.pub_media $RELAY -N demo/cmaf --mp4 clip.mp4 --loop --pa
 # Start at a chosen instant: a 30 fps clip with a key frame every 60 frames has 2 s groups
 python -m aiomoqt.tools.pub_media $RELAY -N demo/clock --mp4 clip.mp4 --loop --timestamp-mapping -t 0 --start-at $(( ($(date +%s) / 2 + 3) * 2000000 ))
 
-# Live SRT or OBS feed over MPEG-TS on a fixed cadence
-ffmpeg -fflags nobuffer -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -map 0:a -c copy -f mpegts -pes_payload_size 0 -omit_video_pes_length 0 -muxdelay 0 -flush_packets 1 - | python -m aiomoqt.tools.pub_media $RELAY -N live/obs --ts - --ts-cadence fps=30,gop=60 -t 0
+# Live SRT or OBS feed over MPEG-TS on a fixed cadence (needs aiomoqt[srt])
+python -m aiomoqt.tools.pub_media $RELAY -N live/obs --ts 'srt://0.0.0.0:9000?mode=listener' --ts-cadence fps=30,gop=60 -t 0
 
 # Re-publish HLS, or a DASH ladder as one alternate group
 python -m aiomoqt.tools.pub_media $RELAY -N vod --input https://cdn.example/master.m3u8 -t 3600
 python -m aiomoqt.tools.pub_media $RELAY -N abr --input https://cdn.example/live.mpd --rendition all -t 0
 
-# One broadcast on two relays, redialing either if it drops
+# One broadcast on two relays, the same group and object IDs on both (the catalog's too),
+# redialing either if it drops
 python -m aiomoqt.tools.pub_media moqt://relay-a:4433 moqt://relay-b:4433 -N demo/live --mp4 clip.mp4 --loop --reconnect -t 0
 
 # An ABR ladder: renditions of one source, one altGroup, the same group and object IDs

@@ -8,7 +8,7 @@ from aiopquic.asyncio.client import connect as aiopquic_connect
 from aiopquic._binding._transport import TransportContext
 from aiopquic.quic.configuration import QuicConfiguration
 
-from .cat import CatAuth
+from .cat import CatAuth, TokenFileAuth
 from .protocol import (
     MOQTPeer, MOQTSessionQuic, MOQTSessionWTClient,
     DEFAULT_TX_MAX_INFLIGHT_BYTES, USER_AGENT,
@@ -75,18 +75,23 @@ class MOQTClient(MOQTPeer):
         tx_max_inflight_bytes: Optional[int] = DEFAULT_TX_MAX_INFLIGHT_BYTES,
         tx_max_queued_bytes: Optional[int] = None,
         keep_alive_interval: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
         socket_buffer_size: Optional[int] = None,
         qlog_dir: Optional[str] = None,
         implementation: Optional[str] = USER_AGENT,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         shared_transport: Optional[SharedTransport] = None,
-        auth: Optional[CatAuth] = None,
+        auth: Optional[Union[CatAuth, TokenFileAuth]] = None,
+        session_metrics: Optional[bool] = False,
     ):
         super().__init__(libquicr_compat=libquicr_compat,
                          tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
         from .utils.url import normalize_wt_path
+        # Serve the `.session` metrics track to each peer (d18+,
+        # experimental).
+        self.session_metrics = bool(session_metrics)
         self.host = host
         self.port = port
         self.path = normalize_wt_path(path)
@@ -138,6 +143,8 @@ class MOQTClient(MOQTPeer):
         # PING frames so a flow-controlled connection whose consumer
         # stalls isn't dropped by the idle timeout.
         self.keep_alive_interval = keep_alive_interval
+        # QUIC idle timeout (seconds); None keeps the configuration's.
+        self.idle_timeout = idle_timeout
         # UDP SO_RCVBUF/SO_SNDBUF request (bytes). None = aiopquic
         # default (64 MiB, kernel-clamped to rmem_max/wmem_max).
         self.socket_buffer_size = socket_buffer_size
@@ -207,6 +214,8 @@ class MOQTClient(MOQTPeer):
                 cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
             if self.keep_alive_interval is not None:
                 cfg.keep_alive_interval = self.keep_alive_interval
+            if self.idle_timeout is not None:
+                cfg.idle_timeout = self.idle_timeout
             if self.socket_buffer_size is not None:
                 cfg.socket_buffer_size = self.socket_buffer_size
             def protocol(*a, **kw):
@@ -266,6 +275,8 @@ class MOQTClient(MOQTPeer):
             wt_cfg.congestion_control_options = self.congestion_control_options
         if self.flow_control_window is not None:
             wt_cfg.max_data = wt_cfg.max_stream_data = self.flow_control_window
+        if self.idle_timeout is not None:
+            wt_cfg.idle_timeout = self.idle_timeout
         # Passed only when set: older aiopquic has no such start() argument.
         cc_options = getattr(wt_cfg, "congestion_control_options", None)
         if self.tx_max_queued_bytes is not None:
