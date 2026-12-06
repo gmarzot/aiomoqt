@@ -205,6 +205,73 @@ def test_prune_forgets_old_groups():
     assert not m.take(B, 8, 0, 0)
 
 
+def test_a_restart_is_any_group_below_the_floor():
+    # A sparse track's cache holds groups far below the floor: base stays
+    # low while every copy below the floor is dropped.
+    m = _carried_by(groups=range(100))
+    m.add(B)
+    m.base, m.floor = 0, 69
+    assert not m.restarted(B, 8)
+    m.drop(A)
+    assert m.restarted(B, 8) and m.restarted(B, 68)
+    assert not m.restarted(B, 69) and not m.restarted(A, 8)
+
+
+def _restarting(m, feed, groups, objects=10, period=0.5, t0=0.0,
+                others=()):
+    """`feed` sends `objects` per group spread over `period` from `t0`,
+    below the floor, each of `others` an object after each of them; the
+    first time and result silent_others() returned something, else
+    (None, None)."""
+    for g in range(groups):
+        for o in range(objects):
+            now = t0 + g * period + o * period / objects
+            m.take(feed, g, 0, o)
+            for f in others:
+                m.take(f, 500 + g, 0, o)
+            gone = m.silent_others(feed, o == 0, now)
+            if gone is not None:
+                return now, gone
+    return None, None
+
+
+def test_feeds_silent_past_a_group_are_passed_over():
+    m = _carried_by(groups=range(100, 200))
+    m.add(B)
+    m.floor = 169
+    at, gone = _restarting(m, B, groups=4)
+    assert gone == [A]
+    assert at == pytest.approx(0.5, abs=0.06)
+
+
+def test_a_feed_still_sending_is_not_passed_over():
+    m = _carried_by(groups=range(100, 200))
+    m.add(B)
+    m.floor = 169
+    assert _restarting(m, B, groups=6, others=(A,)) == (None, None)
+
+
+def test_a_sparse_feed_waits_its_span():
+    # One object per group: the span is four of its gaps.
+    m = _carried_by(groups=range(100, 200))
+    m.add(B)
+    m.floor = 169
+    at, gone = _restarting(m, B, groups=8, objects=1, period=1.0)
+    assert gone == [A] and at == pytest.approx(5.0)
+
+
+def test_a_gap_of_the_restarting_feed_starts_silence_over():
+    m = _carried_by(groups=range(100, 200))
+    m.add(B)
+    m.floor = 169
+    assert _restarting(m, B, groups=3, others=(A,)) == (None, None)
+    # Both quiet for 30 s; B resumes alone.
+    at, gone = _restarting(m, B, groups=4, t0=30.0)
+    assert gone == [A] and at == pytest.approx(30.5, abs=0.06)
+    m.drop(A)
+    assert not m._quiet[B][1]
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_no_object_is_skipped_or_repeated(seed):
     # The same track from a feed that never stops and from feeds ahead of
