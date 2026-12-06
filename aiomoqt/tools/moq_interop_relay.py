@@ -656,17 +656,29 @@ def _band_of(priority, discipline) -> int:
     return to_stream_priority(priority, discipline=discipline)
 
 
-def _stream_band(session, priority, subscriber_priority=None) -> int:
+def _stream_band(session, priority, subscriber_priority=None,
+                 fetch=False) -> int:
     """Transport band for a downstream data stream of this publisher
-    priority under a request of this subscriber priority."""
+    priority under a request of this subscriber priority; with `fetch`,
+    a FETCH's, below every live band on the session."""
     if priority is None or not 0 <= priority <= 255:
         priority = 128
     sched = getattr(session, 'stream_scheduling', None) or STREAM_SCHEDULING
     table = getattr(session, 'band_table', None)
     if table is None:
         return _band_of(priority, sched)
-    return table(128 if subscriber_priority is None else subscriber_priority,
-                 sched)[priority]
+    sub = 128 if subscriber_priority is None else subscriber_priority
+    if fetch:
+        return table(sub, sched, fetch=True)[priority]
+    return table(sub, sched)[priority]
+
+
+def _reband_fetch(session, request_id, band) -> None:
+    """Move a served FETCH's data stream to the band it maps to now."""
+    sid = (getattr(session, '_served_fetch_streams', None)
+           or {}).get(request_id)
+    if sid is not None:
+        session.set_stream_priority(sid, band())
 
 
 def _no_tx(_stream_id) -> int:
@@ -7303,6 +7315,8 @@ async def _fetch_one(pub, ns, name, msg, timeout):
             await pub.await_fetch_done(req.request_id, timeout=timeout)
     except asyncio.CancelledError:
         _fetch_sinks.pop(key, None)
+        if _session_live(pub):
+            pub.cancel_fetch(req.request_id)
         raise
     except (MOQTRequestError, asyncio.TimeoutError) as e:
         logger.info(f"relay: upstream FETCH declined on {ns}: {e}")
@@ -7353,6 +7367,34 @@ def _fetch_range(msg, largest):
 
 
 async def _on_fetch(session, msg):
+    """FETCH (§10.12), until the subscriber cancels it (FETCH_CANCEL, its
+    request stream terminated, or STOP_SENDING on its data stream): the
+    upstream FETCH or the data stream write it waits on is then
+    cancelled."""
+    task = asyncio.current_task()
+    handlers = getattr(session, "_request_cancel_handlers", None)
+    if task is None or handlers is None:
+        await _serve_fetch_request(session, msg)
+        return
+    rid = msg.request_id
+    gone = []
+
+    def _cancelled(_rid):
+        gone.append(_rid)
+        task.cancel()
+    session.register_request_cancel_handler(rid, _cancelled)
+    try:
+        await _serve_fetch_request(session, msg)
+    except asyncio.CancelledError:
+        if not gone or task.uncancel():
+            raise
+        logger.debug(f"relay: FETCH {rid} cancelled by the subscriber")
+    finally:
+        if handlers.get(rid) is _cancelled:
+            del handlers[rid]
+
+
+async def _serve_fetch_request(session, msg):
     """FETCH (§10.12) served from the track's recent-object cache, or
     from the publisher when the range predates it. A joining FETCH is
     resolved against its subscription and served the same way."""
@@ -7519,18 +7561,20 @@ async def _on_fetch(session, msg):
         objs = sorted(objs, key=lambda o: (-o[0], o[2]))
     prio = getattr(msg, 'subscriber_priority', None)
     holder = ('fetch', msg.request_id)
+    band = partial(_stream_band, session, objs[0][5] if objs else None,
+                   prio, fetch=True)
     hold = getattr(session, 'hold_subscriber_priority', None)
     if hold is not None:
-        hold(holder, 128 if prio is None else prio)
+        hold(holder, 128 if prio is None else prio,
+             partial(_reband_fetch, session, msg.request_id, band),
+             fetch=True)
     try:
         await session.serve_fetch(
             msg.request_id, _counted_fetch(objs, track, source, up_keys),
-            group_order=int(order),
-            stream_priority=_stream_band(
-                session, objs[0][5] if objs else None, prio))
+            group_order=int(order), stream_priority=band())
     finally:
         if hold is not None:
-            hold(holder, None)
+            hold(holder, None, fetch=True)
     n_up = sum((o[0], o[2]) in up_keys for o in objs) if up_keys else 0
     size = sum(len(o[3] or b"") for o in objs)
     logger.info(f"relay: FETCH ns={ns} track={track_name} served "
