@@ -1,7 +1,9 @@
 """aiomoqt-relay as a moq-fabric node: fabric tracks to the relay's MoQT
 subscribers at d18, d20 and d22 over raw QUIC and WebTransport, two
 tracks on one session; local publishers (PUBLISH and namespace-only) to a
-fabric subscriber; the fabric subscribe withdrawn at --pause-after and
+fabric subscriber; a fabric track in one encoding to a subscriber on
+another draft, a local publisher's draft announced and framed, a
+namespace and its empty-named track both announced; the fabric subscribe withdrawn at --pause-after and
 re-advertised; a fabric withdraw ending the track downstream; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
@@ -67,7 +69,8 @@ def _relay_knobs(monkeypatch):
 async def _relay(port, use_quic=True, draft=18, *, fabric_port=0,
                  peers=()):
     """An in-process relay with its fabric node; yields (fabric,
-    connect), connect() opening a MoQT session to the relay."""
+    connect), connect(draft) opening a MoQT session to the relay, by
+    default on the relay's drafts."""
     _reset()
     server = relay._build_server("localhost", port, CERT, KEY,
                                  use_quic=use_quic, draft=draft)
@@ -77,10 +80,10 @@ async def _relay(port, use_quic=True, draft=18, *, fabric_port=0,
             peers=peers, port=fabric_port, bind="127.0.0.1", cert=CERT,
             key=KEY, redial_interval=0.2)
         async with contextlib.AsyncExitStack() as stack:
-            async def connect():
+            async def connect(client_draft=None):
                 client = MOQTClient("localhost", port, path="/",
                                     use_quic=use_quic, verify_tls=False,
-                                    supported_drafts=draft)
+                                    supported_drafts=client_draft or draft)
                 s = await stack.enter_async_context(client.connect())
                 await s.client_session_init()
                 return s
@@ -214,7 +217,7 @@ async def test_moq_fabric_tracks_reach_moqt_subscribers(draft, use_quic):
             for n in NAMES:
                 _complete(viewer.got[n])
                 track = relay._tracks[(NS_T, n.encode())]
-                assert relay._fabric_fed(track) and track._multi
+                assert relay._fabric_fed(track) and track.merge.multi
             assert relay._fabric_fed(relay._tracks[(NS_T, b"video")])
 
 
@@ -263,6 +266,107 @@ async def test_local_publishers_reach_a_fabric_subscriber(flow, draft,
             for n in NAMES:
                 rx.unpull(NS, n)
             await _until(lambda: not fabric.egress)
+
+
+# -- encodings across drafts ---------------------------------------------
+
+_CROSS = [(16, 22), (22, 16), (23, 18)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding,draft", _CROSS)
+async def test_a_fabric_track_reaches_a_subscriber_on_another_draft(
+        encoding, draft):
+    case = 62 + _CROSS.index((encoding, draft))
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, True, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n, encoding=encoding)
+                      for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            assert {a.encoding for a in fabric.announced.values()} == {
+                encoding}
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            g0 = feeder.groups
+            await _until(lambda: feeder.groups >= g0 + 6)
+            await feeder.stop()
+            await asyncio.sleep(0.2)
+            for n in NAMES:
+                _complete(viewer.got[n])
+            assert not any(s.bad_data for s in fabric.node.sessions.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow", ["publish", "announce"])
+@pytest.mark.parametrize("draft", [16, 22])
+async def test_a_local_publisher_announces_its_draft_into_the_fabric(
+        flow, draft):
+    case = 66 + 2 * [16, 22].index(draft) + (flow == "announce")
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    other = 22 if draft == 16 else 16
+    async with _relay(port, True, [draft, other], fabric_port=fport) as (
+            fabric, connect):
+        pub = await connect(draft)
+        for n in NAMES:
+            t = PublishedTrack(pub, namespace=NS, trackname=n,
+                               object_size=300, group_size=5, rate=200)
+            if flow == "publish":
+                await t.publish(announce_namespace=False, publish_track=True)
+            else:
+                t.attach()
+        if flow == "publish":
+            await until_published(NS, NAMES)
+        else:
+            await pub.publish_namespace(namespace=NS, wait_response=True)
+        rx = _pub_node(fport)
+        async with rx:
+            await _until(lambda: any(
+                (a.is_namespace if flow == "announce" else a.name == b"video")
+                for a in rx.remote_announces()))
+            assert {a.encoding for a in rx.remote_announces()} == {draft}
+            sinks = {n: _Sink() for n in NAMES}
+            for n in NAMES:
+                rx.pull(NS, n, sinks[n])
+            await _until(lambda: all(len(s.got) > 20 for s in sinks.values()))
+            for n in NAMES:
+                _no_dups(sinks[n].got)
+                e = fabric.egress[(NS_T, n.encode())]
+                assert e.ftrack.encoding == draft
+                assert all(int(h._profile.draft) == draft
+                           for h in e.hops.values())
+                assert rx.inner_encoding(e.ftrack.fullname_hash) == draft
+            assert not any(s.bad_data for s in rx.sessions.values())
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_and_its_empty_named_track_are_both_announced():
+    port, fport = _PORT + 70, _FABRIC_PORT + 70
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = await connect()
+        t = PublishedTrack(pub, namespace=NS, trackname="",
+                           object_size=300, group_size=5, rate=200)
+        await t.publish(announce_namespace=False, publish_track=True)
+        await until_published(NS, [""])
+        await pub.publish_namespace(namespace=NS, wait_response=True)
+        rx = _pub_node(fport)
+        async with rx:
+            await _until(lambda: len(rx.remote_announces()) == 2)
+            anns = rx.remote_announces()
+            assert sorted(a.is_namespace for a in anns) == [False, True]
+            assert len({a.fullname_hash for a in anns}) == 1
+            assert sorted(r["kind"] for r in fabric.report()["announces"]
+                          ) == ["namespace", "track"]
+            pub.publish_namespace_done(namespace=NS)
+            await _until(lambda: len(rx.remote_announces()) == 1)
+            assert not rx.remote_announces()[0].is_namespace
 
 
 # -- last viewer withdraws at --pause-after, then resumes ---------------
@@ -437,102 +541,111 @@ async def test_control_get_fabric_and_post_peer(short_dir):
     sock = os.path.join(short_dir, "relay.sock")
     server = await asyncio.start_unix_server(relay._on_control, path=sock)
     port, fport, bport = _PORT + 48, _FABRIC_PORT + 48, _FABRIC_PORT + 49
+    pport = _FABRIC_PORT + 47
     try:
         status, body = await _http(sock, "GET", "/moq-fabric")
         assert status == 404
         b = FabricNode(label="b", bind="127.0.0.1", port=bport, cert=CERT,
                        key=KEY)
-        async with _relay(port, fabric_port=fport) as (fabric, connect):
-            pub = _pub_node(fport)
-            async with pub, b:
-                await _until(lambda: pub.connected()
-                             and fabric.node.connected())
-                tracks = {"video": pub.publish(NS, "video")}
-                await _until(lambda: fabric.covers(NS_T, b"video"))
-                feeder = _Feeder(tracks)
-                viewer = _Viewer(await connect(), names=("video",))
-                await viewer.subscribe("video")
-                await _until(lambda: len(viewer.got["video"]) > 10)
+        # The relay dials pub: a peer added on a host it accepted a
+        # session from would wait for that session to close.
+        pub = FabricNode(label="pub", bind="127.0.0.1", port=pport,
+                         cert=CERT, key=KEY)
+        async with pub, b, _relay(port, fabric_port=fport,
+                                  peers=[("127.0.0.1", pport)]) as (
+                fabric, connect):
+            await _until(lambda: pub.connected()
+                         and fabric.node.connected())
+            tracks = {"video": pub.publish(NS, "video")}
+            await _until(lambda: fabric.covers(NS_T, b"video"))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect(), names=("video",))
+            await viewer.subscribe("video")
+            await _until(lambda: len(viewer.got["video"]) > 10)
 
-                status, rep = await _http(sock, "GET", "/moq-fabric")
-                assert status == 200
-                assert rep["node_id"] == relay.node_id_format(
-                    fabric.node.node_id)
-                assert rep["label"] == relay.FABRIC_LABEL
-                assert rep["metric"] == relay.DEFAULT_NODE_METRIC
-                assert rep["listen"] == f"127.0.0.1:{fport}"
-                (row,) = rep["peers"]
-                assert row["origin"] == "accepted"
-                assert row["status"] == "connected" and row["identified"]
-                assert row["contact"] == "pub"
-                assert row["remote_node_id"] == relay.node_id_format(
-                    pub.node_id)
-                assert row["rx_streams"] > 0 and row["rx_bytes"] > 0
-                assert row["subscribe_tracks"] == 0
-                assert {"srtt_us", "metric", "node_metric",
-                        "connect_time_us", "publishes", "active_streams",
-                        "tx_streams", "tx_bytes", "tx_datagrams",
-                        "rx_datagrams", "host", "port"} <= set(row)
-                assert [n["contact"] for n in rep["nodes"]] == ["pub"]
-                assert rep["announces"] == [{
-                    "namespace": NS, "name": "video",
-                    "source": relay.node_id_format(pub.node_id),
-                    "kind": "track"}]
-                (sub,) = rep["subscribes"]
-                assert sub["source"] == rep["node_id"]
-                assert sub["fullname_hash"].startswith("0x")
-                (tr,) = rep["transit"]
-                assert tr["local"] and tr["egress"] == []
-                assert tr["fullname_hash"] == sub["fullname_hash"]
-                assert tr["streams"] > 0 and tr["bytes"] > 0
-                assert rep["tracks"] == [{
-                    "namespace": NS, "name": "video", "local_viewers": 1,
-                    "fabric": "subscribed"}]
+            status, rep = await _http(sock, "GET", "/moq-fabric")
+            assert status == 200
+            assert rep["node_id"] == relay.node_id_format(
+                fabric.node.node_id)
+            assert rep["label"] == relay.FABRIC_LABEL
+            assert rep["metric"] == relay.DEFAULT_NODE_METRIC
+            assert rep["listen"] == f"127.0.0.1:{fport}"
+            (row,) = rep["peers"]
+            assert row["origin"] == "dialed"
+            assert row["status"] == "connected" and row["identified"]
+            assert row["contact"] == "pub"
+            assert row["remote_node_id"] == relay.node_id_format(
+                pub.node_id)
+            assert row["rx_streams"] > 0 and row["rx_bytes"] > 0
+            assert row["subscribe_tracks"] == 0
+            assert {"srtt_us", "metric", "node_metric",
+                    "connect_time_us", "publishes", "active_streams",
+                    "tx_streams", "tx_bytes", "tx_datagrams",
+                    "rx_datagrams", "host", "port"} <= set(row)
+            assert [n["contact"] for n in rep["nodes"]] == ["pub"]
+            assert rep["announces"] == [{
+                "namespace": NS, "name": "video",
+                "source": relay.node_id_format(pub.node_id),
+                "kind": "track", "encoding": 18, "state": "live",
+                "grace_s": None, "learned_on": [row["session"]]}]
+            (sub,) = rep["subscribes"]
+            assert sub["source"] == rep["node_id"]
+            assert sub["fullname_hash"].startswith("0x")
+            (tr,) = rep["transit"]
+            assert tr["local"] and tr["egress"] == []
+            assert tr["fullname_hash"] == sub["fullname_hash"]
+            assert tr["streams"] > 0 and tr["bytes"] > 0
+            (track,) = rep["tracks"]
+            assert {k: track[k] for k in ("namespace", "name",
+                                          "local_viewers", "fabric",
+                                          "feed_session")} == {
+                "namespace": NS, "name": "video", "local_viewers": 1,
+                "fabric": "subscribed", "feed_session": row["session"]}
 
-                q = f"host=127.0.0.1&port={bport}"
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=add&"
-                                    + q + "&metric=170"))[0] == 200
-                await _until(lambda: len(b.connected()) == 1)
+            q = f"host=127.0.0.1&port={bport}"
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=add&"
+                                + q + "&metric=170"))[0] == 200
+            await _until(lambda: len(b.connected()) == 1)
 
-                def dialed():
-                    return [r for r in fabric.report()["peers"]
-                            if r["origin"] == "dialed"]
-                await _until(lambda: dialed()
-                             and dialed()[0]["status"] == "connected")
-                # The metric advertised on the session: at least the node's.
-                await _until(lambda: dialed()[0]["metric"] == 170)
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=metric&"
-                                    + q + "&metric=250"))[0] == 200
-                assert dialed()[0]["metric"] == 250
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
-                                    + q))[0] == 200
-                await _until(lambda: not b.connected() and not dialed())
-                # Another port of a host with a session falls back to it.
-                nobody = f"host=192.0.2.1&port={bport}"
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
-                                    + nobody))[0] == 404
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=metric&"
-                                    + nobody + "&metric=1"))[0] == 404
-                # Two peers on one host, neither at this port: 409, naming
-                # both (pub's accepted session and the dialed b).
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=add&"
-                                    + q))[0] == 200
-                await _until(lambda: len(b.connected()) == 1)
-                status, rep = await _http(
-                    sock, "POST", "/moq-fabric/peer?op=metric&host=127.0.0.1"
-                    "&port=1&metric=5")
-                assert status == 409
-                assert f"127.0.0.1:{bport}" in rep["error"]
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
-                                    "host=127.0.0.1&port=1"))[0] == 409
-                assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
-                                    + q))[0] == 200
-                for bad in ("op=reboot&" + q, "op=add&host=x",
-                            "op=metric&" + q, "op=add&host=x&port=0"):
-                    assert (await _http(sock, "POST",
-                                        "/moq-fabric/peer?" + bad))[0] == 400
-                await feeder.stop()
-                _complete(viewer.got["video"])
+            def dialed():
+                return [r for r in fabric.report()["peers"]
+                        if r["port"] == bport]
+            await _until(lambda: dialed()
+                         and dialed()[0]["status"] == "connected")
+            # The metric advertised on the session: at least the node's.
+            await _until(lambda: dialed()[0]["metric"] == 170)
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=metric&"
+                                + q + "&metric=250"))[0] == 200
+            assert dialed()[0]["metric"] == 250
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
+                                + q))[0] == 200
+            await _until(lambda: not b.connected() and not dialed())
+            # Another port of a host with a session falls back to it.
+            nobody = f"host=192.0.2.1&port={bport}"
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
+                                + nobody))[0] == 404
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=metric&"
+                                + nobody + "&metric=1"))[0] == 404
+            # Two peers on one host, neither at this port: 409, naming
+            # both (pub and b, each dialed).
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=add&"
+                                + q))[0] == 200
+            await _until(lambda: len(b.connected()) == 1)
+            status, rep = await _http(
+                sock, "POST", "/moq-fabric/peer?op=metric&host=127.0.0.1"
+                "&port=1&metric=5")
+            assert status == 409
+            assert f"127.0.0.1:{bport}" in rep["error"]
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
+                                "host=127.0.0.1&port=1"))[0] == 409
+            assert (await _http(sock, "POST", "/moq-fabric/peer?op=remove&"
+                                + q))[0] == 200
+            for bad in ("op=reboot&" + q, "op=add&host=x",
+                        "op=metric&" + q, "op=add&host=x&port=0"):
+                assert (await _http(sock, "POST",
+                                    "/moq-fabric/peer?" + bad))[0] == 400
+            await feeder.stop()
+            _complete(viewer.got["video"])
     finally:
         server.close()
 

@@ -47,7 +47,7 @@ async def test_d18_setup_without_wt_protocol_names_the_offer(caplog):
         assert "unknown data stream type" not in reason
         # The server's stream error line names the peer.
         logged = [r.getMessage() for r in caplog.records
-                  if r.levelno == logging.ERROR
+                  if r.levelno == logging.WARNING
                   and r.getMessage().startswith("MOQT stream(")
                   and "no WT-Protocol" in r.getMessage()]
         assert len(logged) == 1, logged

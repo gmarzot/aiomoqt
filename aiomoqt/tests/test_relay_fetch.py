@@ -23,10 +23,10 @@ from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.messages.subscribe import Subscribe
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack
-from aiomoqt.types import (FilterType, GroupOrder, MOQTMessageType,
-                           MOQTRequestError, ParamType, RequestErrorCode,
-                           StreamResetCode)
+from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.types import (STREAM_BAND_DATA_FLOOR, FilterType, GroupOrder,
+                           MOQTMessageType, MOQTRequestError, ParamType,
+                           RequestErrorCode, StreamResetCode)
 from aiomoqt.utils.buffer import Buffer
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -480,7 +480,7 @@ _GROUP = 3
 class _FetchOnly(PublishedTrack):
     """History and a Largest Location, nothing sent on a subscription."""
 
-    async def _start_generating(self, session, trigger):
+    async def _start_generating(self, session, trigger, sub=None):
         return None
 
 
@@ -1146,3 +1146,371 @@ async def test_a_fetch_through_the_relay_keeps_the_publishers_end(use_quic):
     finally:
         handle.close()
         relay._tracks.clear()
+
+
+# -- a served FETCH parked on its stream budget, then cancelled ------------
+
+_PARK_PORT = 28200
+_PARK_NS = "relay/parked"
+# The relay's per-stream budget, and cached objects well past it.
+_PARK_BUDGET = 64 << 10
+_PARK_OBJECTS = 30
+_PARK_SIZE = 40_000
+
+
+class _Big(PublishedTrack):
+    """_PARK_OBJECTS objects of _PARK_SIZE bytes in group 0, written once."""
+
+    written = False
+
+    async def generate(self, session, track_alias):
+        if self.written:
+            return
+        self.written = True
+        sid = await session.open_uni_stream()
+        hdr = SubgroupHeader(track_alias=track_alias, group_id=0,
+                             subgroup_id=0, publisher_priority=128,
+                             extensions_present=True, prof=session._profile)
+        session.stream_write(sid, hdr.serialize().data)
+        for oid in range(_PARK_OBJECTS):
+            await session.stream_write_drain(sid, hdr.next_object(
+                payload=bytes([oid]) * _PARK_SIZE, extensions=None,
+                object_id=oid).data)
+        session.stream_fin(sid)
+
+
+_PARK_SIGNALS = ("cancel", "stop-sending")
+
+
+@requires_certs
+@pytest.mark.parametrize("draft", [16, 22])
+@pytest.mark.parametrize("signal", _PARK_SIGNALS)
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_fetch_parked_on_its_budget_returns_once_cancelled(
+        draft, signal, use_quic, monkeypatch, caplog):
+    # The relay's FETCH stream waits on its per-stream budget; cancelled
+    # (FETCH_CANCEL, its request stream reset, or STOP_SENDING on its
+    # data stream), the serving handler returns and the session carries
+    # on.
+    served, finished, received = [], [], []
+    real_on_fetch = relay._on_fetch
+
+    async def _on_fetch(session, msg):
+        # Once the subscriber has an object, the FETCH stream reads as
+        # over its budget until the session forgets it, as if the
+        # subscriber never read again.
+        quic, rid = session._quic, msg.request_id
+        real = quic.tx_data_ring_used
+
+        def used(sid):
+            n = real(sid)
+            if (received
+                    and sid == (session._served_fetch_streams or {}).get(rid)):
+                return max(n, _PARK_BUDGET + 1)
+            return n
+        if not served:
+            monkeypatch.setattr(quic, "tx_data_ring_used", used)
+        served.append((session, rid))
+        try:
+            await real_on_fetch(session, msg)
+        finally:
+            finished.append(rid)
+
+    monkeypatch.setattr(relay, "_on_fetch", _on_fetch)
+    port = (_PARK_PORT + 6 * (draft == 22) + 2 * _PARK_SIGNALS.index(signal)
+            + (not use_quic))
+    relay._tracks.clear()
+    relay._announced.clear()
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=use_quic, draft=draft,
+                                 tx_max_inflight_bytes=_PARK_BUDGET)
+    handle = await server.serve()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            async def connect(**kw):
+                client = MOQTClient("localhost", port, path="/",
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=draft, **kw)
+                s = await stack.enter_async_context(client.connect())
+                await s.client_session_init()
+                return s
+
+            pub = await connect()
+            track = _Big(pub, namespace=_PARK_NS, trackname="big")
+            await track.publish(publish_track=True, forward=1)
+            key = (relay._ns_tuple(_PARK_NS), b"big")
+            want = (0, _PARK_OBJECTS - 1)
+            for _ in range(250):
+                t = relay._tracks.get(key)
+                if t is not None and t.largest == want:
+                    break
+                await asyncio.sleep(0.02)
+            assert relay._tracks[key].largest == want
+            rx = await connect()
+            req = rx.fetch(_PARK_NS, "big", start_group=0, start_object=0,
+                           end_group=0, end_object=_PARK_OBJECTS,
+                           on_object=lambda o, *_: received.append(
+                               o.object_id))
+
+            def parked():
+                if not served:
+                    return False
+                down, rid = served[0]
+                sid = (down._served_fetch_streams or {}).get(rid)
+                return (sid is not None and down._quic.tx_data_ring_used(sid)
+                        > _PARK_BUDGET)
+            for _ in range(250):
+                if parked():
+                    break
+                await asyncio.sleep(0.02)
+            assert parked()
+            down, rid = served[0]
+            assert rid == req.request_id and not finished
+            assert 0 < len(received) < _PARK_OBJECTS
+            if signal == "cancel":
+                assert rx.cancel_fetch(req.request_id)
+            else:
+                rx.stream_stop_sending(down._served_fetch_streams[rid],
+                                       StreamResetCode.CANCELLED)
+            for _ in range(250):
+                if finished:
+                    break
+                await asyncio.sleep(0.02)
+            assert finished == [rid]
+            got = []
+            ok = await asyncio.wait_for(rx.fetch(
+                _PARK_NS, "big", start_group=0, start_object=0, end_group=0,
+                end_object=3, wait_response=True,
+                on_object=lambda o, _n, _ts, _r: got.append(o.object_id)), 10)
+            assert await rx.await_fetch_done(ok.request_id, timeout=10)
+            assert got == [0, 1, 2]
+            assert rx._close_err is None and down._close_err is None
+    finally:
+        handle.close()
+        relay._tracks.clear()
+        relay._announced.clear()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# -- a FETCH served from upstream, cancelled while upstream holds it -------
+
+_HELD_PORT = 28230
+_HELD_CASES = [(16, "cancel"), (22, "cancel"), (22, "reset")]
+
+
+@requires_certs
+@pytest.mark.parametrize("draft,signal", _HELD_CASES,
+                         ids=[f"{s}-{d}" for d, s in _HELD_CASES])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_cancelled_fetch_cancels_its_upstream_fetch(
+        draft, signal, use_quic, monkeypatch, caplog):
+    # Two FETCHes the relay forwards to a publisher that never answers;
+    # the subscriber cancels one (FETCH_CANCEL at d16, its request stream
+    # terminated from d18): the relay's upstream FETCH for it is cancelled
+    # and the other's only once that one is cancelled too.
+    asked, cancelled, finished = [], [], []
+    real_on_fetch = relay._on_fetch
+
+    async def _on_fetch(session, msg):
+        try:
+            await real_on_fetch(session, msg)
+        finally:
+            finished.append(msg.request_id)
+
+    async def _held(session, msg):
+        asked.append((msg.track_name, msg.request_id))
+        session.register_request_cancel_handler(
+            msg.request_id, lambda rid: cancelled.append(rid))
+
+    monkeypatch.setattr(relay, "_on_fetch", _on_fetch)
+    port = _HELD_PORT + 2 * _HELD_CASES.index((draft, signal)) + (
+        not use_quic)
+    relay._tracks.clear()
+    relay._announced.clear()
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=use_quic, draft=draft)
+    handle = await server.serve()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            sessions = []
+            for _ in range(2):
+                client = MOQTClient("localhost", port, path="/",
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=draft)
+                s = await stack.enter_async_context(client.connect())
+                await s.client_session_init()
+                sessions.append(s)
+            pub, rx = sessions
+            pub.register_handler(MOQTMessageType.FETCH, _held)
+            await pub.publish_namespace(namespace=_NS, wait_response=True)
+            reqs = [rx.fetch(_NS, name, start_group=0, start_object=0,
+                             end_group=0, end_object=1)
+                    for name in ("cat-a", "cat-b")]
+            for _ in range(250):
+                if len(asked) == len(reqs):
+                    break
+                await asyncio.sleep(0.02)
+            assert sorted(n for n, _ in asked) == [b"cat-a", b"cat-b"]
+            up = dict(asked)
+            if signal == "cancel":
+                assert rx.cancel_fetch(reqs[0].request_id)
+            else:
+                sid = rx._bidi_streams[reqs[0].request_id]
+                rx.stream_reset(sid, StreamResetCode.CANCELLED)
+                rx.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+            for _ in range(250):
+                if cancelled and finished:
+                    break
+                await asyncio.sleep(0.02)
+            assert cancelled == [up[b"cat-a"]]
+            assert finished == [reqs[0].request_id]
+            await asyncio.sleep(0.2)
+            assert cancelled == [up[b"cat-a"]]
+            assert len(relay._fetch_sinks) == 1
+            assert rx.cancel_fetch(reqs[1].request_id)
+            for _ in range(250):
+                if len(cancelled) == 2 and len(finished) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert cancelled == [up[b"cat-a"], up[b"cat-b"]]
+            assert not relay._fetch_sinks
+            assert pub._close_err is None and rx._close_err is None
+    finally:
+        handle.close()
+        relay._tracks.clear()
+        relay._announced.clear()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# -- FETCH streams below a session's live streams --------------------------
+
+_BAND_PORT = 28250
+_BAND_NS = "relay/banded"
+_BAND_TRACKS = ("video", "audio")
+
+
+class _Live(PublishedTrack):
+    """A subgroup of 4 objects every 50 ms while forwarding."""
+
+    async def generate(self, session, track_alias):
+        sub = self._sub_for(session)
+        group = 0
+        while not sub.done and relay._session_live(session):
+            await asyncio.sleep(0.05)
+            group += 1
+            if not sub.forward:
+                continue
+            try:
+                sid = await session.open_uni_stream()
+                hdr = SubgroupHeader(track_alias=track_alias, group_id=group,
+                                     subgroup_id=0, publisher_priority=128,
+                                     extensions_present=True,
+                                     prof=session._profile)
+                session.stream_write(sid, hdr.serialize().data)
+                for oid in range(4):
+                    await session.stream_write_drain(
+                        sid, hdr.next_object(payload=b"x" * 200,
+                                             extensions=None,
+                                             object_id=oid).data,
+                        end_stream=oid == 3)
+            except Exception:
+                return
+
+
+@requires_certs
+@pytest.mark.parametrize("draft", [18, 22])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_served_fetch_is_banded_below_the_live_tracks(
+        draft, use_quic, monkeypatch):
+    # A subscriber of two live tracks FETCHes cached objects of one: every
+    # band the relay gives its FETCH stream is less urgent than every band
+    # it gives the live streams on that session while the FETCH runs.
+    seen, window, fetch_sids = [], [], set()
+    orig_open = _MOQTSessionMixin.open_uni_stream
+    orig_nowait = _MOQTSessionMixin.open_uni_stream_nowait
+    orig_set = _MOQTSessionMixin.set_stream_priority
+
+    async def spy_open(self, *args, priority=None, **kw):
+        sid = await orig_open(self, *args, priority=priority, **kw)
+        seen.append((self, sid, priority))
+        return sid
+
+    def spy_nowait(self, *args, priority=None, **kw):
+        seen.append((self, None, priority))
+        return orig_nowait(self, *args, priority=priority, **kw)
+
+    def spy_set(self, stream_id, priority):
+        seen.append((self, stream_id, priority))
+        return orig_set(self, stream_id, priority)
+    monkeypatch.setattr(_MOQTSessionMixin, "open_uni_stream", spy_open)
+    monkeypatch.setattr(_MOQTSessionMixin, "open_uni_stream_nowait",
+                        spy_nowait)
+    monkeypatch.setattr(_MOQTSessionMixin, "set_stream_priority", spy_set)
+    real_on_fetch = relay._on_fetch
+
+    async def _on_fetch(session, msg):
+        write = session.stream_write_drain
+
+        async def paced(sid, data, end_stream=False, **kw):
+            if sid in (session._served_fetch_streams or {}).values():
+                fetch_sids.add(sid)
+                await asyncio.sleep(0.05)
+            return await write(sid, data, end_stream=end_stream, **kw)
+        session.stream_write_drain = paced
+        window.append((session, len(seen)))
+        await real_on_fetch(session, msg)
+        window.append((session, len(seen)))
+
+    monkeypatch.setattr(relay, "_on_fetch", _on_fetch)
+    port = _BAND_PORT + 2 * (draft == 22) + (not use_quic)
+    relay._tracks.clear()
+    relay._announced.clear()
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=use_quic, draft=draft)
+    handle = await server.serve()
+    got = {n: set() for n in _BAND_TRACKS}
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            sessions = []
+            for _ in range(2):
+                client = MOQTClient("localhost", port, path="/",
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=draft)
+                s = await stack.enter_async_context(client.connect())
+                await s.client_session_init()
+                sessions.append(s)
+            pub, rx = sessions
+            for name in _BAND_TRACKS:
+                await _Live(pub, namespace=_BAND_NS, trackname=name).publish(
+                    publish_track=True, forward=1)
+            await until_published(_BAND_NS, _BAND_TRACKS)
+            for name in _BAND_TRACKS:
+                await SubscribedTrack(
+                    rx, _BAND_NS, name,
+                    on_object=lambda m, _s, _t, g, _sg, n=name:
+                        got[n].add(g)).subscribe(timeout=8.0)
+            for _ in range(250):
+                if all(len(g) >= 4 for g in got.values()):
+                    break
+                await asyncio.sleep(0.02)
+            assert all(len(g) >= 4 for g in got.values()), got
+            first = sorted(got["video"])[1]
+            fetched = []
+            ok = await asyncio.wait_for(rx.fetch(
+                _BAND_NS, "video", start_group=first, start_object=0,
+                end_group=first, end_object=4, wait_response=True,
+                on_object=lambda o, *_: fetched.append(o.object_id)), 10)
+            assert await rx.await_fetch_done(ok.request_id, timeout=10)
+            assert fetched == [0, 1, 2, 3]
+    finally:
+        handle.close()
+        relay._tracks.clear()
+        relay._announced.clear()
+    (down, start), (_, end) = window
+    mine = [(sid, band) for s, sid, band in seen[start:end]
+            if s is down and band is not None
+            and band >= STREAM_BAND_DATA_FLOOR]
+    fetch_bands = [b for sid, b in mine if sid in fetch_sids]
+    live_bands = [b for sid, b in mine if sid not in fetch_sids]
+    assert fetch_bands and live_bands, (fetch_bands, live_bands)
+    assert max(live_bands) < min(fetch_bands), (live_bands, fetch_bands)

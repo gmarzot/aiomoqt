@@ -34,16 +34,15 @@ from .sources import avcc_param_sets, hvcc_param_sets, lp_to_annexb
 
 logger = get_logger(__name__)
 
-# MOQ Properties registered by loc-04 §6.1.
+# MOQ Properties registered by loc-05 §6.1.
 LOC_PROP_TIMESCALE = 0x08            # vi64: timestamp units per second
 LOC_PROP_VIDEO_FRAME_MARKING = 0x09  # bytes: RFC 9626 flags
 LOC_PROP_AUDIO_LEVEL = 0x0C          # vi64: RFC 6464 level + voice activity
 LOC_PROP_VIDEO_CONFIG = 0x0D         # bytes: extradata (avcC/hvcC/av1C…)
 LOC_PROP_AUDIO_CONFIG = 0x0F         # bytes: codec config (AAC ASC…)
 LOC_PROP_TIMESTAMP = 0x10            # vi64: µs since epoch unless TIMESCALE
-
-# Codec string (UTF-8): proposed LOC property, not in loc-04. Catalog-less
-# receivers need it to configure a decoder.
+# Codec string (UTF-8, WebCodecs registry), Track and Object scope
+# (loc-05 §2.3.1.3): what a catalog-less receiver configures a decoder by.
 LOC_PROP_CODECSTRING = 0x11
 
 # RFC 9626 short-form frame marking: Start, End, Independent.
@@ -81,7 +80,9 @@ class LocFrame:
     (µs since Unix epoch when the track carries no TIMESCALE).
     `group_id` numbers the group a key frame opens (None: next).
     `capture_us` is its wall-clock capture time for `frindell` timing.
-    `end_of_group` makes it its group's last frame."""
+    `end_of_group` makes it its group's last frame. A subscriber that
+    records them sets `rx_ns`, the object's network arrival (wall-clock
+    ns), and `src`, "live" or "fetch"."""
     payload: bytes
     key_frame: bool = False
     timestamp: Optional[int] = None
@@ -89,6 +90,8 @@ class LocFrame:
     group_id: Optional[int] = None
     capture_us: Optional[int] = None
     end_of_group: bool = False
+    rx_ns: Optional[int] = None
+    src: Optional[str] = None
 
 
 class LocTrackPublisher(PublishedTrack):
@@ -120,6 +123,10 @@ class LocTrackPublisher(PublishedTrack):
     `fetch_history_bytes` of recent objects are kept to answer FETCH; 0
     refuses FETCH.
     """
+
+    # Object properties depend on the peer's session (the timestamp ids of
+    # its draft), so they are built per peer and per FETCH.
+    _session_properties = True
 
     def __init__(self, session, namespace: str, trackname: str, *,
                  config: Optional[bytes] = None,
@@ -264,6 +271,15 @@ class LocTrackPublisher(PublishedTrack):
                 exts[self._config_id] = self.config
         return exts
 
+    def _properties(self, frame: LocFrame, group_start: bool):
+        """An object's properties for its write and the FETCH history: a
+        callable taking the session, else the properties themselves (None
+        for none), which the history holds without the frame."""
+        if self._session_properties:
+            return functools.partial(self._object_extensions, frame,
+                                     group_start)
+        return self._object_extensions(frame, group_start) or None
+
     @staticmethod
     def _next_group(frame: LocFrame, group_id: int) -> int:
         """The group a key frame opens: its `group_id` when above the
@@ -324,9 +340,7 @@ class LocTrackPublisher(PublishedTrack):
                         self.frames_dropped += 1
                         continue
                     self._on_produced(group_id, obj_id, payload,
-                                      functools.partial(
-                                          self._object_extensions, frame,
-                                          obj_id == 0))
+                                      self._properties(frame, obj_id == 0))
                 else:
                     self._note_largest(group_id, obj_id)
                     self.frames_dropped += 1
@@ -351,8 +365,7 @@ class LocTrackPublisher(PublishedTrack):
                 continue
             await out.write(
                 group_id, obj_id, payload,
-                extensions=functools.partial(
-                    self._object_extensions, frame, group_start),
+                extensions=self._properties(frame, group_start),
                 group_start=group_start, end_of_group=frame.end_of_group)
             self._note_largest(group_id, obj_id)
             obj_id += 1
@@ -387,6 +400,8 @@ class LocTrackSubscriber(SubscribedTrack):
         self.on_arrival = on_arrival
         self.config: Optional[bytes] = None
         self.timescale: Optional[int] = None
+        # The catalog's timescale, for objects that carry no TIMESCALE.
+        self.catalog_timescale: Optional[int] = None
         self.codec_string: Optional[str] = None
         self.frames_received = 0
         self.objects_rejected = 0
@@ -408,6 +423,21 @@ class LocTrackSubscriber(SubscribedTrack):
         """Frame payload of a received object; None rejects it (no
         on_frame)."""
         return bytes(msg.payload)
+
+    def media_s(self, msg) -> Optional[float]:
+        """A received object's media time in seconds, for its receiver
+        deadline: its TIMESTAMP in the units of its TIMESCALE, the
+        track's or the catalog's, else wall-clock µs (loc-04). None
+        without one."""
+        exts = getattr(msg, 'extensions', None)
+        if not exts:
+            return None
+        ts = next((exts[p] for p in _TIMESTAMP_IDS if p in exts), None)
+        if not isinstance(ts, int):
+            return None
+        scale = (exts.get(LOC_PROP_TIMESCALE) or self.timescale
+                 or self.catalog_timescale or 1_000_000)
+        return ts / scale
 
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
         gid = getattr(msg, 'group_id', None)

@@ -162,6 +162,10 @@ class _HeldGroup:
 # record list stays bounded.
 _COMPACT_AT = 1024
 
+# Largest default ObjectHistory slack: an eviction frees at most twice
+# this, so none holds the event loop long.
+_SLACK_MAX = 1 << 20
+
 _BYTES_TYPES = (bytes, bytearray, memoryview, str)
 
 
@@ -185,10 +189,11 @@ class ObjectHistory:
         self.max_bytes = max_bytes
         # Held bytes overshoot max_bytes by at most the slack, then are
         # evicted to max_bytes minus it. The default slack is
-        # max(max_bytes // 8, the added object's charge); 0 evicts on
-        # every add past max_bytes.
+        # max(min(max_bytes // 8, _SLACK_MAX), the added object's charge);
+        # 0 evicts on every add past max_bytes.
         self._fixed = slack is not None
-        self._slack = max_bytes // 8 if slack is None else slack
+        self._slack = (min(max_bytes // 8, _SLACK_MAX) if slack is None
+                       else slack)
         self._high = max_bytes + self._slack
         # Group ID -> _HeldGroup, oldest first.
         self._groups: Dict[int, _HeldGroup] = {}
@@ -1699,10 +1704,20 @@ class FanoutDelivery:
     def drop_session(self, session) -> bool:
         """Detach a session's lanes, resetting any open group. True if it
         had one."""
-        mine = [ln for ln in self.lanes if ln.session is session]
+        return self._detach([ln for ln in self.lanes
+                             if ln.session is session])
+
+    def drop(self, delivery) -> bool:
+        """Detach one delivery's lane, resetting any open group. True if
+        it had one."""
+        return self._detach([ln for ln in self.lanes
+                             if ln.writer is delivery])
+
+    def _detach(self, mine: list) -> bool:
         if not mine:
             return False
-        self.lanes = [ln for ln in self.lanes if ln.session is not session]
+        gone = {id(ln) for ln in mine}
+        self.lanes = [ln for ln in self.lanes if id(ln) not in gone]
         for lane in mine:
             lane.stop()
             lane.writer.reset_group()

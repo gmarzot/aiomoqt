@@ -20,7 +20,9 @@ addressing
                        https://host[:port][/path]  WebTransport
                        host[:port]                 WebTransport
                      There is no -q: an address you dial already says
-                     how to reach it.
+                     how to reach it. Several on tools that dial several
+                     peers (add_endpoints, or add_optional_endpoints on
+                     one that may listen instead).
   -Q/--quic          on tools that LISTEN (no URL to imply it); abr_ingest
                      listens for its source and dials its outputs. Both
   -W/--wt            together = serve both on one port via per-connection
@@ -46,10 +48,14 @@ interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
                   --cc-options --pacing-trains --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
-                  --auth-key --auth-token-type
-keepalive         --keepalive
+                  --auth-key --auth-token-file --auth-token-type
+keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
+session metrics   --session-metrics (long only): serve this end's `.session`
+                  metrics track and subscribe to the peer's (d18+,
+                  experimental; a relay refuses it)
 compat            --compat
+MSF catalog       --msf-version (long only), on tools that publish a catalog
 payload check     --verify-payload [N] (long only)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
@@ -74,7 +80,7 @@ import os
 import signal
 import threading
 
-from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth
+from aiomoqt.cat import DEFAULT_TOKEN_TYPE, CatAuth, TokenFileAuth
 from aiomoqt.moq_fabric.node import LEAF_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
@@ -245,6 +251,16 @@ def add_endpoints(p):
                         'WebTransport; host[:port] = WebTransport. The '
                         'scheme selects the transport, per URL. Several '
                         'URLs: the same work to each.')
+
+
+def add_optional_endpoints(p):
+    """add_endpoints for tools that dial or listen: args.url is a list,
+    empty when listening (see check_url_vs_listener)."""
+    p.add_argument('url', metavar='URL', nargs='*', type=endpoint_url,
+                   help='Endpoint(s). moqt://host[:port][/path] = raw '
+                        'QUIC; https://host[:port][/path] = '
+                        'WebTransport; host[:port] = WebTransport. The '
+                        'scheme selects the transport, per URL.')
 
 
 def add_listener(p, port=4433):
@@ -447,47 +463,70 @@ def add_auth(p):
                         'in SETUP; a listener requires one and checks each '
                         'request against its grants. Also '
                         f'{AUTH_KEY_ENV}. Default: no auth')
+    p.add_argument('--auth-token-file', type=str, default=None,
+                   metavar='PATH',
+                   help='Present the token in PATH in SETUP instead of minting '
+                        'one: raw bytes, or text starting base64: or hex:. '
+                        'Read again at each connect. Client side only; not '
+                        'with --auth-key')
     p.add_argument('--auth-token-type', type=int, default=None, metavar='N',
                    help="MOQT Auth Token Type of that CAT; must match the "
                         f"relay's. Also {AUTH_TYPE_ENV}. "
                         f"Default: {DEFAULT_TOKEN_TYPE}")
 
 
-def auth_from_args(args):
-    """The CatAuth from --auth-key / --auth-token-type or their environment
-    variables, or None."""
+def auth_from_args(args, listen=False, dials=False):
+    """The auth from --auth-key, --auth-token-file and --auth-token-type or
+    their environment variables, or None. `listen`: for a MOQTServer, which
+    takes no token file; `dials`: the tool also dials, presenting it."""
     spec = getattr(args, 'auth_key', None) or os.environ.get(AUTH_KEY_ENV)
-    if not spec:
+    path = getattr(args, 'auth_token_file', None)
+    if path and spec:
+        raise SystemExit("--auth-token-file: not with --auth-key "
+                         f"(or {AUTH_KEY_ENV})")
+    if not (spec or path):
+        return None
+    if path and listen:
+        if not dials:
+            raise SystemExit("--auth-token-file: client side only; a "
+                             "listener cannot verify with it")
         return None
     token_type = getattr(args, 'auth_token_type', None)
+    flag = '--auth-token-file' if path else '--auth-key'
     try:
         if token_type is None:
             token_type = int(os.environ.get(AUTH_TYPE_ENV, DEFAULT_TOKEN_TYPE))
+        if path:
+            auth = TokenFileAuth(path, token_type)
+            auth.read()
+            return auth
         return CatAuth.parse(spec, token_type)
     except ValueError as e:
-        raise SystemExit(f"--auth-key: {e}") from None
+        raise SystemExit(f"{flag}: {e}") from None
 
 
-def transport_kwargs(args) -> dict:
+def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
     --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive and --auth-key flags. An
+    --max-inflight-bytes, --keepalive, --idle-timeout and auth flags. An
     unset flag is left out so the library default applies;
-    --max-inflight-bytes 0 maps to None (disabled)."""
+    --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
+    as for auth_from_args."""
     kw = {}
     for attr, key in (('cc_algo', 'congestion_control_algorithm'),
                       ('cc_options', 'congestion_control_options'),
                       ('pacing_trains', 'packet_train_mode'),
                       ('fc_window', 'flow_control_window'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
-                      ('keepalive', 'keep_alive_interval')):
+                      ('keepalive', 'keep_alive_interval'),
+                      ('idle_timeout', 'idle_timeout')):
         value = getattr(args, attr, None)
         if value is not None:
             kw[key] = value
     inflight = getattr(args, 'max_inflight_bytes', None)
     if inflight is not None:
         kw['tx_max_inflight_bytes'] = inflight or None
-    auth = auth_from_args(args)
+    auth = auth_from_args(args, listen, dials)
     if auth is not None:
         kw['auth'] = auth
     return kw
@@ -513,14 +552,39 @@ def describe_transport(args) -> str:
             f"keepalive={'off' if not keepalive else f'{keepalive:g}s'}")
 
 
+class _Keepalive(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.keepalive = values
+        namespace.keepalive_given = True
+
+
+class _IdleTimeout(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values <= 0:
+            parser.error(f'{option_string}: seconds, more than 0')
+        namespace.idle_timeout = values
+        if not getattr(namespace, 'keepalive_given', False):
+            namespace.keepalive = values / 3
+
+
 def add_keepalive(p, default=None):
-    """default: seconds, or None for off."""
+    """--keepalive and --idle-timeout. default: keep-alive seconds, or
+    None for off."""
     p.add_argument('--keepalive', type=float, default=default,
-                   metavar='SEC',
+                   metavar='SEC', action=_Keepalive,
                    help='QUIC keep-alive interval seconds (PING), so a '
                         'flow-controlled quiet connection is not dropped '
                         'on idle timeout. 0 disables. Default: '
-                        + ('off' if default is None else f'{default:g}'))
+                        + ('off' if default is None else f'{default:g}')
+                        + ', a third of --idle-timeout when that is given')
+    p.add_argument('--idle-timeout', type=float, default=None,
+                   metavar='SEC', action=_IdleTimeout,
+                   help='QUIC idle timeout seconds; the connection uses '
+                        'the smaller of both ends\'. picoquic caps its '
+                        'retransmit backoff at idle/16, so a shorter one '
+                        'resumes delivery sooner after an outage, and a '
+                        'session is closed after SEC without a packet. '
+                        'Default: the transport\'s, 30')
 
 
 def add_fetch_history(p, default=0):
@@ -533,6 +597,15 @@ def add_fetch_history(p, default=0):
                         f'Default: {default}')
 
 
+def add_session_metrics(p):
+    p.add_argument('--session-metrics', action='store_true',
+                   help='Experimental, d18+: serve this end\'s view of the '
+                        'session (RTT, cwnd, loss, rates, objects) once a '
+                        'second on the provisional .session/metrics track, '
+                        'and subscribe to the peer\'s. Direct sessions only: '
+                        'a relay refuses it.')
+
+
 def add_compat(p):
     p.add_argument('--compat', type=str, default='',
                    help='Comma-separated relay compat tolerances: '
@@ -540,6 +613,16 @@ def add_compat(p):
                         'extensions block on control messages), '
                         'missing-request-credit (a d16 peer SETUP '
                         'without MAX_REQUEST_ID), libquicr, all')
+
+
+def add_msf_version(p):
+    """The MSF version of the catalogs a tool publishes."""
+    from aiomoqt.media.catalog import MSF_EMIT_VERSIONS, MSF_VERSION
+    p.add_argument('--msf-version', choices=MSF_EMIT_VERSIONS,
+                   default=MSF_VERSION,
+                   help='MSF version of published catalogs: draft-02 = '
+                        'draft-ietf-moq-msf-02, draft-01 = msf-01 for '
+                        f'older players (default: {MSF_VERSION})')
 
 
 def add_split_role(p):

@@ -26,14 +26,18 @@ H.264/H.265 goes out as Annex B with the parameter sets in every key
 frame (loc-04 §2.1.1, §2.1.4) and codec avc3/hev1.
 
   # live H.264 Annex-B ingest (OBS/ffmpeg pipe; frames stamped on arrival)
-  ffmpeg -i srt://0.0.0.0:9000?mode=listener -c:v copy -bsf:v h264_mp4toannexb \\
+  ffmpeg -i INPUT -c:v copy -bsf:v h264_mp4toannexb \\
     -f h264 - | %(prog)s https://relay.example/moq-relay -N obs --h264 -
 
-  # live MPEG-TS ingest: H.264 + AAC on one pipe, stamped from the PES PTS;
-  # the muxer flags stop ffmpeg batching ~300 ms of audio into one PES
-  ffmpeg -fflags nobuffer -i srt://0.0.0.0:9000?mode=listener -map 0:v -map 0:a \\
-    -c copy -f mpegts -pes_payload_size 0 -omit_video_pes_length 0 -muxdelay 0 \\
-    -flush_packets 1 - | %(prog)s https://relay.example/moq-relay -N obs --ts -
+  # live MPEG-TS ingest over SRT: H.264 + AAC stamped from the PES PTS;
+  # listens for an encoder and waits for the next one when it drops
+  # (needs the srt extra: pip install 'aiomoqt[srt]')
+  %(prog)s https://relay.example/moq-relay -N obs \\
+    --ts 'srt://0.0.0.0:9000?mode=listener'
+
+  # the same as MSFTS, calling the encoder (retries 1 s doubling to 30 s)
+  %(prog)s moqt://relay.example:4433/ -N contrib/feed \\
+    --ts srt://encoder.example:9000 --msfts
 
   # MPEG-TS contribution as MSFTS: the TS packets themselves, unmodified,
   # seven to an object as they arrive on UDP port 5000
@@ -48,9 +52,15 @@ With --player-base or $AIOMOQT_PLAYER_URL set, each run prints a
 ready-to-paste player URL per relay. Relays on different drafts need a
 --draft all of them accept.
 
-When the duration ends, or on SIGINT/SIGTERM, each track ends with End of
-Track, then PUBLISH_DONE TRACK_ENDED, then PUBLISH_NAMESPACE_DONE for an
-announced namespace. `-t 0` sets no duration: the run lasts until a signal.
+When the duration ends, the source ends, or on SIGINT/SIGTERM, a last
+catalog group carries an independent catalog with isComplete and no
+tracks (msf-01 §11.3); each track then ends with End of Track, then
+PUBLISH_DONE TRACK_ENDED, then PUBLISH_NAMESPACE_DONE for an announced
+namespace. `-t 0` sets no duration: the run lasts until a signal.
+
+Catalog Group IDs start at the wall clock in milliseconds and media
+tracks at --initial-group-id, so a restarted publisher numbers on above
+the groups a relay still holds from the last run.
 
 Exit status: 0 when the duration ends or on SIGINT/SIGTERM; 2 for a usage
 error; 64 when an object does not fit a datagram; 69 when no relay can be
@@ -84,23 +94,26 @@ from aiomoqt.media import (
 )
 from aiomoqt.media.catalog import (
     INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
-    MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
+    MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
+    PACKAGING_LOCMAF, PACKAGING_MOQANALYTICS, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
 from aiomoqt.media import msfts
-from aiomoqt.media.locmaf import LOCMAF_VERSION
+from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
     MediaTimeline, MediaTimelinePublisher, timeline_name, timeline_track,
 )
+from aiomoqt.media.srt import SrtInput, SrtUnavailable, is_srt_url
 from aiomoqt.media.udp import UdpInput, is_udp_url, parse_udp_url
 from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
 from aiomoqt.track import TrackState
+from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.timing import MediaTimestamps, round_us
 from aiomoqt.utils.workers import apply_compat
@@ -114,6 +127,13 @@ EXIT_DATAGRAM_TOO_LARGE = 64
 EXIT_UNAVAILABLE = 69
 # An internal error, including a source pub_media cannot read.
 EXIT_SOFTWARE = 70
+
+# draft-marzot-moq-analytics: the publishTracks entry asking for reports.
+_ANALYTICS_TRACK = 'qoe'
+_ANALYTICS_MIME = 'application/moq-analytics+json'
+_ANALYTICS_SETS = ['session', 'transport', 'inbound-track',
+                   'inbound-media', 'playback']
+_ANALYTICS_INTERVAL_MS = 2000
 
 # A relay that has not answered by then is down.
 _DIAL_TIMEOUT_S = 4.0
@@ -159,8 +179,11 @@ def parse_args():
                              'pipe); frames are stamped on arrival')
     parser.add_argument('--ts', type=str, default=None, metavar='FILE',
                         help='Publish a live MPEG-TS stream ("-" = stdin, '
-                             'or udp://[@][HOST]:PORT to receive datagrams, '
-                             'joining HOST when it is a multicast group): '
+                             'udp://[@][HOST]:PORT to receive datagrams, '
+                             'joining HOST when it is a multicast group, or '
+                             'srt://HOST:PORT[?mode=listener] to call or '
+                             'listen, reopened when it ends; srt needs '
+                             'aiomoqt[srt]): '
                              'H.264 or H.265 video and AAC or Opus audio, '
                              'stamped from the PES timestamps. Each video '
                              'stream is a track: video, video_1, ... in PMT '
@@ -184,8 +207,13 @@ def parse_args():
                         help='With --msfts: TS packets per object, sent '
                              'as soon as N have arrived, or a partial '
                              f'object {msfts.FLUSH_S * 1000:g} ms after '
-                             'its first packet (default: '
-                             f'{msfts.DEFAULT_PACKETS}, 1316 bytes)')
+                             'its first packet; above '
+                             f'{msfts.DEFAULT_PACKETS}, plus the time N '
+                             'packets take at the measured mux rate and '
+                             'the longest recent gap between arrivals, so '
+                             'a steady or frame-paced feed fills every '
+                             f'object (default: {msfts.DEFAULT_PACKETS}, '
+                             '1316 bytes; moq2ts uses 348)')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '
@@ -213,6 +241,12 @@ def parse_args():
                              'compact moof headers (draft-einarsson-moq-'
                              'locmaf). cmaf and locmaf need --mp4 or '
                              '--input; --input defaults to cmaf.')
+    parser.add_argument('--locmaf-version', choices=SUPPORTED_LOCMAF_VERSIONS,
+                        default=LOCMAF_VERSION,
+                        help='LOCMAF version with --packaging locmaf: 0.4 = '
+                             'draft-einarsson-moq-locmaf-02, signaled in '
+                             'packagingMetadata; 0.3 = locmaf-01, in '
+                             f'locmafVersion (default: {LOCMAF_VERSION})')
     parser.add_argument('--freq', type=float, default=440.0,
                         help='Tone frequency Hz (default: 440)')
     parser.add_argument('--no-pace', action='store_true',
@@ -245,7 +279,7 @@ def parse_args():
                         help='Make every LOC object self-describing for '
                              'players without a catalog '
                              '(moq-encoder-player): codec string (0x11, '
-                             'proposed, not in loc-04) and, on video, '
+                             'CODEC_STRING, loc-05) and, on video, '
                              'frame marking (0x09). Timestamps stay '
                              'wall-clock µs (no timescale).')
     parser.add_argument('--loc-timescale', type=int, default=None,
@@ -273,6 +307,15 @@ def parse_args():
                         help='Publish no catalog track (LOC only): '
                              'receivers configure from the media; '
                              'implies --annexb')
+    parser.add_argument('--analytics', action='store_true',
+                        help='Ask subscribers for Metric Reports '
+                             '(draft-marzot-moq-analytics): a catalog '
+                             'publishTracks entry, reported on the '
+                             'subscriber\'s session')
+    parser.add_argument('--analytics-collector', type=str, default=None,
+                        metavar='URI',
+                        help='Report to this URI instead (the entry\'s '
+                             'connectionURI); implies --analytics')
     parser.add_argument('--annexb', action='store_true',
                         help='LOC H.264/H.265 video as Annex B: start '
                              'codes instead of length prefixes, parameter '
@@ -325,6 +368,14 @@ def parse_args():
                              'GOAWAY redials at once, to its New Session URI '
                              'if it gives one. '
                              'Default: a lost relay is dropped')
+    parser.add_argument('--initial-group-id', type=_group_id, default=0,
+                        metavar='N',
+                        help='First Group ID of every media track (and its '
+                             'media timeline); a restarted publisher passes '
+                             'one above the last run\'s largest. Not with '
+                             '--timestamp-mapping, whose Group IDs follow '
+                             'the media timestamps, except with --msfts '
+                             '(default: 0)')
     map_group = parser.add_argument_group('object mapping')
     map_group.add_argument(
         '--video-subgroups', choices=('group', 'object'), default='group',
@@ -375,12 +426,15 @@ def parse_args():
         help='Events as "@mtt <json>" lines on stdout (ready once a relay '
              'is up, anchor with --timestamp-mapping, stats every '
              '--stats interval, endpoint_lost, '
-             'endpoint_up, done); human output goes to stderr')
+             'endpoint_up, done; session_metrics with --session-metrics); '
+             'human output goes to stderr')
     _cli.add_run(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
+    _cli.add_session_metrics(parser)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
+    _cli.add_msf_version(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
@@ -454,6 +508,10 @@ def parse_args():
         if not args.ts:
             parser.error('--ts-cadence applies to --ts only')
         args.timestamp_mapping = True
+    if (args.initial_group_id and args.timestamp_mapping
+            and not getattr(args, 'msfts', False)):
+        parser.error('--initial-group-id: --timestamp-mapping numbers '
+                     'groups from the media timestamps')
     if args.start_at is not None:
         if not args.timestamp_mapping:
             parser.error('--start-at needs --timestamp-mapping')
@@ -481,6 +539,9 @@ def parse_args():
                 parser.error(f'{flag} applies to LOC packaging only')
     if args.no_catalog and args.init_data == 'catalog':
         parser.error('--init-data catalog needs a catalog')
+    args.analytics = args.analytics or bool(args.analytics_collector)
+    if args.no_catalog and args.analytics:
+        parser.error('--analytics needs a catalog')
     return args
 
 
@@ -513,6 +574,16 @@ def _check_msfts(parser, args) -> None:
              args.audio_frames_per_group is not None)):
         if on:
             parser.error(f'{flag} does not apply to --msfts')
+
+
+def _group_id(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if not 0 <= n < 1 << 62:
+        raise argparse.ArgumentTypeError(f'{text!r}: not in 0..2^62-1')
+    return n
 
 
 def _cadence(text: str) -> TsCadence:
@@ -686,9 +757,43 @@ def _build_catalog(args, video, audio, chunkers=None) -> Catalog:
             t.targetLatency = args.target_latency
     for t in tracks:
         if t.packaging == PACKAGING_LOCMAF:
-            t.locmafVersion = LOCMAF_VERSION
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+            t.set_locmaf_version(_locmaf_version(args))
+        elif t.packaging == PACKAGING_LOC and _object_mapped(args, t):
+            t.set_param('streamMapping', STREAM_MAPPING_OBJECT)
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init or None)
+
+
+def _msf_version(args) -> str:
+    return getattr(args, 'msf_version', None) or MSF_VERSION
+
+
+def _locmaf_version(args) -> str:
+    return getattr(args, 'locmaf_version', None) or LOCMAF_VERSION
+
+
+def _object_mapped(args, track) -> bool:
+    """True for a LOC track sent one subgroup per object (msf-02
+    §4.1.1 streamMapping=object)."""
+    if track.role == 'audio':
+        return (getattr(args, 'audio_subgroups', None) == 'object'
+                and not getattr(args, 'datagram', False))
+    return getattr(args, 'video_subgroups', None) == 'object'
+
+
+def _analytics_track(namespace: str,
+                     collector: Optional[str] = None) -> CatalogTrack:
+    """The publishTracks entry asking each subscriber to report under
+    its own reporter ID; without `collector`, on its own session."""
+    extra = {'metricSets': list(_ANALYTICS_SETS),
+             'reportInterval': _ANALYTICS_INTERVAL_MS}
+    if collector:
+        extra['connectionURI'] = collector
+    return CatalogTrack(
+        namespace=f'{namespace}/analytics/%reporterId%',
+        name=_ANALYTICS_TRACK, packaging=PACKAGING_MOQANALYTICS,
+        isLive=True, role='metrics', mimeType=_ANALYTICS_MIME, extra=extra)
 
 
 def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
@@ -715,10 +820,11 @@ def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
                 bitrate=t.bitrate or 128_000, initRef=ref)
         entry.targetLatency = args.target_latency
         if packaging == PACKAGING_LOCMAF:
-            entry.locmafVersion = LOCMAF_VERSION
+            entry.set_locmaf_version(_locmaf_version(args))
         tracks.append(entry)
         init.append(InitData.from_bytes(ref, t.init))
-    return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+    return Catalog(version=_msf_version(args),
+                   generatedAt=int(time.time() * 1000), tracks=tracks,
                    initDataList=init)
 
 
@@ -836,9 +942,14 @@ class _LiveAudio:
 
 
 def _ts_input(spec: str):
-    """--ts as a byte stream with read1(): stdin, udp://, or a path."""
+    """--ts as a byte stream with read1(): stdin, udp://, srt://, or a path."""
     if spec == '-':
         return sys.stdin.buffer
+    if is_srt_url(spec):
+        try:
+            return SrtInput(spec)
+        except (SrtUnavailable, OSError) as e:
+            raise _SourceError(f'  error: --ts {spec}: {e}')
     if is_udp_url(spec):
         try:
             return UdpInput(spec)
@@ -847,10 +958,10 @@ def _ts_input(spec: str):
     return open(spec, 'rb')
 
 
-def _open_live_ts(args):
+def _open_live_ts(args, fh=None):
     """Read the stream until the PMT and the codec configs the catalog
     needs are in; returns (fh, demuxer, units-so-far, [video], audio)."""
-    fh = _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts)
     dmx = TsDemuxer()
     first = []
 
@@ -1011,14 +1122,24 @@ async def _feed_ts_live(tracks: dict, fh, dmx: TsDemuxer, first, args,
 
 
 class _Publisher(FanoutPublisher):
-    """FanoutPublisher giving each media track the --delivery-timeout."""
+    """FanoutPublisher giving each media track the --delivery-timeout and
+    its first Group ID (`group_base`, see _send()); catalog groups start
+    at the wall clock in ms, above any earlier run's."""
 
     delivery_timeout = 0
+    group_base = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        first = int(time.time() * 1000)
+        for m in self.catalog_track.members:
+            m.next_group = first
 
     def add_track(self, track):
         if self.delivery_timeout:
             track.object_delivery_timeout = self.delivery_timeout
             track.subgroup_delivery_timeout = self.delivery_timeout
+        track.group_base = self.group_base
         return super().add_track(track)
 
 
@@ -1030,10 +1151,10 @@ def _now_us() -> int:
     return int(time.time() * 1_000_000)
 
 
-def _open_msfts(args):
+def _open_msfts(args, fh=None):
     """Read the stream until the PAT and the first program's PMT are in;
     returns (fh, packager, objects so far)."""
-    fh = _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts)
     packager = msfts.TsPackager(args.msfts_packets)
     first = []
     while not packager.ready:
@@ -1079,6 +1200,7 @@ class _MsftsRun:
         self.stats: dict = {}
         self.generation = packager.generation
         self.name = _msfts_name(args, packager)
+        packager.name = self.name
         self.track: Any = None
         self.timeline_track: Any = None
         self.timeline: Optional[MediaTimeline] = None
@@ -1095,7 +1217,8 @@ class _MsftsRun:
             target_latency=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
-        return Catalog(generatedAt=int(time.time() * 1000), tracks=tracks,
+        return Catalog(version=_msf_version(self.args),
+                       generatedAt=int(time.time() * 1000), tracks=tracks,
                        initDataList=[InitData.from_bytes(
                            entry.initRef, self.packager.init_data)])
 
@@ -1108,8 +1231,9 @@ class _MsftsRun:
             self.session, self.args.namespace, self.name,
             fetch_history_bytes=history))
         if self.args.timestamp_mapping:
-            self.track.frindell = msfts.PcrTimestamps(first_group,
-                                                      _now_us())
+            self.track.frindell = msfts.PcrTimestamps(
+                first_group + getattr(self.args, 'initial_group_id', 0),
+                _now_us())
         self.stats[self.name] = _TrackStats()
         self.timeline = MediaTimeline()
         self.timeline_track = pub.add_track(MediaTimelinePublisher(
@@ -1145,6 +1269,7 @@ class _MsftsRun:
         return self._backlog is not None
 
     async def _send(self, o) -> None:
+        self.track.pcr_steps = self.packager.pcr_steps
         frindell = getattr(self.track, 'frindell', None)
         at = o.at_us if frindell is None else frindell.wall_us(o.pcr, o.at_us)
         sent = await _send(self.track, self.stats[self.name], o.payload,
@@ -1154,8 +1279,10 @@ class _MsftsRun:
         if (sent and o.key and self.timeline is not None
                 and o.pts is not None):
             await _send(self.timeline_track, self._timeline_stats,
-                        self.timeline.add(o.pts // 90, o.group, 0,
-                                          o.at_us // 1000),
+                        self.timeline.add(
+                            o.pts // 90,
+                            o.group + getattr(self.track, 'group_base', 0), 0,
+                            o.at_us // 1000),
                         True, group_id=o.group, end=True)
 
     async def _next(self, generation: int, first_group: int) -> None:
@@ -1168,6 +1295,7 @@ class _MsftsRun:
         self.stats.pop(old, None)
         self.generation = generation
         self.name = _msfts_name(self.args, self.packager)
+        self.packager.name = self.name
         self.timeline_track = self.timeline = None
         for t in self.add_tracks(self.pub, first_group):
             await self.pub.publish_track(t)
@@ -1611,7 +1739,10 @@ async def _send(track, stats, payload: bytes, key: bool,
     LOC timestamps without a TIMESCALE property are µs since the Unix
     epoch — players schedule against the wall clock. Paced sources pass
     their scheduled capture time; a live source without its own clock is
-    stamped at send time."""
+    stamped at send time.
+
+    A key frame's `group_id`, else the track's next group, counts from
+    the track's `group_base` (--initial-group-id)."""
     if track.demand[0] == 0:
         stats.dropped += 1
         return False
@@ -1626,6 +1757,9 @@ async def _send(track, stats, payload: bytes, key: bool,
         kw['capture_us'] = timestamp
         if key and group_id is None:
             group_id = frindell.group_for(timestamp)
+    base = getattr(track, 'group_base', 0)
+    if key and base:
+        group_id = base if group_id is None else base + group_id
     await track.send_frame(payload, key_frame=key, timestamp=stamp,
                            group_id=group_id, **kw)
     # lag: how late the frame already was when we got it (source, pipe,
@@ -1683,6 +1817,45 @@ class _TrackStats:
         return out
 
 
+class _RelaySent:
+    """Objects and bytes each relay (index = URL position) was sent per
+    track, summed over its sessions, so a reconnect counts on."""
+
+    def __init__(self, endpoints):
+        self.endpoints = endpoints
+        # (track name, relay) -> [objects, bytes] of deliveries now gone.
+        self._gone: Dict[tuple, List[int]] = {}
+        # id(delivery) -> ((track name, relay), delivery)
+        self._live: Dict[int, tuple] = {}
+
+    def take(self, tracks: dict) -> Dict[str, List[List[int]]]:
+        """Per track name, [objects, bytes] per relay."""
+        live = {}
+        for i, ep in enumerate(self.endpoints):
+            if ep.session is None:
+                continue
+            for name, track in tracks.items():
+                for sub in getattr(track, 'subscriptions', ()):
+                    d = sub.delivery
+                    if sub.session is ep.session and d is not None:
+                        live[id(d)] = ((name, i), d)
+        for k, (key, d) in self._live.items():
+            if k not in live:
+                acc = self._gone.setdefault(key, [0, 0])
+                acc[0] += d.objects_sent
+                acc[1] += d.bytes_sent
+        self._live = live
+        out: Dict[str, List[List[int]]] = {}
+        counts = list(self._gone.items())
+        counts += [(key, (d.objects_sent, d.bytes_sent))
+                   for key, d in live.values()]
+        for (name, i), (objects, size) in counts:
+            row = out.setdefault(name, [[0, 0] for _ in self.endpoints])
+            row[i][0] += objects
+            row[i][1] += size
+        return out
+
+
 async def _refresh_catalog(pub: FanoutPublisher, interval: float):
     """Periodically re-emit the current catalog as a new group, once a
     subscriber has started the catalog generator."""
@@ -1708,16 +1881,33 @@ class _MttEvents:
         self.fh.flush()
 
 
+async def _report_session_metrics(endpoints, interval: float,
+                                  events: _MttEvents) -> None:
+    """--session-metrics: a session_metrics event per relay session every
+    `interval` s, this end's view and the peer's latest."""
+    while True:
+        await asyncio.sleep(interval)
+        for ep in endpoints:
+            if ep.session is not None:
+                events.emit('session_metrics',
+                            t=round(time.monotonic() - events.t0, 3),
+                            url=ep.url, local=ep.session.metrics_snapshot(),
+                            peer=ep.peer_metrics)
+
+
 async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
-                        events: Optional[_MttEvents] = None):
+                        events: Optional[_MttEvents] = None,
+                        sent: Optional[_RelaySent] = None):
     """One line per interval: per-track objects produced, object rate and
     bitrate over the interval, frames dropped before a subscriber
     arrived, frames the track discarded unnumbered (waiting for a key
     frame, Forward State 0), frames shed per relay (index = URL position)
-    and, with several relays, the demand count. A track with subscribers
-    but no peer at Forward State 1 shows ` · paused`. `events` also gets
-    a stats event per interval; each track's `forwarding` counts its
-    peers taking objects (Forward State 1, not idle)."""
+    and, with several relays, the demand count and objects sent to each
+    relay. A track with subscribers but no peer at Forward State 1 shows
+    ` · paused`. `events` also gets a stats event per interval; each
+    track's `forwarding` counts its peers taking objects (Forward State
+    1, not idle), `sent` and `sent_bytes` what each relay was sent, over
+    its reconnects."""
     t0 = time.monotonic()
     # Per name: the stats last seen and their counts; a name's new
     # stats (a returning --msfts track) count from 0.
@@ -1726,6 +1916,7 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
         await asyncio.sleep(interval)
         parts = []
         tracks = {}
+        to_relays = sent.take(pub.tracks) if sent is not None else {}
         for name, st in list(stats.items()):
             track = pub.tracks.get(name)
             discarded = getattr(track, 'frames_dropped', 0)
@@ -1741,15 +1932,26 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             tracks[name] = dict(objects=objects, groups=st.groups,
                                 kbps=round(kbps), dropped=st.dropped,
                                 discarded=discarded, forwarding=forwarding)
+            steps = getattr(track, 'pcr_steps', None)
+            if steps is not None:
+                tracks[name]['pcr_steps'] = steps
+            relays = to_relays.get(name)
+            if relays is not None:
+                tracks[name]['sent'] = [n for n, _ in relays]
+                tracks[name]['sent_bytes'] = [b for _, b in relays]
             lag = st.take_lag()
             line = (f"{name}: {objects} obj · {ops:.0f} obj/s · {kbps:.0f} kbps"
                     + (f" · lag {lag[0]:.0f}/{lag[1]:.0f} ms" if lag else "")
                     + (f" · tx {lag[2]:.1f} ms" if lag and lag[2] >= 0.05 else "")
                     + (f" · dropped {st.dropped}" if st.dropped else "")
-                    + (f" · discarded {discarded}" if discarded else ""))
+                    + (f" · discarded {discarded}" if discarded else "")
+                    + (f" · pcr steps {steps}" if steps else ""))
             if track is not None and len(pub.sessions) > 1:
                 have, total = track.demand
                 line += f" · demand {have}/{total}"
+            if relays is not None and len(relays) > 1:
+                line += " · sent " + ",".join(
+                    f"{i}:{n}" for i, (n, _) in enumerate(relays))
             if track is not None and track.demand[0] > 0 and not forwarding:
                 line += " · paused"
             shed = getattr(track, 'shed', None) or {}
@@ -1864,6 +2066,9 @@ class _Endpoint:
         self._stack: Optional[contextlib.AsyncExitStack] = None
         # --reconnect: the session's GOAWAY New Session URI ('' = same).
         self._goaway: Optional[asyncio.Future] = None
+        # --session-metrics: the peer's latest snapshot of this session.
+        self.peer_metrics: Optional[dict] = None
+        self._metrics: Optional[asyncio.Task] = None
 
     async def open(self):
         """Dial and set up a session within _DIAL_TIMEOUT_S; None, with
@@ -1875,6 +2080,7 @@ class _Endpoint:
             supported_drafts=([self.draft] if self.draft is not None
                               else args.draft),
             debug=args.debug, keylog_filename=args.keylogfile,
+            session_metrics=args.session_metrics,
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
         stack = contextlib.AsyncExitStack()
@@ -1892,6 +2098,10 @@ class _Endpoint:
             print(f"  error: {self.url}: {str(e) or type(e).__name__}")
             return None
         self._stack, self.session = stack, session
+        self.peer_metrics = None
+        if args.session_metrics:
+            self._metrics = asyncio.ensure_future(
+                self._follow_metrics(session))
         if self.draft is None:
             self.draft = getattr(session, 'negotiated_draft', None)
         if args.reconnect:
@@ -1904,6 +2114,14 @@ class _Endpoint:
             if session.goaway_received is not None:
                 on_goaway(session.goaway_received, None)
         return session
+
+    async def _follow_metrics(self, session) -> None:
+        def take(snap):
+            self.peer_metrics = snap
+        try:
+            await session.subscribe_peer_metrics(take)
+        except MOQTRequestError as e:
+            print(f"  note: {self.url}: no session metrics ({e})")
 
     async def lost(self) -> Optional[str]:
         """Wait for the session to close (None) or, with --reconnect, for
@@ -1930,6 +2148,9 @@ class _Endpoint:
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
+        if self._metrics is not None:
+            self._metrics.cancel()
+            self._metrics = None
         if stack is not None:
             await stack.aclose()
 
@@ -1962,12 +2183,15 @@ async def _redial(ep: _Endpoint, pub: FanoutPublisher, start: dict,
 async def _shutdown(pub: FanoutPublisher, sessions: list,
                     announced: bool, ended: bool = False) -> None:
     """End the run in about a second: refuse new SUBSCRIBEs and
-    FETCHes, End of Track and PUBLISH_DONE on every track (`ended`: the
-    feeders already ended them), PUBLISH_NAMESPACE_DONE for an announced
-    namespace, then close each session once its peer has acknowledged
-    all of it."""
+    FETCHes, the closing catalog, End of Track and PUBLISH_DONE on every
+    track (`ended`: the feeders already ended them),
+    PUBLISH_NAMESPACE_DONE for an announced namespace, then close each
+    session once its peer has acknowledged all of it."""
     for s in sessions:
         s.drain()
+    if pub.catalog_track.catalog is not None:
+        await pub.catalog_track.publish_catalog(Catalog.closing(
+            int(time.time() * 1000), pub.catalog_track.catalog.version))
     if not ended:
         for track in pub.tracks.values():
             track.end()
@@ -2026,6 +2250,20 @@ async def run(args):
         events.emit('done', reason=reason)
 
 
+async def _open_ts(opener, args):
+    """opener(args) for --ts; an srt:// one off the loop, so a signal
+    ends the wait for its first bytes."""
+    if not is_srt_url(args.ts):
+        return opener(args)
+    fh = _ts_input(args.ts)
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            None, opener, args, fh)
+    except BaseException:
+        fh.close()
+        raise
+
+
 async def _run(args, events: Optional[_MttEvents]) -> str:
     """The run; 'duration' or 'signal' for how it ended."""
     _cli.apply_logging(args)
@@ -2042,13 +2280,14 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     live = _open_live_h264(args) if args.h264 else None
     if live:
         videos = [live[3]]
-    msfts_in = (_open_msfts(args) if args.ts and getattr(args, 'msfts', False)
-                else None)
+    msfts_in = (await _open_ts(_open_msfts, args)
+                if args.ts and getattr(args, 'msfts', False) else None)
     msfts_run = None
     if msfts_in:
         args.no_audio = True
         msfts_run = _MsftsRun(args, msfts_in[1], None)
-    ts = _open_live_ts(args) if args.ts and not msfts_in else None
+    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_in
+          else None)
     ts_audio = None
     if ts:
         videos, ts_audio = ts[3], ts[4]
@@ -2085,6 +2324,10 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     else:
         catalog = _build_catalog(args, videos, mp4_audio or ts_audio,
                                  chunkers)
+    # Republished catalogs are this object, so the entry stays in them.
+    if args.analytics:
+        catalog.publishTracks = [_analytics_track(
+            args.namespace, args.analytics_collector)]
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
                      if reader else ([], None))
@@ -2121,7 +2364,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
         if ingest is not None:
             stack.callback(ingest.close)
         for opened in (msfts_in, ts):
-            if opened and isinstance(opened[0], UdpInput):
+            if opened and isinstance(opened[0], (UdpInput, SrtInput)):
                 stack.callback(opened[0].close)
         stack.push_async_callback(_close_endpoints, endpoints)
         # A relay that cannot be reached is left out; the run fails only
@@ -2156,7 +2399,9 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
             if args.packaging == PACKAGING_LOCMAF:
                 init = catalog.resolve_init(catalog.find(name))
                 return LocmafTrackPublisher(session, args.namespace, name,
-                                            init=init, **kwargs)
+                                            init=init,
+                                            version=args.locmaf_version,
+                                            **kwargs)
             return LocTrackPublisher(session, args.namespace, name,
                                      timescale=args.loc_timescale,
                                      config_property=cfg_at, **kwargs)
@@ -2175,6 +2420,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
         pub = _Publisher(sessions, args.namespace,
                          None if args.no_catalog else catalog)
         pub.delivery_timeout = args.delivery_timeout
+        pub.group_base = getattr(args, 'initial_group_id', 0)
         stats = {}
         feeders = []
         if ingest is not None:
@@ -2283,8 +2529,12 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                             for name, t in pub.tracks.items()
                             if (m := _mapped(t)) is not None})
         reporter = (asyncio.ensure_future(
-            _report_stats(stats, args.stats, pub, events))
+            _report_stats(stats, args.stats, pub, events,
+                          _RelaySent(endpoints)))
             if args.stats > 0 and stats else None)
+        metrics_reporter = (asyncio.ensure_future(_report_session_metrics(
+            endpoints, args.stats if args.stats > 0 else 1.0, events))
+            if events is not None and args.session_metrics else None)
         refresher = (asyncio.ensure_future(
             _refresh_catalog(pub, args.catalog_interval))
             if args.catalog_interval > 0 and not args.no_catalog else None)
@@ -2353,7 +2603,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                         feed.cancel()
                         raise SystemExit(EXIT_UNAVAILABLE)
         finally:
-            for task in (reporter, refresher, stopping, *live, *redial):
+            for task in (reporter, metrics_reporter, refresher, stopping,
+                         *live, *redial):
                 if task is not None:
                     task.cancel()
         alive = [ep.session for ep in live.values()]

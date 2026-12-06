@@ -276,7 +276,8 @@ def _calls_asyncio_run(path):
 @pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
 def test_entry_points_use_cli_run(tool):
     sub = "examples" if tool in EXAMPLES else "tools"
-    path = Path(REPO, "aiomoqt", sub, f"{tool}.py")
+    path = (Path(REPO, *tool.split(".")).with_suffix(".py") if "." in tool
+            else Path(REPO, "aiomoqt", sub, f"{tool}.py"))
     lines = _calls_asyncio_run(path)
     if tool in OWN_SIGINT:
         src = path.read_text()

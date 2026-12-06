@@ -105,10 +105,14 @@ class MOQTServer(MOQTPeer):
         max_filter_ranges: int = 0,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         auth: Optional[CatAuth] = None,
+        session_metrics: Optional[bool] = False,
     ):
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
+        # Serve the `.session` metrics track to each peer (d18+,
+        # experimental).
+        self.session_metrics = bool(session_metrics)
         self.host = host
         self.port = port
         self.path = path
@@ -162,6 +166,8 @@ class MOQTServer(MOQTPeer):
         self.quiet_peers = tuple(quiet_peers)
         # Requires a token in SETUP and checks requests against it; None
         # admits everything.
+        if auth is not None and not callable(getattr(auth, 'admit', None)):
+            raise ValueError(f"auth: {auth!r} cannot verify tokens")
         self.auth = auth
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.

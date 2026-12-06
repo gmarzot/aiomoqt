@@ -2025,6 +2025,7 @@ def test_fetch_object_over_the_limit_is_refused_at_its_length(draft):
 # ValueError, OverflowError, RuntimeError) rather than a protocol error.
 
 from aiomoqt.messages.data import ObjectDatagram  # noqa: E402
+from aiomoqt.messages.data import LengthFieldError  # noqa: E402
 from aiomoqt.messages.session_setup import GoAway  # noqa: E402
 
 
@@ -2095,6 +2096,39 @@ def test_object_properties_that_do_not_parse_agree_across_codecs(
         _parse_subgroup(draft, raw, fused)
 
 
+_HAS_LENGTH_FIELD_ERROR = isinstance(LengthFieldError, type)
+
+
+@pytest.mark.skipif(not _HAS_LENGTH_FIELD_ERROR,
+                    reason="aiopquic without LengthFieldError")
+@pytest.mark.parametrize("draft", [18, 20, 22])
+@pytest.mark.parametrize("length", [1 << 63, (1 << 64) - 1])
+@pytest.mark.parametrize("field, offset, err", [
+    ("ext_block_len", 1, MOQTMalformedKVP),
+    ("kvp_value_len", 3, MOQTMalformedKVP),
+    ("payload_len", 2, MOQTProtocolViolation),
+])
+def test_object_length_no_stream_can_carry_is_named(
+        draft, length, field, offset, err):
+    """A vi64 length past what a stream carries (e.g. a second subgroup
+    header read as an object) is refused with the field, value and
+    offset, not a raw conversion OverflowError."""
+    v = ref_vi64
+    if field == "ext_block_len":
+        raw = v(0) + v(length)
+    elif field == "kvp_value_len":
+        raw = v(0) + v(10) + v(1) + v(length)
+    else:
+        raw = v(0) + v(0) + v(length)
+    with pytest.raises(err) as e:
+        _parse_subgroup(draft, raw, True)
+    assert type(e.value) is err
+    assert isinstance(e.value.__cause__, LengthFieldError)
+    assert e.value.reason_phrase.startswith(
+        f"object {field} {length} exceeds limit ")
+    assert e.value.reason_phrase.endswith(f"at offset {offset}")
+
+
 def test_kvp_value_over_2_16_is_a_protocol_violation():
     # §1.4.3: a Length over 2^16-1 closes the session.
     kvps = ref_rfc9000(1) + ref_rfc9000(1 << 16)
@@ -2110,8 +2144,36 @@ def test_d18_fetch_object_id_past_2_64_is_a_protocol_violation():
     raw = bytes(first.serialize(prof=profile_for(18)).data)
     # Next object: same group, Object ID = prior + 1 (no Object ID field).
     nxt = ref_vi64(0x01) + ref_vi64(1) + b"y"
-    with pytest.raises(MOQTProtocolViolation, match="object id past"):
+    with pytest.raises(MOQTProtocolViolation, match="object id past") as e:
         _fetch_stream(raw + nxt, 18)
+    assert e.value.reason_phrase.endswith(
+        f"(prior 1.{(1 << 64) - 1}, delta 1)")
+
+
+@pytest.mark.parametrize("draft", [18, 20, 22])
+def test_fetch_group_id_past_2_64_names_prior_and_delta(draft):
+    # Group 3, then a Group ID Delta of 2^64-1 (a peer's -1).
+    first = bytes.fromhex("1f" "03" "00" "00" "07" "0161")
+    nxt = ref_vi64(0x0d) + ref_vi64((1 << 64) - 1) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="group id past") as e:
+        _fetch_stream(first + nxt, draft)
+    assert e.value.reason_phrase.endswith(
+        f"(prior 3.0, delta {(1 << 64) - 1})")
+    # After an End of Non-Existent Range marker, the marker is the prior.
+    marker = ref_vi64(0x8C) + ref_vi64((1 << 64) - 1) + ref_vi64(4)
+    nxt = ref_vi64(0x0d) + ref_vi64(0) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="group id past") as e:
+        _fetch_stream(first + marker + nxt, draft)
+    assert e.value.reason_phrase.endswith(
+        f"(prior {(1 << 64) - 1}.4 marker 0x8c, delta 0)")
+
+
+def test_fetch_descending_group_underflow_names_prior_and_delta():
+    first = bytes.fromhex("1f" "03" "00" "00" "07" "0161")
+    nxt = ref_vi64(0x0d) + ref_vi64(3) + ref_vi64(0) + b"\x01b"
+    with pytest.raises(MOQTProtocolViolation, match="underflow") as e:
+        _fetch_stream(first + nxt, 22, group_order=0x2)
+    assert e.value.reason_phrase.endswith("(prior 3.0, delta 3)")
 
 
 def test_unknown_datagram_object_status_is_a_protocol_violation():
@@ -2120,3 +2182,25 @@ def test_unknown_datagram_object_status_is_a_protocol_violation():
     with pytest.raises(MOQTProtocolViolation, match="unknown object status"):
         ObjectDatagram.deserialize(Buffer(data=raw), len(raw), 0x20,
                                    prof=profile_for(16))
+
+
+# -- the `.session` metrics SUBSCRIBE (d22 §6.5, d18 §3.2.2) -----------
+
+from aiomoqt.session_metrics import METRICS_NAME  # noqa: E402
+
+
+@pytest.mark.parametrize("draft", [18, 20, 22])
+def test_session_metrics_subscribe_bytes(draft):
+    session_ns = (bytes.fromhex("2e73657373696f6e"),)   # ".session", §6.5
+    body = _subscribe_body(draft, ns=session_ns, name=b"metrics")
+    got = _decode_subscribe(draft, body)
+    assert (tuple(got.track_namespace), got.track_name) == METRICS_NAME
+    raw = bytes(Subscribe(request_id=1, track_namespace=METRICS_NAME[0],
+                          track_name=METRICS_NAME[1])
+                .serialize(prof=profile_for(draft)).data)
+    assert raw[_subscribe_body_off(raw):].startswith(body[:-1])
+    # An empty name is well-formed; the session refuses it (DOES_NOT_EXIST).
+    empty = _subscribe_body(draft, ns=session_ns, name=b"")
+    assert _decode_subscribe(draft, empty).track_name == b""
+    with pytest.raises(MOQTProtocolViolation, match="overruns"):
+        _decode_subscribe(draft, body[:-4])

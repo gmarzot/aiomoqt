@@ -1,0 +1,190 @@
+"""A2A over MoQT (draft-nandakumar-agentproto-pace-01 §8.5) through the
+in-process relay: one agent streams a task's progress to another, a late
+joiner subscribes to the task track with a fill and gets the current Task
+then the rest; SendMessage, GetTask by FETCH and CancelTask. Raw QUIC and
+WebTransport, drafts 20 and 22. The relay keeps task tracks flowing with
+--active-tracks, so it holds their state with no subscriber."""
+import asyncio
+import contextlib
+
+import pytest
+
+from aiomoqt.agent.a2a import (
+    CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
+    a2a_namespace, parse,
+)
+from aiomoqt.agent.mcp import McpError
+from aiomoqt.tools import moq_interop_relay as relay
+
+from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests._mcp import cases, port, until, via_relay
+
+pytestmark = requires_certs
+
+_BASE = 37700
+_DIALOG = "dialog-1"
+TASK_TRACKS = "pace/dialogs/*/*/a2a/task"
+
+
+@contextlib.asynccontextmanager
+async def _relay(port_, use_quic, draft):
+    held = relay._active_rules
+    relay._active_rules = [relay._active_rule(TASK_TRACKS)]
+    try:
+        async with via_relay(port_, use_quic, draft) as connect:
+            yield connect
+    finally:
+        relay._active_rules = held
+
+
+class Worker:
+    """Streams `chunks` artifact chunks `delay` apart, then completes;
+    answers a plain SendMessage with a message."""
+
+    def __init__(self, chunks=5, delay=0.1):
+        self.chunks, self.delay = chunks, delay
+        self.task_ids = []
+        self.cancelled = []
+
+    async def __call__(self, request, ctx):
+        params = request["params"]
+        text = params["message"]["parts"][0]["text"]
+        if text == "hello":
+            return {"message": {"role": "ROLE_AGENT", "messageId": "m1",
+                                "parts": [{"text": "hi"}]}}
+        task = await ctx.create_task()
+        self.task_ids.append(task.id)
+        task.update(WORKING)
+        try:
+            for i in range(self.chunks):
+                await asyncio.sleep(self.delay)
+                task.add_artifact({"artifactId": "a1", "parts": [
+                    {"text": f"chunk{i}"}]}, append=i > 0,
+                    last_chunk=i == self.chunks - 1)
+        except asyncio.CancelledError:
+            self.cancelled.append(task.id)
+            raise
+        task.update(COMPLETED)
+
+
+def _ask(text):
+    return {"message": {"role": "ROLE_USER", "messageId": "u1",
+                        "parts": [{"text": text}]}}
+
+
+def _kind(event):
+    return next(iter(event))
+
+
+async def _agents(connect, worker):
+    serving = A2aAgent(await connect(), _DIALOG, "worker", handler=worker)
+    await serving.start()
+    client = A2aAgent(await connect(), _DIALOG, "client")
+    await client.start()
+    return serving, client
+
+
+@cases()
+async def test_streamed_task_and_a_late_joiner(draft, use_quic):
+    worker = Worker()
+    async with _relay(port(_BASE, 0, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, worker)
+        events, late = [], []
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp["result"])
+
+        async def join():
+            assert await until(lambda: sum(
+                _kind(e) == "artifactUpdate" for e in events) >= 2)
+            watcher = A2aAgent(await connect(), _DIALOG, "watcher")
+            await watcher.start()
+            async for event in watcher.subscribe_to_task(
+                    "worker", worker.task_ids[0]):
+                late.append(event)
+
+        await asyncio.wait_for(asyncio.gather(stream(), join()), 20)
+        # The stream: the Task, WORKING, every chunk, COMPLETED, then the
+        # response track's PUBLISH_DONE ended it.
+        assert [_kind(e) for e in events] == (
+            ["task", "statusUpdate"] + ["artifactUpdate"] * 5
+            + ["statusUpdate"])
+        assert events[-1]["statusUpdate"]["status"]["state"] == COMPLETED
+        assert [e["artifactUpdate"]["artifact"]["parts"][0]["text"]
+                for e in events[2:7]] == [f"chunk{i}" for i in range(5)]
+        # The late joiner: the Task as it stood, then only what followed.
+        first = late[0]["task"]
+        assert first["status"]["state"] == WORKING
+        held = len(first["artifacts"][0]["parts"])
+        assert held >= 2
+        after = [e["artifactUpdate"]["artifact"]["parts"][0]["text"]
+                 for e in late[1:] if _kind(e) == "artifactUpdate"]
+        assert after == [f"chunk{i}" for i in range(held, 5)]
+        assert late[-1]["statusUpdate"]["status"]["state"] == COMPLETED
+        # GetTask: FETCH of the task track's latest group.
+        task = await client.get_task("worker", worker.task_ids[0])
+        assert task["status"]["state"] == COMPLETED
+        assert [p["text"] for p in task["artifacts"][0]["parts"]] == [
+            f"chunk{i}" for i in range(5)]
+        assert not client._exchanges
+
+
+@cases()
+async def test_send_message_and_cancel_task(draft, use_quic):
+    worker = Worker(chunks=50, delay=0.05)
+    async with _relay(port(_BASE, 10, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, worker)
+        hi = await client.send_message(_ask("hello"))
+        assert hi["result"]["message"]["parts"] == [{"text": "hi"}]
+
+        events = []
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp["result"])
+        running = asyncio.ensure_future(stream())
+        assert await until(lambda: len(events) >= 3)
+        task_id = worker.task_ids[0]
+        resp = await client.cancel_task(task_id)
+        assert resp["result"]["status"]["state"] == CANCELED
+        await asyncio.wait_for(running, 10)
+        assert events[-1]["statusUpdate"]["status"]["state"] == CANCELED
+        assert worker.cancelled == [task_id]
+        again = await client.cancel_task(task_id)
+        assert again["error"]["code"] == -32002
+        missing = await client.cancel_task("no-such-task")
+        assert missing["error"]["code"] == -32001
+        assert (await client.get_task("worker", task_id))["status"][
+            "state"] == CANCELED
+
+
+def test_names():
+    ns = a2a_namespace("d", "agent-a", b"request")
+    assert ns == (b"pace", b"dialogs", b"d", b"agent-a", b"a2a", b"request")
+    assert parse("d", ns, b"r1") == A2aTrack(b"agent-a", b"request", b"r1")
+    assert parse("d", ns, b"") is None
+    assert parse("other", ns, b"r1") is None
+    assert parse("d", ns[:-1] + (b"ctrl",), b"r1") is None
+    with pytest.raises(ValueError):
+        a2a_namespace("d", "a", b"ctrl")
+
+
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_draft_18_is_refused(use_quic):
+    async with via_relay(port(_BASE, 20, 20, use_quic), use_quic,
+                         18) as connect:
+        with pytest.raises(McpError, match="draft 20"):
+            await A2aAgent(await connect(), _DIALOG, "x").start()
+
+
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_refused_get_task_carries_the_request_error(use_quic):
+    async with _relay(port(_BASE, 30, 22, use_quic), use_quic,
+                      22) as connect:
+        client = A2aAgent(await connect(), _DIALOG, "client")
+        with pytest.raises(A2aError) as refused:
+            await client.get_task("worker", "no-such-task")
+        assert refused.value.code is not None and refused.value.reason

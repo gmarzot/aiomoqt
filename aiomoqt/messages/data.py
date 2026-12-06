@@ -14,6 +14,10 @@ from ..utils.buffer import Buffer, BufferReadError
 from ..utils.logger import get_logger
 from aiopquic._binding._streamchain import (
     encode_object_subgroup, encode_object_subgroup_vi64)
+try:
+    from aiopquic.exceptions import LengthFieldError
+except ImportError:  # older aiopquic: overflows stay raw OverflowErrors
+    LengthFieldError = ()
 
 logger = get_logger(__name__)
 
@@ -456,6 +460,13 @@ class ObjectHeader(MOQTMessage):
             try:
                 delta, exts, status, payload = fused(
                     extensions_present, MOQTMessage.EXTENSIONS_LEN_LIMIT, True)
+            except LengthFieldError as e:
+                # A KVP length past its bound is a malformed KVP; a
+                # payload length no stream can carry closes the session.
+                err = (MOQTProtocolViolation if e.field == "payload_len"
+                       else MOQTMalformedKVP)
+                raise err(f"object {e.field} {e.value} exceeds limit "
+                          f"{e.limit} at offset {e.offset}") from e
             except OverflowError as e:
                 # The fused codec is MoQT-agnostic and cannot raise our
                 # types: a value overrunning its KVP block is a KVP that
@@ -570,6 +581,13 @@ FETCH_FLAG_DATAGRAM = 0x40            # ignore subgroup bits
 FETCH_FLAGS_END_NON_EXISTENT = 0x8C  # End of Non-Existent Range
 FETCH_FLAGS_END_UNKNOWN = 0x10C      # End of Unknown Range
 FETCH_FLAGS_END_TIMED_OUT = 0x20C    # End of Timed-Out Range (d20+)
+
+
+def _fetch_prior(prior: 'FetchObject', delta: int) -> str:
+    """Prior location and delta, for an out-of-range FETCH ID reason."""
+    marker = (f" marker 0x{prior.end_of_range:x}"
+              if prior.end_of_range is not None else "")
+    return f" (prior {prior.group_id}.{prior.object_id}{marker}, delta {delta})"
 
 
 def _end_of_range_flags(prof: DraftProfile) -> tuple:
@@ -791,12 +809,15 @@ class FetchObject(MOQTMessage):
             elif group_order == 0x2:
                 group_id = prior.group_id - gd - 1
                 if group_id < 0:
-                    raise MOQTProtocolViolation("FetchObject: group id underflow")
+                    raise MOQTProtocolViolation(
+                        "FetchObject: group id underflow"
+                        + _fetch_prior(prior, gd))
             else:
                 group_id = prior.group_id + gd + 1
                 if group_id > _U64_MAX:
                     raise MOQTProtocolViolation(
-                        "FetchObject: group id past 2^64-1")
+                        "FetchObject: group id past 2^64-1"
+                        + _fetch_prior(prior, gd))
         else:
             group_id = prior.group_id
 
@@ -826,9 +847,11 @@ class FetchObject(MOQTMessage):
             object_id = od if (prior is None or group_changed) \
                 else prior.object_id + od
         else:
+            od = 1
             object_id = prior.object_id + 1
         if object_id > _U64_MAX:
-            raise MOQTProtocolViolation("FetchObject: object id past 2^64-1")
+            raise MOQTProtocolViolation(
+                "FetchObject: object id past 2^64-1" + _fetch_prior(prior, od))
 
         if flags & FETCH_FLAG_PRIORITY_PRESENT:
             publisher_priority = buf.pull_uint8()

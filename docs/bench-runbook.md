@@ -56,77 +56,30 @@ asymmetric pair measures the smaller half.
 reboot or a resize and reverts silently, so an untuned host still
 produces a plausible-looking result.
 
-### Persistent (sysctl, survives reboot)
+The settings for relay and load hosts alike (kernel buffers, NIC queues and
+qdisc, MTU, connection tracking, CPU placement, load-host limits) are in
+moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). Its
+`bin/testbed-tune.sh` applies them, and `--check` reports them. Two matter
+most here: `fq_codel`, not `fq`, because a relay serves every subscriber from
+one UDP socket; and checking again after every reboot or resize.
 
-```
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 8388608
-net.core.wmem_default = 8388608
-net.ipv4.udp_mem = 1048576 1572864 2097152
-net.ipv4.udp_rmem_min = 262144
-net.ipv4.udp_wmem_min = 262144
-net.core.netdev_max_backlog = 250000
-net.core.netdev_budget = 1200
-net.core.netdev_budget_usecs = 12000
-net.core.optmem_max = 1048576
-```
+### Emulated RTT
 
-Plus file descriptors, since every subscriber costs some:
-`* soft nofile 1048576` and `* hard nofile 1048576`.
-
-### Not persistent (device and sysfs, reset on reboot or reshape)
-
-- **Queueing discipline — `fq_codel`, not `fq`.** This one matters more
-  than it looks. `fq` classifies by socket, and a relay serves every
-  subscriber from a single UDP socket, so all of them collapse into one
-  flow capped at a 100-packet flow limit. `fq_codel` hashes the 5-tuple
-  instead, giving each subscriber its own queue, so one backlogged peer
-  cannot head-of-line everyone else. `pfifo_fast` is the neutral
-  baseline; `fq` is the instructive bad comparison.
-
-  ```
-  tc qdisc add dev $IF root fq_codel limit 200000 flows 65536 \
-      target 20ms interval 200ms memory_limit 536870912 noecn
-  ```
-
-  Target and interval are deliberately well above default. The relay is
-  what is being measured, and codel dropping into a standing queue shows
-  up as retransmits that belong to the AQM, not the relay. Raise `flows`
-  and `limit` past the subscriber count for the same reason.
-
-- **Transmit queue**: `ip link set dev $IF txqueuelen 20000`.
-
-- **NIC queues and rings**: ask for one combined queue per CPU and take
-  what the driver grants (virtio exposes a single queue on small shapes),
-  then set the ring sizes to the hardware maximum.
-
-  ```
-  ethtool -L $IF combined <ncpu>      # may be refused; that is fine
-  ethtool -G $IF rx <max> tx <max>
-  ```
-
-- **RPS, only when the NIC has one RX queue.** With a single hardware
-  queue every packet is processed on one core's softirq, which caps
-  receive well below what the cores could do. Spread it in software with
-  an all-CPU mask in `rps_cpus`, `net.core.rps_sock_flow_entries=65536`
-  and a matching `rps_flow_cnt`. Once the NIC has real queues, RPS is
-  pure overhead — turn it off.
-
-- **Emulated RTT**, when testing a WAN-shaped path. `netem` installs as
-  the *root* qdisc and would otherwise discard the fq_codel tuning above,
-  so attach fq_codel as its child rather than replacing it. netem's own
+- **Between two hosts.** `netem` installs as the *root* qdisc and would
+  otherwise discard the tuned `fq_codel`, so attach `fq_codel` as its child
+  rather than replacing it. netem's own
   queue has to hold a full delay-bandwidth product or it drops on its
   own: at 10 Gbps and 50 ms that is around 60k packets.
 
   ```
   tc qdisc add dev $IF root handle 1: netem delay <ms>ms limit 200000
-  tc qdisc add dev $IF parent 1:1 handle 10: fq_codel <as above>
+  tc qdisc add dev $IF parent 1:1 handle 10: fq_codel limit 200000 flows 65536 \
+      target 20ms interval 200ms memory_limit 536870912 noecn
   ```
 
   Applied on both hosts, so the resulting RTT is twice the one-way value.
 
-- **Emulated RTT on one host.** `loopback_bench --rtt-ms MS` re-runs
+- **On one host.** `loopback_bench --rtt-ms MS` re-runs
   itself in a private network namespace and puts `netem delay MS/2` on
   that namespace's `lo`; the host's network is untouched. `--link-mbps`
   adds a rate cap and `--loss` random loss. One qdisc carries both
@@ -141,12 +94,40 @@ Plus file descriptors, since every subscriber costs some:
 
 ### Verify before trusting a number
 
-Re-read the settings rather than assuming they took: interface, CPU
-count, queue counts, MTU, txqueuelen, the active qdisc, ring sizes, RPS
-mask and flow entries, `net.core.wmem_max` / `rmem_max`, the hard
-`nofile` limit, and whether GSO is on. A check that changes nothing and
-only reports is the right thing to run immediately before a measured
-sweep.
+Run `testbed-tune.sh --check`, or the commands in HOST-TUNING.md §7,
+immediately before a measured sweep. It changes nothing and reports what is
+actually set.
+
+### Load-host density
+
+Every aiomoqt tool gives each subscriber its own QUIC session. They differ in
+what subscribers share:
+
+| tool | per process | per subscriber |
+|---|---|---|
+| `adaptive_bench --mode subs` | `--step-subs` subscribers on one picoquic worker | its own connection and source port |
+| `load_sim` | up to `--subs-per-proc` (100) subscriber slots | its own client: its own picoquic worker and socket |
+| `sub_bench`, `sub_media` | one session | |
+
+- **A shared worker is far cheaper** than one per subscriber. A tool of your
+  own gets it with `MOQTClient(shared_transport=SharedTransport(sockets=N))`:
+  one picoquic worker and, on Linux, N source ports taken in turn. Give it one
+  socket per session. Sessions on one port hash to one relay worker thread and
+  one queue at every hop (HOST-TUNING.md §4). On macOS they share one port.
+- **`--step-subs` is also the ramp's step** in flow D: workers start and stop
+  whole, so a larger batch packs more subscribers per process and moves the
+  ramp in coarser steps.
+- **`load_sim` runs a picoquic worker thread per subscriber,** so on a large
+  audience the thread, process and task limits in HOST-TUNING.md §4 bind
+  first.
+- **`--fc-window`** (16 MiB, per stream and per connection) bounds what each
+  subscriber can buffer. It fills only when a subscriber falls behind, but
+  size RAM and `udp_mem` for the worst case a run provokes.
+- **`--max-queued-bytes` and `--max-inflight-bytes` are publisher send
+  budgets** (aggregate, default 4 MiB; per stream, default 1 MiB), not
+  receive queues.
+- Keep each load host's busiest worker under the headroom in HOST-TUNING.md
+  §4: a ramp measures an overloaded load host as readily as the relay.
 
 ### Congestion control
 

@@ -571,8 +571,9 @@ async def test_a_refused_announcement_raises_and_start_retries():
     stub = _StubSession(refuse=1)
     agent = AgentSession(stub)
     wtr = agent.writer(_pub())
-    with pytest.raises(AgentError, match="announce agent failed"):
+    with pytest.raises(AgentError, match="announce agent failed") as err:
         await wtr.start()
+    assert (err.value.code, err.value.reason) == (0x1, "refused")
     assert not wtr.live
     await wtr.start()
     assert wtr.live
