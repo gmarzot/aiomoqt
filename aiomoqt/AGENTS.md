@@ -56,6 +56,10 @@ the subscription missed while it can still arrive in time (not after a `--delive
 live objects wait for it no longer than their own deadline, or a 0.5 s hold without one), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
+`pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
+draft-marzot-moq-analytics Metric Reports on its session and asks subscribers for theirs; `sub_media`
+reports as the catalog asks (`--analytics off` declines; `--analytics-allow HOST` for a collector
+off the relay's host); `aiomoqt.media.analytics`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
 that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
 `pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
