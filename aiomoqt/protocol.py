@@ -1359,6 +1359,12 @@ class _MOQTSessionMixin:
                 self._bind_object_handler(msg.track_alias, cb)
         elif self._is_error_response(msg):
             rid = getattr(msg, 'request_id', None)
+            kinds = getattr(self, '_request_kinds', None)
+            if kinds and kinds.get(rid) == (Publish, True):
+                # A refused PUBLISH owes no PUBLISH_DONE.
+                sid = self._bidi_streams.get(rid)
+                if sid is not None:
+                    self._fin_request_half(sid)
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
             self._subscriptions.pop(rid, None)
@@ -2874,6 +2880,8 @@ class _MOQTSessionMixin:
                 self._prioritise_control_stream(stream_id)
                 if isinstance(msg, Fetch):
                     self._note_fetch_stream(stream_id)
+                elif isinstance(msg, Publish):
+                    self._note_peer_publish(stream_id)
             # d18 §10 Table 5: only SETUP and GOAWAY ride the control
             # stream; a request there cannot own a reply stream, and
             # echoing a reply onto our control stream would mirror the
@@ -2965,8 +2973,11 @@ class _MOQTSessionMixin:
 
     # Read-only default for sessions built without __init__.
     _bidi_stream_requests: Dict[int, int] = MappingProxyType({})
-    # Ended halves of bound request streams: stream_id -> bits.
+    # Bound request streams' state: stream_id -> bits. Ended halves,
+    # and for the peer's PUBLISH whether our reply is still due.
     _LOCAL_HALF, _PEER_HALF = 1, 2
+    _PEER_PUBLISH, _REPLY_DUE = 4, 8
+    _BOTH_HALVES = _LOCAL_HALF | _PEER_HALF
     _request_stream_ends: Optional[Dict[int, int]] = None
     # Request stream -> the peer's REQUEST_UPDATE ids bound to it.
     _request_stream_updates: Optional[Dict[int, List[int]]] = None
@@ -2977,11 +2988,19 @@ class _MOQTSessionMixin:
         self._request_stream_updates.setdefault(stream_id, []).append(
             update_id)
 
+    def _note_peer_publish(self, stream_id: int) -> None:
+        if self._request_stream_ends is None:
+            self._request_stream_ends = {}
+        self._request_stream_ends[stream_id] = (
+            self._PEER_PUBLISH | self._REPLY_DUE)
+
     def _request_half_ended(self, stream_id: int, half: int) -> None:
         """Record an ended half of a bound request stream; with both
-        ended its bindings are released. The peer ending its half of our
-        request ends ours too, except a PUBLISH, whose PUBLISH_DONE may
-        still be due."""
+        ended its bindings are released. The peer ending its half ends
+        ours when we have nothing left to send (§6.4.2.2): on our
+        request, except a PUBLISH, whose PUBLISH_DONE may still be due;
+        on the peer's PUBLISH, which ends only after PUBLISH_DONE, once
+        we have replied."""
         request_id = self._bidi_stream_requests.get(stream_id)
         if request_id is None:
             if self._request_stream_ends:
@@ -2991,16 +3010,36 @@ class _MOQTSessionMixin:
             self._request_stream_ends = {}
         ends = self._request_stream_ends
         state = ends.get(stream_id, 0) | half
-        if state == self._LOCAL_HALF | self._PEER_HALF:
+        if state & self._BOTH_HALVES == self._BOTH_HALVES:
             ends.pop(stream_id, None)
             # A loop turn later: reply handlers parsed with the FIN run first.
             self._loop.call_soon(self._release_request_stream, stream_id)
             return
         ends[stream_id] = state
-        ours = request_id & 1 == (0 if self._is_client else 1)
-        if (half == self._PEER_HALF and ours
-                and self._request_kinds.get(request_id, (None,))[0]
-                is not Publish):
+        if half != self._PEER_HALF:
+            return
+        if request_id & 1 == (0 if self._is_client else 1):
+            if self._request_kinds.get(request_id, (None,))[0] is not Publish:
+                self.stream_fin(stream_id)
+        elif state & (self._PEER_PUBLISH | self._REPLY_DUE) == self._PEER_PUBLISH:
+            self.stream_fin(stream_id)
+
+    def _replied_on_request_stream(self, stream_id: int) -> None:
+        """A reply went out on `stream_id`. On the peer's PUBLISH that
+        has already ended it is all we owe: FIN a loop turn later, after
+        messages sent with it."""
+        state = self._request_stream_ends.get(stream_id, 0)
+        if not state & self._REPLY_DUE:
+            return
+        state &= ~self._REPLY_DUE
+        self._request_stream_ends[stream_id] = state
+        if state & self._PEER_HALF:
+            self._loop.call_soon(self._fin_replied_stream, stream_id)
+
+    def _fin_replied_stream(self, stream_id: int) -> None:
+        if (stream_id in self._bidi_stream_requests
+                and not (self._request_stream_ends or {}).get(stream_id, 0)
+                & self._LOCAL_HALF):
             self.stream_fin(stream_id)
 
     def _release_request_stream(self, stream_id: int) -> None:
@@ -3016,12 +3055,13 @@ class _MOQTSessionMixin:
         self._forget_fetch_stream(stream_id)
         if request_id is None:
             return
-        theirs = request_id & 1 != (0 if self._is_client else 1)
+        if request_id in getattr(self, '_tx_updates', ()):
+            self._fail_waiting_updates(request_id,
+                                       f"stream {stream_id} closed")
         for rid in (request_id, *updates):
             if self._bidi_streams.get(rid) == stream_id:
                 del self._bidi_streams[rid]
-            if theirs:
-                self._note_request_gone(rid)
+            self._note_request_gone(rid)
         self._peer_requests.pop(request_id, None)
 
     def _ingest_stream_data(self, stream_id: int, data, end_stream: bool) -> None:
@@ -4487,6 +4527,9 @@ class _MOQTSessionMixin:
         data = msg.serialize(prof=self._profile).data
         self._log_send(msg)
         self.stream_write(stream_id, data)
+        if self._request_stream_ends and isinstance(
+                msg, (PublishOk, RequestOk, RequestError)):
+            self._replied_on_request_stream(stream_id)
 
     def subgroup_header(self, track_alias: int, group_id: int,
                         **kwargs) -> SubgroupHeader:
@@ -5050,7 +5093,8 @@ class _MOQTSessionMixin:
         self._peer_requests[existing] = (kind, prefix)
         return None
 
-    # Request IDs the peer cancelled, oldest first; replies to them are dropped.
+    # Request IDs the peer cancelled or whose stream both ends closed,
+    # oldest first; messages for them are dropped.
     _gone_requests: Optional['OrderedDict[int, None]'] = None
     GONE_REQUESTS_MAX = 1024
 
@@ -5065,12 +5109,13 @@ class _MOQTSessionMixin:
     def _reply_to_gone_request(self, request_id: int,
                                msg: MOQTMessage) -> bool:
         """True, and the reply is dropped, when the peer has cancelled
-        the request (STOP_SENDING, reset, FIN, UNSUBSCRIBE, FETCH_CANCEL):
-        a handler answering after an await races the cancel."""
+        the request (STOP_SENDING, reset, FIN, UNSUBSCRIBE, FETCH_CANCEL)
+        or its stream is closed: a handler answering after an await races
+        the cancel."""
         if not self._gone_requests or request_id not in self._gone_requests:
             return False
-        control_log.debug(f"MOQT: request {request_id} cancelled by peer; "
-                          f"dropping {type(msg).__name__}")
+        control_log.debug(f"MOQT: request {request_id} cancelled or "
+                          f"closed; dropping {type(msg).__name__}")
         return True
 
     def _send_reply(self, request_id: int, msg: MOQTMessage,
@@ -6495,6 +6540,7 @@ class _MOQTSessionMixin:
             logger.info(f"MOQT: d18 namespace withdraw: reset request "
                         f"stream {stream_id} (request_id={request_id})")
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
+            self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
             self._bidi_streams.pop(request_id, None)
             self._fail_waiting_updates(request_id, "withdrawn")
             return None
