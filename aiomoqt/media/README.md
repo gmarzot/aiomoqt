@@ -190,6 +190,37 @@ Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`,
   fit a datagram; 69 no relay reachable, or every relay lost; 70 internal error, including an
   unreadable source.
 
+## Analytics
+
+`pub_media --analytics` asks subscribers for Metric Reports (draft-marzot-moq-analytics, JSON
+`draft-00`) with a catalog `publishTracks` entry, and reports its own on each relay session: one
+report per group on the analytics track, Group ID the report's `generatedAt` (kept increasing),
+object 0, publisher priority 255, held while the relay holds Forward State 0. Each reporter has a
+random 16-hex-digit id per session, filled in for `%reporterId%`; a member nobody measured is left
+out, never zero.
+
+| Flag | Effect |
+|---|---|
+| `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
+| `--analytics-track NAME` | Track name (default `qoe`) |
+| `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
+| `--analytics-sets LIST` | The sets subscribers are asked for (default `session,transport,inbound-track,inbound-media,playback`) |
+| `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
+
+Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
+stats, as `.session/metrics`), and per media track `outbound-track` and `media-source`.
+`sub_media` follows the catalog's entry unless `--analytics off`: its interval (at least 500 ms),
+only the sets listed, `session`, `transport`, `inbound-track`, `inbound-media` and, for an mpeg2ts
+track played out with `--ts-playout`, `playback`. A `connectionURI` gets a session of its own
+when it names the relay's host, or a host `--analytics-allow HOST` names (`*` for any), presenting
+`authInfo.cat` as its CAT (`base64:` and `hex:` decode, as token files do).
+
+For SRT parity `sub_media` adds members the draft does not define yet: on `inbound-track`
+`repairRequests`, `objectsRepaired` and `objectsRepairedLate` (with `--repair`); on `playback`
+`rebuffers` (re-syncs) and `packetsLate` (TS packets past their PCR time). PCR jitter is
+`inbound-media` `jitter`, output breaks `stallCount` and `totalStallTime`, skipped objects
+`objectsLost`, objects behind the output `objectsLate`.
+
 ## Recipes
 
 ```bash
@@ -295,6 +326,7 @@ Its other options:
 | `--analyze` | Measures delivery instead of writing files: latency, jitter, loss and reorder, group integrity, a playout model; `--report` writes them as CSV |
 | `--discover` | Finds the broadcast under a namespace prefix |
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
+| `--analytics auto\|off`, `--analytics-allow HOST` | Metric Reports as the catalog asks, see [Analytics](#analytics) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv

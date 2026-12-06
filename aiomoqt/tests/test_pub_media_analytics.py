@@ -52,8 +52,9 @@ def test_analytics_entry_round_trips(uri):
 
 
 @pytest.mark.parametrize('uri', [None, _COLLECTOR], ids=['session', 'uri'])
-def test_pub_media_entry_matches(uri):
-    t = pub_media._analytics_track('a/b', uri)
+def test_pub_media_entry_matches(monkeypatch, uri):
+    argv = ['--analytics'] + (['--analytics-collector', uri] if uri else [])
+    t = pub_media._analytics_track(_args(monkeypatch, '-N', 'a/b', *argv))
     assert t.to_dict() == _entry('a/b', uri)
 
 
