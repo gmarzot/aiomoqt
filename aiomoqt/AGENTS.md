@@ -48,10 +48,12 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
-`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time; `--ts --msfts` and
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and makes each
+mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time plus MS on the
+receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
 the subscription missed while it can still arrive in time (not after a `--delivery-timeout` reset;
-an mpeg2ts track's live objects wait for it no longer than their own hold), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
+live objects wait for it no longer than their own deadline, or a 0.5 s hold without one), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools

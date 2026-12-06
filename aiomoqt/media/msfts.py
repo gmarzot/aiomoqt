@@ -32,6 +32,7 @@ from .catalog import (
     INIT_TYPE_INLINE, Catalog, CatalogError, CatalogTrack, PACKAGING_MPEG2TS,
 )
 from .loc import LocFrame, LocTrackPublisher, LocTrackSubscriber
+from .order import HOLD_S, MediaClock, MediaOrder
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +58,6 @@ DEFAULT_PACKETS = 7
 FLUSH_S = 0.005
 # That gap is the longest in this window and the last.
 _GAP_WINDOW_US = 1_000_000
-# Longest a later group waits on the open one: long enough for a group
-# tail retransmitted at a few hundred ms RTT. Its stream end releases it.
-HOLD_S = 0.5
 # Without video, groups a second apart (90 kHz).
 _AUDIO_GROUP_PTS = 90_000
 # Warn when no random access point has started a group by then.
@@ -937,182 +935,8 @@ class TsPackager:
 
 # -- subscriber: objects back in order ---------------------------------
 
-class PacketOrder:
-    """Objects of an mpeg2ts track released in Group ID and Object ID
-    order (§5.1), each as soon as that order allows.
-
-    The first object pushed sets the start. Objects of a later group wait
-    while the current group is open; end_group() (its stream ended, or an
-    End of Group) releases them, and so does timeout() once they have
-    waited `hold_s` with no progress, skipping what is missing
-    (`skipped`). Groups passed to wait() are being repaired: the order
-    stops at each until its end_group() or that same deadline. A
-    repaired object (push() with `fetched`) is placed when the order has
-    not passed it and is never progress, so a repair cannot hold later
-    objects past their deadline. An object behind what was released is
-    dropped (`late`; `late_fetched` for a repaired one). Items are
-    opaque; None stands for a rejected object."""
-
-    def __init__(self, hold_s: float = HOLD_S):
-        self.hold_s = hold_s
-        self._started = False
-        self._group = 0
-        self._next = 0
-        self._done = False
-        self._held: Dict[int, Dict[int, Any]] = {}
-        self._ended: Set[int] = set()
-        self._since: Optional[float] = None
-        self._waiting: Set[int] = set()
-        # Held objects that came from a repair.
-        self._fetched: Set[Tuple[int, int]] = set()
-        self.late = 0
-        self.late_fetched = 0
-        self.skipped = 0
-
-    @property
-    def deadline(self) -> Optional[float]:
-        """When timeout() gives up waiting; None when nothing waits."""
-        if self._since is None:
-            return None
-        return self._since + self.hold_s
-
-    @property
-    def held(self) -> int:
-        return sum(len(h) for h in self._held.values())
-
-    def push(self, group: int, obj: int, item, now: float,
-             fetched: bool = False) -> List[tuple]:
-        """(group, object, item) of each object this one releases."""
-        out: List[tuple] = []
-        if not self._started:
-            self._started = True
-            self._group, self._next = group, obj
-        cur = self._group
-        if group < cur or (group == cur and obj < self._next):
-            if fetched:
-                self.late_fetched += 1
-            else:
-                self.late += 1
-            return out
-        if group == cur and obj == self._next:
-            out.append((group, obj, item))
-            self._next += 1
-        elif (self._done and obj == 0 and group > cur
-              and not any(g < group for g in self._held)
-              and not any(w < group for w in self._waiting)):
-            self._group, self._next, self._done = group, 1, False
-            out.append((group, obj, item))
-        else:
-            self._held.setdefault(group, {})[obj] = item
-            if fetched:
-                self._fetched.add((group, obj))
-        self._settle(now, out, bool(out) and not fetched)
-        return out
-
-    def wait(self, groups) -> None:
-        """Objects of `groups` are still to come, from a repair."""
-        self._waiting.update(g for g in groups
-                             if not self._started or g >= self._group)
-
-    def passed(self, group: int, obj: int) -> bool:
-        """The order has released past Location {group, obj}."""
-        return self._started and (group, obj) < (self._group, self._next)
-
-    def left(self, group: int, obj: int, now: float) -> float:
-        """Seconds before the order passes Location {group, obj}: 0 once
-        it has, what is left of the hold while objects are held, else a
-        whole hold."""
-        if self.passed(group, obj):
-            return 0.0
-        due = self.deadline
-        return self.hold_s if due is None else max(0.0, due - now)
-
-    def end_group(self, group: int, now: float) -> List[tuple]:
-        """Group `group` delivers nothing more."""
-        out: List[tuple] = []
-        self._waiting.discard(group)
-        if not self._started or group < self._group:
-            return out
-        if group == self._group:
-            self._done = True
-        else:
-            self._ended.add(group)
-        self._settle(now, out, False)
-        return out
-
-    def timeout(self, now: float) -> List[tuple]:
-        """Past the deadline, skip to the next object held."""
-        out: List[tuple] = []
-        due = self.deadline
-        if due is None or now < due or not self._held:
-            return out
-        g = min(self._held)
-        if g != self._group:
-            self._group, self._done = g, False
-        self._next = min(self._held[g])
-        self.skipped += 1
-        self._since = None
-        self._settle(now, out, False)
-        return out
-
-    def gap(self) -> Optional[Tuple[int, int, int]]:
-        """(group, first, end) of the objects the order waits for: first
-        to end - 1 of group, or to its end when end is 0; None when
-        nothing is held."""
-        if not self._held:
-            return None
-        if self._done:
-            g, first = min(self._held), 0
-        else:
-            g, first = self._group, self._next
-        h = self._held.get(g)
-        return g, first, (min(h) if h else 0)
-
-    def drain(self) -> List[tuple]:
-        """Everything held, in order."""
-        out = [(g, o, self._held[g][o]) for g in sorted(self._held)
-               for o in sorted(self._held[g])]
-        self._held.clear()
-        self._fetched.clear()
-        self._since = None
-        return out
-
-    def _settle(self, now: float, out: List[tuple],
-                progressed: bool) -> None:
-        fetched = self._fetched
-        while True:
-            g = self._group
-            h = self._held.get(g)
-            while h and self._next in h:
-                out.append((g, self._next, h.pop(self._next)))
-                if fetched and (g, self._next) in fetched:
-                    fetched.discard((g, self._next))
-                else:
-                    progressed = True
-                self._next += 1
-            if h is not None and not h:
-                del self._held[g]
-            if g in self._ended:
-                self._ended.discard(g)
-                self._done = True
-            if self._done:
-                nxt = min(self._held) if self._held else None
-                gap = [w for w in self._waiting if w > g]
-                if gap and (nxt is None or min(gap) < nxt):
-                    self._group, self._next, self._done = min(gap), 0, False
-                    continue
-                if nxt is not None and 0 in self._held[nxt]:
-                    self._group, self._next, self._done = nxt, 0, False
-                    continue
-            break
-        self._ended = {e for e in self._ended if e > self._group}
-        self._waiting = {w for w in self._waiting if w >= self._group}
-        if fetched:
-            self._fetched = {k for k in fetched if k[0] >= self._group}
-        if not self._held:
-            self._since = None
-        elif progressed or self._since is None:
-            self._since = now
+# The order a subscriber releases objects in, shared by every packaging.
+PacketOrder = MediaOrder
 
 
 # -- tracks ---------------------------------------------------------------
@@ -1212,22 +1036,29 @@ class MsftsTrackPublisher(LocTrackPublisher):
 class MsftsTrackSubscriber(LocTrackSubscriber):
     """Subscribes to an mpeg2ts track. on_frame(frame, group_id,
     object_id) gets the objects in Group ID and Object ID order through
-    a PacketOrder; on_arrival sees them as they arrive. Each frame
+    a MediaOrder; on_arrival sees them as they arrive. Each frame
     carries `rx_ns`, its object's network arrival, and `src`, "live" or
     "fetch". An object that is not whole source packets of
     `packet_size` is rejected (`objects_rejected`). `order` counts late
     and skipped objects.
 
+    With `deadline_s` (the subscription's delivery timeout) each object
+    is due its media time plus that budget: its PCR, or the last one
+    before it, through `playout_clock` (raw 27 MHz PCR to monotonic ns,
+    None while unknown; a TsPlayout's pcr_wall_ns()) when set, else a
+    MediaClock. Without it the order holds `hold_s` from its last
+    progress.
+
     With `repair_s`, Objects the subscription will not deliver (the rest
     of a group whose stream was reset other than by DELIVERY_TIMEOUT,
     groups skipped over but not right after such a reset, objects the
-    order has waited half its hold for)
+    order has waited half its hold or budget for)
     are FETCHed from the publisher one subscriber priority below the
     subscription, when the time before the order passes them exceeds the
     session's smoothed RTT (`repairs_skipped` otherwise). The order waits
-    for a repair only within its own hold, which repaired Objects do not
-    extend: one is placed if the order has not passed it, else dropped
-    (`repairs_late`). A FETCH not
+    for a repair only until its own deadline, which repaired Objects do
+    not extend: one is placed if the order has not passed it, else
+    dropped (`repairs_late`). A FETCH not
     done in `repair_s` is cancelled: `repairs` FETCHes sent, `repaired`
     Objects placed, `repairs_expired` given up. A FETCH refused, cut
     short or empty is sent again through each session `repair_sources()`
@@ -1240,13 +1071,19 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                  on_arrival: Optional[Callable] = None,
                  auth_token: Optional[bytes] = None,
                  timestamp_errors: str = 'cancel',
-                 repair_s: float = 0.0):
+                 repair_s: float = 0.0, deadline_s: float = 0.0):
         super().__init__(session, namespace, cast(str, trackname),
                          on_frame=on_frame, auth_token=auth_token,
                          on_arrival=on_arrival,
                          timestamp_errors=timestamp_errors)
         self.packet_size = packet_size
-        self.order = PacketOrder(hold_s)
+        self.order = MediaOrder(hold_s, budget_s=deadline_s or None)
+        self.playout_clock: Optional[Callable[[int], Optional[int]]] = None
+        self._clock = MediaClock()
+        # The last live PCR (27 MHz, unwrapped); the media time of the
+        # last live and last fetched object, for objects with no PCR.
+        self._pcr: Optional[int] = None
+        self._media_at: Dict[bool, float] = {}
         self.repair_s = repair_s
         self.repairs = 0
         self.repaired = 0
@@ -1451,9 +1288,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             if self.objects_rejected <= 3:
                 logger.warning(f"msfts: {self.trackname}: object "
                                f"{group_id}.{msg.object_id} rejected: {e}")
-            self._release(self.order.push(group_id, msg.object_id, None,
-                                          _loop_time(),
-                                          fetched=self._src == 'fetch'))
+            now = _loop_time()
+            self._release(self.order.push(
+                group_id, msg.object_id, None, now,
+                fetched=self._src == 'fetch',
+                media_at=self._media_time(payload, now)))
             return None
         return payload
 
@@ -1462,10 +1301,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         fetched = self._src == 'fetch'
         frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
         frame.src = self._src
-        late = self.order.late_fetched
-        out = self.order.push(group_id, object_id, frame, _loop_time(),
-                              fetched=fetched)
-        if fetched and self.order.late_fetched == late:
+        order = self.order
+        dropped = order.late_fetched + order.early
+        now = _loop_time()
+        out = order.push(group_id, object_id, frame, now, fetched=fetched,
+                         media_at=self._media_time(frame.payload, now))
+        if fetched and order.late_fetched + order.early == dropped:
             self.repaired += 1
         self._release(out)
 
@@ -1481,7 +1322,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         due = self.order.deadline
         if due is not None and self._stall() is not None:
             # A stall is FETCHed halfway, while it can still arrive.
-            due -= self.order.hold_s / 2
+            due -= self.order.span / 2
         if due == self._due:
             return
         if self._timer is not None:
@@ -1514,16 +1355,56 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._stalls.add((g, first))
             if self._repair(g, first, g, end_object=end):
                 logger.info(f"msfts: {self.trackname}: no object "
-                            f"{g}.{first} in {self.order.hold_s / 2:g} s; "
+                            f"{g}.{first} in {self.order.span / 2:g} s; "
                             f"fetching it")
             self._release([])
             return
         released = self.order.timeout(_loop_time())
         if released:
+            why = ("past its deadline" if self.order.budget_s
+                   else f"in {self.order.hold_s:g} s")
             logger.warning(f"msfts: {self.trackname}: no end of the open "
-                           f"group in {self.order.hold_s:g} s; skipped "
-                           f"ahead")
+                           f"group {why}; skipped ahead")
         self._release(released)
+
+    def _media_time(self, payload, now: float) -> Optional[float]:
+        """The object's media time on the loop clock, s: by its first
+        PCR, or the last one before it; None without a budget or a PCR
+        yet, or when the playout clock puts it implausibly far off."""
+        if self.order.budget_s is None:
+            return None
+        fetched = self._src == 'fetch'
+        raw = first_pcr(payload, self.packet_size)
+        if raw is None:
+            return self._media_at.get(fetched)
+        last = self._pcr
+        full = raw if last is None else last + (raw - last) % _PCR_WRAP
+        if last is not None and full - last >= _PCR_WRAP // 2:
+            full -= _PCR_WRAP
+        if not fetched:
+            self._pcr = full
+        at = None
+        clock = self.playout_clock
+        if clock is not None:
+            ns = clock(raw)
+            if ns is not None and abs(ns / 1e9 - now) < MediaClock.JUMP_S:
+                at = ns / 1e9
+        if at is None:
+            at = self._clock.at(full / 27_000_000, now, not fetched)
+        self._media_at[fetched] = at
+        return at
+
+
+def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
+    """The first PCR (27 MHz) among an object's packets, or None."""
+    pre = packet_size - TS_PACKET
+    for i in range(pre, len(payload) - TS_PACKET + 1, packet_size):
+        if (payload[i + 3] & 0x20 and payload[i + 4] >= 7
+                and payload[i + 5] & 0x10):
+            b = payload[i + 6:i + 12]
+            return ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
+                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]))
+    return None
 
 
 def _srtt_s(session) -> Optional[float]:
@@ -1552,6 +1433,7 @@ __all__ = [
     "HOLD_S", "MODES", "MODE_UNMODIFIED_PROGRAM",
     "MODE_UNMODIFIED_MULTIPLEX", "MODE_PER_PROGRAM", "MODE_ES_PACKETS",
     "MsftsError", "MsftsTrack", "TsObject", "TsPackager", "PacketOrder",
+    "first_pcr",
     "PcrTimestamps", "MsftsTrackPublisher", "MsftsTrackSubscriber",
     "check_payload",
     "catalog_track", "init_data_ref", "track_init", "track_issues",

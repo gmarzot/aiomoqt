@@ -173,6 +173,48 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
 
 
 @requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_playout_and_analysis_with_a_deadline(monkeypatch, capsys,
+                                                   tmp_path, use_quic):
+    """--delivery-timeout puts the order on the playout model's PCR
+    clock; analysis, the arrival log and the output are as without."""
+    data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=4)
+    out, log = tmp_path / 'out.ts', tmp_path / 'pcr.jsonl'
+    lanes = []
+    orig = sub_media._TsLane.start
+
+    def spy(self, entry, track, init=None):
+        lanes.append(self)
+        return orig(self, entry, track, init)
+    monkeypatch.setattr(sub_media._TsLane, 'start', spy)
+    rc = await _through_relay(
+        monkeypatch, _PORT + 22 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 4), '--msfts'],
+        ['--ts-out', str(out), '--ts-playout', '300', '--analyze', '-i', '1',
+         '--arrival-log', str(log), '--delivery-timeout', '500', '-t', '30'])
+    assert rc == 0
+    track = lanes[0].track
+    assert track.order.budget_s == 0.5
+    assert track.playout_clock == lanes[0].player.pcr_wall_ns
+    assert track.order.late == 0 and track.order.skipped == 0
+    with open(os.path.join(os.path.dirname(__file__), 'vectors',
+                           'ts_analysis_schema.json')) as fh:
+        schema = json.load(fh)
+    lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()
+             if ln.startswith('{')]
+    for line in lines:
+        jsonschema.validate(line, schema)
+    summary = lines[-1]
+    assert summary['type'] == 'summary' and summary['ts_packets'] > 0
+    assert summary['playout']['late'] == 0
+    played = out.read_bytes()
+    assert played and data.endswith(_past_catalog_psi(played, data))
+    pcrs = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert len(pcrs) == summary['pcr']['count'] > 50
+    assert all(r['src'] == 'live' and r['rx_ns'] for r in pcrs)
+
+
+@requires_certs
 @pytest.mark.parametrize('size', [188, 192])
 async def test_udp_in_and_out(monkeypatch, tmp_path, size):
     data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=5)
