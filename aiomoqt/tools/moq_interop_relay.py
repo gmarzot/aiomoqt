@@ -3600,9 +3600,10 @@ class _RelayedTrack:
             first = None
             # A track with fewer viewers than FANOUT_MIN and no fanout
             # state takes the lanes path alone.
-            if _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
-                            or self._fanout_first
-                            or self._fanout_dg is not None):
+            fanned = _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
+                                  or self._fanout_first
+                                  or self._fanout_dg is not None)
+            if fanned:
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
@@ -3664,8 +3665,9 @@ class _RelayedTrack:
                                 and not self._fanout_short):
                             first = []
             order = list(targets)
-            if len(order) > 1:
-                # The last write of each object moves between viewers.
+            if fanned and len(order) > 1:
+                # On a fanout track the last write of each object moves
+                # between viewers.
                 k = self._turn % len(order)
                 self._turn += 1
                 if k:

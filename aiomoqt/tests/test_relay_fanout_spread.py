@@ -5,7 +5,7 @@ once all have joined.
 Measured by rank, not absolute latency, so a busy host does not decide
 it: per object, the spread between the first and the last viewer to get
 it, and which viewer was last. Once all have joined no viewer is last
-for most objects, and fanout spreads them no wider than its lanes do. A host whose lanes alone
+for most objects with fanout on, and fanout spreads them no wider than its lanes do. A host whose lanes alone
 spread the viewers past a frame interval, with fewer viewers too, skips;
 macOS reports the spread comparison without asserting it."""
 import asyncio
@@ -249,12 +249,12 @@ async def test_fanout_spreads_viewers_no_wider_than_lanes(use_quic,
     for window in (0, 1):
         for name in ("video", "audio"):
             on, off = res[True][window][name], res[False][window][name]
-            # No viewer is last for most objects once all have joined: the
-            # last turn moves. In the ramp, joiners still catching up are
-            # last for their group, so its share is only reported.
+            # With fanout on, no viewer is last for most objects once all
+            # have joined: the last turn moves. In the ramp, joiners still
+            # catching up are last for their group, so its share is only
+            # reported.
             if window:
                 assert on[2] <= share, (window, name, summary)
-                assert off[2] <= share, (window, name, summary)
             # Fanout spreads the viewers no wider than its lanes.
             if on[1] > 1.5 * off[1] + 5.0:
                 wider.append((window, name))

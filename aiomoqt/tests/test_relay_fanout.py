@@ -1003,6 +1003,41 @@ async def test_one_object_subgroups_take_no_fanout_candidacy(fake_relay,
         assert [end for _b, end in v.streams()] == ["fin"] * 10
 
 
+async def test_without_fanout_the_write_order_stays_fixed(fake_relay,
+                                                         monkeypatch):
+    """With fanout off, every object is written to the viewers in the same
+    order: the per-object rotation is a fanout track's only."""
+    t = _FakeTransport()
+    viewers = [_FakeViewer(t), _FakeViewer(t), _FakeViewer(t)]
+    track = fake_relay(viewers, fanout=False)
+    want = list(track.downstream)
+    calls = []
+    real_lane, real_obj = track._lane, track.on_object
+
+    def lane(d):
+        calls.append(d)
+        return real_lane(d)
+
+    def on_object(*a, **k):
+        calls.append(None)
+        return real_obj(*a, **k)
+    monkeypatch.setattr(track, "_lane", lane)
+    monkeypatch.setattr(track, "on_object", on_object)
+    await _feed(track, viewers, groups=3, objects=4)
+    runs, cur = [], None
+    for c in calls:
+        if c is None:
+            cur = []
+            runs.append(cur)
+        elif cur is not None and c not in cur:
+            cur.append(c)
+    runs = [r for r in runs if r]
+    assert len(runs) >= 12, len(runs)
+    assert all(r == want for r in runs), runs
+    for v in viewers:
+        assert [end for _b, end in v.streams()] == ["fin"] * 3
+
+
 @needs_fanout
 async def test_a_subgroup_delivery_timeout_still_resets(fake_relay):
     """§8 SUBGROUP_DELIVERY_TIMEOUT: a stream its viewer's transport has
