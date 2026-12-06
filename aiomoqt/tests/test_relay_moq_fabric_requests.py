@@ -1,7 +1,9 @@
 """aiomoqt-relay as a moq-fabric node, requests that arrive ahead of or
 around the fabric's state: a SUBSCRIBE before the track's announcement
-(PUBLISH and namespace) held, then served or refused DOES_NOT_EXIST.
-Two tracks on one session, raw QUIC and WebTransport."""
+(PUBLISH and namespace) held, then served or refused DOES_NOT_EXIST;
+a track the fabric announces offered to SUBSCRIBE_TRACKS subscribers,
+before and after they subscribe. Two tracks on one session, raw QUIC
+and WebTransport."""
 import asyncio
 
 import pytest
@@ -80,3 +82,52 @@ async def test_a_subscribe_nothing_announces_is_refused_after_the_hold(
             assert code == RequestErrorCode.DOES_NOT_EXIST
             assert 0.4 <= waited < 3.0
         assert (NS_T, b"video") not in relay._tracks
+
+
+# -- fabric PUBLISHes offered to SUBSCRIBE_TRACKS -------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["before", "after"])
+@_TRANSPORTS
+async def test_fabric_tracks_are_offered_to_subscribe_tracks(order,
+                                                             use_quic):
+    case = 6 + 2 * (order == "after") + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            session = await connect()
+            viewer = _Viewer(session)
+            tracks = {}
+
+            def publish():
+                tracks.update({n: pub.publish(NS, n) for n in NAMES})
+
+            if order == "after":
+                publish()
+                await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                         for n in NAMES))
+            await session.subscribe_tracks(namespace=NS, wait_response=True)
+            if order == "before":
+                publish()
+            offered = set()
+            for _ in NAMES:
+                offer = await session.await_publish(timeout=5.0)
+                assert tuple(offer.track_namespace) == NS_T
+                offered.add(offer.track_name)
+                session._track_aliases[offer.track_alias] = offer.request_id
+                session.register_object_handler(offer.track_alias,
+                                                viewer._on_object)
+                session.publish_ok(offer, forward=1)
+            assert offered == {n.encode() for n in NAMES}
+            feeder = _Feeder(tracks)
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            g0 = feeder.groups
+            await _until(lambda: feeder.groups >= g0 + 4)
+            await feeder.stop()
+            await asyncio.sleep(0.2)
+            for n in NAMES:
+                _complete(viewer.got[n])
+                assert relay._fabric_fed(relay._tracks[(NS_T, n.encode())])

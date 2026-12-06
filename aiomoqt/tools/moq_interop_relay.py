@@ -7642,6 +7642,9 @@ async def _on_subscribe_namespace(session, msg):
         if _prefix_covers(prefix, key[0]) and (
                 track.pending_publish or track.upstream):
             asyncio.create_task(_offer_track(session, track, key))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session))
 
 
 def _known_namespaces(prefix) -> list:
@@ -7736,6 +7739,9 @@ async def _on_subscribe_tracks(session, msg):
                 continue
             asyncio.create_task(
                 _offer_track(session, track, key, msg.request_id))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session, msg.request_id))
 
 
 async def _on_track_status(session, msg):
@@ -8851,6 +8857,26 @@ def _subscribe_fabric(key, source):
     return track
 
 
+async def _offer_from_fabric(key, session=None, request_id=None) -> None:
+    """§9.5: a track the fabric announces by name is offered as a local
+    PUBLISH is: pulled, then offered to each matching SUBSCRIBE_TRACKS
+    subscriber, or to `session`'s `request_id` only. A track already
+    relayed was offered when it arrived."""
+    track = _tracks.get(key)
+    if track is not None and _track_live(track):
+        return
+    if session is None and not any(_prefix_covers(prefix, key[0])
+                                   for _s, prefix, _r in _track_subs):
+        return
+    track, _refusal = await _establish_upstream(*key)
+    if track is None or not _fabric_fed(track):
+        return
+    if session is None:
+        _offer_to_track_subs(track)
+    elif _track_sub_admits(session, request_id, track):
+        await _offer_track(session, track, key, request_id)
+
+
 def _addr_text(host, port) -> str:
     return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
 
@@ -8925,6 +8951,12 @@ class _Fabric:
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})
 
+    def track_keys(self, prefix) -> list:
+        """(ns, name) of each track announced by name under `prefix`."""
+        return list({(a.namespace, a.name) for a in self.announced.values()
+                     if not a.is_namespace
+                     and _prefix_covers(prefix, a.namespace)})
+
     def _on_announce(self, ann, present) -> None:
         if ann.source == self.node.node_id:
             return
@@ -8944,6 +8976,8 @@ class _Fabric:
                             f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
+                if not ann.is_namespace:
+                    _spawn(_offer_from_fabric((ann.namespace, ann.name)))
         elif key in self.announced and key not in self._expiring:
             self._expiring[key] = asyncio.get_running_loop().call_later(
                 FABRIC_WITHDRAW_GRACE_S, self._expire, key)
