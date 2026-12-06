@@ -126,6 +126,10 @@ class LocTrackPublisher(PublishedTrack):
     refuses FETCH.
     """
 
+    # Object properties depend on the peer's session (the timestamp ids of
+    # its draft), so they are built per peer and per FETCH.
+    _session_properties = True
+
     def __init__(self, session, namespace: str, trackname: str, *,
                  config: Optional[bytes] = None,
                  mapping: StreamMapping = StreamMapping.PER_GROUP,
@@ -271,6 +275,15 @@ class LocTrackPublisher(PublishedTrack):
                 exts[self._config_id] = self.config
         return exts
 
+    def _properties(self, frame: LocFrame, group_start: bool):
+        """An object's properties for its write and the FETCH history: a
+        callable taking the session, else the properties themselves (None
+        for none), which the history holds without the frame."""
+        if self._session_properties:
+            return functools.partial(self._object_extensions, frame,
+                                     group_start)
+        return self._object_extensions(frame, group_start) or None
+
     @staticmethod
     def _next_group(frame: LocFrame, group_id: int) -> int:
         """The group a key frame opens: its `group_id` when above the
@@ -334,8 +347,7 @@ class LocTrackPublisher(PublishedTrack):
                         continue
                     if frame.subgroup_start and obj_id:
                         subgroup = obj_id
-                    exts = functools.partial(self._object_extensions, frame,
-                                             obj_id == 0)
+                    exts = self._properties(frame, obj_id == 0)
                     if subgroup:
                         self._on_produced(group_id, obj_id, payload, exts,
                                           subgroup_id=subgroup)
@@ -364,8 +376,7 @@ class LocTrackPublisher(PublishedTrack):
             if payload is None:
                 self.frames_dropped += 1
                 continue
-            exts = functools.partial(self._object_extensions, frame,
-                                     group_start)
+            exts = self._properties(frame, group_start)
             if frame.subgroup_start and not group_start:
                 subgroup = obj_id
                 await out.write(group_id, obj_id, payload, extensions=exts,

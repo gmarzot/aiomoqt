@@ -1033,6 +1033,7 @@ class MsftsTrackPublisher(LocTrackPublisher):
     `pcr_steps` is the source PCR steps its packager has seen."""
 
     pcr_steps = 0
+    _session_properties = False
 
     def __init__(self, session, namespace: str, trackname: str, *,
                  priority: int = 128, fetch_history_bytes: int = 0,

@@ -337,11 +337,15 @@ async def test_the_repair_gate_counts_to_the_deadline(rtt_s, sent, draft,
         await _until(lambda: (3, _PER_GROUP - 1) in released, 10,
                      lambda: sorted(released)[-3:])
         await asyncio.sleep(0.2)
-        counts = (sub.repairs, sub.repaired, sub.repairs_skipped)
+        counts = (sub.repairs, sub.repaired, sub.repairs_skipped,
+                  sub.order.late_fetched)
     if sent:
-        assert counts[0] == 1 and counts[1] >= 1, counts
+        # The gate sends it; whether its objects beat the deadline is the
+        # host's round trip.
+        assert counts[0] == 1 and counts[2] == 0, counts
+        assert counts[1] + counts[3] >= 1, counts
     else:
-        assert counts == (0, 0, 1), counts
+        assert counts[:3] == (0, 0, 1), counts
     assert HOLD_S > 0.4 > _D
 
 
