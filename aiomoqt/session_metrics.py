@@ -1,0 +1,213 @@
+"""Session-level metrics track (experimental).
+
+Each end of a session can serve its own view of that session on a track
+in the reserved `.session` namespace (d22 §6.5, §2.4.3, §16.10; d18
+§3.2.1-2): the implementation manages it, applications cannot publish
+under `.session`, and relays do not forward it. No `.session` names are
+registered yet, so the name below is provisional.
+
+One object per group, one group per second, at publisher priority 255,
+while the peer is subscribed; nothing is sent, and no timer runs,
+otherwise. The payload is compact JSON (SNAPSHOT_FIELDS, then the app
+hook's keys). A field whose source reports nothing is left out.
+"""
+import asyncio
+import json
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from .track import PublishedTrack
+from .utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Provisional Full Track Name: (namespace, track name).
+METRICS_NAME: Tuple[Tuple[bytes, ...], bytes] = ((b".session",), b"metrics")
+
+INTERVAL_S = 1.0
+PRIORITY = 255
+
+# (snapshot field, aiopquic path_quality key)
+_PATH_FIELDS = (
+    ("rtt_us", "rtt"),
+    ("rtt_min_us", "rtt_min"),
+    ("rtt_var_us", "rtt_variant"),
+    ("cwnd_bytes", "cwin"),
+    ("bytes_in_flight", "bytes_in_transit"),
+)
+_PATH_COUNTERS = (
+    ("packets_sent", "sent"),
+    ("packets_lost", "lost"),
+    ("timer_losses", "timer_losses"),
+    ("spurious_losses", "spurious_losses"),
+    ("bytes_sent", "bytes_sent"),
+    ("bytes_received", "bytes_received"),
+)
+_SEND_COUNTERS = ("objects_sent", "objects_shed", "objects_expired",
+                  "streams_expired")
+
+# The session's own fields, in payload order.
+SNAPSHOT_FIELDS = (
+    "t_ms", "draft", "transport",
+    *(f for f, _ in _PATH_FIELDS),
+    "pacing_rate_bps", "send_rate_bps", "recv_rate_bps",
+    *(f for f, _ in _PATH_COUNTERS),
+    *_SEND_COUNTERS,
+)
+
+
+def _name_str() -> Tuple[str, str]:
+    ns, name = METRICS_NAME
+    return "/".join(f.decode() for f in ns), name.decode()
+
+
+def _subscriptions(session):
+    """The publisher-side subscriptions `session` holds: those its
+    requests are bound to and those of the tracks attached to it, the
+    metrics track excluded."""
+    own = session._metrics_track
+    subs = {}
+    for entry in list(session._requests.values()):
+        if entry.sub is not None and entry.track is not own:
+            subs[id(entry.sub)] = entry.sub
+    for track in list(session._published_tracks.values()):
+        for sub in getattr(track, "_subs", ()):
+            if sub.session is session:
+                subs[id(sub)] = sub
+    return subs.values()
+
+
+def send_counters(session) -> Dict[str, int]:
+    """Objects sent, shed and expired and subgroup streams expired over
+    the deliveries of the tracks `session` serves; empty when none has
+    one."""
+    out = dict.fromkeys(_SEND_COUNTERS, 0)
+    seen = False
+    for sub in _subscriptions(session):
+        d = sub.delivery
+        if d is None:
+            continue
+        seen = True
+        out["objects_sent"] += d.objects_sent
+        lane = d.lane
+        if lane is not None:
+            out["objects_shed"] += lane.shed
+            out["objects_expired"] += lane.expired
+        timer = d._subgroups
+        if timer is not None:
+            out["streams_expired"] += timer.expired
+    return out if seen else {}
+
+
+class _Rates:
+    """Byte counters at the previous sample, for rates over the interval."""
+
+    __slots__ = ("t", "sent", "received")
+
+    def __init__(self):
+        self.t: Optional[float] = None
+        self.sent: Optional[int] = None
+        self.received: Optional[int] = None
+
+
+def snapshot(session, rates: _Rates,
+             source: Optional[Callable[[], Dict[str, Any]]] = None
+             ) -> Dict[str, Any]:
+    """This end's view of `session`. `rates` holds the previous sample of
+    the caller's series; `source` adds app keys that do not collide."""
+    pq = session._path_stats()
+    snap: Dict[str, Any] = {
+        "t_ms": int(time.time() * 1000),
+        "draft": session.negotiated_draft,
+        "transport": "webtransport" if session._is_wt else "quic",
+    }
+    for field, key in _PATH_FIELDS:
+        if pq.get(key) is not None:
+            snap[field] = int(pq[key])
+    if pq.get("pacing_rate") is not None:
+        snap["pacing_rate_bps"] = int(pq["pacing_rate"]) * 8
+    now = time.monotonic()
+    sent, received = pq.get("bytes_sent"), pq.get("bytes_received")
+    dt = None if rates.t is None else now - rates.t
+    if dt:
+        if sent is not None and rates.sent is not None:
+            snap["send_rate_bps"] = int((sent - rates.sent) * 8 / dt)
+        if received is not None and rates.received is not None:
+            snap["recv_rate_bps"] = int((received - rates.received) * 8 / dt)
+    rates.t, rates.sent, rates.received = now, sent, received
+    for field, key in _PATH_COUNTERS:
+        if pq.get(key) is not None:
+            snap[field] = int(pq[key])
+    snap.update(send_counters(session))
+    if source is not None:
+        try:
+            app = source()
+        except Exception:
+            logger.debug("session metrics source raised", exc_info=True)
+            app = None
+        if isinstance(app, dict):
+            for k, v in app.items():
+                snap.setdefault(k, v)
+    return snap
+
+
+class MetricsTrack(PublishedTrack):
+    """The session's metrics track, served only to its own peer."""
+
+    def __init__(self, session, interval: float = INTERVAL_S):
+        ns, name = _name_str()
+        super().__init__(session, namespace=ns, trackname=name,
+                         priority=PRIORITY)
+        self._quiet = True
+        self.interval = interval
+        self.ticking = False
+        self.sent = 0
+        self._kick = asyncio.Event()
+        self._rates = _Rates()
+
+    def payload(self) -> bytes:
+        session = self._subs[0].session
+        snap = snapshot(session, self._rates, session._metrics_source)
+        return json.dumps(snap, separators=(",", ":"), default=str).encode()
+
+    async def produce(self, out) -> None:
+        loop = asyncio.get_running_loop()
+        group = 0
+        while True:
+            self._kick.clear()
+            if not self.producing:
+                self.ticking = False
+                await self._kick.wait()
+                continue
+            self.ticking = True
+            await out.write(group, 0, self.payload(), group_start=True,
+                            end_of_group=True)
+            self.sent += 1
+            group += 1
+            due = loop.time() + self.interval
+            # A demand change wakes the wait; the last subscriber leaving
+            # stops the timer at once.
+            while self.producing:
+                self._kick.clear()
+                left = due - loop.time()
+                if left <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._kick.wait(), left)
+                except TimeoutError:
+                    break
+
+    async def _start_generating(self, session, trigger: str, sub=None):
+        await super()._start_generating(session, trigger, sub=sub)
+        self._kick.set()
+
+    def _stop_producing(self, sub=None) -> None:
+        super()._stop_producing(sub)
+        self._kick.set()
+
+    def close(self) -> None:
+        """Stop the timer at session close."""
+        self.ticking = False
+        prod = self._production
+        if prod is not None and not prod.done():
+            prod.cancel()

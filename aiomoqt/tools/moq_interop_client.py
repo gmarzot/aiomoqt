@@ -21,13 +21,22 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_request_error, profile_for
+from aiomoqt.media import msfts
+from aiomoqt.media.broadcast import MediaPublisher
+from aiomoqt.media.catalog import (
+    CATALOG_TRACK_NAME, MSF_VERSION, PACKAGING_MPEG2TS, Catalog, InitData,
+)
+from aiomoqt.media.tspacer import PcrTimeline, paced
 from aiomoqt.messages import SubgroupHeader
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.protocol import _MOQTSessionMixin
@@ -39,10 +48,11 @@ from aiomoqt.tools.moqtest_origin import (
 from aiomoqt.types import (
     ParamType, FetchType, MOQTRequestError, MOQTMessageType, MOQTStreamStopped,
     RequestErrorCode, SubscribeDoneCode,
-    GroupOrder, MOQTDraft, ObjectStatus, parse_draft_spec,
+    GroupOrder, MOQTDraft, ObjectStatus, SessionCloseCode, parse_draft_spec,
     MOQT_DEFAULT_DRAFTS, D16MessageType,
 )
-from aiomoqt.utils.cli import add_help, add_logging, apply_logging, run
+from aiomoqt.utils.cli import (add_help, add_logging, add_msf_version,
+                               apply_logging, run)
 
 try:
     from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -281,6 +291,10 @@ class TestResult:
     compat: bool = False        # True when result accepted under a --compat tolerance
     compat_note: str = ""       # Human-readable reason the deviation was tolerated
     wire_noncompliance_count: int = 0   # Spec-violating peer wire events tolerated during this test
+    # TAP subtests as (name, True/False/None for SKIP, detail).
+    subtests: list = field(default_factory=list)
+    # Further YAML fields; values are JSON scalars, lists or dicts.
+    diag: dict = field(default_factory=dict)
 
 
 class TAPReporter:
@@ -353,7 +367,7 @@ class TAPReporter:
         status = "ok" if r.passed else "not ok"
         skip = f" # SKIP {r.skip_reason}" if r.skipped else ""
         tag = " # COMPAT" if r.compat and not r.skipped else ""
-        lines = [f"{status} {i} - {r.name}{skip}{tag}"]
+        lines = _subtest_lines(r) + [f"{status} {i} - {r.name}{skip}{tag}"]
         lines.append("  ---")
         lines.append(f"  duration_ms: {round(r.duration_ms)}")
         if self.aiomoqt_version:
@@ -382,6 +396,7 @@ class TAPReporter:
             lines.append(
                 f"  wire_noncompliance: {r.wire_noncompliance_count}"
             )
+        lines += _yaml_fields(r.diag, "  ")
         lines.append("  ...")
         return lines
 
@@ -393,6 +408,32 @@ class TAPReporter:
             return []
         return [f"# wire_noncompliance_total: trailing_extensions="
                 f"{total_noncompliance}"]
+
+
+def _subtest_lines(r: TestResult) -> list:
+    """The TAP 14 subtest block that precedes a test point."""
+    if not r.subtests:
+        return []
+    lines = [f"# Subtest: {r.name}", f"    1..{len(r.subtests)}"]
+    for n, (name, ok, detail) in enumerate(r.subtests, 1):
+        detail = " ".join(str(detail).split())
+        if ok is None:
+            lines.append(f"    ok {n} - {name} # SKIP {detail}")
+        else:
+            lines.append(f"    {'ok' if ok else 'not ok'} {n} - {name}"
+                         + (f" ({detail})" if detail else ""))
+    return lines
+
+
+def _yaml_fields(mapping: dict, indent: str) -> list:
+    lines = []
+    for key, value in mapping.items():
+        if isinstance(value, dict):
+            lines.append(f"{indent}{key}:")
+            lines += _yaml_fields(value, indent + "  ")
+        else:
+            lines.append(f"{indent}{key}: {json.dumps(value)}")
+    return lines
 
 
 def _yaml_str(value) -> str:
@@ -2093,7 +2134,9 @@ def _moq_test_problems(p, objects, done, streams_ended, streams_reset,
             continue
         size = p.size0 if oid == p.start_object else p.size_gt0
         if payload != _DATA_FILL * size:
-            problems.append(f"object {loc}: {len(payload)}-byte payload, "
+            more = ".." if len(payload) > 8 else ""
+            problems.append(f"object {loc}: {len(payload)}-byte payload "
+                            f"{bytes(payload[:8]).hex()}{more}, "
                             f"expected {size} bytes of {_DATA_FILL!r}")
         if exts != ext_ids:
             problems.append(f"object {loc} extensions {sorted(exts)}, "
@@ -2235,18 +2278,20 @@ async def _moq_test_attempt(name: str, host: str, port: int, path: str,
                             use_quic: bool, tls_disable_verify: bool,
                             debug: bool, supported_drafts
                             ) -> tuple[TestResult, list]:
-    """Subscriber first: SUBSCRIBE with RENDEZVOUS_TIMEOUT to the bare
-    tuple namespace, then a second session PUBLISHes the same track and
-    sends the tuple's objects; the subscriber checks what the relay
-    delivers. Also returns the problems when they are only some lost
-    datagrams, else []."""
+    """Subscriber first: SUBSCRIBE with RENDEZVOUS_TIMEOUT to the tuple
+    under the routing prefix ("moq-test", name, run id), then a second
+    session PUBLISHes the same track and sends the tuple's objects; the
+    subscriber checks what the relay delivers. Both sessions are set up
+    before the SUBSCRIBE, so a slow handshake does not spend the
+    rendezvous wait. Also returns the problems when they are only some
+    lost datagrams, else []."""
     t0 = time.monotonic()
     loop = asyncio.get_running_loop()
     sessions = {}
     fields = ("moq-test-00", *MOQ_TEST_CASES[name])
     params = parse_moq_test(fields)
     forward_zero = name == _MOQ_TEST_FORWARD_ZERO
-    namespace = "/".join((*_NS_PREFIX, *fields))
+    namespace = "/".join((*_NS_PREFIX, "moq-test", name, _run_id(), *fields))
     track_name = f"moq-test-{secrets.token_hex(8)}"
     sub = _MoqTestSubscriber(forward_zero)
     pub_track = reply = subscribing = None
@@ -2276,28 +2321,30 @@ async def _moq_test_attempt(name: str, host: str, port: int, path: str,
                                   skip_reason=f"RENDEZVOUS_TIMEOUT is "
                                               f"draft-18; negotiated "
                                               f"draft-{draft}")
-                step = "SUBSCRIBE"
-                track = SubscribedTrack(sub_session, namespace, track_name,
-                                        on_object=sub.on_object,
-                                        on_done=sub.on_done)
-                track._quiet = True
-                # None omits FORWARD and the filter on the wire.
-                omit: dict[str, Any] = {
-                    "forward": 0 if forward_zero else None,
-                    "filter_type": None}
-                subscribing = asyncio.ensure_future(track.subscribe(
-                    parameters={_RENDEZVOUS_TIMEOUT: _MOQ_TEST_RENDEZVOUS_MS},
-                    **omit))
-                subscribing.add_done_callback(_retrieved)
-                await asyncio.wait({subscribing},
-                                   timeout=_MOQ_TEST_HEAD_START_S)
-                if subscribing.done():
-                    subscribing.result()
-
                 step = "publisher SETUP"
                 async with pub_client.connect() as pub_session:
                     await pub_session.client_session_init()
                     sessions["publisher"] = _session_meta(pub_session)
+                    step = "SUBSCRIBE"
+                    track = SubscribedTrack(sub_session, namespace,
+                                            track_name,
+                                            on_object=sub.on_object,
+                                            on_done=sub.on_done)
+                    track._quiet = True
+                    # None omits FORWARD and the filter on the wire.
+                    omit: dict[str, Any] = {
+                        "forward": 0 if forward_zero else None,
+                        "filter_type": None}
+                    subscribing = asyncio.ensure_future(track.subscribe(
+                        parameters={
+                            _RENDEZVOUS_TIMEOUT: _MOQ_TEST_RENDEZVOUS_MS},
+                        **omit))
+                    subscribing.add_done_callback(_retrieved)
+                    await asyncio.wait({subscribing},
+                                       timeout=_MOQ_TEST_HEAD_START_S)
+                    if subscribing.done():
+                        subscribing.result()
+
                     step = "PUBLISH"
                     pub_track = _MoqTestTrack(
                         pub_session, namespace, track_name, params,
@@ -2895,6 +2942,740 @@ async def test_publish_namespace_multi_publisher_retention(
 
 
 # ---------------------------------------------------------------------------
+# MPEG-TS media scenarios (docs/tests/media/ts-*.md)
+# ---------------------------------------------------------------------------
+# One process publishes the runner's fixture through the relay as MSF
+# mpeg2ts (unmodified carriage, msfts.TsPackager), paced to its PCR, and
+# subscribes to it with MsftsTrackSubscriber; check-ts.py grades what
+# arrived. Without check-ts.py, TSDuck or ffprobe the checks this client
+# can make run, and a scenario that passes them is reported SKIP.
+
+TS_REVISION = 1
+# test id -> (fixture, check-ts.py flags)
+TS_SCENARIOS = {
+    "ts-carriage-integrity": ("fixture.ts", ()),
+    "ts-late-subscriber": ("fixture.ts", ("--late-join",)),
+    "ts-clock-step": ("fixture-step.ts", ("--expect-step",)),
+    "ts-multi-program": ("fixture-mpts.ts", ("--programs", "3")),
+    "ts-publisher-restart": ("fixture.ts", ("--restart-at", "8")),
+}
+TS_TESTS = list(TS_SCENARIOS)
+TS_PACKAGING = "msf-mpeg2ts"
+# Drafts tried in turn until the publisher's SETUP completes; --draft or
+# DRAFT replaces them.
+TS_DRAFTS = (22, 18)
+_TS_DRAFTS: Any = None
+_TS_MSF_VERSION: Any = None
+_TS_SETUP_S = 5.0
+_TS_END_S = 10.0          # delivery deadline after the fixture's end
+_TS_QUIET_S = 0.5         # streams drain this long after the track ends
+_TS_JOIN_S = 8.5
+_TS_RESTART_AT_S = 8.0
+_TS_REDIAL_S = 9.0
+_TS_RESTART_DEADLINE_S = 40.0
+_TS_RECOVERY_S = 5.0
+_TS_RETRY_S = 0.2         # between a refused or ended subscription and the next
+# Seconds of the fixture the catalog's PSI and mux rate are read from.
+_TS_PROBE_S = 3.0
+_TS_NULL_PID = 0x1FFF
+_TS_CHECK_TIMEOUT_S = 120.0
+
+
+def _ts_pid(p) -> int:
+    return ((p[1] & 0x1F) << 8) | p[2]
+
+
+def _ts_packets(data) -> list:
+    return [bytes(data[i:i + 188]) for i in range(0, len(data) - 187, 188)]
+
+
+class _TsPublisher:
+    """The publisher role: the fixture's catalog and mpeg2ts track under
+    one announced namespace. Group IDs are the packager's plus
+    `group_base`; objects before the relay subscribes are dropped, as a
+    live source's are."""
+
+    def __init__(self, session, namespace: str, timeline,
+                 group_base: int = 0):
+        probe = msfts.TsPackager()
+        probe.feed(timeline.data[:timeline.index_at(_TS_PROBE_S) * 188], 0)
+        if not probe.ready:
+            raise ValueError("no PAT and PMT in the fixture's first "
+                             f"{_TS_PROBE_S:g} s")
+        self.name = ("mux" if probe.mode == msfts.MODE_UNMODIFIED_MULTIPLEX
+                     else f"program-{probe.programs[0][0]}")
+        entry = probe.catalog_track(self.name)
+        self.catalog = Catalog(
+            version=_TS_MSF_VERSION or MSF_VERSION,
+            generatedAt=int(time.time() * 1000), tracks=[entry],
+            initDataList=[InitData.from_bytes(entry.initRef,
+                                              probe.init_data)])
+        self.catalog_bytes = self.catalog.to_json().encode()
+        self.session = session
+        self.timeline = timeline
+        self.group_base = group_base
+        self.packager = msfts.TsPackager()
+        self.track = msfts.MsftsTrackPublisher(session, namespace, self.name)
+        self.media = MediaPublisher(session, namespace, self.catalog)
+        # Above any catalog group a relay holds from an earlier publisher.
+        self.media.catalog_track.next_group = int(time.time() * 1000)
+        self.media.add_track(self.track)
+        self.objects_sent = 0
+        self.objects_dropped = 0
+
+    @property
+    def group(self) -> Optional[int]:
+        """The highest Group ID opened, sent or not."""
+        g = self.packager.group_id
+        return None if g < 0 else self.group_base + g
+
+    async def start(self) -> None:
+        await self.media.start(announce_namespace=True, publish_track=False)
+
+    async def feed(self, t0: float, start: int = 0,
+                   until_s: Optional[float] = None) -> None:
+        """Send packets `start` on from fixture time T0 = `t0`; up to
+        `until_s` and stop, else to the end and end the track."""
+        packager = self.packager
+        async for chunk in paced(self.timeline, t0, start=start,
+                                 until_s=until_s):
+            now = int(time.time() * 1_000_000)
+            due = packager.flush_due()
+            objs = packager.flush(now) if due is not None and now >= due else []
+            objs += packager.feed(chunk, now)
+            for o in objs:
+                await self._send(o)
+        if until_s is not None:
+            return
+        for o in packager.close():
+            await self._send(o)
+        await self.track.finish()
+        await self.media.catalog_track.finish()
+
+    async def _send(self, o) -> None:
+        if self.track.demand[0] == 0:
+            self.objects_dropped += 1
+            return
+        await self.track.send_frame(
+            o.payload, key_frame=o.key,
+            group_id=self.group_base + o.group if o.key else None)
+        self.objects_sent += 1
+
+
+class _TsReceiver:
+    """The subscriber role: the catalog object as received, and the TS
+    track reassembled as check-ts.py reads it: `data` the payloads in
+    Group and Object order (MsftsTrackSubscriber's), `log` one
+    (group, object, bytes added) per object in arrival order."""
+
+    def __init__(self, session, namespace: str):
+        self.session = session
+        self.namespace = namespace
+        self.catalog_bytes: Optional[bytes] = None
+        self._catalog_seen = asyncio.Event()
+        self.data = bytearray()
+        self.log: list = []
+        self.sub = None
+        self._recorded = None
+        self.subscriptions: list = []
+        self.first_rx: dict = {}      # group -> loop time of its first object
+        self.last_rx = 0.0
+        self.changed = asyncio.Event()
+
+    async def take_catalog(self) -> Catalog:
+        def on_object(msg, size, ts, group_id, subgroup_id):
+            if (self.catalog_bytes is None
+                    and _is_normal(getattr(msg, "status", None))):
+                self.catalog_bytes = bytes(msg.payload)
+                self._catalog_seen.set()
+        track = SubscribedTrack(self.session, self.namespace,
+                                CATALOG_TRACK_NAME, on_object=on_object)
+        await track.subscribe(forward=None, group_order=GroupOrder.ASCENDING,
+                              filter_type=None)
+        await asyncio.wait_for(self._catalog_seen.wait(), _TS_SETUP_S)
+        return Catalog.from_json(self.catalog_bytes.decode())
+
+    async def subscribe(self, name: str) -> None:
+        """SUBSCRIBE the TS track with the common subscription stimulus."""
+        sub = msfts.MsftsTrackSubscriber(
+            self.session, self.namespace, name, on_frame=self._frame,
+            on_arrival=self._arrival)
+        self.sub = sub
+        sub.on_end = self.changed.set
+        await sub.subscribe(forward=None, group_order=GroupOrder.ASCENDING,
+                            filter_type=None)
+
+    @property
+    def ended(self) -> bool:
+        sub = self.sub
+        return sub is not None and (sub.ended or sub.end is not None)
+
+    def end_text(self) -> str:
+        """How the current subscription ended (TAP track_end)."""
+        sub = self.sub
+        if sub is None:
+            return "not subscribed"
+        end = sub.end
+        if end is not None and end.completed:
+            return "finished"
+        if end is not None:
+            text = f"{end.kind.value} code {end.code}"
+            return f"{text}: {end.reason}" if end.reason else text
+        if sub.ended:
+            return "finished"
+        return "not ended by the deadline"
+
+    def record_end(self) -> None:
+        """Note how the current subscription ended, once."""
+        if self.sub is not None and self.sub is not self._recorded:
+            self._recorded = self.sub
+            self.subscriptions.append(self.end_text())
+
+    def _frame(self, frame, group_id, object_id) -> None:
+        self.data += frame.payload
+
+    def _arrival(self, msg, recv_us, group_id, subgroup_id, frame) -> None:
+        if not _is_normal(getattr(msg, "status", None)):
+            return
+        now = asyncio.get_running_loop().time()
+        self.first_rx.setdefault(group_id, now)
+        self.last_rx = now
+        self.log.append((group_id, msg.object_id,
+                         0 if frame is None else len(frame.payload)))
+        self.changed.set()
+
+    def flush(self) -> None:
+        if self.sub is not None:
+            self.sub.flush()
+
+
+class _TsRun:
+    """What one scenario run produced, for the checks."""
+
+    def __init__(self):
+        self.draft: Optional[int] = None
+        self.sessions: dict = {}
+        self.error = ""
+        self.receiver: Optional[_TsReceiver] = None
+        self.catalog_expected: Optional[bytes] = None
+        self.join_group = None
+        self.join_group_ok = None
+        self.join_offset_ms = None
+        self.recovery_ms = None
+        self.subscriptions: list = []
+        self.groups_published = 0
+
+
+async def _ts_wait(receiver: _TsReceiver, deadline: float,
+                   done=lambda: True) -> None:
+    """Until the track has ended and its streams have been quiet for
+    _TS_QUIET_S (and `done()`), or `deadline`."""
+    loop = asyncio.get_running_loop()
+    while loop.time() < deadline:
+        if (receiver.ended and done()
+                and loop.time() - receiver.last_rx >= _TS_QUIET_S):
+            return
+        receiver.changed.clear()
+        try:
+            async with asyncio.timeout(min(_TS_QUIET_S / 2,
+                                           deadline - loop.time())):
+                await receiver.changed.wait()
+        except TimeoutError:
+            pass
+
+
+async def _ts_connect(client, run: _TsRun, role: str):
+    """Enter `client`'s session and complete SETUP."""
+    cm = client.connect()
+    session = await cm.__aenter__()
+    try:
+        async with asyncio.timeout(_TS_SETUP_S):
+            await session.client_session_init()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await cm.__aexit__(None, None, None)
+        raise
+    run.sessions[role] = _session_meta(session)
+    return cm, session
+
+
+async def _ts_close(cm, session, abrupt: bool = False) -> None:
+    with contextlib.suppress(Exception):
+        if abrupt:
+            # CONNECTION_CLOSE with an error: no PUBLISH_DONE, no GOAWAY.
+            session.close(SessionCloseCode.INTERNAL_ERROR, "restart")
+        else:
+            session.close()
+    with contextlib.suppress(Exception):
+        await cm.__aexit__(None, None, None)
+
+
+async def _ts_session(name: str, timeline, namespace: str, draft: int,
+                      connect) -> _TsRun:
+    """One run of a carriage scenario (all but ts-publisher-restart) at
+    `draft`; `run.error` says what stopped it."""
+    loop = asyncio.get_running_loop()
+    run = _TsRun()
+    run.draft = draft
+    late = name == "ts-late-subscriber"
+    step = "publisher SETUP"
+    pub_cm = sub_cm = None
+    feeder = None
+    try:
+        pub_cm, pub_session = await _ts_connect(connect(draft), run,
+                                                "publisher")
+        publisher = _TsPublisher(pub_session, namespace, timeline)
+        run.catalog_expected = publisher.catalog_bytes
+        step = "PUBLISH_NAMESPACE"
+        async with asyncio.timeout(_TS_SETUP_S):
+            await publisher.start()
+        step = "subscriber SETUP"
+        sub_cm, sub_session = await _ts_connect(connect(draft), run,
+                                                "subscriber")
+        receiver = _TsReceiver(sub_session, namespace)
+        run.receiver = receiver
+        step = "catalog"
+        catalog = await receiver.take_catalog()
+        track = next((t.name for t in catalog.tracks
+                      if t.packaging == PACKAGING_MPEG2TS), None)
+        if track is None:
+            raise ValueError("the catalog lists no mpeg2ts track")
+        if not late:
+            step = "SUBSCRIBE"
+            async with asyncio.timeout(_TS_SETUP_S):
+                await receiver.subscribe(track)
+                while publisher.track.demand[0] == 0:
+                    await asyncio.sleep(0.01)
+        step = "delivery"
+        t0 = loop.time()
+        feeder = asyncio.ensure_future(publisher.feed(t0))
+        if late:
+            await asyncio.sleep(max(0.0, t0 + _TS_JOIN_S - loop.time()))
+            step = "SUBSCRIBE"
+            run.join_group = publisher.group
+            run.join_offset_ms = round((loop.time() - t0) * 1000)
+            async with asyncio.timeout(_TS_SETUP_S):
+                await receiver.subscribe(track)
+            run.join_group_ok = publisher.group
+            step = "delivery"
+        deadline = t0 + timeline.duration + _TS_END_S
+        await _ts_wait(receiver, deadline, feeder.done)
+        if feeder.done() and feeder.exception() is not None:
+            raise feeder.exception()
+        receiver.flush()
+        run.groups_published = publisher.packager.groups
+    except TimeoutError:
+        run.error = f"timed out waiting for {step}"
+    except MOQTRequestError as e:
+        run.error = _refused(step, e)
+    except Exception as e:
+        run.error = f"{step} failed: {_format_exc(e)}"
+    finally:
+        if feeder is not None and not feeder.done():
+            feeder.cancel()
+        if sub_cm is not None:
+            await _ts_close(sub_cm, sub_session)
+        if pub_cm is not None:
+            await _ts_close(pub_cm, pub_session)
+    return run
+
+
+async def _ts_restart_session(timeline, namespace: str, draft: int,
+                              connect) -> _TsRun:
+    """ts-publisher-restart at `draft`: the publisher's connection closes
+    at T0 + 8 s, a new one publishes from 9 s with its Group IDs above
+    the first's, and the subscriber subscribes again whenever its
+    subscription is refused or ends, until the track ends or T0 + 40 s."""
+    loop = asyncio.get_running_loop()
+    run = _TsRun()
+    run.draft = draft
+    step = "publisher SETUP"
+    pub_cm = sub_cm = None
+    second = {}
+    tasks = []
+    try:
+        pub_cm, pub_session = await _ts_connect(connect(draft), run,
+                                                "publisher")
+        first = _TsPublisher(pub_session, namespace, timeline)
+        run.catalog_expected = first.catalog_bytes
+        step = "PUBLISH_NAMESPACE"
+        async with asyncio.timeout(_TS_SETUP_S):
+            await first.start()
+        step = "subscriber SETUP"
+        sub_cm, sub_session = await _ts_connect(connect(draft), run,
+                                                "subscriber")
+        receiver = _TsReceiver(sub_session, namespace)
+        run.receiver = receiver
+        step = "catalog"
+        catalog = await receiver.take_catalog()
+        track = next(t.name for t in catalog.tracks
+                     if t.packaging == PACKAGING_MPEG2TS)
+        step = "SUBSCRIBE"
+        async with asyncio.timeout(_TS_SETUP_S):
+            await receiver.subscribe(track)
+            while first.track.demand[0] == 0:
+                await asyncio.sleep(0.01)
+        step = "delivery"
+        t0 = loop.time()
+        finished = asyncio.Event()
+
+        async def restart():
+            nonlocal pub_cm
+            await first.feed(t0, until_s=_TS_RESTART_AT_S)
+            cm, pub_cm = pub_cm, None
+            await _ts_close(cm, pub_session, abrupt=True)
+            await asyncio.sleep(max(0.0, t0 + _TS_REDIAL_S - loop.time()))
+            cm2, session2 = await _ts_connect(connect(draft), run,
+                                              "publisher_restart")
+            second["cm"], second["session"] = cm2, session2
+            pub = _TsPublisher(session2, namespace, timeline,
+                               group_base=(first.group or 0) + 1)
+            second["base"] = pub.group_base
+            async with asyncio.timeout(_TS_SETUP_S):
+                await pub.start()
+            second["announced"] = loop.time()
+            await pub.feed(t0, start=timeline.index_at(_TS_REDIAL_S))
+            finished.set()
+
+        async def resubscribe():
+            # The first subscription is up; each one that ends, or a
+            # SUBSCRIBE refused, is followed by another.
+            while True:
+                await _ts_wait(receiver, t0 + _TS_RESTART_DEADLINE_S)
+                if not receiver.ended or loop.time() >= (
+                        t0 + _TS_RESTART_DEADLINE_S):
+                    return
+                receiver.record_end()
+                if finished.is_set():
+                    return
+                while loop.time() < t0 + _TS_RESTART_DEADLINE_S:
+                    await asyncio.sleep(_TS_RETRY_S)
+                    try:
+                        await receiver.subscribe(track)
+                        break
+                    except MOQTRequestError as e:
+                        receiver.subscriptions.append(
+                            f"refused: {_refused('SUBSCRIBE', e)}")
+
+        feeder = asyncio.ensure_future(restart())
+        tasks = [feeder, asyncio.ensure_future(resubscribe())]
+        done, _ = await asyncio.wait(
+            tasks, timeout=_TS_RESTART_DEADLINE_S,
+            return_when=asyncio.FIRST_EXCEPTION)
+        for t in done:
+            if t.exception() is not None:
+                step = "restart"
+                raise t.exception()
+        receiver.flush()
+        receiver.record_end()
+        run.subscriptions = receiver.subscriptions
+        base = second.get("base")
+        rx = (None if base is None else
+              min((at for g, at in receiver.first_rx.items() if g >= base),
+                  default=None))
+        if rx is not None and "announced" in second:
+            run.recovery_ms = round((rx - second["announced"]) * 1000)
+    except TimeoutError:
+        run.error = f"timed out waiting for {step}"
+    except MOQTRequestError as e:
+        run.error = _refused(step, e)
+    except Exception as e:
+        run.error = f"{step} failed: {_format_exc(e)}"
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if sub_cm is not None:
+            await _ts_close(sub_cm, sub_session)
+        if pub_cm is not None:
+            await _ts_close(pub_cm, pub_session)
+        if "cm" in second:
+            await _ts_close(second["cm"], second["session"])
+    return run
+
+
+def ts_join_point(first_group, join_group, join_group_ok) -> tuple:
+    """ts-late-subscriber join-point: the lowest Group ID received is in
+    [G, G' + 1]."""
+    if None in (first_group, join_group, join_group_ok):
+        return ("join-point", False,
+                f"first group {first_group}, groups open at SUBSCRIBE "
+                f"{join_group} and SUBSCRIBE_OK {join_group_ok}")
+    return ("join-point", join_group <= first_group <= join_group_ok + 1,
+            f"first group {first_group}; {join_group} open at SUBSCRIBE, "
+            f"{join_group_ok} at SUBSCRIBE_OK")
+
+
+def ts_recovery(recovery_ms) -> tuple:
+    """ts-publisher-restart recovery: the new publisher's first object
+    within 5 s of its PUBLISH_NAMESPACE."""
+    if recovery_ms is None:
+        return ("recovery", False, "no object of the restarted publisher")
+    return ("recovery", recovery_ms <= _TS_RECOVERY_S * 1000,
+            f"{recovery_ms} ms after the new PUBLISH_NAMESPACE")
+
+
+def ts_parse_checker(output: str, status: int) -> tuple:
+    """(checks, diagnostics) from check-ts.py's TAP: checks as
+    (name, True/False/None for SKIP, detail)."""
+    checks, diag = [], {}
+    for line in output.splitlines():
+        if line.startswith("# ") and ": " in line:
+            key, value = line[2:].split(": ", 1)
+            if key.isidentifier():
+                try:
+                    diag[key] = json.loads(value)
+                except ValueError:
+                    diag[key] = value
+            continue
+        ok = line.startswith("ok ")
+        if not (ok or line.startswith("not ok ")):
+            continue
+        rest = line.split(" - ", 1)[1] if " - " in line else ""
+        if " # SKIP" in rest:
+            name, reason = rest.split(" # SKIP", 1)
+            checks.append((name.strip(), None, reason.strip()))
+            continue
+        name, _, detail = rest.partition(" (")
+        checks.append((name.strip(), ok, detail[:-1] if detail.endswith(")")
+                       else detail))
+    if not checks or (status != 0 and not any(c[1] is False for c in checks)):
+        last = output.strip().splitlines()[-1] if output.strip() else "no output"
+        checks.append(("checker", False, f"exit {status}: {last}"))
+    return checks, diag
+
+
+def ts_own_checks(fixture: bytes, received: bytes, log: list,
+                  mode: str) -> list:
+    """The checks this client makes without check-ts.py: byte-identical
+    (non-null packets a tail of the fixture's; with `mode` "late" any
+    tail, "restart" a head to the gap then a tail), ordering,
+    packet-alignment and transport-errors. Null packets kept are not
+    placed."""
+    fx = [p for p in _ts_packets(fixture) if _ts_pid(p) != _TS_NULL_PID]
+    rx_all = _ts_packets(received)
+    rx = [p for p in rx_all if _ts_pid(p) != _TS_NULL_PID]
+    checks = []
+    k = len(fx) - len(rx)
+    if not rx:
+        checks.append(("byte-identical", False, "nothing received"))
+    elif k >= 0 and fx[k:] == rx:
+        checks.append(("byte-identical", True,
+                       f"the fixture's last {len(rx)} non-null packets"))
+    elif mode == "restart":
+        start = fx.index(rx[0]) if rx[0] in fx else None
+        run = 0
+        while (start is not None and run < len(rx)
+               and start + run < len(fx) and rx[run] == fx[start + run]):
+            run += 1
+        rest = rx[run:]
+        ok = start is not None and bool(rest) and fx[len(fx) - len(rest):] == rest
+        checks.append(("byte-identical", ok,
+                       f"{run} packets from fixture packet {start}, then the "
+                       f"last {len(rest)}" if ok else
+                       "not a head of the fixture then a tail"))
+    else:
+        start = fx.index(rx[0]) if rx[0] in fx else None
+        bad = None if start is None else next(
+            (i for i in range(min(len(rx), len(fx) - start))
+             if rx[i] != fx[start + i]), None)
+        checks.append(("byte-identical", False,
+                       "the first packet received is not in the fixture"
+                       if start is None else
+                       f"received non-null packet {bad} differs" if bad is not None
+                       else "does not run to the fixture's end"))
+    checks.append(ts_ordering(log, len(received), mode == "restart"))
+    aligned = (bool(received) and len(received) % 188 == 0
+               and all(p[0] == 0x47 for p in rx_all))
+    split = next(((g, o) for g, o, n in log if n % 188), None)
+    checks.append(("packet-alignment", aligned and split is None,
+                   f"{len(rx_all)} packets" if aligned and split is None
+                   else "not whole 188-byte packets"))
+    errors = sum(1 for p in rx_all if p[1] & 0x80)
+    checks.append(("transport-errors", bool(rx_all) and errors == 0,
+                   f"{errors} packets with transport_error_indicator set"))
+    return checks
+
+
+def ts_ordering(log: list, total: int, restart: bool = False) -> tuple:
+    """The area's ordering rule over the object log; with `restart`
+    within each part, split at the first backward or skipping jump."""
+    if not log:
+        return ("ordering", False, "no object received")
+    if sum(n for _, _, n in log) != total:
+        return ("ordering", False, "the object log does not account for "
+                                   "the received bytes")
+    parts = [log]
+    if restart:
+        opened = []
+        for i, (g, o, _) in enumerate(log):
+            if g not in opened:
+                if opened and g > opened[-1] + 1:
+                    parts = [log[:i], log[i:]]
+                    break
+                opened.append(g)
+    for part in parts:
+        seen, due, opened = set(), {}, []
+        for g, o, _ in part:
+            if (g, o) in seen:
+                return ("ordering", False, f"group {g} object {o} twice")
+            seen.add((g, o))
+            if g not in due:
+                if opened and (g < opened[-1] or o != 0):
+                    return ("ordering", False,
+                            f"group {g} object {o} opens out of order")
+                if opened and g > opened[-1] + 1:
+                    return ("ordering", False, f"group {opened[-1] + 1} "
+                                               f"missing")
+                opened.append(g)
+            elif o != due[g] or g < opened[-1] - 1:
+                return ("ordering", False,
+                        f"group {g} object {o} out of order")
+            due[g] = o + 1
+    return ("ordering", True, f"{len(log)} objects in order")
+
+
+async def _ts_check(checker: str, args: list) -> tuple:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, checker, *args, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(),
+                                        _TS_CHECK_TIMEOUT_S)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return "check-ts.py timed out", 2
+    return out.decode(errors="replace"), proc.returncode
+
+
+def _ts_checker() -> tuple:
+    """(path to check-ts.py, why it cannot run or "")."""
+    checker = os.environ.get("MEDIA_TS_CHECKER", "/app/check-ts.py")
+    if not os.path.isfile(checker):
+        return checker, f"check-ts.py not found at {checker}"
+    missing = [t for t in ("tsp", "ffprobe") if shutil.which(t) is None]
+    if missing:
+        return checker, f"{' and '.join(missing)} not found"
+    return checker, ""
+
+
+def _ts_case(name: str):
+    async def test(host, port, path, use_quic, tls_disable_verify, debug,
+                   supported_drafts=None, compat=frozenset()) -> TestResult:
+        return await test_ts(name, host, port, path, use_quic,
+                             tls_disable_verify, debug)
+    test.__name__ = "test_" + name.replace("-", "_")
+    return test
+
+
+async def test_ts(name, host, port, path, use_quic, tls_disable_verify,
+                  debug) -> TestResult:
+    """One MPEG-TS scenario: the run, then check-ts.py on what arrived."""
+    t0 = time.monotonic()
+    fixture_name, flags = TS_SCENARIOS[name]
+    fixture = Path(os.environ.get("MEDIA_FIXTURE_DIR", "/app/fixture"),
+                   fixture_name)
+    run_id = os.environ.get("MEDIA_RUN_ID") or _run_id()
+    namespace = "/".join((*_NS_PREFIX, "moq-test", name, run_id))
+    diag = {"media_format": "mpeg-ts", "ts_packaging": TS_PACKAGING,
+            "run_id": run_id}
+
+    def result(passed, message="", checks=(), sessions=None, skip=""):
+        return TestResult(
+            name=name, passed=passed, skipped=bool(skip), skip_reason=skip,
+            duration_ms=(time.monotonic() - t0) * 1000, message=message,
+            sessions=sessions or {}, spec_revision=TS_REVISION,
+            subtests=list(checks), diag=diag)
+
+    if not fixture.is_file():
+        return result(True, skip=f"fixture {fixture} not found "
+                                 f"(MEDIA_FIXTURE_DIR)")
+    timeline = PcrTimeline(fixture.read_bytes())
+
+    def connect(draft):
+        return _make_client(host, port, path, use_quic, tls_disable_verify,
+                            debug, supported_drafts=draft)
+
+    drafts = _TS_DRAFTS if _TS_DRAFTS is not None else TS_DRAFTS
+    for draft in ([drafts] if isinstance(drafts, int) else drafts):
+        if name == "ts-publisher-restart":
+            run = await _ts_restart_session(timeline, namespace, draft,
+                                            connect)
+        else:
+            run = await _ts_session(name, timeline, namespace, draft,
+                                    connect)
+        if run.sessions.get("publisher"):
+            break
+    if run.error:
+        return result(False, run.error, sessions=run.sessions)
+
+    rx = run.receiver
+    received = bytes(rx.data)
+    diag["track_end"] = (rx.end_text() if name != "ts-publisher-restart"
+                         else (run.subscriptions or ["?"])[-1])
+    extra = []
+    if name == "ts-late-subscriber":
+        first = min((g for g, _, _ in rx.log), default=None)
+        extra.append(ts_join_point(first, run.join_group, run.join_group_ok))
+        diag.update(join_group=run.join_group,
+                    join_group_ok=run.join_group_ok,
+                    join_offset_ms=run.join_offset_ms)
+    else:
+        diag["join_offset_ms"] = 0
+    if name == "ts-publisher-restart":
+        extra.append(ts_recovery(run.recovery_ms))
+        diag.update(recovery_ms=run.recovery_ms,
+                    subscriptions=len(run.subscriptions),
+                    subscription_ends=run.subscriptions)
+
+    keep = os.environ.get("MEDIA_OUT_DIR")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(keep, name) if keep else Path(tmp)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "received.ts").write_bytes(received)
+        (out / "objects.txt").write_text(
+            "".join(f"{g} {o} {n}\n" for g, o, n in rx.log))
+        (out / "catalog-expected.json").write_bytes(run.catalog_expected or b"")
+        (out / "catalog-received.json").write_bytes(rx.catalog_bytes or b"")
+        checker, why = _ts_checker()
+        if why:
+            mode = ("late" if name == "ts-late-subscriber" else
+                    "restart" if name == "ts-publisher-restart" else "")
+            checks = ts_own_checks(fixture.read_bytes(), received, rx.log,
+                                   mode) + extra
+            failed = next((c for c in checks if c[1] is False), None)
+            if failed:
+                return result(False, f"{failed[0]}: {failed[2]}", checks,
+                              run.sessions)
+            return result(True, checks=checks, sessions=run.sessions,
+                          skip=f"{why}: only this client's checks ran")
+        output, status = await _ts_check(checker, [
+            "--fixture", str(fixture), "--received", str(out / "received.ts"),
+            "--objects", str(out / "objects.txt"),
+            "--catalog-expected", str(out / "catalog-expected.json"),
+            "--catalog-received", str(out / "catalog-received.json"),
+            *flags])
+    if os.environ.get("VERBOSE", "").lower() in ("1", "true"):
+        print(output, end="", file=sys.stderr)
+    checks, found = ts_parse_checker(output, status)
+    found.pop("message", None)
+    diag.update(found)
+    checks += extra
+    failed = next((c for c in checks if c[1] is False), None)
+    if failed:
+        return result(False, f"{failed[0]}: {failed[2]}", checks,
+                      run.sessions)
+    if not any(c[1] is True for c in checks):
+        return result(True, checks=checks, sessions=run.sessions,
+                      skip="no check could be made")
+    return result(True, checks=checks, sessions=run.sessions)
+
+
+TS_TEST_FUNCTIONS = {name: _ts_case(name) for name in TS_SCENARIOS}
+
+
+# ---------------------------------------------------------------------------
 # Test dispatch
 # ---------------------------------------------------------------------------
 
@@ -2920,6 +3701,7 @@ TEST_FUNCTIONS = {
     "publish-namespace-multi-publisher-retention":
         test_publish_namespace_multi_publisher_retention,
     **{name: _moq_test_case(name) for name in MOQ_TEST_CASES},
+    **TS_TEST_FUNCTIONS,
 }
 
 
@@ -2956,7 +3738,10 @@ def parse_args():
         epilog=(
             "Environment variables: RELAY_URL, TESTCASE, MOQT_DRAFT, "
             "TLS_DISABLE_VERIFY, VERBOSE, COMPAT, "
-            "NAMESPACE_PREFIX, AUTH_TOKEN"
+            "NAMESPACE_PREFIX, AUTH_TOKEN. MPEG-TS scenarios: "
+            "MEDIA_FIXTURE_DIR, MEDIA_TS_CHECKER, MEDIA_RUN_ID, "
+            "MEDIA_OUT_DIR (keep each scenario's capture), MEDIA_SEQUENTIAL, "
+            "MEDIA_SUITE=ts (run and list only the MPEG-TS scenarios)"
         ),
     )
     parser.add_argument("-r", "--relay", type=str,
@@ -3015,6 +3800,7 @@ def parse_args():
             "sent); some anonymous-scope relays reject any AUTH_TOKEN."
         ),
     )
+    add_msf_version(parser)
     add_logging(parser)
     add_help(parser)
     return parser.parse_args()
@@ -3055,6 +3841,15 @@ async def run_tests(tests: list[str], host: str, port: int, path: str,
                 "preference probe: no offered draft reached SETUP; "
                 f"trying draft-{effective_draft}")
     reporter.begin(len(tests))
+    # The MPEG-TS scenarios play 20 s each in namespaces of their own: they
+    # run at once, unless MEDIA_SEQUENTIAL is set.
+    ts_running = {}
+    ts_selected = [t for t in tests if t in TS_SCENARIOS]
+    if (len(ts_selected) > 1 and os.environ.get(
+            "MEDIA_SEQUENTIAL", "").lower() not in ("1", "true")):
+        ts_running = {t: asyncio.ensure_future(TEST_FUNCTIONS[t](
+            host, port, path, use_quic, tls_disable_verify, debug))
+            for t in ts_selected}
     # Set once SETUP cannot complete: the remaining cases fail unrun.
     no_setup = ""
     for i, test_name in enumerate(tests):
@@ -3075,9 +3870,13 @@ async def run_tests(tests: list[str], host: str, port: int, path: str,
         INTEROP_NAMESPACE = f"{base_namespace}/{test_name}"
         nc_before = MOQTMessage._trailing_extensions_truncation_count
         try:
-            result = await fn(host, port, path, use_quic, tls_disable_verify,
-                              debug, supported_drafts=effective_draft,
-                              compat=compat)
+            if test_name in ts_running:
+                result = await ts_running.pop(test_name)
+            else:
+                result = await fn(host, port, path, use_quic,
+                                  tls_disable_verify, debug,
+                                  supported_drafts=effective_draft,
+                                  compat=compat)
         except (Exception, MOQTStreamStopped) as e:
             result = TestResult(name=test_name, passed=False,
                                 message=f"test raised {_format_exc(e)}")
@@ -3118,9 +3917,10 @@ async def run_tests(tests: list[str], host: str, port: int, path: str,
 
 def main():
     args = parse_args()
+    ts_suite = os.environ.get("MEDIA_SUITE", "").lower() == "ts"
 
     if args.list:
-        for name in TEST_FUNCTIONS:
+        for name in (TS_TESTS if ts_suite else TEST_FUNCTIONS):
             print(name)
         sys.exit(0)
 
@@ -3137,6 +3937,9 @@ def main():
             sys.exit(127)
         if isinstance(args.draft, list):
             args.draft = usable
+    global _TS_DRAFTS, _TS_MSF_VERSION
+    _TS_DRAFTS = args.draft
+    _TS_MSF_VERSION = args.msf_version
 
     # Configure logging
     log_level = apply_logging(args)
@@ -3214,7 +4017,7 @@ def main():
             sys.exit(127)
         tests = [args.test]
     else:
-        tests = STANDARD_TESTS
+        tests = TS_TESTS if ts_suite else STANDARD_TESTS
 
     try:
         run(

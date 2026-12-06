@@ -11,6 +11,9 @@ playable files, or pipes one track straight into a player.
 With -Q/-W instead of a URL, sub_media listens and takes the first
 publisher session to dial it; once that session announces -N
 (PUBLISH_NAMESPACE, pub_media --pub-ns) it runs as a dialed run does.
+One publisher session at a time: when it closes, the next one to
+announce -N (pub_media --reconnect) takes its place, the tracks are
+subscribed again through it and the run goes on, counting a reconnect.
 
 Reads the catalog track, subscribes every media track it describes
 (--packaging narrows to one packaging), and writes:
@@ -24,6 +27,8 @@ Reads the catalog track, subscribes every media track it describes
   <out>/<name>.ts    the TS packets of an mpeg2ts (MSFTS) track
 
 On exit it prints one line per track: `name: N frames, R rejected`.
+A catalog with isComplete, the publisher's end of the broadcast (msf-01
+§11.3), ends the run once the tracks' data has drained.
 
 Play them:  ffplay video.h264   /   ffplay audio.wav
 
@@ -48,6 +53,27 @@ from the publisher's wall clock when it gives one (clocks must agree).
   %(prog)s URL -N contrib/feed --ts-out udp://127.0.0.1:6000 \\
       --ts-playout 300 --analyze -i 5 --report rx.jsonl
 
+Several relays (--ha, two or more URLs): one broadcast that a publisher
+sends to each, byte for byte with the same Group and Object IDs, as one
+output: the mpeg2ts track with --ts-out, --ts-playout or
+--arrival-log, else every media track it selects, to --out, --pipe,
+--frame-log or --analyze. merge subscribes through every relay and
+keeps the first copy of each Object (N times the bandwidth, no stall
+while one is left); failover subscribes through the first relay up and
+keeps the rest as standbys in the order given, switching to the first
+live one when the active one is lost (its session closes, a GOAWAY, or
+no Object for a group's time) and FETCHing the Objects missed. A lost
+relay is re-dialed and rejoins; media tracks take the catalog through
+every relay up. mpeg2ts --analyze rows gain an "ha" block, one entry
+per relay; the exit lines give the same per relay.
+
+  %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha merge \
+      -N contrib/feed --ts-out udp://127.0.0.1:6000 --repair 500
+  %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha failover \
+      -N contrib/feed --ts-out udp://127.0.0.1:6000 --analyze -i 5
+  %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha merge \
+      -N demo/live --out ./media-out
+
 Frame log (--frame-log): a JSON line per LOC frame received, keyed by the
 sha1 of its payload, the bytes aiomoqt's TS demuxer yields for that frame
 of a pub_media --ts source.
@@ -62,6 +88,14 @@ Latency (ts_skew) is receive wall clock minus the publisher timestamp:
 it carries the clock offset between publisher and subscriber when they
 run on different machines. Jitter, the playout model and cross-track
 skew are built from differences and do not.
+
+Session metrics (--session-metrics, d18+, experimental): on a direct
+session each end serves its view of it on the provisional
+.session/metrics track and reads the peer's; this end adds
+objects_received, objects_lost, objects_late, ts_packets_late and
+playout_buffer_ms where it counts them. --report rows gain local_<field>
+and peer_<field> CSV columns, or a "session_metrics": {"local", "peer"}
+object on each JSON line.
 """
 import asyncio
 import contextlib
@@ -75,12 +109,16 @@ import signal
 import sys
 import time
 import wave
-from typing import Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
+from aiomoqt.media.broadcast import (
+    FAILOVER, HA_MODES, MediaFeeds, MsftsFeeds,
+)
 from aiomoqt.media.catalog import (
     MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
     PACKAGING_MEDIA_TIMELINE, PACKAGING_MPEG2TS,
@@ -90,7 +128,7 @@ from aiomoqt.media import msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
-from aiomoqt.types import MOQTMessageType, MOQTRequestError
+from aiomoqt.types import MOQTMessageType, MOQTRequestError, SessionCloseCode
 from aiomoqt.media.sources import (
     IvfWriter, adts_frame, as_annexb, avcc_param_sets,
 )
@@ -101,17 +139,37 @@ from aiomoqt.utils.media_stats import (
     interval_header, wall_clock_us,
 )
 from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
+from aiomoqt.utils.logger import get_logger
 from aiomoqt.utils.timing import (
     SOURCE_FRINDELL, TimestampMalformed, capture_time_us,
 )
 from aiomoqt.utils.url import parse_relay_url
+
+logger = get_logger(__name__)
+
+# After a closing catalog: the longest wait for the tracks to end, then
+# the quiet that marks their last objects in.
+_END_WAIT_S = 5.0
+_END_QUIET_S = 0.3
+# --ha: a lost relay is re-dialed 1, 2, 4 ... s apart, at most this.
+_REDIAL_MAX_S = 30.0
+# --ha: a dial that sets up no session in this long has failed.
+_DIAL_TIMEOUT_S = 4.0
+# --ha failover without --repair: how long each FETCH of the Objects a
+# switch skipped may take (LOC tracks wait that long for them).
+FAILOVER_REPAIR_MS = 2000
+# --ha without --keepalive: PING interval that keeps an idle standby
+# session under a relay's idle timeout.
+HA_KEEPALIVE_S = 10.0
+# -Q/-W: the feeds key of the publisher session.
+_PUBLISHER = 'publisher'
 
 
 def parse_args():
     parser = _cli.make_parser(
         'LOC/MSF media subscriber (catalog-driven, writes playable '
         'files)', epilog=__doc__)
-    _cli.add_optional_endpoint(parser)
+    _cli.add_optional_endpoints(parser)
     listen = parser.add_argument_group(
         'listen for the publisher (instead of a URL)')
     _cli.add_listener(listen)
@@ -152,10 +210,25 @@ def parse_args():
     ts_group.add_argument(
         '--repair', type=int, default=0, metavar='MS',
         help='FETCH the Objects the subscription will not deliver (the rest '
-             'of a group whose stream was reset, groups skipped over) from '
-             'the publisher, and hold the output up to MS for them. The '
-             'publisher must keep history (pub_media --fetch-history). '
+             'of a group whose stream was reset other than by '
+             '--delivery-timeout, groups skipped over) from the publisher '
+             'while they can still arrive before the output passes them, '
+             'each FETCH for up to MS; an mpeg2ts track\'s output waits for '
+             'one no longer than its own hold. The publisher must keep '
+             'history (pub_media --fetch-history). '
              'Default: 0, no repair')
+    ts_group.add_argument(
+        '--ha', choices=HA_MODES, default=None,
+        help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
+             'track (or with no mpeg2ts flag, its media tracks) received as '
+             'one. merge: subscribe through every relay '
+             'and keep the first copy of each Object. failover: subscribe '
+             'through one, keep the others as standbys in the order given, '
+             'switch to the first live one when it is lost and FETCH what '
+             'it missed (--repair, default '
+             f'{FAILOVER_REPAIR_MS} ms here). A lost relay is re-dialed '
+             'and rejoins. --keepalive defaults to '
+             f'{HA_KEEPALIVE_S:g} s here')
     ts_group.add_argument(
         '--ts-late', choices=('drop', 'emit'), default='drop',
         help='A packet past its release time: drop it (default) or emit it '
@@ -167,7 +240,8 @@ def parse_args():
     ts_group.add_argument(
         '--arrival-log', type=str, default=None, metavar='FILE',
         help='Write a JSON line per PCR: pcr (27 MHz), arrival_ns and '
-             'release_ns, wall clock')
+             'release_ns, wall clock; src (live or fetch) and rx_ns, its '
+             'object\'s network arrival, wall clock')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
                         help='Write a JSON line per LOC frame received: '
@@ -201,6 +275,18 @@ def parse_args():
                         help='Playout cushion for --analyze; overrides '
                              'the catalog targetLatency (default: catalog, '
                              'else 500)')
+    parser.add_argument('--delivery-timeout', type=int, default=0,
+                        metavar='MS',
+                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
+                             'the publisher in every media track SUBSCRIBE '
+                             '(MOQT §8): it resets a subgroup MS late '
+                             'instead of delivering it. Here, each mpeg2ts '
+                             'object (and, with --ha, each LOC object behind '
+                             'a repair) is due its media time plus MS: a gap '
+                             'is skipped once an object held behind it is '
+                             'due, and --repair asks only for what can '
+                             'arrive by then. 0 sets none, and the output '
+                             f'waits {msfts.HOLD_S:g} s for a gap. Default: 0')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '
@@ -209,13 +295,27 @@ def parse_args():
     _cli.add_interval(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
+    _cli.add_session_metrics(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
                                              'else cancel')
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
+    args.urls = list(args.url or [])
+    args.url = args.urls[0] if args.urls else None
     _cli.check_url_vs_listener(parser, args)
+    if len(args.urls) > 1 and not args.ha:
+        parser.error('several URLs: give --ha merge or --ha failover')
+    if args.ha:
+        if len(args.urls) < 2:
+            parser.error('--ha needs two or more relay URLs')
+        if len(set(args.urls)) != len(args.urls):
+            parser.error('--ha: each relay URL once')
+        if args.ha == FAILOVER and not args.repair:
+            args.repair = FAILOVER_REPAIR_MS
+        if args.keepalive is None:
+            args.keepalive = HA_KEEPALIVE_S
     args.listen = bool(args.quic or args.wt)
     if not (args.url or args.listen):
         parser.error('give a URL to dial, or -Q/-W to listen for the '
@@ -232,6 +332,8 @@ def parse_args():
         parser.error('--report requires --analyze')
     if args.repair < 0:
         parser.error('--repair: milliseconds, or 0 for none')
+    if args.delivery_timeout < 0:
+        parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.ts_playout is not None:
         if args.ts_playout <= 0:
             parser.error('--ts-playout must be positive')
@@ -441,12 +543,26 @@ def _ts_sink(dest: str, packet_size: int):
     return open(dest, 'wb', buffering=0)
 
 
+def _pat_first(payload, size: int) -> bool:
+    """A PAT packet comes before any payload unit starts on a PID from
+    0x20 (a PES, or the PMT)."""
+    for i in range(size - TS_PACKET, len(payload), size):
+        pid = ((payload[i + 1] & 0x1F) << 8) | payload[i + 2]
+        if pid == 0:
+            return True
+        if pid >= 0x20 and payload[i + 1] & 0x40:
+            return False
+    return False
+
+
 class _TsLane:
-    """The one mpeg2ts track a TS run subscribes: its packets to
+    """The one mpeg2ts track a TS run subscribes: its source packets to
     --ts-out as objects arrive or, with --ts-playout, at their PCR
     times; with --analyze, --ts-playout or --arrival-log, a TsPlayout
-    model of it. When the catalog replaces the track (msfts-02 §6), the
-    lane goes on in the next one once the old one ends (`switches`)."""
+    model of it. The catalog's PAT and PMT (`init`) go out first when
+    the first object has no PAT ahead of its media (msfts-02 §5.2). When
+    the catalog replaces the track (§6), the lane goes on in the next
+    one once the old one ends (`switches`)."""
 
     def __init__(self, args):
         self.args = args
@@ -457,6 +573,8 @@ class _TsLane:
         self.objects = 0
         self.bytes = 0
         self.packet_size = TS_PACKET
+        self.init: Optional[bytes] = None
+        self._started = False
         self._log = None
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -465,10 +583,14 @@ class _TsLane:
         self._next = None
         self._parked: list = []
         self._park_timer = None
+        # --ha or -Q/-W: the feeds; with --ha the counts at the last
+        # interval.
+        self.feeds: Optional[Union[MsftsFeeds, MediaFeeds]] = None
+        self._ha_last: Dict[Any, int] = {}
 
-    def start(self, entry, track) -> None:
+    def start(self, entry, track, init: Optional[bytes] = None) -> None:
         args = self.args
-        self.name, self.track = entry.name, track
+        self.name, self.track, self.init = entry.name, track, init
         self.packet_size = entry.extra.get('mpeg2tsPacketSize', TS_PACKET)
         if args.ts_out:
             self.sink = _ts_sink(args.ts_out, self.packet_size)
@@ -479,18 +601,21 @@ class _TsLane:
                 args.ts_playout, late=args.ts_late, break_ms=args.break_ms,
                 pcr_pid=entry.extra.get('mpeg2tsPcrPid'),
                 arrival_log=self._log,
-                release=args.ts_playout is not None and self.sink is not None)
+                release=args.ts_playout is not None and self.sink is not None,
+                packet_size=self.packet_size, init=init)
             timing = getattr(track, 'timing', None)
             if timing is not None and timing.declared and timing.wall_clock:
                 # Every object carries its time: no timeline samples.
                 self.player.e2e_source = SOURCE_FRINDELL
+        self._use_clock(track)
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
 
-    def follow(self, entry, track) -> None:
-        """Go on in `track` (catalog entry `entry`) once the current
-        track ends, or HOLD_S after its first frame."""
-        self._next = (entry, track)
+    def follow(self, entry, track, init: Optional[bytes] = None) -> None:
+        """Go on in `track` (catalog entry `entry`, initialization data
+        `init`) once the current track ends, or HOLD_S after its first
+        frame."""
+        self._next = (entry, track, init)
         old = self.track
         if old is None or getattr(old, 'ended', True):
             self._switch()
@@ -500,7 +625,7 @@ class _TsLane:
     def _switch(self) -> None:
         if self._next is None:
             return
-        entry, track = self._next
+        entry, track, init = self._next
         self._next = None
         if self._park_timer is not None:
             self._park_timer.cancel()
@@ -509,14 +634,22 @@ class _TsLane:
         if old is not None:
             old.on_end = None
             old.flush()
-        self.name, self.track = entry.name, track
+        self.name, self.track, self.init = entry.name, track, init
+        self._use_clock(track)
+        self._started = False
         self.switches += 1
         if self.player is not None:
-            self.player.switch()
+            self.player.switch(init)
         _status(f"  switched to {entry.name}")
         parked, self._parked = self._parked, []
         for frame, group_id, object_id in parked:
             self.on_frame(entry.name, frame, group_id, object_id)
+
+    def _use_clock(self, track) -> None:
+        """Deadlines of the track's objects by the playout model's
+        PCR clock."""
+        if self.player is not None and hasattr(track, 'playout_clock'):
+            track.playout_clock = self.player.pcr_wall_ns
 
     def _frindell_us(self, frame, group_id, object_id) -> Optional[int]:
         """The object's draft-frindell time on the publisher's wall
@@ -549,11 +682,16 @@ class _TsLane:
         payload = frame.payload
         self.objects += 1
         self.bytes += len(payload)
+        if not self._started:
+            self._started = True
+            if (self.init and self.sink is not None
+                    and not _pat_first(payload, self.packet_size)):
+                self.sink.write(self.init)
         p = self.player
         if p is not None:
             p.push(payload, time.monotonic_ns(), group_id, object_id,
                    self._frindell_us(frame, group_id, object_id),
-                   time.time_ns())
+                   time.time_ns(), rx_ns=frame.rx_ns, src=frame.src)
             if p.release:
                 self._wake.set()
                 return
@@ -591,9 +729,51 @@ class _TsLane:
         t = self.track
         if kind != 'interval' and t is not None and t.repair_s:
             body['repair'] = dict(fetches=t.repairs, objects=t.repaired,
-                                  expired=t.repairs_expired)
+                                  expired=t.repairs_expired,
+                                  skipped=t.repairs_skipped,
+                                  late=t.repairs_late)
+        if self.feeds is not None:
+            body['reconnects'] = self.feeds.rejoins
+            if self.args.ha:
+                body['ha'] = self._ha(self.feeds, kind == 'interval')
         return {"type": kind, "track": self.name, "t0": round(t0, 3),
                 "t1": round(t1, 3), **body}
+
+    def _ha(self, feeds: Union[MsftsFeeds, MediaFeeds],
+            interval: bool) -> dict:
+        """The --ha block: per relay its URL, whether its session is up,
+        its role, Objects taken from it, copies dropped and its smoothed
+        lag behind the first copy; failover switches and repair counts.
+        Counts are the interval's in an interval row, else totals."""
+        t = self.track
+        counts: Dict[Any, int] = {'switches': feeds.switches,
+                  'fetches': t.repairs if t else 0,
+                  'repaired': t.repaired if t else 0,
+                  'expired': t.repairs_expired if t else 0,
+                  'skipped': t.repairs_skipped if t else 0,
+                  'late': t.repairs_late if t else 0}
+        relays = []
+        for url in feeds.feeds:
+            st = feeds.stats(url)
+            counts[(url, 'objects')] = st['objects']
+            counts[(url, 'copies')] = st['copies']
+            relays.append(dict(url=url, up=feeds.role(url) != 'down',
+                               role=feeds.role(url), lag_ms=st['lag_ms']))
+        shown = counts
+        if interval:
+            last = self._ha_last
+            shown = {k: v - last.get(k, 0) for k, v in counts.items()}
+            self._ha_last = counts
+        for r in relays:
+            r['objects'] = shown[(r['url'], 'objects')]
+            r['copies'] = shown[(r['url'], 'copies')]
+        return dict(mode=feeds.mode, switches=shown['switches'],
+                    repair=dict(fetches=shown['fetches'],
+                                objects=shown['repaired'],
+                                expired=shown['expired'],
+                                skipped=shown['skipped'],
+                                late=shown['late']),
+                    relays=relays)
 
     def close(self) -> None:
         sink, p = self.sink, self.player
@@ -733,6 +913,33 @@ class _Inspector:
                 f"extra_props={sorted((frame.extensions or {}))}")
 
 
+def _either(*futs) -> asyncio.Future:
+    """A future resolved once any of `futs` is done."""
+    out = asyncio.get_running_loop().create_future()
+
+    def done(_f):
+        if not out.done():
+            out.set_result(None)
+    for f in futs:
+        f.add_done_callback(done)
+    return out
+
+
+async def _end_of_broadcast(complete: asyncio.Event, ended: Callable,
+                            last_rx: list) -> None:
+    """Return once a closing catalog has come and the tracks' data has
+    drained: every track ended (at most _END_WAIT_S), then no object for
+    _END_QUIET_S."""
+    await complete.wait()
+    _status("  broadcast complete")
+    deadline = time.monotonic() + _END_WAIT_S
+    while not ended() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    while (time.monotonic() - last_rx[0] < _END_QUIET_S
+           and time.monotonic() < deadline):
+        await asyncio.sleep(0.05)
+
+
 def _fan(*sinks):
     sinks = [s for s in sinks if s]
     if not sinks:
@@ -770,7 +977,8 @@ def _table(report, lines) -> None:
     out.flush()
 
 
-async def _analyze(args, analysis: MediaAnalysis, closed, report) -> None:
+async def _analyze(args, analysis: MediaAnalysis, closed, report,
+                   metrics=None) -> None:
     """One interval block every -i seconds for -t seconds, or until the
     session closes."""
     _table(report, [interval_header(analysis.tracks)])
@@ -784,13 +992,14 @@ async def _analyze(args, analysis: MediaAnalysis, closed, report) -> None:
         t0, t1, rows, skew = analysis.interval(_now_us())
         _table(report, format_interval(t0, t1, rows))
         if report:
+            extra = metrics.row() if metrics is not None else []
             for r in rows:
                 report[1].writerow(csv_row('interval', t0, t1, r, skew)
-                                   + cpu_fields())
+                                   + cpu_fields() + extra)
             report[0].flush()
 
 
-def _open_report(path, csv_header: bool = True):
+def _open_report(path, csv_header: bool = True, extra=()):
     """(file, csv writer) with the header written; `-` is stdout. An
     mpeg2ts track's report is JSON lines, no header."""
     if not path:
@@ -798,20 +1007,101 @@ def _open_report(path, csv_header: bool = True):
     fh = sys.stdout if path == '-' else open(path, 'w', newline='')
     w = csv.writer(fh)
     if csv_header:
-        w.writerow((*CSV_FIELDS, *CPU_FIELDS))
+        w.writerow((*CSV_FIELDS, *CPU_FIELDS, *extra))
     return fh, w
 
 
+# Fields this end adds to its session metrics, where it counts them.
+_HOOK_FIELDS = ('objects_received', 'objects_lost', 'objects_late',
+                'ts_packets_late', 'playout_buffer_ms')
+
+
+def _metrics_hook(analysis: Optional[MediaAnalysis], lane):
+    """The session metrics app hook: receive counts from the analyzer or
+    the MPEG-TS playout model, only those that exist."""
+    def hook() -> dict:
+        out = {}
+        tracks = list(analysis.tracks.values()) if analysis else []
+        if tracks:
+            out['objects_received'] = sum(t.objects for t in tracks)
+            out['objects_lost'] = sum(t.lost for t in tracks)
+            out['objects_late'] = sum(t.late for t in tracks)
+            out['playout_buffer_ms'] = max(t.cushion_ms for t in tracks)
+        if lane.objects:
+            out['objects_received'] = lane.objects
+        p = lane.player
+        if p is not None:
+            out['objects_lost'] = p.total.lost + p._win.lost
+            if p.model is not None:
+                out['ts_packets_late'] = p.model.late
+            if p.buffer_ms is not None:
+                out['playout_buffer_ms'] = p.buffer_ms
+        return out
+    return hook
+
+
+class _SessionMetrics:
+    """--session-metrics: this end's snapshots and the peer's latest."""
+
+    FIELDS = (*SNAPSHOT_FIELDS, *_HOOK_FIELDS)
+
+    def __init__(self, session, hook):
+        self.session = session
+        self.peer: Optional[dict] = None
+        self._task: Optional[asyncio.Task] = None
+        self._hook = hook
+        session.set_metrics_source(hook)
+
+    @classmethod
+    def columns(cls) -> list:
+        return [f'{side}_{f}' for side in ('local', 'peer')
+                for f in cls.FIELDS]
+
+    def start(self) -> None:
+        self._task = asyncio.ensure_future(self._follow())
+
+    async def _follow(self) -> None:
+        try:
+            await self.session.subscribe_peer_metrics(self._on_peer)
+        except MOQTRequestError as e:
+            _status(f"  note: the peer serves no session metrics ({e})")
+
+    def _on_peer(self, snap: dict) -> None:
+        self.peer = snap
+
+    def nested(self) -> dict:
+        return {'local': self.session.metrics_snapshot(), 'peer': self.peer}
+
+    def row(self) -> list:
+        local = self.session.metrics_snapshot() or {}
+        peer = self.peer or {}
+        return ([local.get(f, '') for f in self.FIELDS]
+                + [peer.get(f, '') for f in self.FIELDS])
+
+    def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+
+    def rebind(self, session) -> None:
+        """Follow a returning publisher's session."""
+        self.close()
+        self.session, self.peer = session, None
+        session.set_metrics_source(self._hook)
+        self.start()
+
+
 def _finish_analysis(analysis: MediaAnalysis, start_us: int, end_us: int,
-                     report) -> int:
+                     report, metrics=None) -> int:
     """Print the summary; exit code 1 when any track delivered nothing."""
     rows, skew = analysis.summary(end_us)
     _table(report, [*format_summary(rows, skew), f"  host: {cpu_summary()}"])
     if report:
         elapsed = (end_us - start_us) / 1e6
+        extra = metrics.row() if metrics is not None else []
         for r in rows:
             report[1].writerow(csv_row('summary', 0.0, elapsed, r,
-                                       skew['p50_ms']) + cpu_fields())
+                                       skew['p50_ms']) + cpu_fields()
+                               + extra)
         report[0].flush()
         if report[0] is not sys.stdout:
             report[0].close()
@@ -831,7 +1121,8 @@ def _ts_forced(args) -> bool:
                 or args.arrival_log)
 
 
-async def _ts_run(args, lane: _TsLane, closed, report) -> None:
+async def _ts_run(args, lane: _TsLane, closed, report,
+                  metrics=None) -> None:
     """--analyze on an mpeg2ts track: a JSON line per -i interval and the
     summary so far, then the run's summary; else wait for the run to
     end."""
@@ -850,10 +1141,11 @@ async def _ts_run(args, lane: _TsLane, closed, report) -> None:
                                timeout=max(0.0, due - time.monotonic()))
             now = time.monotonic() - start
             if lane.player is not None and args.analyze:
-                print(json.dumps(lane.report('interval', last, now)),
-                      file=out)
-                print(json.dumps(lane.report('summary', 0.0, now, False)),
-                      file=out, flush=True)
+                extra = _nested(metrics)
+                print(json.dumps({**lane.report('interval', last, now),
+                                  **extra}), file=out)
+                print(json.dumps({**lane.report('summary', 0.0, now, False),
+                                  **extra}), file=out, flush=True)
             last = now
     except asyncio.CancelledError:
         task = asyncio.current_task()
@@ -863,13 +1155,18 @@ async def _ts_run(args, lane: _TsLane, closed, report) -> None:
         if lane.track is not None:
             lane.track.flush()
         now = time.monotonic() - start
+        extra = _nested(metrics)
         if now - last > 0.001:
-            print(json.dumps(lane.report('interval', last, now)),
-                  file=out, flush=True)
-        print(json.dumps(lane.report('summary', 0.0, now)), file=out,
-              flush=True)
+            print(json.dumps({**lane.report('interval', last, now),
+                              **extra}), file=out, flush=True)
+        print(json.dumps({**lane.report('summary', 0.0, now), **extra}),
+              file=out, flush=True)
     if report and report[0] is not sys.stdout:
         report[0].close()
+
+
+def _nested(metrics) -> dict:
+    return {} if metrics is None else {'session_metrics': metrics.nested()}
 
 
 def _listener_cert(args):
@@ -888,73 +1185,230 @@ def _ns(parts) -> str:
     return '/'.join(p.decode() if isinstance(p, bytes) else p for p in parts)
 
 
-@contextlib.asynccontextmanager
-async def _dial(args):
-    relay = parse_relay_url(args.url)
-    client = MOQTClient(
+def _client(args, url, draft=None):
+    """(relay, MOQTClient) for `url`; `draft` pins a redial to the draft
+    the first session negotiated."""
+    relay = parse_relay_url(url)
+    return relay, MOQTClient(
         relay.host, relay.port, path=relay.path,
         use_quic=relay.use_quic, verify_tls=not args.insecure,
-        supported_drafts=args.draft, debug=args.debug,
-        keylog_filename=args.keylogfile,
+        supported_drafts=args.draft if draft is None else [draft],
+        debug=args.debug, keylog_filename=args.keylogfile,
+        session_metrics=args.session_metrics,
         **_cli.transport_kwargs(args),
     )
+
+
+@contextlib.asynccontextmanager
+async def _dial(args):
+    relay, client = _client(args, args.url)
     _status(f"  relay: {relay}  namespace: {args.namespace}")
     async with client.connect() as session:
         await session.client_session_init()
         yield session
 
 
+class _Relay:
+    """One --ha relay URL: its session while up."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.session = None
+        self.draft: Optional[int] = None
+        self.kick = asyncio.Event()
+        self.failing = False
+
+
+async def _keep_relay(args, rel: _Relay,
+                      feeds: Union[MsftsFeeds, MediaFeeds], first,
+                      on_up: Optional[Callable] = None) -> None:
+    """Dial `rel` and hand its session to `feeds`; when it is lost (it
+    closes, sends GOAWAY, or `feeds` gives it up), re-dial 1, 2, 4 ... s
+    apart, at most _REDIAL_MAX_S, until cancelled. A session that lasted
+    longer than that is re-dialed at once."""
+    loop = asyncio.get_running_loop()
+    delay = 0.0
+    while True:
+        if delay:
+            await asyncio.sleep(delay)
+        delay = min(max(delay * 2, 1.0), _REDIAL_MAX_S)
+        _, client = _client(args, rel.url, rel.draft)
+        async with contextlib.AsyncExitStack() as stack:
+            async def dial():
+                s = await stack.enter_async_context(client.connect())
+                await s.client_session_init()
+                return s
+            try:
+                session = await asyncio.wait_for(dial(), _DIAL_TIMEOUT_S)
+            except Exception as e:
+                if not rel.failing:
+                    _status(f"  relay {rel.url}: "
+                            f"{str(e) or type(e).__name__}")
+                rel.failing = True
+                continue
+            rel.failing = False
+            up_at = loop.time()
+            if rel.draft is None:
+                rel.draft = getattr(session, 'negotiated_draft', None)
+            rel.kick.clear()
+
+            def on_goaway(msg, request_id, _kick=rel.kick):
+                if request_id is None:
+                    _kick.set()
+            session.on_goaway = on_goaway
+            rel.session = session
+            _status(f"  relay up: {rel.url} (draft-"
+                    f"{session.negotiated_draft})")
+            if not first.done():
+                first.set_result(session)
+            feeds.up(rel.url, session)
+            if on_up is not None:
+                on_up(session)
+            closed = asyncio.ensure_future(session.async_closed())
+            kicked = asyncio.ensure_future(rel.kick.wait())
+            try:
+                await asyncio.wait({closed, kicked},
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                closed.cancel()
+                kicked.cancel()
+                rel.session = None
+                feeds.down(rel.url)
+            _status(f"  relay lost: {rel.url}; re-dialing")
+            if loop.time() - up_at > _REDIAL_MAX_S:
+                delay = 0.0
+
+
 @contextlib.asynccontextmanager
-async def _listen(args):
+async def _dial_relays(args, feeds: Union[MsftsFeeds, MediaFeeds],
+                       on_up: Optional[Callable] = None):
+    """--ha: every relay dialed and kept; yields the first session up,
+    which carries the catalog."""
+    relays = {url: _Relay(url) for url in args.urls}
+    feeds.on_lost = lambda url: relays[url].kick.set()
+    first = asyncio.get_running_loop().create_future()
+    tasks = [asyncio.ensure_future(_keep_relay(args, r, feeds, first, on_up))
+             for r in relays.values()]
+    _status(f"  relays ({args.ha}): {' '.join(relays)}  namespace: "
+            f"{args.namespace}")
+    try:
+        try:
+            session = await asyncio.wait_for(asyncio.shield(first),
+                                             _cli.setup_timeout(args))
+        except asyncio.TimeoutError:
+            _status(f"  error: no relay answered within "
+                    f"{_cli.setup_timeout(args)}s")
+            sys.exit(2)
+        yield session
+    finally:
+        feeds.close()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@contextlib.asynccontextmanager
+async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
     """The first publisher session to dial in, once it has announced -N;
-    later sessions are refused."""
+    its tracks come through `feeds`. A session dialing in while one is up
+    is closed; once it closes, the next to announce -N takes its place
+    in `feeds`, on_up(session) is called, and the run goes on."""
     quic, wt = _cli.resolve_listener(args)
     cert, key = _listener_cert(args)
     loop = asyncio.get_running_loop()
-    first = loop.create_future()
-    announced = loop.create_future()
+    arrivals: asyncio.Queue = asyncio.Queue()
+    # session -> its PUBLISH_NAMESPACE of -N.
+    announced: Dict[Any, asyncio.Future] = {}
+    held: list = [None]   # async_closed() of the session held
     server = MOQTServer(
         host=args.bind, port=args.port, certificate=cert,
         private_key=key, path=args.path, use_quic=quic and not wt,
         supported_drafts=args.draft, debug=args.debug,
-        **_cli.transport_kwargs(args))
+        session_metrics=args.session_metrics,
+        **_cli.transport_kwargs(args, listen=True))
 
     def on_session(session):
-        if not first.done():
-            first.set_result(session)
-            server.refuse_sessions("one publisher session at a time")
+        if held[0] is not None and not held[0].done():
+            announced.pop(session, None)
+            session.close(SessionCloseCode.NO_ERROR,
+                          "one publisher session at a time")
+            return
+        held[0] = asyncio.ensure_future(session.async_closed())
+        announced.setdefault(session, loop.create_future())
+        arrivals.put_nowait((session, held[0]))
 
     async def on_namespace(session, msg):
         session.publish_namespace_ok(msg)
         ns = _ns(msg.namespace)
-        if ns == args.namespace and not announced.done():
-            announced.set_result(session)
-        elif ns != args.namespace:
+        if ns != args.namespace:
             _status(f"  note: ignoring announced '{ns}'")
+            return
+        # Its PUBLISH_NAMESPACE can come before on_session().
+        fut = announced.setdefault(session, loop.create_future())
+        if not fut.done():
+            fut.set_result(session)
+
+    async def publisher(first: bool):
+        """(session, closed) of the next session to announce -N within
+        the setup timeout; one that does not is closed."""
+        while True:
+            session, closed = await arrivals.get()
+            if first:
+                _status(f"  publisher up: draft-{session.negotiated_draft}")
+            ann = announced[session]
+            try:
+                async with asyncio.timeout(_cli.setup_timeout(args)):
+                    await asyncio.wait({ann, closed},
+                                       return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                announced.pop(session, None)
+            if ann.done():
+                return session, closed
+            ann.cancel()
+            if first:
+                _status(f"  error: the publisher did not announce "
+                        f"'{args.namespace}' within "
+                        f"{_cli.setup_timeout(args)}s")
+                sys.exit(2)
+            session.close(SessionCloseCode.NO_ERROR,
+                          f"no PUBLISH_NAMESPACE of {args.namespace}")
+
+    async def keep(closed):
+        """Hand each returning publisher session to `feeds`."""
+        while True:
+            await closed
+            feeds.down(_PUBLISHER)
+            _status("  publisher lost: waiting for it to return")
+            logger.info("sub_media: publisher session closed; listening")
+            session, closed = await publisher(False)
+            feeds.up(_PUBLISHER, session)
+            if on_up is not None:
+                on_up(session)
+            _status(f"  publisher back: draft-{session.negotiated_draft} "
+                    f"(reconnect {feeds.rejoins})")
+            logger.info(f"sub_media: publisher reconnect {feeds.rejoins}: "
+                        f"draft-{session.negotiated_draft}")
+
     server.register_session_handler(on_session)
     server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE, on_namespace)
     handle = await (server.serve_dual() if quic and wt else server.serve())
+    keeper = None
     try:
         host = args.bind or 'localhost'
         _status(f"  listening: {'QUIC+WT' if quic and wt else 'QUIC' if quic else 'WT'}"
                 f" {host}:{args.port}{args.path}  namespace: {args.namespace}")
-        session = await first
-        _status(f"  publisher up: draft-{session.negotiated_draft}")
-        closed = asyncio.ensure_future(session.async_closed())
-        try:
-            async with asyncio.timeout(_cli.setup_timeout(args)):
-                await asyncio.wait({announced, closed},
-                                   return_when=asyncio.FIRST_COMPLETED)
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            closed.cancel()
-        if not announced.done():
-            _status(f"  error: the publisher did not announce "
-                    f"'{args.namespace}' within {_cli.setup_timeout(args)}s")
-            sys.exit(2)
+        session, closed = await publisher(True)
+        feeds.up(_PUBLISHER, session)
+        keeper = asyncio.ensure_future(keep(closed))
         yield session
     finally:
+        if keeper is not None:
+            keeper.cancel()
+            await asyncio.gather(keeper, return_exceptions=True)
+        if held[0] is not None:
+            held[0].cancel()
         await server.close_sessions()
         handle.close()
 
@@ -972,6 +1426,11 @@ async def run(args):
     frame_log = None
     lane = _TsLane(args)
     sub = None
+    complete = asyncio.Event()
+    last_rx = [0.0]
+
+    def _rx(*_):
+        last_rx[0] = time.monotonic()
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -981,9 +1440,63 @@ async def run(args):
     if analysis is not None:
         analysis.timing_of = _timing_of
 
+    feeds = None
+    listen = getattr(args, 'listen', False)
+    pub_feeds: Optional[MediaFeeds] = None
+    if getattr(args, 'ha', None) or listen:
+        def _on_feed(feed_session):
+            if lane.player is not None and sub is not None and lane.name:
+                asyncio.ensure_future(_follow_timeline(
+                    feed_session, args.namespace, sub.catalog, lane,
+                    lane.name))
+        dt = getattr(args, 'delivery_timeout', 0)
+        if listen:
+            # The tracks follow the publisher session across reconnects.
+            feeds = pub_feeds = MediaFeeds(
+                FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
+                repair_s=args.repair / 1000, on_subscribed=_on_feed,
+                delivery_timeout=dt)
+        elif ts_mode:
+            feeds = MsftsFeeds(args.ha, args.urls,
+                               setup_timeout=_cli.setup_timeout(args),
+                               on_subscribed=_on_feed, delivery_timeout=dt)
+        else:
+            feeds = MediaFeeds(args.ha, args.urls,
+                               setup_timeout=_cli.setup_timeout(args),
+                               repair_s=args.repair / 1000,
+                               on_subscribed=_on_feed, delivery_timeout=dt)
+        lane.feeds = feeds
+
+    # --ha on media tracks: the catalog through every relay up.
+    catalog_via: list = []
+    catalog_tasks: list = []
+
+    def _catalog_via(relay_session):
+        if (not isinstance(feeds, MediaFeeds) or sub is None
+                or sub.catalog is None or relay_session is session
+                or any(s is relay_session for s in catalog_via)):
+            return
+        catalog_via.append(relay_session)
+        catalog_tasks.append(asyncio.ensure_future(
+            sub.follow_catalog(relay_session)))
+
+    metrics = None
+
+    def _publisher_back(s):
+        _catalog_via(s)
+        if metrics is not None:
+            metrics.rebind(s)
+
     rc = 0
-    opened = (_listen(args) if getattr(args, 'listen', False)
-              else _dial(args))
+    opened = (_listen(args, pub_feeds, _publisher_back)
+              if pub_feeds is not None
+              else _dial_relays(args, feeds, _catalog_via)
+              if feeds is not None else _dial(args))
+
+    def _live(s):
+        if pub_feeds is not None:
+            return pub_feeds.feeds[_PUBLISHER].session
+        return s
     async with opened as session:
         def _select(entry):
             nonlocal ts_mode
@@ -1025,14 +1538,20 @@ async def run(args):
             finally:
                 following.discard(entry.name)
             if track is not None:
-                lane.follow(entry, track)
-                await _follow_timeline(session, args.namespace, sub.catalog,
-                                       lane, entry.name)
+                lane.follow(entry, track,
+                            msfts.track_init(sub.catalog, entry))
+                now_on = _live(session)
+                if now_on is not None:
+                    await _follow_timeline(now_on, args.namespace,
+                                           sub.catalog, lane, entry.name)
 
         def _on_catalog(catalog):
             if args.show_catalog:
                 _status(catalog.to_json(indent=2))
-            if not ts_mode or lane.track is None or sub is None:
+            if catalog.isComplete:
+                complete.set()
+            if (not ts_mode or lane.track is None or sub is None
+                    or getattr(args, 'ha', None)):
                 return
             entry = _ts_out_track(args, catalog)[0]
             if (entry is not None and entry.name != lane.name
@@ -1044,7 +1563,8 @@ async def run(args):
             session, args.namespace, discover=args.discover,
             track_filter=_select,
             timestamp_errors=_timestamp_policy(args),
-            on_catalog=_on_catalog, repair_s=args.repair / 1000)
+            on_catalog=_on_catalog, repair_s=args.repair / 1000,
+            feeds=feeds, delivery_timeout=getattr(args, 'delivery_timeout', 0))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1053,7 +1573,7 @@ async def run(args):
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
                               analysis and _analysis_arrival,
-                              frame_log and frame_log.on_arrival)
+                              frame_log and frame_log.on_arrival, _rx)
         try:
             catalog = await sub.start(timeout=_cli.setup_timeout(args))
         except MOQTRequestError as e:
@@ -1065,12 +1585,19 @@ async def run(args):
                     f"'{args.namespace}' within "
                     f"{_cli.setup_timeout(args)}s")
             sys.exit(2)
+        except RuntimeError as e:
+            _status(f"  error: {e}")
+            sys.exit(2)
         _status(f"  catalog: {[t.name for t in catalog.tracks]}")
+        if feeds is not None:
+            for f in list(feeds.feeds.values()):
+                if f.session is not None:
+                    _catalog_via(f.session)
         if ts_mode and not sub.tracks:
             entry, why = _ts_out_track(args, catalog)
             flag = '--ts-out' if args.ts_out else (
                 '--ts-playout' if args.ts_playout is not None
-                else '--arrival-log')
+                else '--arrival-log' if args.arrival_log else '--ha')
             _status(f"  error: {flag}: " + (
                 why or f"track '{entry.name}' was not subscribed: its "
                        f"MSFTS fields are invalid"))
@@ -1082,12 +1609,23 @@ async def run(args):
                     + (f" of packaging {args.packaging}" if args.packaging
                        else ""))
             sys.exit(2)
-        report = _open_report(args.report, csv_header=not ts_mode)
+        metrics = None
+        if args.session_metrics:
+            metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
+            metrics.start()
+        report = _open_report(
+            args.report, csv_header=not ts_mode,
+            extra=_SessionMetrics.columns() if metrics is not None else ())
         if ts_mode:
             entry = _ts_out_track(args, catalog)[0]
-            lane.start(entry, sub.tracks[entry.name])
-            await _follow_timeline(session, args.namespace, catalog, lane,
-                                   entry.name)
+            lane.start(entry, sub.tracks[entry.name],
+                       msfts.track_init(catalog, entry))
+            timeline_on = ([session] if feeds is None else
+                           [f.session for f in feeds.feeds.values()
+                            if f.sub is not None])
+            for s in timeline_on:
+                await _follow_timeline(s, args.namespace, catalog, lane,
+                                       entry.name)
         if args.pipe == 'audio':
             a = catalog.find('audio')
             if a and (a.codec or '').startswith('mp4a'):
@@ -1101,25 +1639,37 @@ async def run(args):
         elif args.pipe == 'video':
             _status("  piping h264 — play with: ffplay -fflags nobuffer "
                     "-flags low_delay -probesize 32 -f h264 -i -")
-        closed = asyncio.ensure_future(session.async_closed())
+        # -Q/-W: the run waits out a lost publisher session.
+        closed = (asyncio.get_running_loop().create_future() if listen
+                  else feeds.closed if feeds is not None
+                  else asyncio.ensure_future(session.async_closed()))
+
+        def _ended():
+            if feeds is not None:
+                return feeds.closed.done()
+            return all(getattr(t, 'end', None) is not None
+                       for t in sub.tracks.values())
+        ending = asyncio.ensure_future(
+            _end_of_broadcast(complete, _ended, last_rx))
+        stop = _either(closed, ending)
         try:
             if ts_mode:
-                await _ts_run(args, lane, closed, report)
+                await _ts_run(args, lane, stop, report, metrics)
             elif analysis is not None:
                 start_us = _now_us()
                 analysis.start(start_us)
                 try:
-                    await _analyze(args, analysis, closed, report)
+                    await _analyze(args, analysis, stop, report, metrics)
                 finally:
                     # Summary also on Ctrl-C; late arrivals stay out of it.
                     sub.on_arrival = None
                     rc = _finish_analysis(analysis, start_us, _now_us(),
-                                          report)
+                                          report, metrics)
             else:
                 try:
                     async with asyncio.timeout(
                             args.duration + 5 if args.duration else None):
-                        while not writers.pipe_closed and not closed.done():
+                        while not writers.pipe_closed and not stop.done():
                             await asyncio.sleep(0.1)
                 except asyncio.CancelledError:
                     # Ctrl-C: frame counts below still print.
@@ -1127,18 +1677,25 @@ async def run(args):
         except asyncio.TimeoutError:
             pass
         finally:
-            if not closed.done():
-                closed.cancel()
+            for fut in (closed, ending, stop):
+                if not fut.done():
+                    fut.cancel()
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()
             if writers is not None:
                 writers.close()
             lane.close()
+            if metrics is not None:
+                metrics.close()
             if frame_log is not None:
                 frame_log.close()
+            for t in catalog_tasks:
+                t.cancel()
     if ts_mode:
         return _ts_status(args, lane)
+    for line in _feeds_lines(args, feeds):
+        _status(line)
     if writers is None:
         return rc
     for name in sorted(set(writers.counts) | set(sub.tracks)):
@@ -1162,6 +1719,34 @@ async def run(args):
     return rc
 
 
+def _ha_lines(feeds) -> list:
+    """--ha exit lines: switches and rejoins (and with MediaFeeds the
+    repair counts), then one line per relay."""
+    head = f"  {feeds.mode}: {feeds.switches} switches, {feeds.rejoins} rejoins"
+    if isinstance(feeds, MediaFeeds):
+        r = feeds.repairs()
+        if r['fetches']:
+            head += (f", repair {r['fetches']} FETCHes, {r['objects']} "
+                     f"objects, {r['expired']} expired, {r['skipped']} "
+                     f"skipped")
+    lines = [head]
+    for url in feeds.feeds:
+        st = feeds.stats(url)
+        lag = '' if st['lag_ms'] is None else f", lag {st['lag_ms']} ms"
+        lines.append(f"  relay {url}: {feeds.role(url)}, {st['objects']} "
+                     f"objects, {st['copies']} copies{lag}")
+    return lines
+
+
+def _feeds_lines(args, feeds) -> list:
+    """The exit lines of --ha, or the reconnect count of -Q/-W."""
+    if feeds is None:
+        return []
+    if getattr(args, 'ha', None):
+        return _ha_lines(feeds)
+    return [f"  publisher: {feeds.rejoins} reconnects"]
+
+
 def _ts_status(args, lane: _TsLane) -> int:
     """The TS run's last lines; 1 when no object arrived."""
     track = lane.track
@@ -1172,14 +1757,19 @@ def _ts_status(args, lane: _TsLane) -> int:
                  f"{track.order.late} late, {track.order.skipped} skipped")
         if track.repair_s:
             line += (f", repair {track.repairs} FETCHes, {track.repaired} "
-                     f"objects, {track.repairs_expired} expired")
+                     f"objects, {track.repairs_expired} expired, "
+                     f"{track.repairs_skipped} skipped, "
+                     f"{track.repairs_late} late")
     if lane.switches:
         line += f", {lane.switches} track switches"
+    feeds = lane.feeds
     p = lane.player
     if p is not None and p.model is not None:
         line += (f"; playout {p.buffer_ms} ms: {p.model.late} late, "
                  f"{p.model.breaks} breaks")
     _status(line)
+    for ln in _feeds_lines(args, feeds):
+        _status(ln)
     if args.ts_out:
         _status(f"  wrote {args.ts_out}")
     if not lane.objects:

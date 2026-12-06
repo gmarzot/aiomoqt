@@ -29,7 +29,7 @@ def fresh_budget(monkeypatch):
 def _fill(t, lo, hi):
     for g in range(lo, hi):
         # One object per group, as LOC audio: the most per-group state.
-        t._copy(None, g, 0, 0, False)
+        t.merge.take(None, g, 0, 0)
         t._heads.add((g, 0))
         t._remember(g, 0, 0, b"a", {2: 1 << 40 | g, 7: b"\x01\x02"}, 128,
                     ObjectStatus.NORMAL, (True, False, False), born=g * 0.02)
@@ -64,7 +64,7 @@ def test_cached_records_add_no_tracked_objects():
     gc.collect()
     assert len(gc.get_objects()) - before < 200_000 // 100
     assert len(t._cache) == 200_000 and t._cache.group_count() == 200_000
-    assert len(t._subgroups) <= 2 * relay.STATE_GROUPS
+    assert len(t.merge._subgroups) <= 2 * relay.STATE_GROUPS
     t._drop_cache()
 
 
@@ -76,7 +76,7 @@ async def test_a_dropped_cache_is_freed_a_slice_per_loop_pass(monkeypatch):
     for i in range(20_000):
         g, o = divmod(i, 60)
         if o == 0:
-            t._copy(None, g, 0, 0, False)
+            t.merge.take(None, g, 0, 0)
             t._heads.add((g, 0))
         t._remember(g, 0, o, bytes([i % 251]) * 4096, None, 128,
                     ObjectStatus.NORMAL, (True, False, False), born=i * 0.03)
@@ -236,3 +236,50 @@ async def test_replay_and_fetch_send_what_was_received():
             assert fetch_wire(got, prof) == fetch_wire(want, prof), draft
     finally:
         track.close()
+
+
+def _obj(g, size):
+    return SimpleNamespace(group_id=g, object_id=0, payload=b"x" * size,
+                           extensions=None, publisher_priority=128,
+                           status=None, stream_flags=(True, False, False))
+
+
+async def test_records_stay_bounded_when_no_object_fits(monkeypatch):
+    allowance = 64 * 1024
+    monkeypatch.setattr(relay, "CACHE_BYTES", allowance)
+    big = relay._RelayedTrack(((b"fit",), b"video"))
+    ok = relay._RelayedTrack(((b"fit",), b"audio"))
+    big.merge.multi = True
+    groups = 2000
+    try:
+        for g in range(groups):
+            for t, size in ((big, allowance + 1), (ok, 100)):
+                t.on_object(_obj(g, size), size, 0, g, 0)
+                t.on_stream_end(g, 0, clean=True)
+            if g % 50 == 0:
+                await _settle(5)
+        await _settle()
+        bound = 2 * relay.STATE_GROUPS
+        assert big._objects_in == groups and len(big._cache) == 0
+        for name in ("_ended", "_heads", "_opened"):
+            assert len(getattr(big, name)) <= bound, name
+        assert len(big.merge._subgroups) <= bound
+        # Copies are dropped, within STATE_GROUPS of the newest and below.
+        newest = groups - 1
+        for g in (newest, newest - relay.STATE_GROUPS + 1, 0):
+            assert not big.merge.take(object(), g, 0, 0), g
+        assert big.merge.take(object(), groups, 0, 0)
+        # FETCH finds nothing cached; the newest group is lost.
+        assert not big.cache_covers((0, 0))
+        assert not big.cache_covers((newest, 0))
+        assert big.cached_range((0, 0), None) == []
+        assert big._lost == {newest: 0}
+
+        cached = ok._cache.groups()
+        assert len(cached) > bound and cached[-1] == newest
+        assert all((g, 0) in ok._ended for g in cached)
+        assert all((g, 0) in ok._heads for g in cached)
+        assert ok.cache_covers((cached[0], 0))
+    finally:
+        big.close()
+        ok.close()

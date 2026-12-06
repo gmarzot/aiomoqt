@@ -8,7 +8,7 @@ from asyncio import Future
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import (Any, Callable, Dict, List, Optional, Set,
+from typing import (Any, Callable, Dict, List, Optional, Set, cast,
                     Tuple, Type, Union)
 
 from aiopquic.quic.connection import (
@@ -149,6 +149,8 @@ class MOQTPeer:
     # From d20, admit several SUBSCRIBEs to one track per session (§3.1);
     # False refuses a second with NOT_SUPPORTED.
     _concurrent_subscribes = True
+    # Serve this end's `.session` metrics track to each peer (d18+).
+    session_metrics = False
 
     def __init__(self, libquicr_compat: bool = False,
                  tx_max_inflight_bytes: Optional[int] =
@@ -576,6 +578,10 @@ class _MOQTSessionMixin:
         # Tracks this session serves, by full track name; control
         # messages addressed to one are routed to it.
         self._published_tracks: Dict[Tuple[Tuple[bytes, ...], bytes], Any] = {}
+        # The `.session` metrics track, made on the peer's first SUBSCRIBE,
+        # and the app hook its snapshots merge.
+        self._metrics_track = None
+        self._metrics_source: Optional[Callable[[], Dict[str, Any]]] = None
         # Request ids, ours and the peer's, to the entry that owns them.
         # Client ids are even and server ids odd, so they cannot collide.
         self._requests: Dict[int, _RequestEntry] = {}
@@ -695,6 +701,12 @@ class _MOQTSessionMixin:
         self._announcements_overflowing: Set[str] = set()
 
     ANNOUNCEMENT_QUEUE_MAX = 1024
+    # Namespace prefix -> handler for the peer's PUBLISHes under it;
+    # None until the first route.
+    _publish_routes: Optional[Dict[Tuple[bytes, ...], Callable]] = None
+    # Our SUBSCRIBE_TRACKS request id -> (prefix, parameters, on_skipped),
+    # for PUBLISH_SKIPPED; None until the first.
+    _tracks_requests: Optional[Dict[int, tuple]] = None
     # Queued PUBLISH request id -> its PUBLISH_DONE, None until one
     # arrives; dropped once a done handler registers. Bounded.
     _unclaimed_publishes: Optional[
@@ -847,7 +859,9 @@ class _MOQTSessionMixin:
         return await super().__aexit__(exc_type, exc, tb)
 
     @staticmethod
-    def _make_namespace_tuple(namespace: Union[str, Tuple[str, ...]]) -> Tuple[bytes, ...]:
+    def _make_namespace_tuple(
+            namespace: Union[str, Tuple[Union[str, bytes], ...]]
+    ) -> Tuple[bytes, ...]:
         """Convert string or tuple into bytes tuple.
 
         Splits on '/' by default. Use '\\/' to escape a literal slash
@@ -949,14 +963,19 @@ class _MOQTSessionMixin:
         if not held:
             return
         horizon = time.monotonic() - self.EARLY_OBJECT_HOLD_S
+        watch = self._timing_watch.get(alias)
         for held_at, nbytes, args in held:
             self._early_objects_count -= 1
             self._early_objects_bytes -= nbytes
             if held_at < horizon:
                 self._early_object_dropped(alias, "expired")
                 continue
+            cb = callback
+            exts = getattr(args[0], 'extensions', None)
+            if watch is not None and exts and not TIMING_IDS.isdisjoint(exts):
+                cb = watch
             try:
-                callback(*args)
+                cb(*args)
             except Exception:
                 logger.warning("object handler raised on replay",
                                exc_info=True)
@@ -1045,8 +1064,10 @@ class _MOQTSessionMixin:
 
     def _attach_track(self, track) -> None:
         """Route SUBSCRIBEs for the track's full name to the track. A
-        full name serves one track per session."""
+        full name serves one track per session. Raises ValueError for a
+        reserved namespace."""
         key = self._track_key(track.namespace, track.trackname)
+        self._check_sendable_namespace(key[0])
         held = self._published_tracks.get(key)
         if held is not None and held is not track:
             raise ValueError(
@@ -1057,6 +1078,29 @@ class _MOQTSessionMixin:
             rid = self._open_subscribe_tracks(key[0])
             if rid is not None:
                 self._loop.create_task(self._offer_track(rid, track))
+
+    def _serves_metrics(self, ns, name) -> bool:
+        """True for the metrics track's name when this session serves it:
+        the feature is on and `.session` is reserved (d18+)."""
+        if not getattr(getattr(self, '_session', None), 'session_metrics',
+                       False):
+            return False
+        from .session_metrics import METRICS_NAME
+        return (self._profile.reserved_period_namespaces
+                and (tuple(ns), bytes(name or b"")) == METRICS_NAME)
+
+    def _served_track(self, key, create: bool = False):
+        """The track serving full name `key`: a published one, else the
+        metrics track, made on demand with `create`. The metrics track
+        stays out of `_published_tracks`, so it is never offered to
+        SUBSCRIBE_TRACKS nor reported under SUBSCRIBE_NAMESPACE."""
+        track = self._published_tracks.get(key)
+        if track is not None or not self._serves_metrics(*key):
+            return track
+        if self._metrics_track is None and create:
+            from .session_metrics import MetricsTrack
+            self._metrics_track = MetricsTrack(self)
+        return self._metrics_track
 
     def _bind_request(self, request_id: int, track, sub=None,
                       alias: Optional[int] = None) -> None:
@@ -1075,8 +1119,8 @@ class _MOQTSessionMixin:
         """The published track's handler for a message addressed to it,
         else None. `default` is the session's own handler for `msg`."""
         if isinstance(msg, Subscribe):
-            track = self._published_tracks.get(
-                (tuple(msg.track_namespace), msg.track_name))
+            track = self._served_track(
+                (tuple(msg.track_namespace), msg.track_name), create=True)
             return None if track is None else track._on_subscribe
         if isinstance(msg, TrackStatus):
             track = self._published_tracks.get(
@@ -1121,7 +1165,7 @@ class _MOQTSessionMixin:
         its first await, so the update follows the SUBSCRIBE to the
         track; one the track refused meanwhile gets `default`."""
         peer = self._peer_requests.get(rid)
-        track = (self._published_tracks.get(peer[1])
+        track = (self._served_track(peer[1])
                  if peer is not None and peer[0] is Subscribe else None)
         if track is None:
             return None
@@ -1249,6 +1293,14 @@ class _MOQTSessionMixin:
                 SessionCloseCode.DUPLICATE_TRACK_ALIAS,
                 f"Track Alias {alias} already in use by request {held[1]}")
 
+    def _reissued_alias(self, alias: int, request_id: int) -> None:
+        """A finished subscription's alias, reissued within its grace: the
+        old track's end bounds do not apply to the new one."""
+        prev = self._track_aliases.get(alias)
+        if (prev is not None and prev != request_id
+                and alias not in (self._established_aliases or ())):
+            self._forget_track_bounds(alias)
+
     # Aliases of PUBLISHes received, answered or not: data may precede
     # PUBLISH_OK. Bounded; the oldest are forgotten.
     _offered_aliases: Optional["OrderedDict[int, None]"] = None
@@ -1290,11 +1342,13 @@ class _MOQTSessionMixin:
                 msg.request_id, ()) if isinstance(m, Subscribe)), None)
             track = None if sent is None else self._msg_track(sent)
             self._check_alias(msg.track_alias, track, msg.request_id)
+            self._reissued_alias(msg.track_alias, msg.request_id)
             self._establish_alias(msg.track_alias, track, msg.request_id)
         elif (isinstance(msg, Publish)
               and getattr(msg, 'track_alias', None) is not None):
             self._check_alias(msg.track_alias, self._msg_track(msg),
                               msg.request_id)
+            self._reissued_alias(msg.track_alias, msg.request_id)
             self._offer_alias(msg.track_alias)
         if isinstance(msg, SubscribeOk):
             hook = self._pending_reply_hooks.pop(msg.request_id, None)
@@ -1308,6 +1362,8 @@ class _MOQTSessionMixin:
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
             self._subscriptions.pop(rid, None)
+            if rid is not None and self._tracks_requests:
+                self._tracks_requests.pop(rid, None)
             return
         if isinstance(msg, FetchOk):
             self._check_fetch_ok_end(msg)
@@ -1338,7 +1394,10 @@ class _MOQTSessionMixin:
             if (stream_id in (self._fetch_request_streams or ())
                     and (self._request_stream_ends or {}).get(stream_id, 0)
                     & self._LOCAL_HALF):
-                return  # a finished FETCH: nothing left to cancel
+                # A FETCH all written: only its data in flight is left.
+                self._reset_served_fetch(
+                    request_id, f"STOP_SENDING (stream {stream_id})")
+                return
             self._cancelled_request_streams.add(stream_id)
             self._bidi_streams.pop(request_id, None)
             self._notify_request_cancelled(
@@ -1406,6 +1465,8 @@ class _MOQTSessionMixin:
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
+        if self._served_fetch_streams or self._written_fetch_streams:
+            self._reset_served_fetch(request_id, why)
         cb = self._request_cancel_handlers.pop(request_id, None)
         self._requests.pop(request_id, None)
         self._peer_requests.pop(request_id, None)
@@ -2028,8 +2089,13 @@ class _MOQTSessionMixin:
                     e.reason_phrase, stream_id)
                 return
             except MOQTProtocolViolation as e:
-                logger.error(f"MOQT stream({stream_id}): {e.reason_phrase}"
-                             f"{getattr(e, 'log_detail', '')}")
+                # The chain starts at the failing message: earlier ones
+                # were committed.
+                head = chain.data_slice(0, min(64, chain.capacity)).hex()
+                logger.warning(
+                    f"MOQT stream({stream_id}): {e.reason_phrase}; "
+                    f"stream offset {state.bytes_total}, bytes {head}"
+                    f"{getattr(e, 'log_detail', '')}")
                 self._close_session(SessionCloseCode.PROTOCOL_VIOLATION,
                                     e.reason_phrase)
                 return
@@ -2190,6 +2256,8 @@ class _MOQTSessionMixin:
                         now = int(time.time() * 1_000_000)
                         self._call_object_cb(cb, msg_obj, consumed, now,
                                              request_id)
+                        if stream_id in self._stream_torn_down:
+                            return  # the handler cancelled the FETCH
                 elif self.on_fetch_gap is not None:
                     self._call_object_cb(self.on_fetch_gap, msg_obj,
                                          request_id)
@@ -3221,6 +3289,13 @@ class _MOQTSessionMixin:
             transport_log.debug(f"MOQT event: StopSendingReceived: stream {event.stream_id}")
             # RFC 9000: STOP_SENDING from peer → reciprocal RESET_STREAM.
             self.stream_reset(event.stream_id, event.error_code)
+            fetch_rid = (self._forget_served_fetch(event.stream_id)
+                         if self._served_fetch_streams else None)
+            if (fetch_rid is not None and getattr(
+                    self._requests.get(fetch_rid), 'role', None) == "fetch"):
+                # A FETCH's, not a fill's: the request ends with its data.
+                self._notify_request_cancelled(
+                    fetch_rid, f"STOP_SENDING (stream {event.stream_id})")
             # A request stream keeps its read chain: the peer may still send.
             bound = event.stream_id in self._bidi_stream_requests
             self._on_request_stream_terminated(
@@ -3375,6 +3450,10 @@ class _MOQTSessionMixin:
         self._pending_control_msgs.clear()
         self._uni_peek_stash.clear()
         self._published_tracks.clear()
+        metrics = getattr(self, '_metrics_track', None)
+        if metrics is not None:
+            metrics.close()
+            self._metrics_track = None
         self._requests.clear()
         self._early_stream_ends.clear()
         # Callbacks are mostly bound methods of tracks that hold this
@@ -3770,6 +3849,7 @@ class _MOQTSessionMixin:
                           if self._served_fetch_streams else None)
             self._tx_op(stream_id, 'send', 'fin', data)
             if request_id is not None:
+                self._note_written_fetch(request_id, stream_id)
                 self._end_fetch_request(request_id)
             return
         try:
@@ -3861,6 +3941,27 @@ class _MOQTSessionMixin:
             transport_log.debug(f"datagram priority not applied: {e}")
             return False
         return True
+
+    def set_congestion_control_algorithm(self, name: str,
+                                         options: str | None = None) -> bool:
+        """Switch this session's connection to congestion control `name`
+        (experimental).
+
+        Connection-wide; the new algorithm starts from each path's previous
+        window. False when the transport has no setter, the connection is
+        closed or its TX event ring is full (nothing applied). Raises
+        ValueError for an unknown name or bad options.
+        """
+        quic = getattr(self, '_quic', None)
+        target = super() if quic is self else quic
+        setter = getattr(target, 'set_congestion_control_algorithm', None)
+        if setter is None:
+            return False
+        try:
+            return setter(name, options) == 0
+        except ConnectionError as e:
+            transport_log.debug(f"congestion control not applied: {e}")
+            return False
 
     def set_default_stream_priority(self, priority: int) -> bool:
         """Priority that newly created streams start at.
@@ -4038,6 +4139,11 @@ class _MOQTSessionMixin:
     # Send streams the peer stopped; the next write raises MOQTStreamStopped.
     _stopped_streams: Set[int] = frozenset()
 
+    # Served fetch streams all written and FINed, which the transport
+    # may still be sending: request id -> stream id, the newest kept.
+    _written_fetch_streams: Optional["OrderedDict[int, int]"] = None
+    WRITTEN_FETCH_STREAMS_KEPT = 64
+
     def _forget_served_fetch(self, stream_id: int) -> Optional[int]:
         """Unregister a served fetch stream; its request id, or None."""
         for rid, sid in self._served_fetch_streams.items():
@@ -4045,6 +4151,29 @@ class _MOQTSessionMixin:
                 del self._served_fetch_streams[rid]
                 return rid
         return None
+
+    def _note_written_fetch(self, request_id: int, stream_id: int) -> None:
+        written = self._written_fetch_streams
+        if written is None:
+            written = self._written_fetch_streams = OrderedDict()
+        written[request_id] = stream_id
+        while len(written) > self.WRITTEN_FETCH_STREAMS_KEPT:
+            written.popitem(last=False)
+
+    def _reset_served_fetch(self, request_id: int, why: str) -> None:
+        """A FETCH we serve is cancelled: reset its data stream, still
+        being written or written but not yet delivered, so nothing more
+        of it is sent. Its producer stops at its next object."""
+        sid = (self._served_fetch_streams or {}).pop(request_id, None)
+        if sid is None:
+            sid = (self._written_fetch_streams or {}).pop(request_id, None)
+            released = getattr(getattr(self, '_quic', None),
+                               'stream_released', None)
+            if sid is None or (released is not None and released(sid)):
+                return
+        self.stream_reset(sid, StreamResetCode.CANCELLED)
+        fetch_log.debug(f"MOQT stream({sid}): reset on {why} for "
+                        f"request_id={request_id}")
 
     # Request streams a FETCH opened, either direction.
     _fetch_request_streams: Optional[Set[int]] = None
@@ -4471,75 +4600,85 @@ class _MOQTSessionMixin:
         return sched
 
     # Subscriber priorities of this session's requests (§5.1.1): holder ->
-    # (priority, on_change). Their distinct values rank the data bands.
+    # ((fetch, priority), on_change). Their distinct keys rank the data
+    # bands, every FETCH after every subscription.
     _prio_holders: Optional[dict] = None
     _prio_ranks: Optional[dict] = None
-    # (subscriber priority, discipline) -> band_table() result.
+    # ((fetch, subscriber priority), discipline) -> band_table() result.
     _band_tables: Optional[dict] = None
 
     def data_stream_band(self, publisher_priority: int,
-                         subscriber_priority: int = 128) -> int:
+                         subscriber_priority: int = 128, *,
+                         fetch: bool = False) -> int:
         """Transport band for a data stream of this publisher priority under
-        a request of this subscriber priority."""
+        a request of this subscriber priority, a FETCH with `fetch`."""
         if not 0 <= publisher_priority <= 255:
             raise ValueError(
                 f"MoQT priority must be 0-255, got {publisher_priority}")
-        return self.band_table(subscriber_priority)[publisher_priority]
+        return self.band_table(subscriber_priority,
+                               fetch=fetch)[publisher_priority]
 
     def band_table(self, subscriber_priority: int = 128,
-                   discipline: Optional[str] = None) -> bytes:
+                   discipline: Optional[str] = None, *,
+                   fetch: bool = False) -> bytes:
         """Bands by publisher priority for a request of this subscriber
         priority: the session's distinct subscriber priorities each take a
-        slice of the data bands (§5.1.2); one keeps to_stream_priority's."""
+        slice of the data bands (§5.1.2), FETCHes (`fetch`) the slices
+        after every subscription's, so their streams are never more urgent
+        than the session's live ones; one rank keeps to_stream_priority's."""
         disc = discipline or self.stream_scheduling
-        key = (subscriber_priority, disc)
+        key = (bool(fetch), subscriber_priority)
         tables = self._band_tables
         if tables is not None:
-            table = tables.get(key)
+            table = tables.get((key, disc))
             if table is not None:
                 return table
         ranks = self._prio_ranks or {}
-        rank = ranks.get(subscriber_priority)
+        rank = ranks.get(key)
         if rank is None:
             # A priority no request holds yet: ranked as if held, not kept.
-            values = sorted({*ranks, subscriber_priority})
-            return stream_band_table(values.index(subscriber_priority),
-                                     len(values), discipline=disc)
+            values = sorted({*ranks, key})
+            return stream_band_table(values.index(key), len(values),
+                                     discipline=disc)
         table = stream_band_table(rank, len(ranks), discipline=disc)
         if tables is None:
             tables = self._band_tables = {}
-        tables[key] = table
+        tables[(key, disc)] = table
         return table
 
     def hold_subscriber_priority(self, holder, priority: Optional[int],
-                                 on_change: Optional[Callable] = None) -> None:
-        """Record the subscriber priority `holder` (a subscription or FETCH
-        served on this session) sends under; None releases it. When the
-        bands move, on_change() runs for each holder they move for."""
+                                 on_change: Optional[Callable] = None, *,
+                                 fetch: bool = False) -> None:
+        """Record the subscriber priority `holder` (a subscription, or a
+        FETCH with `fetch`, served on this session) sends under; None
+        releases it. When the bands move, on_change() runs for each holder
+        they move for."""
         holders = self._prio_holders
         if holders is None:
             holders = self._prio_holders = {}
         old = holders.get(holder)
-        if priority is None:
+        key = None if priority is None else (bool(fetch), priority)
+        if key is None:
             if old is None:
                 return
             del holders[holder]
         else:
-            if old is not None and old[0] == priority:
-                holders[holder] = (priority, on_change)
+            if old is not None and old[0] == key:
+                holders[holder] = (key, on_change)
                 return
-            holders[holder] = (priority, on_change)
-        values = sorted({p for p, _ in holders.values()})
-        ranks = {p: i for i, p in enumerate(values)}
+            holders[holder] = (key, on_change)
+        values = sorted({k for k, _ in holders.values()})
+        ranks = {k: i for i, k in enumerate(values)}
         prev = self._prio_ranks or {}
         self._prio_ranks = ranks
+        if ranks != prev:
+            self._band_tables = None
         if len(ranks) <= 1 and len(prev) <= 1:
             # One rank or none: every table is to_stream_priority's.
             return
         if ranks != prev:
-            self._band_tables = None
-            moved = [cb for _p, cb in holders.values() if cb is not None]
-        elif priority is not None and on_change is not None:
+            moved = [cb for _k, cb in holders.values() if cb is not None]
+        elif key is not None and on_change is not None:
             moved = [on_change]
         else:
             return
@@ -4752,8 +4891,12 @@ class _MOQTSessionMixin:
         kind = type(msg)
         key = None
         code = None
-        if self.negotiated_draft >= 18 and ns and ns[0] in (b".", b".session"):
-            # No session-level tracks are defined, so none is recognized.
+        if (self.negotiated_draft >= 18 and ns
+                and ns[0] in (b".", b".session")
+                and not (kind is Subscribe and self._serves_metrics(
+                    ns, getattr(msg, 'track_name', None)))):
+            # The metrics track, when served, is the one session-level
+            # track recognized.
             code = RequestErrorCode.DOES_NOT_EXIST
             reason = f"reserved namespace {ns[0].decode()}"
         elif kind is Subscribe:
@@ -5054,6 +5197,68 @@ class _MOQTSessionMixin:
                          f"QUIC send: datagram message: {buf.capacity} bytes")
         return self._quic.send_datagram_frame(data=buf.data)
 
+    def _path_stats(self) -> Dict[str, Any]:
+        """aiopquic's path_quality() for this session's connection, raw
+        QUIC or WebTransport; empty when there is none."""
+        try:
+            if not self._is_wt:
+                q = getattr(self, '_quic', None)
+                pq = q.path_quality() if q is not None else None
+            else:
+                tr = getattr(self, '_transport', None)
+                ptr = getattr(self, 'cnx_ptr', 0)
+                pq = tr.path_quality(ptr) if tr is not None and ptr else None
+        except Exception:
+            return {}
+        return pq or {}
+
+    def set_metrics_source(self,
+                           fn: Optional[Callable[[], Dict[str, Any]]]) -> None:
+        """Merge `fn()` into each `.session` metrics snapshot this session
+        serves; its keys never replace the session's own. An exception is
+        logged at DEBUG and the snapshot goes without it."""
+        self._metrics_source = fn
+
+    def metrics_snapshot(self) -> Optional[Dict[str, Any]]:
+        """This end's view of the session, as the metrics track would
+        serve it now, rates since the previous call; None when the
+        session serves no metrics track (feature off, or before d18)."""
+        from .session_metrics import METRICS_NAME, _Rates, snapshot
+        if not self._serves_metrics(*METRICS_NAME):
+            return None
+        rates = getattr(self, '_local_metrics_rates', None)
+        if rates is None:
+            rates = self._local_metrics_rates = _Rates()
+        return snapshot(self, rates, self._metrics_source)
+
+    async def subscribe_peer_metrics(
+            self, on_snapshot: Callable[[Dict[str, Any]], None]):
+        """SUBSCRIBE to the peer's `.session` metrics track and call
+        `on_snapshot(dict)` per object. Returns the SubscribedTrack, or
+        None before d18, where `.session` is not reserved. A peer that
+        does not serve it refuses with DOES_NOT_EXIST (MOQTRequestError);
+        the session goes on."""
+        if not self._profile.reserved_period_namespaces:
+            return None
+        import json
+        from .session_metrics import _name_str
+        from .track import SubscribedTrack
+
+        def on_object(msg, *_):
+            payload = getattr(msg, 'payload', None)
+            try:
+                snap = json.loads(bytes(payload)) if payload else None
+            except ValueError:
+                control_log.debug("peer metrics object is not JSON")
+                return
+            if isinstance(snap, dict):
+                on_snapshot(snap)
+        ns, name = _name_str()
+        track = SubscribedTrack(self, ns, name, on_object=on_object)
+        track._quiet = True
+        await track.subscribe()
+        return track
+
     @property
     def handshake_info(self) -> Dict[str, Any]:
         """Structured handshake result (probe ask #6): negotiated
@@ -5064,12 +5269,9 @@ class _MOQTSessionMixin:
         if not self._is_wt:
             q = self._quic
             alpn = q._negotiated_alpn(0) if q is not None else None
-            pq = q.path_quality() if q is not None else {}
         else:
             alpn = "h3"
-            tr = getattr(self, '_transport', None)
-            ptr = getattr(self, 'cnx_ptr', 0)
-            pq = tr.path_quality(ptr) if tr is not None and ptr else {}
+        pq = self._path_stats()
         return {
             'transport': 'webtransport' if self._is_wt else 'quic',
             'draft': draft,
@@ -5080,7 +5282,7 @@ class _MOQTSessionMixin:
                             if self._is_wt and draft and draft >= 15
                             else None),
             'time_to_established_ms': self._established_ms,
-            'rtt_us': (pq or {}).get('rtt'),
+            'rtt_us': pq.get('rtt'),
             'peer_transport_parameters': self.peer_transport_parameters,
             'connection_ids': self.connection_ids,
         }
@@ -5454,6 +5656,7 @@ class _MOQTSessionMixin:
         if alias is not None:
             self._establish_alias(alias, self._msg_track(request_msg),
                                   request_msg.request_id)
+            self._bind_track_alias(alias, request_msg.request_id)
         if self._profile.publish_ok_expires_only:
             message = PublishOk(request_id=request_msg.request_id,
                                 parameters=dict(parameters or {}))
@@ -5904,6 +6107,47 @@ class _MOQTSessionMixin:
             return self._await_routed(request_id)
         return self._await_response(request_id)
 
+    def cancel_fetch(self, request_id: int) -> bool:
+        """Cancel a FETCH this end sent: FETCH_CANCEL at d16; from d18
+        its request stream is terminated (§3.3.2). Its data stream is
+        stopped, objects still in flight are dropped, its object handler
+        is unregistered and await_fetch_done() returns False. Returns
+        False, doing nothing, for an unknown or finished FETCH."""
+        stream_id = self._fetch_stream_by_request.get(request_id)
+        fut = self._fetch_done_futures.get(request_id)
+        if stream_id is None and (fut is None or fut.done()):
+            return False
+        if not any(isinstance(m, Fetch)
+                   for m in self._subscriptions.get(request_id) or ()):
+            return False
+        # A data stream that opens later is refused at admission.
+        self._subscriptions.pop(request_id, None)
+        if self._profile.control_uni_pair:
+            sid = self._bidi_streams.pop(request_id, None)
+            if sid is not None:
+                self._forget_fetch_stream(sid)
+                if not (self._request_stream_ends or {}).get(
+                        sid, 0) & self._LOCAL_HALF:
+                    self.stream_reset(sid, StreamResetCode.CANCELLED)
+                self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+            self._fail_waiting_updates(request_id, "cancelled")
+        else:
+            self.send_control_message(FetchCancel(request_id=request_id))
+        self._fetch_object_handlers.pop(request_id, None)
+        if stream_id is not None:
+            self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
+            self._cleanup_stream(stream_id, StreamResetCode.CANCELLED,
+                                 StreamResetCode.CANCELLED)
+        self._fetch_stream_by_request.pop(request_id, None)
+        fut = self._fetch_done_futures.pop(request_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(False)
+        self._fetch_done_results[request_id] = False
+        while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
+            self._fetch_done_results.popitem(last=False)
+        control_log.info(f"MOQT: fetch cancelled: request_id={request_id}")
+        return True
+
     @staticmethod
     def _joining_filter(fetch_type: int, joining_start: int) -> LocationFilter:
         """A joining range as a d20 fill Location Filter: relative counts
@@ -5990,6 +6234,8 @@ class _MOQTSessionMixin:
                         publisher_priority=(prior.publisher_priority
                                             if prior else -1))
         except asyncio.CancelledError:
+            if self._served_fetch_streams.get(request_id) == stream_id:
+                del self._served_fetch_streams[request_id]
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
@@ -6432,6 +6678,7 @@ class _MOQTSessionMixin:
         namespace: Union[str, Tuple[bytes, ...]],
         parameters: Optional[Dict[int, bytes]] = None,
         wait_response: Optional[bool] = False,
+        on_skipped: Optional[Callable] = None,
     ) -> Optional[MOQTMessage]:
         """d18 SUBSCRIBE_TRACKS (0x51) — enumerate the tracks in ONE
         namespace.
@@ -6441,6 +6688,11 @@ class _MOQTSessionMixin:
         asks a specific namespace for its tracks, answered with PUBLISH.
         Pre-d18 the first request did both, which obliged a relay to
         push a PUBLISH for every track under a broad prefix.
+
+        A track the peer answers with PUBLISH_SKIPPED is subscribed with
+        an explicit SUBSCRIBE carrying these parameters; with
+        `on_skipped`, on_skipped(namespace, track_name) is called to do
+        that instead (it may be a coroutine function).
         """
         if not self._profile.two_level_discovery:
             raise MOQTException(
@@ -6456,6 +6708,10 @@ class _MOQTSessionMixin:
             namespace_prefix=ns,
             parameters=parameters,
         )
+        if self._tracks_requests is None:
+            self._tracks_requests = {}
+        self._tracks_requests[request_id] = (ns, dict(parameters),
+                                             on_skipped)
         if self._profile.control_uni_pair:
             self._note_request_kind(request_id, SubscribeTracks, ours=True)
         stream_id = await self.open_bidi_stream()
@@ -6475,6 +6731,33 @@ class _MOQTSessionMixin:
         """
         return await asyncio.wait_for(
             self._namespace_announcements.get(), timeout=timeout)
+
+    def register_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]],
+            handler: Callable[[Publish], Any]) -> None:
+        """Hand the peer's PUBLISHes whose namespace starts with `prefix`
+        to `handler(msg)` instead of the await_publish() queue; the
+        longest matching prefix wins. The handler accepts with
+        publish_ok() or refuses with subscribe_error(); it may be a
+        coroutine function."""
+        if self._publish_routes is None:
+            self._publish_routes = {}
+        self._publish_routes[self._make_namespace_tuple(prefix)] = handler
+
+    def unregister_publish_route(
+            self, prefix: Union[str, Tuple[bytes, ...]]) -> None:
+        if self._publish_routes:
+            self._publish_routes.pop(self._make_namespace_tuple(prefix), None)
+
+    def _publish_route(self, namespace) -> Optional[Callable]:
+        """The handler of the longest route prefix of `namespace`."""
+        ns = tuple(namespace or ())
+        best = None
+        for prefix, handler in (self._publish_routes or {}).items():
+            if ns[:len(prefix)] == prefix and (
+                    best is None or len(prefix) > len(best[0])):
+                best = (prefix, handler)
+        return None if best is None else best[1]
 
     async def await_publish(self, timeout: float = 10.0,
                             trackname: Optional[str] = None):
@@ -6656,8 +6939,7 @@ class _MOQTSessionMixin:
         # The publisher's alias assignment is authoritative — SUBSCRIBE
         # carries no Track Alias; the registry is keyed from the reply.
         if msg.track_alias is not None:
-            self._track_aliases[msg.track_alias] = msg.request_id
-            self._resolve_unbound_alias(msg.track_alias)
+            self._bind_track_alias(msg.track_alias, msg.request_id)
             self._latch_track_priority(msg.track_alias,
                                        msg.track_extensions)
         self._resolve_request(msg.request_id, msg)
@@ -6715,6 +6997,12 @@ class _MOQTSessionMixin:
         # Terminal for that subscription only: the session stays up.
         # Owners learn of it through register_publish_done_handler().
         self._subscriptions.pop(msg.request_id, None)
+
+    def _bind_track_alias(self, alias: int, request_id: int) -> None:
+        """Key received track `alias` to the subscription SUBSCRIBE_OK or
+        PUBLISH_OK established; the grace release looks it up here."""
+        self._track_aliases[alias] = request_id
+        self._resolve_unbound_alias(alias)
 
     def _release_track_later(self, request_id: int) -> Optional[int]:
         """Schedule the release of the request's receive track after
@@ -6926,13 +7214,51 @@ class _MOQTSessionMixin:
                         f"of {track.fqtn}: {e}")
 
     async def _handle_publish_blocked(self, msg: PublishBlocked) -> None:
-        # d18 PUBLISH_BLOCKED (0x0F) — subscriber-side notice that a track
-        # cannot be published. Log-only for now.
+        """PUBLISH_SKIPPED (PUBLISH_BLOCKED at d18): the peer will send no
+        PUBLISH for a track under our SUBSCRIBE_TRACKS, so SUBSCRIBE to it
+        explicitly (d22 §3.6.3)."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
+        entry = (None if msg.request_id is None
+                 else (self._tracks_requests or {}).get(msg.request_id))
+        if entry is None:
+            return
+        prefix, carried, on_skipped = entry
+        ns = prefix + tuple(msg.namespace_suffix or ())
+        name = bytes(msg.track_name or b"")
+        fqtn = "/".join(p.decode(errors="replace") for p in (*ns, name))
+        control_log.info(
+            f"MOQT: PUBLISH_SKIPPED {fqtn} under SUBSCRIBE_TRACKS "
+            f"{msg.request_id}: subscribing explicitly")
+        if on_skipped is not None:
+            result = on_skipped(ns, name)
+            if inspect.isawaitable(result):
+                await result
+            return
+        params: Dict[int, Any] = dict(carried)
+        location_filter = params.pop(ParamType.LOCATION_FILTER, None)
+        # subscribe(wait_response=True) returns an awaitable.
+        subscribe = cast(Callable[..., Any], self.subscribe)
+        try:
+            await subscribe(
+                ns, name,
+                forward=params.pop(ParamType.FORWARD, None),
+                priority=params.pop(ParamType.SUBSCRIBER_PRIORITY, None),
+                group_order=params.pop(ParamType.GROUP_ORDER, None),
+                location_filter=(location_filter
+                                 if isinstance(location_filter, LocationFilter)
+                                 else None),
+                parameters=params, wait_response=True)
+        except MOQTRequestError as e:
+            control_log.info(f"MOQT: SUBSCRIBE to skipped {fqtn} refused: "
+                             f"{e}")
 
     async def _handle_publish(self, msg: Publish) -> None:
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        self._queue_announcement(self._publish_announcements, msg, "PUBLISH")
+        route = (self._publish_route(msg.track_namespace)
+                 if self._publish_routes else None)
+        if route is None:
+            self._queue_announcement(self._publish_announcements, msg,
+                                     "PUBLISH")
         unclaimed = self._unclaimed_publishes
         if unclaimed is None:
             unclaimed = self._unclaimed_publishes = OrderedDict()
@@ -6941,6 +7267,10 @@ class _MOQTSessionMixin:
             unclaimed[rid] = None
         if len(unclaimed) > self.ANNOUNCEMENT_QUEUE_MAX:
             unclaimed.popitem(last=False)
+        if route is not None:
+            result = route(msg)
+            if inspect.isawaitable(result):
+                await result
 
     async def _handle_publish_ok(self, msg: PublishOk) -> None:
         """Subscriber accepted our PUBLISH.
@@ -6973,12 +7303,6 @@ class _MOQTSessionMixin:
         """d16 FETCH_CANCEL for a fetch we serve: reset its stream
         and tell the request's owner."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        stream_id = (self._served_fetch_streams or {}).pop(msg.request_id,
-                                                           None)
-        if stream_id is not None:
-            self.stream_reset(stream_id, StreamResetCode.CANCELLED)
-            fetch_log.debug(f"MOQT stream({stream_id}): reset on FETCH_CANCEL "
-                            f"for request_id={msg.request_id}")
         self._notify_request_cancelled(msg.request_id, "FETCH_CANCEL")
 
     async def _handle_fetch_ok(self, msg: FetchOk) -> None:

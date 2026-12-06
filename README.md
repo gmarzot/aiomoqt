@@ -174,11 +174,73 @@ print(ok.parameters.get(ParamType.AUTH_TOKEN))
 
 Auth is control-plane only; there is no per-object authentication.
 
-For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
+For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). A client given a token instead presents it with `--auth-token-file PATH` (`TokenFileAuth`), read again at each connect. Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
+
+## Agents
+
+`aiomoqt.agent` is a declarative layer for programs, model-driven agents among them, that read
+and write MoQT tracks. A spec (`SubscribeSpec`, `FetchSpec`, `PublishSpec`) is a dataclass that
+round-trips through JSON and parses strictly, so a model can emit one as a tool call and a
+harness can store it. `AgentSession` wraps one connected session and runs specs as handles on
+it: `reader()` subscribes and returns a bounded `Reader` (`read(n)` or `read_group()`: N objects
+or one group, then return), `fetch()` reads a past range the same way, and `writer()` returns a
+push `Writer` (`write()`, and `snapshot()` to start a group). Readers and writers share the
+connection.
+
+```python
+import json
+from aiomoqt.agent import AgentSession, PublishSpec, SubscribeSpec
+
+PUBLISH = '{"track": {"namespace": "agent/demo", "name": "notes"}, "group_size": 2}'
+SUBSCRIBE = ('{"track": {"namespace": "agent/demo", "name": "notes"},'
+             ' "decode": "json", "timeout_s": 10}')
+
+# pub_session, sub_session: connected MoQT sessions, client or server side
+async with AgentSession(pub_session) as pub, AgentSession(sub_session) as sub:
+    writer = pub.writer(PublishSpec.from_dict(json.loads(PUBLISH)))
+    await writer.start()                  # PUBLISH_NAMESPACE agent/demo
+    reader = await sub.reader(SubscribeSpec.from_dict(json.loads(SUBSCRIBE)))
+    for step in range(5):
+        await writer.write({"step": step})
+    for obj in await reader.read(5):      # 5 objects, or what arrived within timeout_s
+        print(obj.group, obj.object_id, obj.value)
+```
+
+[`aiomoqt/examples/agent_example.py`](aiomoqt/examples/agent_example.py) is the whole program, a
+server and a client in one process over loopback: `python -m aiomoqt.examples.agent_example`
+(`-Q` for raw QUIC).
+
+`aiomoqt.agent.schema.json_schema(SubscribeSpec)` emits a spec's JSON Schema (2020-12), and
+`tool_schema()` a flat form for tool arguments that `from_flat()` turns back into a spec dict;
+whatever the schema accepts, `from_dict()` accepts. A refused SUBSCRIBE, FETCH or
+PUBLISH_NAMESPACE raises `AgentError` with the request error's `code` and `reason`; a malformed
+spec raises `SpecError`, and a field the runtime does not implement raises `Unsupported` rather
+than being ignored.
+
+The API is provisional: names and fields may change without a deprecation cycle. The guide for
+coding agents using the package is [`aiomoqt/AGENTS.md`](aiomoqt/AGENTS.md), which ships in the
+wheel.
+
+### MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements [draft-jennings-agentproto-mcp-over-moqt-01](https://datatracker.ietf.org/doc/draft-jennings-agentproto-mcp-over-moqt/), standalone mode, on MoQT draft-20 and draft-22: the server's catalog, read by FETCH or by SUBSCRIBE with a fill; control, tool and prompt request/response tracks in each client scope, matched by JSON-RPC id; progress; cancellation; and reconnection, after which calls in flight finish from the fill. Resource and task tracks, skills and PACE dialogs are not implemented. It is experimental, with no API stability promise. No MCP SDK is involved: two stdio bridges put unmodified MCP servers and hosts on MoQT.
+
+```bash
+# Serve a stdio MCP server through a relay
+aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_server.py
+# Give an MCP host that server: register this command as a stdio MCP server
+aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
+```
+
+aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
+
+### A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace-01](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5, on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay; a relay of your own keeps task state for late joiners with `aiomoqt-relay --active-tracks 'pace/dialogs/*/*/a2a/task'`.
 
 ## Media
 
-`aiomoqt.media` implements MSF catalogs with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
+`aiomoqt.media` implements MSF catalogs (draft-ietf-moq-msf-02 by default, msf-01 with `--msf-version draft-01`; both are read) with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf-02, version 0.4; 0.3 with `--locmaf-version 0.3`: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
 
 The [media guide](aiomoqt/media/README.md) covers every source, packaging, timing and delivery option, with recipes.
 
@@ -252,7 +314,7 @@ sub = MediaSubscriber(session, 'demo/live', on_frame=handle, on_catalog=handle_c
 catalog = await sub.start()
 ```
 
-`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-01 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
+`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-02 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
 
 End-to-end pipeline walkthroughs — file to browser, live OBS ingest, CMAF, cross-implementation consumers — are in [docs/demo-runbook.md](docs/demo-runbook.md). Load generation, ramps to a relay ceiling and host tuning for accurate runs are in [docs/bench-runbook.md](docs/bench-runbook.md).
 
@@ -297,6 +359,8 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `tools.relay_probe` | `moq-relay-probe` | relay liveness and draft-version probe |
 | `tools.moq_interop_client` | `moq-interop-client` | interop test client (TAP output) |
 | `tools.moq_interop_relay` | `aiomoqt-relay`, `moq-interop-relay` | MoQT relay: raw QUIC and WebTransport, FETCH cache |
+| `agent.mcp.bridge` | `aiomoqt-mcp-bridge` | serves a stdio MCP server over MoQT (experimental) |
+| `agent.mcp.connect` | `aiomoqt-mcp-connect` | stdio MCP server for a host, reaching a server over MoQT (experimental) |
 
 Examples under `aiomoqt.examples` are minimal, readable clients rather than instrumented tools:
 
@@ -306,6 +370,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.sub_example` | subscriber |
 | `examples.join_example` | SUBSCRIBE + FETCH (join mid-stream) |
 | `examples.server_example` | WebTransport origin |
+| `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
 
 Common options across clients: `--namespace`, `--trackname`, `--path`, `--draft`, `--debug`, `--keylogfile`.
 
@@ -343,7 +408,9 @@ aiomoqt-relay --port 4443 \
     --cert cert.pem --key key.pem --dual     # raw QUIC + WT on one port
 ```
 
-`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects.
+`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects. With several, a track pulled from one holds a paused standby on the others and, when its origin is lost, moves to the next in the order given within about a second, FETCHing what it missed.
+
+`--peer HOST[:PORT]` (repeatable) or `--peer-port N` makes the relay a moq-fabric node as well, forwarding for other nodes; its subscribers get the tracks the fabric announces, and its local publishers are announced into the fabric. Its fabric sessions use moq-fabric's 20 s idle timeout and 1 s keep-alive; `--peer-idle-timeout SEC` shortens them, the keep-alive becoming the lower of 1 s and a third of it, so a peer's loss is noticed within SEC on both ends. On the `--control` socket, `GET /moq-fabric` reports the node: peer sessions (id, state, SRTT, the configured, advertised and remote metrics as moq-fabric reports them, bytes and objects each way), the last 100 closed sessions with their close reasons, routes, announces (the sessions each was learned on, and `live`, `withdrawing` with the grace left, or `unreachable`), subscribes, transit, and each track's feeding session and the fabric sessions it is served on. `GET /moq-fabric/events?since=N` returns the node's events after `event_seq` N (sessions up and down, SNS sent, received and forwarded, a track's feed or fabric subscriber moving, metric changes, peer operations), up to 1000 at a time from the latest 10,000; both carry the node's `start_unix_ns`, which changes when the node restarts and its numbering starts again; `POST /moq-fabric/peer` changes peers.
 
 ### Relay probe
 

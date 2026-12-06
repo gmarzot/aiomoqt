@@ -35,7 +35,7 @@ from .types import (
     FetchType, MOQTRequestError, MOQTStreamStopped, ParamType, FilterType,
     ForwardingPreference, GroupOrder, LOC_TIMESTAMP, ObjectStatus,
     RequestErrorCode, StreamResetCode, SubscribeDoneCode,
-    SCHEDULING, to_stream_priority,
+    SCHEDULING, STREAM_BAND_PADDING, to_stream_priority,
 )
 from .delivery import (
     PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, HeadTrace,
@@ -897,10 +897,14 @@ class PublishedTrack(Track):
         return sched
 
     def _stream_band(self, session, priority: Optional[int] = None,
-                     sub=None, subscriber_priority: Optional[int] = None) -> int:
+                     sub=None, subscriber_priority: Optional[int] = None,
+                     fetch: bool = False) -> int:
         """Transport band for this track's data streams on `session`, under
-        the peer's subscriber priority (§5.1.2) or `subscriber_priority`."""
+        the peer's subscriber priority (§5.1.2) or `subscriber_priority`;
+        with `fetch`, for a FETCH, below every live one."""
         if self.stream_priority is not None:
+            if fetch:
+                return min(self.stream_priority + 2, STREAM_BAND_PADDING - 1)
             return self.stream_priority
         pub = self.priority if priority is None else priority
         table = getattr(session, 'band_table', None)
@@ -910,7 +914,10 @@ class PublishedTrack(Track):
         if subscriber_priority is None:
             subscriber_priority = (self._sub_for(session) if sub is None
                                    else sub).priority
-        return table(subscriber_priority, self._scheduling(session))[pub]
+        disc = self._scheduling(session)
+        if fetch:
+            return table(subscriber_priority, disc, fetch=True)[pub]
+        return table(subscriber_priority, disc)[pub]
 
     def _set_priority(self, sub, request_id: int,
                       priority: Optional[int]) -> None:
@@ -1798,13 +1805,15 @@ class PublishedTrack(Track):
         prio = getattr(msg, 'subscriber_priority', None)
         prio = 128 if prio is None else prio
         holder = ('fetch', id(self), rid)
+        band = partial(self._stream_band, session, subscriber_priority=prio,
+                       fetch=True)
         hold = getattr(session, 'hold_subscriber_priority', None)
         if hold is not None:
-            hold(holder, prio)
+            hold(holder, prio, partial(self._reband_fetch, session, rid, band),
+                 fetch=True)
         try:
             await session.serve_fetch(rid, objects, group_order=int(order),
-                                      stream_priority=self._stream_band(
-                                          session, subscriber_priority=prio))
+                                      stream_priority=band())
         finally:
             if hold is not None:
                 hold(holder, None)
@@ -1812,6 +1821,14 @@ class PublishedTrack(Track):
             session._unbind_request(rid)
         logger.info(f"Track: FETCH {rid} served {len(objects)} object(s) "
                     f"{start}..{last}")
+
+    @staticmethod
+    def _reband_fetch(session, request_id: int, band: Callable) -> None:
+        """Move a FETCH's open data stream to the band it maps to now."""
+        sid = (getattr(session, '_served_fetch_streams', None)
+               or {}).get(request_id)
+        if sid is not None:
+            session.set_stream_priority(sid, band())
 
     def _on_request_cancelled(self, request_id: int, sub=None) -> None:
         """A subscriber left (§3.3.2 request-stream termination, or an
