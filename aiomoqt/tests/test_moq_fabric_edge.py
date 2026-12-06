@@ -122,6 +122,7 @@ class _Proto:
         self.dialer = True
         self.terminated = asyncio.Event()
         self.dial_key = None
+        self.accepted_host = None
         self.tx_streams = self.tx_bytes = self.tx_datagrams = 0
 
     def write_control(self, data):
@@ -704,8 +705,10 @@ def test_pull_binds_one_sink_per_track():
     assert node.subscribed(NS, b"video")
     with pytest.raises(ValueError):
         node.pull(NS, b"video", b)
-    with pytest.raises(ValueError):
-        node.pull(NS, b"", a)
+    # An empty track name is a track of its own.
+    node.pull(NS, b"", b)
+    assert node.subscribed(NS, b"")
+    node.unpull(NS, b"")
     node.unpull(NS, b"video")
     assert not node.subscribed(NS, b"video") and not node._sinks
     node.subscribe(NS, b"video")

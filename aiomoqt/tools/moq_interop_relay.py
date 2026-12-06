@@ -91,7 +91,8 @@ Routing model (cross-session, single relay instance):
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
     first waits for a publisher, so viewers that reconnect after a
-    restart before their publishers are answered.
+    restart before their publishers are answered; with the fabric on it
+    waits that long at any time, for the fabric's announcement.
   - PUBLISH_NAMESPACE_DONE: drop that session's hold on the namespace.
   - --upstream origins: a track pulled from one holds a paused standby
     SUBSCRIBE (Forward State 0) on each other, in --upstream order. When
@@ -357,6 +358,7 @@ _active_rules: list = []
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
+_hold_s = STARTUP_HOLD_S
 # Loop time the startup hold ends, None when off.
 _hold_until = None
 # --lag-limit: delivery deadline in seconds for live objects on a lane
@@ -383,7 +385,8 @@ _pause_sweep = None
 
 def _begin_startup_hold(seconds: float) -> None:
     """Hold SUBSCRIBEs for unserved tracks for `seconds` from now."""
-    global _hold_until
+    global _hold_until, _hold_s
+    _hold_s = seconds
     _hold_until = (asyncio.get_running_loop().time() + seconds
                    if seconds > 0 else None)
 
@@ -393,6 +396,12 @@ def _startup_hold_s() -> float:
     if _hold_until is None:
         return 0.0
     return max(_hold_until - asyncio.get_running_loop().time(), 0.0)
+
+
+def _fabric_hold_s() -> float:
+    """With the fabric on, an unserved SUBSCRIBE waits the startup hold's
+    length for an announcement; 0 = off."""
+    return _hold_s if _fabric is not None else 0.0
 
 
 async def _await_upstream(timeout: float = None) -> bool:
@@ -6623,14 +6632,17 @@ async def _relay_subscribe(session, msg):
     ns = _ns_tuple(msg.track_namespace)
 
     # §10.2.6: hold for a publisher up to RENDEZVOUS_TIMEOUT, then TIMEOUT;
-    # else, within the startup hold, until it ends, then refuse as usual.
-    # Once one appears the SUBSCRIBE proceeds as if it had just arrived.
+    # else, within the startup hold or with the fabric on, for the hold's
+    # length, then refuse as usual. Once one appears the SUBSCRIBE
+    # proceeds as if it had just arrived.
     rendezvous_s = _rendezvous_s(session, msg)
-    wait_s = rendezvous_s or _startup_hold_s()
+    startup_s = _startup_hold_s()
+    wait_s = rendezvous_s or startup_s or _fabric_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
         logger.info(f"relay: subscribe ns={ns} track={msg.track_name} "
                     f"held up to {wait_s:.3f}s for a publisher"
-                    + ("" if rendezvous_s else " (startup hold)"))
+                    + ("" if rendezvous_s else " (startup hold)"
+                       if startup_s else " (fabric hold)"))
         key = (ns, msg.track_name)
         wants = msg.forward is None or bool(msg.forward)
         _held_forwards.setdefault(key, []).append(wants)
@@ -6826,7 +6838,9 @@ def parse_args(argv=None):
                              "for a track no publisher serves until one "
                              "does, then refuse it as usual, so viewers "
                              "reconnecting after a restart before their "
-                             "publishers are answered. 0 = off. Default: "
+                             "publishers are answered. With the fabric on, "
+                             "such a SUBSCRIBE waits SEC at any time for "
+                             "the fabric's announcement. 0 = off. Default: "
                              f"{STARTUP_HOLD_S:g}")
     parser.add_argument("--trace-subscribers", action="store_true",
                         help="Count the objects and bytes each subscription "
@@ -7628,6 +7642,9 @@ async def _on_subscribe_namespace(session, msg):
         if _prefix_covers(prefix, key[0]) and (
                 track.pending_publish or track.upstream):
             asyncio.create_task(_offer_track(session, track, key))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session))
 
 
 def _known_namespaces(prefix) -> list:
@@ -7722,6 +7739,9 @@ async def _on_subscribe_tracks(session, msg):
                 continue
             asyncio.create_task(
                 _offer_track(session, track, key, msg.request_id))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session, msg.request_id))
 
 
 async def _on_track_status(session, msg):
@@ -8837,6 +8857,26 @@ def _subscribe_fabric(key, source):
     return track
 
 
+async def _offer_from_fabric(key, session=None, request_id=None) -> None:
+    """§9.5: a track the fabric announces by name is offered as a local
+    PUBLISH is: pulled, then offered to each matching SUBSCRIBE_TRACKS
+    subscriber, or to `session`'s `request_id` only. A track already
+    relayed was offered when it arrived."""
+    track = _tracks.get(key)
+    if track is not None and _track_live(track):
+        return
+    if session is None and not any(_prefix_covers(prefix, key[0])
+                                   for _s, prefix, _r in _track_subs):
+        return
+    track, _refusal = await _establish_upstream(*key)
+    if track is None or not _fabric_fed(track):
+        return
+    if session is None:
+        _offer_to_track_subs(track)
+    elif _track_sub_admits(session, request_id, track):
+        await _offer_track(session, track, key, request_id)
+
+
 def _addr_text(host, port) -> str:
     return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
 
@@ -8911,6 +8951,12 @@ class _Fabric:
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})
 
+    def track_keys(self, prefix) -> list:
+        """(ns, name) of each track announced by name under `prefix`."""
+        return list({(a.namespace, a.name) for a in self.announced.values()
+                     if not a.is_namespace
+                     and _prefix_covers(prefix, a.namespace)})
+
     def _on_announce(self, ann, present) -> None:
         if ann.source == self.node.node_id:
             return
@@ -8930,6 +8976,8 @@ class _Fabric:
                             f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
+                if not ann.is_namespace:
+                    _spawn(_offer_from_fabric((ann.namespace, ann.name)))
         elif key in self.announced and key not in self._expiring:
             self._expiring[key] = asyncio.get_running_loop().call_later(
                 FABRIC_WITHDRAW_GRACE_S, self._expire, key)
@@ -9281,11 +9329,19 @@ def _fabric_peer_op(fabric, query: str) -> tuple:
         return "400 Bad Request", {
             "error": "op=add|remove|metric|restart&host=H&port=P"
                      "[&metric=M]"}
+    if "/" in host:
+        return "400 Bad Request", {
+            "error": f"host {host!r}: a name or address, not a URL"}
     node = fabric.node
     try:
         if op == "add":
-            node.add_peer(host, port, metric)
-            peer_log.info(f"fabric: peer {_addr_text(host, port)} added")
+            if not node.add_peer(host, port, metric):
+                return "409 Conflict", {
+                    "error": f"duplicate peer {_addr_text(host, port)}"}
+            peer_log.info(f"fabric: peer {_addr_text(host, port)} added"
+                          + ("" if (host, port) in node.peers else
+                             "; accepted from that host, dialed once that "
+                             "session closes"))
         elif op == "remove":
             if not node.remove_peer(host, port):
                 return "404 Not Found", {"error": "no such peer"}
