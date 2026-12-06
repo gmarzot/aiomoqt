@@ -4,14 +4,16 @@ INVALID_RANGE or INVALID_JOINING_REQUEST_ID, and reporting LARGEST_OBJECT
 in its replies (§10.2.11)."""
 import asyncio
 import contextlib
+import gc
 
 import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import (
-    MAX_OBJECT_ID, OBJECT_RECORD_BYTES, ObjectHistory, properties_charge,
-    retained_object_bytes,
+    MAX_OBJECT_ID, OBJECT_RECORD_BYTES, FanoutDelivery, ObjectHistory,
+    properties_charge, retained_object_bytes,
 )
+from aiomoqt.media.msfts import MsftsTrackPublisher, PcrTimestamps
 from aiomoqt.messages.data import FETCH_FLAGS_END_UNKNOWN
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack
@@ -203,6 +205,56 @@ def test_a_long_group_compacts_its_evicted_records():
     assert h.last_object(0) == 4999 and h.evicted_through == (0, 4989)
     assert _locations(h.fetch((0, 4990), (0, 4999))) == [
         (0, o) for o in range(4990, 5000)]
+
+
+# A large FETCH history of 7-packet mpeg2ts objects.
+_LARGE = 75_000_000
+_TS_OBJECT = bytes(7 * 188)
+
+
+async def _msfts_history(objects, frindell):
+    """The FETCH history of an mpeg2ts track whose produce() numbered
+    `objects` objects, groups of 1000; the capture times used."""
+    t = MsftsTrackPublisher(None, "ns", "program-1",
+                            fetch_history_bytes=_LARGE)
+    if frindell:
+        t.frindell = PcrTimestamps(0, 1_000_000)
+    t._subs[0]._generating = True
+    out = FanoutDelivery()
+    out.on_write = t._on_produced
+    production = asyncio.ensure_future(t.produce(out))
+    captured = [2_000_000 + 400 * i for i in range(objects)]
+    for i, at in enumerate(captured):
+        await t.send_frame(_TS_OBJECT, key_frame=i % 1000 == 0,
+                           capture_us=at)
+    await t.finish()
+    await production
+    return t, captured
+
+
+@pytest.mark.parametrize("frindell", [False, True], ids=["plain", "mapped"])
+async def test_mpeg2ts_history_holds_no_frame_for_the_collector(frindell):
+    # Records hold no frame: at most the properties dict for the cyclic GC.
+    t, captured = await _msfts_history(20_000, frindell)
+    h = t._history
+    gc.collect()
+    recs = [r for g in h._groups.values() for _, r in g.held()]
+    assert len(recs) == len(captured)
+    for r in recs:
+        if frindell:
+            assert r[3].__class__ is dict
+            walked = [o for o in gc.get_referents(r) if gc.is_tracked(o)]
+            assert walked in ([], [r[3]])
+        else:
+            assert r[3] is None and not gc.is_tracked(r)
+    got = h.fetch((3, 0), (4, 999))
+    assert [(o.group_id, o.object_id) for o in got] == [
+        (g, o) for g in (3, 4) for o in range(1000)]
+    for o in got:
+        at = captured[o.group_id * 1000 + o.object_id]
+        assert o.payload == _TS_OBJECT
+        assert o.extensions == (t.frindell.object_properties(
+            o.group_id, o.object_id, at) if frindell else None)
 
 # -- over a real session -------------------------------------------------
 
