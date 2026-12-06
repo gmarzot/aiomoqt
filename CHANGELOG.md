@@ -105,6 +105,7 @@
 - aiomoqt-relay takes every further publisher of a track as a copy (d22 §7.3): a Location it already holds is dropped wherever the publisher's numbering sits, so a standby several groups behind no longer supersedes the track. A copy of Object 0 differing in size from the one taken is logged once per publisher, not acted on.
 - Release images: `ghcr.io/gmarzot/aiomoqt:interop` is the highest release, pre-releases included, and the interop runner tracks it; `:latest` is the highest stable release, and a patch to an older line no longer moves it.
 - A subscription the peer starts with PUBLISH and the application accepts with `publish_ok()` (`await_publish()`, `register_publish_route()`) is released `PUBLISH_DONE_GRACE_S` after its PUBLISH_DONE, as a SUBSCRIBE-started one is; its object handler and per-track state stayed on the session. A track alias reused within that grace no longer inherits the previous track's End of Track.
+- An mpeg2ts track's FETCH history (`pub_media --msfts --fetch-history`) holds each object's properties rather than its frame, so the cyclic GC walks at most a properties dict per object, and an `ObjectHistory` evicts at most 2 MiB at a time; a large history stalled the publisher's event loop.
 
 ## v0.15.0rc2
 
