@@ -280,8 +280,13 @@ def parse_args():
                         help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
                              'the publisher in every media track SUBSCRIBE '
                              '(MOQT §8): it resets a subgroup MS late '
-                             'instead of delivering it; 0 sets none. '
-                             'Default: 0')
+                             'instead of delivering it. Here, each mpeg2ts '
+                             'object (and, with --ha, each LOC object behind '
+                             'a repair) is due its media time plus MS: a gap '
+                             'is skipped once an object held behind it is '
+                             'due, and --repair asks only for what can '
+                             'arrive by then. 0 sets none, and the output '
+                             f'waits {msfts.HOLD_S:g} s for a gap. Default: 0')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '
@@ -602,6 +607,7 @@ class _TsLane:
             if timing is not None and timing.declared and timing.wall_clock:
                 # Every object carries its time: no timeline samples.
                 self.player.e2e_source = SOURCE_FRINDELL
+        self._use_clock(track)
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
 
@@ -629,6 +635,7 @@ class _TsLane:
             old.on_end = None
             old.flush()
         self.name, self.track, self.init = entry.name, track, init
+        self._use_clock(track)
         self._started = False
         self.switches += 1
         if self.player is not None:
@@ -637,6 +644,12 @@ class _TsLane:
         parked, self._parked = self._parked, []
         for frame, group_id, object_id in parked:
             self.on_frame(entry.name, frame, group_id, object_id)
+
+    def _use_clock(self, track) -> None:
+        """Deadlines of the track's objects by the playout model's
+        PCR clock."""
+        if self.player is not None and hasattr(track, 'playout_clock'):
+            track.playout_clock = self.player.pcr_wall_ns
 
     def _frindell_us(self, frame, group_id, object_id) -> Optional[int]:
         """The object's draft-frindell time on the publisher's wall

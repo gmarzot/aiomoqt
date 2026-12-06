@@ -1322,6 +1322,11 @@ class LocmafTrackSubscriber(LocTrackSubscriber):
         super().__init__(session, namespace, trackname, **kwargs)
         self.objects_rejected = 0
 
+    def media_s(self, msg) -> Optional[float]:
+        """No LOCMAF media time yet: its objects are due their arrival
+        plus the budget. The seam for a decode-time hook."""
+        return None
+
     def _unpackage(self, msg, group_id: int) -> Optional[bytes]:
         try:
             return self.decoder.push(group_id, msg.object_id, msg.payload)

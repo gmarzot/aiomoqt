@@ -469,6 +469,22 @@ class TsPlayout:
         self._log(raw, avail, tau)
         return tau
 
+    def pcr_wall_ns(self, raw: int) -> Optional[int]:
+        """When the playout clock puts PCR `raw` (27 MHz), on the clock
+        `avail` is read on, ns: the first PCR's arrival plus the media
+        time since it, without the playout buffer; None before a PCR.
+        The PCRs seen so far set the timebase; nothing changes."""
+        last = self._last
+        if last is None:
+            return None
+        adj = raw + self._offset
+        if adj < last[0] - _WRAP // 2:
+            adj += _WRAP
+        elif adj > last[0] + _WRAP // 2:
+            adj -= _WRAP
+        m = self.model
+        return (self._anchor or 0) + _ns(adj) + (m.shift if m else 0)
+
     def _log(self, raw: int, avail: int, tau: int) -> None:
         if self.arrival_log is None:
             return

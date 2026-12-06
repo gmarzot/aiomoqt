@@ -45,6 +45,7 @@ from .locmaf import (
 from .msfts import (
     MsftsError, MsftsTrack, MsftsTrackSubscriber, _in_time, _srtt_s,
 )
+from .order import MediaClock, MediaOrder
 
 logger = get_logger(__name__)
 
@@ -497,7 +498,9 @@ class MediaSubscriber:
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
     `delivery_timeout` (ms, 0 for none) goes in each media track's
-    SUBSCRIBE as its object and subgroup delivery timeouts. With `feeds` the tracks it carries come through its relays instead of
+    SUBSCRIBE as its object and subgroup delivery timeouts, and is the
+    budget of an mpeg2ts track's receiver deadline (MediaOrder). With
+    `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
     mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
     the catalog through another relay as well.
@@ -735,7 +738,8 @@ class MediaSubscriber:
                 self.session, namespace, name, packet_size=ts.packet_size,
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
-                repair_s=self.repair_s)
+                repair_s=self.repair_s,
+                deadline_s=self.delivery_timeout / 1000)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,
@@ -744,6 +748,7 @@ class MediaSubscriber:
         else:
             sub = LocTrackSubscriber(self.session, namespace, name,
                                      **callbacks)
+        sub.catalog_timescale = entry.timescale
         if entry.packaging == PACKAGING_LOC:
             # cmaf init is a CMAF header consumed by the sink, not
             # decoder extradata — leave config unset there.
@@ -821,14 +826,26 @@ class _LocRepair:
     skipped, a gap MsftsFeeds names) are FETCHed one subscriber priority
     below live, through `session` then each of repair_sources() in turn,
     when `repair_s` left exceeds that session's smoothed RTT
-    (`repairs_skipped` otherwise); live Objects wait behind them up to
-    `repair_s`, so the track sees each group in Object order, and a
-    FETCH not done by then is cancelled. Everything else is the
+    (`repairs_skipped` otherwise); live Objects wait behind them, so the
+    track sees each group in Object order, and a FETCH not done in
+    `repair_s` is cancelled. Without `deadline_s` the wait is up to
+    `repair_s`. With it (the subscription's delivery timeout), while a
+    repair is pending objects go through a MediaOrder, each due its media
+    time (the track's media_s(), on a MediaClock) plus that budget, and
+    the RTT gate counts to the gap's deadline. Everything else is the
     track's."""
 
-    def __init__(self, track: LocTrackSubscriber, repair_s: float):
+    def __init__(self, track: LocTrackSubscriber, repair_s: float,
+                 deadline_s: float = 0.0):
         self.track = track
         self.repair_s = repair_s
+        self.order = (MediaOrder(budget_s=deadline_s) if deadline_s
+                      else None)
+        self._clock = MediaClock()
+        # Objects go through `order` while repairs are pending or it
+        # holds any.
+        self._ordering = False
+        self._timer: Optional[asyncio.TimerHandle] = None
         self.ended = False
         self.on_end: Optional[Callable[[], None]] = None
         self.repair_sources: Optional[Callable[[], list]] = None
@@ -864,19 +881,81 @@ class _LocRepair:
         self.track.session = value
 
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
+        if self.order is not None:
+            self._on_ordered(msg, size, recv_us, group_id, subgroup_id)
+            return
         if not self._pending:
             top = self._top_group
             if self.repair_s and top is not None and group_id > top + 1:
                 self._repair(top + 1, 0, group_id - 1)
         if self._pending:
-            # The parser reuses a stream's message object: hold a copy.
-            held = copy.copy(msg)
-            held.payload = bytes(msg.payload or b'')
-            if msg.extensions:
-                held.extensions = dict(msg.extensions)
-            self._held.append((held, size, recv_us, group_id, subgroup_id))
+            self._held.append((_held_copy(msg), size, recv_us, group_id,
+                               subgroup_id))
             return
         self._deliver(msg, size, recv_us, group_id, subgroup_id)
+
+    def _on_ordered(self, msg, size, recv_us, group_id, subgroup_id,
+                    fetched: bool = False) -> None:
+        order = self.order
+        assert order is not None
+        now = asyncio.get_running_loop().time()
+        media = self.track.media_s(msg)
+        at = None if media is None else self._clock.at(media, now,
+                                                       not fetched)
+        if not fetched and not self._ordering:
+            top = self._top_group
+            if self.repair_s and top is not None and group_id > top + 1:
+                self._repair(top + 1, 0, group_id - 1)
+        if not self._ordering:
+            if not fetched:
+                order.note(now, at)
+            self._release([(group_id, msg.object_id, (
+                msg, size, recv_us, group_id, subgroup_id, fetched))])
+            return
+        if not order.in_order(group_id, msg.object_id):
+            # The parser reuses a stream's message object: hold a copy.
+            msg = _held_copy(msg)
+        self._release(order.push(
+            group_id, msg.object_id,
+            (msg, size, recv_us, group_id, subgroup_id, fetched), now,
+            fetched=fetched, media_at=at))
+
+    def _release(self, released: List[tuple]) -> None:
+        for _g, _o, item in released:
+            msg, size, recv_us, group_id, subgroup_id, fetched = item
+            if (self._deliver(msg, size, recv_us, group_id, subgroup_id)
+                    and fetched and getattr(msg, 'status', None)
+                    in (None, ObjectStatus.NORMAL)):
+                self.repaired += 1
+        order = self.order
+        if order is None:
+            return
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._ordering and not self._pending and not order.held:
+            self._ordering = False
+            return
+        due = order.deadline
+        if due is not None:
+            self._timer = asyncio.get_running_loop().call_at(
+                due, self._on_timer)
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        order = self.order
+        if order is not None:
+            self._release(order.timeout(asyncio.get_running_loop().time()))
+
+    def _end_repair(self, groups: range) -> None:
+        order = self.order
+        if order is None or not self._ordering:
+            return
+        now = asyncio.get_running_loop().time()
+        out: List[tuple] = []
+        for g in groups:
+            out += order.end_group(g, now)
+        self._release(out)
 
     def _deliver(self, msg, size, recv_us, group_id, subgroup_id) -> bool:
         oid = msg.object_id
@@ -897,17 +976,33 @@ class _LocRepair:
         return True
 
     def _repair(self, first_group: int, first_object: int,
-                last_group: int, end_object: int = 0) -> None:
+                last_group: int, end_object: int = 0) -> bool:
         """FETCH {first_group, first_object} to the end of last_group, or
-        to just before {last_group, end_object} when end_object is set."""
+        to just before {last_group, end_object} when end_object is set.
+        False when not sent."""
         if not self.repair_s:
-            return
-        if not _in_time(self.session, self.repair_s):
+            return False
+        order = self.order
+        span = (first_group, first_object, last_group, end_object)
+        now = asyncio.get_running_loop().time()
+        if order is None:
+            if not _in_time(self.session, self.repair_s):
+                self._skipped(first_group, self.session)
+                return False
+            return self._send(span, now + self.repair_s, self.session, [])
+        if not self._ordering:
+            order.start_at(first_group, first_object)
+        if not _in_time(self.session,
+                        order.left(first_group, first_object, now)):
             self._skipped(first_group, self.session)
-            return
-        due = asyncio.get_running_loop().time() + self.repair_s
-        self._send((first_group, first_object, last_group, end_object),
-                   due, self.session, [])
+            return False
+        self._ordering = True
+        groups = range(first_group, last_group + (0 if end_object else 1))
+        order.wait(groups)
+        if self._send(span, now + self.repair_s, self.session, []):
+            return True
+        self._end_repair(groups)
+        return False
 
     def _skipped(self, group: int, session) -> None:
         self.repairs_skipped += 1
@@ -949,6 +1044,10 @@ class _LocRepair:
         if p is None:
             return
         p[3] += 1
+        if self.order is not None:
+            self._on_ordered(msg, size, recv_us, msg.group_id,
+                             getattr(msg, 'subgroup_id', 0), fetched=True)
+            return
         if (self._deliver(msg, size, recv_us, msg.group_id,
                           getattr(msg, 'subgroup_id', 0))
                 and getattr(msg, 'status', None) in (None,
@@ -986,6 +1085,11 @@ class _LocRepair:
                 self._skipped(span[0], late)
         if not done:
             self.repairs_expired += 1
+        if self.order is not None:
+            first_group, _, last_group, end_object = span
+            self._end_repair(range(first_group,
+                                   last_group + (0 if end_object else 1)))
+            return
         if not self._pending:
             held, self._held = self._held, []
             for item in held:
@@ -993,9 +1097,11 @@ class _LocRepair:
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
-        if not clean and reset_code != StreamResetCode.DELIVERY_TIMEOUT:
-            self._repair(group_id, self._tops.get(group_id, -1) + 1,
-                         group_id)
+        if (not clean and reset_code != StreamResetCode.DELIVERY_TIMEOUT
+                and self._repair(group_id, self._tops.get(group_id, -1) + 1,
+                                 group_id)):
+            return
+        self._end_repair(range(group_id, group_id + 1))
 
     def _done(self, msg) -> None:
         if self.ended:
@@ -1004,8 +1110,20 @@ class _LocRepair:
         held, self._held = self._held, []
         for item in held:
             self._deliver(*item)
+        if self.order is not None:
+            self._release(self.order.drain())
         if self.on_end is not None:
             self.on_end()
+
+
+def _held_copy(msg):
+    """A copy of a received object that outlives the parser's reuse of
+    its message."""
+    held = copy.copy(msg)
+    held.payload = bytes(msg.payload or b'')
+    if msg.extensions:
+        held.extensions = dict(msg.extensions)
+    return held
 
 
 class MsftsFeeds:
@@ -1035,7 +1153,8 @@ class MsftsFeeds:
     into attach() by default), else on the first one up.
     on_subscribed(session) runs as each subscription is made; `closed`
     resolves when the track ends. `delivery_timeout` is as
-    MediaSubscriber's, sent in each subscription."""
+    MediaSubscriber's, sent in each subscription, and the budget of a
+    LOC, CMAF or LOCMAF track's repair hold (_LocRepair)."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -1145,7 +1264,8 @@ class MsftsFeeds:
             await self._await_lead()
         out: Union[MsftsTrackSubscriber, _LocRepair] = (
             track if isinstance(track, MsftsTrackSubscriber)
-            else _LocRepair(track, self.repair_s))
+            else _LocRepair(track, self.repair_s,
+                            self.delivery_timeout / 1000))
         self.track = out
         out.on_end = self._chain_end(out.on_end)
         out.repair_sources = self._repair_sources
