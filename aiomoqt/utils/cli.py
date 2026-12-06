@@ -64,6 +64,9 @@ analytics         draft-marzot-moq-analytics Metric Reports (long only).
                   --analytics auto|off --analytics-allow
                   (add_analytics_reporting)
 payload check     --verify-payload [N] (long only)
+rendezvous        --rendezvous-timeout SEC (long only), on tools that
+                  SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
+                  relay holds the SUBSCRIBE for a late publisher
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
                   moq-fabric; no -k, moq-fabric never verifies certificates.
@@ -358,6 +361,46 @@ def add_payload_check(p):
                         'against the bench payload layout; a bad object '
                         'fails the run. Off by default: it adds '
                         'per-object CPU to the subscriber.')
+
+
+def _positive_seconds(value):
+    try:
+        sec = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}")
+    if not 0 < sec < float('inf'):
+        raise argparse.ArgumentTypeError(f"must be above 0: {value!r}")
+    return sec
+
+
+def add_rendezvous(p):
+    """Subscriber side: RENDEZVOUS_TIMEOUT on SUBSCRIBE; read it with
+    rendezvous_ms()."""
+    p.add_argument('--rendezvous-timeout', type=_positive_seconds,
+                   default=None, metavar='SEC',
+                   help='d18+: ask the relay to hold each SUBSCRIBE up to '
+                        'SEC seconds for a publisher not yet there '
+                        '(RENDEZVOUS_TIMEOUT). Off by default: a relay '
+                        'refuses a track with no publisher at once.')
+
+
+def rendezvous_ms(args):
+    """--rendezvous-timeout in integer ms, or None when off."""
+    sec = getattr(args, 'rendezvous_timeout', None)
+    return None if sec is None else max(round(sec * 1000), 1)
+
+
+def check_rendezvous(parser, args):
+    """Refuse --rendezvous-timeout when every offered draft predates 18."""
+    if getattr(args, 'rendezvous_timeout', None) is None:
+        return
+    draft = getattr(args, 'draft', None)
+    if draft is None:
+        return
+    offered = draft if isinstance(draft, list) else [draft]
+    if max(offered) < 18:
+        parser.error('--rendezvous-timeout needs draft 18 or later '
+                     f'(--draft {",".join(map(str, offered))})')
 
 
 # -- run / session ---------------------------------------------------
