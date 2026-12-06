@@ -36,6 +36,9 @@ TX_RING_WAIT_AT = 0.9
 # How long a stream FIN or reset refused on a full ring is retried.
 RETRY_FOR_S = 2.0
 RETRY_POLL_S = 0.01
+# How long a subgroup whose stream ended with its session waits to
+# continue on another session before it ends as reset.
+CLOSED_HOLD_S = 1.0
 
 
 def relay_object(obj: Union[StreamObject, DatagramObject],
@@ -361,6 +364,9 @@ class FabricPull:
         self.forward = bool(subscribe_kw.get("forward", 1))
         # (fabric session id, stream id) -> (group, subgroup).
         self._streams: Dict[Tuple[int, Optional[int]], Tuple[int, int]] = {}
+        # (group, subgroup) whose stream ended with its session -> the
+        # timer that ends it as reset unless another session carries it.
+        self._held: Dict[Tuple[int, int], asyncio.TimerHandle] = {}
         self.objects = 0
 
     def on_object(self, where: Inbound,
@@ -376,17 +382,41 @@ class FabricPull:
             return
         key = (where.session.id, where.stream_id)
         if key not in self._streams:
-            self._streams[key] = (obj.group_id, obj.subgroup_id)
+            sub = (obj.group_id, obj.subgroup_id)
+            self._streams[key] = sub
+            held = self._held.pop(sub, None)
+            if held is not None:
+                held.cancel()
         cb(msg, len(obj.payload), ts_us, obj.group_id, obj.subgroup_id)
 
     def on_stream_end(self, session_id: int, stream_id: int, how: str
                       ) -> None:
+        """A stream "closed" with its session does not end the subgroup
+        while another session carries it, or one does within
+        CLOSED_HOLD_S."""
         where = self._streams.pop((session_id, stream_id), None)
         if where is None:
             return
+        if how == "closed":
+            if where not in self._streams.values() \
+                    and where not in self._held:
+                self._held[where] = asyncio.get_running_loop().call_later(
+                    CLOSED_HOLD_S, self._end, where, False)
+            return
+        self._end(where, how == "fin")
+
+    def _end(self, where: Tuple[int, int], clean: bool) -> None:
+        held = self._held.pop(where, None)
+        if held is not None:
+            held.cancel()
         cb = self.session._stream_end_handlers.get(self.track_alias)
         if cb is not None:
-            cb(where[0], where[1], clean=how == "fin", reset_code=0)
+            cb(where[0], where[1], clean=clean, reset_code=0)
+
+    def close(self) -> None:
+        for held in self._held.values():
+            held.cancel()
+        self._held.clear()
 
 
 class FabricSource:
@@ -482,6 +512,7 @@ class FabricSource:
         """Unpull the track and withdraw its subscribe."""
         pull = self._pulls.pop(request_id, None)
         if pull is not None:
+            pull.close()
             self.node.unpull(pull.namespace, pull.name)
 
     def close(self) -> None:

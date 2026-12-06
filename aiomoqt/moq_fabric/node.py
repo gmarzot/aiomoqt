@@ -1453,7 +1453,8 @@ class FabricNode:
         subscribe to it.
 
         The sink takes on_object(Inbound, StreamObject | DatagramObject)
-        and on_stream_end(session id, stream id, "fin" | "reset" | "bad").
+        and on_stream_end(session id, stream id, how), how one of "fin",
+        "reset", "bad" or "closed" (its session closed).
         unsubscribe() and subscribe() withdraw and re-advertise while it
         stays bound; unpull() unbinds and withdraws."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
