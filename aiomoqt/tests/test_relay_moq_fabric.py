@@ -581,7 +581,8 @@ async def test_control_get_fabric_and_post_peer(short_dir):
                 assert rep["announces"] == [{
                     "namespace": NS, "name": "video",
                     "source": relay.node_id_format(pub.node_id),
-                    "kind": "track", "encoding": 18}]
+                    "kind": "track", "encoding": 18, "state": "live",
+                    "grace_s": None, "learned_on": [row["session"]]}]
                 (sub,) = rep["subscribes"]
                 assert sub["source"] == rep["node_id"]
                 assert sub["fullname_hash"].startswith("0x")
@@ -589,9 +590,12 @@ async def test_control_get_fabric_and_post_peer(short_dir):
                 assert tr["local"] and tr["egress"] == []
                 assert tr["fullname_hash"] == sub["fullname_hash"]
                 assert tr["streams"] > 0 and tr["bytes"] > 0
-                assert rep["tracks"] == [{
+                (track,) = rep["tracks"]
+                assert {k: track[k] for k in ("namespace", "name",
+                                              "local_viewers", "fabric",
+                                              "feed_session")} == {
                     "namespace": NS, "name": "video", "local_viewers": 1,
-                    "fabric": "subscribed"}]
+                    "fabric": "subscribed", "feed_session": row["session"]}
 
                 q = f"host=127.0.0.1&port={bport}"
                 assert (await _http(sock, "POST", "/moq-fabric/peer?op=add&"
