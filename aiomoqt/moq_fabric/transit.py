@@ -134,8 +134,8 @@ class Ingress:
         self.withdrawn = False
         # This node is in the set; the session decodes for its sinks.
         self.local = False
-        # Fullname hashes seen on it.
-        self.hashes: Set[int] = set()
+        # Fullname hash seen on it -> [streams, bytes] of that hash.
+        self.hashes: Dict[int, List[int]] = {}
         self.streams = 0
         self.bytes = 0
 
@@ -143,7 +143,7 @@ class Ingress:
 class _In:
     """One ingress data stream."""
     __slots__ = ("buf", "header", "ingress", "outs", "stash", "fin",
-                 "dropped")
+                 "dropped", "flow")
 
     def __init__(self):
         self.buf = bytearray()
@@ -154,6 +154,8 @@ class _In:
         self.stash: Optional[List[bytes]] = None
         self.fin = False
         self.dropped = False
+        # Its hash's [streams, bytes] on the ingress.
+        self.flow: Optional[List[int]] = None
 
 
 class Transit:
@@ -531,6 +533,7 @@ class Transit:
         ing = st.ingress
         if ing is not None:
             ing.bytes += len(data)
+            st.flow[1] += len(data)
         for eg, out in st.outs:
             eg.bytes += len(data)
             out.write(data, fin)
@@ -542,7 +545,9 @@ class Transit:
         hdr = st.header
         assert hdr is not None
         st.ingress = ing
-        ing.hashes.add(hdr.fullname_hash)
+        flow = st.flow = ing.hashes.setdefault(hdr.fullname_hash, [0, 0])
+        flow[0] += 1
+        flow[1] += len(head)
         ing.streams += 1
         ing.bytes += len(head)
         if not ing.withdrawn:
@@ -602,7 +607,7 @@ class Transit:
 
     def _forward_datagram(self, ing: Ingress, fullname_hash: int,
                           data: bytes) -> None:
-        ing.hashes.add(fullname_hash)
+        ing.hashes.setdefault(fullname_hash, [0, 0])[1] += len(data)
         ing.bytes += len(data)
         if ing.withdrawn:
             return

@@ -203,8 +203,10 @@ from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
                              request_error_code)
 from aiomoqt.tools import relay_status
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
-                             HopRetiring, node_id_format, parse_identity)
+                             HopRetiring, node_id_format, parse_identity,
+                             track_hashes)
 from aiomoqt.moq_fabric.inner import draft_encoding
+from aiomoqt.moq_fabric.report import node_type_text
 from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
 from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
@@ -9250,24 +9252,48 @@ class _Fabric:
                     yield sid, d, e.key
 
     def _peer_rows(self) -> list:
+        """node.peer_table() rows with moq-fabric's metric meanings:
+        `metric` the session's configured metric (0 unset), `node_metric`
+        the one this node advertises on it, `remote_metric` the peer's
+        latest advertised."""
         keys = ("host", "port", "session", "origin", "status", "identified",
-                "contact", "remote_node_id", "srtt_us", "metric",
-                "node_metric", "connect_time_us", "subscribe_tracks",
-                "publishes", "active_streams", "tx_streams", "rx_streams",
-                "tx_bytes", "rx_bytes", "tx_datagrams", "rx_datagrams")
-        for s in self.node.connected():
-            self.node.sample_srtt(s)
+                "contact", "remote_node_id", "srtt_us", "connect_time_us",
+                "subscribe_tracks", "publishes", "active_streams",
+                "tx_streams", "rx_streams", "tx_bytes", "rx_bytes",
+                "tx_datagrams", "rx_datagrams")
+        node = self.node
+        for s in node.connected():
+            node.sample_srtt(s)
         tx = Counter(self._tx_objects)
         for sid, d, _key in self._hops():
             tx[sid] += d.objects_sent
         rows = []
-        for row in self.node.peer_table():
+        for row in node.peer_table():
             out = {k: row[k] for k in keys}
             sid = row["session"]
+            remote = self._remote_info(sid)
+            if sid is None:
+                out["metric"] = node._peer_metric.get(
+                    (row["host"], row["port"]), 0)
+                out["node_metric"] = max(out["metric"], node.local.metric)
+            else:
+                out["metric"] = node._session_metric.get(sid, 0)
+                out["node_metric"] = node.advertised_metric(sid)
+            out["remote_metric"] = remote.metric if remote else None
+            out["node_type"] = (node_type_text(remote.node_type)
+                                if remote else None)
             out["tx_objects"] = tx[sid] if sid is not None else 0
             out["rx_objects"] = self._rx_objects(sid)
             rows.append(out)
         return rows
+
+    def _remote_info(self, sid):
+        """The peer's latest NodeInfo for itself on session `sid`."""
+        s = self.node.sessions.get(sid) if sid is not None else None
+        if s is None or s.remote is None:
+            return None
+        rec = s.nodes.get(s.remote.node_id)
+        return rec.body if rec is not None else s.remote
 
     def _rx_objects(self, sid) -> int:
         if sid is None:
@@ -9315,7 +9341,8 @@ class _Fabric:
 
     def _transit_rows(self) -> list:
         """One row per ingress SNS and track hash it carried (None before
-        its first data)."""
+        its first data): that hash's streams and bytes; `egress` is the
+        SNS's, the same on each of its rows."""
         node = self.node
         if node.transit is None:
             return []
@@ -9329,15 +9356,17 @@ class _Fabric:
                     "peer": out.peer if out is not None else None,
                     "session": sid,
                     "sns_id": eg.sns.sns_id,
-                    "nodes": [node_id_format(n) for n in eg.sns.nodes]})
+                    "nodes": [node_id_format(n) for n in eg.sns.nodes],
+                    "bytes": eg.bytes})
             for h in sorted(ing.hashes) or [None]:
+                streams, nbytes = ing.hashes.get(h, (0, 0))
                 rows.append({
                     "fullname_hash": None if h is None else f"0x{h:016x}",
                     "ingress": s.peer if s is not None else None,
                     "ingress_session": ing.session_id,
                     "sns_id": ing.sns.sns_id, "local": ing.local,
-                    "egress": egress, "streams": ing.streams,
-                    "bytes": ing.bytes})
+                    "egress": egress, "streams": streams,
+                    "bytes": nbytes})
         return rows
 
     def _held_on(self, table, key) -> list:
@@ -9378,6 +9407,8 @@ class _Fabric:
             pull = t.upstream if fed else None
             rows.append({
                 "namespace": _ns_str(key[0]), "name": _name_str(key[1]),
+                "fullname_hash":
+                    f"0x{track_hashes(key[0], key[1]).fullname:016x}",
                 "local_viewers": sum(1 for d in t.downstream
                                      if d.forward and not isinstance(
                                          d.session, FabricHop)),
@@ -9396,6 +9427,8 @@ class _Fabric:
             "label": node.local.contact,
             "metric": node.local.metric,
             "listen": node.listen_text(),
+            "node_type": node_type_text(node.local.node_type),
+            "start_unix_ns": node.start_unix_ns,
             "latest_event": node.event_seq,
             "peers": self._peer_rows(),
             "closed_sessions": self._closed_rows(),
@@ -9422,6 +9455,7 @@ class _Fabric:
         node = self.node
         events = node.events_since(since, FABRIC_EVENTS_PAGE)
         return "200 OK", {
+            "start_unix_ns": node.start_unix_ns,
             "next": events[-1]["event_seq"] if events else max(since, 0),
             "latest": node.event_seq, "dropped": node.events_dropped,
             "events": events}

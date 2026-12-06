@@ -18,7 +18,7 @@ import time
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.moq_fabric import FabricNode
+from aiomoqt.moq_fabric import FabricNode, track_hashes
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -411,7 +411,7 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
         async with _relay(free_udp_port(), use_quic,
                           fabric_port=fport) as (fabric, connect):
             pub = FabricNode(label="pub", peers=[("127.0.0.1", fport)],
-                             redial_interval=0.2)
+                             redial_interval=0.2, transit=True)
             far = FabricNode(label="far", peers=[("127.0.0.1", fport)],
                              redial_interval=60)
             async with pub, far:
@@ -443,11 +443,39 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
 
                     status, rep = await _http(sock, "GET", "/moq-fabric")
                     assert status == 200
+                    node = fabric.node
+                    assert rep["start_unix_ns"] == node.start_unix_ns
+                    assert rep["node_type"] == "edge"
                     peers = {r["contact"]: r for r in rep["peers"]}
+                    # moq-fabric's meanings: configured, advertised, remote.
+                    assert peers["far"]["metric"] == 0
+                    assert peers["far"]["node_metric"] == node.local.metric
+                    assert peers["far"]["remote_metric"] == far.local.metric
+                    assert peers["far"]["node_type"] == "stub"
+                    assert peers["pub"]["node_type"] == "edge"
+                    assert peers["pub"]["remote_metric"] == pub.local.metric
+                    assert pub.set_peer_metric("127.0.0.1", fport, 300)
+
+                    async def remote_metric():
+                        rep = (await _http(sock, "GET", "/moq-fabric"))[1]
+                        return {r["contact"]: r for r in rep["peers"]}[
+                            "pub"]["remote_metric"]
+                    for _ in range(100):
+                        if await remote_metric() == 300:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert await remote_metric() == 300
                     assert peers["pub"]["session"] == sid["pub"]
                     assert peers["pub"]["rx_objects"] > 10
                     assert peers["far"]["tx_objects"] > 10
                     tracks = {r["name"]: r for r in rep["tracks"]}
+                    vhash = f"0x{track_hashes(NS_T, b'video').fullname:016x}"
+                    assert tracks["video"]["fullname_hash"] == vhash
+                    (row,) = [r for r in rep["transit"]
+                              if r["fullname_hash"] == vhash]
+                    assert row["streams"] > 0 and row["bytes"] > 0
+                    (eg,) = row["egress"]
+                    assert eg["session"] == sid["far"] and eg["bytes"] > 0
                     assert tracks["video"]["feed_session"] == sid["pub"]
                     assert tracks["video"]["objects_in"] > 10
                     assert tracks["video"]["served_to"] == []
@@ -471,6 +499,10 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
                     assert (await _http(sock, "POST", "/moq-fabric/peer?"
                                         "op=metric&" + q + "&metric=300")
                             )[0] == 200
+                    rows = {r["contact"]: r for r in (await _http(
+                        sock, "GET", "/moq-fabric"))[1]["peers"]}
+                    assert rows["far"]["metric"] == 300
+                    assert rows["far"]["node_metric"] == 300
                     assert (await _http(sock, "POST", "/moq-fabric/peer?"
                                         "op=restart&" + q))[0] == 200
                     await _until(lambda: fabric.node.sessions[
@@ -511,6 +543,25 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
                         sock, "GET",
                         f"/moq-fabric/events?since={page['latest']}")
                     assert status == 200 and rest["events"] == []
+                    assert page["start_unix_ns"] == node.start_unix_ns
+
+                    # A restarted node's log starts again: the reader sees
+                    # start_unix_ns change and goes back to since=0.
+                    await relay._stop_fabric()
+                    await relay._start_fabric(port=fport, bind="127.0.0.1",
+                                              cert=CERT, key=KEY)
+                    status, again = await _http(
+                        sock, "GET",
+                        f"/moq-fabric/events?since={page['latest']}")
+                    assert status == 200
+                    assert again["start_unix_ns"] > page["start_unix_ns"]
+                    assert again["latest"] < page["latest"]
+                    rep = (await _http(sock, "GET", "/moq-fabric"))[1]
+                    assert rep["start_unix_ns"] == again["start_unix_ns"]
+                    first = (await _http(sock, "GET",
+                                         "/moq-fabric/events?since=0"))[1]
+                    assert first["events"][0]["event_seq"] == 1
+                    assert first["events"][0]["kind"] == "start"
                     assert (await _http(sock, "GET",
                                         "/moq-fabric/events?since=x")
                             )[0] == 400
