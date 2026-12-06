@@ -1,7 +1,8 @@
 """A subscription the peer starts with PUBLISH is released after PUBLISH_DONE:
 many in turn on one session, two at a time, leave no per-track state once the
-grace ends. An await_publish() user, a register_publish_route() handler and a
-SUBSCRIBE-started control, over raw QUIC and WebTransport at d18 and d22."""
+grace ends. An await_publish() user, a register_publish_route() handler, a
+SUBSCRIBE-started control and an alias reused within the grace, over raw QUIC
+and WebTransport at d18 and d22."""
 import asyncio
 import contextlib
 from collections import defaultdict
@@ -54,6 +55,19 @@ class _Short(PublishedTrack):
     async def produce(self, out):
         for i in range(_OBJECTS):
             await out.write(0, i, b"%d" % i, group_start=i == 0)
+
+
+class _Steady(PublishedTrack):
+    """One object per group every 20 ms until ended."""
+
+    mapping = StreamMapping.PER_GROUP
+
+    async def produce(self, out):
+        g = 0
+        while True:
+            await out.write(g, 0, b"%d" % g, group_start=True)
+            g += 1
+            await asyncio.sleep(0.02)
 
 
 @contextlib.asynccontextmanager
@@ -198,4 +212,40 @@ async def test_subscribe_started_subscriptions_are_released(draft, use_quic):
             await _until(lambda: recv.finished(rids))
         assert len(recv.done) == _ROUNDS * _PER_ROUND
         await asyncio.sleep(_GRACE)
+        await _assert_released(rx, recv)
+
+
+@_CASES
+async def test_reused_alias_survives_the_old_release(draft, use_quic):
+    # The publisher reissues a finished subscription's alias within the
+    # grace: the old release must leave the new subscription alone.
+    async with _peers(3, draft, use_quic) as (tx, rx):
+        rx.PUBLISH_DONE_GRACE_S = 0.5
+        recv = _Receiver(rx)
+        await _Short(tx, "churn/reuse", "old").publish()
+        old = await rx.await_publish(timeout=5.0)
+        recv.accept(old)
+        await _until(lambda: recv.finished([old.request_id]))
+
+        tx._next_track_alias = old.track_alias
+        steady = _Steady(tx, "churn/reuse", "new")
+        steady._quiet = True
+        await steady.publish()
+        new = await rx.await_publish(timeout=5.0)
+        assert new.track_alias == old.track_alias
+        # The old release is still pending.
+        assert rx._track_aliases.get(old.track_alias) == old.request_id
+        recv.accept(new)
+        rid = new.request_id
+        await _until(lambda: len(recv.objects[rid]) >= 2)
+
+        await asyncio.sleep(rx.PUBLISH_DONE_GRACE_S + 0.1)
+        seen = len(recv.objects[rid])
+        assert rx._track_aliases.get(new.track_alias) == rid
+        assert new.track_alias in rx._object_handlers
+        await _until(lambda: len(recv.objects[rid]) >= seen + 3)
+
+        steady.end()
+        await _until(lambda: rid in recv.done)
+        await asyncio.sleep(rx.PUBLISH_DONE_GRACE_S)
         await _assert_released(rx, recv)

@@ -6990,7 +6990,10 @@ class _MOQTSessionMixin:
 
     def _bind_track_alias(self, alias: int, request_id: int) -> None:
         """Key received track `alias` to the subscription SUBSCRIBE_OK or
-        PUBLISH_OK established; the grace release looks it up here."""
+        PUBLISH_OK established; the grace release looks it up here. A
+        reused alias drops the previous track's end bounds."""
+        if self._track_aliases.get(alias, request_id) != request_id:
+            self._forget_track_bounds(alias)
         self._track_aliases[alias] = request_id
         self._resolve_unbound_alias(alias)
 
