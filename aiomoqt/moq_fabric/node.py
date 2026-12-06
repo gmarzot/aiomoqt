@@ -222,6 +222,8 @@ class _PeerProtocol(QuicConnectionProtocol):
         self.peer = peer
         # (host, port) as given to add_peer, for a dialed connection.
         self.dial_key = dial_key
+        # The remote host of an accepted connection.
+        self.accepted_host: Optional[str] = None
         # Data sent: streams opened, stream bytes, datagrams.
         self.tx_streams = 0
         self.tx_bytes = 0
@@ -709,6 +711,9 @@ class FabricNode:
         self._dials: Dict[Tuple[str, int], asyncio.Task] = {}
         # (host, port) -> metric set by add_peer / set_peer_metric.
         self._peer_metric: Dict[Tuple[str, int], int] = {}
+        # Peers added while accepted from their host: dialed once a
+        # session accepted from that host closes.
+        self._redial: Set[Tuple[str, int]] = set()
         self._started = False
         self._server = None
         self._stopping = False
@@ -857,6 +862,9 @@ class FabricNode:
         session.on_object = self._on_object
         session.on_stream_end = self._on_stream_end
         proto.session = session
+        if not proto.dialer:
+            addr = proto._quic.peer_address()
+            proto.accepted_host = addr[0] if addr else None
         self.sessions[sid] = session
         self._protocols[sid] = proto
         log.debug(f"fabric: QUIC up {session.tag} "
@@ -1011,7 +1019,7 @@ class FabricNode:
                  f"node={node_id_format(session.remote.node_id) if session.remote else '-'} "
                  f"{ev.note}")
         self._record("closed", session, ev.stamp, note=ev.note)
-        self._protocols.pop(session.id, None)
+        proto = self._protocols.pop(session.id, None)
         for ann in anns:
             self._learned_announce(ann)
         for sub in subs:
@@ -1022,6 +1030,8 @@ class FabricNode:
                 self.transit.session_closed(session, nodes)
             for track in list(self._origins.values()):
                 self._reconcile(track)
+            if proto is not None and proto.accepted_host is not None:
+                self._dial_remembered(proto.accepted_host)
         closed = [s for s in self.sessions.values() if s.state == "closed"]
         for old in closed[:-MAX_CLOSED_SESSIONS]:
             del self.sessions[old.id]
@@ -1226,20 +1236,52 @@ class FabricNode:
         hits = [m for (h, _), m in self._peer_metric.items() if h == addr[0]]
         return hits[0] if len(hits) == 1 else None
 
+    def _accepted_from(self, host: str) -> List[PeerSession]:
+        out = []
+        for sid, proto in self._protocols.items():
+            session = self.sessions.get(sid)
+            if (session is not None and session.state != "closed"
+                    and proto.accepted_host == host):
+                out.append(session)
+        return out
+
+    def _dial_remembered(self, host: str) -> None:
+        """A session accepted from `host` closed: dial the peers added
+        while it was up."""
+        for key in sorted(k for k in self._redial if k[0] == host):
+            self._redial.discard(key)
+            if key in self.peers:
+                continue
+            log.info(f"fabric: dialing peer {_addr_text(*key)}, its "
+                     f"accepted session closed")
+            self.peers.append(key)
+            if self._started:
+                self._start_dial(*key)
+
     def add_peer(self, host: str, port: int = DEFAULT_PORT,
-                 metric: Optional[int] = None) -> None:
-        """Dial a peer, re-dialing after a close; a second call for the
-        same (host, port) only updates the metric. A metric given here
-        or by set_peer_metric() applies to every session to the peer."""
+                 metric: Optional[int] = None) -> bool:
+        """Dial a peer, re-dialing after a close. False, changing nothing,
+        for a peer already dialed. With a session accepted from that host,
+        the metric applies to it and the peer is dialed only once that
+        session closes. A metric given here or by set_peer_metric()
+        applies to every session to the peer."""
         key = (host, int(port))
+        if key in self.peers:
+            log.warning(f"fabric: duplicate peer {_addr_text(*key)}")
+            return False
         if metric is not None:
             self._peer_metric[key] = metric
-            for session in self._sessions_of(*key, loose=False):
-                self.set_session_metric(session.id, metric)
-        if key not in self.peers:
-            self.peers.append(key)
+        accepted = self._accepted_from(host)
+        if accepted:
+            if metric is not None:
+                for session in accepted:
+                    self.set_session_metric(session.id, metric)
+            self._redial.add(key)
+            return True
+        self.peers.append(key)
         if self._started and not self._stopping:
             self._start_dial(*key)
+        return True
 
     def remove_peer(self, host: str, port: int = DEFAULT_PORT) -> bool:
         """Stop dialing a peer and close its session, or close the
@@ -1247,8 +1289,9 @@ class FabricNode:
         False when neither exists; ValueError when the host has several
         sessions and none matches exactly."""
         key = (host, int(port))
-        found = key in self.peers or key in self._dials
+        found = key in self.peers or key in self._dials or key in self._redial
         sessions = self._sessions_of(*key, loose=not found)
+        self._redial = {k for k in self._redial if k[0] != host}
         if key in self.peers:
             self.peers.remove(key)
         self._peer_metric.pop(key, None)
@@ -1435,13 +1478,11 @@ class FabricNode:
         `encoding`. Objects are framed in the encoding this node announced
         the track or its namespace in, else in `encoding`."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("publish names a track")
         track = FabricTrack(self, OriginTrack(ns, nm, priority, ttl_ms),
                             announced=announce, encoding=encoding)
         self._origins[track.fullname_hash] = track
         if announce:
-            self.announce(ns, nm, encoding=encoding)
+            self.announce(ns, nm, encoding=encoding, track=True)
         self._reconcile(track)
         return track
 
@@ -1464,7 +1505,8 @@ class FabricNode:
                 self.on_sns(track, sid, None)
         if track.announced and (track.fullname_hash, self.node_id,
                                 False) in self._announces:
-            self.withdraw_announce(track.origin.namespace, track.origin.name)
+            self.withdraw_announce(track.origin.namespace, track.origin.name,
+                                   track=True)
 
     def receive(self, namespace: Name, name: Union[str, bytes], *,
                 verify_every: int = 0, stats: Optional[dict] = None,
@@ -1487,8 +1529,6 @@ class FabricNode:
         unsubscribe() and subscribe() withdraw and re-advertise while it
         stays bound; unpull() unbinds and withdraws."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("a pull names a track")
         h = track_hashes(ns, nm).fullname
         held = self._sinks.get(h)
         if held is not None and held is not sink:
@@ -1533,8 +1573,6 @@ class FabricNode:
         """Subscribe from this node; again for the same track, an update
         at the next seq. The same seq goes on every session."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        if not nm:
-            raise ValueError("a subscribe names a track")
         th = track_hashes(ns, nm)
         epoch, last = self._last_seq.get(th.fullname, (0, 0))
         sub = SubscribeInfo(
