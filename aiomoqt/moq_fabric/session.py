@@ -109,7 +109,8 @@ class PeerSession:
         # returns them.
         self.on_event = on_event
         # Inner objects of the hashes in `decode` go to on_object; their
-        # streams' ends ("fin", "reset" or "bad") to on_stream_end.
+        # streams' ends ("fin", "reset", "bad", or "closed" by close())
+        # to on_stream_end.
         self.decode: Container[int] = ()
         # Fullname hash -> the encoding its inner objects are framed in.
         self.encoding_of: Callable[[int], int] = lambda _h: DEFAULT_ENCODING
@@ -451,10 +452,10 @@ class PeerSession:
 
     def close(self, reason: str) -> SessionEvent:
         """Forget everything learned through this peer. Its open decoded
-        streams end as reset: they will not close on their own."""
+        streams end as "closed": they will not close on their own."""
         for stream_id, st in list(self._streams.items()):
             if st.reader is not None:
-                self._stream_end(st, stream_id, "reset")
+                self._stream_end(st, stream_id, "closed")
         stamp = self._clock()
         purged = (f"nodes={len(self.nodes)} announces={len(self.announces)} "
                   f"subscribes={len(self.subscribes)} sns={len(self.sns_in)}")

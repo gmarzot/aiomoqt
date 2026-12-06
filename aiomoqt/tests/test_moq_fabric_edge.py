@@ -19,6 +19,7 @@ from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, P16, P18, P22,
                                    SubgroupReader, SubgroupWriter,
                                    decode_datagram, encode_datagram,
                                    inner_alias)
+from aiomoqt.moq_fabric import edge
 from aiomoqt.moq_fabric.node import _PeerProtocol
 from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (ANNOUNCE_NAMESPACE, AnnounceInfo,
@@ -603,7 +604,7 @@ def test_received_objects_decode_in_the_announced_encoding(encoding):
     assert rec.ends == [(1, 3, "fin")] and w.session.bad_data == 0
 
 
-def test_stream_ids_are_per_session_and_a_purge_resets_open_ones():
+def test_stream_ids_are_per_session_and_a_purge_ends_open_ones():
     node = _node()
     w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
     w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
@@ -614,9 +615,9 @@ def test_stream_ids_are_per_session_and_a_purge_resets_open_ones():
                               False)
     assert rec.objects == [(1, 3, 1, 0), (2, 3, 2, 0)]
     w1.close()
-    assert rec.ends == [(1, 3, "reset")]
+    assert rec.ends == [(1, 3, "closed")]
     w2.session.stream_data(3, b"", True)
-    assert rec.ends == [(1, 3, "reset"), (2, 3, "fin")]
+    assert rec.ends == [(1, 3, "closed"), (2, 3, "fin")]
     w2.close()
     assert len(rec.ends) == 2
 
@@ -693,6 +694,37 @@ async def test_moq_fabric_source_pulls_two_tracks_on_one_node():
     assert source.closed and not node.originated_subscribes()
     with pytest.raises(ConnectionError):
         source.subscribe(NS, b"video")
+
+
+@pytest.mark.asyncio
+async def test_a_subgroup_its_session_closed_waits_for_another(monkeypatch):
+    monkeypatch.setattr(edge, "CLOSED_HOLD_S", 0.05)
+    node = _node()
+    w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
+    source = FabricSource(node)
+    ends = []
+    for name in (b"video", b"audio"):
+        h = track_hashes(NS, name).fullname
+        source.register_object_handler(h, lambda *a: None)
+        source.register_stream_end_handler(
+            h, lambda gid, sgid, clean, reset_code, n=name: ends.append(
+                (n, gid, clean)))
+        source.subscribe(NS, name)
+    hv, ha = (track_hashes(NS, n).fullname for n in (b"video", b"audio"))
+    w1.session.stream_data(3, _stream_bytes(1, hv, 5, [b"x"], eog=False),
+                           False)
+    w1.session.stream_data(7, _stream_bytes(1, ha, 5, [b"y"], eog=False),
+                           False)
+    w1.close()
+    assert ends == []
+    # Video's group 5 continues on the other session; audio's does not.
+    w2.session.stream_data(3, _stream_bytes(1, hv, 5, [b"x", b"z"]), False)
+    await asyncio.sleep(0.15)
+    assert ends == [(b"audio", 5, False)]
+    w2.session.stream_data(3, b"", True)
+    assert ends == [(b"audio", 5, False), (b"video", 5, True)]
+    source.close()
 
 
 def test_pull_binds_one_sink_per_track():
