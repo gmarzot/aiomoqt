@@ -8,8 +8,8 @@ It follows the standard `asyncio` transport/protocol pattern via subclasses of `
 
 | | Supported |
 |---|---|
-| Drafts | draft-14 (deprecated; removed in 0.15.0), draft-16, draft-18, draft-20, draft-22 — negotiated newest-first, default offer `(22, 20, 18, 16, 14)` |
-| Transports | raw QUIC (ALPN `moq-00` / `moqt-NN`), H3/WebTransport (WT-Protocol) |
+| Drafts | draft-16, draft-18, draft-20, draft-22 — negotiated newest-first, default offer `(22, 20, 18, 16)` |
+| Transports | raw QUIC (ALPN `moqt-NN`), H3/WebTransport (WT-Protocol) |
 | Roles | publisher, subscriber, server (origin), single-port dual-transport server |
 | Data delivery | SubgroupHeader streams (TX + RX); OBJECT_DATAGRAM (TX + RX over raw QUIC and WT) |
 | Control | full message set with sync/async response handling; `MOQTRequestError` is draft-independent |
@@ -29,6 +29,10 @@ Pure Python. `aiopquic` (the QUIC transport) installs as a binary wheel automati
 
 HLS/DASH ingest (`pub_media --input`) needs PyAV, an optional extra:
 `uv pip install 'aiomoqt[media]'`. Without it, `--input` exits with that hint.
+The ABR ingester (`abr_ingest`) needs cymedia, an optional extra that builds against the system's
+FFmpeg development files: `uv pip install 'aiomoqt[abr]'`. cymedia's
+[`scripts/build-ffmpeg.sh`](https://github.com/gmarzot/cymedia/blob/main/scripts/build-ffmpeg.sh)
+builds an FFmpeg with what its profiles need.
 
 ## Quick start
 
@@ -44,14 +48,14 @@ Probe a relay over raw QUIC:
 
 ```bash
 python -m aiomoqt.tools.relay_probe --url moqt://moqx-main.ci.openmoq.org:4433
-# moqt://moqx-main.ci.openmoq.org:4433              QUIC   ✓  draft-14,draft-16,draft-18  (540ms)
+# moqt://moqx-main.ci.openmoq.org:4433              QUIC   ✓  draft-16,draft-18  (540ms)
 ```
 
 Probe the same relay over H3/WebTransport:
 
 ```bash
 python -m aiomoqt.tools.relay_probe --url https://moqx-main.ci.openmoq.org:4433/moq-relay
-# https://moqx-main.ci.openmoq.org:4433/moq-relay   H3/WT  ✓  draft-14,draft-16,draft-18  (435ms)
+# https://moqx-main.ci.openmoq.org:4433/moq-relay   H3/WT  ✓  draft-16,draft-18  (435ms)
 ```
 
 The probe exits 0 if any draft handshakes, so it drops straight into a shell conditional.
@@ -170,13 +174,79 @@ print(ok.parameters.get(ParamType.AUTH_TOKEN))
 
 Auth is control-plane only; there is no per-object authentication.
 
+For session admission with a Common Access Token, `MOQTClient(auth=CatAuth(key_id, secret))` presents a token in SETUP that grants every action and does not expire, and `MOQTServer(auth=...)` refuses a session without a valid one. The tools and aiomoqt-relay take `--auth-key KID:SECRET` (or `AIOMOQT_AUTH_KEY`) and `--auth-token-type` (default 1; it must match the relay's). A client given a token instead presents it with `--auth-token-file PATH` (`TokenFileAuth`), read again at each connect. Tokens use the format moqx verifies, so moqx and aiomoqt-relay can share a key. From d16 a server checks each request too: the SETUP token's grants or a token on the request must cover its action, namespace and track. `CatAuth.mint(actions, namespace=..., track=...)` makes a narrower token. The token flows are charted in [docs/cat-auth.md](docs/cat-auth.md).
+
+## Agents
+
+`aiomoqt.agent` is a declarative layer for programs, model-driven agents among them, that read
+and write MoQT tracks. A spec (`SubscribeSpec`, `FetchSpec`, `PublishSpec`) is a dataclass that
+round-trips through JSON and parses strictly, so a model can emit one as a tool call and a
+harness can store it. `AgentSession` wraps one connected session and runs specs as handles on
+it: `reader()` subscribes and returns a bounded `Reader` (`read(n)` or `read_group()`: N objects
+or one group, then return), `fetch()` reads a past range the same way, and `writer()` returns a
+push `Writer` (`write()`, and `snapshot()` to start a group). Readers and writers share the
+connection.
+
+```python
+import json
+from aiomoqt.agent import AgentSession, PublishSpec, SubscribeSpec
+
+PUBLISH = '{"track": {"namespace": "agent/demo", "name": "notes"}, "group_size": 2}'
+SUBSCRIBE = ('{"track": {"namespace": "agent/demo", "name": "notes"},'
+             ' "decode": "json", "timeout_s": 10}')
+
+# pub_session, sub_session: connected MoQT sessions, client or server side
+async with AgentSession(pub_session) as pub, AgentSession(sub_session) as sub:
+    writer = pub.writer(PublishSpec.from_dict(json.loads(PUBLISH)))
+    await writer.start()                  # PUBLISH_NAMESPACE agent/demo
+    reader = await sub.reader(SubscribeSpec.from_dict(json.loads(SUBSCRIBE)))
+    for step in range(5):
+        await writer.write({"step": step})
+    for obj in await reader.read(5):      # 5 objects, or what arrived within timeout_s
+        print(obj.group, obj.object_id, obj.value)
+```
+
+[`aiomoqt/examples/agent_example.py`](aiomoqt/examples/agent_example.py) is the whole program, a
+server and a client in one process over loopback: `python -m aiomoqt.examples.agent_example`
+(`-Q` for raw QUIC).
+
+`aiomoqt.agent.schema.json_schema(SubscribeSpec)` emits a spec's JSON Schema (2020-12), and
+`tool_schema()` a flat form for tool arguments that `from_flat()` turns back into a spec dict;
+whatever the schema accepts, `from_dict()` accepts. A refused SUBSCRIBE, FETCH or
+PUBLISH_NAMESPACE raises `AgentError` with the request error's `code` and `reason`; a malformed
+spec raises `SpecError`, and a field the runtime does not implement raises `Unsupported` rather
+than being ignored.
+
+The API is provisional: names and fields may change without a deprecation cycle. The guide for
+coding agents using the package is [`aiomoqt/AGENTS.md`](aiomoqt/AGENTS.md), which ships in the
+wheel.
+
+### MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements [draft-jennings-agentproto-mcp-over-moqt-01](https://datatracker.ietf.org/doc/draft-jennings-agentproto-mcp-over-moqt/), standalone mode, on MoQT draft-20 and draft-22: the server's catalog, read by FETCH or by SUBSCRIBE with a fill; control, tool and prompt request/response tracks in each client scope, matched by JSON-RPC id; progress; cancellation; and reconnection, after which calls in flight finish from the fill. Resource and task tracks, skills and PACE dialogs are not implemented. It is experimental, with no API stability promise. No MCP SDK is involved: two stdio bridges put unmodified MCP servers and hosts on MoQT.
+
+```bash
+# Serve a stdio MCP server through a relay
+aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_server.py
+# Give an MCP host that server: register this command as a stdio MCP server
+aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
+```
+
+aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
+
+### A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace-01](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5, on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay; a relay of your own keeps task state for late joiners with `aiomoqt-relay --active-tracks 'pace/dialogs/*/*/a2a/task'`.
+
 ## Media
 
-`aiomoqt.media` implements MSF catalogs with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf, `locmafVersion` 0.3: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
+`aiomoqt.media` implements MSF catalogs (draft-ietf-moq-msf-02 by default, msf-01 with `--msf-version draft-01`; both are read) with three packagings: **LOC** (per-frame payloads, metadata in MOQ object properties), **CMSF/CMAF** (moof+mdat chunks, CMAF header in the catalog `initDataList`) and **LOCMAF** (draft-einarsson-moq-locmaf-02, version 0.4; 0.3 with `--locmaf-version 0.3`: the same chunks with each moof carried as a compact header, a delta of the previous one within a group; the receiver rebuilds a canonical CMAF chunk).
 
 The [media guide](aiomoqt/media/README.md) covers every source, packaging, timing and delivery option, with recipes.
 
 ### Command line
+
+Tools run until Ctrl-C or until the media or session ends; `-t SECONDS` sets a limit.
 
 ```bash
 # Publish an mp4 as an MSF broadcast — LOC packaging, catalog + video + audio
@@ -205,6 +275,10 @@ ffmpeg -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -c:v copy -f h264 - \
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --inspect 5 --show-catalog
 ffplay media-out/video.h264      # LOC → elementary stream
 ffplay media-out/video.mp4       # CMAF or LOCMAF → fMP4
+
+# No relay: sub_media listens, the publisher dials it and announces the namespace
+python -m aiomoqt.tools.sub_media -Q -p 4433 -N demo/live --analyze -i 5
+python -m aiomoqt.tools.pub_media moqt://localhost:4433/ -k -N demo/live --pub-ns --mp4 clip.mp4 --loop
 
 # Only the LOCMAF tracks; the summary line per track counts rejected objects
 python -m aiomoqt.tools.sub_media $RELAY -N cmsf/live --packaging locmaf -t 30
@@ -240,7 +314,7 @@ sub = MediaSubscriber(session, 'demo/live', on_frame=handle, on_catalog=handle_c
 catalog = await sub.start()
 ```
 
-`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-01 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
+`MediaSubscriber.start()` joins the catalog track with SUBSCRIBE + joining FETCH (msf-02 §5) so a late joiner gets the relay-cached catalog, falling back to plain SUBSCRIBE when the peer cannot serve the fetch. `on_catalog` fires on the first catalog and every applied delta.
 
 End-to-end pipeline walkthroughs — file to browser, live OBS ingest, CMAF, cross-implementation consumers — are in [docs/demo-runbook.md](docs/demo-runbook.md). Load generation, ramps to a relay ceiling and host tuning for accurate runs are in [docs/bench-runbook.md](docs/bench-runbook.md).
 
@@ -275,6 +349,7 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `aiomoqt.versions` | `aiomoqt-versions` | version report (aiomoqt, aiopquic, picoquic/picotls SHAs) |
 | `tools.pub_media` | — | MSF/LOC/CMAF media publisher (mp4, live H.264, MPEG-TS, HLS/DASH, tone) |
 | `tools.sub_media` | — | catalog-driven media subscriber; writes playable files or measures delivery (`--analyze`) |
+| `tools.abr_ingest` | — | ABR ingester: a LOC broadcast in, the same broadcast plus an H.264 or AV1 ladder out, one catalog |
 | `tools.pub_bench` | `moq-pub-bench` | publisher benchmark |
 | `tools.sub_bench` | `moq-sub-bench` | subscriber benchmark — latency, jitter, loss |
 | `tools.loopback_bench` | `moq-loopback-bench` | in-process publisher + subscriber, no relay |
@@ -284,6 +359,8 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `tools.relay_probe` | `moq-relay-probe` | relay liveness and draft-version probe |
 | `tools.moq_interop_client` | `moq-interop-client` | interop test client (TAP output) |
 | `tools.moq_interop_relay` | `aiomoqt-relay`, `moq-interop-relay` | MoQT relay: raw QUIC and WebTransport, FETCH cache |
+| `agent.mcp.bridge` | `aiomoqt-mcp-bridge` | serves a stdio MCP server over MoQT (experimental) |
+| `agent.mcp.connect` | `aiomoqt-mcp-connect` | stdio MCP server for a host, reaching a server over MoQT (experimental) |
 
 Examples under `aiomoqt.examples` are minimal, readable clients rather than instrumented tools:
 
@@ -293,6 +370,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.sub_example` | subscriber |
 | `examples.join_example` | SUBSCRIBE + FETCH (join mid-stream) |
 | `examples.server_example` | WebTransport origin |
+| `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
 
 Common options across clients: `--namespace`, `--trackname`, `--path`, `--draft`, `--debug`, `--keylogfile`.
 
@@ -306,7 +384,7 @@ python -m aiomoqt.tools.pub_bench moqt://relay.ex.com -s 4096 -P 4 -r 120 -t 60
 
 ## Interop
 
-Validated against live public relays — OpenMoQ moqx, Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-14/16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
+Validated against live public relays — OpenMoQ moqx, Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
 
 ### Interop client
 
@@ -321,16 +399,16 @@ python -m aiomoqt.tools.moq_interop_client -l                                   
 
 ### aiomoqt-relay
 
-`aiomoqt-relay` (module `moq_interop_relay`, also installed as `moq-interop-relay`) is a MoQT relay built on aiomoqt, serving raw QUIC and WebTransport at drafts 14 to 22. It forwards objects from an upstream publisher to downstream subscribers, fans one upstream subscription out to several subscribers, serves both publish flows (`PUBLISH_NAMESPACE` and bare `PUBLISH`), offers `PUBLISH` to `SUBSCRIBE_TRACKS` subscribers, and dials upstream origins with `--upstream`. A recent-object cache per track (8 groups, 32 MiB) answers standalone and joining FETCH; one relay-wide budget (`--cache-bytes`, default 256 MiB) caps all tracks together by dropping the oldest group of the least recently used track, and past the budget plus 32 MiB the largest live group goes uncached. Cache and send lanes charge each object its payload, its properties and about 224 bytes of record overhead. A late subscriber starts at the live edge. For `--startup-hold` seconds after start (default 2, 0 = off), a SUBSCRIBE for a track no publisher serves yet waits for one, so viewers that reconnect after a restart before their publishers are answered, not refused. It runs the public relay at `aiomoqt-relay.marzresearch.net`, and moxygen's moqtest conformance suite and the interop runner test against it.
+`aiomoqt-relay` (module `moq_interop_relay`, also installed as `moq-interop-relay`) is a MoQT relay built on aiomoqt, serving raw QUIC and WebTransport at drafts 16 to 22. It forwards objects from an upstream publisher to downstream subscribers, fans one upstream subscription out to several subscribers, serves both publish flows (`PUBLISH_NAMESPACE` and bare `PUBLISH`), offers `PUBLISH` to `SUBSCRIBE_TRACKS` subscribers, and dials upstream origins with `--upstream`. A recent-object cache per track (8 groups, 32 MiB) answers standalone and joining FETCH; one relay-wide budget (`--cache-bytes`, default 256 MiB) caps all tracks together by dropping the oldest group of the least recently used track, and past the budget plus 32 MiB the largest live group goes uncached. Cache and send lanes charge each object its payload, its properties and about 224 bytes of record overhead. A late subscriber starts at the live edge. For `--startup-hold` seconds after start (default 2, 0 = off), a SUBSCRIBE for a track no publisher serves yet waits for one, so viewers that reconnect after a restart before their publishers are answered, not refused. It runs the public relay at `aiomoqt-relay.marzresearch.net`, and moxygen's moqtest conformance suite and the interop runner test against it.
 
-Limits: no authentication, authorization or rate limiting; each subscriber's send lane holds up to 4 MiB, counting what its streams still hold in the transport, and a subscriber that falls further behind loses whole groups, their streams reset, and a lane that completes no write for 10 s logs one `lane stalled` WARNING; upstream Forward State is raised for a viewer and lowered once no viewer has forwarded the track for `--pause-after` seconds (default 60, 0 = never); a subscriber's objects older than its OBJECT_DELIVERY_TIMEOUT (the smaller of the publisher's and the subscriber's) or the track's MAX_CACHE_DURATION, or with neither set its live objects older than `--lag-limit` (default 5 s, 0 = never), are dropped, the subgroup reset with DELIVERY_TIMEOUT and the rest of the group skipped; past MAX_CACHE_DURATION a cached object is not served and a FETCH for it goes upstream. Written in Python, it carries less traffic than the Rust and C++ relays. Because the relay re-encodes everything it forwards, a conformance client checking those objects is checking aiomoqt's encoder, not merely its routing.
+Limits: authorization only with `--auth-key` (SETUP and, from d16, each request) and no rate limiting; each subscriber's send lane holds what its delivery deadline covers at the track's input rate (4 MiB until that is known, or while the lanes together hold more than `--cache-bytes`), counting what its streams still hold in the transport, and a subscriber that falls further behind loses whole groups, their streams reset, and a lane that completes no write for 10 s logs one `lane stalled` WARNING; upstream Forward State is raised for a viewer and lowered once no viewer has forwarded the track for `--pause-after` seconds (default 60, 0 = never), except for `--active-tracks` matches; a subscriber's objects older than its OBJECT_DELIVERY_TIMEOUT (the smaller of the publisher's and the subscriber's) or the track's MAX_CACHE_DURATION, or with neither set its live objects older than `--lag-limit` (default 5 s, 0 = never), are dropped, the subgroup reset with DELIVERY_TIMEOUT and the rest of the group skipped; past MAX_CACHE_DURATION a cached object is not served and a FETCH for it goes upstream. Written in Python, it carries less traffic than the Rust and C++ relays. Because the relay re-encodes everything it forwards, a conformance client checking those objects is checking aiomoqt's encoder, not merely its routing.
 
 ```bash
 aiomoqt-relay --port 4443 \
     --cert cert.pem --key key.pem --dual     # raw QUIC + WT on one port
 ```
 
-`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects.
+`--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects. With several, a track pulled from one holds a paused standby on the others and, when its origin is lost, moves to the next in the order given within about a second, FETCHing what it missed.
 
 ### Relay probe
 
@@ -418,7 +496,7 @@ aiopquic:  0.7.0 (~/.venv/lib/python3.13/site-packages/aiopquic) [2026-10-27 17:
 ## Limitations
 
 - **`relay_probe -f` and `tests/relays.json` use different schemas.** The probe expects a top-level array of `{id, name, endpoints:[{url}]}`; the interop catalog is `{relays:[{name, urls:{...}, drafts:[...]}]}`. Use `--url` for single-endpoint probes until the loader accepts both.
-- **`aiomoqt-relay` has no authentication or rate limiting**; a subscriber that falls more than its send lane's bound behind loses whole groups. One session holds at most `--max-namespaces-per-session` (256) namespace requests and `--max-subscriptions-per-session` (1024) SUBSCRIBEs; more are refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d14/d16). Its cache budget (`--cache-bytes`) never drops a subscribed track's live group, so live groups can exceed it by up to 32 MiB before the largest is dropped from the cache. See [aiomoqt-relay](#aiomoqt-relay).
+- **`aiomoqt-relay` authorizes only with `--auth-key` and has no rate limiting**; a subscriber that falls more than its send lane's bound behind loses whole groups. One session holds at most `--max-namespaces-per-session` (256) namespace requests and `--max-subscriptions-per-session` (1024) SUBSCRIBEs; more are refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16). Its cache budget (`--cache-bytes`) never drops a subscribed track's live group, so live groups can exceed it by up to 32 MiB before the largest is dropped from the cache. See [aiomoqt-relay](#aiomoqt-relay).
 
 ## Roadmap
 

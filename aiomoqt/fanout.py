@@ -9,24 +9,27 @@ from __future__ import annotations
 import asyncio
 from typing import Dict, List
 
-from .media.broadcast import CatalogTrackPublisher, MediaPublisher
+from .media.broadcast import (
+    CatalogTrackPublisher, MediaPublisher, SharedGroup,
+)
 from .media.catalog import Catalog
 from .track import PublishedTrack, TrackState
 
 
 class _FanoutCatalog:
-    """The catalog track across sessions.
-
-    Unlike a media track this is one publisher per session rather than
-    one shared: every catalog object is a complete catalog, so nothing
-    depends on the group numbers agreeing between relays.
+    """The catalog track across sessions: a publisher per session, its
+    groups numbered here. A refresh, an update, or a relay subscribing
+    or resuming opens the next group with the current catalog on every
+    relay serving it, so a group holds the same object on each.
     """
 
     def __init__(self, members: List[CatalogTrackPublisher]):
         self.members = list(members)
-        # What a later member starts from once every member is gone.
+        for m in self.members:
+            m.shared = self
         self._catalog = self.members[0].catalog if self.members else None
         self._next_group = 0
+        self._finished = False
 
     @property
     def state(self) -> TrackState:
@@ -36,7 +39,7 @@ class _FanoutCatalog:
 
     @property
     def catalog(self) -> Catalog:
-        return self.members[0].catalog if self.members else self._catalog
+        return self._catalog
 
     @property
     def next_group(self) -> int:
@@ -46,18 +49,34 @@ class _FanoutCatalog:
 
     def add(self, member: CatalogTrackPublisher) -> None:
         member.next_group = self.next_group
+        member.catalog = self._catalog
+        member.shared = self
         self.members.append(member)
+
+    def open_group(self) -> None:
+        """Open the next group with the current catalog on every member."""
+        if self._finished or self._catalog is None:
+            return
+        group = SharedGroup(self.next_group, self._catalog.to_json().encode())
+        self._next_group = group.group_id + 1
+        for m in self.members:
+            m.open_shared(group)
 
     async def publish_catalog(self, catalog: Catalog) -> None:
         self._catalog = catalog
         for m in self.members:
-            await m.publish_catalog(catalog)
+            m.catalog = catalog
+        if any(m._serving() for m in self.members):
+            self.open_group()
 
     async def publish_delta(self, delta: Catalog) -> None:
-        for m in self.members:
-            await m.publish_delta(delta)
+        """Applied here and sent as a new independent catalog: a delta
+        would need every relay to hold the same group up to it."""
+        self._catalog.apply(delta)
+        await self.publish_catalog(self._catalog)
 
     async def finish(self) -> None:
+        self._finished = True
         for m in self.members:
             await m.finish()
 
@@ -65,7 +84,6 @@ class _FanoutCatalog:
         """Forget the member on `session` and cancel its emitter."""
         for m in self.members:
             if m.session is session:
-                self._catalog = m.catalog
                 self._next_group = max(self._next_group, m.next_group)
                 m._stop_producing()
         self.members = [m for m in self.members if m.session is not session]
@@ -104,6 +122,17 @@ class FanoutPublisher:
 
     async def start(self, **kw) -> None:
         await asyncio.gather(*(p.start(**kw) for p in self.publishers))
+
+    async def publish_track(self, track: PublishedTrack) -> None:
+        """Offer a track added after start() on every session."""
+        await asyncio.gather(*(p.publish_track(track)
+                               for p in self.publishers))
+
+    def remove_track(self, name: str) -> None:
+        """Stop routing to track `name` on every session; end it first."""
+        self.tracks.pop(name, None)
+        for p in self.publishers:
+            p.remove_track(name)
 
     async def add_session(self, session, **kw) -> None:
         """Serve one more relay, or one that came back, from the same

@@ -5,14 +5,11 @@ Guide for agents using the installed `aiomoqt` package: an asyncio implementatio
 
 ## API boundary
 
-Import from `aiomoqt.client` (`MOQTClient`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
+Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
 (`PublishedTrack`, `SubscribedTrack`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
 (its `__all__`), `aiomoqt.types` (`MOQTMessageType`, `ParamType`, `SetupParamType`,
-`MOQTRequestError`), and `aiomoqt.messages` when building frames explicitly.
-
-`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs that round-trip
-through JSON, run by `AgentSession` as `Reader` / `Writer` handles. It is provisional through
-0.13.x: names and fields may change without a deprecation cycle.
+`MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
+(its `__all__`; see Agent API below).
 
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
@@ -20,28 +17,91 @@ Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `prot
 `PublishedTrack` owns stream setup, subgroup writing, pacing and the TX budget;
 `SubscribedTrack` owns reassembly and FETCH/JOIN. The package ships `py.typed`.
 
+## Agent API
+
+`aiomoqt.agent` (its `__all__`) is the agent-facing API: declarative specs (`SubscribeSpec`,
+`FetchSpec`, `PublishSpec`) that round-trip through JSON, run by `AgentSession` on one connection
+as bounded `Reader` and push `Writer` handles. `aiomoqt.agent.schema.json_schema()` and
+`tool_schema()` emit the specs' JSON Schema. `python -m aiomoqt.examples.agent_example` runs it
+over loopback (`-Q` for raw QUIC). It is provisional: names and fields may change without a
+deprecation cycle. `aiomoqt.agent.mcp` is MCP over MoQT, experimental, and `aiomoqt.agent.a2a`
+A2A over MoQT, alpha (both below).
+
+Every `aiomoqt.agent` exception is an `AgentError`. A refused SUBSCRIBE (`reader()`), FETCH (`fetch()`) or
+PUBLISH_NAMESPACE (`Writer.start()`) raises `AgentError` whose `code` and `reason` are the
+`MOQTRequestError`'s (also its `__cause__`); they are None on other failures. A spec that does not
+parse raises `SpecError` (a `ValueError`); a field set to a value the runtime does not implement
+raises `Unsupported` (a `NotImplementedError`) instead of being ignored.
+
 ## Drafts
 
-MoQT drafts 14, 16, 18, 20 and 22 are supported; odd-numbered drafts are not. Draft 14 is
-deprecated and will be removed in 0.15.0. Draft numbers are
+MoQT drafts 16, 18, 20 and 22 are supported; odd-numbered drafts are not. Draft numbers are
 plain ints (`draft=18`, `supported_drafts=[18, 16]`). Clients offer newest-first
-`MOQT_DEFAULT_DRAFTS = (22, 20, 18, 16, 14)` unless told otherwise; tools take `--draft`.
+`MOQT_DEFAULT_DRAFTS = (22, 20, 18, 16)` unless told otherwise; tools take `--draft`.
 
 ## CLI tools
 
 Console scripts: `moq-pub-bench`, `moq-sub-bench`, `moq-loopback-bench`, `moq-adaptive-bench`,
-`moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-interop-client`,
-`moq-interop-relay`, `aiomoqt-versions`. Others run as modules: `python -m
-aiomoqt.tools.pub_media` / `sub_media` (MSF media; `--input` ingest needs the `media` extra),
-`aiomoqt.tools.moqtest_origin`.
+`moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-fabric-probe` (a leaf node on a
+moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
+`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
+`aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
+modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
+for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and makes each
+mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time plus MS on the
+receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
+`--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
+the subscription missed while it can still arrive in time (not after a `--delivery-timeout` reset;
+live objects wait for it no longer than their own deadline, or a 0.5 s hold without one), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
+the `media` extra),
+`aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
+Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
+that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
+`pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
 
 Most tools share one flag grid from `aiomoqt.utils.cli` (listed in its module docstring):
 `-N` namespace, `-T` trackname, `-s` object size, `-g` group size, `-P` streams, `-r` rate,
-`-t` duration, `-i` interval, `-k` insecure, `-d` debug, `-D` datagram, `-p` port, `--draft`.
+`-t` duration (0 or absent: no limit), `-i` interval, `-k` insecure, `-d` debug, `-D` datagram, `-p` port, `--draft`.
 A dialed URL's scheme selects the transport: `moqt://host:port/path` is raw QUIC,
 `https://host:port/path` or bare `host:port` is WebTransport. Listeners take `-Q` (raw QUIC),
 `-W` (WebTransport), or both on one port. `moq-interop-client` follows the interop runner's
 flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
+
+## Session metrics (experimental)
+
+`MOQTClient(session_metrics=True)` / `MOQTServer(session_metrics=True)` (tools: `--session-metrics` on
+`pub_media` and `sub_media`) makes each end serve its own view of the session once a second as JSON on
+`(".session",)/metrics`: path stats, send counters and what `session.set_metrics_source(fn)` adds.
+`session.subscribe_peer_metrics(cb)` reads the peer's; `session.metrics_snapshot()` returns this end's.
+d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
+(`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
+
+## MCP over MoQT (experimental)
+
+`aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on
+MoQT draft 20 or 22 (older drafts raise `McpError`): `McpMoqtServer(server_id, handler)` serves
+the catalog and answers request tracks, through a relay (`attach(session)`) or directly
+(`serve(moqt_server)`); `McpMoqtClient(session, server_id, key=)` sends JSON-RPC requests as
+dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
+skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
+stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
+not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
+client scope.
+
+## A2A over MoQT (alpha, experimental)
+
+`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 on
+MoQT draft 20 or 22, without PACE's dialog layer: agents of one dialog ID publish
+`(pace, dialogs, D, agent, a2a, request|response|task) -- id`. `A2aAgent(session, dialog_id,
+agent_id, handler=)` sends `send_message()`, `send_streaming_message()` (ends at the response
+track's PUBLISH_DONE), `cancel_task()`, `get_task(agent, id)` (FETCH) and
+`subscribe_to_task(agent, id)` (SUBSCRIBE with a fill); with `handler` it serves requests,
+creating tasks through `ctx.create_task()`. Alpha: no API stability promise, and nothing else
+speaks A2A over MoQT yet. aiomoqt-relay pauses a track nobody subscribes to, so it holds task
+state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/a2a/task'`.
 
 ## Logging
 
@@ -49,8 +109,9 @@ Levels: ERROR, WARNING, INFO (one line per session event and control message), D
 views, transport plumbing, per-stream lifecycle; bounded however many objects flow) and TRACE
 (`aiomoqt.utils.logger.TRACE`, 5: per object, per chunk, per datagram, wire hex). Category
 loggers, stable names: `aiomoqt.control`, `aiomoqt.data`, `aiomoqt.fetch`, `aiomoqt.transport`,
-`aiomoqt.relay`; other lines use module loggers (`aiomoqt.protocol`, ...). aiomoqt loggers do not
-propagate to the root logger: attach a handler with `aiomoqt.utils.logger.set_log_handler()`.
+`aiomoqt.relay`, `aiomoqt.moq_fabric`; other lines use module loggers (`aiomoqt.protocol`, ...).
+aiomoqt loggers do not propagate to the root logger: attach a handler with
+`aiomoqt.utils.logger.set_log_handler()`.
 
 Tools take `--log-level {error,warning,info,debug,trace}` (`-d` = `debug`) and `--log
 CAT=LEVEL[,...]`, e.g. `--log data=trace`. The `AIOMOQT_LOG` environment variable takes the same
@@ -69,11 +130,25 @@ SIGUSR1.
   default. moqx defaults to BBR2. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`,
   `fast`, `newreno`, `prague` and `reno`. `--cc-options` / `congestion_control_options=`
   passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
+  `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
+  connection, starting from its previous window; False if not applied.
+  `--pacing-trains` / `packet_train_mode=True` lets paced sends release up to 10 packets
+  at once (off by default; needs aiopquic with `QuicConfiguration.packet_train_mode`).
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
   16 MiB per RTT (2.7 Gbps at 50 ms). `--fc-window` / `flow_control_window=` raises it; the
   receiver buffers that much per stream.
 - Loopback timing: picoquic's BBRv3 is reported to freeze cwnd below 128 µs RTT (upstream
   #2118), not reproduced on the current pin. Use `cubic` or `newreno` for loopback timing runs.
+- Stream scheduling: `stream_scheduling` (`MOQTPeer`, `PublishedTrack`, aiomoqt-relay
+  `--stream-scheduling`) defaults to `chain`: tracks of one priority share a session's bandwidth
+  and each sends its groups in order. It needs aiopquic with stream chains and runs as `fifo`
+  (the oldest stream takes the band) without them. A track given `stream_priority` is not chained.
+- Priorities: a request's SUBSCRIBER_PRIORITY orders its streams before publisher priority. With k
+  distinct subscriber priorities on one session the data bands split k ways, so publisher priorities
+  resolve more coarsely; a track given `stream_priority` keeps that band whatever either says.
+- Many sessions in one process: `MOQTClient(shared_transport=SharedTransport(sockets=N))` puts them on
+  one picoquic worker, far cheaper than one each. Give it one socket per session on Linux: sessions sharing
+  a source port all land on one worker thread of a relay that hashes ports to threads (mvfst).
 - FETCH: a `PublishedTrack` keeps no object history unless given `fetch_history_bytes`, and
   refuses FETCH (NOT_SUPPORTED) without one; the MSF catalog track keeps 64 KiB.
 - Ending a track: a `produce()` track sends End of Track after its last object, then
@@ -81,14 +156,20 @@ SIGUSR1.
   at its next await, so keep each object's write whole. A generator track (no `produce()`)
   resets its open streams on `end()` and sends no End of Track.
 - `moq-relay-probe --relays-file` reads its own relay-list schema; use `--url` for a single probe.
+- Ctrl-C under `asyncio.run` cancels the main task wherever the interpreter is, so a callback
+  can fail mid-way (an `Event.set()` raising `InvalidStateError`). `aiomoqt.utils.cli.run(main)`
+  takes its place and cancels from the event loop instead.
 - `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a bounded
   recent-object cache (8 groups / 32 MiB per track, all tracks under one `--cache-bytes` budget,
-  least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; no authentication, authorization or rate limiting; a per-stream TX budget
+  least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each request), no rate limiting; a per-stream TX budget
   and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
-  behind, and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
+  behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
+  `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link limit may get slightly less video and be shed
+  more often than with lanes), and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
   per-session caps on namespace requests and SUBSCRIBEs (`--max-namespaces-per-session`,
   `--max-subscriptions-per-session`), refused past them with EXCESSIVE_LOAD; tracks no subscriber
-  has forwarded for `--pause-after` (60 s) paused upstream until the next one; objects past the
-  OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or live ones past `--lag-limit` (5 s) when
-  neither is set, dropped with their subgroup reset; cached objects past MAX_CACHE_DURATION
-  are fetched upstream, not served. Its module docstring has the details.
+  has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
+  `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION, or
+  live ones past `--lag-limit` (5 s) when neither is set, dropped with their subgroup reset;
+  cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
+  has the details.

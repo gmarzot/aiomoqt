@@ -33,15 +33,16 @@
     <label>Level <select id="level">
       <option value="0">all</option>
       <option value="20">INFO and up</option>
-      <option value="30">WARNING and up</option>
-      <option value="40">ERROR and up</option>
+      <option value="30">warnings and errors</option>
+      <option value="40">errors</option>
     </select></label>
     <label class="grow">Filter <input id="filter" type="search" placeholder="text in the line"
       autocomplete="off" spellcheck="false"></label>
     <label class="check"><input id="follow" type="checkbox" checked> Follow</label>
     <label class="check"><input id="wrap" type="checkbox"> Wrap</label>
     <button id="earlier" type="button">Load earlier</button>
-    <span class="debug-toggle" data-debug-toggle></span>
+    <span class="debug-toggle" data-relay-switch="debug"></span>
+    <span class="debug-toggle" data-relay-switch="fanout"></span>
     <a id="download" class="platform-link" href="files/relay.log" download>raw ↓</a>
   </section>
 
@@ -50,6 +51,7 @@
     <span class="jumps">
       <button type="button" class="jump" id="jump-restart" disabled>restarts <b>0</b></button>
       <button type="button" class="jump jump-error" id="jump-error" disabled>errors <b>0</b></button>
+      <button type="button" class="jump jump-warning" id="jump-warning" disabled>warnings <b>0</b></button>
       <button type="button" class="jump jump-crash" id="jump-crash" disabled>crash dumps <b>0</b></button>
     </span>
   </p>
