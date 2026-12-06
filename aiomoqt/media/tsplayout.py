@@ -186,8 +186,9 @@ class TsPlayout:
     discontinuity.
     `late` is 'drop' or 'emit'. switch() moves on to the next track of
     the stream (`switches`). `arrival_log` gets a JSON line per PCR: the PCR,
-    its arrival and its release time, wall-clock ns. Without an object's
-    wall clock, `wall_offset_ns` from monotonic stands in."""
+    its arrival and its release time, wall-clock ns, then its object's
+    `src` and `rx_ns` as push() was given them (null if not). Without an
+    object's wall clock, `wall_offset_ns` from monotonic stands in."""
 
     def __init__(self, buffer_ms: Optional[int] = None, *,
                  late: str = 'drop', break_ms: int = BREAK_MS,
@@ -231,6 +232,8 @@ class TsPlayout:
         self._tau = 0
         self._wall = 0
         self._off = wall_offset_ns
+        self._rx_ns: Optional[int] = None
+        self._src: Optional[str] = None
         self._jitter = 0.0
         # Objects whose packets wait for a PCR to place them: until two
         # give the rate, and after missing media (`_lost`), which no
@@ -250,11 +253,15 @@ class TsPlayout:
 
     def push(self, payload, avail: int, group: Optional[int] = None,
              obj: Optional[int] = None, wall_us: Optional[int] = None,
-             wall_ns: Optional[int] = None) -> None:
+             wall_ns: Optional[int] = None, rx_ns: Optional[int] = None,
+             src: Optional[str] = None) -> None:
         """One object of whole TS packets, available at `avail`, at
         `wall_ns` on the wall clock; `wall_us` is the publisher's wall
-        clock for it (its draft-frindell timestamp), if known."""
+        clock for it (its draft-frindell timestamp), if known. `rx_ns`
+        (its network arrival, wall clock) and `src` ("live" or "fetch")
+        go to the arrival log."""
         self._wall = avail + self.wall_offset_ns if wall_ns is None else wall_ns
+        self._rx_ns, self._src = rx_ns, src
         self._off = self._wall - avail
         w = self._win
         if group is not None and obj is not None and self._location(
@@ -462,6 +469,22 @@ class TsPlayout:
         self._log(raw, avail, tau)
         return tau
 
+    def pcr_wall_ns(self, raw: int) -> Optional[int]:
+        """When the playout clock puts PCR `raw` (27 MHz), on the clock
+        `avail` is read on, ns: the first PCR's arrival plus the media
+        time since it, without the playout buffer; None before a PCR.
+        The PCRs seen so far set the timebase; nothing changes."""
+        last = self._last
+        if last is None:
+            return None
+        adj = raw + self._offset
+        if adj < last[0] - _WRAP // 2:
+            adj += _WRAP
+        elif adj > last[0] + _WRAP // 2:
+            adj -= _WRAP
+        m = self.model
+        return (self._anchor or 0) + _ns(adj) + (m.shift if m else 0)
+
     def _log(self, raw: int, avail: int, tau: int) -> None:
         if self.arrival_log is None:
             return
@@ -470,7 +493,8 @@ class TsPlayout:
                    (self._anchor or 0) + m.ns + m.shift + tau + self._off)
         self.arrival_log.write(json.dumps(
             {"pcr": raw, "arrival_ns": avail + self._off,
-             "release_ns": release}, separators=(',', ':')) + '\n')
+             "release_ns": release, "src": self._src, "rx_ns": self._rx_ns},
+            separators=(',', ':')) + '\n')
 
     # -- the model --
 

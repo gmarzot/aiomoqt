@@ -1384,7 +1384,10 @@ class _MOQTSessionMixin:
             if (stream_id in (self._fetch_request_streams or ())
                     and (self._request_stream_ends or {}).get(stream_id, 0)
                     & self._LOCAL_HALF):
-                return  # a finished FETCH: nothing left to cancel
+                # A FETCH all written: only its data in flight is left.
+                self._reset_served_fetch(
+                    request_id, f"STOP_SENDING (stream {stream_id})")
+                return
             self._cancelled_request_streams.add(stream_id)
             self._bidi_streams.pop(request_id, None)
             self._notify_request_cancelled(
@@ -1452,6 +1455,8 @@ class _MOQTSessionMixin:
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
+        if self._served_fetch_streams or self._written_fetch_streams:
+            self._reset_served_fetch(request_id, why)
         cb = self._request_cancel_handlers.pop(request_id, None)
         self._requests.pop(request_id, None)
         self._peer_requests.pop(request_id, None)
@@ -3274,6 +3279,13 @@ class _MOQTSessionMixin:
             transport_log.debug(f"MOQT event: StopSendingReceived: stream {event.stream_id}")
             # RFC 9000: STOP_SENDING from peer → reciprocal RESET_STREAM.
             self.stream_reset(event.stream_id, event.error_code)
+            fetch_rid = (self._forget_served_fetch(event.stream_id)
+                         if self._served_fetch_streams else None)
+            if (fetch_rid is not None and getattr(
+                    self._requests.get(fetch_rid), 'role', None) == "fetch"):
+                # A FETCH's, not a fill's: the request ends with its data.
+                self._notify_request_cancelled(
+                    fetch_rid, f"STOP_SENDING (stream {event.stream_id})")
             # A request stream keeps its read chain: the peer may still send.
             bound = event.stream_id in self._bidi_stream_requests
             self._on_request_stream_terminated(
@@ -3827,6 +3839,7 @@ class _MOQTSessionMixin:
                           if self._served_fetch_streams else None)
             self._tx_op(stream_id, 'send', 'fin', data)
             if request_id is not None:
+                self._note_written_fetch(request_id, stream_id)
                 self._end_fetch_request(request_id)
             return
         try:
@@ -4116,6 +4129,11 @@ class _MOQTSessionMixin:
     # Send streams the peer stopped; the next write raises MOQTStreamStopped.
     _stopped_streams: Set[int] = frozenset()
 
+    # Served fetch streams all written and FINed, which the transport
+    # may still be sending: request id -> stream id, the newest kept.
+    _written_fetch_streams: Optional["OrderedDict[int, int]"] = None
+    WRITTEN_FETCH_STREAMS_KEPT = 64
+
     def _forget_served_fetch(self, stream_id: int) -> Optional[int]:
         """Unregister a served fetch stream; its request id, or None."""
         for rid, sid in self._served_fetch_streams.items():
@@ -4123,6 +4141,29 @@ class _MOQTSessionMixin:
                 del self._served_fetch_streams[rid]
                 return rid
         return None
+
+    def _note_written_fetch(self, request_id: int, stream_id: int) -> None:
+        written = self._written_fetch_streams
+        if written is None:
+            written = self._written_fetch_streams = OrderedDict()
+        written[request_id] = stream_id
+        while len(written) > self.WRITTEN_FETCH_STREAMS_KEPT:
+            written.popitem(last=False)
+
+    def _reset_served_fetch(self, request_id: int, why: str) -> None:
+        """A FETCH we serve is cancelled: reset its data stream, still
+        being written or written but not yet delivered, so nothing more
+        of it is sent. Its producer stops at its next object."""
+        sid = (self._served_fetch_streams or {}).pop(request_id, None)
+        if sid is None:
+            sid = (self._written_fetch_streams or {}).pop(request_id, None)
+            released = getattr(getattr(self, '_quic', None),
+                               'stream_released', None)
+            if sid is None or (released is not None and released(sid)):
+                return
+        self.stream_reset(sid, StreamResetCode.CANCELLED)
+        fetch_log.debug(f"MOQT stream({sid}): reset on {why} for "
+                        f"request_id={request_id}")
 
     # Request streams a FETCH opened, either direction.
     _fetch_request_streams: Optional[Set[int]] = None
@@ -4549,75 +4590,85 @@ class _MOQTSessionMixin:
         return sched
 
     # Subscriber priorities of this session's requests (§5.1.1): holder ->
-    # (priority, on_change). Their distinct values rank the data bands.
+    # ((fetch, priority), on_change). Their distinct keys rank the data
+    # bands, every FETCH after every subscription.
     _prio_holders: Optional[dict] = None
     _prio_ranks: Optional[dict] = None
-    # (subscriber priority, discipline) -> band_table() result.
+    # ((fetch, subscriber priority), discipline) -> band_table() result.
     _band_tables: Optional[dict] = None
 
     def data_stream_band(self, publisher_priority: int,
-                         subscriber_priority: int = 128) -> int:
+                         subscriber_priority: int = 128, *,
+                         fetch: bool = False) -> int:
         """Transport band for a data stream of this publisher priority under
-        a request of this subscriber priority."""
+        a request of this subscriber priority, a FETCH with `fetch`."""
         if not 0 <= publisher_priority <= 255:
             raise ValueError(
                 f"MoQT priority must be 0-255, got {publisher_priority}")
-        return self.band_table(subscriber_priority)[publisher_priority]
+        return self.band_table(subscriber_priority,
+                               fetch=fetch)[publisher_priority]
 
     def band_table(self, subscriber_priority: int = 128,
-                   discipline: Optional[str] = None) -> bytes:
+                   discipline: Optional[str] = None, *,
+                   fetch: bool = False) -> bytes:
         """Bands by publisher priority for a request of this subscriber
         priority: the session's distinct subscriber priorities each take a
-        slice of the data bands (§5.1.2); one keeps to_stream_priority's."""
+        slice of the data bands (§5.1.2), FETCHes (`fetch`) the slices
+        after every subscription's, so their streams are never more urgent
+        than the session's live ones; one rank keeps to_stream_priority's."""
         disc = discipline or self.stream_scheduling
-        key = (subscriber_priority, disc)
+        key = (bool(fetch), subscriber_priority)
         tables = self._band_tables
         if tables is not None:
-            table = tables.get(key)
+            table = tables.get((key, disc))
             if table is not None:
                 return table
         ranks = self._prio_ranks or {}
-        rank = ranks.get(subscriber_priority)
+        rank = ranks.get(key)
         if rank is None:
             # A priority no request holds yet: ranked as if held, not kept.
-            values = sorted({*ranks, subscriber_priority})
-            return stream_band_table(values.index(subscriber_priority),
-                                     len(values), discipline=disc)
+            values = sorted({*ranks, key})
+            return stream_band_table(values.index(key), len(values),
+                                     discipline=disc)
         table = stream_band_table(rank, len(ranks), discipline=disc)
         if tables is None:
             tables = self._band_tables = {}
-        tables[key] = table
+        tables[(key, disc)] = table
         return table
 
     def hold_subscriber_priority(self, holder, priority: Optional[int],
-                                 on_change: Optional[Callable] = None) -> None:
-        """Record the subscriber priority `holder` (a subscription or FETCH
-        served on this session) sends under; None releases it. When the
-        bands move, on_change() runs for each holder they move for."""
+                                 on_change: Optional[Callable] = None, *,
+                                 fetch: bool = False) -> None:
+        """Record the subscriber priority `holder` (a subscription, or a
+        FETCH with `fetch`, served on this session) sends under; None
+        releases it. When the bands move, on_change() runs for each holder
+        they move for."""
         holders = self._prio_holders
         if holders is None:
             holders = self._prio_holders = {}
         old = holders.get(holder)
-        if priority is None:
+        key = None if priority is None else (bool(fetch), priority)
+        if key is None:
             if old is None:
                 return
             del holders[holder]
         else:
-            if old is not None and old[0] == priority:
-                holders[holder] = (priority, on_change)
+            if old is not None and old[0] == key:
+                holders[holder] = (key, on_change)
                 return
-            holders[holder] = (priority, on_change)
-        values = sorted({p for p, _ in holders.values()})
-        ranks = {p: i for i, p in enumerate(values)}
+            holders[holder] = (key, on_change)
+        values = sorted({k for k, _ in holders.values()})
+        ranks = {k: i for i, k in enumerate(values)}
         prev = self._prio_ranks or {}
         self._prio_ranks = ranks
+        if ranks != prev:
+            self._band_tables = None
         if len(ranks) <= 1 and len(prev) <= 1:
             # One rank or none: every table is to_stream_priority's.
             return
         if ranks != prev:
-            self._band_tables = None
-            moved = [cb for _p, cb in holders.values() if cb is not None]
-        elif priority is not None and on_change is not None:
+            moved = [cb for _k, cb in holders.values() if cb is not None]
+        elif key is not None and on_change is not None:
             moved = [on_change]
         else:
             return
@@ -6172,6 +6223,8 @@ class _MOQTSessionMixin:
                         publisher_priority=(prior.publisher_priority
                                             if prior else -1))
         except asyncio.CancelledError:
+            if self._served_fetch_streams.get(request_id) == stream_id:
+                del self._served_fetch_streams[request_id]
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
@@ -7234,12 +7287,6 @@ class _MOQTSessionMixin:
         """d16 FETCH_CANCEL for a fetch we serve: reset its stream
         and tell the request's owner."""
         control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-        stream_id = (self._served_fetch_streams or {}).pop(msg.request_id,
-                                                           None)
-        if stream_id is not None:
-            self.stream_reset(stream_id, StreamResetCode.CANCELLED)
-            fetch_log.debug(f"MOQT stream({stream_id}): reset on FETCH_CANCEL "
-                            f"for request_id={msg.request_id}")
         self._notify_request_cancelled(msg.request_id, "FETCH_CANCEL")
 
     async def _handle_fetch_ok(self, msg: FetchOk) -> None:

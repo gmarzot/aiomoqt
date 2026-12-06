@@ -14,6 +14,7 @@ from aiomoqt.media.msfts import (
     MsftsTrackPublisher, MsftsTrackSubscriber, PacketOrder, TS_PACKET,
     TsPackager,
 )
+from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages.data import ObjectHeader, SubgroupHeader
 from aiomoqt.types import (
     SUBGROUP_ID_EXPLICIT, SUBGROUP_ID_FIRST_OBJ, ObjectStatus,
@@ -233,7 +234,7 @@ async def test_the_lane_skips_only_the_timed_out_slice(monkeypatch):
 def _push_all(order, items, now=0.0):
     out = []
     for g, o, start in items:
-        out += order.push(g, o, (g, o), now, start)
+        out += order.push(g, o, (g, o), now, start=start)
     return [(g, o) for g, o, _ in out]
 
 
@@ -275,6 +276,33 @@ def test_order_end_of_group_waits_for_a_missing_slice():
     assert _push_all(q, [(1, 0, False)]) == []
     assert _push_all(q, [(0, 1, False), (0, 2, False), (0, 3, False)]) == [
         (0, 1), (0, 2), (0, 3), (0, 4), (1, 0)]
+
+
+
+def test_order_lost_slices_in_a_row_cost_one_deadline():
+    """Slices lost with their headers (no cut()): with a budget each gap
+    is skipped once an object behind it is due, not a whole wait after
+    the previous skip."""
+    q = MediaOrder(budget_s=0.4)
+    lost = {100, 101, 102, 150, 151, 152, 200, 201, 202}
+    out_at = {}
+
+    def tick(t):
+        while q.deadline is not None and q.deadline <= t:
+            d = q.deadline
+            for _, o, _ in q.timeout(d):
+                out_at[o] = d
+
+    for o in range(2000):
+        t = o * 0.0005
+        tick(t)
+        if o not in lost:
+            for _, x, _ in q.push(0, o, o, t, start=o > 0):
+                out_at[x] = t
+    tick(10.0)
+    assert len(out_at) == 2000 - len(lost)
+    assert max(out_at[o] - o * 0.0005 for o in out_at) <= 0.4 + 1e-9
+    assert q.skipped == 3 and q.late == 0
 
 
 class _Obj:
@@ -338,7 +366,7 @@ async def test_a_reset_slice_is_fetched_up_to_the_next():
     for o in (4, 5):
         m = _Obj(0, o)
         m.subgroup_id = 3
-        sub._on_fetch_object(m, TS_PACKET, 0, 1)
+        sub._on_fetch_object(sub.session, m, TS_PACKET, 0, 1)
     assert got == [(0, o) for o in range(7)]
     for t in asyncio.all_tasks() - {asyncio.current_task()}:
         t.cancel()

@@ -447,8 +447,8 @@ def _read_chunk_boxes(chunk: bytes, ctx: TrackContext):
             flags.append(first if i == 0 and first is not None else dflags)
         if tr & 0x800:
             cto = struct.unpack_from('>i' if version else '>I', chunk, pos)[0]
-            if cto > _I32_MAX:
-                return None                   # receivers take 32-bit signed
+            if cto > _I32_MAX and ctx.version != LOCMAF_VERSION_03:
+                return None                   # 0.4 offsets are 32-bit signed
             ctos.append(cto)
             pos += 4
         else:
@@ -979,7 +979,7 @@ def _expand(fields: Dict[int, Any], gen: List[GenBox], mdat: bytes,
         if len(ctos) != n:
             raise LocmafMalformed(
                 f"{len(ctos)} composition offsets for {n} samples")
-        if any(c < _I32_MIN or c > _I32_MAX for c in ctos):
+        if not _ctos_in_range(ctos, ctx):
             raise LocmafMalformed("composition offset outside 32-bit range")
 
     eff = EffectiveValues(bmdt, sdi, durations, sizes, flags, ctos,
@@ -1028,7 +1028,16 @@ def _expand(fields: Dict[int, Any], gen: List[GenBox], mdat: bytes,
     return eff
 
 
-def _check_effective(eff: EffectiveValues) -> None:
+def _ctos_in_range(ctos, ctx: TrackContext) -> bool:
+    """Offsets a trun can carry: 32-bit signed; under 0.3 also 32-bit
+    unsigned when none is negative (a version 0 trun)."""
+    if all(_I32_MIN <= c <= _I32_MAX for c in ctos):
+        return True
+    return (ctx.version == LOCMAF_VERSION_03
+            and all(0 <= c <= _U32 for c in ctos))
+
+
+def _check_effective(eff: EffectiveValues, ctx: TrackContext) -> None:
     n = eff.sample_count
     if not len(eff.sizes) == len(eff.flags) == len(eff.ctos) == n:
         raise LocmafMalformed("per-sample vectors disagree on the sample count")
@@ -1037,7 +1046,7 @@ def _check_effective(eff: EffectiveValues) -> None:
     if any(v < 0 or v > _U32 for vec in (eff.durations, eff.sizes, eff.flags)
            for v in vec) or not 0 <= eff.sample_description_index <= _U32:
         raise LocmafMalformed("per-sample value outside 32 bits")
-    if any(c < _I32_MIN or c > _I32_MAX for c in eff.ctos):
+    if not _ctos_in_range(eff.ctos, ctx):
         raise LocmafMalformed("composition offset outside 32-bit range")
     if len(eff.ivs) != eff.iv_size * n:
         raise LocmafMalformed("IV bytes do not match the per-sample IV size")
@@ -1056,7 +1065,7 @@ def build_chunk(eff: EffectiveValues, ctx: TrackContext) -> bytes:
     """The canonical CMAF chunk: each genBox wrapped, then moof{mfhd,
     traf{tfhd, tfdt, trun[, saiz, saio, senc]}} and mdat. Every presence
     decision follows the effective values and the trex defaults alone."""
-    _check_effective(eff)
+    _check_effective(eff, ctx)
     n = eff.sample_count
     pack = struct.pack
     def_dur = def_size = def_flags = None
@@ -1312,6 +1321,11 @@ class LocmafTrackSubscriber(LocTrackSubscriber):
         self.decoder = LocmafDecoder(init, version)
         super().__init__(session, namespace, trackname, **kwargs)
         self.objects_rejected = 0
+
+    def media_s(self, msg) -> Optional[float]:
+        """No LOCMAF media time yet: its objects are due their arrival
+        plus the budget. The seam for a decode-time hook."""
+        return None
 
     def _unpackage(self, msg, group_id: int) -> Optional[bytes]:
         try:

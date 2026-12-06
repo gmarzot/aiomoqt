@@ -860,15 +860,14 @@ def test_order_starts_mid_group_and_drains_in_order():
     assert o.held == 0 and o.deadline is None
 
 
-def test_order_waits_for_a_repaired_group():
+def test_order_waits_for_a_repaired_group_within_its_hold():
     o = PacketOrder(hold_s=0.5)
     o.push(0, 0, 'a', 0)
     o.push(0, 1, 'b', 0)
     o.wait([0])                             # its stream was reset
-    o.hold_until = 2.0
-    assert o.push(1, 0, 'c', 0.1) == [] and o.deadline == 2.0
-    assert o.timeout(1.0) == []
-    assert o.push(0, 2, 'r', 0.2) == [(0, 2, 'r')]
+    assert o.push(1, 0, 'c', 0.1) == [] and o.deadline == 0.6
+    assert o.push(0, 2, 'r', 0.2, fetched=True) == [(0, 2, 'r')]
+    assert o.deadline == 0.6
     assert o.end_group(0, 0.3) == [(1, 0, 'c')]
 
 
@@ -897,14 +896,39 @@ def test_order_stops_at_a_repair_sent_after_its_group_ended():
     assert o.end_group(2, 0.5) == [(3, 0, 'd')] and o.late == 0
 
 
-def test_order_skips_a_repair_that_never_ends():
+def test_order_skips_a_repair_at_its_own_hold():
     o = PacketOrder(hold_s=0.5)
     o.push(0, 0, 'a', 0)
     o.wait([0])
-    o.hold_until = 1.0
     o.push(1, 0, 'c', 0.1)
-    assert o.timeout(0.9) == []
-    assert o.timeout(1.0) == [(1, 0, 'c')] and o.skipped == 1
+    assert o.timeout(0.5) == []
+    assert o.timeout(0.6) == [(1, 0, 'c')] and o.skipped == 1
+    assert o.push(0, 1, 'r', 0.7, fetched=True) == []
+    assert (o.late, o.late_fetched) == (0, 1)
+
+
+def test_repaired_objects_do_not_extend_the_hold():
+    o = PacketOrder(hold_s=0.5)
+    o.push(0, 0, 'a', 0)
+    assert o.push(0, 5, 'f', 0.1) == [] and o.deadline == 0.6
+    assert o.push(0, 1, 'r1', 0.3, fetched=True) == [(0, 1, 'r1')]
+    assert o.push(0, 2, 'r2', 0.4, fetched=True) == [(0, 2, 'r2')]
+    assert o.deadline == 0.6                # repairs are not progress
+    assert o.left(0, 3, 0.4) == pytest.approx(0.2)
+    assert o.timeout(0.6) == [(0, 5, 'f')] and o.skipped == 1
+    assert o.passed(0, 4) and o.left(0, 3, 0.7) == 0.0
+    assert o.push(0, 3, 'r3', 0.7, fetched=True) == []
+    assert o.late_fetched == 1
+    # A repaired object that releases held live ones is progress for them.
+    assert o.end_group(0, 0.75) == []
+    assert o.push(1, 0, 'g', 0.8) == [(1, 0, 'g')]
+    o.push(1, 2, 'i', 0.8)
+    o.push(1, 4, 'k', 0.8)
+    assert o.deadline == pytest.approx(1.3)
+    assert o.push(1, 1, 'h', 0.9, fetched=True) == [(1, 1, 'h'), (1, 2, 'i')]
+    assert o.deadline == pytest.approx(1.4)
+    assert o.drain() == [(1, 4, 'k')]
+    assert o.deadline is None and o.left(2, 0, 2.0) == 0.5
 
 
 # -- two tracks on one session, through the relay -------------------------
@@ -1420,26 +1444,3 @@ def test_track_names_follow_the_pat():
                      ('mux', 'feed-mux'),
                      ('program-1', 'feed-program-1')]
 
-
-@pytest.mark.parametrize("delivery_timeout, hold", [
-    (0, msfts.HOLD_S), (200, 0.2), (5000, msfts.HOLD_S)])
-async def test_delivery_timeout_bounds_the_reorder_hold(
-        monkeypatch, delivery_timeout, hold):
-    from aiomoqt.media import broadcast
-    seen = {}
-
-    class Stop(Exception):
-        pass
-
-    def fake(*args, **kwargs):
-        seen.update(kwargs)
-        raise Stop
-
-    monkeypatch.setattr(broadcast, "MsftsTrackSubscriber", fake)
-    sub = MediaSubscriber(None, "ns", delivery_timeout=delivery_timeout)
-    entry = CatalogTrack.from_dict(
-        {**_TRACK, "mpeg2tsMode": "unmodified-program",
-         "mpeg2tsProgramNumber": 1, "mpeg2tsRandomAccess": True})
-    with pytest.raises(Stop):
-        await sub.subscribe_track(entry)
-    assert seen["hold_s"] == hold

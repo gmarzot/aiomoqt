@@ -81,7 +81,9 @@ class LocFrame:
     `group_id` numbers the group a key frame opens (None: next).
     `capture_us` is its wall-clock capture time for `frindell` timing.
     `end_of_group` makes it its group's last frame; `subgroup_start`
-    opens a new subgroup with it, its ID the frame's Object ID."""
+    opens a new subgroup with it, its ID the frame's Object ID. A
+    subscriber that records them sets `rx_ns`, the object's network
+    arrival (wall-clock ns), and `src`, "live" or "fetch"."""
     payload: bytes
     key_frame: bool = False
     timestamp: Optional[int] = None
@@ -90,6 +92,8 @@ class LocFrame:
     capture_us: Optional[int] = None
     end_of_group: bool = False
     subgroup_start: bool = False
+    rx_ns: Optional[int] = None
+    src: Optional[str] = None
 
 
 class LocTrackPublisher(PublishedTrack):
@@ -404,6 +408,8 @@ class LocTrackSubscriber(SubscribedTrack):
         self.on_arrival = on_arrival
         self.config: Optional[bytes] = None
         self.timescale: Optional[int] = None
+        # The catalog's timescale, for objects that carry no TIMESCALE.
+        self.catalog_timescale: Optional[int] = None
         self.codec_string: Optional[str] = None
         self.frames_received = 0
         self.objects_rejected = 0
@@ -425,6 +431,21 @@ class LocTrackSubscriber(SubscribedTrack):
         """Frame payload of a received object; None rejects it (no
         on_frame)."""
         return bytes(msg.payload)
+
+    def media_s(self, msg) -> Optional[float]:
+        """A received object's media time in seconds, for its receiver
+        deadline: its TIMESTAMP in the units of its TIMESCALE, the
+        track's or the catalog's, else wall-clock µs (loc-04). None
+        without one."""
+        exts = getattr(msg, 'extensions', None)
+        if not exts:
+            return None
+        ts = next((exts[p] for p in _TIMESTAMP_IDS if p in exts), None)
+        if not isinstance(ts, int):
+            return None
+        scale = (exts.get(LOC_PROP_TIMESCALE) or self.timescale
+                 or self.catalog_timescale or 1_000_000)
+        return ts / scale
 
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
         gid = getattr(msg, 'group_id', None)

@@ -240,8 +240,12 @@ async def test_expired_repair_is_cancelled_and_live_flows(draft, use_quic):
             sent.append(msg.request_id)
             return msg
         peer.fetch = tracked
+        loop = asyncio.get_running_loop()
         for n in names:
-            subs[n]._repair(0, 0, 0)
+            # Group 0 is passed, so _repair() would skip it: send directly.
+            s = subs[n]
+            s._send_repair((0, 0, 0, 0), range(0, 1),
+                           loop.time() + s.repair_s, s.session, [])
         async with asyncio.timeout(5.0):
             while any(s.repairs_expired < 1 for s in subs.values()):
                 await asyncio.sleep(0.01)
