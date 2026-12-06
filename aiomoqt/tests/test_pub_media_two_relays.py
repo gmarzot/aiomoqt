@@ -142,7 +142,8 @@ async def test_one_relay_killed_and_restarted_mid_run(monkeypatch, capsys,
             pub.cancel()
         for r in relays:
             stop(r)
-        sender.join()
+        if sender.ident is not None:
+            sender.join()
 
     # Relay A: every group, through the outage.
     ga = sorted(wa.groups(_TRACK))
