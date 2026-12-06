@@ -596,10 +596,11 @@ async def test_a_relay_lane_has_a_byte_bound_only_without_a_deadline(
     lane.stop()
 
 
-async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
+async def test_lanes_over_the_budget_take_their_share_until_clear(
         monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_cap", relay.LANE_BYTES)
     monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
     track = relay._RelayedTrack(((b"ns",), b"t"))
     lane = _lane(track)
@@ -611,19 +612,99 @@ async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
 
     lane.bytes = 1001
     relay._budget_lanes()
-    assert relay._lanes_over_budget and lane.bound == relay.LANE_BYTES
+    # A 1000-byte budget over one lane: the floor.
+    assert relay._lanes_over_budget and lane.bound == LANE_MIN_BYTES
     lane.deadline = 2.0
-    assert lane.bound == relay.LANE_BYTES
+    assert lane.bound == LANE_MIN_BYTES
 
     lane.bytes = 900                   # over 7/8 of the budget
     relay._budget_lanes()
-    assert lane.bound == relay.LANE_BYTES
+    assert lane.bound == LANE_MIN_BYTES
 
     lane.bytes = 875
     relay._budget_lanes()
     assert not relay._lanes_over_budget and lane.bound == 0
     assert relay._lane_bytes == 875
     lane.stop()
+
+
+@pytest.fixture
+def budget(monkeypatch):
+    """Lanes isolated from the relay's, under a 1 MiB budget."""
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_cap", relay.LANE_BYTES)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1 << 20)
+    monkeypatch.setattr(relay, "_lag_limit", 0)
+
+
+async def test_lanes_over_the_budget_shrink_to_its_share_and_slow_ones_shed(
+        budget):
+    track = relay._RelayedTrack(((b"ns",), b"t"))
+    fast = [_Fake() for _ in range(6)]
+    slow = [_Fake(blocked=True) for _ in range(2)]
+    ds = [track.add_downstream(s, n, n) for n, s in enumerate(fast + slow)]
+    share = (1 << 20) // 8
+    try:
+        # 1.25 MiB queued on the slow lanes: over the budget.
+        for gid in range(4):
+            for oid in range(8):
+                track.on_object(_obj(gid, oid, 40_000), 0, 0, gid, 0)
+                await _settle(2)
+            track.on_stream_end(gid, 0)
+        await _settle()
+        lanes = [d.lane for d in ds]
+        # No deadline: under the budget each is held to LANE_BYTES.
+        assert all(lane.bound == relay.LANE_BYTES for lane in lanes)
+        assert all(lane.sheds == 0 for lane in lanes)
+        relay._budget_lanes()
+        assert relay._lanes_over_budget
+        assert all(lane.bound == share for lane in lanes), \
+            [lane.bound for lane in lanes]
+        for oid in range(4):
+            track.on_object(_obj(4, oid, 40_000), 0, 0, 4, 0)
+            await _settle(2)
+        await _settle()
+        for lane in lanes[6:]:
+            assert lane.sheds >= 1 and lane.bytes <= share + 40_000, (
+                lane.sheds, lane.bytes)
+        assert all(lane.sheds == 0 for lane in lanes[:6])
+        assert all(len(f.kinds("data")) == 36 for f in fast)
+        for s in slow:
+            s.gate.set()
+        await _settle()
+        assert all(lane.bytes == 0 for lane in lanes)
+        relay._budget_lanes()
+        assert not relay._lanes_over_budget
+        assert all(lane.bound == relay.LANE_BYTES for lane in lanes)
+        # The slow ones' open streams were reset, not FINed.
+        for s in slow:
+            (first,) = [e[1] for e in s.kinds("open")[:1]]
+            assert ("reset", first, int(StreamResetCode.CANCELLED)) in s.log
+    finally:
+        track.close()
+
+
+async def test_the_share_has_a_floor_and_follows_the_lane_count(budget):
+    track = relay._RelayedTrack(((b"ns",), b"t"))
+    lanes = [_lane(track, n) for n in range(4)]
+    timed = lanes[0]
+    timed.deadline = 5.0
+    assert timed.bound == 0 and lanes[1].bound == relay.LANE_BYTES
+    lanes[1].bytes = (1 << 20) + 1
+    relay._budget_lanes()
+    assert all(lane.bound == (1 << 20) // 4 for lane in lanes)
+    # More lanes: the next budget pass shrinks every share, to the floor.
+    lanes += [_lane(track, n) for n in range(4, 32)]
+    assert lanes[-1].bound == (1 << 20) // 4
+    relay._budget_lanes()
+    assert all(lane.bound == LANE_MIN_BYTES for lane in lanes)
+    lanes[1].bytes = 0
+    relay._budget_lanes()
+    # Back under 7/8: a deadline lane has no byte bound again.
+    assert timed.bound == 0 and lanes[1].bound == relay.LANE_BYTES
+    for lane in lanes:
+        lane.stop()
 
 
 async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
@@ -702,6 +783,71 @@ async def test_a_viewer_past_the_lag_limit_sheds_every_track(
     for k, (clean, _code) in slow.ends.items():
         if clean:
             assert slow.objects[k] == set(range(_GROUP)), (k, slow.objects[k])
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_lanes_over_the_budget_shed_only_the_slow_viewer_on_two_tracks(
+        use_quic, relay_tables, monkeypatch):
+    # No deadline; four lanes over a 512 KiB budget: 128 KiB each.
+    budget = 512 * 1024
+    monkeypatch.setattr(relay, "_lag_limit", 0)
+    monkeypatch.setattr(relay, "LANE_BYTES", _BOUND)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", budget)
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_cap", _BOUND)
+    port = _BASE_PORT + 24 + 2 * (not use_quic)
+    fast, slow, fast_audio, slow_audio = _Sub(), _Sub(), _Sub(), _Sub()
+    async with _relay(port, use_quic, 22) as connect:
+        pub = await connect()
+        PublishedTrack(pub, namespace=_NS, trackname="video", object_size=_OBJ,
+                       group_size=_GROUP, rate=_RATE).attach()
+        PublishedTrack(pub, namespace=_NS, trackname="audio", object_size=200,
+                       group_size=50, rate=50).attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+
+        s_fast, s_slow = await connect(), await connect()
+        await fast.subscribe(s_fast, "video")
+        await fast_audio.subscribe(s_fast, "audio")
+        video = relay._tracks[(relay._ns_tuple(_NS), b"video")]
+        audio = relay._tracks[(relay._ns_tuple(_NS), b"audio")]
+        before = set(map(id, (d.session for d in video.downstream)))
+        await slow.subscribe(s_slow, "video")
+        (d_slow,) = [d for d in video.downstream
+                     if id(d.session) not in before]
+        _slow_down(d_slow.session)
+        await slow_audio.subscribe(s_slow, "audio")
+
+        over: set = set()
+
+        async def tick():
+            # The budget pass, and the caps it set while over.
+            while True:
+                await asyncio.sleep(0.2)
+                relay._check_lanes()
+                if relay._lanes_over_budget:
+                    over.update(d.lane.bound for t in (video, audio)
+                                for d in t.downstream)
+        ticker = asyncio.create_task(tick())
+        try:
+            assert await _until(lambda: over and d_slow.lane.sheds >= 1,
+                                timeout=5.0), (over, d_slow.lane.sheds)
+            await asyncio.sleep(1.0)
+        finally:
+            ticker.cancel()
+        lanes = [d.lane for t in (video, audio) for d in t.downstream]
+        fast_sheds = [d.lane.sheds for t in (video, audio)
+                      for d in t.downstream if d.session is not d_slow.session]
+        sent = video._objects_in
+
+    assert len(lanes) == 4 and over == {budget // 4}, over
+    assert fast_sheds == [0, 0], fast_sheds
+    assert fast.count >= sent - _RATE, (fast.count, sent)
+    assert fast_audio.count and slow.count and slow_audio.count
+    resets = {k: code for k, (clean, code) in slow.ends.items() if not clean}
+    assert resets and set(resets.values()) == {StreamResetCode.CANCELLED}, (
+        slow.ends)
 
 
 @requires_certs

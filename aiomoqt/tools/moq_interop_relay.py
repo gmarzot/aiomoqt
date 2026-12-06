@@ -12,9 +12,9 @@ Limits:
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
     subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet or while the lanes
-    together hold more than --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
+    rate, or LANE_BYTES with no rate or deadline yet, or its share of
+    --cache-bytes while the lanes together hold more, counting its queued
+    live objects and what its streams still hold in the transport: a
     subscriber that falls further behind loses whole groups, their
     streams reset.
   * Per session, at most --max-namespaces-per-session namespace requests
@@ -53,7 +53,8 @@ Limits:
     or still in the transport, is past that deadline sheds whole groups,
     also reset with DELIVERY_TIMEOUT; a catalog track keeps its newest.
     Once the lanes together pass --cache-bytes, each is also held to
-    LANE_BYTES, shedding with CANCELLED. Past the track's
+    its share of it (LANE_MIN_BYTES to LANE_BYTES), shedding with
+    CANCELLED, until they are back under 7/8 of it. Past the track's
     MAX_CACHE_DURATION an object is neither sent nor served from the
     cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -174,8 +175,8 @@ from aiomoqt.types import (
     SubscribeDoneCode,
     parse_draft_spec, to_stream_priority,
 )
-from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
-                              SubgroupTimer, properties_charge,
+from aiomoqt.delivery import (LANE_BYTES, LANE_MIN_BYTES, LANE_STALL_S,
+                              SendLane, SubgroupTimer, properties_charge,
                               retained_object_bytes, END_DUE)
 from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
                                         ObjectMerge)
@@ -720,19 +721,25 @@ def _held_by_lanes() -> int:
 
 
 def _budget_lanes() -> None:
-    """Hold every lane to LANE_BYTES once the lanes are over --cache-bytes,
-    until they are back under 7/8 of it."""
-    global _lane_bytes, _lanes_over_budget
+    """Once the lanes are over --cache-bytes, hold each to its share of it
+    (LANE_MIN_BYTES to LANE_BYTES), until they are back under 7/8 of it."""
+    global _lane_bytes, _lanes_over_budget, _lane_cap
     _lane_bytes = _held_by_lanes()
     limit = CACHE_BUDGET_BYTES * 7 // 8 if _lanes_over_budget \
         else CACHE_BUDGET_BYTES
     over = _lane_bytes > limit
-    if over == _lanes_over_budget:
+    cap = min(LANE_BYTES, max(LANE_MIN_BYTES,
+                              CACHE_BUDGET_BYTES // max(1, len(_lanes))))
+    if over == _lanes_over_budget and (not over or cap == _lane_cap):
         return
-    _lanes_over_budget = over
-    if over:
+    was = _lanes_over_budget
+    _lanes_over_budget, _lane_cap = over, cap
+    if over and not was:
         logger.warning(f"relay: send lanes hold {_lane_bytes} bytes, over "
-                       f"--cache-bytes: each is back to {LANE_BYTES} bytes")
+                       f"--cache-bytes: each is held to {cap} bytes")
+    elif over:
+        logger.debug(f"relay: {len(_lanes)} send lanes over --cache-bytes: "
+                     f"each is held to {cap} bytes")
     else:
         logger.info(f"relay: send lanes hold {_lane_bytes} bytes: back to "
                     f"their deadlines")
@@ -1673,9 +1680,11 @@ _lane_due: list = []
 _lane_seq = itertools.count()
 # (time, future) the lane timer sleeps to, None while it runs.
 _lane_wake = None
-# What the lanes hold, and whether that has put them all back on LANE_BYTES.
+# What the lanes hold, whether that is over the budget, and each lane's cap
+# while it is.
 _lane_bytes = 0
 _lanes_over_budget = False
+_lane_cap = LANE_BYTES
 
 
 def _tightest(*limits):
@@ -1958,9 +1967,9 @@ class _RelayLane(SendLane):
     not been sent is more than `deadline` old, counting what the
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
-    offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. A failed write drops the
-    subscriber."""
+    offered confirms. By bytes, past LANE_BYTES without a deadline, or
+    past its share of the budget while the lanes are over it. A failed
+    write drops the subscriber."""
 
     log = logger
     prefix = "relay: "
@@ -1987,11 +1996,12 @@ class _RelayLane(SendLane):
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
         track._lanes.add(self)
+        self._set_bound()
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
-        self.bound = (LANE_BYTES if _lanes_over_budget
-                      or self._deadline is None else 0)
+        self.bound = (_lane_cap if _lanes_over_budget
+                      else LANE_BYTES if self._deadline is None else 0)
         # A fanout member has no byte bound.
         track = getattr(self, "track", None)
         if (_fanout and self.bound and track is not None
