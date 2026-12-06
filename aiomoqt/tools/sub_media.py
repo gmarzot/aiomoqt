@@ -124,7 +124,7 @@ from aiomoqt.media.catalog import (
     PACKAGING_MEDIA_TIMELINE, PACKAGING_MPEG2TS,
 )
 from aiomoqt.media.cmaf import init_timescale
-from aiomoqt.media import msfts, tsplayout
+from aiomoqt.media import analytics, msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
@@ -132,6 +132,7 @@ from aiomoqt.types import MOQTMessageType, MOQTRequestError, SessionCloseCode
 from aiomoqt.media.sources import (
     IvfWriter, adts_frame, as_annexb, avcc_param_sets,
 )
+from aiomoqt.cat import DEFAULT_TOKEN_TYPE
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.certs import ensure_self_signed, find_cert, find_key
 from aiomoqt.utils.media_stats import (
@@ -296,6 +297,7 @@ def parse_args():
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
     _cli.add_session_metrics(parser)
+    _cli.add_analytics_reporting(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
                                              'else cancel')
@@ -1413,6 +1415,128 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
         handle.close()
 
 
+class _SubMetrics:
+    """The subscriber metric sets of the media session: session,
+    transport, per track received inbound-track and inbound-media, and
+    playback for an mpeg2ts track played out on its PCR."""
+
+    def __init__(self, session, setup_s: Optional[float],
+                 sub: MediaSubscriber, inbound: analytics.InboundCounters,
+                 lane: _TsLane):
+        self.session, self.setup_s = session, setup_s
+        self.sub, self.inbound, self.lane = sub, inbound, lane
+        self._rates: Dict[str, analytics.Rate] = {}
+
+    def __call__(self, now_ms: int) -> list:
+        s, catalog = self.session, self.sub.catalog
+        sets = [analytics.session_set(s, now_ms, self.setup_s),
+                analytics.transport_set(s, now_ms)]
+        lane, p = self.lane, self.lane.player
+        for name in self.inbound.names():
+            snap = self.inbound.snapshot(name) or {}
+            entry = catalog.find(name) if catalog is not None else None
+            track = self.sub.tracks.get(name)
+            order = getattr(track, 'order', None)
+            if order is not None:
+                snap.update(objectsLost=order.skipped,
+                            objectsLate=order.late)
+                if getattr(track, 'repair_s', 0):
+                    snap.update(repairRequests=track.repairs,
+                                objectsRepaired=track.repaired,
+                                objectsRepairedLate=order.late_fetched)
+            ns = entry.namespace if entry is not None else None
+            sets.append(analytics.metric_set(
+                'inbound-track', f'IT:{name}', now_ms,
+                namespace=ns.split('/') if ns else None, trackName=name,
+                sessionId='S1', **snap))
+            if entry is None:
+                continue
+            rate = self._rates.setdefault(name, analytics.Rate())
+            video = (entry.role == 'video'
+                     and entry.packaging != PACKAGING_MPEG2TS)
+            # The MPEG-TS playout model's PCR jitter.
+            jitter = (p._jitter / 1e9 if p is not None and name == lane.name
+                      else None)
+            sets.append(analytics.metric_set(
+                'inbound-media', f'IM:{name}', now_ms, trackId=f'IT:{name}',
+                kind=entry.role, codec=entry.codec,
+                bitrate=rate.take(snap.get('bytesReceived', 0), now_ms),
+                framesReceived=snap.get('objectsReceived') if video else None,
+                jitter=jitter, width=entry.width if video else None,
+                height=entry.height if video else None))
+        m = p.model if p is not None else None
+        if m is not None and lane.name:
+            sets.append(analytics.metric_set(
+                'playback', 'P1', now_ms, trackIds=[f'IT:{lane.name}'],
+                state='playing' if m.last is not None else 'startup',
+                targetLatency=p.buffer_ms / 1000, stallCount=m.breaks,
+                totalStallTime=m.break_ns / 1e9, rebuffers=m.rebuffers,
+                packetsLate=m.late))
+        return sets
+
+
+async def _start_analytics(args, session, catalog, collect):
+    """--analytics auto: (reporter, collector stack) reporting as the
+    catalog's analytics entry asks, on `session` or, with a
+    connectionURI the policy allows, on a session of its own; None
+    when it asks for nothing or cannot be served."""
+    request = analytics.find_request(catalog.publishTracks, args.namespace)
+    if request is None:
+        return None
+    on, stack = session, None
+    uri = request.connection_uri
+    if uri:
+        if not analytics.collector_allowed(uri, args.url,
+                                           args.analytics_allow or ()):
+            _status(f"  analytics: not reporting to {uri}: not the relay's "
+                    f"host (--analytics-allow)")
+            return None
+        try:
+            auth = analytics.collector_auth(
+                request.auth_info,
+                getattr(args, 'auth_token_type', None) or DEFAULT_TOKEN_TYPE)
+            relay = parse_relay_url(uri)
+        except ValueError as e:
+            _status(f"  analytics: not reporting to {uri}: {e}")
+            return None
+        kw = _cli.transport_kwargs(args)
+        kw.pop('auth', None)
+        client = MOQTClient(
+            relay.host, relay.port, path=relay.path, use_quic=relay.use_quic,
+            verify_tls=not args.insecure, supported_drafts=args.draft,
+            debug=args.debug, auth=auth, **kw)
+        stack = contextlib.AsyncExitStack()
+        try:
+            async with asyncio.timeout(_cli.setup_timeout(args)):
+                on = await stack.enter_async_context(client.connect())
+                await on.client_session_init()
+        except Exception as e:
+            await stack.aclose()
+            _status(f"  analytics: collector {uri} unreachable: "
+                    f"{str(e) or type(e).__name__}")
+            return None
+    r = analytics.AnalyticsReporter(
+        on, request.namespace, 'subscriber', collect, track=request.track,
+        interval_ms=request.interval_ms, metric_sets=request.metric_sets)
+    await r.start()
+    _status(f"  analytics: {r.fqtn} every {request.interval_ms} ms"
+            + (f" to {uri}" if uri else ""))
+    return r, stack
+
+
+async def _stop_analytics(reporting) -> None:
+    """PUBLISH_DONE, delivered while the session is still up."""
+    r, stack = reporting
+    r.end()
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and not all(
+            s.done or s.request_id is None for s in r.subscriptions):
+        await asyncio.sleep(0.02)
+    await r.session.wait_delivered()
+    if stack is not None:
+        await stack.aclose()
+
+
 async def run(args):
     _cli.apply_logging(args)
     # True: the mpeg2ts track only; None: decided by the catalog.
@@ -1426,11 +1550,16 @@ async def run(args):
     frame_log = None
     lane = _TsLane(args)
     sub = None
+    inbound = analytics.InboundCounters()
+    reporting = None
     complete = asyncio.Event()
     last_rx = [0.0]
 
-    def _rx(*_):
+    def _rx(name, msg, _recv_us, group_id, _subgroup_id, frame):
         last_rx[0] = time.monotonic()
+        if frame is not None:
+            inbound.record(name, group_id, msg.object_id,
+                           len(frame.payload))
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -1497,7 +1626,11 @@ async def run(args):
         if pub_feeds is not None:
             return pub_feeds.feeds[_PUBLISHER].session
         return s
+    t0 = time.monotonic()
     async with opened as session:
+        # Dial to MoQT setup; a listener waits for its publisher instead.
+        setup_s = None if listen else time.monotonic() - t0
+
         def _select(entry):
             nonlocal ts_mode
             if not _wanted(args, entry) or sub is None:
@@ -1613,6 +1746,10 @@ async def run(args):
         if args.session_metrics:
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
             metrics.start()
+        if args.analytics == 'auto':
+            reporting = await _start_analytics(
+                args, session, catalog,
+                _SubMetrics(session, setup_s, sub, inbound, lane))
         report = _open_report(
             args.report, csv_header=not ts_mode,
             extra=_SessionMetrics.columns() if metrics is not None else ())
@@ -1680,6 +1817,9 @@ async def run(args):
             for fut in (closed, ending, stop):
                 if not fut.done():
                     fut.cancel()
+            if reporting is not None:
+                with contextlib.suppress(Exception):
+                    await _stop_analytics(reporting)
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()

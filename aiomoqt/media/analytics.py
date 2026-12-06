@@ -1,0 +1,415 @@
+"""Metric Reports (draft-marzot-moq-analytics): the report model, the
+catalog's request for them, and the analytics track that carries them.
+
+A reporter publishes one analytics track per session: one report per
+group, Group ID its `generatedAt` kept strictly increasing, the report as
+object 0 and the end of the group, at publisher priority 255. It is
+PUBLISHed at Forward State 0 and reports only while its peer forwards;
+a resumed track answers with its Largest Location. A refused PUBLISH
+ends it; end() sends PUBLISH_DONE.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ..cat import DEFAULT_TOKEN_TYPE, decode_token_file
+from ..messages import AuthToken
+from ..track import PublishedTrack
+from ..types import MOQTRequestError
+from ..utils.url import parse_relay_url
+from .catalog import PACKAGING_MOQANALYTICS, CatalogTrack
+
+logger = logging.getLogger(__name__)
+
+ROLE = 'metrics'
+JSON_MIME_TYPE = 'application/moq-analytics+json'
+REPORT_VERSION = 'draft-00'
+REPORTER_ID_PLACEHOLDER = '%reporterId%'
+# `{ns}` stands for the broadcast namespace.
+DEFAULT_NAMESPACE = '{ns}/analytics/' + REPORTER_ID_PLACEHOLDER
+DEFAULT_TRACK = 'qoe'
+DEFAULT_INTERVAL_MS = 2000
+MIN_INTERVAL_MS = 500
+PRIORITY = 255
+
+# The metric set types the draft defines.
+METRIC_SETS = ('session', 'requests', 'transport', 'outbound-track',
+               'inbound-track', 'subscription', 'media-source',
+               'inbound-media', 'playback', 'relay')
+# What a subscriber is asked for by default.
+VIEWER_SETS = ('session', 'transport', 'inbound-track', 'inbound-media',
+               'playback')
+
+
+def new_reporter_id() -> str:
+    """16 random hex digits, one per session."""
+    return secrets.token_hex(8)
+
+
+def metric_set(type_: str, id_: str, timestamp: int,
+               **members: Any) -> Dict[str, Any]:
+    """A metric set; a member that is None or a non-finite number was not
+    measured and is left out, never reported as zero."""
+    out: Dict[str, Any] = {'type': type_, 'id': id_, 'timestamp': timestamp}
+    for key, value in members.items():
+        if value is None:
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        out[key] = value
+    return out
+
+
+def namespace_problem(template: str) -> Optional[str]:
+    """Why a namespace template is unusable, or None."""
+    if REPORTER_ID_PLACEHOLDER not in template:
+        return f'must contain {REPORTER_ID_PLACEHOLDER}'
+    if '' in template.split('/'):
+        return 'empty namespace field'
+    return None
+
+
+def fill_namespace(namespace: str, reporter_id: str) -> str:
+    return namespace.replace(REPORTER_ID_PLACEHOLDER, reporter_id)
+
+
+def parse_sets(text: str) -> Tuple[str, ...]:
+    """A comma-separated list of metric set types; ValueError on an
+    unknown one or an empty list."""
+    sets = tuple(s.strip() for s in text.split(',') if s.strip())
+    unknown = [s for s in sets if s not in METRIC_SETS]
+    if not sets or unknown:
+        raise ValueError(f"unknown {', '.join(unknown) or 'list'}; known: "
+                         f"{', '.join(METRIC_SETS)}")
+    return sets
+
+
+def publish_track(namespace: str, track: str = DEFAULT_TRACK,
+                  interval_ms: int = DEFAULT_INTERVAL_MS,
+                  metric_sets=VIEWER_SETS,
+                  collector: Optional[str] = None) -> CatalogTrack:
+    """The catalog publishTracks entry asking each subscriber to report:
+    on `namespace` (`%reporterId%` in place), on its own session, or with
+    `collector` to that URI (msf-02 connectionURI)."""
+    extra: Dict[str, Any] = {'metricSets': list(metric_sets),
+                             'reportInterval': interval_ms}
+    return CatalogTrack(
+        namespace=namespace, name=track, packaging=PACKAGING_MOQANALYTICS,
+        isLive=True, role=ROLE, mimeType=JSON_MIME_TYPE,
+        connectionURI=collector, extra=extra)
+
+
+@dataclass
+class AnalyticsRequest:
+    """Where and how reports are asked for."""
+    namespace: str
+    track: str = DEFAULT_TRACK
+    interval_ms: int = DEFAULT_INTERVAL_MS
+    # None: every set the reporter has.
+    metric_sets: Optional[Tuple[str, ...]] = None
+    connection_uri: Optional[str] = None
+    auth_info: Optional[Dict[str, Any]] = None
+
+
+def find_request(publish_tracks, catalog_namespace: Optional[str] = None
+                 ) -> Optional[AnalyticsRequest]:
+    """The first JSON analytics track a catalog's publishTracks asks for;
+    None when there is none."""
+    for t in publish_tracks or ():
+        if (t.packaging != PACKAGING_MOQANALYTICS or t.role != ROLE
+                or t.mimeType != JSON_MIME_TYPE or not t.name):
+            continue
+        namespace = t.namespace or catalog_namespace
+        if not namespace:
+            continue
+        interval = t.extra.get('reportInterval')
+        if (isinstance(interval, (int, float)) and not isinstance(
+                interval, bool) and math.isfinite(interval)):
+            interval = max(MIN_INTERVAL_MS, round(interval))
+        else:
+            interval = DEFAULT_INTERVAL_MS
+        sets = t.extra.get('metricSets')
+        sets = (tuple(s for s in sets if isinstance(s, str))
+                if isinstance(sets, list) else None)
+        # The draft's spellings of the msf-02 fields.
+        uri = t.connectionURI or t.extra.get('connectionUri')
+        auth = t.authInfo
+        if auth is None and isinstance(t.extra.get('token'), str):
+            auth = {'cat': t.extra['token']}
+        return AnalyticsRequest(namespace, t.name, interval, sets, uri,
+                                auth if isinstance(auth, dict) else None)
+    return None
+
+
+def collector_allowed(uri: str, relay_url: Optional[str],
+                      allow=()) -> bool:
+    """Whether reports may go to `uri`: the host of `relay_url` (msf-02
+    §13.6), a host in `allow`, or any with `*` there."""
+    if '*' in allow:
+        return True
+    try:
+        host = parse_relay_url(uri).host
+        relay = parse_relay_url(relay_url).host if relay_url else None
+    except ValueError:
+        return False
+    return host == relay or host in allow
+
+
+class TokenAuth:
+    """A fixed token presented in SETUP, as MOQTClient's `auth`."""
+
+    def __init__(self, value: bytes, token_type: int = DEFAULT_TOKEN_TYPE):
+        self.value = value
+        self.token_type = int(token_type)
+
+    def mint(self, *_args: Any, **_kwargs: Any) -> AuthToken:
+        return AuthToken(self.value, self.token_type)
+
+
+def collector_auth(auth_info: Optional[Dict[str, Any]],
+                   token_type: int = DEFAULT_TOKEN_TYPE
+                   ) -> Optional[TokenAuth]:
+    """The CAT in `authInfo.cat` (a string, or the first of a list):
+    UTF-8 text, or decoded after a `base64:` or `hex:` prefix, as token
+    files are. None when there is none; ValueError when it does not
+    decode."""
+    cat = (auth_info or {}).get('cat')
+    if isinstance(cat, list):
+        cat = next((c for c in cat if isinstance(c, str)), None)
+    if not isinstance(cat, str):
+        return None
+    return TokenAuth(decode_token_file(cat.encode()), token_type)
+
+
+# -- session and transport sets ------------------------------------------
+
+def session_set(session, now_ms: int, setup_s: Optional[float] = None,
+                id_: str = 'S1', transport_id: str = 'T1') -> Dict[str, Any]:
+    draft = getattr(session, 'negotiated_draft', None)
+    closed = getattr(session, '_close_err', None) is not None
+    return metric_set(
+        'session', id_, now_ms, transportId=transport_id,
+        version=f'draft-{draft}' if draft else None,
+        binding='webtransport' if getattr(session, '_is_wt', False)
+        else 'quic',
+        state='closed' if closed else 'established', setupTime=setup_s)
+
+
+def _seconds(us) -> Optional[float]:
+    return None if us is None else us / 1e6
+
+
+def transport_set(session, now_ms: int, id_: str = 'T1',
+                  session_id: str = 'S1') -> Dict[str, Any]:
+    """From the picoquic path stats the `.session` metrics track uses."""
+    pq = session._path_stats()
+    pacing = pq.get('pacing_rate')
+    return metric_set(
+        'transport', id_, now_ms, sessionId=session_id,
+        bytesSent=pq.get('bytes_sent'),
+        bytesReceived=pq.get('bytes_received'),
+        packetsSent=pq.get('sent'), packetsLost=pq.get('lost'),
+        latestRtt=_seconds(pq.get('rtt_sample')),
+        minRtt=_seconds(pq.get('rtt_min')),
+        smoothedRtt=_seconds(pq.get('rtt')),
+        rttVar=_seconds(pq.get('rtt_variant')),
+        cwnd=pq.get('cwin'), bytesInFlight=pq.get('bytes_in_transit'),
+        availableBitrate=None if pacing is None else int(pacing) * 8)
+
+
+class Rate:
+    """Bits per second of a byte counter between samples."""
+    __slots__ = ('bytes', 'at_ms')
+
+    def __init__(self):
+        self.bytes: Optional[int] = None
+        self.at_ms = 0
+
+    def take(self, total: int, now_ms: int) -> Optional[int]:
+        prev, at = self.bytes, self.at_ms
+        self.bytes, self.at_ms = total, now_ms
+        if prev is None or now_ms <= at or total < prev:
+            return None
+        return round((total - prev) * 8000 / (now_ms - at))
+
+
+class InboundCounters:
+    """Objects, bytes, groups and largest location received per track,
+    for `inbound-track` sets."""
+
+    # Groups remembered to tell a new group from an old one's late object.
+    RECENT = 64
+
+    def __init__(self):
+        self._tracks: Dict[str, list] = {}
+
+    def record(self, name: str, group: int, obj: int, size: int) -> None:
+        t = self._tracks.get(name)
+        if t is None:
+            t = self._tracks[name] = [0, 0, 0, (group, obj), {}]
+        t[0] += 1
+        t[1] += size
+        recent = t[4]
+        if group not in recent:
+            t[2] += 1
+            recent[group] = None
+            if len(recent) > self.RECENT:
+                del recent[next(iter(recent))]
+        if (group, obj) > t[3]:
+            t[3] = (group, obj)
+
+    def names(self) -> List[str]:
+        return list(self._tracks)
+
+    def snapshot(self, name: str) -> Optional[Dict[str, Any]]:
+        t = self._tracks.get(name)
+        if t is None:
+            return None
+        return {'objectsReceived': t[0], 'bytesReceived': t[1],
+                'groupsReceived': t[2],
+                'largestLocation': {'group': t[3][0], 'object': t[3][1]}}
+
+
+# -- the analytics track -------------------------------------------------
+
+Collect = Callable[[int], List[Dict[str, Any]]]
+
+
+class AnalyticsReporter(PublishedTrack):
+    """One reporter's analytics track on one session. `collect(now_ms)`
+    returns its metric sets; with `metric_sets` only those types are
+    sent."""
+
+    def __init__(self, session, namespace: str, role: str, collect: Collect,
+                 track: str = DEFAULT_TRACK,
+                 interval_ms: int = DEFAULT_INTERVAL_MS,
+                 metric_sets: Optional[Tuple[str, ...]] = None,
+                 reporter_id: Optional[str] = None):
+        self.reporter_id = reporter_id or new_reporter_id()
+        super().__init__(session, fill_namespace(namespace, self.reporter_id),
+                         track, priority=PRIORITY)
+        self._quiet = True
+        self.role = role
+        self.collect = collect
+        self.interval = max(MIN_INTERVAL_MS, interval_ms) / 1000
+        self.metric_sets = metric_sets
+        self.sequence = 0
+        self.refused: Optional[MOQTRequestError] = None
+        self._last_group = -1
+        self._kick = asyncio.Event()
+        self._paused: Optional[bool] = None
+        self._closer: Optional[asyncio.Task] = None
+
+    def report(self, now_ms: int) -> Dict[str, Any]:
+        sets = self.collect(now_ms)
+        if self.metric_sets is not None:
+            sets = [s for s in sets if s['type'] in self.metric_sets]
+        return {'version': REPORT_VERSION,
+                'reporter': {'id': self.reporter_id, 'role': self.role},
+                'generatedAt': now_ms, 'sequence': self.sequence,
+                'sets': sets}
+
+    async def start(self) -> None:
+        """PUBLISH at Forward State 0; reports start when the peer
+        forwards. Stops, sending nothing, when the session closes."""
+        logger.info(f"analytics: {self.role} {self.reporter_id} reports "
+                    f"on {self.fqtn} every {self.interval * 1000:g} ms")
+        await self.publish(forward=0)
+        self._closer = asyncio.ensure_future(self._close_with_session())
+
+    async def _close_with_session(self) -> None:
+        await self.session.async_closed()
+        self._closer = None
+        self.close()
+
+    async def produce(self, out) -> None:
+        loop = asyncio.get_running_loop()
+        while self.refused is None:
+            self._kick.clear()
+            if self._note_paused(not self.producing):
+                await self._kick.wait()
+                continue
+            now_ms = int(time.time() * 1000)
+            try:
+                payload = json.dumps(self.report(now_ms),
+                                     separators=(',', ':')).encode()
+            except Exception:
+                logger.warning("analytics: collecting metric sets failed",
+                               exc_info=True)
+                payload = None
+            if payload is not None:
+                group = max(now_ms, self._last_group + 1)
+                await out.write(group, 0, payload, group_start=True,
+                                end_of_group=True)
+                self._last_group = group
+                self.sequence += 1
+            due = loop.time() + self.interval
+            # A pause wakes the wait; the resume reports at once.
+            while self.producing:
+                self._kick.clear()
+                left = due - loop.time()
+                if left <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._kick.wait(), left)
+                except TimeoutError:
+                    break
+
+    def _note_paused(self, paused: bool) -> bool:
+        if paused != self._paused and self._paused is not None:
+            logger.info(f"analytics: {self.fqtn} "
+                        + ("paused (Forward State 0)" if paused
+                           else "resumed"))
+        self._paused = paused
+        return paused
+
+    async def _start_generating(self, session, trigger: str, sub=None):
+        await super()._start_generating(session, trigger, sub=sub)
+        self._kick.set()
+
+    def _stop_producing(self, sub=None) -> None:
+        super()._stop_producing(sub)
+        self._kick.set()
+
+    def _set_forward(self, sub, forward) -> None:
+        super()._set_forward(sub, forward)
+        self._kick.set()
+
+    async def _await_publish_reply(self, request_id: int, sub=None):
+        fut = None if sub is None else (
+            sub.session._pending_requests.get(request_id))
+        await super()._await_publish_reply(request_id, sub)
+        if fut is None or not fut.done() or fut.cancelled():
+            return
+        reply = fut.result()
+        if sub.session._is_error_response(reply):
+            self.refused = MOQTRequestError(
+                getattr(reply, 'error_code', 0),
+                getattr(reply, 'reason', ''), response=reply)
+            logger.info(f"analytics: {self.fqtn} refused, not reporting: "
+                        f"{self.refused}")
+            self.close()
+
+    def close(self) -> None:
+        """Stop reporting at once, sending nothing."""
+        prod = self._production
+        if prod is not None and not prod.done():
+            prod.cancel()
+        closer, self._closer = self._closer, None
+        if closer is not None:
+            closer.cancel()
+
+    def end(self) -> None:
+        """Stop reporting with PUBLISH_DONE TRACK_ENDED."""
+        closer, self._closer = self._closer, None
+        if closer is not None:
+            closer.cancel()
+        if self.refused is None:
+            super().end()

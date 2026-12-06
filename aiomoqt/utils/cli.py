@@ -56,6 +56,13 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   experimental; a relay refuses it)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
+analytics         draft-marzot-moq-analytics Metric Reports (long only).
+                  Catalog publishers: --analytics --analytics-collector
+                  --analytics-namespace --analytics-track
+                  --analytics-interval --analytics-sets
+                  (add_analytics_request). Catalog subscribers:
+                  --analytics auto|off --analytics-allow
+                  (add_analytics_reporting)
 payload check     --verify-payload [N] (long only)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
@@ -623,6 +630,85 @@ def add_msf_version(p):
                    help='MSF version of published catalogs: draft-02 = '
                         'draft-ietf-moq-msf-02, draft-01 = msf-01 for '
                         f'older players (default: {MSF_VERSION})')
+
+
+def _pct(text: str) -> str:
+    """`text` as argparse help, which formats % itself."""
+    return text.replace('%', '%%')
+
+
+def add_analytics_request(p):
+    """Catalog publishers: ask subscribers for Metric Reports
+    (draft-marzot-moq-analytics) and report on the same layout."""
+    from aiomoqt.media import analytics as a
+    p.add_argument('--analytics', action='store_true',
+                   help='Ask subscribers for Metric Reports '
+                        '(draft-marzot-moq-analytics) with a catalog '
+                        'publishTracks entry, and report this end\'s own '
+                        'on the same layout over each relay session')
+    p.add_argument('--analytics-collector', type=str, default=None,
+                   metavar='URI',
+                   help='Subscribers report to this URI instead of on '
+                        'their own session (the entry\'s connectionURI); '
+                        'implies --analytics')
+    p.add_argument('--analytics-namespace', type=str, default=None,
+                   metavar='TEMPLATE',
+                   help='Analytics track namespace; {ns} is -N, '
+                        f'{_pct(a.REPORTER_ID_PLACEHOLDER)} each reporter\'s '
+                        f'id and required (default: '
+                        f'{_pct(a.DEFAULT_NAMESPACE)}); implies --analytics')
+    p.add_argument('--analytics-track', type=str, default=None,
+                   metavar='NAME',
+                   help=f'Analytics track name (default: {a.DEFAULT_TRACK}); '
+                        'implies --analytics')
+    p.add_argument('--analytics-interval', type=int, default=None,
+                   metavar='MS',
+                   help=f'Time between reports, at least '
+                        f'{a.MIN_INTERVAL_MS} (default: '
+                        f'{a.DEFAULT_INTERVAL_MS}); implies --analytics')
+    p.add_argument('--analytics-sets', type=str, default=None,
+                   metavar='LIST',
+                   help='Comma-separated metric set types subscribers are '
+                        f'asked for (default: {",".join(a.VIEWER_SETS)}); '
+                        'implies --analytics')
+
+
+def check_analytics_request(parser, args) -> None:
+    """Fill the add_analytics_request defaults; any of its flags turns
+    --analytics on."""
+    from aiomoqt.media import analytics as a
+    given = (args.analytics_collector, args.analytics_namespace,
+             args.analytics_track, args.analytics_interval,
+             args.analytics_sets)
+    args.analytics = args.analytics or any(v is not None for v in given)
+    ns = args.analytics_namespace or a.DEFAULT_NAMESPACE
+    problem = a.namespace_problem(ns)
+    if problem:
+        parser.error(f'--analytics-namespace: {problem}')
+    args.analytics_namespace = ns
+    args.analytics_track = args.analytics_track or a.DEFAULT_TRACK
+    ms = args.analytics_interval
+    if ms is not None and ms < a.MIN_INTERVAL_MS:
+        parser.error(f'--analytics-interval: at least {a.MIN_INTERVAL_MS} ms')
+    args.analytics_interval = ms or a.DEFAULT_INTERVAL_MS
+    try:
+        args.analytics_sets = (a.parse_sets(args.analytics_sets)
+                               if args.analytics_sets is not None
+                               else a.VIEWER_SETS)
+    except ValueError as e:
+        parser.error(f'--analytics-sets: {e}')
+
+
+def add_analytics_reporting(p):
+    """Catalog subscribers: report as the catalog's analytics entry asks."""
+    p.add_argument('--analytics', choices=('auto', 'off'), default='auto',
+                   help='auto: send Metric Reports (draft-marzot-moq-'
+                        'analytics) when the catalog asks for them; off: '
+                        'never (default: auto)')
+    p.add_argument('--analytics-allow', action='append', default=None,
+                   metavar='HOST',
+                   help='A collector host the catalog may send reports to '
+                        'besides the relay\'s own; * for any. Repeatable')
 
 
 def add_split_role(p):
