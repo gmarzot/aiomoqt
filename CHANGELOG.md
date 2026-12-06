@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `pub_media --delivery-timeout MS` with a `bbr1-floor` or `bbr-floor` controller also sets the floor's latency budget (`L<MS>`), unless `--cc-options` gives one.
 - Requires aiopquic 0.8.0rc3 or later.
 - MSF catalogs are draft-ietf-moq-msf-02 (`"version": "draft-02"`) by default; `--msf-version draft-01` on `pub_media`, `abr_ingest` and `moq-interop-client` publishes msf-01. Both versions are read.
 - MSF-02 catalog fields are typed `CatalogTrack` attributes: `packagingMetadata` (`params`, `set_param()`, `parse_packaging_metadata()`), `connectionURI` (msf-01's `connectionUri` read too), `authInfo`, `accessibleWindowTime`, `keyframeSpacing`, and the encryption fields, carried only. `pub_media --video-subgroups object` / `--audio-subgroups object` signal `streamMapping=object` (msf-02 §4.1.1).
