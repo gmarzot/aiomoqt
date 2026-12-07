@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import random
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -417,10 +418,11 @@ def _withheld(objs):
     return {i for i in range(4, len(objs) - _BLOCK, 9) if not objs[i].key}
 
 
-async def _run(pub_s, subscriber, ns, names, frames=6):
+async def _run(pub_s, subscriber, ns, names, sliced, frames=6):
     """Publish `names` with repair on `pub_s`, subscribe on the session
     `subscriber()` returns once the namespace is announced, withhold
-    objects and wait for every object."""
+    objects and wait for every object; `sliced` starts a subgroup every
+    three objects."""
     catalog = Catalog(generatedAt=0, tracks=[], initDataList=[])
     streams = {}
     for k, name in enumerate(names):
@@ -472,7 +474,8 @@ async def _run(pub_s, subscriber, ns, names, frames=6):
             if k < len(objs):
                 await tracks[name].send_frame(
                     objs[k].payload, key_frame=objs[k].key,
-                    timestamp=objs[k].at_us)
+                    timestamp=objs[k].at_us,
+                    subgroup_start=sliced and not objs[k].key and k % 3 == 0)
         await asyncio.sleep(0.002)
     for track in tracks.values():
         await track.finish()
@@ -481,6 +484,7 @@ async def _run(pub_s, subscriber, ns, names, frames=6):
         assert time.monotonic() < deadline, {
             n: (len(v), sub.tracks[n].rebuilt) for n, v in got.items()}
         await asyncio.sleep(0.05)
+    assert all(t.sliced == sliced for t in sub.tracks.values())
     return streams, tracks, sub, got, due, held_locs
 
 
@@ -511,7 +515,8 @@ def _check(streams, tracks, sub, got, due, held_locs):
 @requires_certs
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 @pytest.mark.parametrize('draft', _DRAFTS)
-async def test_withheld_objects_are_rebuilt_direct(draft, use_quic):
+@pytest.mark.parametrize('sliced', [False, True], ids=['group', 'slices'])
+async def test_withheld_objects_are_rebuilt_direct(sliced, draft, use_quic):
     port = _PORT + 2 * _DRAFTS.index(draft) + (not use_quic)
     server = MOQTServer(host='localhost', port=port, certificate=CERT,
                         private_key=KEY, path='/', use_quic=use_quic,
@@ -535,10 +540,27 @@ async def test_withheld_objects_are_rebuilt_direct(draft, use_quic):
         async with client.connect() as pub_s:
             await pub_s.client_session_init()
             result = await _run(pub_s, subscriber, f'fec/direct/{port}',
-                                ['program-1'])
+                                ['program-1'], sliced)
     finally:
         handle.close()
     _check(*result)
+
+
+async def test_a_rebuilt_object_is_in_no_slice():
+    """Object 6, rebuilt from slice 4, does not count as slice 0's: a
+    reset of slice 0 still loses it from object 2 on."""
+    _, _, objs, cfg, _, _ = _fec_stream('v', 6)
+    sub = FecMsftsTrackSubscriber(
+        SimpleNamespace(_profile=SimpleNamespace(vi64=True)), 'ns', 'v',
+        fec=cfg, deadline_s=5.0)
+    payload = objs[1].payload
+    for oid, subgroup in ((0, 0), (4, 4), (1, 0), (5, 4)):
+        sub._on_object(SimpleNamespace(
+            status=None, group_id=1, object_id=oid, payload=payload,
+            extensions={}), len(payload), 0, 1, subgroup)
+    sub._place([fec.Unit(1, 6, b'', payload, 0)], 1)
+    assert sub.rebuilt == 1
+    assert sub._sg_top == {(1, 0): 1, (1, 4): 5}
 
 
 async def _serve_relay(port, use_quic, draft):
@@ -557,7 +579,8 @@ async def _serve_relay(port, use_quic, draft):
 @requires_certs
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 @pytest.mark.parametrize('draft', _DRAFTS)
-async def test_two_tracks_rebuilt_through_the_relay(draft, use_quic):
+@pytest.mark.parametrize('sliced', [False, True], ids=['group', 'slices'])
+async def test_two_tracks_rebuilt_through_the_relay(sliced, draft, use_quic):
     port = _PORT + 10 + 2 * _DRAFTS.index(draft) + (not use_quic)
     srv, handle = await _serve_relay(port, use_quic, draft)
 
@@ -572,7 +595,7 @@ async def test_two_tracks_rebuilt_through_the_relay(draft, use_quic):
             async def subscriber():
                 return sub_s
             result = await _run(pub_s, subscriber, f'fec/relay/{port}',
-                                ['program-1', 'program-2'])
+                                ['program-1', 'program-2'], sliced)
     finally:
         await srv.close_sessions()
         handle.close()
