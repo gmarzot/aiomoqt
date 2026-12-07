@@ -39,6 +39,8 @@ from aiomoqt.utils.url import parse_relay_url
 
 logger = get_logger(__name__)
 
+_RENDEZVOUS_TIMEOUT = 0x04  # d18+ SUBSCRIBE parameter
+
 
 class BenchReporter:
     """Console view over the shared TrackStats accounting.
@@ -162,6 +164,7 @@ The URL scheme selects the transport:
 examples:
   moq-sub-bench moqt://relay.example.com:4433
   moq-sub-bench https://relay.example.com/moq -t 60 -i 10
+  moq-sub-bench moqt://relay.example.com -T live --rendezvous-timeout 10
 """)
     _cli.add_endpoint(parser)
     _cli.add_identity(parser)
@@ -176,9 +179,15 @@ examples:
         '--auth-token', type=str, default=None,
         help='Send this token as AUTH_TOKEN parameter on SUBSCRIBE '
              '(required by some relays)')
+    _cli.add_rendezvous(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
-    return parser.parse_args()
+    args = parser.parse_args()
+    _cli.check_rendezvous(parser, args)
+    if args.rendezvous_timeout is not None and args.trackname is None:
+        parser.error('--rendezvous-timeout needs -T: without it the track '
+                     'is discovered, with no SUBSCRIBE to carry it')
+    return args
 
 
 def print_banner(relay, args):
@@ -193,6 +202,8 @@ def print_banner(relay, args):
     print(f"  interval:    {args.interval}s")
     if args.verify_payload:
         print(f"  payload:     checked (every {args.verify_payload})")
+    if args.rendezvous_timeout is not None:
+        print(f"  rendezvous:  {args.rendezvous_timeout:g}s")
     print(f"  cpu:         {cpu_summary()}")
     print("─" * 56)
 
@@ -235,9 +246,20 @@ async def run(args):
                         client.connect())
             except TimeoutError:
                 raise ConnectionError(f"no session within {limit}s")
+            rendezvous_ms = _cli.rendezvous_ms(args)
+            # A held SUBSCRIBE may take the whole rendezvous time.
+            sub_limit = limit + (rendezvous_ms or 0) / 1000
             try:
-                async with asyncio.timeout(limit):
+                async with asyncio.timeout(sub_limit):
                     await session.client_session_init()
+                    params = {}
+                    if rendezvous_ms is not None:
+                        if session.negotiated_draft >= 18:
+                            params[_RENDEZVOUS_TIMEOUT] = rendezvous_ms
+                        else:
+                            print("  rendezvous:  not sent, needs draft 18 "
+                                  f"(negotiated draft-"
+                                  f"{session.negotiated_draft})")
                     track = SubscribedTrack(
                         session,
                         namespace=args.namespace,
@@ -248,7 +270,7 @@ async def run(args):
                         timestamp_errors=args.timestamp_errors,
                     )
                     stats.stats.timing = track.timing
-                    await track.subscribe()
+                    await track.subscribe(parameters=params)
                 print(f"  Subscribed to '{track.fqtn}', receiving...\n")
                 stats.start()
 
@@ -266,7 +288,7 @@ async def run(args):
                 session.close(
                     e.error_code, e.reason_phrase)
             except TimeoutError:
-                print(f"  Error: no subscription within {limit}s")
+                print(f"  Error: no subscription within {sub_limit:g}s")
             except Exception as e:
                 print(f"  Error: {e}")
     except Exception as e:
