@@ -70,8 +70,8 @@ Limits:
     or its transport ring full) within its deadline. It leaves for its lane
     at once when any of that ends. A lane with no deadline (--lag-limit 0
     and no timeout) has a byte bound, as all do over --cache-bytes.
-    A subscriber at its link limit may get slightly less video and be shed
-    more often than with lanes. Off with --trace-subscribers.
+    A subscriber at its link limit may get slightly less video than with
+    lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
 
 Routing model (cross-session, single relay instance):
@@ -6790,8 +6790,8 @@ def parse_args(argv=None):
                              "those with no OBJECT_DELIVERY_TIMEOUT or "
                              "MAX_CACHE_DURATION. A "
                              "subscriber at its link limit may get slightly "
-                             "less video and be shed more often than with "
-                             "lanes. POST /fanout on the --control socket "
+                             "less video than with lanes. "
+                             "POST /fanout on the --control socket "
                              "switches it while running. Needs aiopquic "
                              "with fanout(); off with --trace-subscribers. "
                              "Default: off")
