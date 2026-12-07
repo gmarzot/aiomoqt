@@ -44,9 +44,11 @@ class MediaOrder:
     `short_groups` counts those groups.
 
     A group may hold several subgroups, each starting at an object
-    pushed with `start`. cut() marks the rest of one as lost: the order
-    goes on at the next subgroup start held, or, once nothing more of
-    this group is held, at the next group's first object or subgroup
+    pushed with `start`. cut() marks the rest of one as lost. With a
+    budget that changes nothing: subgroups between it and the next one
+    held may only be delayed, and the deadline decides. Without one the
+    order goes on at the next subgroup start held, or, once nothing more
+    of this group is held, at the next group's first object or subgroup
     start held."""
 
     def __init__(self, hold_s: float = HOLD_S,
@@ -199,7 +201,8 @@ class MediaOrder:
         """Objects of `group` from `first` to the next subgroup start
         will not come."""
         out: List[tuple] = []
-        if self._started and (group, first) >= (self._group, self._next):
+        if (self.budget_s is None and self._started
+                and (group, first) >= (self._group, self._next)):
             self._cuts.add((group, first))
             self._settle(now, out, False)
         return out

@@ -126,6 +126,21 @@ async def test_m2ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
     assert out.read_bytes() == data
 
 
+def _pcr_lines(log, objects) -> list:
+    """--arrival-log's PCR lines; its object lines show each of `objects`
+    received, then output."""
+    rows = [json.loads(ln) for ln in log.read_text().splitlines()]
+    seen = {e: [(r['group'], r['object']) for r in rows
+                if r.get('event') == e]
+            for e in ('received', 'output', 'discarded')}
+    assert len(seen['output']) == objects > 0
+    assert sorted(seen['received']) == seen['output']
+    assert not seen['discarded']
+    assert all(r['rx_ns'] <= r['at_ns'] for r in rows
+               if r.get('event') == 'output')
+    return [r for r in rows if 'pcr' in r]
+
+
 def _status_at_close(monkeypatch, capsys) -> list:
     """What sub_media had printed on stderr when its session closes."""
     seen, dial = [], sub_media._dial
@@ -206,7 +221,7 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
     # Played out on the PCR, the packets are the source's, in order.
     played = out.read_bytes()
     assert played and data.endswith(_past_catalog_psi(played, data))
-    pcrs = [json.loads(ln) for ln in log.read_text().splitlines()]
+    pcrs = _pcr_lines(log, lines[-1]['objects']['received'])
     assert len(pcrs) == summary['pcr']['count']
     assert all(r['release_ns'] - r['arrival_ns'] >= 0 for r in pcrs)
 
@@ -263,7 +278,7 @@ async def test_playout_and_analysis_with_a_deadline(monkeypatch, capsys,
     assert summary['playout']['late'] == 0
     played = out.read_bytes()
     assert played and data.endswith(_past_catalog_psi(played, data))
-    pcrs = [json.loads(ln) for ln in log.read_text().splitlines()]
+    pcrs = _pcr_lines(log, lines[-1]['objects']['received'])
     assert len(pcrs) == summary['pcr']['count'] > 50
     assert all(r['src'] == 'live' and r['rx_ns'] for r in pcrs)
 

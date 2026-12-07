@@ -164,8 +164,11 @@ async def test_the_first_live_object_opens_its_slice_after_held_fills():
         _fill(s, 3, k, _ts_object(k, pcr=base), sg=k - k % 2)
     _live(sub, 3, 4, _ts_object(4, pcr=base), sg=4)
     assert [o for _, o, _ in out] == [0, 1, 2]
+    assert sub.order._starts == {(3, 4)}
+    # Object 4 waits behind the reset until it is due.
     sub._stream_ended(3, 2, clean=False)
-    assert [o for _, o, _ in out] == [0, 1, 2, 4]
+    assert [o for _, o, _ in out] == [0, 1, 2]
+    assert [o for _, o, _ in sub.order.timeout(sub.order.deadline)] == [4]
     _settle()
 
 

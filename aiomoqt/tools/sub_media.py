@@ -251,7 +251,11 @@ def parse_args():
         help='Write a JSON line per PCR: pcr (27 MHz), arrival_ns and '
              'release_ns, wall clock; src (live, fetch or, with --fec, '
              'fec) and rx_ns, its '
-             'object\'s network arrival, wall clock')
+             'object\'s network arrival, wall clock. Also a line per '
+             'object as it is received, before ordering, and as it is '
+             'output or discarded: event, track, group, subgroup, object, '
+             'size, rx_ns, src, then at_ns and, when discarded, the reason '
+             '(late, early, expired, rejected or duplicate)')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
                         help='Write a JSON line per LOC frame received: '
@@ -596,7 +600,10 @@ class _TsLane:
         self.packet_size = TS_PACKET
         self.init: Optional[bytes] = None
         self._started = False
-        self._log = None
+        path = getattr(args, 'arrival_log', None)
+        self._log = open(path, 'w') if path else None
+        self.object_log = (None if self._log is None
+                           else tsplayout.ObjectLog(self._log))
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self.switches = 0
@@ -619,8 +626,6 @@ class _TsLane:
         if args.ts_out:
             self.sink = _ts_sink(args.ts_out, self.packet_size)
         if args.analyze or args.ts_playout is not None or args.arrival_log:
-            if args.arrival_log:
-                self._log = open(args.arrival_log, 'w')
             self.player = tsplayout.TsPlayout(
                 args.ts_playout, late=args.ts_late, break_ms=args.break_ms,
                 pcr_pid=entry.extra.get('mpeg2tsPcrPid'),
@@ -821,7 +826,10 @@ class _TsLane:
                     sink.write(rest)
         if sink is not None:
             sink.close()
-        if self._log is not None:
+        if self._log is not None and self.object_log is not None:
+            self.object_log.close()
+            if p is not None:
+                p.arrival_log = None
             self._log.close()
 
 
@@ -1742,6 +1750,7 @@ async def run(args):
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
         sub.on_frame = _on_frame
+        sub.object_log = lane.object_log
         if args.frame_log:
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
