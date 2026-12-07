@@ -164,26 +164,41 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
 
 
 @requires_certs
+@pytest.mark.parametrize('flags, sent', [
+    (['--delivery-timeout', '500'], 500),
+    (['--delivery-timeout', '0', '--deadline', '500'], 0)],
+    ids=['timeout', 'deadline-only'])
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 async def test_playout_and_analysis_with_a_deadline(monkeypatch, capsys,
-                                                   tmp_path, use_quic):
-    """--delivery-timeout puts the order on the playout model's PCR
-    clock; analysis, the arrival log and the output are as without."""
+                                                   tmp_path, use_quic,
+                                                   flags, sent):
+    """A deadline puts the order on the playout model's PCR clock;
+    analysis, the arrival log and the output are as without. The
+    SUBSCRIBE carries --delivery-timeout, whatever the deadline."""
+    from aiomoqt.media import broadcast
     data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts', seconds=4)
     out, log = tmp_path / 'out.ts', tmp_path / 'pcr.jsonl'
-    lanes = []
+    lanes, asked = [], []
     orig = sub_media._TsLane.start
+    params = broadcast.delivery_timeout_params
 
     def spy(self, entry, track, init=None):
         lanes.append(self)
         return orig(self, entry, track, init)
+
+    def spy_params(session, ms):
+        asked.append(ms)
+        return params(session, ms)
     monkeypatch.setattr(sub_media._TsLane, 'start', spy)
+    monkeypatch.setattr(broadcast, 'delivery_timeout_params', spy_params)
+    port = _PORT + 22 + (not use_quic) + (2 if sent == 0 else 0)
     rc = await _through_relay(
-        monkeypatch, _PORT + 22 + (not use_quic), use_quic,
+        monkeypatch, port, use_quic,
         ['--ts', _paced_fifo(tmp_path, data, 4), '--msfts'],
         ['--ts-out', str(out), '--ts-playout', '300', '--analyze', '-i', '1',
-         '--arrival-log', str(log), '--delivery-timeout', '500', '-t', '30'])
+         '--arrival-log', str(log), *flags, '-t', '30'])
     assert rc == 0
+    assert asked and set(asked) == {sent}
     track = lanes[0].track
     assert track.order.budget_s == 0.5
     assert track.playout_clock == lanes[0].player.pcr_wall_ns
