@@ -26,10 +26,10 @@ from collections import deque
 
 from ..messages.base import MOQTMessage
 from ..utils.buffer import Buffer
+from .catalog import PACKAGING_FEC_REPAIR
 
 SCHEME_RS = "reed-solomon"
 BLOCK_PROFILE = "moq-object-v1"
-PACKAGING_REPAIR = "fec-repair"
 FEC_SOURCE_INFO = 0x85
 IMMUTABLE_PROPERTIES = MOQTMessage.IMMUTABLE_PROPERTIES
 # core §11: repair shed before source (128).
@@ -393,7 +393,7 @@ class FecConfig:
 
     def repair_entries(self, source: str) -> List[Dict[str, Any]]:
         """Each repair track's own catalog fields (catalog-01 §3.2)."""
-        return [{"name": layer.name, "packaging": PACKAGING_REPAIR,
+        return [{"name": layer.name, "packaging": PACKAGING_FEC_REPAIR,
                  "isLive": True, "source": source,
                  "instanceId": self.instance_id, "repairLayer": i,
                  "repairSymbols": layer.repair_symbols,
@@ -421,7 +421,7 @@ class FecConfig:
             raise FecError("repairTrack missing")
         by_layer: Dict[int, Dict[str, Any]] = {}
         for t in tracks:
-            if t.get("packaging") != PACKAGING_REPAIR:
+            if t.get("packaging") != PACKAGING_FEC_REPAIR:
                 continue
             named = t.get("name") == base
             if not named and t.get("source") != source:
@@ -735,7 +735,7 @@ class BlockDecoder:
 __all__ = [
     "BLOCK_PROFILE", "Block", "BlockCoder", "BlockDecoder", "BlockEncoder",
     "FEC_SOURCE_INFO", "FecConfig", "FecError", "MAX_SYMBOL_SIZE",
-    "PACKAGING_REPAIR", "REPAIR_PRIORITY", "RepairLayer", "RepairObject",
+    "REPAIR_PRIORITY", "RepairLayer", "RepairObject",
     "ReedSolomon", "SCHEME_RS", "UNIT_OVERHEAD", "Unit", "cauchy",
     "immutable_properties", "parse_source_info", "source_info",
     "source_ss_id", "symbol_size", "symbols_for", "unit", "walk_units",

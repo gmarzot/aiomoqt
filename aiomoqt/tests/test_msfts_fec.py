@@ -635,6 +635,7 @@ def test_the_catalog_lists_the_repair_track(monkeypatch):
     cat = pub_media._MsftsRun(args, p, None).catalog()
     assert [t.name for t in cat.tracks] == [
         'program-1', 'program-1.timeline', 'program-1/repair']
+    assert not [i for i in cat.validate() if 'packaging' in i]
     src = cat.tracks[0].to_dict()
     assert src['fec'] == [{
         'instanceId': 0, 'scheme': 'reed-solomon',

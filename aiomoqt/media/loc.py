@@ -82,7 +82,7 @@ class LocFrame:
     `capture_us` is its wall-clock capture time for `frindell` timing.
     `end_of_group` makes it its group's last frame. A subscriber that
     records them sets `rx_ns`, the object's network arrival (wall-clock
-    ns), and `src`, "live" or "fetch"."""
+    ns), and `src`, "live", "fetch" or "fec"."""
     payload: bytes
     key_frame: bool = False
     timestamp: Optional[int] = None
