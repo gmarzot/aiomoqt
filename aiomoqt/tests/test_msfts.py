@@ -788,6 +788,36 @@ def _ffmpeg_mpeg2(path, seconds=3):
     return path.read_bytes()
 
 
+@pytest.mark.parametrize('n', [1, 7, 20])
+def test_lead_packets_open_the_first_object(n):
+    """With `lead`, the packets before the first random access point lead
+    object 0 of the first group, which still holds that point (§5.2)."""
+    data, (starts, raps) = gop_stream(3)
+    p, objs = pack(data, packager=TsPackager(n, lead=True))
+    assert b''.join(o.payload for o in objs) == data
+    first = objs[0]
+    assert first.key and first.group == 0
+    assert len(first.payload) >= (raps[0] + 1) * P
+    assert p.dropped == 0 and p.groups == 3
+
+
+def test_lead_keeps_the_last_lead_packets(monkeypatch):
+    monkeypatch.setattr(msfts, 'LEAD_PACKETS', 3)
+    data, (starts, raps) = gop_stream(2)
+    p, objs = pack(data, packager=TsPackager(7, lead=True))
+    k = raps[0] - 3
+    assert p.dropped == k
+    assert b''.join(o.payload for o in objs) == data[k * P:]
+    assert objs[0].key
+
+
+def test_lead_without_a_random_access_point_is_dropped_at_the_end():
+    data, (starts, _) = gop_stream(1, frames=1)
+    head = data[:starts[0] * P + 2 * P]
+    p, objs = pack(head, packager=TsPackager(7, lead=True))
+    assert objs == [] and p.dropped == len(head) // P
+
+
 def test_ffmpeg_mpeg2_cbr_stream(tmp_path):
     data = _ffmpeg_mpeg2(tmp_path / 'cbr.ts')
     p, objs = pack(data)
@@ -1443,3 +1473,4 @@ def test_track_names_follow_the_pat():
                      ('program-2', 'feed-program-2'),
                      ('mux', 'feed-mux'),
                      ('program-1', 'feed-program-1')]
+

@@ -740,7 +740,8 @@ def _budget_lanes() -> None:
     _lanes_over_budget = over
     if over:
         logger.warning(f"relay: send lanes hold {_lane_bytes} bytes, over "
-                       f"--cache-bytes: each is back to {LANE_BYTES} bytes")
+                       f"--cache-bytes: each is back to {LANE_BYTES} bytes"
+                       f"{_stream_backlog_note()}")
     else:
         logger.info(f"relay: send lanes hold {_lane_bytes} bytes: back to "
                     f"their deadlines")
@@ -1684,6 +1685,8 @@ _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
 _lane_bytes = 0
 _lanes_over_budget = False
+# The listeners' serve() handles, for the transport readout in lane warnings.
+_listeners: list = []
 
 
 def _tightest(*limits):
@@ -8029,6 +8032,33 @@ def transport_counters(handles) -> list:
     return out
 
 
+def stream_backlog(handles) -> dict:
+    """aiopquic streams not yet released (process-wide) and RX events the
+    listeners have not drained; None where the installed aiopquic lacks
+    the counter."""
+    unreleased = backlog = None
+    for handle in handles:
+        for transport in _transports_of(handle):
+            try:
+                counters = getattr(transport, "counters", None) or {}
+            except Exception:
+                continue
+            if unreleased is None:
+                unreleased = counters.get("sc_alive_total")
+            for key in ("rx_event_ring_count_now", "rx_overflow_depth_now"):
+                if counters.get(key) is not None:
+                    backlog = (backlog or 0) + counters[key]
+    return {"unreleased_streams": unreleased, "rx_backlog": backlog}
+
+
+def _stream_backlog_note() -> str:
+    b = stream_backlog(_listeners)
+    if b["unreleased_streams"] is None and b["rx_backlog"] is None:
+        return ""
+    return (f"; aiopquic streams unreleased {b['unreleased_streams']}, "
+            f"RX events undrained {b['rx_backlog']}")
+
+
 def _kick_rx(transport) -> bool:
     """Wake asyncio's reader for the transport once, as the network thread
     does. Linux only: elsewhere the wake fd's write end is not exposed."""
@@ -8664,6 +8694,7 @@ class _Status:
                           "spurious_pct": totals["spurious_pct"]},
             "loop_lag_ms": lag,
             "transport": transport_counters(self.handles),
+            "streams": stream_backlog(self.handles),
             "history": self.platform_history.to_json(),
         }
 
@@ -8945,7 +8976,7 @@ class _Egress:
     per session holding an SNS for it, and the fan-out the hops are
     downstreams of (None until established)."""
 
-    __slots__ = ("key", "ftrack", "hops", "track", "timeout_ms")
+    __slots__ = ("key", "ftrack", "hops", "track", "timeout_ms", "nodes")
 
     def __init__(self, key, ftrack):
         self.key = key
@@ -8953,6 +8984,8 @@ class _Egress:
         self.hops: dict = {}
         self.track = None
         self.timeout_ms = 0
+        # Session id -> subscriber nodes its SNS held at the last sync.
+        self.nodes: dict = {}
 
 
 class _Fabric:
@@ -9243,8 +9276,22 @@ class _Fabric:
             self._sync_hops(e)
 
     def _sync_hops(self, e) -> None:
-        """One hop per session holding the track's SNS."""
+        """One hop per session holding the track's SNS. A new hop taking
+        nodes from another live session starts where _handover() says."""
         held = e.ftrack.origin.sns
+        seen = e.nodes
+        e.nodes = {sid: set(sns.nodes) for sid, sns in held.items()}
+        live = {s.id for s in self.node.connected()}
+        starts = {}
+        for sid, nodes in e.nodes.items():
+            if sid in e.hops:
+                continue
+            olds = [old for old, was in seen.items()
+                    if old != sid and old in e.hops and old in live
+                    and was & nodes
+                    and e.hops[old].top_group is not None]
+            if olds:
+                starts[sid] = (self._handover(e, olds), 0)
         for sid in [sid for sid in e.hops if sid not in held
                     and not e.ftrack.retiring(sid)]:
             self._drop_hop(e, sid)
@@ -9256,19 +9303,38 @@ class _Fabric:
                 continue
             e.hops[sid] = hop
             if e.track is not None:
-                self._add_hop(e, hop)
+                self._add_hop(e, hop, starts.get(sid))
 
-    def _add_hop(self, e, hop) -> None:
+    def _handover(self, e, olds) -> int:
+        """The first group of a hop taking nodes from the sessions `olds`:
+        the one after the last they opened. A session that keeps the track
+        for other nodes shrinks its set at once, and the SNS_ADV can pass
+        the group in flight, so that group is sent on the new hop too."""
+        track = e.track
+        shrunk = []
+        for hop in (e.hops[sid] for sid in olds
+                    if sid in e.ftrack.origin.sns):
+            top = hop.top_group
+            in_flight = (track is not None and track.largest is not None
+                         and track.largest[0] == top and hop.top_open
+                         and any(oid == 0 for oid, _ in
+                                 track._cache.group_oids(top)))
+            shrunk.append(top if in_flight else top + 1)
+        if shrunk:
+            return min(shrunk)
+        return max(e.hops[sid].top_group for sid in olds) + 1
+
+    def _add_hop(self, e, hop, start=None) -> None:
+        """Join the fan-out live, or from `start` with the cached objects
+        from there replayed."""
         track = e.track
         if track.find(hop, None) is not None or track.finished:
             return
-        window = _UNFILTERED
-        if track.largest is not None and any(
-                e.ftrack.retiring(sid) for sid in e.hops
-                if sid != hop.session_id):
-            # A route move: the old hop finishes the group in flight.
-            window = ((track.largest[0] + 1, 0), None)
-        d = track.add_downstream(hop, hop.track_alias, None, window=window)
+        if start is not None and track.largest is not None:
+            d = track.add_downstream(hop, hop.track_alias, None,
+                                     window=(start, None), replay=True)
+        else:
+            d = track.add_downstream(hop, hop.track_alias, None)
         d.timeout = e.timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
@@ -9950,6 +10016,7 @@ async def main():
 
     handles = [await (server.serve_dual() if args.dual else server.serve())
                for server, _port, _label in listeners]
+    _listeners[:] = handles
     _begin_startup_hold(args.startup_hold)
     if args.peer or args.peer_port is not None:
         await _start_fabric(

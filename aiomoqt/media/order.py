@@ -37,7 +37,13 @@ class MediaOrder:
     its arrival when None, plus `budget_s`, and an object before the
     start is not late but `early`. An object behind what was released is
     dropped (`late`; `late_fetched` for a repaired one). Items are
-    opaque; None stands for a rejected object."""
+    opaque; None stands for a rejected object.
+
+    A group may hold several subgroups, each starting at an object
+    pushed with `start`. cut() marks the rest of one as lost: the order
+    goes on at the next subgroup start held, or, once nothing more of
+    this group is held, at the next group's first object or subgroup
+    start held."""
 
     def __init__(self, hold_s: float = HOLD_S,
                  budget_s: Optional[float] = None):
@@ -54,6 +60,9 @@ class MediaOrder:
         self._waiting: Set[int] = set()
         # Held objects that came from a repair.
         self._fetched: Set[Tuple[int, int]] = set()
+        # (group, object) of subgroup starts held, and of cut() points.
+        self._starts: Set[Tuple[int, int]] = set()
+        self._cuts: Set[Tuple[int, int]] = set()
         # With a budget: each held object's deadline, and a heap of them
         # whose stale entries are dropped as they surface.
         self._due: Dict[Tuple[int, int], float] = {}
@@ -83,6 +92,33 @@ class MediaOrder:
     def held(self) -> int:
         return sum(len(h) for h in self._held.values())
 
+    @property
+    def started(self) -> bool:
+        """An object was pushed, or start_at() called."""
+        return self._started
+
+    def skip_to(self, group: int, obj: int, now: float) -> List[tuple]:
+        """Stop waiting for what is missing before Location {group,
+        obj}: what is held before it goes out, and the order goes on from
+        there. Nothing changes once the order has passed it."""
+        out: List[tuple] = []
+        if not self._started or (group, obj) <= (self._group, self._next):
+            return out
+        held, due, fetched = self._held, self._due, self._fetched
+        for g in sorted(k for k in held if k <= group):
+            h = held[g]
+            for o in sorted(k for k in h if (g, k) < (group, obj)):
+                out.append((g, o, h.pop(o)))
+                due.pop((g, o), None)
+                fetched.discard((g, o))
+            if not h:
+                del held[g]
+        if group != self._group:
+            self._group, self._done = group, False
+        self._next = obj
+        self._settle(now, out, False)
+        return out
+
     def start_at(self, group: int, obj: int) -> None:
         """Start over at Location {group, obj}, nothing held."""
         self.drain()
@@ -111,9 +147,10 @@ class MediaOrder:
                     and not any(w < group for w in self._waiting)))
 
     def push(self, group: int, obj: int, item, now: float,
-             fetched: bool = False,
-             media_at: Optional[float] = None) -> List[tuple]:
-        """(group, object, item) of each object this one releases."""
+             fetched: bool = False, media_at: Optional[float] = None,
+             start: bool = False) -> List[tuple]:
+        """(group, object, item) of each object this one releases;
+        `start` when it opens a subgroup other than the group's first."""
         out: List[tuple] = []
         if not self._started:
             self._begin(group, obj)
@@ -144,16 +181,33 @@ class MediaOrder:
             self._held.setdefault(group, {})[obj] = item
             if fetched:
                 self._fetched.add((group, obj))
+            if start:
+                self._starts.add((group, obj))
             if budget is not None:
                 self._due[(group, obj)] = due
                 heapq.heappush(self._dues, (due, group, obj))
         self._settle(now, out, bool(out) and not fetched)
         return out
 
+    def cut(self, group: int, first: int, now: float) -> List[tuple]:
+        """Objects of `group` from `first` to the next subgroup start
+        will not come."""
+        out: List[tuple] = []
+        if self._started and (group, first) >= (self._group, self._next):
+            self._cuts.add((group, first))
+            self._settle(now, out, False)
+        return out
+
     def wait(self, groups) -> None:
         """Objects of `groups` are still to come, from a repair."""
         self._waiting.update(g for g in groups
                              if not self._started or g >= self._group)
+
+    def reopen(self, group: int) -> None:
+        """Group `group` was ended too soon: it goes on."""
+        self._ended.discard(group)
+        if self._started and group == self._group:
+            self._done = False
 
     def passed(self, group: int, obj: int) -> bool:
         """The order has released past Location {group, obj}."""
@@ -225,6 +279,8 @@ class MediaOrder:
                for o in sorted(self._held[g])]
         self._held.clear()
         self._fetched.clear()
+        self._starts.clear()
+        self._cuts.clear()
         self._due.clear()
         self._dues.clear()
         self._since = None
@@ -233,6 +289,7 @@ class MediaOrder:
     def _settle(self, now: float, out: List[tuple],
                 progressed: bool) -> None:
         fetched, due = self._fetched, self._due
+        g0 = self._group
         while True:
             g = self._group
             h = self._held.get(g)
@@ -247,9 +304,30 @@ class MediaOrder:
                 self._next += 1
             if h is not None and not h:
                 del self._held[g]
+                h = None
             if g in self._ended:
                 self._ended.discard(g)
                 self._done = True
+            at = (g, self._next)
+            if self._cuts and at in self._cuts:
+                starts = self._starts
+                nxt = (min((o for o in h if (g, o) in starts), default=None)
+                       if h else None)
+                if nxt is not None:
+                    self._cuts.discard(at)
+                    self._next = nxt
+                    progressed = True
+                    continue
+                later = (min((k for k in self._held if k > g), default=None)
+                         if h is None else None)
+                if later is not None:
+                    first = min(self._held[later])
+                    if first == 0 or (later, first) in starts:
+                        self._cuts.discard(at)
+                        self._group, self._next = later, first
+                        self._done = False
+                        progressed = True
+                        continue
             if self._done:
                 nxt = min(self._held) if self._held else None
                 gap = [w for w in self._waiting if w > g]
@@ -264,6 +342,10 @@ class MediaOrder:
         self._waiting = {w for w in self._waiting if w >= self._group}
         if fetched:
             self._fetched = {k for k in fetched if k[0] >= self._group}
+        if self._group != g0 and (self._starts or self._cuts):
+            at = (self._group, 0)
+            self._starts = {k for k in self._starts if k >= at}
+            self._cuts = {k for k in self._cuts if k >= at}
         if not self._held:
             self._since = None
             if due:

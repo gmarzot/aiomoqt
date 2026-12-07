@@ -11,7 +11,7 @@ aiomoqt message objects (relay_object()).
 """
 import asyncio
 from collections import Counter
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Set, Tuple, Union
 
 from aiomoqt.context import stream_reset_code
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader
@@ -26,6 +26,7 @@ from aiomoqt.moq_fabric.session import Inbound, log
 from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
                                   WireError)
 from aiomoqt.types import MOQTStreamStopped, StreamResetCode
+from aiomoqt.utils.buffer import Buffer, BufferReadError
 
 class HopRetiring(MOQTStreamStopped):
     """FabricHop.open_uni_stream on a hop whose SNS moved to another
@@ -38,8 +39,9 @@ TX_RING_WAIT_AT = 0.9
 # How long a stream FIN or reset refused on a full ring is retried.
 RETRY_FOR_S = 2.0
 RETRY_POLL_S = 0.01
-# How long a subgroup whose stream ended with its session waits to
-# continue on another session before it ends as reset.
+# How long a subgroup whose stream was cut (its session closed, or a
+# reset while other sessions are up) waits to continue on another session
+# before it ends as reset.
 CLOSED_HOLD_S = 1.0
 
 
@@ -85,6 +87,10 @@ class FabricHop:
         self.streams = 0
         self.datagrams = 0
         self.datagrams_dropped = 0
+        # Highest group a stream opened here carries.
+        self.top_group: Optional[int] = None
+        # Streams opened for it.
+        self._top_streams: Set[int] = set()
         if self._proto is not None:
             peer = getattr(self._proto._quic, "peer_address", None)
             addr = peer() if peer is not None else None
@@ -116,6 +122,12 @@ class FabricHop:
     @property
     def retiring(self) -> bool:
         return self.track.retiring(self.session_id)
+
+    @property
+    def top_open(self) -> bool:
+        """A stream of top_group is still open."""
+        return any((self.session_id, sid) in self.track._hop_streams
+                   for sid in self._top_streams)
 
     def close(self) -> None:
         if not self._moqt_session_closed.done():
@@ -166,6 +178,13 @@ class FabricHop:
                           origin.priority, origin.ttl_ms).encode()
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
+        gid = self._group_of(initial)
+        if gid is not None and (self.top_group is None
+                                or gid > self.top_group):
+            self.top_group = gid
+            self._top_streams.clear()
+        if gid == self.top_group:
+            self._top_streams.add(sid)
         assert self._proto is not None
         self._proto.tx_streams += 1
         if not end_stream:
@@ -179,6 +198,16 @@ class FabricHop:
             self.stream_reset(sid, StreamResetCode.CANCELLED)
             raise
         return sid
+
+    def _group_of(self, initial) -> Optional[int]:
+        """Group id of a subgroup header: its third varint."""
+        buf = Buffer(data=bytes(initial[:32]), vi64=self._profile.vi64)
+        try:
+            buf.pull_vint()
+            buf.pull_vint()
+            return buf.pull_vint()
+        except BufferReadError:
+            return None
 
     def stream_write(self, stream_id: int, data: bytes,
                      end_stream: bool = False) -> None:
@@ -409,19 +438,21 @@ class FabricPull:
 
     def on_stream_end(self, session_id: int, stream_id: int, how: str
                       ) -> None:
-        """A stream "closed" with its session does not end the subgroup
-        while another session carries it, or one does within
-        CLOSED_HOLD_S."""
+        """A FIN ends the subgroup. A stream cut short does not while
+        another carries it, or one does within CLOSED_HOLD_S; a reset
+        with no other session up ends it at once."""
         where = self._streams.pop((session_id, stream_id), None)
         if where is None:
             return
-        if how == "closed":
-            if where not in self._streams.values() \
-                    and where not in self._held:
-                self._held[where] = asyncio.get_running_loop().call_later(
-                    CLOSED_HOLD_S, self._end, where, False)
+        if how == "fin":
+            self._end(where, True)
+        elif where in self._streams.values() or where in self._held:
             return
-        self._end(where, how == "fin")
+        elif how == "closed" or len(self.session.node.connected()) > 1:
+            self._held[where] = asyncio.get_running_loop().call_later(
+                CLOSED_HOLD_S, self._end, where, False)
+        else:
+            self._end(where, False)
 
     def _end(self, where: Tuple[int, int], clean: bool) -> None:
         held = self._held.pop(where, None)

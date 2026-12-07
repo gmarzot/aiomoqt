@@ -164,6 +164,8 @@ FAILOVER_REPAIR_MS = 2000
 HA_KEEPALIVE_S = 10.0
 # -Q/-W: the feeds key of the publisher session.
 _PUBLISHER = 'publisher'
+# TS lane: frames kept for its track until it starts.
+_EARLY_MAX = 4096
 
 
 def parse_args():
@@ -592,6 +594,9 @@ class _TsLane:
         self._next = None
         self._parked: list = []
         self._park_timer = None
+        # Frames that came before start(): its track's go out once it
+        # starts.
+        self._early: list = []
         # --ha or -Q/-W: the feeds; with --ha the counts at the last
         # interval.
         self.feeds: Optional[Union[MsftsFeeds, MediaFeeds]] = None
@@ -619,6 +624,9 @@ class _TsLane:
         self._use_clock(track)
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
+        early, self._early = self._early, []
+        for args in early:
+            self.on_frame(*args)
 
     def follow(self, entry, track, init: Optional[bytes] = None) -> None:
         """Go on in `track` (catalog entry `entry`, initialization data
@@ -678,6 +686,12 @@ class _TsLane:
             self.player.timeline(records)
 
     def on_frame(self, name, frame, group_id, object_id) -> None:
+        if self.track is None:
+            if len(self._early) < _EARLY_MAX:
+                self._early.append((name, frame, group_id, object_id))
+            else:
+                self.stale += 1
+            return
         if name != self.name:
             nxt = self._next
             if nxt is not None and name == nxt[0].name:

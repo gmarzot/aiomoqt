@@ -86,9 +86,9 @@ LOC options for receivers that need something different:
 
 - **Video:** one group per key frame, object 0 the key frame. `--video-subgroups group`
   (default) sends each group on one subgroup stream; `object` opens a stream per object.
-- **Audio:** `--audio-frames-per-group N`, 1-100 (default 1; about 1 s with locmaf). With CMAF and
+- **Audio:** `--audio-frames-per-group N`, 1-100 (default 10; about 1 s with locmaf). With CMAF and
   LOCMAF a group is one fragment of N one-frame chunks. `--audio-subgroups` works as for video.
-- **Datagrams:** `-D` sends audio as object datagrams.
+- **Datagrams:** `-D` sends audio as object datagrams, one frame per group by default.
 - **Restrictions:** locmaf needs per-group streams, so it takes neither `object` mode nor `-D`.
   `--input` takes none of these options.
 

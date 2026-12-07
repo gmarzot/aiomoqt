@@ -23,7 +23,11 @@ from typing import (
     Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set, Tuple, cast,
 )
 
-from ..types import MOQT_DEFAULT_PRIORITY, ObjectStatus, StreamResetCode
+from ..messages.params import D20ParamType, LocationFilter
+from ..types import (
+    MOQT_DEFAULT_PRIORITY, FetchType, MOQTRequestError, ObjectStatus,
+    ParamType, StreamResetCode,
+)
 from ..utils.timing import (
     OBJECT_TIMESTAMP, TIMESCALE, TIMESTAMP_MAPPING, encode_mapping,
     zigzag_encode,
@@ -62,6 +66,9 @@ _GAP_WINDOW_US = 1_000_000
 _AUDIO_GROUP_PTS = 90_000
 # Warn when no random access point has started a group by then.
 _RAP_WARN_PACKETS = 20_000
+# With `lead`: most packets before a track's first random access point
+# that lead its first object; older ones are dropped.
+LEAD_PACKETS = 2048
 # Longest PSI run held for the next group before it goes to the open one.
 _RUN_PACKETS = 64
 # Consecutive sync bytes that settle the source packet size.
@@ -264,7 +271,8 @@ class TsObject(NamedTuple):
     (numbered across generations): `key` opens it, at a random access
     point whose PES PTS (90 kHz, unwrapped) is `pts`. `at_us` is its
     first packet's arrival, µs since the epoch, and `pcr` that packet's
-    place on the PCR timeline (27 MHz), None before any PCR."""
+    place on the PCR timeline (27 MHz), None before any PCR. `slice`
+    starts a new subgroup within the group."""
     payload: bytes
     key: bool
     at_us: int
@@ -272,6 +280,7 @@ class TsObject(NamedTuple):
     group: int = 0
     pts: Optional[int] = None
     pcr: Optional[int] = None
+    slice: bool = False
 
 
 def _pes_pts(data, pos: int, end: int) -> Optional[int]:
@@ -387,9 +396,11 @@ class TsPackager:
     or IRAP (H.265) in its first packet; without video, the first PES
     start of the first stream a second after the group's. The PSI (PAT,
     CAT, PMTs) right before it opens the group with it; any other packet
-    in between stays in the previous group. Packets before the first
-    random access point are dropped (`dropped`); bytes outside a packet
-    are skipped (`resyncs`).
+    in between stays in the previous group. Packets before a track's
+    first random access point are dropped (`dropped`); with `lead`, the
+    last LEAD_PACKETS of them lead its first object instead, which still
+    holds that point (§5.2). Bytes outside a packet are skipped
+    (`resyncs`).
 
     A PAT that changes a field the track declares, the mode (one program
     or several) or an unmodified-program's program number, starts the
@@ -408,6 +419,10 @@ class TsPackager:
     logged at INFO with `name` and the Location it lands in. The packets
     pass unchanged (§5.4) and groups still open at random access points.
 
+    With `slice_ms`, an object `slice_ms` or more of PCR time (arrival
+    time before any PCR) past the first object of the open subgroup
+    starts a new subgroup in the group (TsObject.slice).
+
     feed(chunk, now_us) returns the objects the chunk completes;
     flush(now_us) the partial one once flush_due() has passed: flush_s
     after its first packet, plus, past DEFAULT_PACKETS, fill_us; close()
@@ -418,13 +433,23 @@ class TsPackager:
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
                  flush_s: float = FLUSH_S,
-                 packet_size: Optional[int] = None):
+                 packet_size: Optional[int] = None, slice_ms: int = 0,
+                 lead: bool = False):
         if packets < 1:
             raise ValueError("packets must be positive")
+        if slice_ms < 0:
+            raise ValueError("slice_ms must not be negative")
         if packet_size is not None and packet_size not in PACKET_SIZES:
             raise ValueError(f"packet_size {packet_size} is not 188 or 192")
         self.packets = packets
+        self.lead = lead
         self.packet_size: Optional[int] = None
+        # Subgroup length in 27 MHz ticks, 0 for one subgroup per group;
+        # the open subgroup's start on that clock.
+        self._slice_ticks = slice_ms * 27_000
+        self._slice_at: Optional[int] = None
+        self._by_arrival = False
+        self.slices = 0
         self._pre = 0
         self._obj = 0
         self._flush_us = int(flush_s * 1_000_000)
@@ -473,6 +498,8 @@ class TsPackager:
         self._pcr0: Optional[Tuple[int, int]] = None
         self._group_pts: Optional[int] = None
         self._warned = False
+        # Packets in since the track last had no open group.
+        self._prefix_in = 0
         # The fields the current generation declares, once it has a PSI.
         self._fields: Optional[Tuple[str, Optional[int]]] = None
         self._cut = False
@@ -655,7 +682,10 @@ class TsPackager:
                 out = self.feed(buf[pos:], self._now)
         self._buf = bytearray()
         self._mark = None
-        return out + self.flush(self._now)
+        out += self.flush(self._now)
+        if self.lead and not self._open:
+            self._discard()
+        return out
 
     def _packet(self, data, pos: int, out: List[TsObject]) -> None:
         b1 = data[pos + 1]
@@ -669,11 +699,13 @@ class TsPackager:
                 self._cut = False
                 self._next_generation(out)
             if self._mark is None:
-                if not self._open:
+                if not (self._open or self.lead):
                     self._discard()
                 self._mark = len(self._pend)
                 self._mark_at = self._now
             self._append(data, pos)
+            if not self._open and self.lead:
+                self._held()
             return
         step = self._pcr(data, pos) if pid == self.pcr_pid else None
         if (pid == self.rap_pid and b1 & 0x40 and data[pos + 3] & 0x10
@@ -685,12 +717,12 @@ class TsPackager:
         # Any other packet: the PSI run before it leads no group.
         self._mark = None
         if not self._open:
-            self._discard()
-            self.dropped += 1
-            if self.dropped == _RAP_WARN_PACKETS and not self._warned:
-                self._warned = True
-                logger.warning(f"msfts: no random access point in "
-                               f"{_RAP_WARN_PACKETS} packets; nothing sent")
+            if self.lead:
+                self._append(data, pos)
+            else:
+                self._discard()
+                self.dropped += 1
+            self._held()
             if step is not None:
                 self._log_step(step, None)
             return
@@ -708,6 +740,25 @@ class TsPackager:
         """Drop what is held while no group is open."""
         self.dropped += len(self._pend) // (self.packet_size or TS_PACKET)
         self._pend.clear()
+
+    def _held(self) -> None:
+        """A packet in before the first random access point; with
+        `lead`, the last LEAD_PACKETS stay."""
+        self._prefix_in += 1
+        if self._prefix_in == _RAP_WARN_PACKETS and not self._warned:
+            self._warned = True
+            logger.warning(f"msfts: no random access point in "
+                           f"{_RAP_WARN_PACKETS} packets; nothing sent")
+        if not self.lead:
+            return
+        size = TS_PACKET + self._pre
+        over = len(self._pend) - LEAD_PACKETS * size
+        if over > 0:
+            self._drop(over)
+            self.dropped += over // size
+            self._pend_at = self._now
+            if self._mark is not None:
+                self._mark = max(0, self._mark - over)
 
     def _psi(self) -> None:
         """A PAT or PMT that differs from the last one."""
@@ -778,10 +829,21 @@ class TsPackager:
 
     def _emit(self, size: int, out: List[TsObject]) -> None:
         pend = self._pend
-        pts = self._rap_pts if self._key else None
-        out.append(TsObject(bytes(pend[:size]), self._key, self._pend_at,
-                            self.generation, self.group_id, pts,
-                            self._pcr_at(self._pend_idx)))
+        key = self._key
+        pts = self._rap_pts if key else None
+        pcr = self._pcr_at(self._pend_idx)
+        cut = False
+        if self._slice_ticks:
+            t = self._pend_at * 27 if pcr is None else pcr
+            if key or self._slice_at is None or (pcr is None) != self._by_arrival:
+                self._slice_at = t
+                self._by_arrival = pcr is None
+            elif t - self._slice_at >= self._slice_ticks:
+                self._slice_at = t
+                self.slices += 1
+                cut = True
+        out.append(TsObject(bytes(pend[:size]), key, self._pend_at,
+                            self.generation, self.group_id, pts, pcr, cut))
         del pend[:size]
         self._pend_idx += size // (TS_PACKET + self._pre)
         self._in_group += 1
@@ -806,18 +868,20 @@ class TsPackager:
 
     def _open_group(self, data, pos: int, out: List[TsObject]) -> None:
         """A random access point: what precedes the PSI run before it
-        ends the open group, and the run opens the next with it. Object 0
-        holds the random access point (§5.2), so a run of `packets` or
-        more makes it longer."""
+        ends the open group, and the run opens the next with it; with no
+        group open and `lead`, all that is held opens it. Object 0 holds
+        the random access point (§5.2), so a lead of `packets` or more
+        makes it longer."""
         head = len(self._pend) if self._mark is None else self._mark
         if self._open and head:
             self._emit(head, out)
-        elif head:
+        elif head and not self.lead:
             self._drop(head)
         self._mark = None
         self._key = True
         self._open = True
         self._in_group = 0
+        self._prefix_in = 0
         self.groups += 1
         self.group_id += 1
         self._append(data, pos)
@@ -1062,7 +1126,24 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     done in `repair_s` is cancelled: `repairs` FETCHes sent, `repaired`
     Objects placed, `repairs_expired` given up. A FETCH refused, cut
     short or empty is sent again through each session `repair_sources()`
-    returns, in turn, within the same budget."""
+    returns, in turn, within the same budget.
+
+    Once a subgroup other than 0 is seen the track is sliced (`sliced`):
+    a subgroup's FIN no longer ends its group, End of Group does, and a
+    reset loses, or repairs, only the rest of that subgroup.
+
+    With `fill`, a direct subscribe() also asks for the open group from
+    Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
+    FILL_PARAMETERS (d22 §3.4), earlier drafts by a Relative Joining
+    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2). The order
+    starts at that group's head, so fill and live objects go out as one
+    run. `filled` counts fill objects placed, `fill_late` those the
+    order had passed, `fill_expired` those already past their deadline,
+    dropped; with a budget, fill objects wait for the first live one,
+    the clock's reference."""
+
+    # Longest a fill may take; the order stops waiting for it sooner.
+    FILL_TIMEOUT_S = 30.0
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1071,7 +1152,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                  on_arrival: Optional[Callable] = None,
                  auth_token: Optional[bytes] = None,
                  timestamp_errors: str = 'cancel',
-                 repair_s: float = 0.0, deadline_s: float = 0.0):
+                 repair_s: float = 0.0, deadline_s: float = 0.0,
+                 fill: bool = False):
         super().__init__(session, namespace, cast(str, trackname),
                          on_frame=on_frame, auth_token=auth_token,
                          on_arrival=on_arrival,
@@ -1091,6 +1173,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.repairs_skipped = 0
         self._top: Dict[int, int] = {}
         self._top_group: Optional[int] = None
+        self.sliced = False
+        # (group, subgroup) -> its largest Object ID, once sliced.
+        self._sg_top: Dict[Tuple[int, int], int] = {}
+        self._sg_group = -1
+        # The object being delivered opens a subgroup other than 0.
+        self._starting = False
         # The last group a DELIVERY_TIMEOUT reset ended at the top.
         self._dt_group: Optional[int] = None
         # (session, Request ID) -> [span, groups, due, sessions tried,
@@ -1112,6 +1200,18 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
+        self.fill = fill
+        self.filled = 0
+        self.fill_late = 0
+        self.fill_expired = 0
+        # The fill's Request ID and the Location it ends at, inclusive.
+        self._fill_rid: Optional[int] = None
+        self._fill_end: Optional[Tuple[int, int]] = None
+        self._filling = False
+        self._pending_fill = False
+        # With a budget: fill objects held for the first live one.
+        self._fill_wait: List[tuple] = []
+        self._live_seen = False
 
     @property
     def repairs_late(self) -> int:
@@ -1121,12 +1221,146 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
+        if self.fill and self.trackname is not None and not args and not (
+                kwargs.keys() & {'filter_type', 'location_filter'}):
+            self._fill_ask(kwargs)
         await super().subscribe(*args, priority=priority, **kwargs)
         self.session.register_stream_end_handler(self.track_alias,
                                                  self._stream_ended)
 
+    def _fill_ask(self, kwargs: dict) -> None:
+        """Have the SUBSCRIBE in `kwargs` bring the open group's head."""
+        self._fill_end = None
+        self._pending_fill = True
+        if not self.session._profile.fetch_location_filter:
+            return
+        params = dict(kwargs.get('parameters') or {})
+        params[D20ParamType.FILL_PARAMETERS] = {
+            ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+        kwargs['parameters'] = params
+
+        def sent(request_id: int) -> None:
+            self._fill_rid = request_id
+            self.session.register_fetch_object_handler(
+                request_id, self._on_fill_object)
+        kwargs['on_sent'] = sent
+
+    def take_track_properties(self, msg) -> None:
+        super().take_track_properties(msg)
+        if self._pending_fill:
+            self._pending_fill = False
+            self._fill_start(msg)
+
+    def _fill_start(self, ok) -> None:
+        """SUBSCRIBE_OK: start the order at the head of the group its
+        Largest Object is in, and fetch that head below d20."""
+        largest = (getattr(ok, 'largest_group_id', None),
+                   getattr(ok, 'largest_object_id', None))
+        if not getattr(ok, 'content_exists', 0) or None in largest:
+            # Nothing published yet: the subscription starts at 0.
+            self._end_fill_ask()
+            return
+        g, o = largest
+        self._fill_end = (g, o)
+        if not self.order.started:
+            self.order.start_at(g, 0)
+        session = self.session
+        if session._profile.fetch_location_filter:
+            rid = self._fill_rid
+            if rid is None:
+                return
+            reply = None
+        else:
+            try:
+                msg = session.joining_fetch(
+                    ok.request_id, joining_start=0,
+                    fetch_type=FetchType.RELATIVE_JOINING)
+            except Exception as e:
+                logger.warning(f"msfts: {self.trackname}: joining FETCH "
+                               f"not sent: {e}")
+                self._fill_failed()
+                return
+            rid = self._fill_rid = msg.request_id
+            session.register_fetch_object_handler(rid, self._on_fill_object)
+            reply = session._await_response(rid)
+        asyncio.ensure_future(self._await_fill(rid, reply, _loop_time()))
+
+    def _end_fill_ask(self) -> None:
+        rid, self._fill_rid = self._fill_rid, None
+        if rid is not None:
+            self.session.unregister_fetch_object_handler(rid)
+
+    async def _await_fill(self, rid: int, reply, t0: float) -> None:
+        ok = True
+        if reply is not None:
+            try:
+                await reply
+            except MOQTRequestError as e:
+                logger.info(f"msfts: {self.trackname}: joining FETCH "
+                            f"refused: {e}")
+                ok = False
+            except Exception:
+                ok = False
+        if ok:
+            ok = await self.session.await_fetch_done(
+                rid, timeout=self.FILL_TIMEOUT_S)
+            if not ok:
+                cancel = getattr(self.session, 'cancel_fetch', None)
+                if cancel is not None:
+                    cancel(rid)
+        if self._fill_rid == rid:
+            self._fill_rid = None
+        self._flush_fill()
+        end = self._fill_end
+        logger.info(f"msfts: {self.trackname}: fill to "
+                    f"{end[0] if end else '?'}.{end[1] if end else '?'} "
+                    f"{'done' if ok else 'failed'} in "
+                    f"{(_loop_time() - t0) * 1000:.0f} ms: {self.filled} "
+                    f"objects, {self.fill_late} late, {self.fill_expired} "
+                    f"expired")
+        if end is not None and not self.order.passed(*end):
+            self._fill_failed()
+
+    def _fill_failed(self) -> None:
+        """Stop waiting for the rest of the fill: on to the live
+        objects held."""
+        end, self._fill_end = self._fill_end, None
+        if end is not None:
+            self._release(self.order.skip_to(end[0], end[1] + 1,
+                                             _loop_time()))
+
+    def _on_fill_object(self, msg, size, recv_us, request_id) -> None:
+        if request_id != self._fill_rid:
+            return
+        if (self.order.budget_s is not None and not self._live_seen
+                and getattr(msg, 'status', None) in (None,
+                                                     ObjectStatus.NORMAL)):
+            self._fill_wait.append((msg, size, recv_us))
+            return
+        self._fill_object(msg, size, recv_us)
+
+    def _fill_object(self, msg, size, recv_us) -> None:
+        self._src, self._filling = 'fetch', True
+        try:
+            self._on_object(msg, size, recv_us, msg.group_id,
+                            getattr(msg, 'subgroup_id', 0))
+        finally:
+            self._src, self._filling = 'live', False
+
+    def _flush_fill(self) -> None:
+        """Place the fill objects held for the first live one."""
+        wait, self._fill_wait = self._fill_wait, []
+        for args in wait:
+            self._fill_object(*args)
+
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
+        if subgroup_id and not self.sliced:
+            self.sliced = True
+            self.order.reopen(group_id)
+        if self.sliced:
+            self._slice_ended(group_id, subgroup_id or 0, clean, reset_code)
+            return
         if not clean and self.repair_s:
             if reset_code == StreamResetCode.DELIVERY_TIMEOUT:
                 # Too late to repair, as are the groups the publisher
@@ -1138,13 +1372,52 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 return
         self._release(self.order.end_group(group_id, _loop_time()))
 
+    def _slice_ended(self, group: int, subgroup: int, clean: bool,
+                     reset_code: int = 0) -> None:
+        """A sliced track's subgroup stream ended: a reset loses the rest
+        of it, up to the next subgroup start, unless repaired."""
+        if clean:
+            return
+        first = self._sg_top.get((group, subgroup), subgroup - 1) + 1
+        if self._fill_end is not None and group == self._fill_end[0]:
+            # The fill brings the objects up to its end.
+            first = max(first, self._fill_end[1] + 1)
+        if self.repair_s:
+            if reset_code == StreamResetCode.DELIVERY_TIMEOUT:
+                # Too late to repair, as is what the publisher skips next.
+                if self._top_group is None or group >= self._top_group:
+                    self._top_group = self._dt_group = group
+            else:
+                later = [s for g, s in self._sg_top
+                         if g == group and s > subgroup]
+                if self._repair(group, first, group,
+                                end_object=min(later) if later else 0):
+                    return
+        self._release(self.order.cut(group, first, _loop_time()))
+
     def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
         status = getattr(msg, "status", None)
+        gid = getattr(msg, 'group_id', None)
+        gid = group_id if gid is None else gid
+        if subgroup_id:
+            if not self.sliced:
+                # A FIN of this group's subgroup 0 did not end it.
+                self.sliced = True
+                self.order.reopen(gid)
+            self._starting = msg.object_id == subgroup_id
         if self.repair_s and status in (None, ObjectStatus.NORMAL):
-            gid = getattr(msg, 'group_id', None)
-            self._seen(group_id if gid is None else gid, msg.object_id)
+            self._seen(gid, msg.object_id)
+        if self.sliced:
+            if gid > self._sg_group:
+                self._sg_group = gid
+                for k in [k for k in self._sg_top if k[0] < gid - 8]:
+                    del self._sg_top[k]
+            k = (gid, subgroup_id or 0)
+            if msg.object_id > self._sg_top.get(k, -1):
+                self._sg_top[k] = msg.object_id
         self._rx_us = recv_us
         super()._on_object(msg, size, recv_us, group_id, subgroup_id)
+        self._starting = False
         if status in (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK):
             gid = getattr(msg, 'group_id', None)
             gid = gid if gid is not None else group_id
@@ -1154,10 +1427,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _seen(self, group: int, obj: int) -> None:
         """Track the highest Object per group; a jump over whole groups
-        repairs them."""
+        repairs them, and on a sliced track a new group first seen past
+        its start repairs its head."""
         top = self._top_group
         if top is not None and group > top + 1 and top != self._dt_group:
             self._repair(top + 1, 0, group - 1)
+        if (top is not None and group > top and obj and self.sliced
+                and top != self._dt_group):
+            self._repair(group, 0, group, end_object=obj)
         if top is None or group > top:
             self._top_group = group
             for g in [g for g in self._top if g < group - 8]:
@@ -1291,24 +1568,59 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             now = _loop_time()
             self._release(self.order.push(
                 group_id, msg.object_id, None, now,
-                fetched=self._src == 'fetch',
+                fetched=self._src == 'fetch' and not self._filling,
+                start=self._starting,
                 media_at=self._media_time(payload, now)))
             return None
         return payload
 
     def _deliver(self, frame: LocFrame, group_id: int,
                  object_id: int) -> None:
+        if self._filling:
+            self._deliver_fill(frame, group_id, object_id)
+            return
         fetched = self._src == 'fetch'
         frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
         frame.src = self._src
         order = self.order
-        dropped = order.late_fetched + order.early
+        start = self._starting
         now = _loop_time()
+        media_at = self._media_time(frame.payload, now)
+        if not fetched and not self._live_seen:
+            self._live_seen = True
+            if self._fill_wait:
+                # Fill objects are judged on the clock this one set.
+                self._flush_fill()
+                now = _loop_time()
+        dropped = order.late_fetched + order.early
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
-                         media_at=self._media_time(frame.payload, now))
+                         start=start, media_at=media_at)
         if fetched and order.late_fetched + order.early == dropped:
             self.repaired += 1
         self._release(out)
+
+    def _deliver_fill(self, frame: LocFrame, group_id: int,
+                      object_id: int) -> None:
+        """A fill object: placed as live (its release is progress)
+        unless the order passed it or, with a budget, it is past its
+        deadline."""
+        frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
+        frame.src = 'fetch'
+        order = self.order
+        if order.passed(group_id, object_id):
+            self.fill_late += 1
+            return
+        now = _loop_time()
+        media_at = self._media_time(frame.payload, now)
+        item: Optional[LocFrame] = frame
+        if (order.budget_s is not None and media_at is not None
+                and media_at + order.budget_s <= now):
+            self.fill_expired += 1
+            item = None
+        else:
+            self.filled += 1
+        self._release(order.push(group_id, object_id, item, now,
+                                 start=self._starting, media_at=media_at))
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""

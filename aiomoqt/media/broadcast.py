@@ -403,6 +403,13 @@ class MediaPublisher:
         else:
             track._sub_for(self.session).state = TrackState.ANNOUNCED
 
+    async def add_catalog(self, catalog: Catalog) -> None:
+        """Serve `catalog` on the catalog track of a publisher made with
+        none, offered as start() offered the other tracks."""
+        self.catalog_track.catalog = catalog
+        self._by_name[CATALOG_TRACK_NAME] = self.catalog_track
+        await self.publish_track(self.catalog_track)
+
     def remove_track(self, name: str) -> None:
         """Route nothing more to track `name`; a SUBSCRIBE for it is
         refused (DOES_NOT_EXIST)."""
@@ -486,7 +493,8 @@ class MediaSubscriber:
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
     LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
-    and Object order, see MsftsTrackSubscriber).
+    and Object order, subscribed directly from the head of the group
+    open at its SUBSCRIBE, see MsftsTrackSubscriber `fill`).
 
     on_frame(track_name, frame, group_id, object_id) receives media;
     on_arrival(track_name, msg, recv_us, group_id, subgroup_id, frame)
@@ -743,7 +751,7 @@ class MediaSubscriber:
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
                 repair_s=self.repair_s,
-                deadline_s=self.deadline_ms / 1000)
+                deadline_s=self.deadline_ms / 1000, fill=True)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,
@@ -1524,7 +1532,11 @@ class MsftsFeeds:
             self._gap = False
             top = out._top_group
             if top is not None and gid > top and oid > 0 and out.repair_s:
-                out._repair(gid, 0, gid, end_object=oid)
+                # Skipped groups too: a _LocRepair does not look for them
+                # while this FETCH pends; an mpeg2ts track FETCHes its own.
+                first = (gid if isinstance(out, MsftsTrackSubscriber)
+                         else top + 1)
+                out._repair(first, 0, gid, end_object=oid)
         if gid > self._top:
             self._prune(gid - _KEEP_GROUPS)
             self._top = gid
@@ -1536,14 +1548,17 @@ class MsftsFeeds:
         """Holes against `f`'s object `oid` of subgroup `k`. A hole in
         `k` becomes `f`'s from the next Object due, FETCHing those before
         `oid` (True: take it); an object before that is a copy (False).
-        Holes in earlier groups are FETCHed to their group's end (None:
-        not settled here)."""
+        Holes in earlier groups, and in earlier subgroups of a sliced
+        track's group once `oid` opens a later one, are FETCHed to their
+        end (None: not settled here)."""
         holes, out = self._holes, self.track
         if out is None:
             return None
         due = holes.get(k)
         if due is None:
-            for h in [h for h in holes if h[0] < k[0]]:
+            later = oid == k[1] and getattr(out, 'sliced', False)
+            for h in [h for h in holes if h[0] < k[0]
+                      or (later and h[0] == k[0] and h[1] < k[1])]:
                 del holes[h]
                 out._stream_ended(h[0], h[1], clean=False)
             return None
