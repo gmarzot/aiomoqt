@@ -493,7 +493,8 @@ class MediaSubscriber:
     subscribes every LOC, CMAF, LOCMAF and mpeg2ts track it describes (a
     LOCMAF track only with a supported LOCMAF version and an init, an
     mpeg2ts track only with valid MSFTS fields; its frames come in Group
-    and Object order, see MsftsTrackSubscriber).
+    and Object order, subscribed directly from the head of the group
+    open at its SUBSCRIBE, see MsftsTrackSubscriber `fill`).
 
     on_frame(track_name, frame, group_id, object_id) receives media;
     on_arrival(track_name, msg, recv_us, group_id, subgroup_id, frame)
@@ -746,7 +747,7 @@ class MediaSubscriber:
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
                 repair_s=self.repair_s,
-                deadline_s=self.delivery_timeout / 1000)
+                deadline_s=self.delivery_timeout / 1000, fill=True)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,

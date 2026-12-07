@@ -92,6 +92,33 @@ class MediaOrder:
     def held(self) -> int:
         return sum(len(h) for h in self._held.values())
 
+    @property
+    def started(self) -> bool:
+        """An object was pushed, or start_at() called."""
+        return self._started
+
+    def skip_to(self, group: int, obj: int, now: float) -> List[tuple]:
+        """Stop waiting for what is missing before Location {group,
+        obj}: what is held before it goes out, and the order goes on from
+        there. Nothing changes once the order has passed it."""
+        out: List[tuple] = []
+        if not self._started or (group, obj) <= (self._group, self._next):
+            return out
+        held, due, fetched = self._held, self._due, self._fetched
+        for g in sorted(k for k in held if k <= group):
+            h = held[g]
+            for o in sorted(k for k in h if (g, k) < (group, obj)):
+                out.append((g, o, h.pop(o)))
+                due.pop((g, o), None)
+                fetched.discard((g, o))
+            if not h:
+                del held[g]
+        if group != self._group:
+            self._group, self._done = group, False
+        self._next = obj
+        self._settle(now, out, False)
+        return out
+
     def start_at(self, group: int, obj: int) -> None:
         """Start over at Location {group, obj}, nothing held."""
         self.drain()

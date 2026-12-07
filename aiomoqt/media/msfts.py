@@ -23,7 +23,11 @@ from typing import (
     Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set, Tuple, cast,
 )
 
-from ..types import MOQT_DEFAULT_PRIORITY, ObjectStatus, StreamResetCode
+from ..messages.params import D20ParamType, LocationFilter
+from ..types import (
+    MOQT_DEFAULT_PRIORITY, FetchType, MOQTRequestError, ObjectStatus,
+    ParamType, StreamResetCode,
+)
 from ..utils.timing import (
     OBJECT_TIMESTAMP, TIMESCALE, TIMESTAMP_MAPPING, encode_mapping,
     zigzag_encode,
@@ -1126,7 +1130,20 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     Once a subgroup other than 0 is seen the track is sliced (`sliced`):
     a subgroup's FIN no longer ends its group, End of Group does, and a
-    reset loses, or repairs, only the rest of that subgroup."""
+    reset loses, or repairs, only the rest of that subgroup.
+
+    With `fill`, a direct subscribe() also asks for the open group from
+    Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
+    FILL_PARAMETERS (d22 §3.4), earlier drafts by a Relative Joining
+    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2). The order
+    starts at that group's head, so fill and live objects go out as one
+    run. `filled` counts fill objects placed, `fill_late` those the
+    order had passed, `fill_expired` those already past their deadline,
+    dropped; with a budget, fill objects wait for the first live one,
+    the clock's reference."""
+
+    # Longest a fill may take; the order stops waiting for it sooner.
+    FILL_TIMEOUT_S = 30.0
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1135,7 +1152,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                  on_arrival: Optional[Callable] = None,
                  auth_token: Optional[bytes] = None,
                  timestamp_errors: str = 'cancel',
-                 repair_s: float = 0.0, deadline_s: float = 0.0):
+                 repair_s: float = 0.0, deadline_s: float = 0.0,
+                 fill: bool = False):
         super().__init__(session, namespace, cast(str, trackname),
                          on_frame=on_frame, auth_token=auth_token,
                          on_arrival=on_arrival,
@@ -1182,6 +1200,18 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
+        self.fill = fill
+        self.filled = 0
+        self.fill_late = 0
+        self.fill_expired = 0
+        # The fill's Request ID and the Location it ends at, inclusive.
+        self._fill_rid: Optional[int] = None
+        self._fill_end: Optional[Tuple[int, int]] = None
+        self._filling = False
+        self._pending_fill = False
+        # With a budget: fill objects held for the first live one.
+        self._fill_wait: List[tuple] = []
+        self._live_seen = False
 
     @property
     def repairs_late(self) -> int:
@@ -1191,9 +1221,137 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
+        if self.fill and self.trackname is not None and not args and not (
+                kwargs.keys() & {'filter_type', 'location_filter'}):
+            self._fill_ask(kwargs)
         await super().subscribe(*args, priority=priority, **kwargs)
         self.session.register_stream_end_handler(self.track_alias,
                                                  self._stream_ended)
+
+    def _fill_ask(self, kwargs: dict) -> None:
+        """Have the SUBSCRIBE in `kwargs` bring the open group's head."""
+        self._fill_end = None
+        self._pending_fill = True
+        if not self.session._profile.fetch_location_filter:
+            return
+        params = dict(kwargs.get('parameters') or {})
+        params[D20ParamType.FILL_PARAMETERS] = {
+            ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+        kwargs['parameters'] = params
+
+        def sent(request_id: int) -> None:
+            self._fill_rid = request_id
+            self.session.register_fetch_object_handler(
+                request_id, self._on_fill_object)
+        kwargs['on_sent'] = sent
+
+    def take_track_properties(self, msg) -> None:
+        super().take_track_properties(msg)
+        if self._pending_fill:
+            self._pending_fill = False
+            self._fill_start(msg)
+
+    def _fill_start(self, ok) -> None:
+        """SUBSCRIBE_OK: start the order at the head of the group its
+        Largest Object is in, and fetch that head below d20."""
+        largest = (getattr(ok, 'largest_group_id', None),
+                   getattr(ok, 'largest_object_id', None))
+        if not getattr(ok, 'content_exists', 0) or None in largest:
+            # Nothing published yet: the subscription starts at 0.
+            self._end_fill_ask()
+            return
+        g, o = largest
+        self._fill_end = (g, o)
+        if not self.order.started:
+            self.order.start_at(g, 0)
+        session = self.session
+        if session._profile.fetch_location_filter:
+            rid = self._fill_rid
+            if rid is None:
+                return
+            reply = None
+        else:
+            try:
+                msg = session.joining_fetch(
+                    ok.request_id, joining_start=0,
+                    fetch_type=FetchType.RELATIVE_JOINING)
+            except Exception as e:
+                logger.warning(f"msfts: {self.trackname}: joining FETCH "
+                               f"not sent: {e}")
+                self._fill_failed()
+                return
+            rid = self._fill_rid = msg.request_id
+            session.register_fetch_object_handler(rid, self._on_fill_object)
+            reply = session._await_response(rid)
+        asyncio.ensure_future(self._await_fill(rid, reply, _loop_time()))
+
+    def _end_fill_ask(self) -> None:
+        rid, self._fill_rid = self._fill_rid, None
+        if rid is not None:
+            self.session.unregister_fetch_object_handler(rid)
+
+    async def _await_fill(self, rid: int, reply, t0: float) -> None:
+        ok = True
+        if reply is not None:
+            try:
+                await reply
+            except MOQTRequestError as e:
+                logger.info(f"msfts: {self.trackname}: joining FETCH "
+                            f"refused: {e}")
+                ok = False
+            except Exception:
+                ok = False
+        if ok:
+            ok = await self.session.await_fetch_done(
+                rid, timeout=self.FILL_TIMEOUT_S)
+            if not ok:
+                cancel = getattr(self.session, 'cancel_fetch', None)
+                if cancel is not None:
+                    cancel(rid)
+        if self._fill_rid == rid:
+            self._fill_rid = None
+        self._flush_fill()
+        end = self._fill_end
+        logger.info(f"msfts: {self.trackname}: fill to "
+                    f"{end[0] if end else '?'}.{end[1] if end else '?'} "
+                    f"{'done' if ok else 'failed'} in "
+                    f"{(_loop_time() - t0) * 1000:.0f} ms: {self.filled} "
+                    f"objects, {self.fill_late} late, {self.fill_expired} "
+                    f"expired")
+        if end is not None and not self.order.passed(*end):
+            self._fill_failed()
+
+    def _fill_failed(self) -> None:
+        """Stop waiting for the rest of the fill: on to the live
+        objects held."""
+        end, self._fill_end = self._fill_end, None
+        if end is not None:
+            self._release(self.order.skip_to(end[0], end[1] + 1,
+                                             _loop_time()))
+
+    def _on_fill_object(self, msg, size, recv_us, request_id) -> None:
+        if request_id != self._fill_rid:
+            return
+        if (self.order.budget_s is not None and not self._live_seen
+                and getattr(msg, 'status', None) in (None,
+                                                     ObjectStatus.NORMAL)):
+            self._fill_wait.append((msg, size, recv_us))
+            return
+        self._fill_object(msg, size, recv_us)
+
+    def _fill_object(self, msg, size, recv_us) -> None:
+        self._src, self._filling = 'fetch', True
+        try:
+            self._on_object(msg, size, recv_us, msg.group_id,
+                            getattr(msg, 'subgroup_id', 0))
+        finally:
+            self._src, self._filling = 'live', False
+
+    def _flush_fill(self) -> None:
+        """Place the fill objects held for the first live one."""
+        wait, self._fill_wait = self._fill_wait, []
+        for args in wait:
+            self._fill_object(*args)
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
@@ -1221,6 +1379,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         if clean:
             return
         first = self._sg_top.get((group, subgroup), subgroup - 1) + 1
+        if self._fill_end is not None and group == self._fill_end[0]:
+            # The fill brings the objects up to its end.
+            first = max(first, self._fill_end[1] + 1)
         if self.repair_s:
             if reset_code == StreamResetCode.DELIVERY_TIMEOUT:
                 # Too late to repair, as is what the publisher skips next.
@@ -1407,25 +1568,59 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             now = _loop_time()
             self._release(self.order.push(
                 group_id, msg.object_id, None, now,
-                fetched=self._src == 'fetch', start=self._starting,
+                fetched=self._src == 'fetch' and not self._filling,
+                start=self._starting,
                 media_at=self._media_time(payload, now)))
             return None
         return payload
 
     def _deliver(self, frame: LocFrame, group_id: int,
                  object_id: int) -> None:
+        if self._filling:
+            self._deliver_fill(frame, group_id, object_id)
+            return
         fetched = self._src == 'fetch'
         frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
         frame.src = self._src
         order = self.order
-        dropped = order.late_fetched + order.early
+        start = self._starting
         now = _loop_time()
+        media_at = self._media_time(frame.payload, now)
+        if not fetched and not self._live_seen:
+            self._live_seen = True
+            if self._fill_wait:
+                # Fill objects are judged on the clock this one set.
+                self._flush_fill()
+                now = _loop_time()
+        dropped = order.late_fetched + order.early
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
-                         start=self._starting,
-                         media_at=self._media_time(frame.payload, now))
+                         start=start, media_at=media_at)
         if fetched and order.late_fetched + order.early == dropped:
             self.repaired += 1
         self._release(out)
+
+    def _deliver_fill(self, frame: LocFrame, group_id: int,
+                      object_id: int) -> None:
+        """A fill object: placed as live (its release is progress)
+        unless the order passed it or, with a budget, it is past its
+        deadline."""
+        frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
+        frame.src = 'fetch'
+        order = self.order
+        if order.passed(group_id, object_id):
+            self.fill_late += 1
+            return
+        now = _loop_time()
+        media_at = self._media_time(frame.payload, now)
+        item: Optional[LocFrame] = frame
+        if (order.budget_s is not None and media_at is not None
+                and media_at + order.budget_s <= now):
+            self.fill_expired += 1
+            item = None
+        else:
+            self.filled += 1
+        self._release(order.push(group_id, object_id, item, now,
+                                 start=self._starting, media_at=media_at))
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""
