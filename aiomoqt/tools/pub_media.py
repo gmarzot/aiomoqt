@@ -141,6 +141,9 @@ _FRAME_MS = 20
 # LOCMAF audio from --mp4 by default: ~1 s groups, so deltas carry most
 # frames.
 _LOCMAF_AUDIO_GROUP_US = 1_000_000
+# LOC and CMAF audio by default: each group opens a subgroup stream per
+# subscriber.
+_AUDIO_FRAMES_PER_GROUP = 10
 
 
 def parse_args():
@@ -368,8 +371,8 @@ def parse_args():
     map_group.add_argument(
         '--audio-frames-per-group', type=int, default=None, metavar='N',
         help='Audio frames per group, 1-100, one object each (default: '
-             '1; locmaf: about 1 s). cmaf and locmaf: a group is one CMAF '
-             'fragment of N one-frame chunks.')
+             '10; locmaf: about 1 s; --datagram: 1). cmaf and locmaf: a '
+             'group is one CMAF fragment of N one-frame chunks.')
     map_group.add_argument(
         '--audio-subgroups', choices=('group', 'object'), default='group',
         help='Audio objects to subgroup streams, as --video-subgroups. '
@@ -1652,13 +1655,15 @@ def _sample_us(source) -> int:
 
 
 def _audio_per_group(args, frame_us: float) -> int:
-    """Audio frames per group: --audio-frames-per-group, else 1, or about
-    1 s of frames for locmaf."""
+    """Audio frames per group: --audio-frames-per-group, else about 1 s of
+    frames for locmaf, 1 for datagrams, 10 otherwise."""
     if args.audio_frames_per_group:
         return args.audio_frames_per_group
     if args.packaging == PACKAGING_LOCMAF:
         return math.ceil(_LOCMAF_AUDIO_GROUP_US / frame_us)
-    return 1
+    if args.datagram:
+        return 1
+    return _AUDIO_FRAMES_PER_GROUP
 
 
 def _frindell_for(mp4: _Mp4Pass, per_group=None):

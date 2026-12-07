@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - The `abr` extra takes cymedia 0.1.4 or later: in realtime mode a rung keeps its first group, where most NVENC rungs lost it at every start.
+- `pub_media` LOC and CMAF audio defaults to 10 frames per group (was 1), so each subscriber opens a tenth of the subgroup streams; `--audio-frames-per-group 1` restores one frame per group. LOCMAF (~1 s) and `-D` audio (1) are unchanged.
 - Requires aiopquic 0.8.0rc3 or later.
 - `sub_bench --rendezvous-timeout SEC` (d18+, with `-T`) sends RENDEZVOUS_TIMEOUT on its SUBSCRIBE, so a relay holds it for a publisher not yet there; `cli.add_rendezvous()` in the shared grid.
 - aiomoqt-relay's warning that the send lanes are over `--cache-bytes`, and `--status-dir`'s platform `streams`, show aiopquic's unreleased streams and undrained RX events (null on an aiopquic without the counters).
