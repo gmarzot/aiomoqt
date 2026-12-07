@@ -730,6 +730,49 @@ async def test_a_subgroup_its_session_closed_waits_for_another(monkeypatch):
     source.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["reset_first", "copy_first"])
+async def test_a_reset_partial_copy_leaves_the_subgroup_to_another(
+        monkeypatch, order):
+    """Two tracks whose group 5 is cut on one session: video's whole copy
+    comes on another, audio's does not."""
+    monkeypatch.setattr(edge, "CLOSED_HOLD_S", 0.05)
+    node = _node()
+    w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
+    source = FabricSource(node)
+    ends = []
+    hashes = {n: track_hashes(NS, n).fullname for n in (b"video", b"audio")}
+    for name, h in hashes.items():
+        source.register_object_handler(h, lambda *a: None)
+        source.register_stream_end_handler(
+            h, lambda gid, sgid, clean, reset_code, n=name: ends.append(
+                (n, gid, clean)))
+        source.subscribe(NS, name)
+    for sid, h in ((3, hashes[b"video"]), (7, hashes[b"audio"])):
+        w1.session.stream_data(sid, _stream_bytes(1, h, 5, [b"x"],
+                                                  eog=False), False)
+    whole = _stream_bytes(1, hashes[b"video"], 5, [b"x", b"z"])
+    if order == "copy_first":
+        w2.session.stream_data(3, whole, False)
+    w1.session.stream_reset(3)
+    w1.session.stream_reset(7)
+    assert ends == []
+    if order == "reset_first":
+        w2.session.stream_data(3, whole, False)
+    await asyncio.sleep(0.15)
+    assert ends == [(b"audio", 5, False)]
+    w2.session.stream_data(3, b"", True)
+    assert ends == [(b"audio", 5, False), (b"video", 5, True)]
+    # With one session up, a reset ends its subgroup at once.
+    w2.close()
+    w1.session.stream_data(11, _stream_bytes(1, hashes[b"video"], 6, [b"x"],
+                                             eog=False), False)
+    w1.session.stream_reset(11)
+    assert ends[-1] == (b"video", 6, False)
+    source.close()
+
+
 def test_pull_binds_one_sink_per_track():
     node = _node()
     a, b = object(), object()

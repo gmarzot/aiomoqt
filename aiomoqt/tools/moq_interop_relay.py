@@ -9277,8 +9277,7 @@ class _Fabric:
 
     def _sync_hops(self, e) -> None:
         """One hop per session holding the track's SNS. A new hop taking
-        nodes from another live session starts after the last group the
-        other hop opened a stream for: groups up to it stay there."""
+        nodes from another live session starts where _handover() says."""
         held = e.ftrack.origin.sns
         seen = e.nodes
         e.nodes = {sid: set(sns.nodes) for sid, sns in held.items()}
@@ -9287,12 +9286,12 @@ class _Fabric:
         for sid, nodes in e.nodes.items():
             if sid in e.hops:
                 continue
-            tops = [e.hops[old].top_group for old, was in seen.items()
+            olds = [old for old, was in seen.items()
                     if old != sid and old in e.hops and old in live
-                    and was & nodes]
-            tops = [t for t in tops if t is not None]
-            if tops:
-                starts[sid] = (max(tops) + 1, 0)
+                    and was & nodes
+                    and e.hops[old].top_group is not None]
+            if olds:
+                starts[sid] = (self._handover(e, olds), 0)
         for sid in [sid for sid in e.hops if sid not in held
                     and not e.ftrack.retiring(sid)]:
             self._drop_hop(e, sid)
@@ -9305,6 +9304,25 @@ class _Fabric:
             e.hops[sid] = hop
             if e.track is not None:
                 self._add_hop(e, hop, starts.get(sid))
+
+    def _handover(self, e, olds) -> int:
+        """The first group of a hop taking nodes from the sessions `olds`:
+        the one after the last they opened. A session that keeps the track
+        for other nodes shrinks its set at once, and the SNS_ADV can pass
+        the group in flight, so that group is sent on the new hop too."""
+        track = e.track
+        shrunk = []
+        for hop in (e.hops[sid] for sid in olds
+                    if sid in e.ftrack.origin.sns):
+            top = hop.top_group
+            in_flight = (track is not None and track.largest is not None
+                         and track.largest[0] == top and hop.top_open
+                         and any(oid == 0 for oid, _ in
+                                 track._cache.group_oids(top)))
+            shrunk.append(top if in_flight else top + 1)
+        if shrunk:
+            return min(shrunk)
+        return max(e.hops[sid].top_group for sid in olds) + 1
 
     def _add_hop(self, e, hop, start=None) -> None:
         """Join the fan-out live, or from `start` with the cached objects
