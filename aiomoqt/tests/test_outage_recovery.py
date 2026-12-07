@@ -122,26 +122,26 @@ def test_delivery_timeout_params_per_draft(draft, want):
     assert delivery_timeout_params(_Draft(draft), 0) == {}
 
 
-@pytest.mark.parametrize('value, want', [
-    (None, (0, 0)),
-    ('250', (250, 250)),
-    ('250,0', (250, 0)),
-    ('250,100', (250, 100)),
-    ('0,100', (0, 100)),
+@pytest.mark.parametrize('flags, want', [
+    ([], (0, 0)),
+    (['--delivery-timeout', '250'], (250, 250)),
+    (['--delivery-timeout', '0', '--deadline', '250'], (0, 250)),
+    (['--deadline', '250'], (0, 250)),
+    (['--delivery-timeout', '250', '--deadline', '100'], (250, 100)),
 ])
-def test_sub_media_delivery_timeout_flag(monkeypatch, value, want):
-    argv = ['sub_media', '-Q', '-p', '4433']
-    if value is not None:
-        argv += ['--delivery-timeout', value]
-    monkeypatch.setattr(sys, 'argv', argv)
-    args = sub_media.parse_args()
-    assert (args.delivery_timeout, args.delivery_ask) == want
-
-
-@pytest.mark.parametrize('value', ['-1', '250,-1', 'x', '250,', '1,2,3'])
-def test_sub_media_delivery_timeout_rejects(monkeypatch, value):
+def test_sub_media_delivery_timeout_and_deadline(monkeypatch, flags, want):
     monkeypatch.setattr(sys, 'argv', ['sub_media', '-Q', '-p', '4433',
-                                      '--delivery-timeout', value])
+                                      *flags])
+    args = sub_media.parse_args()
+    assert (args.delivery_timeout, args.deadline) == want
+
+
+@pytest.mark.parametrize('flags', [['--delivery-timeout', '-1'],
+                                   ['--deadline', '-1'],
+                                   ['--delivery-timeout', 'x']])
+def test_sub_media_delivery_timeout_rejects(monkeypatch, flags):
+    monkeypatch.setattr(sys, 'argv', ['sub_media', '-Q', '-p', '4433',
+                                      *flags])
     with pytest.raises(SystemExit):
         sub_media.parse_args()
 

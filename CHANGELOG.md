@@ -2,7 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
-- `sub_media --delivery-timeout MS,ASK` sets the receiver deadline (MS) apart from the delivery timeout asked of the publisher (ASK, default MS; 0 asks none); `MediaSubscriber`, `MediaFeeds` and `MsftsFeeds` take `deadline_ms` beside `delivery_timeout`.
+- `sub_media --deadline MS` sets the receiver playout deadline apart from `--delivery-timeout`, the DELIVERY_TIMEOUT sent to the publisher; it defaults to `--delivery-timeout`. `MediaSubscriber`, `MediaFeeds` and `MsftsFeeds` take `deadline_ms` beside `delivery_timeout`.
 - The `abr` extra takes cymedia 0.1.4 or later: in realtime mode a rung keeps its first group, where most NVENC rungs lost it at every start.
 - Requires aiopquic 0.8.0rc3 or later.
 - `sub_bench --rendezvous-timeout SEC` (d18+, with `-T`) sends RENDEZVOUS_TIMEOUT on its SUBSCRIBE, so a relay holds it for a publisher not yet there; `cli.add_rendezvous()` in the shared grid.
