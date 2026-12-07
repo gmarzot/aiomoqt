@@ -78,6 +78,25 @@ class _TsSource(PublishedTrack):
             await out.write(g, o, payload, group_start=o == 0)
 
 
+class _SlicedSource(_TsSource):
+    """_TsSource with a new subgroup every SLICE objects of a group."""
+
+    SLICE = 4
+
+    async def produce(self, out):
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        first = self.objects[0][0]
+        for g, o, n, payload in self.objects:
+            delay = t0 + (g - first + o / n) * GROUP_S - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if o and o % self.SLICE == 0:
+                await out.write(g, o, payload, subgroup_start=True)
+            else:
+                await out.write(g, o, payload, group_start=o == 0)
+
+
 class _MuteSource(_TsSource):
     """Accepts SUBSCRIBE, sends nothing."""
 
@@ -190,22 +209,26 @@ def _carrying(feeds, url):
 # -- sub_media --ha through two relays --------------------------------------
 
 @requires_certs
-@pytest.mark.parametrize('mode, draft, use_quic', [
-    (MERGE, 18, True), (MERGE, 22, False),
-    (FAILOVER, 18, False), (FAILOVER, 22, True),
+@pytest.mark.parametrize('mode, draft, use_quic, sliced', [
+    (MERGE, 18, True, False), (MERGE, 22, False, False),
+    (FAILOVER, 18, False, False), (FAILOVER, 22, True, False),
+    (MERGE, 22, True, True), (FAILOVER, 18, False, True),
 ], ids=['merge-d18-quic', 'merge-d22-wt', 'failover-d18-wt',
-        'failover-d22-quic'])
+        'failover-d22-quic', 'merge-d22-quic-sliced',
+        'failover-d18-wt-sliced'])
 async def test_relay_lost_restarted_and_rejoined(monkeypatch, capsys,
                                                  tmp_path, mode, draft,
-                                                 use_quic):
+                                                 use_quic, sliced):
     """Relay A killed, restarted and rejoined, then relay B killed: the
     output is the source's, CC-clean, no Object lost, and the per-relay
-    stats show the takeovers."""
+    stats show the takeovers; also with several subgroups per group."""
     objects = _objects(64)
     source = b''.join(o[3] for o in objects)
     ns = f'ha/{mode}'
     relays = _Relays(tmp_path, draft)
     made = []
+    if sliced:
+        monkeypatch.setattr(_Publisher, 'source', _SlicedSource)
 
     class Feeds(MsftsFeeds):
         def __init__(self, *a, **kw):
@@ -295,6 +318,7 @@ async def test_relay_lost_restarted_and_rejoined(monkeypatch, capsys,
         assert ha['switches'] == 2, (ha, err)
         assert ha['repair']['fetches'] >= 1, (ha, err)
     assert f"{mode}: {ha['switches']} switches" in err
+    assert made[0].track.sliced == sliced
 
 
 @requires_certs

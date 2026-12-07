@@ -1205,7 +1205,7 @@ class PublishedTrack(Track):
                               extensions, self.priority, charge)
 
     def _on_produced(self, group_id: int, object_id: int, payload: bytes,
-                     extensions) -> None:
+                     extensions, subgroup_id: int = 0) -> None:
         """FanoutDelivery.on_write: a produce() object, numbered once."""
         loc = (group_id, object_id)
         largest = self._largest
@@ -1218,8 +1218,6 @@ class PublishedTrack(Track):
             subgroup_id = None
         elif mapping is StreamMapping.PER_OBJECT:
             subgroup_id = object_id
-        else:
-            subgroup_id = 0
         self._history.add(group_id, object_id, payload, subgroup_id,
                           extensions, self.priority)
 
