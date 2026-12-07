@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import os
 import time
 from collections import Counter, deque
 from enum import Enum
@@ -1203,6 +1204,13 @@ class SendLane:
         self.shed_bytes = 0      # bytes shed, the transport's included
         self.sheds = 0           # shed episodes
         self.expired = 0         # objects past the delivery timeout (§8)
+        # Of those, objects dropped as predicted to arrive past it: with
+        # AIOMOQT_PREDICT_LATE=1, on a sliced writer, age plus half the
+        # smoothed RTT plus the bytes queued ahead at the pacing rate.
+        self.predicted = 0
+        self._predict = os.environ.get("AIOMOQT_PREDICT_LATE") == "1"
+        self._path = (0.0, 0.0)  # (one-way s, pacing bytes/s) as last read
+        self._path_at = 0.0
         # False while the peer's Forward State is 0 (§5.1): nothing is
         # sent, and the lane resumes at a later group.
         self.gate = True
@@ -1642,6 +1650,24 @@ class SendLane:
         finally:
             self.busy = False
 
+    def _predicted_late(self, item, deadline: float) -> bool:
+        """Object `item` would reach the peer past `deadline`."""
+        writer = self.writer
+        if not getattr(writer, "sliced", False):
+            return False
+        now = time.monotonic()
+        if now - self._path_at > 0.02:
+            self._path_at = now
+            q = _path_quality(writer.session)
+            self._path = ((q.get("rtt") or 0) / 2e6,
+                          float(q.get("pacing_rate") or 0))
+        owd, rate = self._path
+        ahead = writer.tx_queued() / rate if rate else 0.0
+        if now - item[3] + owd + ahead <= deadline:
+            return False
+        self.predicted += 1
+        return True
+
     async def _run(self) -> None:
         writer = self.writer
         ends = getattr(writer, "ends_stream", None)
@@ -1684,7 +1710,9 @@ class SendLane:
                     continue
                 deadline = self._deadline
                 if (deadline is not None and item[3] is not None
-                        and time.monotonic() - item[3] > deadline):
+                        and (time.monotonic() - item[3] > deadline
+                             or (self._predict
+                                 and self._predicted_late(item, deadline)))):
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]

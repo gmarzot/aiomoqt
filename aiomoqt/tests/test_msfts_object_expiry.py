@@ -276,6 +276,27 @@ async def test_whole_group_streams_keep_the_fin_timer():
     await fan.close()
 
 
+async def test_predicted_late_drops_before_the_write(monkeypatch):
+    """AIOMOQT_PREDICT_LATE=1: an object whose age plus half the RTT is
+    past the timeout is not written; a younger one is."""
+    monkeypatch.setenv('AIOMOQT_PREDICT_LATE', '1')
+    peer = _TxPeer()
+    peer._quic.path_quality = lambda: {'rtt': 180_000, 'pacing_rate': 0}
+    fan, lane, _d = _per_object(peer, deadline=0.1)
+    await _put(fan, 0, 0)
+    await _put(fan, 0, 1)
+    peer.gate.clear()
+    await _put(fan, 0, 2)                # its open waits
+    await _put(fan, 0, 3)                # 30 ms old + 90 ms one way
+    await asyncio.sleep(0.03)
+    await fan.write(0, 4, b'0.4', subgroup_start=True)
+    peer.gate.set()
+    fan.end_group()
+    await fan.close()
+    assert [x[1] for x in _layout(peer)] == [0, 1, 2, 4]
+    assert lane.expired == lane.predicted == 1
+
+
 # -- loopback: pub_media to sub_media -----------------------------------------
 
 @requires_certs
