@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import time
 from functools import partial
 from typing import (
     Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union,
 )
 
 from ..context import profile_for
+from ..delivery import StreamMapping
 from ..messages import SubgroupHeader
 from ..track import (
     SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack, SubscribedTrack, TrackState,
@@ -37,13 +39,19 @@ from .catalog import (
     Catalog, CatalogError, CATALOG_TRACK_NAME, MEDIA_PACKAGINGS,
     PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, is_msf01,
 )
-from .loc import LocTrackPublisher, LocTrackSubscriber
+from .fec import (
+    IMMUTABLE_PROPERTIES, REPAIR_PRIORITY, UNIT_OVERHEAD, Block,
+    BlockDecoder, BlockEncoder, FecConfig, FecError, Unit,
+    immutable_properties, symbols_for, unit,
+)
+from .loc import LocFrame, LocTrackPublisher, LocTrackSubscriber
 from .locmaf import (
     LocmafError, LocmafTrackSubscriber, SUPPORTED_LOCMAF_VERSIONS,
     TrackContext,
 )
 from .msfts import (
-    MsftsError, MsftsTrack, MsftsTrackSubscriber, _in_time, _srtt_s,
+    MsftsError, MsftsTrack, MsftsTrackPublisher, MsftsTrackSubscriber,
+    _in_time, _srtt_s,
 )
 from .order import MediaClock, MediaOrder
 
@@ -512,7 +520,10 @@ class MediaSubscriber:
     `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
     mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
-    the catalog through another relay as well.
+    the catalog through another relay as well. With `fec` (experimental)
+    an mpeg2ts track whose catalog entry declares reed-solomon repair is
+    taken with its repair tracks (FecMsftsTrackSubscriber); not with
+    `feeds`.
     """
 
     def __init__(self, session, namespace: str, *,
@@ -525,9 +536,10 @@ class MediaSubscriber:
                  repair_s: float = 0.0,
                  feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None,
                  delivery_timeout: int = 0,
-                 deadline_ms: Optional[int] = None):
+                 deadline_ms: Optional[int] = None, fec: bool = False):
         self.session = session
         self.namespace = namespace
+        self.fec = fec
         self.timestamp_errors = timestamp_errors
         self.repair_s = repair_s
         self.delivery_timeout = delivery_timeout
@@ -746,12 +758,15 @@ class MediaSubscriber:
                          timestamp_errors=self.timestamp_errors)
         namespace = entry.namespace or self.namespace
         if ts is not None:
-            sub = MsftsTrackSubscriber(
+            fec = self._fec_config(entry)
+            kw = {} if fec is None else {'fec': fec}
+            sub = (MsftsTrackSubscriber if fec is None
+                   else FecMsftsTrackSubscriber)(
                 self.session, namespace, name, packet_size=ts.packet_size,
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
                 repair_s=self.repair_s,
-                deadline_s=self.deadline_ms / 1000, fill=True)
+                deadline_s=self.deadline_ms / 1000, fill=True, **kw)
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,
@@ -780,6 +795,296 @@ class MediaSubscriber:
             self.tracks.pop(name, None)
             raise
         return sub
+
+    def _fec_config(self, entry) -> Optional[FecConfig]:
+        """The repair `entry` declares, when `fec` asks for it and this
+        subscriber can take it."""
+        if not self.fec or 'fec' not in entry.extra:
+            return None
+        if self.feeds is not None:
+            logger.info(f"MediaSubscriber: {entry.name!r}: no FEC through "
+                        f"several feeds")
+            return None
+        try:
+            cfg = FecConfig.from_catalog(
+                entry.name, entry.extra['fec'],
+                [t.to_dict() for t in self.catalog.tracks])
+        except FecError as e:
+            logger.warning(f"MediaSubscriber: {entry.name!r}: FEC off: {e}")
+            return None
+        if cfg is None:
+            logger.info(f"MediaSubscriber: {entry.name!r}: no FEC scheme "
+                        f"implemented here")
+        return cfg
+
+
+# -- FEC repair for mpeg2ts tracks (experimental) ----------------------------
+
+# A block not filled this long after it opened closes, so a slow feed's
+# objects get their repair in time.
+FEC_BLOCK_SPAN_S = 0.1
+
+
+class FecRepairTrack(LocTrackPublisher):
+    """One repair layer (draft-ramadan-moq-fec-core-01 §7): each object
+    one repair object, in the Group of its block's extended SS_Start, sent
+    as a datagram at `priority`. Blocks are offered whole or not at all."""
+
+    _session_properties = False
+
+    def __init__(self, session, namespace: str, trackname: str, *,
+                 priority: int = REPAIR_PRIORITY, queue_size: int = 1024):
+        super().__init__(session, namespace, trackname, priority=priority,
+                         mapping=StreamMapping.DATAGRAM,
+                         config_property=None, queue_size=queue_size)
+        self.dropped_blocks = 0
+
+    def _timestamp_ids(self, session) -> tuple:
+        return ()
+
+    def _prepare(self, frame: LocFrame, group_id: int,
+                 obj_id: int) -> Optional[bytes]:
+        return frame.payload
+
+    def _object_extensions(self, frame: LocFrame, group_start: bool,
+                           session=None) -> Dict[int, Any]:
+        return {}
+
+    def offer(self, group_id: int, payloads: List[bytes]) -> bool:
+        """Queue one block's repair objects; False when no peer takes
+        them or the queue cannot hold them all."""
+        if self.demand[0] == 0:
+            return False
+        q = self._frames
+        if q.maxsize - q.qsize() < len(payloads):
+            self.dropped_blocks += 1
+            return False
+        for j, payload in enumerate(payloads):
+            q.put_nowait(LocFrame(payload, j == 0, 0, None, group_id))
+        return True
+
+
+class _AfterWrite:
+    """A produce() output that tells its track each object was written."""
+
+    def __init__(self, out, track: "FecMsftsTrackPublisher"):
+        self._out = out
+        self._track = track
+
+    def __getattr__(self, name):
+        return getattr(self._out, name)
+
+    async def write(self, *args, **kwargs):
+        track = self._track
+        track._writing = True
+        try:
+            return await self._out.write(*args, **kwargs)
+        finally:
+            track._writing = False
+            track._emit()
+
+
+class FecMsftsTrackPublisher(MsftsTrackPublisher):
+    """An mpeg2ts track protected by Reed-Solomon repair (experimental):
+    object carriage of draft-ramadan-moq-fec-core-01 §6.1, one instance.
+    Each object carries its SS_ID (FEC Source Info, 0x85) in Immutable
+    Properties; a block closes at K symbols, or `block_span_s` after it
+    opened, and its repair objects go to each of `repair_tracks` once
+    its source objects were written. Repair is computed only for a layer
+    some peer takes. An object over K symbols goes unprotected
+    (`unprotected`)."""
+
+    def __init__(self, session, namespace: str, trackname: str, *,
+                 fec: FecConfig, block_span_s: float = FEC_BLOCK_SPAN_S,
+                 first_ss_id: Optional[int] = None, **kwargs):
+        super().__init__(session, namespace, trackname, **kwargs)
+        fec.check()
+        self.fec = BlockEncoder(fec, first_ss_id)
+        self.repair_tracks = [
+            FecRepairTrack(session, namespace, layer.name,
+                           priority=layer.priority)
+            for layer in fec.layers]
+        self.block_span_s = block_span_s
+        self.unprotected = 0
+        self.repair_blocks = 0
+        self._ready: List[Block] = []
+        self._writing = False
+        self._imm_len: Dict[bool, int] = {}
+
+    def _prepare(self, frame: LocFrame, group_id: int,
+                 obj_id: int) -> Optional[bytes]:
+        payload = super()._prepare(frame, group_id, obj_id)
+        if payload is None:
+            return None
+        enc = self.fec
+        vi64 = self.session._profile.vi64
+        size = self._imm_len.get(vi64)
+        if size is None:
+            size = self._imm_len[vi64] = len(immutable_properties(0, vi64))
+        n = symbols_for(UNIT_OVERHEAD + size + len(payload),
+                        enc.config.symbol_size)
+        ss, closed = enc.place(n)
+        if closed is not None:
+            self._ready.append(closed)
+        if ss is None:
+            self.unprotected += 1
+            return payload
+        imm = immutable_properties(ss, vi64)
+        frame.extensions = {**(frame.extensions or {}),
+                            IMMUTABLE_PROPERTIES: imm}
+        opened = not enc.open
+        full = enc.add(unit(group_id, obj_id, imm, payload), n)
+        if full is not None:
+            self._ready.append(full)
+        elif opened and self.block_span_s:
+            asyncio.get_running_loop().call_later(
+                self.block_span_s, self._span_ended, enc.blocks)
+        return payload
+
+    def _span_ended(self, blocks: int) -> None:
+        """The block open since `blocks` were closed closes now."""
+        if self.fec.blocks != blocks or not self.fec.open:
+            return
+        self._ready.append(self.fec.close())
+        if not self._writing:
+            self._emit()
+
+    def _emit(self) -> None:
+        """Repair for every closed block, its source objects written."""
+        ready, self._ready = self._ready, []
+        for block in ready:
+            for i, track in enumerate(self.repair_tracks):
+                if track.demand[0] == 0:
+                    continue
+                track.offer(block.ext_start, [
+                    r.encode() for r in self.fec.repair(block, i)])
+            self.repair_blocks += 1
+
+    async def produce(self, out) -> None:
+        try:
+            await super().produce(_AfterWrite(out, self))
+        finally:
+            last = self.fec.close()
+            if last is not None:
+                self._ready.append(last)
+            self._emit()
+            for track in self.repair_tracks:
+                await track.finish()
+
+
+class _Rebuilt:
+    """A rebuilt object, shaped as a received one."""
+    status = None
+    subgroup_id = 0
+
+    def __init__(self, u: Unit):
+        self.group_id = u.group_id
+        self.object_id = u.object_id
+        self.payload = u.payload
+        self.extensions = {IMMUTABLE_PROPERTIES: u.immutable}
+
+
+class FecMsftsTrackSubscriber(MsftsTrackSubscriber):
+    """An mpeg2ts track taken with its Reed-Solomon repair tracks
+    (experimental; draft-ramadan-moq-fec-core-01 §9). Each object's
+    FEC Source Info places it in its block; a block that lacks objects is
+    decoded once it holds as many symbols as its length, and its rebuilt
+    objects go into the order as frames whose `src` is "fec" (`rebuilt`
+    counts those it placed). Repair of a block the order has passed is
+    dropped. `hold`, for tests: (group, object) -> seconds a live object
+    is held back (0 drops it), None to pass it."""
+
+    hold: Optional[Callable[[int, int], Optional[float]]] = None
+
+    def __init__(self, *args, fec: FecConfig, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fec_config = fec
+        self.fec: Optional[BlockDecoder] = None
+        self.repair_subs: List[SubscribedTrack] = []
+        self.rebuilt = 0
+        self._rebuilding = False
+
+    async def subscribe(self, *args, **kwargs):
+        cfg = self.fec_config
+        self.fec = BlockDecoder(cfg, self.session._profile.vi64)
+        await super().subscribe(*args, **kwargs)
+        for i, layer in enumerate(cfg.layers):
+            floor = cfg.offset(i) + layer.repair_symbols if i else 0
+            track = SubscribedTrack(
+                self.session, self.namespace, layer.name,
+                on_object=partial(self._on_repair, floor),
+                timestamp_errors='report')
+            try:
+                await track.subscribe(priority=layer.priority)
+            except MOQTRequestError as e:
+                logger.warning(f"msfts: {self.trackname}: repair track "
+                               f"{layer.name!r} refused: {e}")
+                continue
+            self.repair_subs.append(track)
+
+    def _on_object(self, msg, size, recv_us, group_id, subgroup_id) -> None:
+        hold = self.hold
+        if hold is not None and not self._rebuilding and self._src == 'live':
+            gid = getattr(msg, 'group_id', None)
+            delay = hold(group_id if gid is None else gid, msg.object_id)
+            if delay is not None:
+                if delay > 0:
+                    asyncio.get_running_loop().call_later(
+                        delay, self._arrive, msg, size, recv_us, group_id,
+                        subgroup_id)
+                return
+        self._arrive(msg, size, recv_us, group_id, subgroup_id)
+
+    def _arrive(self, msg, size, recv_us, group_id, subgroup_id) -> None:
+        super()._on_object(msg, size, recv_us, group_id, subgroup_id)
+        dec = self.fec
+        if (dec is None or self._rebuilding
+                or getattr(msg, 'status', None) not in (None,
+                                                        ObjectStatus.NORMAL)):
+            return
+        imm = (msg.extensions or {}).get(IMMUTABLE_PROPERTIES)
+        if imm is None:
+            return
+        gid = getattr(msg, 'group_id', None)
+        self._place(dec.source(group_id if gid is None else gid,
+                               msg.object_id, imm, msg.payload), recv_us)
+
+    def _on_repair(self, floor: int, msg, size, recv_us, group_id,
+                   subgroup_id) -> None:
+        dec = self.fec
+        if dec is None or getattr(msg, 'status', None) not in (
+                None, ObjectStatus.NORMAL):
+            return
+        gid = getattr(msg, 'group_id', None)
+        dec.prune(self.order.passed)
+        self._place(dec.repair(group_id if gid is None else gid,
+                               msg.payload, floor), recv_us)
+
+    def _place(self, units: List[Unit], recv_us) -> None:
+        if not units:
+            return
+        order, prev, filling = self.order, self._src, self._filling
+        self._rebuilding, self._src, self._filling = True, 'fec', False
+        try:
+            for u in units:
+                if order.passed(u.group_id, u.object_id):
+                    continue
+                late = order.late
+                super()._on_object(_Rebuilt(u), len(u.payload),
+                                   recv_us or int(time.time() * 1e6),
+                                   u.group_id, 0)
+                if order.late == late:
+                    self.rebuilt += 1
+        finally:
+            self._rebuilding, self._src = False, prev
+            self._filling = filling
+
+    def _done(self, msg) -> None:
+        if not self.ended:
+            for track in self.repair_subs:
+                with contextlib.suppress(Exception):
+                    track.unsubscribe()
+        super()._done(msg)
 
 
 # Merge state kept for this many groups behind the newest.

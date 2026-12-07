@@ -234,6 +234,8 @@ def test_skip_to_releases_what_is_held_and_goes_on():
     o.start_at(5, 0)
     assert o.push(5, 7, 'h', 0.0) == [] and o.push(5, 9, 'j', 0.0) == []
     assert o.skip_to(5, 7, 0.1) == [(5, 7, 'h')]
+    # A join is not loss.
+    assert (o.skipped, o.skipped_objects, o.short_groups) == (0, 0, 0)
     assert o.push(5, 8, 'i', 0.2) == [(5, 8, 'i'), (5, 9, 'j')]
     # Passed already: nothing changes.
     assert o.skip_to(5, 3, 0.3) == [] and o.passed(5, 9)

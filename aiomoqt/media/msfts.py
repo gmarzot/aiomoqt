@@ -1130,7 +1130,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     Once a subgroup other than 0 is seen the track is sliced (`sliced`):
     a subgroup's FIN no longer ends its group, End of Group does, and a
-    reset loses, or repairs, only the rest of that subgroup.
+    reset loses, or repairs, only the rest of that subgroup. `resets`
+    counts the subgroup streams that ended in one.
 
     With `fill`, a direct subscribe() also asks for the open group from
     Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
@@ -1173,6 +1174,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.repairs_skipped = 0
         self._top: Dict[int, int] = {}
         self._top_group: Optional[int] = None
+        self.resets = 0
         self.sliced = False
         # (group, subgroup) -> its largest Object ID, once sliced.
         self._sg_top: Dict[Tuple[int, int], int] = {}
@@ -1355,6 +1357,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
+        self.resets += not clean
         if subgroup_id and not self.sliced:
             self.sliced = True
             self.order.reopen(group_id)
@@ -1407,7 +1410,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._starting = msg.object_id == subgroup_id
         if self.repair_s and status in (None, ObjectStatus.NORMAL):
             self._seen(gid, msg.object_id)
-        if self.sliced:
+        # An object rebuilt by FEC names no subgroup.
+        if self.sliced and self._src != 'fec':
             if gid > self._sg_group:
                 self._sg_group = gid
                 for k in [k for k in self._sg_top if k[0] < gid - 8]:

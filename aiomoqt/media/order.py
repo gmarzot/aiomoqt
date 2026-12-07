@@ -39,6 +39,10 @@ class MediaOrder:
     dropped (`late`; `late_fetched` for a repaired one). Items are
     opaque; None stands for a rejected object.
 
+    `skipped_objects` counts the objects timeout() and cut() pass over.
+    The tail of a group left before its end is of unknown length:
+    `short_groups` counts those groups.
+
     A group may hold several subgroups, each starting at an object
     pushed with `start`. cut() marks the rest of one as lost: the order
     goes on at the next subgroup start held, or, once nothing more of
@@ -72,6 +76,8 @@ class MediaOrder:
         self.late_fetched = 0
         self.early = 0
         self.skipped = 0
+        self.skipped_objects = 0
+        self.short_groups = 0
 
     @property
     def span(self) -> float:
@@ -250,15 +256,23 @@ class MediaOrder:
             if due is None or now < due:
                 break
             g = min(self._held)
-            if g != self._group:
-                self._group, self._done = g, False
-            self._next = min(self._held[g])
+            self._jump(g, min(self._held[g]))
             self.skipped += 1
             self._since = None
             self._settle(now, out, False)
             if self.budget_s is None:
                 break
         return out
+
+    def _jump(self, group: int, obj: int) -> None:
+        """Go on at Location {group, obj}, counting what is passed over."""
+        if group == self._group:
+            self.skipped_objects += obj - self._next
+            self._next = obj
+            return
+        self.skipped_objects += obj
+        self.short_groups += not self._done
+        self._group, self._next, self._done = group, obj, False
 
     def gap(self) -> Optional[Tuple[int, int, int]]:
         """(group, first, end) of the objects the order waits for: first
@@ -315,7 +329,7 @@ class MediaOrder:
                        if h else None)
                 if nxt is not None:
                     self._cuts.discard(at)
-                    self._next = nxt
+                    self._jump(g, nxt)
                     progressed = True
                     continue
                 later = (min((k for k in self._held if k > g), default=None)
@@ -324,8 +338,7 @@ class MediaOrder:
                     first = min(self._held[later])
                     if first == 0 or (later, first) in starts:
                         self._cuts.discard(at)
-                        self._group, self._next = later, first
-                        self._done = False
+                        self._jump(later, first)
                         progressed = True
                         continue
             if self._done:
