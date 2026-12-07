@@ -376,8 +376,8 @@ class A2aAgent:
     async def subscribe_to_task(self, agent_id: Field, task_id: Field
                                 ) -> AsyncIterator[Dict[str, Any]]:
         """SubscribeToTask: SUBSCRIBE with a fill. Yields {"task": Task}
-        with the current state, then each update event, and ends at a
-        terminal state."""
+        with the current state, then each update event after it, and
+        ends at a terminal state."""
         session = self.session
         ns, name = full_name(self.dialog_id, agent_id, TASK, task_id)
         live: asyncio.Queue = asyncio.Queue()
@@ -399,7 +399,8 @@ class A2aAgent:
             raise A2aError(f"SUBSCRIBE to task {task_id!r}: {exc}",
                            code=exc.error_code, reason=exc.reason) from exc
         last: Optional[Tuple[int, int]] = None
-        started = False
+        # The group of the Task yielded: its event is already in the Task.
+        task_group: Optional[int] = None
         try:
             if session._reply_largest(ok) is not None:
                 await session.await_fetch_done(rid, self.timeout)
@@ -408,23 +409,24 @@ class A2aAgent:
                 doc = decode(filled[(last[0], 0)]) if (last[0], 0) in \
                     filled else None
                 if doc is not None and "task" in doc:
-                    started = True
+                    task_group = last[0]
                     yield doc
                     if _terminal(doc["task"]["status"]["state"]):
                         return
             while True:
                 loc, payload = await asyncio.wait_for(live.get(),
                                                       self.timeout)
-                if not payload or (last is not None and loc <= last):
+                if (not payload or loc[0] == task_group
+                        or (last is not None and loc <= last)):
                     continue
                 last = loc
                 doc = decode(payload)
                 if doc is None:
                     continue
                 if "task" in doc:
-                    if started:
+                    if task_group is not None:
                         continue
-                    started = True
+                    task_group = loc[0]
                     state = doc["task"]["status"]["state"]
                 else:
                     state = (doc.get("statusUpdate") or {}).get(

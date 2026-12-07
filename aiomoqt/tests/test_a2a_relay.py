@@ -6,6 +6,7 @@ WebTransport, drafts 20 and 22. The relay keeps task tracks flowing with
 --active-tracks, so it holds their state with no subscriber."""
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,9 @@ from aiomoqt.agent.a2a import (
     CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
     a2a_namespace, parse,
 )
+from aiomoqt.agent.a2a.names import TASK
 from aiomoqt.agent.mcp import McpError
+from aiomoqt.agent.mcp.pairs import PairTrack
 from aiomoqt.tools import moq_interop_relay as relay
 
 from aiomoqt.tests._certs import requires_certs
@@ -129,6 +132,50 @@ async def test_streamed_task_and_a_late_joiner(draft, use_quic):
         assert [p["text"] for p in task["artifacts"][0]["parts"]] == [
             f"chunk{i}" for i in range(5)]
         assert not client._exchanges
+
+
+@cases()
+async def test_a_join_between_a_task_and_its_event_repeats_nothing(
+        draft, use_quic, monkeypatch):
+    """Each update is the whole Task, then its event, here 80 ms behind: a
+    viewer whose subscription starts between the two gets the update in
+    the Task only."""
+    real_produce = PairTrack.produce
+
+    async def produce(self, out):
+        write = out.write
+
+        async def late(group, object_id, payload, **kw):
+            if self.namespace[-1] == TASK and object_id == 1:
+                await asyncio.sleep(0.08)
+            await write(group, object_id, payload, **kw)
+        await real_produce(self, SimpleNamespace(write=late))
+    monkeypatch.setattr(PairTrack, "produce", produce)
+    worker = Worker(chunks=8, delay=0.15)
+    async with _relay(port(_BASE, 40, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, worker)
+        events, late = [], [[] for _ in range(5)]
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp)
+
+        async def join(k):
+            watcher = A2aAgent(await connect(), _DIALOG, f"watcher{k}")
+            await watcher.start()
+            assert await until(lambda: len(events) >= 4)
+            await asyncio.sleep(k * 0.03)
+            async for event in watcher.subscribe_to_task(
+                    "worker", worker.task_ids[0]):
+                late[k].append(event)
+        await asyncio.wait_for(
+            asyncio.gather(stream(), *(join(k) for k in range(5))), 30)
+    for k, got in enumerate(late):
+        n = len(got[0]["task"]["artifacts"][0]["parts"])
+        after = [e["artifactUpdate"]["artifact"]["parts"][0]["text"]
+                 for e in got[1:] if _kind(e) == "artifactUpdate"]
+        assert after == [f"chunk{i}" for i in range(n, 8)], (k, n)
 
 
 @cases()
