@@ -5,6 +5,7 @@
 - The `abr` extra takes cymedia 0.1.4 or later: in realtime mode a rung keeps its first group, where most NVENC rungs lost it at every start.
 - Requires aiopquic 0.8.0rc3 or later.
 - `sub_bench --rendezvous-timeout SEC` (d18+, with `-T`) sends RENDEZVOUS_TIMEOUT on its SUBSCRIBE, so a relay holds it for a publisher not yet there; `cli.add_rendezvous()` in the shared grid.
+- aiomoqt-relay's warning that the send lanes are over `--cache-bytes`, and `--status-dir`'s platform `streams`, show aiopquic's unreleased streams and undrained RX events (null on an aiopquic without the counters).
 - MSF catalogs are draft-ietf-moq-msf-02 (`"version": "draft-02"`) by default; `--msf-version draft-01` on `pub_media`, `abr_ingest` and `moq-interop-client` publishes msf-01. Both versions are read.
 - MSF-02 catalog fields are typed `CatalogTrack` attributes: `packagingMetadata` (`params`, `set_param()`, `parse_packaging_metadata()`), `connectionURI` (msf-01's `connectionUri` read too), `authInfo`, `accessibleWindowTime`, `keyframeSpacing`, and the encryption fields, carried only. `pub_media --video-subgroups object` / `--audio-subgroups object` signal `streamMapping=object` (msf-02 §4.1.1).
 - MSF-02 delta catalogs carry `generatedAt` and `deltaUpdate` only (`Catalog.delta()` sets `generatedAt`); `MediaSubscriber` applies one with other root fields and warns once per catalog track. `validate()` checks the msf-02 per-role required fields and event timeline rules.
