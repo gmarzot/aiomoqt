@@ -5,6 +5,7 @@ callbacks, FabricSource pulls, and two tracks on one node. Sans-I/O
 against an in-memory peer, then over localhost raw QUIC on one shared
 client engine."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from aiopquic.asyncio.client import QuicClientEngine
@@ -302,6 +303,47 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     assert track.datagram(7, 0, b"hi") == 1
     assert decode_datagram(wire.quic.datagrams[0][14:],
                            encoding).payload == b"hi"
+
+
+@pytest.mark.asyncio
+async def test_the_streams_an_sns_change_can_pass(monkeypatch):
+    """Those written within two round trips, at least 10 ms; a withdrawal
+    waits for the open ones."""
+    node, wire, far, (track,), hops, _ = _subscribed_edge((NS, b"video"))
+    hop = hops[(H, 1)]
+    now = [100.0]
+    monkeypatch.setattr(edge, "time",
+                        SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(node, "sample_srtt", lambda session: None)
+    session = node.sessions[1]
+
+    async def start(gid, sgid):
+        h = _relay_header(H, gid, sgid, prof=hop._profile)
+        return await hop.open_uni_stream(h.serialize().data
+                                         + h.next_object_bytes(
+                                             payload=b"x", extensions=None,
+                                             object_id=sgid))
+    await start(5, 0)
+    now[0] += 0.008
+    await start(5, 1)
+    assert hop.passable() == {(5, 0), (5, 1)}
+    now[0] += 0.004
+    assert hop.passable() == {(5, 1)}
+    session.srtt_us = 20_000
+    assert hop.passable() == {(5, 0), (5, 1)}
+    now[0] += 0.04
+    assert hop.passable() == set()
+
+    done = await _relay_group(hop, H, 6, [b"x"])
+    await start(7, 0)
+    assert (H, 1) in hops and hop.opened.keys() == {(6, 0), (7, 0)}
+    assert (1, done) not in track._hop_streams
+    assert hop.passable() == {(6, 0), (7, 0)}
+    monkeypatch.setattr(FabricHop, "sns_id", None)
+    assert hop.passable() == {(6, 0)}
+
+    hop.take_over(8, {(8, 0)})
+    assert hop.top_group == 8 and hop.passable() == set()
 
 
 @pytest.mark.asyncio

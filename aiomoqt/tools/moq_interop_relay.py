@@ -3473,6 +3473,10 @@ class _RelayedTrack:
         self._ensure_drain()
         return d
 
+    def leave_out(self, session, subgroups) -> None:
+        """Send `session` nothing of these (group, subgroup)s."""
+        self._stopped.update((id(session), *k) for k in subgroups)
+
     def find(self, session, request_id):
         return next((d for d in self.downstream if d.session is session
                      and d.request_id == request_id), None)
@@ -9291,7 +9295,7 @@ class _Fabric:
                     and was & nodes
                     and e.hops[old].top_group is not None]
             if olds:
-                starts[sid] = (self._handover(e, olds), 0)
+                starts[sid] = self._handover(e, olds)
         for sid in [sid for sid in e.hops if sid not in held
                     and not e.ftrack.retiring(sid)]:
             self._drop_hop(e, sid)
@@ -9305,34 +9309,31 @@ class _Fabric:
             if e.track is not None:
                 self._add_hop(e, hop, starts.get(sid))
 
-    def _handover(self, e, olds) -> int:
-        """The first group of a hop taking nodes from the sessions `olds`:
-        the one after the last they opened. A session that keeps the track
-        for other nodes shrinks its set at once, and the SNS_ADV can pass
-        the group in flight, so that group is sent on the new hop too."""
-        track = e.track
-        shrunk = []
-        for hop in (e.hops[sid] for sid in olds
-                    if sid in e.ftrack.origin.sns):
-            top = hop.top_group
-            in_flight = (track is not None and track.largest is not None
-                         and track.largest[0] == top and hop.top_open
-                         and any(oid == 0 for oid, _ in
-                                 track._cache.group_oids(top)))
-            shrunk.append(top if in_flight else top + 1)
-        if shrunk:
-            return min(shrunk)
-        return max(e.hops[sid].top_group for sid in olds) + 1
+    def _handover(self, e, olds):
+        """For a hop taking nodes from the sessions `olds`: the group it
+        starts at, and the subgroups from there to leave out. A stream
+        stays on the session it opened on and later ones go on the new
+        hop; one the SNS change can pass on the way goes on both."""
+        hops = [e.hops[sid] for sid in olds]
+        passable = [hop.passable() for hop in hops]
+        start = min([hop.top_group for hop in hops]
+                    + [gid for keys in passable for gid, _ in keys])
+        carried = set.intersection(*(hop.opened.keys() - keys for hop, keys
+                                     in zip(hops, passable)))
+        return start, {k for k in carried if k[0] >= start}
 
     def _add_hop(self, e, hop, start=None) -> None:
-        """Join the fan-out live, or from `start` with the cached objects
-        from there replayed."""
+        """Join the fan-out live, or where _handover() says with the cached
+        objects from there replayed."""
         track = e.track
         if track.find(hop, None) is not None or track.finished:
             return
         if start is not None and track.largest is not None:
+            group, carried = start
+            hop.take_over(group, carried)
+            track.leave_out(hop, carried)
             d = track.add_downstream(hop, hop.track_alias, None,
-                                     window=(start, None), replay=True)
+                                     window=((group, 0), None), replay=True)
         else:
             d = track.add_downstream(hop, hop.track_alias, None)
         d.timeout = e.timeout_ms
