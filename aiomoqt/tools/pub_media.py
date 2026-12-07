@@ -210,15 +210,16 @@ def parse_args():
                              'a steady or frame-paced feed fills every '
                              f'object (default: {msfts.DEFAULT_PACKETS}, '
                              '1316 bytes; moq2ts uses 348)')
-    parser.add_argument('--msfts-subgroup-ms', type=int, default=0,
-                        metavar='N',
+    parser.add_argument('--msfts-subgroup-ms', type=_subgroup_ms,
+                        default=0, metavar='N',
                         help='With --msfts: start a new subgroup, on its '
                              'own stream, every N ms of PCR time within a '
-                             'group, at an object boundary; its Subgroup '
-                             'ID is its first Object ID. A delivery '
-                             'timeout or a reset then loses that subgroup, '
-                             'not the rest of the group (default: 0, one '
-                             'subgroup per group)')
+                             'group, at an object boundary, or at every '
+                             'object with N = object; its Subgroup ID is '
+                             'its first Object ID. A delivery timeout or a '
+                             'reset then loses that subgroup, not the rest '
+                             'of the group (default: 0, one subgroup per '
+                             'group)')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '
@@ -541,14 +542,30 @@ def parse_args():
 _MSFTS_MAX_PACKETS = 5000
 
 
+# --msfts-subgroup-ms value for one subgroup per object.
+SUBGROUP_OBJECT = 'object'
+
+
+def _subgroup_ms(value: str):
+    """--msfts-subgroup-ms: milliseconds, 0 for none, or 'object'."""
+    if value == SUBGROUP_OBJECT:
+        return value
+    try:
+        ms = int(value)
+    except ValueError:
+        ms = -1
+    if ms < 0:
+        raise argparse.ArgumentTypeError(
+            f"milliseconds, 0 for none, or {SUBGROUP_OBJECT}: {value!r}")
+    return ms
+
+
 def _check_msfts(parser, args) -> None:
     """--msfts takes --ts and no option of the LOC, CMAF or mp4 paths."""
     if not args.ts:
         parser.error('--msfts needs --ts')
     if not 1 <= args.msfts_packets <= _MSFTS_MAX_PACKETS:
         parser.error(f'--msfts-packets must be 1-{_MSFTS_MAX_PACKETS}')
-    if args.msfts_subgroup_ms < 0:
-        parser.error('--msfts-subgroup-ms: milliseconds, or 0 for none')
     for flag, on in (
             ('--packaging', args.packaging not in (None, PACKAGING_LOC)),
             ('--ts-cadence', args.ts_cadence is not None),
@@ -1149,8 +1166,10 @@ def _open_msfts(args, fh=None):
     """Read the stream until the PAT and the first program's PMT are in;
     returns (fh, packager, objects so far)."""
     fh = fh or _ts_input(args.ts)
-    packager = msfts.TsPackager(args.msfts_packets,
-                                slice_ms=args.msfts_subgroup_ms)
+    per_object = args.msfts_subgroup_ms == SUBGROUP_OBJECT
+    packager = msfts.TsPackager(
+        args.msfts_packets, per_object=per_object,
+        slice_ms=0 if per_object else args.msfts_subgroup_ms)
     first = []
     while not packager.ready:
         if packager.packets_in > _MSFTS_PSI_PACKETS:
@@ -1904,11 +1923,12 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
     arrived, frames the track discarded unnumbered (waiting for a key
     frame, Forward State 0), frames shed per relay (index = URL position)
     and, with several relays, the demand count and objects sent to each
-    relay. A track with subscribers but no peer at Forward State 1 shows
-    ` · paused`. `events` also gets a stats event per interval; each
-    track's `forwarding` counts its peers taking objects (Forward State
-    1, not idle), `sent` and `sent_bytes` what each relay was sent, over
-    its reconnects."""
+    relay, then objects and streams past the delivery timeout. A track
+    with subscribers but no peer at Forward State 1 shows ` · paused`.
+    `events` also gets a stats event per interval; each track's
+    `forwarding` counts its peers taking objects (Forward State 1, not
+    idle), `sent` and `sent_bytes` what each relay was sent, over its
+    reconnects."""
     t0 = time.monotonic()
     # Per name: the stats last seen and their counts; a name's new
     # stats (a returning --msfts track) count from 0.
@@ -1936,6 +1956,9 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             steps = getattr(track, 'pcr_steps', None)
             if steps is not None:
                 tracks[name]['pcr_steps'] = steps
+            expired = getattr(track, 'expired', 0)
+            if expired:
+                tracks[name]['expired'] = expired
             relays = to_relays.get(name)
             if relays is not None:
                 tracks[name]['sent'] = [n for n, _ in relays]
@@ -1959,6 +1982,8 @@ async def _report_stats(stats: dict, interval: float, pub: FanoutPublisher,
             if shed:
                 line += " · shed " + ",".join(
                     f"{i}:{n}" for i, n in sorted(shed.items()))
+            if expired:
+                line += f" · expired {expired}"
             parts.append(line)
         m, s = divmod(time.monotonic() - t0, 60)
         print(f"  [pub {int(m)}:{s:06.3f}] " + " · ".join(parts))

@@ -412,7 +412,8 @@ class TsPackager:
 
     With `slice_ms`, an object `slice_ms` or more of PCR time (arrival
     time before any PCR) past the first object of the open subgroup
-    starts a new subgroup in the group (TsObject.slice).
+    starts a new subgroup in the group (TsObject.slice); with
+    `per_object`, every object but a group's first does.
 
     feed(chunk, now_us) returns the objects the chunk completes;
     flush(now_us) the partial one once flush_due() has passed: flush_s
@@ -424,7 +425,8 @@ class TsPackager:
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
                  flush_s: float = FLUSH_S,
-                 packet_size: Optional[int] = None, slice_ms: int = 0):
+                 packet_size: Optional[int] = None, slice_ms: int = 0,
+                 per_object: bool = False):
         if packets < 1:
             raise ValueError("packets must be positive")
         if slice_ms < 0:
@@ -436,6 +438,7 @@ class TsPackager:
         # Subgroup length in 27 MHz ticks, 0 for one subgroup per group;
         # the open subgroup's start on that clock.
         self._slice_ticks = slice_ms * 27_000
+        self._per_object = per_object
         self._slice_at: Optional[int] = None
         self._by_arrival = False
         self.slices = 0
@@ -796,7 +799,10 @@ class TsPackager:
         pts = self._rap_pts if key else None
         pcr = self._pcr_at(self._pend_idx)
         cut = False
-        if self._slice_ticks:
+        if self._per_object:
+            cut = not key
+            self.slices += cut
+        elif self._slice_ticks:
             t = self._pend_at * 27 if pcr is None else pcr
             if key or self._slice_at is None or (pcr is None) != self._by_arrival:
                 self._slice_at = t
