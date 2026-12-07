@@ -86,8 +86,9 @@ def _props(gid, oid):
 class _Source(PublishedTrack):
     """Deterministic subgroup streams, from when `go` is set: video groups
     ending alternately in an End of Group marker and a bare FIN, one of
-    them reset; audio one object per stream, or with shape.dgram_audio
-    _DGRAM_OBJECTS datagrams per group."""
+    them reset, or with shape.whole each written in one go; audio one
+    object per stream, or with shape.dgram_audio _DGRAM_OBJECTS datagrams
+    per group."""
 
     def __init__(self, session, name, go, shape):
         dgram = name == "audio" and shape.dgram_audio
@@ -115,6 +116,19 @@ class _Source(PublishedTrack):
         for gid in range(shape.groups):
             sid = await session.open_uni_stream()
             hdr = self._header(session, alias, gid)
+            if shape.whole:
+                data = hdr.serialize().data + b"".join(
+                    hdr.next_object(payload=_payload("video", gid, oid),
+                                    extensions=_props(gid, oid),
+                                    object_id=oid).data
+                    for oid in range(shape.objects))
+                if gid % 2:
+                    data += hdr.next_object(
+                        payload=b"", status=ObjectStatus.END_OF_GROUP,
+                        object_id=shape.objects).data
+                await session.stream_write_drain(sid, data, end_stream=True)
+                await asyncio.sleep(shape.gap)
+                continue
             session.stream_write(sid, hdr.serialize().data)
             for oid in range(shape.objects):
                 size = shape.sizes.get((gid, oid))
@@ -154,16 +168,20 @@ class _Source(PublishedTrack):
             sid = await session.open_uni_stream()
             hdr = self._header(session, alias, gid)
             data = hdr.serialize().data + hdr.next_object(
-                payload=_payload("audio", gid, 0), object_id=0).data
+                payload=_payload("audio", gid, 0,
+                                 self.shape.audio_sizes.get(gid)),
+                object_id=0).data
             await session.stream_write_drain(sid, data, end_stream=True)
             await asyncio.sleep(2 * _GAP_S)
 
 
 def _shape(groups=_VIDEO_GROUPS, objects=_VIDEO_OBJECTS, gap=_GAP_S,
-           reset=_RESET_GROUP, sizes=None, dgram_audio=False):
+           reset=_RESET_GROUP, sizes=None, dgram_audio=False, whole=False,
+           audio_sizes=None):
     return SimpleNamespace(groups=groups, objects=objects, gap=gap,
-                           reset=reset, sizes=sizes or {},
-                           dgram_audio=dgram_audio)
+                           reset=None if whole else reset, sizes=sizes or {},
+                           dgram_audio=dgram_audio, whole=whole,
+                           audio_sizes=audio_sizes or {})
 
 
 class _Capture:
@@ -308,6 +326,10 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
                      "fanout_refusals": _counter(handle, "fanout_refusals"),
                      "fanout_dgram_writes": _counter(
                          handle, "fanout_datagram_writes"),
+                     "fanout_open_writes": _counter(handle,
+                                                    "fanout_open_writes"),
+                     "fanout_open_refusals": _counter(
+                         handle, "fanout_open_refusals"),
                      "viewers": n,
                      "objects_out": {k: t._objects_out
                                      for k, t in run.tracks.items()},
@@ -348,7 +370,7 @@ def _check_on_off(on, off, drafts):
     off; counters per viewer match."""
     (ron, son), (roff, soff) = on, off
     assert son["fanout_writes"] > 0, son
-    assert soff["fanout_writes"] == 0, soff
+    assert soff["fanout_writes"] == soff["fanout_open_writes"] == 0, soff
     assert son["forwarding"] and soff["forwarding"]
     for k, draft in enumerate(drafts):
         mine_on = [v for i, v in enumerate(ron.views) if i % len(drafts) == k]
@@ -410,6 +432,9 @@ async def test_viewers_get_the_same_bytes_with_fanout_on_and_off(
     video = (_VIDEO_GROUPS - 1) * (_VIDEO_OBJECTS - 1) + _RESET_AFTER - 1
     most = video * on[1]["viewers"]
     assert most // 2 <= on[1]["fanout_writes"] <= most, on[1]
+    # Audio, one object per stream, by fanout_open().
+    most = _AUDIO_GROUPS * on[1]["viewers"]
+    assert most // 2 <= on[1]["fanout_open_writes"] <= most, on[1]
 
 
 @needs_fanout
@@ -459,6 +484,82 @@ async def test_an_object_too_large_for_the_ring_goes_by_lane(
     _check_on_off(on, off, [18])
     big = [o for o in on[0].caps[0].objects if o[1] == 2 and o[2] == 3]
     assert big and len(big[0][3]) == 100_000
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_two_one_object_tracks_on_a_session_go_by_fanout_open(
+        use_quic, monkeypatch):
+    """Video and audio both one object per stream, each arriving with its
+    end: both tracks' streams go by fanout_open(), the same bytes as
+    with fanout off."""
+    keys = []
+    real = relay._RelayedTrack._whole_open
+
+    def spy(self, item, ds, end):
+        written = real(self, item, ds, end)
+        if written:
+            keys.append(self.key)
+        return written
+    monkeypatch.setattr(relay._RelayedTrack, "_whole_open", spy)
+    on, off = await _on_and_off(_port(30, use_quic), use_quic, [22],
+                                monkeypatch,
+                                shape=_shape(objects=1, whole=True))
+    son, soff = on[1], off[1]
+    assert son["fanout_writes"] == 0, son
+    assert soff["fanout_open_writes"] == 0, soff
+    assert all(v == on[0].views[0] for v in on[0].views + off[0].views)
+    assert _per_viewer(son) == _per_viewer(soff)
+    most = (_VIDEO_GROUPS + _AUDIO_GROUPS) * son["viewers"]
+    assert most // 2 <= son["fanout_open_writes"] <= most, son
+    assert set(keys) == {_KEYS["video"], _KEYS["audio"]}, keys
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_whole_subgroups_of_several_objects_take_their_lanes(
+        use_quic, monkeypatch):
+    """A subgroup that arrives with its end but holds several objects
+    goes by lanes and fanout() as before; only one-object subgroups go
+    by fanout_open()."""
+    keys = []
+    real = relay._RelayedTrack._whole_open
+
+    def spy(self, item, ds, end):
+        keys.append(self.key)
+        return real(self, item, ds, end)
+    monkeypatch.setattr(relay._RelayedTrack, "_whole_open", spy)
+    on, off = await _on_and_off(_port(31, use_quic), use_quic, [18],
+                                monkeypatch,
+                                shape=_shape(objects=3, whole=True))
+    assert on[1]["fanout_open_writes"] > 0, on[1]
+    assert off[1]["fanout_open_writes"] == 0, off[1]
+    assert set(keys) == {_KEYS["audio"]}, keys
+    assert all(v == on[0].views[0] for v in on[0].views + off[0].views)
+    assert _per_viewer(on[1]) == _per_viewer(off[1])
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_one_object_stream_too_large_for_the_ring_goes_by_lane(
+        use_quic, monkeypatch):
+    # Audio group 5 exceeds the stream ring: fanout_open() refuses it for
+    # every viewer, each lane writes it, and group 6 goes by fanout_open().
+    shape = _shape(audio_sizes={5: 100_000})
+    transport = {"stream_ring_cap": 64 << 10,
+                 "tx_max_inflight_bytes": 32 << 10}
+    on, off = await _on_and_off(_port(32, use_quic), use_quic, [18],
+                                monkeypatch, shape=shape,
+                                transport=transport)
+    assert on[1]["fanout_open_refusals"] == on[1]["viewers"], on[1]
+    assert on[1]["fanout_open_writes"] > 0, on[1]
+    _check_on_off(on, off, [18])
+    for audio in on[0].audio:
+        assert [o[1] for o in audio] == list(range(_AUDIO_GROUPS))
+        assert len(audio[5][3]) == 100_000
 
 
 @needs_fanout
@@ -661,6 +762,7 @@ class _FakeTransport:
     def __init__(self):
         self.calls = []          # [(stream ids written, refused), ...]
         self.dcalls = []         # [(viewers written, refused), ...]
+        self.ocalls = []         # fanout_open(): [(written, refused), ...]
 
     def fanout(self, ds, data, end_stream=False):
         refused, wrote = [], []
@@ -672,6 +774,26 @@ class _FakeTransport:
                 viewer.put(sid, data, end_stream)
                 wrote.append((id(viewer), sid))
         self.calls.append((wrote, refused))
+        return refused or None
+
+    def fanout_open(self, conns, data, end_stream=False, *, priority=None,
+                    chain=None, order=None, on_created=None):
+        refused, wrote = [], []
+        for i, conn in enumerate(conns):
+            viewer = conn.viewer
+            viewer.opened += 1
+            code = viewer.refuse_open.get(viewer.opened)
+            if code:
+                refused.append((i, code))
+                continue
+            sid = viewer._next
+            viewer._next += 4
+            viewer.data[sid] = b""
+            viewer.put(sid, data, end_stream)
+            wrote.append((id(viewer), sid))
+            if on_created is not None:
+                on_created(i, sid)
+        self.ocalls.append((wrote, refused))
         return refused or None
 
     def fanout_datagram(self, ds, data):
@@ -691,23 +813,25 @@ class _FakeViewer:
     """A downstream session: every byte written per stream, FINs and
     resets, and what its transport still holds. `reads` is the share of
     what it holds the peer reads per tick; `refuse` maps the n-th fanout
-    write to a refusal code."""
+    write to a refusal code, `refuse_open` the n-th fanout_open() stream."""
 
-    def __init__(self, transport, reads=1.0, refuse=None, draft=18):
+    def __init__(self, transport, reads=1.0, refuse=None, draft=18,
+                 refuse_open=None):
         from aiomoqt.context import profile_for
         self._profile = profile_for(draft)
         self.transport = transport
         self._next = 3
         self.reads = reads
         self.refuse = refuse or {}
-        self.fanned = 0
+        self.refuse_open = refuse_open or {}
+        self.fanned = self.opened = 0
         self.data: dict = {}
         self.ring: dict = {}
         self.fins, self.resets = [], {}
         self._quic = SimpleNamespace(
             tx_data_ring_used=lambda sid: self.ring.get(sid, 0),
             stream_released=lambda sid: not self.ring.get(sid, 0),
-            transport=transport, _fanout_dest=self.fanout_dest)
+            transport=transport, _fanout_dest=self.fanout_dest, viewer=self)
 
     def fanout_dest(self, sid):
         if sid not in self.data or sid in self.fins or sid in self.resets:
@@ -1001,6 +1125,122 @@ async def test_one_object_subgroups_take_no_fanout_candidacy(fake_relay,
     assert any(wrote for wrote, _r in t.calls), t.calls
     for v in viewers:
         assert [end for _b, end in v.streams()] == ["fin"] * 10
+
+
+async def _feed_whole(track, viewers, groups, size=800, marker=False):
+    """One-object subgroups, each arriving with its end: a FIN, or with
+    `marker` an End of Group marker and FIN."""
+    for gid in range(groups):
+        track.on_object(_msg(gid, 0, _payload("a", gid, 0, size),
+                             first=True), size, 0, gid, 0)
+        if marker:
+            track.on_object(_msg(gid, 1, b"", ObjectStatus.END_OF_GROUP),
+                            0, 0, gid, 0)
+        track.on_stream_end(gid, 0)
+        await _settle()
+        relay._time_lanes(time.monotonic())
+        for v in viewers:
+            v.tick()
+    await _settle(50)
+
+
+@needs_fanout
+@pytest.mark.parametrize("marker", [False, True], ids=["fin", "marker"])
+async def test_one_object_subgroups_with_their_end_go_by_fanout_open(
+        fake_relay, marker):
+    """One fanout_open() per subgroup writes header, object and end for
+    every viewer in step: the same bytes and counts as with fanout off."""
+    runs = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        viewers = [_FakeViewer(t) for _ in range(3)]
+        track = fake_relay(viewers, fanout=fanout)
+        await _feed_whole(track, viewers, groups=5, marker=marker)
+        runs[fanout] = ([v.streams() for v in viewers], track._objects_out,
+                        track._bytes_out)
+        if fanout:
+            assert len(t.ocalls) == 5, t.ocalls
+            assert all(len(w) == 3 and not r for w, r in t.ocalls), t.ocalls
+            assert not t.calls
+        else:
+            assert not t.ocalls
+    assert runs[True] == runs[False]
+    streams = runs[True][0]
+    assert streams[0] == streams[1] == streams[2]
+    assert [end for _b, end in streams[0]] == ["fin"] * 5
+
+
+@needs_fanout
+async def test_a_viewer_fanout_open_refuses_takes_its_lane(fake_relay):
+    """Refused (event ring full, gone): that viewer's lane writes the
+    subgroup, and the next goes by fanout_open() again."""
+    runs = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        viewers = [_FakeViewer(t),
+                   _FakeViewer(t, refuse_open={2: FANOUT_EVENT_RING_FULL}),
+                   _FakeViewer(t, refuse_open={1: 3, 4: 3})]
+        track = fake_relay(viewers, fanout=fanout)
+        await _feed_whole(track, viewers, groups=5)
+        runs[fanout] = ([v.streams() for v in viewers], track._objects_out)
+        if fanout:
+            assert sum(len(r) for _w, r in t.ocalls) == 3, t.ocalls
+            assert [v.opened for v in viewers] == [5, 5, 5]
+    assert runs[True] == runs[False]
+    assert runs[True][1] == 3 * 5
+
+
+@needs_fanout
+async def test_a_viewer_out_of_step_takes_its_lane(fake_relay):
+    """A viewer that fell behind joins no fanout_open() until its cold
+    spell ends; it gets the same streams by its lane."""
+    t = _FakeTransport()
+    viewers = [_FakeViewer(t) for _ in range(3)]
+    track = fake_relay(viewers)
+    cold = track.downstream[2]
+    track._lane(cold)._cold_until = time.monotonic() + 60
+    await _feed_whole(track, viewers, groups=4)
+    assert len(t.ocalls) == 4
+    assert all(id(viewers[2]) not in {v for v, _s in w}
+               for w, _r in t.ocalls), t.ocalls
+    assert viewers[2].opened == 0
+    assert viewers[0].streams() == viewers[1].streams() == \
+        viewers[2].streams()
+
+
+@needs_fanout
+async def test_paused_fanout_opens_no_streams(fake_relay, monkeypatch):
+    t = _FakeTransport()
+    viewers = [_FakeViewer(t) for _ in range(3)]
+    track = fake_relay(viewers)
+    monkeypatch.setattr(relay, "_fanout_paused", True)
+    await _feed_whole(track, viewers, groups=3)
+    assert not t.ocalls
+    for v in viewers:
+        assert [end for _b, end in v.streams()] == ["fin"] * 3
+
+
+@needs_fanout
+async def test_a_whole_stream_subgroup_delivery_timeout_still_resets(
+        fake_relay):
+    """§8: a stream fanout_open() wrote that its viewer's transport has not
+    released that long after its FIN is reset, as by its lane."""
+    runs = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        stuck = _FakeViewer(t, reads=0.0)
+        viewers = [_FakeViewer(t), _FakeViewer(t), stuck]
+        track = fake_relay(viewers, fanout=fanout)
+        for d in track.downstream:
+            assert d.take_timeout({relay.SUBGROUP_DELIVERY_TIMEOUT: 30})
+            track.time_lane(d)
+        await _feed_whole(track, viewers, groups=3)
+        await asyncio.sleep(0.1)
+        runs[fanout] = [v.streams() for v in viewers]
+        assert (stuck.opened > 0) is fanout
+    assert runs[True] == runs[False]
+    assert [end for _b, end in runs[True][2]] == [
+        int(StreamResetCode.DELIVERY_TIMEOUT)] * 3
 
 
 async def test_without_fanout_the_write_order_stays_fixed(fake_relay,

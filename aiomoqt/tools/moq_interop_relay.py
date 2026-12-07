@@ -67,7 +67,11 @@ Limits:
     updated finishes the subgroup on its lane and rejoins at a later one.
     Datagram objects go to the subscribers in step on the track by one
     fanout_datagram() per draft profile and alias per worker; one refused
-    takes that object on its lane and may rejoin at the next.
+    takes that object on its lane and may rejoin at the next. A one-object
+    subgroup that arrives with its end is opened, written and ended for
+    the subscribers in step with idle lanes by one fanout_open() per
+    worker, alias, draft profile and priority; one refused takes it on
+    its lane.
     A subscriber at its link limit may get slightly less video and be shed
     more often than with lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
@@ -2438,6 +2442,9 @@ class _RelayedTrack:
         self._fanout_short = False
         # Rotates where each object's per-viewer writes start.
         self._turn = 0
+        # A one-object subgroup held for fanout_open() until its end
+        # follows: ((group, subgroup), item, subscribers).
+        self._whole = None
         # The datagram fanout, once a datagram object meets FANOUT_MIN
         # subscribers.
         self._fanout_dg = None
@@ -2924,6 +2931,7 @@ class _RelayedTrack:
             self._fanout_close(key)
         self._fanout_close_dgram()
         self._fanout_first.clear()
+        self._whole = None
         for lane in list(self._lanes):
             if not lane.final:
                 lane.stop()
@@ -3557,6 +3565,9 @@ class _RelayedTrack:
         while True:
             gid, sgid, oid, payload, exts, prio, status, shape = \
                 await self.queue.get()
+            # id(d) of the subscribers fanout_open() wrote this end to.
+            skip = (None if self._whole is None
+                    else self._whole_end(gid, sgid, oid, status))
             if status in _STREAM_ENDS:
                 self._end_due((gid, sgid), -1)
             if status == "DONE":
@@ -3597,7 +3608,7 @@ class _RelayedTrack:
             item = _item(gid, True, sgid, oid, payload, exts, prio, status,
                          shape, {}, cost, born)
             targets = self.downstream
-            first = None
+            first = whole = None
             # A track with fewer viewers than FANOUT_MIN and no fanout
             # state takes the lanes path alone.
             fanned = _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
@@ -3664,6 +3675,8 @@ class _RelayedTrack:
                         if ((gid, sgid) not in self._ends_due
                                 and not self._fanout_short):
                             first = []
+                        elif (gid, sgid) in self._ends_due:
+                            whole = []
             order = list(targets)
             if fanned and len(order) > 1:
                 # On a fanout track the last write of each object moves
@@ -3679,6 +3692,12 @@ class _RelayedTrack:
                     self.drop_session(d.session)
                     continue
                 out = item
+                if skip and id(d) in skip:
+                    if (oid is not None and d.window[1] == gid
+                            and status in (ObjectStatus.END_OF_GROUP,
+                                           ObjectStatus.END_OF_TRACK)):
+                        self.end_downstream(d)
+                    continue
                 if oid is not None:
                     if d.past_end(gid):
                         self.end_downstream(d)
@@ -3695,12 +3714,22 @@ class _RelayedTrack:
                     elif first is not None and self._fanout_ready(d, gid,
                                                                   sgid):
                         first.append(d)
+                    elif whole is not None and self._whole_ready(d, gid,
+                                                                 sgid):
+                        whole.append(d)
+                        continue
                 self._lane(d).offer(out)
                 if (oid is not None and d.window[1] == gid and status in (
                         ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)):
                     self.end_downstream(d)
             if first is not None and len(first) >= FANOUT_MIN:
                 self._fanout_first[(gid, sgid)] = first
+            if whole:
+                if len(whole) >= FANOUT_MIN and not self.queue.empty():
+                    self._whole = ((gid, sgid), item, whole)
+                else:
+                    for d in whole:
+                        self._lane(d).offer(item)
             if born is not None and born >= self._mark_at:
                 self.mark_lanes(born)
 
@@ -3741,6 +3770,100 @@ class _RelayedTrack:
                 and (lane is None or _in_step(lane, gid, tail=True))
                 and skey not in self._streams and skey not in self._stopped
                 and gid not in d.lost and not self._short(gid, d.start))
+
+    def _whole_ready(self, d, gid, sgid) -> bool:
+        """`d` can take subgroup (gid, sgid), arrived with its end, by
+        fanout_open(): in step with an idle lane, owed no reset."""
+        lane = d.lane
+        return (self._fanout_ready(d, gid, sgid)
+                and (lane is None or not lane.items)
+                and not self._short(gid, d.owed_from)
+                and not isinstance(d.session, FabricHop))
+
+    def _whole_end(self, gid, sgid, oid, status):
+        """At the next item, the held subgroup goes by fanout_open() if
+        that item is its end, else to each subscriber's lane. The ids of
+        the subscribers written whole, or None."""
+        key, item, ds = self._whole
+        self._whole = None
+        if (status in _STREAM_ENDS and key == (gid, sgid) and _fanout
+                and not _fanout_paused and not self._finished):
+            return self._whole_open(item, ds, (oid, status))
+        for d in ds:
+            self._lane(d).offer(item)
+        return None
+
+    def _whole_open(self, item, ds, end) -> set:
+        """Open, write and end subgroup `item` with `end` for subscribers
+        `ds` by one fanout_open() per shard, alias, draft profile and
+        priority band; a refused one takes it on its lane. The ids of
+        those written."""
+        (gid, _cost, _live, born, sgid, oid, payload, exts, prio, _status,
+         shape, encoded) = item
+        groups: dict = {}
+        for d in ds:
+            session = d.session
+            self._lane(d)
+            transport = getattr(getattr(session, "_quic", None),
+                                "transport", None)
+            if (getattr(transport, "fanout_open", None) is None
+                    or not _session_live(session)):
+                d.lane.offer(item)
+                continue
+            sched = getattr(session, "stream_scheduling", None)
+            band = self._band(id(session), prio, sched)
+            chain = d.alias + 1 if sched == "chain" else None
+            groups.setdefault((transport, d.alias, id(session._profile),
+                               band, chain), []).append(d)
+        written = set()
+        for (transport, alias, _p, band, chain), members in groups.items():
+            m0 = members[0]
+            parts = self._whole_parts(
+                alias, m0.session._profile, gid, sgid, oid, payload, exts,
+                prio, shape, encoded, end, m0.owed_from, m0.lost)
+            if parts[2] is None:
+                for d in members:
+                    d.lane.offer(item)
+                continue
+            data = b"".join(parts)
+            k = (gid, sgid)
+            txs = [self._tx_streams.setdefault(id(d.session), {})
+                   for d in members]
+
+            def created(i, stream_id, members=members, txs=txs, k=k):
+                if stream_id:
+                    txs[i][k] = stream_id
+                    self._fin(members[i].session, stream_id)
+            kw = {} if chain is None else {"chain": chain, "order": gid}
+            try:
+                refused = transport.fanout_open(
+                    [d.session._quic for d in members], data, True,
+                    priority=band, on_created=created, **kw)
+            except Exception:
+                # Raised before any write: all of this set take lanes.
+                logger.warning(f"relay: fanout_open {self.key} failed",
+                               exc_info=True)
+                refused = [(i, 0) for i in range(len(members))]
+            out = set()
+            for i, code in refused or ():
+                logger.debug(f"relay: fanout_open {self.key} {gid}.{sgid}: "
+                             f"refused ({code}), on its lane")
+                out.add(i)
+                members[i].lane.offer(item)
+            for i, d in enumerate(members):
+                if i in out:
+                    continue
+                sk = id(d.session)
+                self._count_tx(d.session, len(data))
+                self._sent_streams[sk] = self._sent_streams.get(sk, 0) + 1
+                if born is not None:
+                    self._tx_born[sk] = born
+                written.add(id(d))
+        n = len(written)
+        if n:
+            self._objects_out += n * (1 if end[0] is None else 2)
+            self._bytes_out += n * len(payload or b"")
+        return written
 
     def _fanout_open(self, key):
         """The subgroup's fanout, at its second object."""
@@ -4646,28 +4769,12 @@ class _RelayedTrack:
         if (end is None or status in _STREAM_ENDS or gid in lost
                 or self._short(gid, start)):
             return _NOT_SENT
-        first_obj, eog, _inherited = shape or (False, False, False)
-        prof = session._profile
-        key = (alias, id(prof), end)
-        parts = None if encoded is None else encoded.get(key)
-        if parts is None:
-            header = SubgroupHeader(
-                track_alias=alias, group_id=gid, subgroup_id=sgid,
-                publisher_priority=prio, extensions_present=True,
-                end_of_group=eog, first_object=first_obj, prof=prof)
-            parts = (header.serialize().data,
-                     _object_data(header, payload, exts, oid, encoded),
-                     self._end_data(header, gid, end, start, lost))
-            if encoded is not None:
-                encoded[key] = parts
-        initial = b"".join(parts)
+        initial = b"".join(self._whole_parts(
+            alias, session._profile, gid, sgid, oid, payload, exts, prio,
+            shape, encoded, end, start, lost))
         sched = getattr(session, 'stream_scheduling', None)
         sk = id(session)
-        bands = self._bands.get(sk)
-        p = 128 if prio is None else prio
-        band = (bands[p] if bands is not None
-                else _band_of(p if 0 <= p <= 255 else 128,
-                              sched or STREAM_SCHEDULING))
+        band = self._band(sk, prio, sched)
         tx = self._tx_streams.setdefault(sk, {})
         k = (gid, sgid)
 
@@ -4688,6 +4795,34 @@ class _RelayedTrack:
         self._sent_streams[id(session)] = \
             self._sent_streams.get(id(session), 0) + 1
         return None
+
+    def _whole_parts(self, alias, prof, gid, sgid, oid, payload, exts, prio,
+                     shape, encoded, end, start, lost) -> tuple:
+        """A stream written whole: header, object and end bytes, shared
+        through `encoded` by subscribers with this alias and draft."""
+        key = (alias, id(prof), end)
+        parts = None if encoded is None else encoded.get(key)
+        if parts is None:
+            first_obj, eog, _inherited = shape or (False, False, False)
+            header = SubgroupHeader(
+                track_alias=alias, group_id=gid, subgroup_id=sgid,
+                publisher_priority=prio, extensions_present=True,
+                end_of_group=eog, first_object=first_obj, prof=prof)
+            parts = (header.serialize().data,
+                     _object_data(header, payload, exts, oid, encoded),
+                     self._end_data(header, gid, end, start, lost))
+            if encoded is not None:
+                encoded[key] = parts
+        return parts
+
+    def _band(self, sk, prio, sched) -> int:
+        """The stream priority band of publisher priority `prio` for
+        session id `sk`."""
+        bands = self._bands.get(sk)
+        p = 128 if prio is None else prio
+        return (bands[p] if bands is not None
+                else _band_of(p if 0 <= p <= 255 else 128,
+                              sched or STREAM_SCHEDULING))
 
     def _end_data(self, header, gid, end, start, lost):
         """The bytes before the FIN that ends a stream for `end`, its
