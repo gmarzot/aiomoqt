@@ -120,6 +120,7 @@
 - d18+: a request stream both ends are done with is closed and returned to the transport. The subscriber FINs its side after the peer's PUBLISH_DONE and FIN (once it has replied), a refused PUBLISH's publisher FINs its side, and a withdrawn PUBLISH_NAMESPACE also stops the peer's side; a session stalled at its 513th PUBLISH (512th over WebTransport).
 - An mpeg2ts track's FETCH history (`pub_media --msfts --fetch-history`) holds each object's properties rather than its frame, so the cyclic GC walks at most a properties dict per object, and an `ObjectHistory` evicts at most 2 MiB at a time; a large history stalled the publisher's event loop.
 
+- moq_interop_client's publish-namespace-multi-publisher-retention gives a SKIP, not a failure, to a relay that keeps one publisher per namespace (§7.3) by refusing the second publisher or cancelling the first; a repeated NAMESPACE is no longer a fault.
 ## v0.15.0rc2
 
 - moq_interop_client: a moq-test datagram case that loses some but not all of its datagrams runs again, up to 3 attempts; it passes only on a clean attempt and names each earlier attempt's losses.
