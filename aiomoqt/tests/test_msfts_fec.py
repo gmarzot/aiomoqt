@@ -412,10 +412,12 @@ def _fec_stream(name, frames, packet_size=188):
 
 
 def _withheld(objs):
-    """Object indexes held back: one in nine, never an object 0, so one
-    per block at most, and none in the last block, whose repair may come
-    after the track's end has released everything."""
-    return {i for i in range(4, len(objs) - _BLOCK, 9) if not objs[i].key}
+    """Object indexes held back: one in nine, so one per block at most;
+    never a group's first or last object, whose stream's end would not
+    wait for it, and none in the last block, whose repair may come after
+    the track's end has released everything."""
+    return {i for i in range(4, len(objs) - _BLOCK, 9)
+            if not objs[i].key and not objs[i + 1].key}
 
 
 async def _run(pub_s, subscriber, ns, names, sliced, frames=6):
@@ -503,11 +505,12 @@ def _check(streams, tracks, sub, got, due, held_locs):
         assert [r[:2] for r in rx] == sorted(r[:2] for r in rx)
         assert [r[2] for r in rx] == [o.payload for o in objs], name
         fec_rx = {(g, o): t for g, o, _, src, t in rx if src == 'fec'}
-        assert set(fec_rx) == held, name
-        for loc, t in fec_rx.items():
-            assert t < due[(name, *loc)], (name, loc)
+        # More than those withheld when repair overtakes its source.
+        assert held <= set(fec_rx), name
+        for loc in held:
+            assert fec_rx[loc] < due[(name, *loc)], (name, loc)
         t = sub.tracks[name]
-        assert t.rebuilt == len(held) and t.order.skipped == 0
+        assert t.rebuilt == len(fec_rx) and t.order.skipped == 0
         assert tracks[name].repair_blocks >= len(held)
         assert tracks[name].unprotected == 0
 
@@ -561,6 +564,24 @@ async def test_a_rebuilt_object_is_in_no_slice():
     sub._place([fec.Unit(1, 6, b'', payload, 0)], 1)
     assert sub.rebuilt == 1
     assert sub._sg_top == {(1, 0): 1, (1, 4): 5}
+
+
+async def test_an_object_rebuilt_from_a_fill_object_is_not_a_fill_object():
+    _, _, objs, cfg, _, _ = _fec_stream('v', 6)
+    got = []
+    sub = FecMsftsTrackSubscriber(
+        SimpleNamespace(_profile=SimpleNamespace(vi64=True)), 'ns', 'v',
+        fec=cfg, on_frame=lambda f, g, o: got.append((g, o, f.src)))
+    payload = objs[1].payload
+    sub.fec = SimpleNamespace(
+        source=lambda *_a: [fec.Unit(1, 1, b'', payload, 0)])
+    sub.order.start_at(1, 0)
+    sub._fill_object(SimpleNamespace(
+        status=None, group_id=1, object_id=0, payload=payload,
+        extensions={fec.IMMUTABLE_PROPERTIES: b''}), len(payload), 0)
+    assert got == [(1, 0, 'fetch'), (1, 1, 'fec')]
+    assert (sub.filled, sub.rebuilt) == (1, 1)
+    assert sub._src == 'live' and not sub._filling
 
 
 async def _serve_relay(port, use_quic, draft):
@@ -680,7 +701,7 @@ async def test_tools_rebuild_dropped_objects(monkeypatch, capsys, tmp_path,
                                              use_quic):
     """Object 3 of six groups never reaches sub_media; the output is still
     the source byte for byte, the dropped objects rebuilt."""
-    from aiomoqt.tests.test_msfts_tools import _check_suffix, _through_relay
+    from aiomoqt.tests.test_msfts_tools import _check_whole, _through_relay
     from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
     first = []
 
@@ -696,8 +717,9 @@ async def test_tools_rebuild_dropped_objects(monkeypatch, capsys, tmp_path,
          '--fec-repair', '2'],
         ['--fec', '--ts-out', str(out), '-t', '30'])
     assert rc == 0
-    _check_suffix(data, out.read_bytes(), 4)
+    _check_whole(data, out.read_bytes())
     err = capsys.readouterr().err
     line = next(ln for ln in err.splitlines() if 'FEC' in ln
                 and 'rebuilt' in ln)
-    assert ', FEC 6 rebuilt' in line, line
+    # More than those dropped when repair overtakes its source.
+    assert int(line.split(', FEC ')[1].split()[0]) >= 6, line

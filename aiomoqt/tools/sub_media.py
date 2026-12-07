@@ -164,6 +164,8 @@ FAILOVER_REPAIR_MS = 2000
 HA_KEEPALIVE_S = 10.0
 # -Q/-W: the feeds key of the publisher session.
 _PUBLISHER = 'publisher'
+# TS lane: frames kept for its track until it starts.
+_EARLY_MAX = 4096
 
 
 def parse_args():
@@ -285,16 +287,19 @@ def parse_args():
                              'else 500)')
     parser.add_argument('--delivery-timeout', type=int, default=0,
                         metavar='MS',
-                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
-                             'the publisher in every media track SUBSCRIBE '
-                             '(MOQT §8): it resets a subgroup MS late '
-                             'instead of delivering it. Here, each mpeg2ts '
-                             'object (and, with --ha, each LOC object behind '
-                             'a repair) is due its media time plus MS: a gap '
-                             'is skipped once an object held behind it is '
-                             'due, and --repair asks only for what can '
-                             'arrive by then. 0 sets none, and the output '
-                             f'waits {msfts.HOLD_S:g} s for a gap. Default: 0')
+                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in '
+                             'every media track SUBSCRIBE (MOQT §8): the '
+                             'publisher resets a subgroup MS late instead of '
+                             'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--deadline', type=int, default=None, metavar='MS',
+                        help='Receiver playout deadline: each mpeg2ts object '
+                             '(and, with --ha, each LOC object behind a '
+                             'repair) is due its media time plus MS; a gap is '
+                             'skipped once an object held behind it is due, '
+                             'and --repair asks only for what can arrive by '
+                             f'then. 0 sets none: the output waits '
+                             f'{msfts.HOLD_S:g} s for a gap. Default: '
+                             '--delivery-timeout')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '
@@ -346,6 +351,10 @@ def parse_args():
                      'or -Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
+    if args.deadline is None:
+        args.deadline = args.delivery_timeout
+    elif args.deadline < 0:
+        parser.error('--deadline: milliseconds, or 0 for none')
     if args.ts_playout is not None:
         if args.ts_playout <= 0:
             parser.error('--ts-playout must be positive')
@@ -595,6 +604,9 @@ class _TsLane:
         self._next = None
         self._parked: list = []
         self._park_timer = None
+        # Frames that came before start(): its track's go out once it
+        # starts.
+        self._early: list = []
         # --ha or -Q/-W: the feeds; with --ha the counts at the last
         # interval.
         self.feeds: Optional[Union[MsftsFeeds, MediaFeeds]] = None
@@ -622,6 +634,9 @@ class _TsLane:
         self._use_clock(track)
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
+        early, self._early = self._early, []
+        for args in early:
+            self.on_frame(*args)
 
     def follow(self, entry, track, init: Optional[bytes] = None) -> None:
         """Go on in `track` (catalog entry `entry`, initialization data
@@ -681,6 +696,12 @@ class _TsLane:
             self.player.timeline(records)
 
     def on_frame(self, name, frame, group_id, object_id) -> None:
+        if self.track is None:
+            if len(self._early) < _EARLY_MAX:
+                self._early.append((name, frame, group_id, object_id))
+            else:
+                self.stale += 1
+            return
         if name != self.name:
             nxt = self._next
             if nxt is not None and name == nxt[0].name:
@@ -1585,28 +1606,33 @@ async def run(args):
     feeds = None
     listen = getattr(args, 'listen', False)
     pub_feeds: Optional[MediaFeeds] = None
+    delivery_timeout = getattr(args, 'delivery_timeout', 0)
+    deadline = getattr(args, 'deadline', delivery_timeout)
     if getattr(args, 'ha', None) or listen:
         def _on_feed(feed_session):
             if lane.player is not None and sub is not None and lane.name:
                 asyncio.ensure_future(_follow_timeline(
                     feed_session, args.namespace, sub.catalog, lane,
                     lane.name))
-        dt = getattr(args, 'delivery_timeout', 0)
         if listen:
             # The tracks follow the publisher session across reconnects.
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=dt)
+                delivery_timeout=delivery_timeout, deadline_ms=deadline)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed,
+                               delivery_timeout=delivery_timeout,
+                               deadline_ms=deadline)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                repair_s=args.repair / 1000,
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed,
+                               delivery_timeout=delivery_timeout,
+                               deadline_ms=deadline)
         lane.feeds = feeds
 
     # --ha on media tracks: the catalog through every relay up.
@@ -1710,8 +1736,8 @@ async def run(args):
             track_filter=_select,
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
-            feeds=feeds, delivery_timeout=getattr(args, 'delivery_timeout', 0),
-            fec=getattr(args, 'fec', False))
+            feeds=feeds, delivery_timeout=delivery_timeout,
+            deadline_ms=deadline, fec=getattr(args, 'fec', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))

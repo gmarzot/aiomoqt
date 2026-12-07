@@ -6,7 +6,11 @@ source back without its announce ends that track. --peer-idle-timeout
 notices a killed peer, and a killed relay, within it. GET /moq-fabric
 shows sessions, closed ones, object counts, each track's feed and fabric
 subscribers, and each announce's sessions and grace state; GET
-/moq-fabric/events pages the event log by event_seq. Two tracks on one
+/moq-fabric/events pages the event log by event_seq. A route change as
+the relay hands a group's first object to the old hop, whether the old
+next hop keeps the track or not, and repeated changes near group starts,
+lose and duplicate nothing; nor, for a far relay's viewers, does a group
+in flight sent on both sessions. Two tracks on one
 session, over raw QUIC and WebTransport; every case counts objects and
 duplicates."""
 import asyncio
@@ -14,11 +18,15 @@ import contextlib
 import os
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.moq_fabric import FabricNode, track_hashes
+from aiomoqt.messages import ObjectStatus
+from aiomoqt.moq_fabric import FabricHop, FabricNode, track_hashes
+from aiomoqt.moq_fabric.inner import SubgroupReader
+from aiomoqt.moq_fabric.wire import parse_data_header
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -572,3 +580,323 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
                     await feeder.stop()
     finally:
         server.close()
+
+
+# -- a path change at a group's start ------------------------------------
+
+GROUP = 10
+
+
+class _FarSink:
+    """A fabric pull: (group, object) of each normal object, and the
+    session each came on."""
+
+    def __init__(self):
+        self.got = []
+        self.by_session = {}
+
+    def on_object(self, where, obj):
+        if obj.status == ObjectStatus.NORMAL:
+            self.got.append((obj.group_id, obj.object_id))
+            sid = where.session.id
+            self.by_session[sid] = self.by_session.get(sid, 0) + 1
+
+    def on_stream_end(self, session_id, stream_id, how):
+        pass
+
+
+def _exactly_once(got):
+    """Every object from the first received to the last, once."""
+    assert got, "no objects"
+    dups = sorted({x for x in got if got.count(x) > 1})
+    assert not dups, f"duplicates {dups[:10]}"
+    first, last = min(got), max(got)
+    have = set(got)
+    missing = sorted((g, o) for g in range(first[0], last[0] + 1)
+                     for o in range(GROUP)
+                     if first <= (g, o) <= last and (g, o) not in have)
+    assert not missing, f"missing {missing[:10]} of {len(got)}"
+
+
+def _hook_group_starts(monkeypatch, at):
+    """Call at(track_name, group) right after the relay's fan-out hands
+    object 0 of a group to a fabric hop's lane, before the lane writes
+    it."""
+    offer = relay._RelayLane.offer
+
+    def hooked(lane, item):
+        queued = offer(lane, item)
+        if (item[2] and item[5] == 0
+                and isinstance(lane.d.session, FabricHop)):
+            at(lane.track.key[1].decode(), item[0])
+        return queued
+    monkeypatch.setattr(relay._RelayLane, "offer", hooked)
+
+
+@contextlib.asynccontextmanager
+async def _triangle(use_quic, mid_names):
+    """The relay under test (ingest, a local publisher of NAMES), mid
+    (transit) and far, all peered; relay -- far at metric 500, so far's
+    route goes through mid. far pulls NAMES, mid `mid_names`. Yields
+    (fabric, far, far's sinks, flip), flip(direct) moving far's route."""
+    pm, pf = free_udp_port(), free_udp_port()
+    mid = FabricNode(label="mid", bind="127.0.0.1", port=pm, cert=CERT,
+                     key=KEY, transit=True)
+    far = FabricNode(label="far", bind="127.0.0.1", port=pf, cert=CERT,
+                     key=KEY, peers=[("127.0.0.1", pm)],
+                     redial_interval=0.2)
+    async with mid, far:
+        async with _relay(free_udp_port(), use_quic,
+                          peers=[("127.0.0.1", pm), ("127.0.0.1", pf)]) as (
+                fabric, connect):
+            node = fabric.node
+            await _until(lambda: len(node.connected()) == 2
+                         and len(far.connected()) == 2
+                         and len(mid.connected()) == 2)
+            assert node.set_peer_metric("127.0.0.1", pf, 500)
+            pub = await connect()
+            for name in NAMES:
+                t = PublishedTrack(pub, namespace=NS, trackname=name,
+                                   object_size=200, group_size=GROUP,
+                                   rate=RATE)
+                await t.publish(announce_namespace=False,
+                                publish_track=True)
+            await until_published(NS, NAMES)
+            sinks = {n: _FarSink() for n in NAMES}
+            for n in NAMES:
+                far.pull(NS, n, sinks[n])
+            for n in mid_names:
+                mid.pull(NS, n, _FarSink())
+            await _until(lambda: all(len(s.got) > 2 * GROUP
+                                     for s in sinks.values()))
+
+            def flip(direct):
+                node.set_peer_metric("127.0.0.1", pf, 0 if direct else 500)
+            yield fabric, far, sinks, flip
+
+
+def _via(far, sinks, label):
+    """Objects far received from the node labelled `label`."""
+    sids = {s.id for s in far.sessions.values()
+            if s.remote and s.remote.contact == label}
+    return sum(n for s in sinks.values() for sid, n in s.by_session.items()
+               if sid in sids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_names", [("video",), ()],
+                         ids=["shrink", "withdraw"])
+@_TRANSPORTS
+async def test_a_path_change_at_a_group_start_loses_no_object(
+        monkeypatch, use_quic, mid_names):
+    """The route moves onto the direct link just as the fan-out hands a
+    group's object 0 to the old hop: mid keeps the track for its own
+    viewer (its set shrinks) or not (it is withdrawn). far gets every
+    object once."""
+    switch = {}
+
+    def at(name, gid):
+        if name == "video" and switch.get("at") == gid:
+            del switch["at"]
+            switch["flip"](True)
+    _hook_group_starts(monkeypatch, at)
+    async with _triangle(use_quic, mid_names) as (fabric, far, sinks, flip):
+        assert _via(far, sinks, "mid") > 0
+        switch["flip"] = flip
+        switch["at"] = max(sinks["video"].got)[0] + 2
+        await _until(lambda: "at" not in switch)
+        direct = _via(far, sinks, fabric.node.local.contact)
+        await _until(lambda: _via(far, sinks, fabric.node.local.contact)
+                     > direct + 2 * GROUP)
+        n0 = {n: len(s.got) for n, s in sinks.items()}
+        await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
+                                 for n, s in sinks.items()))
+        for s in sinks.values():
+            _exactly_once(s.got)
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_repeated_path_changes_near_group_starts(monkeypatch,
+                                                       use_quic):
+    """The route flips between the direct link and mid every third video
+    group, at object 0's hand-off or just after it; mid keeps video for
+    its own viewer, not audio. far gets every object of both once."""
+    flips = []
+    state = {"direct": False, "next": None}
+
+    def at(name, gid):
+        if name != "video" or state["next"] is None or gid < state["next"]:
+            return
+        state["next"] = gid + 3
+        state["direct"] = not state["direct"]
+        if len(flips) % 2:
+            asyncio.get_running_loop().call_soon(flip, state["direct"])
+        else:
+            flip(state["direct"])
+        flips.append(gid)
+    _hook_group_starts(monkeypatch, at)
+    async with _triangle(use_quic, ("video",)) as (fabric, far, sinks,
+                                                   flip):
+        state["next"] = max(sinks["video"].got)[0] + 1
+        await _until(lambda: len(flips) >= 12, timeout=20)
+        state["next"] = None
+        n0 = {n: len(s.got) for n, s in sinks.items()}
+        await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
+                                 for n, s in sinks.items()))
+        assert _via(far, sinks, "mid") > 0
+        assert _via(far, sinks, fabric.node.local.contact) > 0
+        for s in sinks.values():
+            _exactly_once(s.got)
+
+
+# -- the group in flight on both sessions --------------------------------
+
+@pytest.mark.parametrize("keeps,largest,is_open,cached,start", [
+    (True, 7, True, True, 7),       # in flight
+    (True, 8, True, True, 8),       # the next group is queued
+    (True, 7, False, True, 8),      # finished
+    (True, 7, True, False, 8),      # its start left the cache
+    (False, 7, True, True, 8),      # the old set is withdrawn
+])
+def test_where_a_new_hop_takes_over(keeps, largest, is_open, cached, start):
+    """7 is the newest group the old hop opened a stream for."""
+    oids = [(0, -1), (1, -1)] if cached else [(1, -1)]
+    e = SimpleNamespace(
+        hops={1: SimpleNamespace(top_group=7, top_open=is_open)},
+        ftrack=SimpleNamespace(origin=SimpleNamespace(
+            sns={1: None} if keeps else {})),
+        track=SimpleNamespace(largest=(largest, 1), _cache=SimpleNamespace(
+            group_oids=lambda gid: oids)))
+    assert relay._Fabric._handover(None, e, [1]) == start
+
+
+class _Mid(FabricNode):
+    """A transit node that moves the route as the next video group
+    arrives, on its first chunk. `case` says what becomes of the group:
+    "overtaken", its data waits until the smaller set is applied;
+    "both", it is forwarded whole; "reset" or "stall", its start is
+    forwarded, then its stream to far is reset or written no more."""
+
+    def arm(self, case, flip):
+        self.case, self.flip = case, flip
+        self.stream = self.group = self.egress_then = None
+        self.held, self.done = [], False
+
+    case = None
+
+    def _on_stream_data(self, proto, event):
+        first = False
+        if self.case and self.stream is None and event.stream_id & 2:
+            first = self._starts_video(proto, event)
+        if (self.case == "overtaken" and not self.done and self.stream
+                == (proto.session.id, event.stream_id)):
+            self.held.append((proto, event))
+        else:
+            super()._on_stream_data(proto, event)
+        if first:
+            self.flip()
+        if self.stream is not None and not self.done:
+            self._applied()
+
+    def _starts_video(self, proto, event):
+        key = (proto.session.id, event.stream_id)
+        if key in self.transit._in:
+            return False
+        hdr, at = parse_data_header(bytes(event.data))
+        if hdr.fullname_hash != track_hashes(NS_T, b"video").fullname:
+            return False
+        (obj, *_) = SubgroupReader().feed(bytes(event.data)[at:])
+        assert obj.object_id == 0
+        self.stream, self.group = key, obj.group_id
+        self.sns = (proto.session.id, hdr.sns_id)
+        return True
+
+    def _applied(self):
+        """Once the ingress set holds this node only."""
+        ing = self.transit.ingress[self.sns]
+        if ing.sns.nodes != (self.node_id,):
+            return
+        self.done = True
+        self.egress_then = [(eg.drain, len(eg.streams))
+                            for eg in ing.egress.values()]
+        for eg in ing.egress.values():
+            for out in eg.streams.values():
+                if self.case == "reset":
+                    out.reset(0)
+                elif self.case == "stall":
+                    out.ended = True
+        for proto, event in self.held:
+            super()._on_stream_data(proto, event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["overtaken", "both", "reset", "stall"])
+@_TRANSPORTS
+async def test_the_group_in_flight_reaches_far_viewers_once(tmp_path, case,
+                                                            use_quic):
+    """mid keeps both tracks for its own viewers, so the route change
+    shrinks its sets. Whatever reaches far of the group in flight through
+    mid, far's viewers get every object once, and so do mid's."""
+    pm, pf, port = free_udp_port(), free_udp_port(), free_udp_port()
+    log = tmp_path / "far.log"
+    mid = _Mid(label="mid", bind="127.0.0.1", port=pm, cert=CERT, key=KEY,
+               transit=True)
+    async with mid:
+        proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port",
+                     port, "--dual", "--cert", CERT, "--key", KEY,
+                     "--peer-port", pf, "--peer", f"127.0.0.1:{pm}",
+                     "--node-id", "far", log=log)
+        try:
+            await asyncio.to_thread(wait_for, log, "Listening on", proc)
+            async with _relay(free_udp_port(), use_quic,
+                              peers=[("127.0.0.1", pm),
+                                     ("127.0.0.1", pf)]) as (
+                    fabric, connect):
+                node = fabric.node
+                await _until(lambda: len(node.connected()) == 2
+                             and len(mid.connected()) == 2)
+                assert node.set_peer_metric("127.0.0.1", pf, 500)
+                pub = await connect()
+                for name in NAMES:
+                    t = PublishedTrack(pub, namespace=NS, trackname=name,
+                                       object_size=200, group_size=GROUP,
+                                       rate=50)
+                    await t.publish(announce_namespace=False,
+                                    publish_track=True)
+                await until_published(NS, NAMES)
+                for n in NAMES:
+                    await asyncio.to_thread(wait_for, log, f"{NS}/{n}", proc)
+                mids = {n: _FarSink() for n in NAMES}
+                for n in NAMES:
+                    mid.pull(NS, n, mids[n])
+                client = MOQTClient("127.0.0.1", port, path="/",
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=18)
+                async with client.connect() as s:
+                    await s.client_session_init()
+                    viewer = _Viewer(s)
+                    for n in NAMES:
+                        await viewer.subscribe(n)
+                    await _until(lambda: all(len(v) > GROUP for v in
+                                             viewer.got.values()))
+                    mid.arm(case, lambda: node.set_peer_metric(
+                        "127.0.0.1", pf, 0))
+                    await _until(lambda: mid.done)
+                    assert mid.egress_then == (
+                        [] if case == "overtaken" else [(True, 1)])
+                    await _until(lambda: all(
+                        max(v)[0] >= mid.group + 3
+                        for v in viewer.got.values()))
+                    for n in NAMES:
+                        _exactly_once(viewer.got[n])
+                        _exactly_once(mids[n].got)
+                        assert viewer.done[n] is None
+                    e = fabric.egress[(NS_T, b"video")]
+                    (hop,) = [h for h in e.hops.values()
+                              if node.sessions[h.session_id].remote.contact
+                              == "far"]
+                    assert e.track.find(hop, None).window[0] == (
+                        mid.group, 0)
+        finally:
+            await asyncio.to_thread(stop, proc)

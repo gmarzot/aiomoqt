@@ -271,6 +271,11 @@ python -m aiomoqt.tools.pub_media $RELAY -N vod --input https://cdn.example/mast
 ffmpeg -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -c:v copy -f h264 - \
   | python -m aiomoqt.tools.pub_media $RELAY -N obs --h264 - --no-audio
 
+# MPEG-TS unmodified as one mpeg2ts track (MSFTS), from its first packet; --msfts-track
+# names it and PUBLISHes it before the PSI arrives (default: program-<N>)
+python -m aiomoqt.tools.pub_media $RELAY -N ts/live --ts udp://@:5000 --msfts --msfts-track feed
+python -m aiomoqt.tools.sub_media $RELAY -N ts/live --ts-out out.ts
+
 # Subscribe: catalog-driven, writes playable files to ./media-out
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --inspect 5 --show-catalog
 ffplay media-out/video.h264      # LOC → elementary stream

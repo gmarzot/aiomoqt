@@ -128,6 +128,13 @@ class FanoutPublisher:
         await asyncio.gather(*(p.publish_track(track)
                                for p in self.publishers))
 
+    async def add_catalog(self, catalog: Catalog) -> None:
+        """Serve `catalog` from a publisher made with none, on every
+        session."""
+        await self.catalog_track.publish_catalog(catalog)
+        await asyncio.gather(*(p.add_catalog(catalog)
+                               for p in self.publishers))
+
     def remove_track(self, name: str) -> None:
         """Stop routing to track `name` on every session; end it first."""
         self.tracks.pop(name, None)
