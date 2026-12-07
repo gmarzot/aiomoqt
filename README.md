@@ -285,6 +285,10 @@ python -m aiomoqt.tools.sub_media $RELAY -N cmsf/live --packaging locmaf -t 30
 
 # Measure delivery instead: latency, jitter, loss, playout model; no decode, no files
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
+
+# Metric Reports (draft-marzot-moq-analytics): the publisher reports and asks every
+# sub_media for reports every second; `sub_media --analytics off` declines
+python -m aiomoqt.tools.pub_media $RELAY -N demo/live --mp4 clip.mp4 --loop --analytics-interval 1000
 ```
 
 Source material should use short GOPs and no B-frames (`-g 2×fps -sc_threshold 0 -bf 0`) for low join latency. CMAF chunks carry one sample each with no composition-time offsets, so B-frame sources will not present correctly.
@@ -409,6 +413,8 @@ aiomoqt-relay --port 4443 \
 ```
 
 `--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects. With several, a track pulled from one holds a paused standby on the others and, when its origin is lost, moves to the next in the order given within about a second, FETCHing what it missed.
+
+`--peer HOST[:PORT]` (repeatable) or `--peer-port N` makes the relay a moq-fabric node as well, forwarding for other nodes; its subscribers get the tracks the fabric announces, and its local publishers are announced into the fabric. Its fabric sessions use moq-fabric's 20 s idle timeout and 1 s keep-alive; `--peer-idle-timeout SEC` shortens them, the keep-alive becoming the lower of 1 s and a third of it, so a peer's loss is noticed within SEC on both ends. On the `--control` socket, `GET /moq-fabric` reports the node: peer sessions (id, state, SRTT, the configured, advertised and remote metrics as moq-fabric reports them, bytes and objects each way), the last 100 closed sessions with their close reasons, routes, announces (the sessions each was learned on, and `live`, `withdrawing` with the grace left, or `unreachable`), subscribes, transit, and each track's feeding session and the fabric sessions it is served on. `GET /moq-fabric/events?since=N` returns the node's events after `event_seq` N (sessions up and down, SNS sent, received and forwarded, a track's feed or fabric subscriber moving, metric changes, peer operations), up to 1000 at a time from the latest 10,000; both carry the node's `start_unix_ns`, which changes when the node restarts and its numbering starts again; `POST /moq-fabric/peer` changes peers.
 
 ### Relay probe
 

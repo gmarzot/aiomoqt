@@ -2701,9 +2701,9 @@ _RETENTION_NAMES = (b"shared", b"sync")
 
 class _NamespaceLog:
     """One namespace subscriber's NAMESPACE / NAMESPACE_DONE, checked as
-    they arrive: each suffix one of _RETENTION_NAMES, each a change of
-    state, a removal only once `removable` holds the name, no offer of a
-    name in `withdrawn`."""
+    they arrive: each suffix one of _RETENTION_NAMES, a removal only of a
+    present name and only once `removable` holds it, no offer of a name in
+    `withdrawn`. A repeated NAMESPACE is allowed."""
 
     def __init__(self, role: str, withdrawn=()):
         self.role = role
@@ -2733,9 +2733,8 @@ class _NamespaceLog:
         if available and name in self.withdrawn:
             self.problems.append(f"{self.role}: {kind} {label} after its "
                                  f"withdrawal")
-        if available == (name in self.present):
-            self.problems.append(f"{self.role}: {kind} {label} while "
-                                 f"{'present' if available else 'absent'}")
+        if not available and name not in self.present:
+            self.problems.append(f"{self.role}: {kind} {label} while absent")
         elif not available and name not in self.removable:
             self.problems.append(f"{self.role}: premature {kind} {label}")
         if available:
@@ -2761,7 +2760,11 @@ async def test_publish_namespace_multi_publisher_retention(
     """publish-namespace-multi-publisher-retention: two publishers
     announce one namespace; once the second withdraws, the relay still
     offers it to new namespace subscribers, and withdraws it from all of
-    them only when the first leaves."""
+    them only when the first leaves.
+
+    A relay that keeps one publisher per namespace (§7.3: it refuses the
+    second, or cancels the first) gets a SKIP, unless a subscriber saw
+    the namespace withdrawn while its publisher still held it."""
     name = "publish-namespace-multi-publisher-retention"
     t0 = time.monotonic()
     sessions = {}
@@ -2769,6 +2772,14 @@ async def test_publish_namespace_multi_publisher_retention(
     shared, sync = (f"{prefix}/{n.decode()}" for n in _RETENTION_NAMES)
     logs = {}
     opened = {}
+    displaced = []      # the relay cancelled publisher_1's PUBLISH_NAMESPACE
+    refused = None      # the relay's refusal of publisher_2's shared
+    withdrawing = False
+
+    def on_cancel(request_id):
+        # Our own withdrawal can end the stream too.
+        if not withdrawing:
+            displaced.append(request_id)
 
     def result(passed, message, **kw):
         return TestResult(
@@ -2777,14 +2788,38 @@ async def test_publish_namespace_multi_publisher_retention(
             spec_revision=PUBLISH_NAMESPACE_RETENTION_REVISION,
             message=message, **kw)
 
-    def failed(message):
-        problems = [p for log in logs.values() for p in log.problems]
-        seen = "; ".join(f"{r}: {', '.join(log.seen) or 'nothing'}"
+    def problems():
+        found = [p for log in logs.values() for p in log.problems]
+        if displaced:
+            found = [p for p in found
+                     if not p.endswith("premature NAMESPACE_DONE shared")]
+        return found
+
+    def seen():
+        return "; ".join(f"{r}: {', '.join(log.seen) or 'nothing'}"
                          for r, log in logs.items())
-        return result(False, f"{problems[0]}; {message}" if problems
-                      else message,
+
+    def one_publisher():
+        """The SKIP for a relay that kept one publisher of shared."""
+        if displaced:
+            why = "cancelled publisher_1's PUBLISH_NAMESPACE"
+        elif refused is not None:
+            why = (f"refused publisher_2: code={refused.error_code} "
+                   f"{refused.reason}")
+        else:
+            return None
+        return result(True, f"relay {why}; {seen()}", skipped=True,
+                      skip_reason="relay keeps one publisher per namespace "
+                                  "(d22 §7.3)")
+
+    def failed(message, retention=False):
+        """retention: a failure that cancelling publisher_1 explains."""
+        found = problems()
+        if retention and displaced and not found:
+            return one_publisher()
+        return result(False, f"{found[0]}; {message}" if found else message,
                       expected="shared retained until publisher_1 withdraws",
-                      received=seen)
+                      received=seen())
 
     step = "observer SETUP"
     try:
@@ -2822,28 +2857,42 @@ async def test_publish_namespace_multi_publisher_retention(
             first_ok = await first.publish_namespace(
                 namespace=shared, parameters=_PUB_NS_PARAMS,
                 wait_response=True)
+            first.register_request_cancel_handler(first_ok.request_id,
+                                                  on_cancel)
             if not await watched.until("NAMESPACE", b"shared"):
                 return failed("observer: no NAMESPACE shared from "
                               "publisher_1")
 
             step = "publisher_2 PUBLISH_NAMESPACE"
             second = await connect("publisher_2")
-            second_ok = [await second.publish_namespace(
-                namespace=ns, parameters=_PUB_NS_PARAMS, wait_response=True)
-                for ns in (shared, sync)]
+            try:
+                shared_ok = await second.publish_namespace(
+                    namespace=shared, parameters=_PUB_NS_PARAMS,
+                    wait_response=True)
+            except MOQTRequestError as e:
+                _check_reply(e)
+                refused, shared_ok = e, None
+            sync_ok = await second.publish_namespace(
+                namespace=sync, parameters=_PUB_NS_PARAMS, wait_response=True)
             if not await watched.until("NAMESPACE", b"sync"):
                 return failed("observer: no NAMESPACE sync from "
                               "publisher_2")
 
             step = "publisher_2 withdrawal"
             watched.removable.add(b"sync")
-            for ns, ok in zip((shared, sync), second_ok):
-                second.publish_namespace_done(
-                    namespace=second._make_namespace_tuple(ns),
-                    request_id=ok.request_id)
+            if displaced:
+                watched.removable.add(b"shared")
+            for ns, ok in ((shared, shared_ok), (sync, sync_ok)):
+                if ok is not None:
+                    second.publish_namespace_done(
+                        namespace=second._make_namespace_tuple(ns),
+                        request_id=ok.request_id)
             if not await watched.until("NAMESPACE_DONE", b"sync"):
                 return failed("observer: no NAMESPACE_DONE sync after "
                               "publisher_2 withdrew")
+            if displaced:
+                return failed("relay cancelled publisher_1's "
+                              "PUBLISH_NAMESPACE", retention=True)
 
             step = "late SUBSCRIBE_NAMESPACE"
             late = [await watch(role, withdrawn=(b"sync",))
@@ -2851,12 +2900,14 @@ async def test_publish_namespace_multi_publisher_retention(
             for log in late:
                 if not await log.until("NAMESPACE", b"shared"):
                     return failed(f"{log.role}: no NAMESPACE shared "
-                                  f"retained from publisher_1")
+                                  f"retained from publisher_1",
+                                  retention=True)
             if b"shared" not in watched.present:
                 return failed("observer: shared gone before publisher_1 "
-                              "withdrew")
+                              "withdrew", retention=True)
 
             step = "publisher_1 withdrawal"
+            withdrawing = True
             for log in logs.values():
                 log.removable.add(b"shared")
             first.publish_namespace_done(
@@ -2879,9 +2930,12 @@ async def test_publish_namespace_multi_publisher_retention(
 
     if ended:
         return failed(f"session(s) ended early: {', '.join(ended)}")
-    problems = [p for log in logs.values() for p in log.problems]
-    if problems:
-        return failed(f"{len(problems)} problem(s)")
+    found = problems()
+    if found:
+        return failed(f"{len(found)} problem(s)")
+    skip = one_publisher()
+    if skip is not None:
+        return skip
     return result(True, "shared retained after publisher_2 withdrew; both "
                         "late subscribers saw it, and all three saw its "
                         "NAMESPACE_DONE when publisher_1 withdrew")

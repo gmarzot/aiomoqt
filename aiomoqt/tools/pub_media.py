@@ -95,12 +95,12 @@ from aiomoqt.media import (
 from aiomoqt.media.catalog import (
     INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
     MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
-    PACKAGING_LOCMAF, PACKAGING_MOQANALYTICS, STREAM_MAPPING_OBJECT,
+    PACKAGING_LOCMAF, PACKAGING_MPEG2TS, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
-from aiomoqt.media import msfts
+from aiomoqt.media import analytics, msfts
 from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
@@ -127,13 +127,6 @@ EXIT_DATAGRAM_TOO_LARGE = 64
 EXIT_UNAVAILABLE = 69
 # An internal error, including a source pub_media cannot read.
 EXIT_SOFTWARE = 70
-
-# draft-marzot-moq-analytics: the publishTracks entry asking for reports.
-_ANALYTICS_TRACK = 'qoe'
-_ANALYTICS_MIME = 'application/moq-analytics+json'
-_ANALYTICS_SETS = ['session', 'transport', 'inbound-track',
-                   'inbound-media', 'playback']
-_ANALYTICS_INTERVAL_MS = 2000
 
 # A relay that has not answered by then is down.
 _DIAL_TIMEOUT_S = 4.0
@@ -314,15 +307,7 @@ def parse_args():
                         help='Publish no catalog track (LOC only): '
                              'receivers configure from the media; '
                              'implies --annexb')
-    parser.add_argument('--analytics', action='store_true',
-                        help='Ask subscribers for Metric Reports '
-                             '(draft-marzot-moq-analytics): a catalog '
-                             'publishTracks entry, reported on the '
-                             'subscriber\'s session')
-    parser.add_argument('--analytics-collector', type=str, default=None,
-                        metavar='URI',
-                        help='Report to this URI instead (the entry\'s '
-                             'connectionURI); implies --analytics')
+    _cli.add_analytics_request(parser)
     parser.add_argument('--annexb', action='store_true',
                         help='LOC H.264/H.265 video as Annex B: start '
                              'codes instead of length prefixes, parameter '
@@ -543,7 +528,7 @@ def parse_args():
                 parser.error(f'{flag} applies to LOC packaging only')
     if args.no_catalog and args.init_data == 'catalog':
         parser.error('--init-data catalog needs a catalog')
-    args.analytics = args.analytics or bool(args.analytics_collector)
+    _cli.check_analytics_request(parser, args)
     if args.no_catalog and args.analytics:
         parser.error('--analytics needs a catalog')
     return args
@@ -788,18 +773,18 @@ def _object_mapped(args, track) -> bool:
     return getattr(args, 'video_subgroups', None) == 'object'
 
 
-def _analytics_track(namespace: str,
-                     collector: Optional[str] = None) -> CatalogTrack:
+def _analytics_namespace(args) -> str:
+    return args.analytics_namespace.replace('{ns}', args.namespace)
+
+
+def _analytics_track(args) -> CatalogTrack:
     """The publishTracks entry asking each subscriber to report under
-    its own reporter ID; without `collector`, on its own session."""
-    extra = {'metricSets': list(_ANALYTICS_SETS),
-             'reportInterval': _ANALYTICS_INTERVAL_MS}
-    if collector:
-        extra['connectionURI'] = collector
-    return CatalogTrack(
-        namespace=f'{namespace}/analytics/%reporterId%',
-        name=_ANALYTICS_TRACK, packaging=PACKAGING_MOQANALYTICS,
-        isLive=True, role='metrics', mimeType=_ANALYTICS_MIME, extra=extra)
+    its own reporter ID; without --analytics-collector, on its own
+    session."""
+    return analytics.publish_track(
+        _analytics_namespace(args), args.analytics_track,
+        args.analytics_interval, args.analytics_sets,
+        args.analytics_collector)
 
 
 def _build_ingest_catalog(args, ingest: Ingest) -> Catalog:
@@ -2063,6 +2048,72 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
     await track.finish()
 
 
+class _PubMetrics:
+    """--analytics: the publisher metric sets of one relay session:
+    session, transport, and per media track outbound-track (what this
+    session was sent) and media-source (what the source gave)."""
+
+    def __init__(self, ep, pub: FanoutPublisher, stats: dict):
+        self.session, self.setup_s = ep.session, ep.setup_s
+        self.pub, self.stats = pub, stats
+        self.sent = _RelaySent([ep])
+        self._rates: Dict[str, analytics.Rate] = {}
+        self._frames: Dict[str, tuple] = {}
+
+    def __call__(self, now_ms: int) -> list:
+        s = self.session
+        sets = [analytics.session_set(s, now_ms, self.setup_s),
+                analytics.transport_set(s, now_ms)]
+        ns = self.pub.namespace.split('/')
+        for name, row in self.sent.take(self.pub.tracks).items():
+            sets.append(analytics.metric_set(
+                'outbound-track', f'OT:{name}', now_ms, namespace=ns,
+                trackName=name, sessionId='S1', objectsSent=row[0][0],
+                bytesSent=row[0][1]))
+        catalog = self.pub.catalog_track.catalog
+        for name, st in list(self.stats.items()):
+            entry = catalog.find(name) if catalog is not None else None
+            if entry is None or name not in self.pub.tracks:
+                continue
+            rate = self._rates.setdefault(name, analytics.Rate())
+            video = (entry.role == 'video'
+                     and entry.packaging != PACKAGING_MPEG2TS)
+            fps = None
+            if video:
+                last = self._frames.get(name)
+                if last is not None and now_ms > last[1]:
+                    fps = (st.objects - last[0]) * 1000 / (now_ms - last[1])
+                self._frames[name] = (st.objects, now_ms)
+            sets.append(analytics.metric_set(
+                'media-source', f'MS:{name}', now_ms, trackId=f'OT:{name}',
+                kind=entry.role, codec=entry.codec,
+                bitrate=rate.take(st.bytes, now_ms),
+                framesEncoded=st.objects if video else None,
+                keyFramesEncoded=st.groups if video else None,
+                framesPerSecond=fps, width=entry.width,
+                height=entry.height))
+        return sets
+
+
+async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
+                           args) -> None:
+    """--analytics: report on the endpoint's session."""
+    if not args.analytics or ep.session is None:
+        return
+    r = analytics.AnalyticsReporter(
+        ep.session, _analytics_namespace(args), 'publisher',
+        _PubMetrics(ep, pub, stats), track=args.analytics_track,
+        interval_ms=args.analytics_interval)
+    try:
+        await r.start()
+    except Exception as e:
+        print(f"  error: {ep.url}: analytics: {str(e) or type(e).__name__}")
+        r.close()
+        return
+    ep.analytics = r
+    print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
+
+
 class _Endpoint:
     """One relay URL: a client per dial, the live session, and the draft
     the first session negotiated, which a redial keeps."""
@@ -2080,6 +2131,9 @@ class _Endpoint:
         # --session-metrics: the peer's latest snapshot of this session.
         self.peer_metrics: Optional[dict] = None
         self._metrics: Optional[asyncio.Task] = None
+        # Seconds from dial to MoQT setup complete.
+        self.setup_s: Optional[float] = None
+        self.analytics: Optional[analytics.AnalyticsReporter] = None
 
     async def open(self):
         """Dial and set up a session within _DIAL_TIMEOUT_S; None, with
@@ -2095,6 +2149,7 @@ class _Endpoint:
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
         stack = contextlib.AsyncExitStack()
+        t0 = time.monotonic()
 
         async def dial():
             s = await stack.enter_async_context(client.connect())
@@ -2109,6 +2164,7 @@ class _Endpoint:
             print(f"  error: {self.url}: {str(e) or type(e).__name__}")
             return None
         self._stack, self.session = stack, session
+        self.setup_s = time.monotonic() - t0
         self.peer_metrics = None
         if args.session_metrics:
             self._metrics = asyncio.ensure_future(
@@ -2159,6 +2215,9 @@ class _Endpoint:
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
+        if self.analytics is not None:
+            self.analytics.close()
+            self.analytics = None
         if self._metrics is not None:
             self._metrics.cancel()
             self._metrics = None
@@ -2192,10 +2251,12 @@ async def _redial(ep: _Endpoint, pub: FanoutPublisher, start: dict,
 
 
 async def _shutdown(pub: FanoutPublisher, sessions: list,
-                    announced: bool, ended: bool = False) -> None:
+                    announced: bool, ended: bool = False,
+                    reporters=()) -> None:
     """End the run in about a second: refuse new SUBSCRIBEs and
     FETCHes, the closing catalog, End of Track and PUBLISH_DONE on every
-    track (`ended`: the feeders already ended them),
+    track (`ended`: the feeders already ended them) and analytics track
+    (`reporters`),
     PUBLISH_NAMESPACE_DONE for an announced namespace, then close each
     session once its peer has acknowledged all of it."""
     for s in sessions:
@@ -2206,9 +2267,11 @@ async def _shutdown(pub: FanoutPublisher, sessions: list,
     if not ended:
         for track in pub.tracks.values():
             track.end()
+    for r in reporters:
+        r.end()
     await pub.catalog_track.finish()
     catalogs = getattr(pub.catalog_track, "members", [pub.catalog_track])
-    tracks = [*pub.tracks.values(), *catalogs]
+    tracks = [*pub.tracks.values(), *catalogs, *reporters]
     # A subscription's PUBLISH_DONE follows its End of Track.
     deadline = time.monotonic() + _SHUTDOWN_DRAIN_S
     while time.monotonic() < deadline and not all(
@@ -2337,8 +2400,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                                  chunkers)
     # Republished catalogs are this object, so the entry stays in them.
     if args.analytics:
-        catalog.publishTracks = [_analytics_track(
-            args.namespace, args.analytics_collector)]
+        catalog.publishTracks = [_analytics_track(args)]
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
                      if reader else ([], None))
@@ -2529,6 +2591,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                      forward=args.forward)
         await pub.start(**start)
         print("  publishing...")
+        for ep in up:
+            await _start_analytics(ep, pub, stats, args)
         if events is not None:
             events.emit('ready', endpoints=ready)
             if args.timestamp_mapping:
@@ -2579,6 +2643,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                         fut.result()
                         live[asyncio.ensure_future(ep.lost())] = ep
                         print(f"  reconnected: {ep.url} (draft-{ep.draft})")
+                        await _start_analytics(ep, pub, stats, args)
                         if events is not None:
                             events.emit('endpoint_up', url=ep.url,
                                         draft=ep.draft)
@@ -2619,9 +2684,12 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                 if task is not None:
                     task.cancel()
         alive = [ep.session for ep in live.values()]
+        reporters = [ep.analytics for ep in live.values()
+                     if ep.analytics is not None]
         if stop.is_set():
             feed.cancel()
-            await _shutdown(pub, alive, start['announce_namespace'])
+            await _shutdown(pub, alive, start['announce_namespace'],
+                            reporters=reporters)
             print("  done (signal)")
             return 'signal'
         error = None if feed.cancelled() else feed.exception()
@@ -2636,7 +2704,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
         if not alive:
             print("  error: no relay back when the duration ended")
             raise SystemExit(EXIT_UNAVAILABLE)
-        await _shutdown(pub, alive, start['announce_namespace'], ended=True)
+        await _shutdown(pub, alive, start['announce_namespace'], ended=True,
+                        reporters=reporters)
     print("  done")
     return 'duration'
 

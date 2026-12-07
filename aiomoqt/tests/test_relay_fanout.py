@@ -914,6 +914,130 @@ async def test_a_slow_viewer_is_shed_as_without_fanout(fake_relay):
         assert [end for _b, end in streams] == ["fin"] * 4
 
 
+class _RateViewer(_FakeViewer):
+    """Reads `rate` bytes of what its transport holds per tick, oldest
+    stream first."""
+
+    def __init__(self, transport, rate):
+        super().__init__(transport)
+        self.rate = rate
+
+    def tick(self):
+        n = self.rate
+        for sid in sorted(self.ring):
+            take = min(n, self.ring[sid])
+            self.ring[sid] -= take
+            n -= take
+            if not n:
+                return
+
+
+@needs_fanout
+async def test_a_slow_viewer_sheds_no_more_often_with_fanout(fake_relay):
+    """A viewer reading half the track's rate falls behind again after
+    each shed: over ten groups it sheds about as often with fanout as
+    without, and within a deadline of a shed it joins no fanout."""
+    lag = 1.0
+    size = 3000
+    out = {}
+    for fanout in (True, False):
+        t = _FakeTransport()
+        slow = _RateViewer(t, size // 2)
+        viewers = [_FakeViewer(t), _FakeViewer(t), slow]
+        track = fake_relay(viewers, fanout=fanout, lag=lag)
+        seen = []
+
+        def watch(gid, oid):
+            d = next(d for d in track.downstream if d.session is slow)
+            seen.append((time.monotonic(), d.lane.sheds, any(
+                k[0] == id(slow) for k in track._fanout_members)))
+        await _feed(track, viewers, groups=10, objects=_FPS // 2, size=size,
+                    gap=1 / _FPS, between=watch)
+        d = next(d for d in track.downstream if d.session is slow)
+        out[fanout] = d.lane.sheds
+        assert all(v.streams() for v in viewers[:2])
+        if fanout:
+            assert slow.fanned > 0
+            sheds = [at for (at, n, _m), (_a, prev, _p)
+                     in zip(seen[1:], seen) if n > prev]
+            assert sheds, seen
+            for at in sheds:
+                assert not any(m for when, _n, m in seen
+                               if at < when < at + lag - 2 / _FPS), (at, seen)
+    assert out[True] >= 1 and out[False] >= 1, out
+    assert out[True] <= out[False] + 1, out
+
+
+@needs_fanout
+async def test_one_object_subgroups_take_no_fanout_candidacy(fake_relay,
+                                                             monkeypatch):
+    """Subgroups that end at their first object (LOC audio) skip the
+    candidate checks after the first; a track whose subgroups grow longer
+    forms fanouts again."""
+    t = _FakeTransport()
+    viewers = [_FakeViewer(t), _FakeViewer(t), _FakeViewer(t)]
+    track = fake_relay(viewers)
+    calls = []
+    real = track._fanout_ready
+
+    def ready(d, gid, sgid):
+        calls.append(gid)
+        return real(d, gid, sgid)
+    monkeypatch.setattr(track, "_fanout_ready", ready)
+    await _feed(track, viewers, groups=6, objects=1)
+    assert sorted(set(calls)) == [0], calls
+    assert not track._fanout_first and not t.calls
+    for v in viewers:
+        assert [end for _b, end in v.streams()] == ["fin"] * 6
+    calls.clear()
+    for gid in range(6, 10):
+        for oid in range(4):
+            track.on_object(_msg(gid, oid, _payload("v", gid, oid, 3000),
+                                 first=oid == 0), 3000, 0, gid, 0)
+            await _settle()
+        track.on_stream_end(gid, 0)
+        await _settle()
+    await _settle(50)
+    assert any(wrote for wrote, _r in t.calls), t.calls
+    for v in viewers:
+        assert [end for _b, end in v.streams()] == ["fin"] * 10
+
+
+async def test_without_fanout_the_write_order_stays_fixed(fake_relay,
+                                                         monkeypatch):
+    """With fanout off, every object is written to the viewers in the same
+    order: the per-object rotation is a fanout track's only."""
+    t = _FakeTransport()
+    viewers = [_FakeViewer(t), _FakeViewer(t), _FakeViewer(t)]
+    track = fake_relay(viewers, fanout=False)
+    want = list(track.downstream)
+    calls = []
+    real_lane, real_obj = track._lane, track.on_object
+
+    def lane(d):
+        calls.append(d)
+        return real_lane(d)
+
+    def on_object(*a, **k):
+        calls.append(None)
+        return real_obj(*a, **k)
+    monkeypatch.setattr(track, "_lane", lane)
+    monkeypatch.setattr(track, "on_object", on_object)
+    await _feed(track, viewers, groups=3, objects=4)
+    runs, cur = [], None
+    for c in calls:
+        if c is None:
+            cur = []
+            runs.append(cur)
+        elif cur is not None and c not in cur:
+            cur.append(c)
+    runs = [r for r in runs if r]
+    assert len(runs) >= 12, len(runs)
+    assert all(r == want for r in runs), runs
+    for v in viewers:
+        assert [end for _b, end in v.streams()] == ["fin"] * 3
+
+
 @needs_fanout
 async def test_a_subgroup_delivery_timeout_still_resets(fake_relay):
     """§8 SUBGROUP_DELIVERY_TIMEOUT: a stream its viewer's transport has

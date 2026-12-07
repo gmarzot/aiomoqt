@@ -91,7 +91,9 @@ Routing model (cross-session, single relay instance):
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
     first waits for a publisher, so viewers that reconnect after a
-    restart before their publishers are answered.
+    restart before their publishers are answered. A SUBSCRIBE with
+    RENDEZVOUS_TIMEOUT waits up to that long (capped) at any time, for a
+    local publisher or the fabric's announcement, else gets TIMEOUT.
   - PUBLISH_NAMESPACE_DONE: drop that session's hold on the namespace.
   - --upstream origins: a track pulled from one holds a paused standby
     SUBSCRIBE (Forward State 0) on each other, in --upstream order. When
@@ -108,6 +110,8 @@ PUBLISH_NAMESPACEs and PUBLISHes are announced into the fabric with the
 publisher's MoQT draft as the encoding, and a fabric subscribe to one is
 served from local publishers only, its objects framed in that encoding.
 The fabric subscribe is withdrawn at --pause-after like any upstream.
+A withdrawn announce ends its tracks 3 s later; one lost because its
+source became unreachable keeps them until a path returns.
 
 Run on UDP/4443 with the runner's /certs convention:
 
@@ -201,8 +205,12 @@ from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
                              request_error_code)
 from aiomoqt.tools import relay_status
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
-                             HopRetiring, node_id_format, parse_identity)
+                             HopRetiring, node_id_format, parse_identity,
+                             track_hashes)
 from aiomoqt.moq_fabric.inner import draft_encoding
+from aiomoqt.moq_fabric.report import node_type_text
+from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
+from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -1935,9 +1943,10 @@ def _add_dest(dests, session, stream_id=None):
 
 
 def _in_step(lane, gid, tail=False) -> bool:
-    """`lane` holds and writes nothing, keeps no byte bound, is not late,
-    and sends group `gid`. With `tail`, it may hold the end of earlier
-    groups' streams: live items of lower groups, the last a stream end."""
+    """`lane` holds and writes nothing, keeps no byte bound, has not been
+    late or shed within its deadline, and sends group `gid`. With `tail`,
+    it may hold the end of earlier groups' streams: live items of lower
+    groups, the last a stream end."""
     items = lane.items
     if tail and items:
         last = items[-1]
@@ -1949,7 +1958,8 @@ def _in_step(lane, gid, tail=False) -> bool:
     return not (items or lane.busy or lane._held is not None
                 or lane.late or lane.bound or lane.stopped or lane.final
                 or not lane.gate
-                or (lane.floor is not None and lane.floor > gid))
+                or (lane.floor is not None and lane.floor > gid)
+                or (lane._cold_until and lane._cold_until > time.monotonic()))
 
 
 class _RelayLane(SendLane):
@@ -1975,6 +1985,8 @@ class _RelayLane(SendLane):
         self._oldest = None
         # When check_time() is due, None for never.
         self._time_due = None
+        # Until when it joins no fanout, having fallen behind; 0 for none.
+        self._cold_until = 0.0
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -1984,9 +1996,16 @@ class _RelayLane(SendLane):
         self.track = track
         # None once the lane has stopped (_ended).
         self.d: Any = d
+        if isinstance(d.session, FabricHop) and not _trace_subscribers:
+            # GET /moq-fabric counts each fabric session's objects.
+            self.on_sent = self._count_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
         track._lanes.add(self)
+
+    def _count_sent(self, _item) -> None:
+        if self.d is not None:
+            self.d.objects_sent += 1
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
@@ -2064,6 +2083,7 @@ class _RelayLane(SendLane):
             # The next object offered reschedules. A fanout member leaves
             # now, so that object reaches its lane.
             self.late = True
+            self._cool(now)
             if _fanout and self.track._fanout_members:
                 self.track._fanout_leave_lane(self)
             return now + deadline
@@ -2074,6 +2094,7 @@ class _RelayLane(SendLane):
         if self.bound and held > self.bound:
             self._capped, self._held = True, held
             self.cut_code = StreamResetCode.CANCELLED
+            self._cool(time.monotonic())
             return True
         if not self.late or self._deadline is None or item[3] is None:
             return False
@@ -2090,7 +2111,14 @@ class _RelayLane(SendLane):
         self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
+        self._cool(time.monotonic())
         return True
+
+    def _cool(self, now) -> None:
+        # Fell behind: no fanout candidacy for a deadline. Without one the
+        # byte bound already keeps it out.
+        if self._deadline is not None:
+            self._cold_until = now + self._deadline
 
     def _keeps(self, item) -> bool:
         if self._catalog:
@@ -2398,6 +2426,11 @@ class _RelayedTrack:
         self._fanouts: dict = {}
         self._fanout_first: dict = {}
         self._fanout_seen: set = set()
+        # A subgroup ended at its first object, and none has run longer
+        # since: first objects take no candidates.
+        self._fanout_short = False
+        # Rotates where each object's per-viewer writes start.
+        self._turn = 0
         # The datagram fanout, once a datagram object meets FANOUT_MIN
         # subscribers.
         self._fanout_dg = None
@@ -3388,6 +3421,7 @@ class _RelayedTrack:
         self._backfilled = {}
         self._filled = []
         self._fanout_seen = set()
+        self._fanout_short = False
         self._lost = {}
         self._gaps = []
         self.fence = self.largest = self._end_at = self._uncached = None
@@ -3559,9 +3593,10 @@ class _RelayedTrack:
             first = None
             # A track with fewer viewers than FANOUT_MIN and no fanout
             # state takes the lanes path alone.
-            if _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
-                            or self._fanout_first
-                            or self._fanout_dg is not None):
+            fanned = _fanout and (len(targets) >= FANOUT_MIN or self._fanouts
+                                  or self._fanout_first
+                                  or self._fanout_dg is not None)
+            if fanned:
                 dgram = (shape.__class__ is tuple and shape
                          and shape[0] == "DGRAM")
                 if dgram and oid is not None:
@@ -3589,7 +3624,8 @@ class _RelayedTrack:
                     key = (gid, sgid)
                     if oid is None or status in _STREAM_ENDS:
                         # Each subscriber's stream ends on its own lane.
-                        self._fanout_first.pop(key, None)
+                        if self._fanout_first.pop(key, None) is not None:
+                            self._fanout_short = True
                         if key in self._fanouts:
                             self._fanout_close(key)
                     else:
@@ -3611,13 +3647,25 @@ class _RelayedTrack:
                                 del self._fanouts[key]
                 if (oid is not None and not _fanout_paused
                         and len(self.downstream) >= FANOUT_MIN
-                        and status not in _STREAM_ENDS and not dgram
-                        and (gid, sgid) not in self._fanout_seen):
-                    self._fanout_seen.add((gid, sgid))
-                    # A stream whose end is already queued is written whole.
-                    if (gid, sgid) not in self._ends_due:
-                        first = []
-            for d in list(targets):
+                        and status not in _STREAM_ENDS and not dgram):
+                    if (gid, sgid) in self._fanout_seen:
+                        self._fanout_short = False
+                    else:
+                        self._fanout_seen.add((gid, sgid))
+                        # A stream whose end is already queued is written
+                        # whole.
+                        if ((gid, sgid) not in self._ends_due
+                                and not self._fanout_short):
+                            first = []
+            order = list(targets)
+            if fanned and len(order) > 1:
+                # On a fanout track the last write of each object moves
+                # between viewers.
+                k = self._turn % len(order)
+                self._turn += 1
+                if k:
+                    order = order[k:] + order[:k]
+            for d in order:
                 if d.replaying:
                     continue
                 if not _session_live(d.session):
@@ -6875,7 +6923,9 @@ def parse_args(argv=None):
                              "GET /sessions reports each session's transport "
                              "state (and, with --trace-subscribers, what each "
                              "subscription was sent); with the fabric on, "
-                             "GET /moq-fabric reports the node and POST "
+                             "GET /moq-fabric reports the node, GET "
+                             "/moq-fabric/events?since=N its events after "
+                             "seq N, and POST "
                              "/moq-fabric/peer?op=add|remove|metric|restart"
                              "&host=H&port=P[&metric=M] changes its peers")
     parser.add_argument("--status-dir", type=str, default=None, metavar="DIR",
@@ -6963,6 +7013,13 @@ def parse_args(argv=None):
                              "--cert and --key; 0 = do not listen. The "
                              "fabric is on with --peer or --peer-port. "
                              f"Default with the fabric on: {MOQ_FABRIC_PORT}")
+    parser.add_argument("--peer-idle-timeout", type=float, default=None,
+                        metavar="SEC",
+                        help="QUIC idle timeout of the moq-fabric sessions, "
+                             "seconds; a session uses the lower of both "
+                             "ends', so a peer's loss is noticed within it. "
+                             "Keep-alive: the lower of 1 s and a third of it. "
+                             f"Default: {FABRIC_IDLE_S:g}")
     add_auth(parser)
     add_logging(parser)
     add_help(parser)
@@ -7628,6 +7685,9 @@ async def _on_subscribe_namespace(session, msg):
         if _prefix_covers(prefix, key[0]) and (
                 track.pending_publish or track.upstream):
             asyncio.create_task(_offer_track(session, track, key))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session))
 
 
 def _known_namespaces(prefix) -> list:
@@ -7722,6 +7782,9 @@ async def _on_subscribe_tracks(session, msg):
                 continue
             asyncio.create_task(
                 _offer_track(session, track, key, msg.request_id))
+    if _fabric is not None:
+        for key in _fabric.track_keys(prefix):
+            _spawn(_offer_from_fabric(key, session, msg.request_id))
 
 
 async def _on_track_status(session, msg):
@@ -8778,8 +8841,15 @@ FABRIC_LABEL = "aiomoqt-relay"
 # A learned announce outlives its last withdraw this long, so a redial or
 # a path change does not end the tracks it covers.
 FABRIC_WITHDRAW_GRACE_S = 3.0
+# How often an announce lost with its source is checked: once the source
+# is reachable again without it, it was withdrawn.
+FABRIC_UNREACHABLE_CHECK_S = 1.0
 # Redial delay for a lost fabric peer.
 FABRIC_REDIAL_S = 2.0
+# Fabric events kept for GET /moq-fabric/events, and the most one answer
+# carries.
+FABRIC_EVENTS = 10_000
+FABRIC_EVENTS_PAGE = 1000
 
 
 def _fabric_covers(ns: tuple, name=None) -> bool:
@@ -8837,6 +8907,35 @@ def _subscribe_fabric(key, source):
     return track
 
 
+def _track_text(key) -> str:
+    return f"{_ns_str(key[0])}/{_name_str(key[1])}"
+
+
+def _same_announce(a, b) -> bool:
+    return (a.namespace, a.name, a.is_namespace) == (b.namespace, b.name,
+                                                     b.is_namespace)
+
+
+async def _offer_from_fabric(key, session=None, request_id=None) -> None:
+    """§9.5: a track the fabric announces by name is offered as a local
+    PUBLISH is: pulled, then offered to each matching SUBSCRIBE_TRACKS
+    subscriber, or to `session`'s `request_id` only. A track already
+    relayed was offered when it arrived."""
+    track = _tracks.get(key)
+    if track is not None and _track_live(track):
+        return
+    if session is None and not any(_prefix_covers(prefix, key[0])
+                                   for _s, prefix, _r in _track_subs):
+        return
+    track, _refusal = await _establish_upstream(*key)
+    if track is None or not _fabric_fed(track):
+        return
+    if session is None:
+        _offer_to_track_subs(track)
+    elif _track_sub_admits(session, request_id, track):
+        await _offer_track(session, track, key, request_id)
+
+
 def _addr_text(host, port) -> str:
     return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
 
@@ -8871,10 +8970,15 @@ class _Fabric:
         # its withdraw grace.
         self.announced: dict = {}
         self._expiring: dict = {}
+        # Keys of announces lost with their source, kept until it returns.
+        self.unreachable: set = set()
+        self._check = None
         # (ns, name) -> _Egress.
         self.egress: dict = {}
         self._attaching: set = set()
         self._sync_due = False
+        # Fabric session id -> objects sent on its dropped hops.
+        self._tx_objects: Counter = Counter()
         node.on_announce = self._on_announce
         node.on_subscribe = self._on_subscribe
         node.on_sns = self._on_sns
@@ -8888,6 +8992,8 @@ class _Fabric:
         every session at once; then the hops close and the relay's
         fabric-fed tracks end downstream."""
         await self.node.stop()
+        if self._check is not None:
+            self._check.cancel()
         for e in list(self.egress.values()):
             for sid in list(e.hops):
                 self._drop_hop(e, sid)
@@ -8911,6 +9017,12 @@ class _Fabric:
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})
 
+    def track_keys(self, prefix) -> list:
+        """(ns, name) of each track announced by name under `prefix`."""
+        return list({(a.namespace, a.name) for a in self.announced.values()
+                     if not a.is_namespace
+                     and _prefix_covers(prefix, a.namespace)})
+
     def _on_announce(self, ann, present) -> None:
         if ann.source == self.node.node_id:
             return
@@ -8919,6 +9031,12 @@ class _Fabric:
             timer = self._expiring.pop(key, None)
             if timer is not None:
                 timer.cancel()
+            self.unreachable.discard(key)
+            # Another source of it replaces one lost unreachable.
+            for k in [k for k in self.unreachable
+                      if _same_announce(self.announced[k], ann)]:
+                self.unreachable.discard(k)
+                del self.announced[k]
             fresh = key not in self.announced
             self.announced[key] = ann
             if fresh:
@@ -8930,9 +9048,45 @@ class _Fabric:
                             f" encoding={ann.encoding}")
                 if ann.namespace not in _announced:
                     _announce_namespace(ann.namespace)
-        elif key in self.announced and key not in self._expiring:
-            self._expiring[key] = asyncio.get_running_loop().call_later(
-                FABRIC_WITHDRAW_GRACE_S, self._expire, key)
+                if not ann.is_namespace:
+                    _spawn(_offer_from_fabric((ann.namespace, ann.name)))
+        elif (key in self.announced and key not in self._expiring
+                and key not in self.unreachable):
+            if self._reachable(ann.source):
+                self._grace(key)
+                return
+            # Its tracks wait for a path back; our subscribes go out on it.
+            self.unreachable.add(key)
+            logger.info(f"relay: fabric source "
+                        f"{node_id_format(ann.source)} unreachable; keeping "
+                        f"{_ns_str(ann.namespace)}"
+                        + (f" track={_name_str(ann.name)}" if ann.name
+                           else "") + " until it returns")
+            if self._check is None:
+                self._check = asyncio.get_running_loop().call_later(
+                    FABRIC_UNREACHABLE_CHECK_S, self._check_unreachable)
+
+    def _reachable(self, node_id) -> bool:
+        return any(node_id in s.nodes for s in self.node.connected())
+
+    def _grace(self, key) -> None:
+        self._expiring[key] = asyncio.get_running_loop().call_later(
+            FABRIC_WITHDRAW_GRACE_S, self._expire, key)
+
+    def _check_unreachable(self) -> None:
+        """A source back without its announce withdrew it: the grace
+        starts."""
+        self._check = None
+        for key in list(self.unreachable):
+            ann = self.announced.get(key)
+            if ann is None:
+                self.unreachable.discard(key)
+            elif self._reachable(ann.source):
+                self.unreachable.discard(key)
+                self._grace(key)
+        if self.unreachable and not self.node._stopping:
+            self._check = asyncio.get_running_loop().call_later(
+                FABRIC_UNREACHABLE_CHECK_S, self._check_unreachable)
 
     def _expire(self, key) -> None:
         self._expiring.pop(key, None)
@@ -9119,6 +9273,7 @@ class _Fabric:
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
                     f"-> fanout={len(track.downstream)}")
+        self._hop_event("hop_joined", e, hop.session_id)
         _resume_paused(track)
 
     def _drop_hop(self, e, sid) -> None:
@@ -9127,10 +9282,20 @@ class _Fabric:
             return
         hop.close()
         if e.track is not None:
+            d = e.track.find(hop, None)
+            if d is not None:
+                self._tx_objects[sid] += d.objects_sent
             e.track.drop_session(hop)
         if e.track is not None:
             logger.info(f"relay: fabric session {sid} leaves {e.key} "
                         f"-> fanout={len(e.track.downstream)}")
+            self._hop_event("hop_left", e, sid)
+
+    def _hop_event(self, kind, e, sid) -> None:
+        self.node.record(kind, self.node.sessions.get(sid),
+                         track=_track_text(e.key),
+                         hash=f"0x{e.ftrack.fullname_hash:016x}",
+                         fanout=len(e.track.downstream))
 
     def track_dropped(self, key, track) -> None:
         e = self.egress.get(key)
@@ -9145,15 +9310,87 @@ class _Fabric:
 
     # -- report --------------------------------------------------------
 
+    def _hops(self):
+        """(fabric session id, its downstream, egress key) per live hop."""
+        for e in list(self.egress.values()):
+            if e.track is None:
+                continue
+            for sid, hop in list(e.hops.items()):
+                d = e.track.find(hop, None)
+                if d is not None:
+                    yield sid, d, e.key
+
     def _peer_rows(self) -> list:
-        keys = ("host", "port", "origin", "status", "identified", "contact",
-                "remote_node_id", "srtt_us", "metric", "node_metric",
-                "connect_time_us", "subscribe_tracks", "publishes",
-                "active_streams", "tx_streams", "rx_streams", "tx_bytes",
-                "rx_bytes", "tx_datagrams", "rx_datagrams")
-        for s in self.node.connected():
-            self.node.sample_srtt(s)
-        return [{k: row[k] for k in keys} for row in self.node.peer_table()]
+        """node.peer_table() rows with moq-fabric's metric meanings:
+        `metric` the session's configured metric (0 unset), `node_metric`
+        the one this node advertises on it, `remote_metric` the peer's
+        latest advertised."""
+        keys = ("host", "port", "session", "origin", "status", "identified",
+                "contact", "remote_node_id", "srtt_us", "connect_time_us",
+                "subscribe_tracks", "publishes", "active_streams",
+                "tx_streams", "rx_streams", "tx_bytes", "rx_bytes",
+                "tx_datagrams", "rx_datagrams")
+        node = self.node
+        for s in node.connected():
+            node.sample_srtt(s)
+        tx = Counter(self._tx_objects)
+        for sid, d, _key in self._hops():
+            tx[sid] += d.objects_sent
+        rows = []
+        for row in node.peer_table():
+            out = {k: row[k] for k in keys}
+            sid = row["session"]
+            remote = self._remote_info(sid)
+            if sid is None:
+                out["metric"] = node._peer_metric.get(
+                    (row["host"], row["port"]), 0)
+                out["node_metric"] = max(out["metric"], node.local.metric)
+            else:
+                out["metric"] = node._session_metric.get(sid, 0)
+                out["node_metric"] = node.advertised_metric(sid)
+            out["remote_metric"] = remote.metric if remote else None
+            out["node_type"] = (node_type_text(remote.node_type)
+                                if remote else None)
+            out["tx_objects"] = tx[sid] if sid is not None else 0
+            out["rx_objects"] = self._rx_objects(sid)
+            rows.append(out)
+        return rows
+
+    def _remote_info(self, sid):
+        """The peer's latest NodeInfo for itself on session `sid`."""
+        s = self.node.sessions.get(sid) if sid is not None else None
+        if s is None or s.remote is None:
+            return None
+        rec = s.nodes.get(s.remote.node_id)
+        return rec.body if rec is not None else s.remote
+
+    def _rx_objects(self, sid) -> int:
+        if sid is None:
+            return 0
+        return sum(p.per_session[sid] for p in self.source._pulls.values())
+
+    def _closed_rows(self) -> list:
+        """Closed sessions the node keeps (MAX_CLOSED_SESSIONS)."""
+        rows = []
+        for s in list(self.node.sessions.values()):
+            if s.state != "closed":
+                continue
+            remote = s.remote
+            rows.append({
+                "session": s.id, "peer": s.peer,
+                "origin": "dialed" if s.dialer else "accepted",
+                "contact": remote.contact if remote else None,
+                "remote_node_id": (node_id_format(remote.node_id)
+                                   if remote else None),
+                "up_unix_ns": s.start_unix_ns,
+                "closed_unix_ns": s.closed_stamp[1] if s.closed_stamp
+                else None,
+                "reason": s.close_reason,
+                "tx_objects": self._tx_objects[s.id],
+                "rx_objects": self._rx_objects(s.id),
+                "rx_streams": sum(f.streams for f in s.flows.values()),
+                "rx_bytes": sum(f.bytes for f in s.flows.values())})
+        return rows
 
     def _node_rows(self) -> list:
         node = self.node
@@ -9165,6 +9402,7 @@ class _Fabric:
                 rows.append({"node_id": node_id_format(n),
                              "contact": info.contact,
                              "best_peer": s.peer if s is not None else None,
+                             "best_session": sid,
                              "path_metric": info.sum_metric() + cost,
                              "hops": len(info.path) + 1})
             return rows
@@ -9172,7 +9410,8 @@ class _Fabric:
 
     def _transit_rows(self) -> list:
         """One row per ingress SNS and track hash it carried (None before
-        its first data)."""
+        its first data): that hash's streams and bytes; `egress` is the
+        SNS's, the same on each of its rows."""
         node = self.node
         if node.transit is None:
             return []
@@ -9184,52 +9423,111 @@ class _Fabric:
                 out = node.sessions.get(sid)
                 egress.append({
                     "peer": out.peer if out is not None else None,
+                    "session": sid,
                     "sns_id": eg.sns.sns_id,
-                    "nodes": [node_id_format(n) for n in eg.sns.nodes]})
+                    "nodes": [node_id_format(n) for n in eg.sns.nodes],
+                    "bytes": eg.bytes})
             for h in sorted(ing.hashes) or [None]:
+                streams, nbytes = ing.hashes.get(h, (0, 0))
                 rows.append({
                     "fullname_hash": None if h is None else f"0x{h:016x}",
                     "ingress": s.peer if s is not None else None,
+                    "ingress_session": ing.session_id,
                     "sns_id": ing.sns.sns_id, "local": ing.local,
-                    "egress": egress, "streams": ing.streams,
-                    "bytes": ing.bytes})
+                    "egress": egress, "streams": streams,
+                    "bytes": nbytes})
         return rows
 
-    def report(self) -> dict:
+    def _held_on(self, table, key) -> list:
+        """Ids of the live sessions holding `key` in `table`."""
+        return [s.id for s in list(self.node.sessions.values())
+                if s.state != "closed" and key in getattr(s, table)]
+
+    def _announce_rows(self) -> list:
         node = self.node
-        anns = [*node.originated_announces(), *self.announced.values()]
-        subs = [*node.originated_subscribes(), *node.remote_subscribes()]
-        tracks = []
+        now = asyncio.get_running_loop().time()
+        rows = []
+        for a in node.originated_announces():
+            rows.append((a, "local", None, []))
+        for key, a in self.announced.items():
+            timer = self._expiring.get(key)
+            if timer is not None:
+                rows.append((a, "withdrawing",
+                             round(max(0.0, timer.when() - now), 3),
+                             self._held_on("announces", key)))
+            else:
+                rows.append((a, "unreachable" if key in self.unreachable
+                             else "live", None,
+                             self._held_on("announces", key)))
+        return [{"namespace": _ns_str(a.namespace), "name": _name_str(a.name),
+                 "source": node_id_format(a.source),
+                 "kind": "namespace" if a.is_namespace else "track",
+                 "encoding": a.encoding, "state": state, "grace_s": grace,
+                 "learned_on": held} for a, state, grace, held in rows]
+
+    def _track_rows(self) -> list:
+        served: dict = {}
+        for sid, d, key in self._hops():
+            served.setdefault(key, []).append(
+                {"session": sid, "objects_sent": d.objects_sent})
+        rows = []
         for key, t in list(_tracks.items()):
             fed = _fabric_fed(t)
-            tracks.append({
+            pull = t.upstream if fed else None
+            rows.append({
                 "namespace": _ns_str(key[0]), "name": _name_str(key[1]),
+                "fullname_hash":
+                    f"0x{track_hashes(key[0], key[1]).fullname:016x}",
                 "local_viewers": sum(1 for d in t.downstream
                                      if d.forward and not isinstance(
                                          d.session, FabricHop)),
                 "fabric": ("none" if not fed
-                           else "paused" if t.paused else "subscribed")})
+                           else "paused" if t.paused else "subscribed"),
+                "objects_in": t._objects_in,
+                "feed_session": getattr(pull, "feed_session", None),
+                "served_to": served.get(key, [])})
+        return rows
+
+    def report(self) -> dict:
+        node = self.node
+        subs = [*node.originated_subscribes(), *node.remote_subscribes()]
         return {
             "node_id": node_id_format(node.node_id),
             "label": node.local.contact,
             "metric": node.local.metric,
             "listen": node.listen_text(),
+            "node_type": node_type_text(node.local.node_type),
+            "start_unix_ns": node.start_unix_ns,
+            "latest_event": node.event_seq,
             "peers": self._peer_rows(),
+            "closed_sessions": self._closed_rows(),
             "nodes": self._node_rows(),
-            "announces": [{"namespace": _ns_str(a.namespace),
-                           "name": _name_str(a.name),
-                           "source": node_id_format(a.source),
-                           "kind": "namespace" if a.is_namespace
-                           else "track",
-                           "encoding": a.encoding} for a in anns],
+            "announces": self._announce_rows(),
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
-                            "fullname_hash": f"0x{s.fullname_hash:016x}"}
+                            "fullname_hash": f"0x{s.fullname_hash:016x}",
+                            "learned_on": self._held_on(
+                                "subscribes", (s.fullname_hash, s.source))}
                            for s in subs],
             "transit": self._transit_rows(),
-            "tracks": tracks,
+            "tracks": self._track_rows(),
         }
+
+    def events(self, query: str) -> tuple:
+        """GET /moq-fabric/events?since=N: (HTTP status, body)."""
+        q = urllib.parse.parse_qs(query)
+        try:
+            since = int(q.get("since", ["0"])[-1])
+        except ValueError:
+            return "400 Bad Request", {"error": "since: an event_seq"}
+        node = self.node
+        events = node.events_since(since, FABRIC_EVENTS_PAGE)
+        return "200 OK", {
+            "start_unix_ns": node.start_unix_ns,
+            "next": events[-1]["event_seq"] if events else max(since, 0),
+            "latest": node.event_seq, "dropped": node.events_dropped,
+            "events": events}
 
 
 async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
@@ -9240,6 +9538,7 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
     (0: do not)."""
     global _fabric
     node_kw.setdefault("redial_interval", FABRIC_REDIAL_S)
+    node_kw.setdefault("event_ring", FABRIC_EVENTS)
     node = FabricNode(node_id=node_id, label=label, metric=metric,
                       bind=bind, port=port, cert=cert, key=key,
                       transit=True, **node_kw)
@@ -9254,6 +9553,14 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
         await node.stop()
         raise
     return fabric
+
+
+def _peer_idle_kw(idle) -> dict:
+    """FabricNode idle_timeout and keepalive for --peer-idle-timeout."""
+    if idle is None:
+        return {}
+    return {"idle_timeout": idle,
+            "keepalive": min(FABRIC_KEEPALIVE_S, idle / 3)}
 
 
 async def _stop_fabric() -> None:
@@ -9281,11 +9588,19 @@ def _fabric_peer_op(fabric, query: str) -> tuple:
         return "400 Bad Request", {
             "error": "op=add|remove|metric|restart&host=H&port=P"
                      "[&metric=M]"}
+    if "/" in host:
+        return "400 Bad Request", {
+            "error": f"host {host!r}: a name or address, not a URL"}
     node = fabric.node
     try:
         if op == "add":
-            node.add_peer(host, port, metric)
-            peer_log.info(f"fabric: peer {_addr_text(host, port)} added")
+            if not node.add_peer(host, port, metric):
+                return "409 Conflict", {
+                    "error": f"duplicate peer {_addr_text(host, port)}"}
+            peer_log.info(f"fabric: peer {_addr_text(host, port)} added"
+                          + ("" if (host, port) in node.peers else
+                             "; accepted from that host, dialed once that "
+                             "session closes"))
         elif op == "remove":
             if not node.remove_peer(host, port):
                 return "404 Not Found", {"error": "no such peer"}
@@ -9299,6 +9614,7 @@ def _fabric_peer_op(fabric, query: str) -> tuple:
     except ValueError as e:
         # The host has several peers and none at this port.
         return "409 Conflict", {"error": str(e)}
+    node.record("peer_op", op=op, peer=_addr_text(host, port), metric=metric)
     return "200 OK", {"ok": True}
 
 
@@ -9363,6 +9679,9 @@ async def _on_control(reader, writer) -> None:
             status, body = "200 OK", fabric.report()
         elif target.path == "/moq-fabric/peer" and method == "POST" and fabric:
             status, body = _fabric_peer_op(fabric, target.query)
+        elif (target.path == "/moq-fabric/events" and method == "GET"
+              and fabric):
+            status, body = fabric.events(target.query)
         elif target.path == "/gc" and method == "GET":
             top = urllib.parse.parse_qs(target.query).get("top", ["40"])[0]
             if top.isdigit():
@@ -9592,6 +9911,8 @@ async def main():
         sys.exit(2)
     if args.peer_port is not None and not 0 <= args.peer_port < 65536:
         sys.exit("error: --peer-port must be 0 to 65535")
+    if args.peer_idle_timeout is not None and args.peer_idle_timeout <= 0:
+        sys.exit("error: --peer-idle-timeout must be above 0")
     if args.node_metric < 0:
         sys.exit("error: --node-metric must be 0 or above")
     try:
@@ -9635,7 +9956,8 @@ async def main():
             peers=args.peer or (),
             port=MOQ_FABRIC_PORT if args.peer_port is None else args.peer_port,
             bind=args.bind, cert=cert, key=key, node_id=fabric_id,
-            label=fabric_label, metric=args.node_metric)
+            label=fabric_label, metric=args.node_metric,
+            **_peer_idle_kw(args.peer_idle_timeout))
 
     # Dial origins after the listeners are up: an origin may itself be
     # waiting on us, and a failed dial retries rather than aborting.
