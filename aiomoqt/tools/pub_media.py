@@ -289,11 +289,12 @@ def parse_args():
     pub_mode.add_argument('--pub-both', action='store_true',
                           help='PUBLISH_NAMESPACE plus per-track PUBLISH '
                                '(relays that want both)')
-    parser.add_argument('--forward', type=int, default=0, choices=(0, 1),
+    parser.add_argument('--forward', type=int, default=None, choices=(0, 1),
                         help='Initial Forward State in PUBLISH (§9.13). '
-                             '0 (default): send nothing until PUBLISH_OK, '
-                             'SUBSCRIBE or an update carries forward=1. '
-                             '1: start right after PUBLISH.')
+                             '0: send nothing until PUBLISH_OK, SUBSCRIBE '
+                             'or an update carries forward=1. 1: start '
+                             'right after PUBLISH. Default: 1 with --msfts, '
+                             'else 0.')
     parser.add_argument('--no-catalog', action='store_true',
                         help='Publish no catalog track (LOC only): '
                              'receivers configure from the media; '
@@ -1131,9 +1132,10 @@ def _now_us() -> int:
 
 def _open_msfts(args, fh=None):
     """Read the stream until the PAT and the first program's PMT are in;
-    returns (fh, packager, objects so far)."""
+    returns (fh, packager, objects so far). The packets before the first
+    random access point lead the first object."""
     fh = fh or _ts_input(args.ts)
-    packager = msfts.TsPackager(args.msfts_packets)
+    packager = msfts.TsPackager(args.msfts_packets, lead=True)
     first = []
     while not packager.ready:
         if packager.packets_in > _MSFTS_PSI_PACKETS:
@@ -1158,8 +1160,9 @@ def _msfts_name(args, packager) -> str:
     return f'{args.trackname}-{name}' if args.trackname else name
 
 
-# A new track's objects wait this long for its first subscriber, so a
-# receiver that follows the catalog to it misses none.
+# Without --delivery-timeout, a track's objects wait this long for its
+# first forwarding subscriber, so a receiver that follows the catalog to
+# it misses none.
 _SWITCH_HOLD_S = 2.0
 
 
@@ -1183,8 +1186,10 @@ class _MsftsRun:
         self.timeline_track: Any = None
         self.timeline: Optional[MediaTimeline] = None
         self._timeline_stats = _TrackStats()
-        self._backlog: Optional[list] = None
-        self._backlog_at = 0.0
+        # Objects held until the track forwards to a peer; None once it has.
+        self._backlog: Optional[list] = []
+        self.hold_s = (args.delivery_timeout / 1000 if args.delivery_timeout
+                       else _SWITCH_HOLD_S)
 
     def catalog(self) -> Catalog:
         """This generation's catalog: its track, its timeline, the PAT
@@ -1222,25 +1227,37 @@ class _MsftsRun:
     async def send(self, o) -> None:
         if o.track != self.generation:
             await self._next(o.track, o.group)
-        if self._backlog is not None:
-            self._backlog.append(o)
+        held = self._backlog
+        if held is not None:
+            if held or o.key:
+                held.append(o)
+            else:
+                self.stats[self.name].dropped += 1
             await self.drain()
             return
         await self._send(o)
 
-    async def drain(self) -> None:
-        """Release a new track's held objects once it has a subscriber;
-        past the hold, drop them as a live start would."""
+    async def drain(self, final: bool = False) -> None:
+        """Send the held objects in order once the track forwards to a
+        peer. Until then the groups whose head is older than `hold_s` go,
+        so what is held starts at a group head no older than that;
+        `final` drops it all."""
         held = self._backlog
         if held is None:
             return
-        if self.track.demand[0] > 0:
+        if self.track.producing:
             self._backlog = None
             for o in held:
                 await self._send(o)
-        elif time.monotonic() - self._backlog_at > _SWITCH_HOLD_S:
-            self._backlog = None
-            self.stats[self.name].dropped += len(held)
+            return
+        n = len(held)
+        if not final:
+            oldest = _now_us() - int(self.hold_s * 1_000_000)
+            n = next((i for i, o in enumerate(held)
+                      if o.key and o.at_us >= oldest), len(held))
+        if n:
+            del held[:n]
+            self.stats[self.name].dropped += n
 
     @property
     def holding(self) -> bool:
@@ -1283,7 +1300,6 @@ class _MsftsRun:
             cat.tracks, cat.initDataList = fresh.tracks, fresh.initDataList
         await _republish(self.pub)
         self._backlog = []
-        self._backlog_at = time.monotonic()
         print(f"  {old}: the PSI changed a track field; ended it, "
               f"publishing {self.name}")
 
@@ -1369,9 +1385,13 @@ async def _feed_msfts(run: _MsftsRun, fh, first, args):
             objs, eof = packager.close(), True
     if isinstance(fh, UdpInput):
         fh.close()
-    if run.holding:
-        run._backlog_at = 0.0
+    # At the end of the input, what is held still waits its hold for a
+    # subscriber.
+    until = time.monotonic() + (run.hold_s if eof else 0.0)
+    while run.holding and time.monotonic() < until:
+        await asyncio.sleep(_HOLD_POLL_S)
         await run.drain()
+    await run.drain(final=True)
     await run.finish()
 
 
@@ -2320,8 +2340,53 @@ async def _open_ts(opener, args):
         raise
 
 
+async def _open_endpoints(endpoints) -> list:
+    """Dial every endpoint; the ones up. A relay that cannot be reached
+    is left out; the run fails only when none can."""
+    await asyncio.gather(*(ep.open() for ep in endpoints))
+    up = [ep for ep in endpoints if ep.session is not None]
+    if not up:
+        print("  error: no relay reachable")
+        raise SystemExit(EXIT_UNAVAILABLE)
+    return up
+
+
+async def _connect_then_read(endpoints, args):
+    """--msfts: open the input, set up the sessions, then read the
+    input's PSI off the loop; (endpoints up, _open_msfts()). The sessions
+    close on a failure."""
+    fh = _ts_input(args.ts)
+    try:
+        up = await _open_endpoints(endpoints)
+        return up, await asyncio.get_running_loop().run_in_executor(
+            None, _open_msfts, args, fh)
+    except BaseException:
+        if isinstance(fh, (UdpInput, SrtInput)):
+            fh.close()
+        await _close_endpoints(endpoints)
+        raise
+
+
+def _forward(args) -> int:
+    """PUBLISH's Forward State: --forward, else 1 for --msfts, whose
+    objects may go before PUBLISH_OK on every draft, and 0 otherwise."""
+    if args.forward is not None:
+        return args.forward
+    return 1 if args.ts and getattr(args, 'msfts', False) else 0
+
+
 async def _run(args, events: Optional[_MttEvents]) -> str:
-    """The run; 'duration' or 'signal' for how it ended."""
+    """The run; 'duration' or 'signal' for how it ended. Its sessions
+    close however it ends."""
+    endpoints: list = []
+    try:
+        return await _run_on(args, events, endpoints)
+    finally:
+        await _close_endpoints(endpoints)
+
+
+async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
+    """_run() on `endpoints`, filled with one _Endpoint per URL."""
     _cli.apply_logging(args)
     libquicr = apply_compat(getattr(args, 'compat', ''))
     urls = args.url if isinstance(args.url, list) else [args.url]
@@ -2336,13 +2401,16 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     live = _open_live_h264(args) if args.h264 else None
     if live:
         videos = [live[3]]
-    msfts_in = (await _open_ts(_open_msfts, args)
-                if args.ts and getattr(args, 'msfts', False) else None)
-    msfts_run = None
-    if msfts_in:
+    endpoints += [_Endpoint(u, r, args, libquicr)
+                  for u, r in zip(urls, relays)]
+    msfts_on = bool(args.ts and getattr(args, 'msfts', False))
+    msfts_in = msfts_run = up = None
+    if msfts_on:
         args.no_audio = True
+        # Sessions first: the handshake stays off the media path.
+        up, msfts_in = await _connect_then_read(endpoints, args)
         msfts_run = _MsftsRun(args, msfts_in[1], None)
-    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_in
+    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_on
           else None)
     ts_audio = None
     if ts:
@@ -2410,8 +2478,6 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     if args.start_at is not None:
         _check_start_at(args.start_at, grid, _grid(v_time) == grid)
 
-    endpoints = [_Endpoint(u, r, args, libquicr)
-                 for u, r in zip(urls, relays)]
     print(f"  relay: {', '.join(str(r) for r in relays)}  "
           f"namespace: {args.namespace}")
     print(f"  tracks: {', '.join(t.name for t in catalog.tracks)}")
@@ -2422,13 +2488,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
             if opened and isinstance(opened[0], (UdpInput, SrtInput)):
                 stack.callback(opened[0].close)
         stack.push_async_callback(_close_endpoints, endpoints)
-        # A relay that cannot be reached is left out; the run fails only
-        # when none can.
-        await asyncio.gather(*(ep.open() for ep in endpoints))
-        up = [ep for ep in endpoints if ep.session is not None]
-        if not up:
-            print("  error: no relay reachable")
-            raise SystemExit(EXIT_UNAVAILABLE)
+        if up is None:
+            up = await _open_endpoints(endpoints)
         ready = [dict(url=ep.url,
                       state='up' if ep.session is not None else 'down',
                       draft=ep.draft) for ep in endpoints]
@@ -2570,7 +2631,7 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                     clock=clock))
         start = dict(announce_namespace=(args.pub_ns or args.pub_both),
                      publish_track=(not args.pub_ns or args.pub_both),
-                     forward=args.forward)
+                     forward=_forward(args))
         await pub.start(**start)
         print("  publishing...")
         for ep in up:
