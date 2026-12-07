@@ -36,7 +36,7 @@ def streams():
     track._tx_streams = {}
     track._subgroup_timers = {}
     track._datagrams = False
-    track._fanout_members, track._fanouts, track._fanout_first = {}, {}, {}
+    track._fanout_members, track._fanouts = {}, {}
     peers = [_Session(), _Session()]
     timers = []
     for peer in peers:
