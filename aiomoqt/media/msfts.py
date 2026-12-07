@@ -1091,7 +1091,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     Once a subgroup other than 0 is seen the track is sliced (`sliced`):
     a subgroup's FIN no longer ends its group, End of Group does, and a
-    reset loses, or repairs, only the rest of that subgroup."""
+    reset loses, or repairs, only the rest of that subgroup. `resets`
+    counts the subgroup streams that ended in one."""
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1120,6 +1121,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.repairs_skipped = 0
         self._top: Dict[int, int] = {}
         self._top_group: Optional[int] = None
+        self.resets = 0
         self.sliced = False
         # (group, subgroup) -> its largest Object ID, once sliced.
         self._sg_top: Dict[Tuple[int, int], int] = {}
@@ -1162,6 +1164,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
+        self.resets += not clean
         if subgroup_id and not self.sliced:
             self.sliced = True
             self.order.reopen(group_id)

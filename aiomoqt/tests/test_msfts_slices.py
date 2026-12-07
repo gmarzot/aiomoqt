@@ -245,6 +245,7 @@ def test_order_cut_goes_on_at_the_next_slice():
     assert got == [(0, 0), (0, 1)]
     got = [(g, o) for g, o, _ in q.cut(0, 2, 0.0)]
     assert got == [(0, 4), (0, 5)] and q.skipped == 0
+    assert (q.skipped_objects, q.short_groups) == (2, 0)
 
 
 def test_order_cut_before_the_next_slice_arrives():
@@ -259,6 +260,7 @@ def test_order_cut_of_the_last_slice_goes_to_the_next_group():
     _push_all(q, [(0, 0, False), (0, 1, False), (0, 2, True)])
     assert _push_all(q, [(1, 0, False)]) == []
     assert [(g, o) for g, o, _ in q.cut(0, 3, 0.0)] == [(1, 0)]
+    assert (q.skipped_objects, q.short_groups) == (0, 1)
 
 
 def test_order_a_later_cut_waits_its_turn():
@@ -303,6 +305,7 @@ def test_order_lost_slices_in_a_row_cost_one_deadline():
     assert len(out_at) == 2000 - len(lost)
     assert max(out_at[o] - o * 0.0005 for o in out_at) <= 0.4 + 1e-9
     assert q.skipped == 3 and q.late == 0
+    assert (q.skipped_objects, q.short_groups) == (len(lost), 0)
 
 
 class _Obj:
@@ -337,6 +340,36 @@ async def test_a_reset_slice_loses_only_itself():
     sub._on_object(end, 0, 0, 0, 6)
     assert got[-1] == (1, 0) and sub.sliced
     assert sub.order.skipped == 0 and sub.order.late == 0
+    assert (sub.resets, sub.order.skipped_objects) == (1, 2)
+
+
+async def test_a_reset_group_counts_as_one_stream():
+    got = []
+    sub = MsftsTrackSubscriber(object(), 'ns', 't',
+                               on_frame=lambda f, g, o: got.append((g, o)))
+    _arrive(sub, 0, 0, 0)
+    sub._stream_ended(0, 0, clean=False)
+    _arrive(sub, 1, 0, 0)
+    sub._stream_ended(1, 0, clean=True)
+    assert got == [(0, 0), (1, 0)] and not sub.sliced
+    assert (sub.resets, sub.order.skipped_objects) == (1, 0)
+
+
+@pytest.mark.parametrize('budget', [None, 0.4], ids=['hold', 'deadline'])
+def test_order_timeout_counts_what_it_passes_over(budget):
+    q = MediaOrder(hold_s=0.4, budget_s=budget)
+    _push_all(q, [(0, 0, False), (0, 5, False)])
+    assert [(g, o) for g, o, _ in q.timeout(0.5)] == [(0, 5)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (1, 4, 0)
+    # Group 0's end and the head of group 1 never arrive.
+    _push_all(q, [(1, 3, False)], now=1.0)
+    assert [(g, o) for g, o, _ in q.timeout(1.5)] == [(1, 3)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (2, 7, 1)
+    # Group 1 ended; only the head of group 2 is missing.
+    q.end_group(1, 1.5)
+    _push_all(q, [(2, 2, False)], now=2.0)
+    assert [(g, o) for g, o, _ in q.timeout(2.5)] == [(2, 2)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (3, 9, 1)
 
 
 async def test_a_reset_slice_is_fetched_up_to_the_next():
@@ -453,3 +486,4 @@ def test_order_cut_goes_on_at_a_slice_of_a_later_group():
     assert _push_all(q, [(2, 5, True), (2, 6, False)]) == []
     got = [(g, o) for g, o, _ in q.cut(0, 2, 0.0)]
     assert got == [(2, 5), (2, 6)]
+    assert (q.skipped_objects, q.short_groups) == (5, 1)
