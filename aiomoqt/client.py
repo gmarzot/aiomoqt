@@ -11,7 +11,7 @@ from aiopquic.quic.configuration import QuicConfiguration
 from .cat import CatAuth, TokenFileAuth
 from .protocol import (
     MOQTPeer, MOQTSessionQuic, MOQTSessionWTClient,
-    DEFAULT_TX_MAX_INFLIGHT_BYTES, USER_AGENT,
+    DEFAULT_TX_MAX_INFLIGHT_BYTES, USER_AGENT, env_stream_limits,
 )
 from .messages.data import DEFAULT_MAX_OBJECT_BYTES
 from .types import moqt_alpn_for_version, normalize_supported_drafts
@@ -218,6 +218,7 @@ class MOQTClient(MOQTPeer):
                 cfg.idle_timeout = self.idle_timeout
             if self.socket_buffer_size is not None:
                 cfg.socket_buffer_size = self.socket_buffer_size
+            env_stream_limits(cfg)
             def protocol(*a, **kw):
                 return MOQTSessionQuic(*a, **kw, session=self)
             # quic_debug_log not wired on raw-QUIC path yet: aiopquic
@@ -277,6 +278,7 @@ class MOQTClient(MOQTPeer):
             wt_cfg.max_data = wt_cfg.max_stream_data = self.flow_control_window
         if self.idle_timeout is not None:
             wt_cfg.idle_timeout = self.idle_timeout
+        env_stream_limits(wt_cfg)
         # Passed only when set: older aiopquic has no such start() argument.
         cc_options = getattr(wt_cfg, "congestion_control_options", None)
         if self.tx_max_queued_bytes is not None:
