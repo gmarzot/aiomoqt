@@ -53,7 +53,10 @@ mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time 
 receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
 the subscription missed while it can still arrive in time (not after a `--delivery-timeout` reset;
-live objects wait for it no longer than their own deadline, or a 0.5 s hold without one), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; `--input` ingest needs
+live objects wait for it no longer than their own deadline, or a 0.5 s hold without one), `--arrival-log` marks each PCR live or fetch with its network arrival, `URL URL --ha merge|failover` takes it, or the LOC/CMAF tracks, through several relays as one; experimental
+`pub_media --fec-repair M` adds Reed-Solomon repair tracks to an MSFTS track (datagrams,
+draft-ramadan-moq-fec-core-01) and `sub_media --fec` rebuilds lost objects from them
+(`aiomoqt.media.fec`); `--input` ingest needs
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends

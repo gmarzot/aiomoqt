@@ -577,3 +577,103 @@ async def test_two_tracks_rebuilt_through_the_relay(draft, use_quic):
         await srv.close_sessions()
         handle.close()
     _check(*result)
+
+
+# -- pub_media --fec-repair, sub_media --fec ------------------------------
+
+def _pub(monkeypatch, *argv):
+    from aiomoqt.tests.test_pub_media_frindell import _argv
+    return _argv(monkeypatch, 'pub_media', 'moqt://localhost:1/', *argv)
+
+
+def _sub(monkeypatch, *argv):
+    from aiomoqt.tests.test_pub_media_frindell import _argv
+    return _argv(monkeypatch, 'sub_media', 'moqt://localhost:1/', *argv)
+
+
+def test_flags(monkeypatch):
+    a = _pub(monkeypatch, '--ts', '-', '--msfts')
+    assert (a.fec_repair, a.fec_block) == (0, 16)
+    a = _pub(monkeypatch, '--ts', '-', '--msfts', '--fec-repair', '3',
+             '--fec-block', '20')
+    assert (a.fec_repair, a.fec_block) == (3, 20)
+    assert not _sub(monkeypatch).fec
+    assert _sub(monkeypatch, '--fec').fec
+
+
+@pytest.mark.parametrize('argv', [
+    ['--ts', '-', '--fec-repair', '2'],                  # not --msfts
+    ['--fec-repair', '2'],
+    ['--ts', '-', '--msfts', '--fec-block', '8'],        # without repair
+    ['--ts', '-', '--msfts', '--fec-repair', '-1'],
+    ['--ts', '-', '--msfts', '--fec-repair', '2', '--fec-block', '0'],
+    ['--ts', '-', '--msfts', '--fec-repair', '8', '--fec-block', '120'],
+])
+def test_pub_media_refuses(monkeypatch, argv):
+    with pytest.raises(SystemExit) as e:
+        _pub(monkeypatch, *argv)
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize('argv', [
+    ['--fec', '--ha', 'merge', 'moqt://localhost:2/'],
+    ['--fec', '-Q'],
+])
+def test_sub_media_refuses(monkeypatch, argv):
+    with pytest.raises(SystemExit) as e:
+        _sub(monkeypatch, *argv)
+    assert e.value.code == 2
+
+
+def test_the_catalog_lists_the_repair_track(monkeypatch):
+    from aiomoqt.media.msfts import TsPackager
+    from aiomoqt.tools import pub_media
+    data, _ = gop_stream(2, lead=False)
+    p = TsPackager()
+    p.feed(data, 0)
+    args = _pub(monkeypatch, '--ts', '-', '--msfts', '--fec-repair', '2')
+    cat = pub_media._MsftsRun(args, p, None).catalog()
+    assert [t.name for t in cat.tracks] == [
+        'program-1', 'program-1.timeline', 'program-1/repair']
+    src = cat.tracks[0].to_dict()
+    assert src['fec'] == [{
+        'instanceId': 0, 'scheme': 'reed-solomon',
+        'blockProfile': 'moq-object-v1', 'sourceSymbols': 32,
+        'repairSymbols': 4, 'symbolSize': 673,
+        'repairTrack': 'program-1/repair'}]
+    assert cat.tracks[2].to_dict() == {
+        'name': 'program-1/repair', 'packaging': 'fec-repair',
+        'isLive': True, 'source': 'program-1', 'instanceId': 0,
+        'repairLayer': 0, 'repairSymbols': 4, 'priority': 240}
+    cfg = FecConfig.from_catalog('program-1', src['fec'],
+                                 [t.to_dict() for t in cat.tracks])
+    assert (cfg.source_symbols, cfg.repair_symbols) == (32, 4)
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_tools_rebuild_dropped_objects(monkeypatch, capsys, tmp_path,
+                                             use_quic):
+    """Object 3 of six groups never reaches sub_media; the output is still
+    the source byte for byte, the dropped objects rebuilt."""
+    from aiomoqt.tests.test_msfts_tools import _check_suffix, _through_relay
+    from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
+    first = []
+
+    def hold(self, g, o):
+        first[:] = first or [g]
+        return 0 if o == 3 and first[0] < g <= first[0] + 6 else None
+    monkeypatch.setattr(FecMsftsTrackSubscriber, 'hold', hold)
+    data, _ = gop_stream(12, frames=10, lead=False)
+    out = tmp_path / 'out.ts'
+    rc = await _through_relay(
+        monkeypatch, _PORT + 30 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts',
+         '--fec-repair', '2'],
+        ['--fec', '--ts-out', str(out), '-t', '30'])
+    assert rc == 0
+    _check_suffix(data, out.read_bytes(), 4)
+    err = capsys.readouterr().err
+    line = next(ln for ln in err.splitlines() if 'FEC' in ln
+                and 'rebuilt' in ln)
+    assert ', FEC 6 rebuilt' in line, line
