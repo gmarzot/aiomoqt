@@ -276,18 +276,19 @@ def parse_args():
                         help='Playout cushion for --analyze; overrides '
                              'the catalog targetLatency (default: catalog, '
                              'else 500)')
-    parser.add_argument('--delivery-timeout', type=int, default=0,
-                        metavar='MS',
-                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
-                             'the publisher in every media track SUBSCRIBE '
-                             '(MOQT §8): it resets a subgroup MS late '
-                             'instead of delivering it. Here, each mpeg2ts '
-                             'object (and, with --ha, each LOC object behind '
-                             'a repair) is due its media time plus MS: a gap '
-                             'is skipped once an object held behind it is '
-                             'due, and --repair asks only for what can '
-                             'arrive by then. 0 sets none, and the output '
-                             f'waits {msfts.HOLD_S:g} s for a gap. Default: 0')
+    parser.add_argument('--delivery-timeout', default='0',
+                        metavar='MS[,ASK]',
+                        help='Each mpeg2ts object (and, with --ha, each LOC '
+                             'object behind a repair) is due its media time '
+                             'plus MS: a gap is skipped once an object held '
+                             'behind it is due, and --repair asks only for '
+                             'what can arrive by then; MS 0 sets no deadline, '
+                             f'and the output waits {msfts.HOLD_S:g} s for a '
+                             'gap. ASK (default MS) is the OBJECT_ and '
+                             'SUBGROUP_DELIVERY_TIMEOUT asked of the publisher '
+                             'in every media track SUBSCRIBE (MOQT §8): it '
+                             'resets a subgroup ASK late instead of '
+                             'delivering it; ASK 0 asks none. Default: 0')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '
@@ -334,7 +335,13 @@ def parse_args():
         parser.error('--report requires --analyze')
     if args.repair < 0:
         parser.error('--repair: milliseconds, or 0 for none')
-    if args.delivery_timeout < 0:
+    ms, sep, ask = args.delivery_timeout.partition(',')
+    try:
+        args.delivery_timeout = int(ms)
+        args.delivery_ask = int(ask) if sep else args.delivery_timeout
+    except ValueError:
+        parser.error('--delivery-timeout: MS or MS,ASK in milliseconds')
+    if args.delivery_timeout < 0 or args.delivery_ask < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.ts_playout is not None:
         if args.ts_playout <= 0:
@@ -1572,28 +1579,31 @@ async def run(args):
     feeds = None
     listen = getattr(args, 'listen', False)
     pub_feeds: Optional[MediaFeeds] = None
+    deadline = getattr(args, 'delivery_timeout', 0)
+    asked = getattr(args, 'delivery_ask', deadline)
     if getattr(args, 'ha', None) or listen:
         def _on_feed(feed_session):
             if lane.player is not None and sub is not None and lane.name:
                 asyncio.ensure_future(_follow_timeline(
                     feed_session, args.namespace, sub.catalog, lane,
                     lane.name))
-        dt = getattr(args, 'delivery_timeout', 0)
         if listen:
             # The tracks follow the publisher session across reconnects.
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=dt)
+                delivery_timeout=asked, deadline_ms=deadline)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed, delivery_timeout=asked,
+                               deadline_ms=deadline)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                repair_s=args.repair / 1000,
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed, delivery_timeout=asked,
+                               deadline_ms=deadline)
         lane.feeds = feeds
 
     # --ha on media tracks: the catalog through every relay up.
@@ -1697,7 +1707,7 @@ async def run(args):
             track_filter=_select,
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
-            feeds=feeds, delivery_timeout=getattr(args, 'delivery_timeout', 0))
+            feeds=feeds, delivery_timeout=asked, deadline_ms=deadline)
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
