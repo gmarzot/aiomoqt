@@ -1516,7 +1516,11 @@ class MsftsFeeds:
             self._gap = False
             top = out._top_group
             if top is not None and gid > top and oid > 0 and out.repair_s:
-                out._repair(gid, 0, gid, end_object=oid)
+                # Skipped groups too: a _LocRepair does not look for them
+                # while this FETCH pends; an mpeg2ts track FETCHes its own.
+                first = (gid if isinstance(out, MsftsTrackSubscriber)
+                         else top + 1)
+                out._repair(first, 0, gid, end_object=oid)
         if gid > self._top:
             self._prune(gid - _KEEP_GROUPS)
             self._top = gid
