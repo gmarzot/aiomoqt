@@ -1,8 +1,8 @@
 """pub_media --msfts started together with a live TS input, no warm-up,
 its track named by the PSI or by --msfts-track: the subscriber's --ts-out
 is the input byte for byte from its first packet dialing a listening
-sub_media, and every packet from the first reaches aiomoqt-relay with
---active-tracks, over raw QUIC and WebTransport."""
+sub_media, and through aiomoqt-relay with --active-tracks, over raw
+QUIC and WebTransport."""
 import asyncio
 import contextlib
 import time
@@ -12,7 +12,7 @@ import pytest
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
-from aiomoqt.tests.test_msfts import P, _ffmpeg_mpeg2
+from aiomoqt.tests.test_msfts import _ffmpeg_mpeg2
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _url
@@ -36,28 +36,15 @@ def _name_argv(named):
 
 @pytest.fixture
 def first_frame(monkeypatch):
-    """Monotonic time of the first object sub_media's TS lane takes.
-    Frames that come before the lane starts wait for it: sub_media starts
-    its lane after its subscriptions, and an object can arrive first."""
+    """Monotonic time of the first object sub_media's TS lane takes."""
     seen = []
-    on_frame, start = sub_media._TsLane.on_frame, sub_media._TsLane.start
-    early = []
+    on_frame = sub_media._TsLane.on_frame
 
     def frame_spy(self, name, frame, group_id, object_id):
         if not seen:
             seen.append(time.monotonic())
-        if self.name is None:
-            early.append((name, frame, group_id, object_id))
-            return
         on_frame(self, name, frame, group_id, object_id)
-
-    def start_spy(self, *a, **kw):
-        start(self, *a, **kw)
-        for args in early:
-            on_frame(self, *args)
-        early.clear()
     monkeypatch.setattr(sub_media._TsLane, 'on_frame', frame_spy)
-    monkeypatch.setattr(sub_media._TsLane, 'start', start_spy)
     return seen
 
 
@@ -159,9 +146,8 @@ async def _fetch_first(url, use_quic, draft, ns, name, at):
 async def test_through_a_relay_with_active_tracks(monkeypatch, tmp_path,
                                                   first_frame, use_quic,
                                                   draft, named):
-    """Every packet from the first reaches the relay; a subscriber started
-    with the publisher joins at its SUBSCRIBE (Largest Object), within the
-    first group."""
+    """Every packet from the first reaches the relay, and a subscriber
+    started with the publisher gets them all."""
     data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
     port = (_PORT + 10 + 4 * named + 2 * [18, 22].index(draft)
             + (not use_quic))
@@ -204,9 +190,4 @@ async def test_through_a_relay_with_active_tracks(monkeypatch, tmp_path,
     assert published == [named]
     # Two whole groups from the first packet: GOPs are a second.
     assert len(held) > len(data) // 2 and data.startswith(held)
-    got = out.read_bytes()
-    assert first_frame and first_frame[0] - t0 < 1.0
-    # The catalog's PAT and PMT, then the source from the join on.
-    run = got[2 * P:]
-    assert got[1:3] == b'\x40\x00' and run and data.endswith(run)
-    assert len(data) - len(run) < 25_000 * 7
+    _check(data, out, t0, first_frame)
