@@ -1410,7 +1410,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._starting = msg.object_id == subgroup_id
         if self.repair_s and status in (None, ObjectStatus.NORMAL):
             self._seen(gid, msg.object_id)
-        if self.sliced:
+        # An object rebuilt by FEC names no subgroup.
+        if self.sliced and self._src != 'fec':
             if gid > self._sg_group:
                 self._sg_group = gid
                 for k in [k for k in self._sg_top if k[0] < gid - 8]:

@@ -100,7 +100,8 @@ from aiomoqt.media.catalog import (
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
-from aiomoqt.media import analytics, msfts
+from aiomoqt.media import analytics, fec, msfts
+from aiomoqt.media.broadcast import FEC_BLOCK_SPAN_S, FecMsftsTrackPublisher
 from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
@@ -227,6 +228,24 @@ def parse_args():
                              'timeout or a reset then loses that subgroup, '
                              'not the rest of the group (default: 0, one '
                              'subgroup per group)')
+    parser.add_argument('--fec-repair', type=int, default=0, metavar='M',
+                        help='Experimental. With --msfts: Reed-Solomon '
+                             'repair (draft-ramadan-moq-fec-core-01, '
+                             'object carriage): M repair objects per block '
+                             'of --fec-block objects, sent as datagrams at '
+                             'priority 240 on <name>/repair and listed in '
+                             'the catalog, so a subscriber that takes them '
+                             '(sub_media --fec) rebuilds up to M lost '
+                             'objects per block. Default: 0, off')
+    parser.add_argument('--fec-block', type=int, default=_FEC_BLOCK,
+                        metavar='N',
+                        help='Experimental. With --fec-repair: objects per '
+                             'block; a block also closes '
+                             f'{FEC_BLOCK_SPAN_S * 1000:g} ms after it opens. '
+                             'Objects are cut into symbols of at most '
+                             f'{fec.MAX_SYMBOL_SIZE} bytes, and a block '
+                             'and its repair hold at most 255 symbols '
+                             f'(default: {_FEC_BLOCK})')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '
@@ -463,6 +482,7 @@ def parse_args():
         parser.error('--msfts-track applies to --msfts only')
     elif args.msfts_subgroup_ms:
         parser.error('--msfts-subgroup-ms applies to --msfts only')
+    _check_fec(parser, args)
     if args.input:
         if args.packaging == PACKAGING_LOC:
             parser.error('--input publishes cmaf or locmaf packaging')
@@ -585,6 +605,41 @@ def _check_msfts(parser, args) -> None:
              args.audio_frames_per_group is not None)):
         if on:
             parser.error(f'{flag} does not apply to --msfts')
+
+
+# --fec-block default: objects per block.
+_FEC_BLOCK = 16
+
+
+def _check_fec(parser, args) -> None:
+    """--fec-repair protects an mpeg2ts track only, within K + P <= 255."""
+    if args.fec_repair < 0:
+        parser.error('--fec-repair: repair objects per block, or 0 for none')
+    if not args.fec_repair:
+        if args.fec_block != _FEC_BLOCK:
+            parser.error('--fec-block applies with --fec-repair only')
+        return
+    if not args.msfts:
+        parser.error('--fec-repair protects MSFTS tracks only (--ts --msfts)')
+    if args.fec_block < 1:
+        parser.error('--fec-block must be at least 1')
+    cfg = _fec_config(args, msfts.M2TS_PACKET, 'x')
+    if cfg.source_symbols + cfg.repair_symbols > fec.RS_MAX_SYMBOLS:
+        parser.error(f'--fec-block {args.fec_block} and --fec-repair '
+                     f'{args.fec_repair} make {cfg.source_symbols} + '
+                     f'{cfg.repair_symbols} symbols of '
+                     f'{cfg.symbol_size} bytes; at most '
+                     f'{fec.RS_MAX_SYMBOLS}')
+
+
+def _fec_config(args, packet_size: int, name: str) -> fec.FecConfig:
+    """K and P count symbols: each a full object's share, T the size that
+    splits a full object into the fewest datagram-sized symbols."""
+    largest = (args.msfts_packets * packet_size + fec.UNIT_OVERHEAD
+               + len(fec.immutable_properties(0, True)))
+    t, s = fec.symbol_size(largest)
+    return fec.FecConfig(args.fec_block * s, t, [
+        fec.RepairLayer(f'{name}/repair', args.fec_repair * s)])
 
 
 def _group_id(text: str) -> int:
@@ -1233,6 +1288,19 @@ class _MsftsRun:
         self.hold_s = (args.delivery_timeout / 1000 if args.delivery_timeout
                        else _SWITCH_HOLD_S)
 
+    @property
+    def fec(self) -> Optional[fec.FecConfig]:
+        """--fec-repair: this generation's FEC instance."""
+        if not getattr(self.args, 'fec_repair', 0):
+            return None
+        return _fec_config(self.args, self.packager.packet_size, self.name)
+
+    def tracks(self) -> list:
+        """This generation's published tracks."""
+        return [t for t in (self.track, self.timeline_track,
+                            *getattr(self.track, 'repair_tracks', ()))
+                if t is not None]
+
     def catalog(self) -> Catalog:
         """This generation's catalog: its track, its timeline, the PAT
         and PMT."""
@@ -1242,6 +1310,11 @@ class _MsftsRun:
             target_latency=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
+        cfg = self.fec
+        if cfg is not None:
+            entry.extra['fec'] = [cfg.instance()]
+            tracks += [CatalogTrack.from_dict(e)
+                       for e in cfg.repair_entries(self.name)]
         return Catalog(version=_msf_version(self.args),
                        generatedAt=int(time.time() * 1000), tracks=tracks,
                        initDataList=[InitData.from_bytes(
@@ -1252,9 +1325,21 @@ class _MsftsRun:
         group its objects start at."""
         self.pub = pub
         history = self.args.fetch_history
-        self.track = pub.add_track(msfts.MsftsTrackPublisher(
-            self.session, self.args.namespace, self.name,
-            fetch_history_bytes=history))
+        cfg = self.fec
+        if cfg is None:
+            self.track = pub.add_track(msfts.MsftsTrackPublisher(
+                self.session, self.args.namespace, self.name,
+                fetch_history_bytes=history))
+        else:
+            self.track = pub.add_track(FecMsftsTrackPublisher(
+                self.session, self.args.namespace, self.name, fec=cfg,
+                fetch_history_bytes=history))
+            for t in self.track.repair_tracks:
+                pub.add_track(t)
+            print(f"  {self.name}: FEC (experimental) reed-solomon, "
+                  f"{cfg.source_symbols} + {cfg.repair_symbols} symbols of "
+                  f"{cfg.symbol_size} bytes per block on "
+                  f"{cfg.layers[0].name}")
         if self.args.timestamp_mapping:
             self.track.frindell = msfts.PcrTimestamps(
                 first_group + getattr(self.args, 'initial_group_id', 0),
@@ -1264,7 +1349,7 @@ class _MsftsRun:
         self.timeline_track = pub.add_track(MediaTimelinePublisher(
             self.session, self.args.namespace, timeline_name(self.name),
             fetch_history_bytes=history))
-        return [self.track, self.timeline_track]
+        return self.tracks()
 
     async def send(self, o) -> None:
         if o.track != self.generation:
@@ -1325,10 +1410,9 @@ class _MsftsRun:
     async def _next(self, generation: int, first_group: int) -> None:
         """End this generation's tracks and publish the next's."""
         old = self.name
-        for t in (self.track, self.timeline_track):
-            if t is not None:
-                await t.finish()
-                self.pub.remove_track(t.trackname)
+        for t in self.tracks():
+            await t.finish()
+            self.pub.remove_track(t.trackname)
         self.stats.pop(old, None)
         self.generation = generation
         self.name = _msfts_name(self.args, self.packager)
@@ -1368,9 +1452,8 @@ class _MsftsRun:
         await _republish(self.pub)
 
     async def finish(self) -> None:
-        for t in (self.track, self.timeline_track):
-            if t is not None:
-                await t.finish()
+        for t in self.tracks():
+            await t.finish()
 
 
 # A new track's backlog checks for its subscriber this often.

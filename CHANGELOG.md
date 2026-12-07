@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Experimental: Reed-Solomon FEC repair tracks for MSFTS (draft-ramadan-moq-fec-core-01, object carriage): `pub_media --fec-repair M --fec-block N` sends M repair objects per N-object block as datagrams on `<name>/repair`, listed in the catalog; `sub_media --fec` rebuilds lost objects from them (`src` "fec", `rebuilt`). `aiomoqt.media.fec`.
 - `sub_media --deadline MS` sets the receiver playout deadline apart from `--delivery-timeout`, the DELIVERY_TIMEOUT sent to the publisher; it defaults to `--delivery-timeout`. `MediaSubscriber`, `MediaFeeds` and `MsftsFeeds` take `deadline_ms` beside `delivery_timeout`.
 - `sub_media`'s mpeg2ts status line adds the objects passed over, the groups cut short and the streams reset (`MediaOrder.skipped_objects`, `short_groups`; `MsftsTrackSubscriber.resets`), and every end-of-run status line prints before the session closes.
 - `pub_media --msfts` delivers from the first TS packet: it sets up its sessions before reading the input, PUBLISHes with Forward State 1, holds the open group until a peer forwards (up to `--delivery-timeout`, else 2 s), and leads the first object with the packets before the first random access point (`TsPackager(lead=True)`). `--msfts-track NAME` names the track and PUBLISHes it before the PSI arrives.

@@ -221,6 +221,12 @@ def parse_args():
              'history (pub_media --fetch-history). '
              'Default: 0, no repair')
     ts_group.add_argument(
+        '--fec', action='store_true',
+        help='Experimental. Take the Reed-Solomon repair tracks the '
+             'catalog lists for the mpeg2ts track (pub_media --fec-repair; '
+             'draft-ramadan-moq-fec-core-01) and rebuild lost objects from '
+             'them before the output passes them. Not with --ha or -Q/-W')
+    ts_group.add_argument(
         '--ha', choices=HA_MODES, default=None,
         help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
              'track (or with no mpeg2ts flag, its media tracks) received as '
@@ -243,7 +249,8 @@ def parse_args():
     ts_group.add_argument(
         '--arrival-log', type=str, default=None, metavar='FILE',
         help='Write a JSON line per PCR: pcr (27 MHz), arrival_ns and '
-             'release_ns, wall clock; src (live or fetch) and rx_ns, its '
+             'release_ns, wall clock; src (live, fetch or, with --fec, '
+             'fec) and rx_ns, its '
              'object\'s network arrival, wall clock')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
@@ -339,6 +346,9 @@ def parse_args():
         parser.error('--report requires --analyze')
     if args.repair < 0:
         parser.error('--repair: milliseconds, or 0 for none')
+    if args.fec and (args.ha or args.listen):
+        parser.error('--fec takes one relay or publisher: not with --ha '
+                     'or -Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.deadline is None:
@@ -755,6 +765,9 @@ class _TsLane:
                                   expired=t.repairs_expired,
                                   skipped=t.repairs_skipped,
                                   late=t.repairs_late)
+        if kind != 'interval' and getattr(t, 'fec', None) is not None:
+            body['fec'] = dict(rebuilt=t.rebuilt, failed=t.fec.failed,
+                               discarded=t.fec.discarded)
         if self.feeds is not None:
             body['reconnects'] = self.feeds.rejoins
             if self.args.ha:
@@ -1724,7 +1737,7 @@ async def run(args):
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline)
+            deadline_ms=deadline, fec=getattr(args, 'fec', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1928,6 +1941,8 @@ def _ts_status(args, lane: _TsLane) -> int:
                      f"objects, {track.repairs_expired} expired, "
                      f"{track.repairs_skipped} skipped, "
                      f"{track.repairs_late} late")
+        if getattr(track, 'fec', None) is not None:
+            line += f", FEC {track.rebuilt} rebuilt"
     if lane.switches:
         line += f", {lane.switches} track switches"
     feeds = lane.feeds
