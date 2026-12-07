@@ -403,6 +403,13 @@ class MediaPublisher:
         else:
             track._sub_for(self.session).state = TrackState.ANNOUNCED
 
+    async def add_catalog(self, catalog: Catalog) -> None:
+        """Serve `catalog` on the catalog track of a publisher made with
+        none, offered as start() offered the other tracks."""
+        self.catalog_track.catalog = catalog
+        self._by_name[CATALOG_TRACK_NAME] = self.catalog_track
+        await self.publish_track(self.catalog_track)
+
     def remove_track(self, name: str) -> None:
         """Route nothing more to track `name`; a SUBSCRIBE for it is
         refused (DOES_NOT_EXIST)."""
