@@ -126,6 +126,54 @@ async def test_m2ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
     assert out.read_bytes() == data
 
 
+def _status_at_close(monkeypatch, capsys) -> list:
+    """What sub_media had printed on stderr when its session closes."""
+    seen, dial = [], sub_media._dial
+
+    @contextlib.asynccontextmanager
+    async def dialed(args):
+        async with dial(args) as session:
+            yield session
+            seen.append(capsys.readouterr().err)
+    monkeypatch.setattr(sub_media, '_dial', dialed)
+    return seen
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_ts_status_prints_before_the_session_closes(
+        monkeypatch, capsys, tmp_path, use_quic):
+    seen = _status_at_close(monkeypatch, capsys)
+    data, _ = gop_stream(12, frames=10, lead=False)
+    out = tmp_path / 'out.ts'
+    rc = await _through_relay(
+        monkeypatch, _PORT + 24 + (not use_quic), use_quic,
+        ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts'],
+        ['--ts-out', str(out), '-t', '30'])
+    assert rc == 0 and len(seen) == 1
+    line = next(ln for ln in seen[0].splitlines() if ' packets, ' in ln)
+    assert ' 0 late, 0 skipped' in line
+    assert line.endswith('; 0 objects passed over, 0 groups cut short, '
+                         '0 streams reset')
+    assert f'  wrote {out}' in seen[0]
+
+
+@requires_certs
+async def test_frame_counts_print_before_the_session_closes(
+        monkeypatch, capsys, tmp_path):
+    pytest.importorskip('av')
+    from aiomoqt.tests.test_pub_media_loop import _clip
+    seen = _status_at_close(monkeypatch, capsys)
+    rc = await _through_relay(
+        monkeypatch, _PORT + 26, True,
+        ['--mp4', _clip(tmp_path / 'c.mp4', 90), '--loop'],
+        ['--out', str(tmp_path / 'out'), '-t', '30'], seconds=4)
+    assert rc == 0 and len(seen) == 1
+    frames = [ln for ln in seen[0].splitlines() if ' frames' in ln]
+    assert frames and all(int(ln.split()[1]) > 0 for ln in frames), seen
+    assert '  wrote ' in seen[0]
+
+
 @requires_certs
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):

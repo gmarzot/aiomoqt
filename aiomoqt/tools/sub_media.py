@@ -1872,31 +1872,32 @@ async def run(args):
                 frame_log.close()
             for t in catalog_tasks:
                 t.cancel()
-    if ts_mode:
-        return _ts_status(args, lane)
-    for line in _feeds_lines(args, feeds):
-        _status(line)
-    if writers is None:
+        # Before the session closes: a peer that is gone delays that.
+        if ts_mode:
+            return _ts_status(args, lane)
+        for line in _feeds_lines(args, feeds):
+            _status(line)
+        if writers is None:
+            return rc
+        for name in sorted(set(writers.counts) | set(sub.tracks)):
+            line = f"  {name}: {writers.counts.get(name, 0)} frames"
+            track = sub.tracks.get(name)
+            rejected = getattr(track, 'objects_rejected', None)
+            if rejected is not None:
+                line += f", {rejected} rejected"
+            _status(line)
+        if args.pipe is None:
+            files = [os.path.basename(fh.name) for fh in writers.h264.values()]
+            files += [n for n, f in (("video.ivf", writers.ivf),
+                                     ("audio.wav", writers.wav),
+                                     ("audio.aac", writers.aac)) if f]
+            files += [os.path.basename(fh.name)
+                      for fh in writers.cmaf.values()
+                      if fh is not sys.stdout.buffer]
+            files += [os.path.basename(fh.name) for fh in writers.ts.values()]
+            _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
+                    f"play each with ffplay")
         return rc
-    for name in sorted(set(writers.counts) | set(sub.tracks)):
-        line = f"  {name}: {writers.counts.get(name, 0)} frames"
-        track = sub.tracks.get(name)
-        rejected = getattr(track, 'objects_rejected', None)
-        if rejected is not None:
-            line += f", {rejected} rejected"
-        _status(line)
-    if args.pipe is None:
-        files = [os.path.basename(fh.name) for fh in writers.h264.values()]
-        files += [n for n, f in (("video.ivf", writers.ivf),
-                                 ("audio.wav", writers.wav),
-                                 ("audio.aac", writers.aac)) if f]
-        files += [os.path.basename(fh.name)
-                  for fh in writers.cmaf.values()
-                  if fh is not sys.stdout.buffer]
-        files += [os.path.basename(fh.name) for fh in writers.ts.values()]
-        _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
-                f"play each with ffplay")
-    return rc
 
 
 def _ha_lines(feeds) -> list:
@@ -1949,6 +1950,10 @@ def _ts_status(args, lane: _TsLane) -> int:
     if p is not None and p.model is not None:
         line += (f"; playout {p.buffer_ms} ms: {p.model.late} late, "
                  f"{p.model.breaks} breaks")
+    if track is not None:
+        line += (f"; {track.order.skipped_objects} objects passed over, "
+                 f"{track.order.short_groups} groups cut short, "
+                 f"{track.resets} streams reset")
     _status(line)
     for ln in _feeds_lines(args, feeds):
         _status(ln)
