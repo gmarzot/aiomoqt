@@ -521,7 +521,9 @@ def test_flag_defaults(monkeypatch):
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--timestamp-mapping')
     assert a.timestamp_mapping
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-packets', '348')
-    assert a.msfts_packets == 348
+    assert a.msfts_packets == 348 and a.msfts_track is None
+    a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-track', 'feed')
+    assert a.msfts_track == 'feed' and a.trackname is None
     s = _sub(monkeypatch)
     assert s.ts_out is None and s.frame_log is None
     assert (s.ts_playout, s.ts_late, s.break_ms, s.arrival_log) == (
@@ -548,6 +550,10 @@ def test_flag_defaults(monkeypatch):
     ['--ts', '-', '--msfts', '--no-catalog'],
     ['--ts', '-', '--msfts', '--annexb'],
     ['--ts', '-', '--msfts', '--video-subgroups', 'object'],
+    ['--ts', '-', '--msfts-track', 'feed'],
+    ['--ts', '-', '--msfts', '--msfts-track', 'feed', '-T', 'x'],
+    ['--ts', '-', '--msfts', '--msfts-track', 'catalog'],
+    ['--ts', '-', '--msfts', '--msfts-track', ''],
     ['--ts', 'udp://@:port'],
     ['--ts', 'udp://@:5000?pkt_size=1316'],
     ['--ts', 'udp://@'],

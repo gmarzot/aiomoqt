@@ -93,9 +93,9 @@ from aiomoqt.media import (
     StreamMapping,
 )
 from aiomoqt.media.catalog import (
-    INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
-    MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
-    PACKAGING_LOCMAF, PACKAGING_MPEG2TS, STREAM_MAPPING_OBJECT,
+    CATALOG_TRACK_NAME, INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY,
+    INIT_TYPE_TRACK_PROPERTY, MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
@@ -187,7 +187,8 @@ def parse_args():
                              'as one mpeg2ts track (draft-gregoire-moq-'
                              'msfts-02, as moq2ts --unmodified), named '
                              'program-<PAT program number>, or mux for a '
-                             'multi-program stream (-T NAME prefixes it), '
+                             'multi-program stream (-T NAME prefixes it; '
+                             '--msfts-track NAME replaces it), '
                              'and its MSF media timeline <name>.timeline. '
                              'Groups start at the first program\'s random '
                              'access points; the PAT and PMT ride the '
@@ -195,6 +196,13 @@ def parse_args():
                              'arrive, no pacing. A PSI change to the program '
                              'number, or from one program to several or '
                              'back, ends the track and publishes the next.')
+    parser.add_argument('--msfts-track', metavar='NAME', default=None,
+                        help='With --msfts: the track name, as given (-T '
+                             'does not apply). NAME and NAME.timeline are '
+                             'PUBLISHed right after setup, before the '
+                             'input\'s PSI is read; the catalog follows '
+                             'once it is. A PAT change that starts a new '
+                             'track names it as -T NAME would.')
     parser.add_argument('--msfts-packets', type=int,
                         default=msfts.DEFAULT_PACKETS, metavar='N',
                         help='With --msfts: TS packets per object, sent '
@@ -439,6 +447,8 @@ def parse_args():
         _check_msfts(parser, args)
     elif args.msfts_packets != msfts.DEFAULT_PACKETS:
         parser.error('--msfts-packets applies to --msfts only')
+    elif args.msfts_track is not None:
+        parser.error('--msfts-track applies to --msfts only')
     if args.input:
         if args.packaging == PACKAGING_LOC:
             parser.error('--input publishes cmaf or locmaf packaging')
@@ -534,6 +544,12 @@ def _check_msfts(parser, args) -> None:
         parser.error('--msfts needs --ts')
     if not 1 <= args.msfts_packets <= _MSFTS_MAX_PACKETS:
         parser.error(f'--msfts-packets must be 1-{_MSFTS_MAX_PACKETS}')
+    if args.msfts_track is not None:
+        if args.trackname:
+            parser.error('--msfts-track names the track: -T does not apply')
+        if args.msfts_track in ('', CATALOG_TRACK_NAME):
+            parser.error(f'--msfts-track: {args.msfts_track!r} is not a '
+                         f'track name')
     for flag, on in (
             ('--packaging', args.packaging not in (None, PACKAGING_LOC)),
             ('--ts-cadence', args.ts_cadence is not None),
@@ -1130,12 +1146,12 @@ def _now_us() -> int:
     return int(time.time() * 1_000_000)
 
 
-def _open_msfts(args, fh=None):
+def _open_msfts(args, fh=None, packager=None):
     """Read the stream until the PAT and the first program's PMT are in;
     returns (fh, packager, objects so far). The packets before the first
     random access point lead the first object."""
     fh = fh or _ts_input(args.ts)
-    packager = msfts.TsPackager(args.msfts_packets, lead=True)
+    packager = packager or _msfts_packager(args)
     first = []
     while not packager.ready:
         if packager.packets_in > _MSFTS_PSI_PACKETS:
@@ -1148,16 +1164,25 @@ def _open_msfts(args, fh=None):
     return fh, packager, first
 
 
+def _msfts_packager(args) -> msfts.TsPackager:
+    return msfts.TsPackager(args.msfts_packets, lead=True)
+
+
 def _msfts_name(args, packager) -> str:
-    """The track name the stream's PSI gives: program-<PAT program
-    number>, or mux for a multiplex; -T NAME prefixes it, NAME-program-N
-    or NAME-mux."""
+    """--msfts-track NAME for the first track, else the name the
+    stream's PSI gives: program-<PAT program number>, or mux for a
+    multiplex; -T NAME or a later track's --msfts-track NAME prefixes it,
+    NAME-program-N or NAME-mux."""
+    given = getattr(args, 'msfts_track', None)
+    if given is not None and packager.generation == 1:
+        return given
+    prefix = args.trackname or given
     if packager.mode == msfts.MODE_UNMODIFIED_MULTIPLEX:
         name = 'mux'
     else:
         programs = packager.programs
         name = f'program-{programs[0][0] if programs else 1}'
-    return f'{args.trackname}-{name}' if args.trackname else name
+    return f'{prefix}-{name}' if prefix else name
 
 
 # Without --delivery-timeout, a track's objects wait this long for its
@@ -2353,11 +2378,14 @@ async def _open_endpoints(endpoints) -> list:
 
 async def _connect_then_read(endpoints, args):
     """--msfts: open the input, set up the sessions, then read the
-    input's PSI off the loop; (endpoints up, _open_msfts()). The sessions
-    close on a failure."""
+    input's PSI off the loop; (endpoints up, _open_msfts()). With
+    --msfts-track the PSI is left to _read_psi(). The sessions close on
+    a failure."""
     fh = _ts_input(args.ts)
     try:
         up = await _open_endpoints(endpoints)
+        if args.msfts_track is not None:
+            return up, (fh, _msfts_packager(args), [])
         return up, await asyncio.get_running_loop().run_in_executor(
             None, _open_msfts, args, fh)
     except BaseException:
@@ -2365,6 +2393,15 @@ async def _connect_then_read(endpoints, args):
             fh.close()
         await _close_endpoints(endpoints)
         raise
+
+
+async def _read_psi(msfts_in) -> None:
+    """Read the PSI _connect_then_read() left, off the loop; the
+    objects so far join its list."""
+    fh, packager, first = msfts_in
+    _, _, objs = await asyncio.get_running_loop().run_in_executor(
+        None, _open_msfts, None, fh, packager)
+    first += objs
 
 
 def _forward(args) -> int:
@@ -2444,12 +2481,13 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
     if ingest is not None:
         catalog = _build_ingest_catalog(args, ingest)
     elif msfts_run is not None:
-        catalog = msfts_run.catalog()
+        # None until _read_psi() with --msfts-track.
+        catalog = msfts_run.catalog() if msfts_run.packager.ready else None
     else:
         catalog = _build_catalog(args, videos, mp4_audio or ts_audio,
                                  chunkers)
     # Republished catalogs are this object, so the entry stays in them.
-    if args.analytics:
+    if args.analytics and catalog is not None:
         catalog.publishTracks = [_analytics_track(args)]
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
@@ -2480,7 +2518,9 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
 
     print(f"  relay: {', '.join(str(r) for r in relays)}  "
           f"namespace: {args.namespace}")
-    print(f"  tracks: {', '.join(t.name for t in catalog.tracks)}")
+    names = ([t.name for t in catalog.tracks] if catalog is not None
+             else [msfts_run.name, timeline_name(msfts_run.name)])
+    print(f"  tracks: {', '.join(names)}")
     async with contextlib.AsyncExitStack() as stack:
         if ingest is not None:
             stack.callback(ingest.close)
@@ -2632,7 +2672,18 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
         start = dict(announce_namespace=(args.pub_ns or args.pub_both),
                      publish_track=(not args.pub_ns or args.pub_both),
                      forward=_forward(args))
-        await pub.start(**start)
+        if catalog is not None or not start['announce_namespace']:
+            await pub.start(**start)
+        if catalog is None and msfts_run is not None:
+            # --msfts-track: the tracks are PUBLISHed; the catalog
+            # follows the PSI. An announced namespace waits for it.
+            await _read_psi(msfts_in)
+            catalog = msfts_run.catalog()
+            if args.analytics:
+                catalog.publishTracks = [_analytics_track(args)]
+            await pub.add_catalog(catalog)
+            if start['announce_namespace']:
+                await pub.start(**start)
         print("  publishing...")
         for ep in up:
             await _start_analytics(ep, pub, stats, args)

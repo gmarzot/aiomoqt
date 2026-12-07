@@ -1,6 +1,7 @@
-"""pub_media --msfts started together with a live TS input, no warm-up:
-the subscriber's --ts-out is the input byte for byte from its first
-packet, dialing a listening sub_media and through aiomoqt-relay with
+"""pub_media --msfts started together with a live TS input, no warm-up,
+its track named by the PSI or by --msfts-track: the subscriber's --ts-out
+is the input byte for byte from its first packet dialing a listening
+sub_media, and every packet from the first reaches aiomoqt-relay with
 --active-tracks, over raw QUIC and WebTransport."""
 import asyncio
 import contextlib
@@ -17,12 +18,20 @@ from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _url
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
+from aiomoqt.track import TrackState
 
 _PORT = 38400
 _SECONDS = 3
 _TRANSPORTS = pytest.mark.parametrize('use_quic', [True, False],
                                       ids=['quic', 'wt'])
 _DRAFTS = pytest.mark.parametrize('draft', [18, 22])
+_NAMED = pytest.mark.parametrize('named', [False, True],
+                                 ids=['psi-name', 'msfts-track'])
+
+
+def _name_argv(named):
+    """pub_media's naming flags and the track name they give."""
+    return (['--msfts-track', 'feed'], 'feed') if named else ([], 'program-1')
 
 
 @pytest.fixture
@@ -80,10 +89,13 @@ def _check(data, out, t0, first):
 @requires_certs
 @_TRANSPORTS
 @_DRAFTS
+@_NAMED
 async def test_dialing_a_listening_sub_media(monkeypatch, tmp_path,
-                                             first_frame, use_quic, draft):
+                                             first_frame, use_quic, draft,
+                                             named):
     data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
-    port = _PORT + 2 * [18, 22].index(draft) + (not use_quic)
+    port = (_PORT + 4 * named + 2 * [18, 22].index(draft)
+            + (not use_quic))
     listening = asyncio.Event()
 
     class _Server(MOQTServer):
@@ -110,7 +122,7 @@ async def test_dialing_a_listening_sub_media(monkeypatch, tmp_path,
     t0 = time.monotonic()
     pub_args = _argv(monkeypatch, 'pub_media', _url(port, use_quic), '-k',
                      '--pub-ns', '--draft', str(draft), '-N', ns,
-                     '--stats', '0', '--msfts',
+                     '--stats', '0', '--msfts', *_name_argv(named)[0],
                      '--ts', _paced_fifo(tmp_path, data, _SECONDS))
     pub = asyncio.ensure_future(_publish(pub_args))
     await _finish(pub, sub)
@@ -143,14 +155,27 @@ async def _fetch_first(url, use_quic, draft, ns, name, at):
 @requires_certs
 @_TRANSPORTS
 @_DRAFTS
+@_NAMED
 async def test_through_a_relay_with_active_tracks(monkeypatch, tmp_path,
                                                   first_frame, use_quic,
-                                                  draft):
+                                                  draft, named):
     """Every packet from the first reaches the relay; a subscriber started
     with the publisher joins at its SUBSCRIBE (Largest Object), within the
     first group."""
     data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
-    port = _PORT + 10 + 2 * [18, 22].index(draft) + (not use_quic)
+    port = (_PORT + 10 + 4 * named + 2 * [18, 22].index(draft)
+            + (not use_quic))
+    flags, name = _name_argv(named)
+    # Whether the media track was PUBLISHed when the catalog was built.
+    published = []
+    catalog = pub_media._MsftsRun.catalog
+
+    def catalog_spy(self):
+        if not published:
+            published.append(self.track is not None and self.track.state in (
+                TrackState.PUBLISHED, TrackState.SUBSCRIBED))
+        return catalog(self)
+    monkeypatch.setattr(pub_media._MsftsRun, 'catalog', catalog_spy)
     ns = f'first/{port}'
     monkeypatch.setattr(relay, '_active_rules', [relay._active_rule(ns)])
     out = tmp_path / 'out.ts'
@@ -164,18 +189,19 @@ async def test_through_a_relay_with_active_tracks(monkeypatch, tmp_path,
         t0 = time.monotonic()
         pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
                          str(draft), '-N', ns, '--stats', '0', '--msfts',
-                         '--ts', _paced_fifo(tmp_path, data, _SECONDS))
+                         *flags, '--ts', _paced_fifo(tmp_path, data, _SECONDS))
         sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
                          str(draft), '-N', ns, '--ts-out', str(out),
                          '-t', '30')
         pub = asyncio.ensure_future(pub_media.run(pub_args))
         sub = asyncio.ensure_future(sub_media.run(sub_args))
         fetch = asyncio.ensure_future(_fetch_first(
-            url, use_quic, draft, ns, 'program-1', t0 + _SECONDS - 0.5))
+            url, use_quic, draft, ns, name, t0 + _SECONDS - 0.5))
         await _finish(pub, sub)
         held = await fetch
     finally:
         await _stop(srv, handle)
+    assert published == [named]
     # Two whole groups from the first packet: GOPs are a second.
     assert len(held) > len(data) // 2 and data.startswith(held)
     got = out.read_bytes()

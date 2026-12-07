@@ -1,7 +1,8 @@
 """pub_media --msfts holds a track's objects until it forwards to a peer
 and then sends them from the head of the oldest group held, which is no
 older than the hold; its PUBLISH carries Forward State 1 so objects go
-before PUBLISH_OK."""
+before PUBLISH_OK; --msfts-track names the first track and prefixes
+later ones."""
 from types import SimpleNamespace
 
 import pytest
@@ -112,3 +113,18 @@ async def test_final_drops_what_no_peer_took(monkeypatch):
 def test_msfts_publishes_with_forward_1(monkeypatch, argv, forward):
     args = _argv(monkeypatch, 'pub_media', 'moqt://localhost:1/', *argv)
     assert pub_media._forward(args) == forward
+
+
+@pytest.mark.parametrize('given,prefix,generation,mode,name', [
+    (None, None, 1, msfts.MODE_UNMODIFIED_PROGRAM, 'program-3'),
+    (None, 'cam', 1, msfts.MODE_UNMODIFIED_PROGRAM, 'cam-program-3'),
+    ('feed', None, 1, msfts.MODE_UNMODIFIED_PROGRAM, 'feed'),
+    ('feed', None, 1, msfts.MODE_UNMODIFIED_MULTIPLEX, 'feed'),
+    ('feed', None, 2, msfts.MODE_UNMODIFIED_PROGRAM, 'feed-program-3'),
+    ('feed', None, 3, msfts.MODE_UNMODIFIED_MULTIPLEX, 'feed-mux'),
+])
+def test_track_names(given, prefix, generation, mode, name):
+    args = SimpleNamespace(msfts_track=given, trackname=prefix)
+    packager = SimpleNamespace(generation=generation, mode=mode,
+                               programs=[(3, 0x100)])
+    assert pub_media._msfts_name(args, packager) == name
