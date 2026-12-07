@@ -26,6 +26,7 @@ from aiomoqt.moq_fabric.session import Inbound, log
 from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
                                   WireError)
 from aiomoqt.types import MOQTStreamStopped, StreamResetCode
+from aiomoqt.utils.buffer import Buffer, BufferReadError
 
 class HopRetiring(MOQTStreamStopped):
     """FabricHop.open_uni_stream on a hop whose SNS moved to another
@@ -85,6 +86,8 @@ class FabricHop:
         self.streams = 0
         self.datagrams = 0
         self.datagrams_dropped = 0
+        # Highest group a stream opened here carries.
+        self.top_group: Optional[int] = None
         if self._proto is not None:
             peer = getattr(self._proto._quic, "peer_address", None)
             addr = peer() if peer is not None else None
@@ -166,6 +169,10 @@ class FabricHop:
                           origin.priority, origin.ttl_ms).encode()
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
+        gid = self._group_of(initial)
+        if gid is not None and (self.top_group is None
+                                or gid > self.top_group):
+            self.top_group = gid
         assert self._proto is not None
         self._proto.tx_streams += 1
         if not end_stream:
@@ -179,6 +186,16 @@ class FabricHop:
             self.stream_reset(sid, StreamResetCode.CANCELLED)
             raise
         return sid
+
+    def _group_of(self, initial) -> Optional[int]:
+        """Group id of a subgroup header: its third varint."""
+        buf = Buffer(data=bytes(initial[:32]), vi64=self._profile.vi64)
+        try:
+            buf.pull_vint()
+            buf.pull_vint()
+            return buf.pull_vint()
+        except BufferReadError:
+            return None
 
     def stream_write(self, stream_id: int, data: bytes,
                      end_stream: bool = False) -> None:

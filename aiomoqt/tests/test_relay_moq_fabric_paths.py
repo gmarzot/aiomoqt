@@ -6,7 +6,10 @@ source back without its announce ends that track. --peer-idle-timeout
 notices a killed peer, and a killed relay, within it. GET /moq-fabric
 shows sessions, closed ones, object counts, each track's feed and fabric
 subscribers, and each announce's sessions and grace state; GET
-/moq-fabric/events pages the event log by event_seq. Two tracks on one
+/moq-fabric/events pages the event log by event_seq. A route change as
+the relay hands a group's first object to the old hop, whether the old
+next hop keeps the track or not, and repeated changes near group starts,
+lose and duplicate nothing. Two tracks on one
 session, over raw QUIC and WebTransport; every case counts objects and
 duplicates."""
 import asyncio
@@ -18,7 +21,8 @@ import time
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.moq_fabric import FabricNode, track_hashes
+from aiomoqt.messages import ObjectStatus
+from aiomoqt.moq_fabric import FabricHop, FabricNode, track_hashes
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -572,3 +576,170 @@ async def test_control_readout_and_events(monkeypatch, short_dir, use_quic):
                     await feeder.stop()
     finally:
         server.close()
+
+
+# -- a path change at a group's start ------------------------------------
+
+GROUP = 10
+
+
+class _FarSink:
+    """A fabric pull: (group, object) of each normal object, and the
+    session each came on."""
+
+    def __init__(self):
+        self.got = []
+        self.by_session = {}
+
+    def on_object(self, where, obj):
+        if obj.status == ObjectStatus.NORMAL:
+            self.got.append((obj.group_id, obj.object_id))
+            sid = where.session.id
+            self.by_session[sid] = self.by_session.get(sid, 0) + 1
+
+    def on_stream_end(self, session_id, stream_id, how):
+        pass
+
+
+def _exactly_once(got):
+    """Every object from the first received to the last, once."""
+    assert got, "no objects"
+    dups = sorted({x for x in got if got.count(x) > 1})
+    assert not dups, f"duplicates {dups[:10]}"
+    first, last = min(got), max(got)
+    have = set(got)
+    missing = sorted((g, o) for g in range(first[0], last[0] + 1)
+                     for o in range(GROUP)
+                     if first <= (g, o) <= last and (g, o) not in have)
+    assert not missing, f"missing {missing[:10]} of {len(got)}"
+
+
+def _hook_group_starts(monkeypatch, at):
+    """Call at(track_name, group) right after the relay's fan-out hands
+    object 0 of a group to a fabric hop's lane, before the lane writes
+    it."""
+    offer = relay._RelayLane.offer
+
+    def hooked(lane, item):
+        queued = offer(lane, item)
+        if (item[2] and item[5] == 0
+                and isinstance(lane.d.session, FabricHop)):
+            at(lane.track.key[1].decode(), item[0])
+        return queued
+    monkeypatch.setattr(relay._RelayLane, "offer", hooked)
+
+
+@contextlib.asynccontextmanager
+async def _triangle(use_quic, mid_names):
+    """The relay under test (ingest, a local publisher of NAMES), mid
+    (transit) and far, all peered; relay -- far at metric 500, so far's
+    route goes through mid. far pulls NAMES, mid `mid_names`. Yields
+    (fabric, far, far's sinks, flip), flip(direct) moving far's route."""
+    pm, pf = free_udp_port(), free_udp_port()
+    mid = FabricNode(label="mid", bind="127.0.0.1", port=pm, cert=CERT,
+                     key=KEY, transit=True)
+    far = FabricNode(label="far", bind="127.0.0.1", port=pf, cert=CERT,
+                     key=KEY, peers=[("127.0.0.1", pm)],
+                     redial_interval=0.2)
+    async with mid, far:
+        async with _relay(free_udp_port(), use_quic,
+                          peers=[("127.0.0.1", pm), ("127.0.0.1", pf)]) as (
+                fabric, connect):
+            node = fabric.node
+            await _until(lambda: len(node.connected()) == 2
+                         and len(far.connected()) == 2
+                         and len(mid.connected()) == 2)
+            assert node.set_peer_metric("127.0.0.1", pf, 500)
+            pub = await connect()
+            for name in NAMES:
+                t = PublishedTrack(pub, namespace=NS, trackname=name,
+                                   object_size=200, group_size=GROUP,
+                                   rate=RATE)
+                await t.publish(announce_namespace=False,
+                                publish_track=True)
+            await until_published(NS, NAMES)
+            sinks = {n: _FarSink() for n in NAMES}
+            for n in NAMES:
+                far.pull(NS, n, sinks[n])
+            for n in mid_names:
+                mid.pull(NS, n, _FarSink())
+            await _until(lambda: all(len(s.got) > 2 * GROUP
+                                     for s in sinks.values()))
+
+            def flip(direct):
+                node.set_peer_metric("127.0.0.1", pf, 0 if direct else 500)
+            yield fabric, far, sinks, flip
+
+
+def _via(far, sinks, label):
+    """Objects far received from the node labelled `label`."""
+    sids = {s.id for s in far.sessions.values()
+            if s.remote and s.remote.contact == label}
+    return sum(n for s in sinks.values() for sid, n in s.by_session.items()
+               if sid in sids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_names", [("video",), ()],
+                         ids=["shrink", "withdraw"])
+async def test_a_path_change_at_a_group_start_loses_no_object(monkeypatch,
+                                                               mid_names):
+    """The route moves onto the direct link just as the fan-out hands a
+    group's object 0 to the old hop: mid keeps the track for its own
+    viewer (its set shrinks) or not (it is withdrawn). far gets every
+    object once."""
+    switch = {}
+
+    def at(name, gid):
+        if name == "video" and switch.get("at") == gid:
+            del switch["at"]
+            switch["flip"](True)
+    _hook_group_starts(monkeypatch, at)
+    async with _triangle(True, mid_names) as (fabric, far, sinks, flip):
+        assert _via(far, sinks, "mid") > 0
+        switch["flip"] = flip
+        switch["at"] = max(sinks["video"].got)[0] + 2
+        await _until(lambda: "at" not in switch)
+        direct = _via(far, sinks, fabric.node.local.contact)
+        await _until(lambda: _via(far, sinks, fabric.node.local.contact)
+                     > direct + 2 * GROUP)
+        n0 = {n: len(s.got) for n, s in sinks.items()}
+        await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
+                                 for n, s in sinks.items()))
+        for s in sinks.values():
+            _exactly_once(s.got)
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_repeated_path_changes_near_group_starts(monkeypatch,
+                                                       use_quic):
+    """The route flips between the direct link and mid every third video
+    group, at object 0's hand-off or just after it; mid keeps video for
+    its own viewer, not audio. far gets every object of both once."""
+    flips = []
+    state = {"direct": False, "next": None}
+
+    def at(name, gid):
+        if name != "video" or state["next"] is None or gid < state["next"]:
+            return
+        state["next"] = gid + 3
+        state["direct"] = not state["direct"]
+        if len(flips) % 2:
+            asyncio.get_running_loop().call_soon(flip, state["direct"])
+        else:
+            flip(state["direct"])
+        flips.append(gid)
+    _hook_group_starts(monkeypatch, at)
+    async with _triangle(use_quic, ("video",)) as (fabric, far, sinks,
+                                                   flip):
+        state["next"] = max(sinks["video"].got)[0] + 1
+        await _until(lambda: len(flips) >= 12, timeout=20)
+        state["next"] = None
+        n0 = {n: len(s.got) for n, s in sinks.items()}
+        await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
+                                 for n, s in sinks.items()))
+        assert _via(far, sinks, "mid") > 0
+        assert _via(far, sinks, fabric.node.local.contact) > 0
+        for s in sinks.values():
+            _exactly_once(s.got)
