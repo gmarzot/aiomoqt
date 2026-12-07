@@ -116,7 +116,7 @@ async def test_restart_above_old_groups_keeps_the_subscriber(tmp_path, draft,
         sub = _sub(url, draft, ns, tmp_path / 'sub.log', frames,
                    tmp_path / 'out')
         procs.append(sub)
-        await _until(lambda: len(_groups(frames)) >= 50, 20, pub1, sub)
+        await _until(lambda: len(_groups(frames)) >= 5, 20, pub1, sub)
         pub1.kill()
         pub1.wait()
         old = _groups(frames)
@@ -124,9 +124,9 @@ async def test_restart_above_old_groups_keeps_the_subscriber(tmp_path, draft,
         pub2 = _pub(url, draft, ns, tmp_path / 'pub2.log',
                     '--initial-group-id', base)
         procs.append(pub2)
-        # 4 s of groups: past the relay's idle close of the killed one.
+        # 4 s of audio groups: past the relay's idle close of the killed one.
         await _until(lambda: len([g for g in _groups(frames) if g >= base])
-                     >= 200, 30, pub2, sub)
+                     >= 20, 30, pub2, sub)
         pub2.send_signal(signal.SIGTERM)
         assert await asyncio.to_thread(pub2.wait, 15) == 0
         rc = await asyncio.to_thread(sub.wait, 20)

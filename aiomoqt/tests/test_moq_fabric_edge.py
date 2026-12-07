@@ -267,7 +267,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     assert wire.quic.data[tsid].hex() == want
     assert wire.quic.data[hsid].hex() == want
     assert {tsid, hsid} <= wire.quic.fins
-    assert hop.streams == 1
+    assert hop.streams == 1 and hop.top_group == 5
 
     assert track.datagram(7, 0, b"hi") == 1
     dgram = ObjectDatagram(track_alias=H, group_id=7, object_id=0,
@@ -288,7 +288,9 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     assert hop.track_alias == inner_alias(H, prof)
     await track.write(5, 0, 0, b"hello")
     await track.end_subgroup(5, 0, end_of_group=1)
+    assert hop.top_group is None
     hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
+    assert hop.top_group == 6
     tsid = min(wire.quic.data)
     for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
         data = bytes(wire.quic.data[sid])[19:]
@@ -725,6 +727,49 @@ async def test_a_subgroup_its_session_closed_waits_for_another(monkeypatch):
     assert ends == [(b"audio", 5, False)]
     w2.session.stream_data(3, b"", True)
     assert ends == [(b"audio", 5, False), (b"video", 5, True)]
+    source.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["reset_first", "copy_first"])
+async def test_a_reset_partial_copy_leaves_the_subgroup_to_another(
+        monkeypatch, order):
+    """Two tracks whose group 5 is cut on one session: video's whole copy
+    comes on another, audio's does not."""
+    monkeypatch.setattr(edge, "CLOSED_HOLD_S", 0.05)
+    node = _node()
+    w1 = _Wire(node, 1, _remote(0x0101010101010101, "a"))
+    w2 = _Wire(node, 2, _remote(0x0202020202020202, "b"))
+    source = FabricSource(node)
+    ends = []
+    hashes = {n: track_hashes(NS, n).fullname for n in (b"video", b"audio")}
+    for name, h in hashes.items():
+        source.register_object_handler(h, lambda *a: None)
+        source.register_stream_end_handler(
+            h, lambda gid, sgid, clean, reset_code, n=name: ends.append(
+                (n, gid, clean)))
+        source.subscribe(NS, name)
+    for sid, h in ((3, hashes[b"video"]), (7, hashes[b"audio"])):
+        w1.session.stream_data(sid, _stream_bytes(1, h, 5, [b"x"],
+                                                  eog=False), False)
+    whole = _stream_bytes(1, hashes[b"video"], 5, [b"x", b"z"])
+    if order == "copy_first":
+        w2.session.stream_data(3, whole, False)
+    w1.session.stream_reset(3)
+    w1.session.stream_reset(7)
+    assert ends == []
+    if order == "reset_first":
+        w2.session.stream_data(3, whole, False)
+    await asyncio.sleep(0.15)
+    assert ends == [(b"audio", 5, False)]
+    w2.session.stream_data(3, b"", True)
+    assert ends == [(b"audio", 5, False), (b"video", 5, True)]
+    # With one session up, a reset ends its subgroup at once.
+    w2.close()
+    w1.session.stream_data(11, _stream_bytes(1, hashes[b"video"], 6, [b"x"],
+                                             eog=False), False)
+    w1.session.stream_reset(11)
+    assert ends[-1] == (b"video", 6, False)
     source.close()
 
 

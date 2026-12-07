@@ -80,9 +80,10 @@ class LocFrame:
     (µs since Unix epoch when the track carries no TIMESCALE).
     `group_id` numbers the group a key frame opens (None: next).
     `capture_us` is its wall-clock capture time for `frindell` timing.
-    `end_of_group` makes it its group's last frame. A subscriber that
-    records them sets `rx_ns`, the object's network arrival (wall-clock
-    ns), and `src`, "live" or "fetch"."""
+    `end_of_group` makes it its group's last frame; `subgroup_start`
+    opens a new subgroup with it, its ID the frame's Object ID. A
+    subscriber that records them sets `rx_ns`, the object's network
+    arrival (wall-clock ns), and `src`, "live" or "fetch"."""
     payload: bytes
     key_frame: bool = False
     timestamp: Optional[int] = None
@@ -90,6 +91,7 @@ class LocFrame:
     group_id: Optional[int] = None
     capture_us: Optional[int] = None
     end_of_group: bool = False
+    subgroup_start: bool = False
     rx_ns: Optional[int] = None
     src: Optional[str] = None
 
@@ -190,7 +192,8 @@ class LocTrackPublisher(PublishedTrack):
                          extensions: Optional[Dict[int, Any]] = None,
                          group_id: Optional[int] = None,
                          capture_us: Optional[int] = None,
-                         end_of_group: bool = False) -> None:
+                         end_of_group: bool = False,
+                         subgroup_start: bool = False) -> None:
         """Queue one frame (awaits when the queue is full); raises the
         error that ended production (`error`), if one did.
 
@@ -198,12 +201,13 @@ class LocTrackPublisher(PublishedTrack):
         one source can keep equally numbered groups time-aligned (msf
         §4.2); ignored unless above the current group. `end_of_group`
         ends the group with this frame, its end leaving in the frame's
-        write; the next frame opens a group."""
+        write; the next frame opens a group. `subgroup_start` opens a
+        new subgroup within the group at this frame."""
         if self.error is not None:
             raise self.error
         await self._frames.put(LocFrame(payload, key_frame, timestamp,
                                         extensions, group_id, capture_us,
-                                        end_of_group))
+                                        end_of_group, subgroup_start))
 
     def _timing_properties(self, vi64: bool) -> Dict[int, Any]:
         if self.frindell is None:
@@ -311,6 +315,7 @@ class LocTrackPublisher(PublishedTrack):
         history = self._history
         group_id = -1
         obj_id = 0
+        subgroup = 0
         resume_on_key = True  # first group opens on a key frame
         paused_group = None   # a group opened on a key frame while paused
         ended = False         # the last frame ended its group
@@ -330,6 +335,7 @@ class LocTrackPublisher(PublishedTrack):
                         paused_group = None
                     group_id = self._next_group(frame, group_id)
                     obj_id = 0
+                    subgroup = 0
                     if history is not None and frame.key_frame:
                         paused_group = group_id
                 if history is not None and (
@@ -339,8 +345,14 @@ class LocTrackPublisher(PublishedTrack):
                     if payload is None:
                         self.frames_dropped += 1
                         continue
-                    self._on_produced(group_id, obj_id, payload,
-                                      self._properties(frame, obj_id == 0))
+                    if frame.subgroup_start and obj_id:
+                        subgroup = obj_id
+                    exts = self._properties(frame, obj_id == 0)
+                    if subgroup:
+                        self._on_produced(group_id, obj_id, payload, exts,
+                                          subgroup_id=subgroup)
+                    else:
+                        self._on_produced(group_id, obj_id, payload, exts)
                 else:
                     self._note_largest(group_id, obj_id)
                     self.frames_dropped += 1
@@ -358,15 +370,22 @@ class LocTrackPublisher(PublishedTrack):
             if frame.key_frame or group_id < 0 or ended:
                 group_id = self._next_group(frame, group_id)
                 obj_id = 0
+                subgroup = 0
             group_start = obj_id == 0
             payload = self._prepare(frame, group_id, obj_id)
             if payload is None:
                 self.frames_dropped += 1
                 continue
-            await out.write(
-                group_id, obj_id, payload,
-                extensions=self._properties(frame, group_start),
-                group_start=group_start, end_of_group=frame.end_of_group)
+            exts = self._properties(frame, group_start)
+            if frame.subgroup_start and not group_start:
+                subgroup = obj_id
+                await out.write(group_id, obj_id, payload, extensions=exts,
+                                subgroup_start=True,
+                                end_of_group=frame.end_of_group)
+            else:
+                await out.write(group_id, obj_id, payload, extensions=exts,
+                                group_start=group_start,
+                                end_of_group=frame.end_of_group)
             self._note_largest(group_id, obj_id)
             obj_id += 1
             ended = frame.end_of_group

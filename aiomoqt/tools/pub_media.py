@@ -141,6 +141,9 @@ _FRAME_MS = 20
 # LOCMAF audio from --mp4 by default: ~1 s groups, so deltas carry most
 # frames.
 _LOCMAF_AUDIO_GROUP_US = 1_000_000
+# LOC and CMAF audio by default: each group opens a subgroup stream per
+# subscriber.
+_AUDIO_FRAMES_PER_GROUP = 10
 
 
 def parse_args():
@@ -215,6 +218,15 @@ def parse_args():
                              'a steady or frame-paced feed fills every '
                              f'object (default: {msfts.DEFAULT_PACKETS}, '
                              '1316 bytes; moq2ts uses 348)')
+    parser.add_argument('--msfts-subgroup-ms', type=int, default=0,
+                        metavar='N',
+                        help='With --msfts: start a new subgroup, on its '
+                             'own stream, every N ms of PCR time within a '
+                             'group, at an object boundary; its Subgroup '
+                             'ID is its first Object ID. A delivery '
+                             'timeout or a reset then loses that subgroup, '
+                             'not the rest of the group (default: 0, one '
+                             'subgroup per group)')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '
@@ -377,8 +389,8 @@ def parse_args():
     map_group.add_argument(
         '--audio-frames-per-group', type=int, default=None, metavar='N',
         help='Audio frames per group, 1-100, one object each (default: '
-             '1; locmaf: about 1 s). cmaf and locmaf: a group is one CMAF '
-             'fragment of N one-frame chunks.')
+             '10; locmaf: about 1 s; --datagram: 1). cmaf and locmaf: a '
+             'group is one CMAF fragment of N one-frame chunks.')
     map_group.add_argument(
         '--audio-subgroups', choices=('group', 'object'), default='group',
         help='Audio objects to subgroup streams, as --video-subgroups. '
@@ -449,6 +461,8 @@ def parse_args():
         parser.error('--msfts-packets applies to --msfts only')
     elif args.msfts_track is not None:
         parser.error('--msfts-track applies to --msfts only')
+    elif args.msfts_subgroup_ms:
+        parser.error('--msfts-subgroup-ms applies to --msfts only')
     if args.input:
         if args.packaging == PACKAGING_LOC:
             parser.error('--input publishes cmaf or locmaf packaging')
@@ -550,6 +564,8 @@ def _check_msfts(parser, args) -> None:
         if args.msfts_track in ('', CATALOG_TRACK_NAME):
             parser.error(f'--msfts-track: {args.msfts_track!r} is not a '
                          f'track name')
+    if args.msfts_subgroup_ms < 0:
+        parser.error('--msfts-subgroup-ms: milliseconds, or 0 for none')
     for flag, on in (
             ('--packaging', args.packaging not in (None, PACKAGING_LOC)),
             ('--ts-cadence', args.ts_cadence is not None),
@@ -1165,7 +1181,8 @@ def _open_msfts(args, fh=None, packager=None):
 
 
 def _msfts_packager(args) -> msfts.TsPackager:
-    return msfts.TsPackager(args.msfts_packets, lead=True)
+    return msfts.TsPackager(args.msfts_packets,
+                            slice_ms=args.msfts_subgroup_ms, lead=True)
 
 
 def _msfts_name(args, packager) -> str:
@@ -1295,7 +1312,7 @@ class _MsftsRun:
         sent = await _send(self.track, self.stats[self.name], o.payload,
                            o.key, timestamp=at,
                            group_id=o.group if o.key else None,
-                           arrival_us=o.at_us)
+                           arrival_us=o.at_us, subgroup_start=o.slice)
         if (sent and o.key and self.timeline is not None
                 and o.pts is not None):
             await _send(self.timeline_track, self._timeline_stats,
@@ -1697,13 +1714,15 @@ def _sample_us(source) -> int:
 
 
 def _audio_per_group(args, frame_us: float) -> int:
-    """Audio frames per group: --audio-frames-per-group, else 1, or about
-    1 s of frames for locmaf."""
+    """Audio frames per group: --audio-frames-per-group, else about 1 s of
+    frames for locmaf, 1 for datagrams, 10 otherwise."""
     if args.audio_frames_per_group:
         return args.audio_frames_per_group
     if args.packaging == PACKAGING_LOCMAF:
         return math.ceil(_LOCMAF_AUDIO_GROUP_US / frame_us)
-    return 1
+    if args.datagram:
+        return 1
+    return _AUDIO_FRAMES_PER_GROUP
 
 
 def _frindell_for(mp4: _Mp4Pass, per_group=None):
@@ -1752,12 +1771,14 @@ async def _pace(start: float, ts_us: int, pace: bool):
 async def _send(track, stats, payload: bytes, key: bool,
                 timestamp: Optional[Union[int, Fraction]] = None,
                 group_id: Optional[int] = None, end: bool = False,
-                arrival_us: Optional[int] = None):
+                arrival_us: Optional[int] = None,
+                subgroup_start: bool = False):
     """Send one frame, or drop it while no subscriber has started
     generation: a paced feeder stays on the clock instead of queueing a
     backlog for a late joiner. `end` makes it its group's last frame.
     True when it was sent. `arrival_us`, when the timestamp is not the
-    frame's arrival, is what its send lag counts from.
+    frame's arrival, is what its send lag counts from. `subgroup_start`
+    opens a new subgroup within the group.
 
     LOC timestamps without a TIMESCALE property are µs since the Unix
     epoch — players schedule against the wall clock. Paced sources pass
@@ -1775,6 +1796,8 @@ async def _send(track, stats, payload: bytes, key: bool,
     stamp = (timestamp * track.timescale // 1_000_000 if track.timescale
              else round_us(timestamp))
     kw = {'end_of_group': True} if end else {}
+    if subgroup_start:
+        kw['subgroup_start'] = True
     frindell = getattr(track, 'frindell', None)
     if frindell is not None:
         kw['capture_us'] = timestamp

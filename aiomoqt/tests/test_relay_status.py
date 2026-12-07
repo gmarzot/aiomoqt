@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -463,6 +464,8 @@ async def test_snapshot_reports_namespaces_tracks_and_sessions(
     (transport,) = platform["transport"]
     assert set(transport) == set(relay.TRANSPORT_COUNTERS)
     assert transport["loop_callbacks"] > 0
+    assert platform["streams"]["unreleased_streams"] is not None
+    assert platform["streams"]["rx_backlog"] is not None
 
     # Peer addresses, never a port.
     local = {"127.0.0.1", "::1"}
@@ -979,6 +982,40 @@ def test_send_lateness_is_null_on_an_aiopquic_without_it(tmp_path, monkeypatch):
     monkeypatch.setattr(relay, "transport_counters", lambda handles: [
         {"loop_late_checks": None, "loop_late_us": None}])
     assert status._send_late_ms() is None
+
+
+class _Handle:
+    def __init__(self, *counters):
+        self.transports = [SimpleNamespace(counters=c) if c is not None
+                           else SimpleNamespace() for c in counters]
+
+
+def test_stream_backlog_sums_transports_and_tolerates_old_aiopquic():
+    row = {"sc_alive_total": 7, "rx_event_ring_count_now": 3,
+           "rx_overflow_depth_now": 2}
+    assert relay.stream_backlog([_Handle(row, dict(row))]) == {
+        "unreleased_streams": 7, "rx_backlog": 10}
+    assert relay.stream_backlog([_Handle({"loop_callbacks": 1}, None)]) == {
+        "unreleased_streams": None, "rx_backlog": None}
+
+
+def test_lane_budget_warning_carries_the_stream_backlog(monkeypatch, caplog):
+    class _Lane:
+        track, bytes, tx_bytes = "t", 2000, 0
+
+        def _set_bound(self):
+            pass
+
+    lane = _Lane()
+    monkeypatch.setattr(relay, "_lanes", {lane})
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
+    monkeypatch.setattr(relay, "_listeners", [_Handle(
+        {"sc_alive_total": 7, "rx_event_ring_count_now": 3,
+         "rx_overflow_depth_now": 2})])
+    with caplog.at_level(logging.WARNING):
+        relay._budget_lanes()
+    assert "streams unreleased 7, RX events undrained 5" in caplog.text
 
 
 # -- GC timing and --stall-trace -------------------------------------------

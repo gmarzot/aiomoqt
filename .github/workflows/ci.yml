@@ -80,7 +80,6 @@ jobs:
   types:
     name: types (report only)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +97,9 @@ jobs:
           n=${n:-0}
           base=$(cat .github/ty-baseline)
           echo "ty: $n diagnostics (baseline $base)" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$n" -le "$base" ]
+          if [ "$n" -gt "$base" ]; then
+            echo "::warning title=ty::$n diagnostics, $((n - base)) above the baseline of $base"
+          fi
 
   core:
     name: core / ${{ matrix.os }} / py${{ matrix.python-version }}

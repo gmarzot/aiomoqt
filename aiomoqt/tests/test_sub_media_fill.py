@@ -30,6 +30,8 @@ _DRAFTS = [16, 18, 20, 22]
 _TRANSPORTS = pytest.mark.parametrize('use_quic', [True, False],
                                       ids=['quic', 'wt'])
 _DRAFT = pytest.mark.parametrize('draft', _DRAFTS)
+_SLICED = pytest.mark.parametrize('slice_ms', [0, 1],
+                                  ids=['groups', 'slices'])
 
 
 def _port(base, draft, use_quic):
@@ -100,10 +102,12 @@ async def _wait(pub, subs):
 @requires_certs
 @_TRANSPORTS
 @_DRAFT
+@_SLICED
 async def test_sub_media_joins_at_the_group_head(monkeypatch, tmp_path, lanes,
-                                                 fills, use_quic, draft):
+                                                 fills, use_quic, draft,
+                                                 slice_ms):
     data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
-    port = _port(0, draft, use_quic)
+    port = _port(20 * slice_ms, draft, use_quic)
     ns = f'fill/{port}'
     monkeypatch.setattr(relay, '_active_rules', [relay._active_rule(ns)])
     url = _url(port, use_quic)
@@ -115,6 +119,7 @@ async def test_sub_media_joins_at_the_group_head(monkeypatch, tmp_path, lanes,
         t0 = time.monotonic()
         pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
                          str(draft), '-N', ns, '--stats', '0', '--msfts',
+                         '--msfts-subgroup-ms', str(slice_ms),
                          '--ts', _paced_fifo(tmp_path, data, _SECONDS))
         pub = asyncio.ensure_future(pub_media.run(pub_args))
         subs = [asyncio.ensure_future(_sub(monkeypatch, url, draft, ns, out,

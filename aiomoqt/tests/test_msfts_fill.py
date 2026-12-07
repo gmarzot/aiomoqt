@@ -54,8 +54,8 @@ def _ts_object(tag, pcr=None):
                        pcr=pcr if j == 0 else None) for j in range(7))
 
 
-def _obj(g, o, payload):
-    return SimpleNamespace(group_id=g, object_id=o, subgroup_id=0,
+def _obj(g, o, payload, sg=0):
+    return SimpleNamespace(group_id=g, object_id=o, subgroup_id=sg,
                            status=None, payload=payload, extensions=None)
 
 
@@ -70,13 +70,13 @@ def _ok(g, o, rid=1):
                            largest_object_id=o, request_id=rid)
 
 
-def _live(sub, g, o, payload):
-    sub._on_object(_obj(g, o, payload), TS_PACKET, 0, g, 0)
+def _live(sub, g, o, payload, sg=0):
+    sub._on_object(_obj(g, o, payload, sg), TS_PACKET, 0, g, sg)
 
 
-def _fill(session, g, o, payload):
+def _fill(session, g, o, payload, sg=0):
     rid, cb = next(iter(session.handlers.items()))
-    cb(_obj(g, o, payload), TS_PACKET, 0, rid)
+    cb(_obj(g, o, payload, sg), TS_PACKET, 0, rid)
 
 
 def _settle():
@@ -133,6 +133,39 @@ async def test_a_fill_cut_short_goes_on_with_what_came():
     for _ in range(3):
         await asyncio.sleep(0)
     assert [(g, o) for g, o, _ in out] == [(1, 0), (1, 1), (1, 4)]
+    _settle()
+
+
+async def test_a_slice_reset_during_the_fill_loses_only_what_follows_it():
+    """Subgroups of two objects; the join falls inside subgroup 4."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub._fill_start(_ok(3, 4))
+    _live(sub, 3, 6, _ts_object(6), sg=6)
+    _live(sub, 3, 7, _ts_object(7), sg=6)
+    # Object 5 is lost with its stream before the fill arrives.
+    sub._stream_ended(3, 4, clean=False)
+    assert out == []
+    for k in range(5):
+        _fill(s, 3, k, _ts_object(k), sg=k - k % 2)
+    assert [o for _, o, _ in out] == [0, 1, 2, 3, 4, 6, 7]
+    assert (sub.filled, sub.fill_late, sub.order.skipped) == (5, 0, 0)
+    _settle()
+
+
+async def test_the_first_live_object_opens_its_slice_after_held_fills():
+    """With a budget the fill is placed while the first live object is
+    handled, which still counts as its subgroup's start."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=5.0)
+    sub._fill_start(_ok(3, 2))
+    base = 100 * _PCR_S
+    for k in range(3):
+        _fill(s, 3, k, _ts_object(k, pcr=base), sg=k - k % 2)
+    _live(sub, 3, 4, _ts_object(4, pcr=base), sg=4)
+    assert [o for _, o, _ in out] == [0, 1, 2]
+    sub._stream_ended(3, 2, clean=False)
+    assert [o for _, o, _ in out] == [0, 1, 2, 4]
     _settle()
 
 
