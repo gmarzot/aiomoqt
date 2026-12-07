@@ -27,6 +27,8 @@ _TRANSPORTS = pytest.mark.parametrize('use_quic', [True, False],
 _DRAFTS = pytest.mark.parametrize('draft', [18, 22])
 _NAMED = pytest.mark.parametrize('named', [False, True],
                                  ids=['psi-name', 'msfts-track'])
+_SLICED = pytest.mark.parametrize('slice_ms', [0, 1],
+                                  ids=['groups', 'slices'])
 
 
 def _name_argv(named):
@@ -90,12 +92,13 @@ def _check(data, out, t0, first):
 @_TRANSPORTS
 @_DRAFTS
 @_NAMED
+@_SLICED
 async def test_dialing_a_listening_sub_media(monkeypatch, tmp_path,
                                              first_frame, use_quic, draft,
-                                             named):
+                                             named, slice_ms):
     data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
-    port = (_PORT + 4 * named + 2 * [18, 22].index(draft)
-            + (not use_quic))
+    port = (_PORT + 20 * slice_ms + 4 * named
+            + 2 * [18, 22].index(draft) + (not use_quic))
     listening = asyncio.Event()
 
     class _Server(MOQTServer):
@@ -123,6 +126,7 @@ async def test_dialing_a_listening_sub_media(monkeypatch, tmp_path,
     pub_args = _argv(monkeypatch, 'pub_media', _url(port, use_quic), '-k',
                      '--pub-ns', '--draft', str(draft), '-N', ns,
                      '--stats', '0', '--msfts', *_name_argv(named)[0],
+                     '--msfts-subgroup-ms', str(slice_ms),
                      '--ts', _paced_fifo(tmp_path, data, _SECONDS))
     pub = asyncio.ensure_future(_publish(pub_args))
     await _finish(pub, sub)

@@ -461,6 +461,15 @@
    "int"
   ],
   ".relay.versions": [],
+  ".streams": [
+   "object"
+  ],
+  ".streams.rx_backlog": [
+   "int"
+  ],
+  ".streams.unreleased_streams": [
+   "int"
+  ],
   ".transport": [
    "array"
   ],

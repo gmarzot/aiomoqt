@@ -370,31 +370,44 @@ def _loopback_adaptive_relay_quic(log_dir: Path, draft: int) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # Interop-tier runners (per relay × transport × draft)
 # ---------------------------------------------------------------------------
-# The control-plane cases relay-ctrl-msg gates on. The client's standard run
-# also carries data-plane cases; relay-data reports those.
-CTRL_CASES = frozenset({
+# The control-plane cases relay-ctrl-msg gates on, each in its own client run
+# so slow data-plane cases on a relay cannot exhaust the time budget.
+CTRL_CASES = (
     "setup-only", "announce-only", "publish-namespace-done",
     "subscribe-error", "announce-subscribe", "subscribe-before-announce",
-})
+)
+CTRL_CASE_TIMEOUT = 30
 
 
 def _relay_ctrl_msg(url: str, draft: int, insecure: bool,
                     compat: str, log: Path) -> tuple[str, str]:
-    cmd = [sys.executable, "-m", "aiomoqt.tools.moq_interop_client",
-           "-r", url, "--draft", str(draft)]
-    if insecure:
-        cmd.append("--tls-disable-verify")
-    if compat:
-        cmd += ["--compat", compat]
-    # Exit 1 also means a data-plane case failed, which relay-data gates.
-    rc, _ = _run(cmd, log, 90)
-    if rc is None:
-        return "FAIL", "timeout"
-    text = log.read_text()
-    passed = set(re.findall(r"^ok \d+ - (\S+)", text, re.MULTILINE))
-    ok_count = len(passed & CTRL_CASES)
+    """PASS iff every CTRL_CASES run passes or skips. A failed setup-only or a
+    timeout stops the run."""
+    part = log.with_suffix(".case")
+    sections, failed, skipped = [], [], []
+    stopped = False
+    for case in CTRL_CASES:
+        status, detail = _relay_tap_case(url, draft, case, insecure, compat,
+                                         part, CTRL_CASE_TIMEOUT)
+        out = part.read_text() if part.exists() else ""
+        sections.append(f"# ---- {case}: {status} {detail}\n{out}")
+        if status == "SKIP":
+            skipped.append(case)
+        elif status != "PASS":
+            failed.append(f"{case} (timeout)" if detail == "timeout" else case)
+            stopped = detail == "timeout" or case == "setup-only"
+            if stopped:
+                break
+    part.unlink(missing_ok=True)
+    log.write_text("\n".join(sections))
     n = len(CTRL_CASES)
-    return ("PASS" if ok_count == n else "FAIL"), f"{ok_count}/{n}"
+    detail = f"{len(sections) - len(failed)}/{n}"
+    if failed:
+        rest = f"; {n - len(sections)} not run" if stopped and len(sections) < n else ""
+        detail += f" (failed: {', '.join(failed)}{rest})"
+    if skipped:
+        detail += f" (skipped: {', '.join(skipped)})"
+    return ("FAIL" if failed else "PASS"), detail
 
 
 def _relay_pub_sub(url: str, draft: int, pub_mode: str, insecure: bool,
@@ -439,14 +452,15 @@ def _pub_sub_verdict(text: str, rc: int = 0) -> tuple[str, str]:
 
 
 def _relay_tap_case(url: str, draft: int, case: str, insecure: bool,
-                    compat: str, log: Path) -> tuple[str, str]:
+                    compat: str, log: Path,
+                    timeout: int = 90) -> tuple[str, str]:
     cmd = [sys.executable, "-m", "aiomoqt.tools.moq_interop_client",
            "-r", url, "--draft", str(draft), "-t", case]
     if insecure:
         cmd.append("--tls-disable-verify")
     if compat:
         cmd += ["--compat", compat]
-    rc, _ = _run(cmd, log, 90)
+    rc, _ = _run(cmd, log, timeout)
     if rc is None:
         return "FAIL", "timeout"
     return _tap_case_verdict(log.read_text(), case, rc)

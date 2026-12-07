@@ -1523,7 +1523,11 @@ class MsftsFeeds:
             self._gap = False
             top = out._top_group
             if top is not None and gid > top and oid > 0 and out.repair_s:
-                out._repair(gid, 0, gid, end_object=oid)
+                # Skipped groups too: a _LocRepair does not look for them
+                # while this FETCH pends; an mpeg2ts track FETCHes its own.
+                first = (gid if isinstance(out, MsftsTrackSubscriber)
+                         else top + 1)
+                out._repair(first, 0, gid, end_object=oid)
         if gid > self._top:
             self._prune(gid - _KEEP_GROUPS)
             self._top = gid
@@ -1535,14 +1539,17 @@ class MsftsFeeds:
         """Holes against `f`'s object `oid` of subgroup `k`. A hole in
         `k` becomes `f`'s from the next Object due, FETCHing those before
         `oid` (True: take it); an object before that is a copy (False).
-        Holes in earlier groups are FETCHed to their group's end (None:
-        not settled here)."""
+        Holes in earlier groups, and in earlier subgroups of a sliced
+        track's group once `oid` opens a later one, are FETCHed to their
+        end (None: not settled here)."""
         holes, out = self._holes, self.track
         if out is None:
             return None
         due = holes.get(k)
         if due is None:
-            for h in [h for h in holes if h[0] < k[0]]:
+            later = oid == k[1] and getattr(out, 'sliced', False)
+            for h in [h for h in holes if h[0] < k[0]
+                      or (later and h[0] == k[0] and h[1] < k[1])]:
                 del holes[h]
                 out._stream_ended(h[0], h[1], clean=False)
             return None
