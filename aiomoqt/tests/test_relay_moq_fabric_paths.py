@@ -24,7 +24,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import ObjectStatus
-from aiomoqt.moq_fabric import FabricHop, FabricNode, edge, track_hashes
+from aiomoqt.moq_fabric import FabricHop, FabricNode, track_hashes
 from aiomoqt.moq_fabric.inner import SubgroupReader
 from aiomoqt.moq_fabric.wire import parse_data_header
 from aiomoqt.tools import moq_interop_relay as relay
@@ -618,6 +618,11 @@ def _exactly_once(got):
     assert not missing, f"missing {missing[:10]} of {len(got)}"
 
 
+def _none_missing(got):
+    """Every object at least once; a fabric pull does not merge copies."""
+    _exactly_once(sorted(set(got)))
+
+
 def _hook_group_starts(monkeypatch, at):
     """Call at(track_name, group) right after the relay's fan-out hands
     object 0 of a group to a fabric hop's lane, before the lane writes
@@ -634,7 +639,7 @@ def _hook_group_starts(monkeypatch, at):
 
 
 @contextlib.asynccontextmanager
-async def _triangle(use_quic, mid_names, subgroups=1):
+async def _triangle(use_quic, mid_names, subgroups=1, rate=RATE):
     """The relay under test (ingest, a local publisher of NAMES), mid
     (transit) and far, all peered; relay -- far at metric 500, so far's
     route goes through mid. far pulls NAMES, mid `mid_names`. Yields
@@ -658,7 +663,7 @@ async def _triangle(use_quic, mid_names, subgroups=1):
             for name in NAMES:
                 t = PublishedTrack(pub, namespace=NS, trackname=name,
                                    object_size=200, group_size=GROUP,
-                                   num_subgroups=subgroups, rate=RATE)
+                                   num_subgroups=subgroups, rate=rate)
                 await t.publish(announce_namespace=False,
                                 publish_track=True)
             await until_published(NS, NAMES)
@@ -692,7 +697,7 @@ async def test_a_path_change_at_a_group_start_loses_no_object(
     """The route moves onto the direct link just as the fan-out hands a
     group's object 0 to the old hop: mid keeps the track for its own
     viewer (its set shrinks) or not (it is withdrawn). far gets every
-    object once."""
+    object."""
     switch = {}
 
     def at(name, gid):
@@ -712,7 +717,7 @@ async def test_a_path_change_at_a_group_start_loses_no_object(
         await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
                                  for n, s in sinks.items()))
         for s in sinks.values():
-            _exactly_once(s.got)
+            _none_missing(s.got)
 
 
 @pytest.mark.asyncio
@@ -721,7 +726,7 @@ async def test_repeated_path_changes_near_group_starts(monkeypatch,
                                                        use_quic):
     """The route flips between the direct link and mid every third video
     group, at object 0's hand-off or just after it; mid keeps video for
-    its own viewer, not audio. far gets every object of both once."""
+    its own viewer, not audio. far gets every object of both."""
     flips = []
     state = {"direct": False, "next": None}
 
@@ -747,7 +752,7 @@ async def test_repeated_path_changes_near_group_starts(monkeypatch,
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
         for s in sinks.values():
-            _exactly_once(s.got)
+            _none_missing(s.got)
 
 
 @pytest.mark.asyncio
@@ -755,50 +760,87 @@ async def test_repeated_path_changes_near_group_starts(monkeypatch,
 @pytest.mark.parametrize("mid_names", [("video",), ()],
                          ids=["shrink", "withdraw"])
 @_TRANSPORTS
-async def test_a_path_change_inside_a_group_sends_nothing_twice(
-        monkeypatch, use_quic, mid_names, subgroups):
-    """Once far has objects of a group's streams, they finish on the old
-    path and only later groups take the new one."""
-    monkeypatch.setattr(edge, "PASS_RTTS", 0)
-    monkeypatch.setattr(edge, "PASS_MIN_S", 0.002)
-    async with _triangle(use_quic, mid_names, subgroups) as (
+async def test_a_path_change_inside_a_group_repeats_nothing_old(
+        use_quic, mid_names, subgroups):
+    """far gets every object, and nothing twice that arrived at the relay
+    well before the change."""
+    async with _triangle(use_quic, mid_names, subgroups, 50) as (
             fabric, far, sinks, flip):
-        got = sinks["video"].got
-        for direct in (True, False) * 3:
+        got, old = sinks["video"].got, set()
+        cache = fabric.egress[(NS_T, b"video")].track._cache
+        for direct in (True, False) * 2:
             n = len(got)
             await _until(lambda: len(got) > n + GROUP
-                         and 3 <= got[-1][1] <= 5)
-            flip(direct)
+                         and 6 <= got[-1][1] <= 8)
             g = got[-1][0]
+            before = time.monotonic() - 2 * relay.LANE_MARK_S
+            old |= {(c[0], c[2]) for c in cache.group(g) if c[8] < before}
+            flip(direct)
             await _until(lambda: max(got)[0] >= g + 3)
+        assert old
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
-        _exactly_once(got)
+        _none_missing(got)
+        assert not {k for k in old if got.count(k) > 1}
 
 
 # -- the group in flight on both sessions --------------------------------
 
-class _Hop:
-    """A hop that opened `opened`; an SNS change can pass `passable`."""
-
-    def __init__(self, opened, passable=()):
-        self.opened = dict.fromkeys(opened)
-        self.top_group = max(opened)[0]
-        self.passable = lambda: set(passable)
-
-
-@pytest.mark.parametrize("hops,start,left_out", [
-    ([_Hop([(6, 0), (7, 0)])], 7, {(7, 0)}),
-    ([_Hop([(6, 0), (7, 0)], [(7, 0)])], 7, set()),
-    ([_Hop([(7, 0), (7, 1)], [(7, 1)])], 7, {(7, 0)}),
-    ([_Hop([(6, 0), (7, 0)], [(6, 0), (7, 0)])], 6, set()),
-    ([_Hop([(6, 0), (6, 1), (7, 0)], [(6, 1)])], 6, {(6, 0), (7, 0)}),
-    ([_Hop([(6, 0), (7, 0)]), _Hop([(6, 0)])], 6, {(6, 0)}),
-], ids=["settled", "new", "new-subgroup", "two-new-groups", "late-subgroup",
+@pytest.mark.parametrize("olds,since,elsewhere", [
+    # (unsent since, can pass for, open streams, elsewhere already, keeps)
+    ([(50.0, 0.01, {(7, 0)}, (), True)], 49.99, set()),
+    ([(50.0, 0.01, {(7, 0)}, (), False)], 49.99, {(7, 0)}),
+    ([(50.0, 0.01, {(7, 1)}, {(7, 0)}, False)], 49.99, {(7, 0), (7, 1)}),
+    ([(50.0, 0.01, (), {(7, 0)}, True)], 49.99, {(7, 0)}),
+    ([(48.5, 0.2, (), (), True), (50.0, 0.01, (), (), True)], 48.3, set()),
+    ([(50.0, 0.01, {(7, 0)}, (), False), (50.0, 0.01, (), (), True)],
+     49.99, set()),
+], ids=["keeps", "withdrawn", "moved-again-withdrawn", "moved-again", "behind",
         "two-old-hops"])
-def test_where_a_new_hop_takes_over(hops, start, left_out):
-    e = SimpleNamespace(hops=dict(enumerate(hops)))
-    assert relay._Fabric._handover(None, e, list(e.hops)) == (start, left_out)
+def test_where_a_new_hop_takes_over(olds, since, elsewhere):
+    hops = {i: SimpleNamespace(i=i, pass_s=lambda o=o: o[1])
+            for i, o in enumerate(olds)}
+    e = SimpleNamespace(
+        hops=hops, ftrack=SimpleNamespace(origin=SimpleNamespace(
+            sns={i: None for i, o in enumerate(olds) if o[4]})),
+        track=SimpleNamespace(
+            unsent_since=lambda hop: olds[hop.i][0],
+            open_on=lambda hop: set(olds[hop.i][2]),
+            find=lambda hop, _: SimpleNamespace(elsewhere=olds[hop.i][3])))
+    got = relay._Fabric._handover(None, e, list(hops))
+    assert got == (pytest.approx(since), elsewhere)
+
+
+@pytest.mark.parametrize("lane,written,replaying,since", [
+    (None, None, False, 100.0),
+    (dict(), 99.0, False, 100.0),
+    (dict(idle=False), 99.0, False, 99.0),
+    (dict(idle=False), None, False, 90.0),
+    (dict(idle=False), 91.0, False, 90.0),
+    (dict(tx_bytes=9, oldest=97.0), 99.0, False, 96.95),
+    (dict(idle=False, tx_bytes=9, oldest=None), 99.0, False, 99.0),
+    (dict(replay_bytes=9), 99.0, False, 90.0),
+    (None, None, True, 90.0),
+], ids=["nothing-sent", "idle", "queued", "first-queued", "end-of-replay",
+        "in-transport", "marker-in-transport", "replay-queued", "replay-due"])
+def test_what_has_left_for_a_hop(monkeypatch, lane, written, replaying,
+                                 since):
+    """The hop joined at 95, for what arrived from 90 on; it is 100 now and
+    the last object written arrived at `written`."""
+    if lane is not None:
+        lane = {"idle": True, "tx_bytes": 0, "replay_bytes": 0, "floor": None,
+                "oldest": None, **lane}
+        lane = SimpleNamespace(_probe=lambda floor: None,
+                               _oldest_born=lambda o=lane["oldest"]: o, **lane)
+    d = SimpleNamespace(lane=lane, since=90.0, hop_at=95.0,
+                        replaying=replaying)
+    hop = object()
+    track = SimpleNamespace(find=lambda hop, _: d, _mark_s=0.05,
+                            _tx_born={id(hop): written})
+    monkeypatch.setattr(relay, "time",
+                        SimpleNamespace(monotonic=lambda: 100.0))
+    got = relay._RelayedTrack.unsent_since(track, hop)
+    assert got == pytest.approx(since)
 
 
 class _Mid(FabricNode):
@@ -942,25 +984,29 @@ async def test_the_group_in_flight_reaches_far_viewers_once(tmp_path, case,
         (hop,) = [h for h in e.hops.values()
                   if fabric.node.sessions[h.session_id].remote.contact
                   == "far"]
-        assert e.track.find(hop, None).window[0] == (mid.group, 0)
+        born = next(c[8] for c in e.track._cache.group(mid.group)
+                    if c[2] == 0)
+        assert e.track.find(hop, None).since <= born
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("subgroups", [1, GROUP], ids=["one", "per-object"])
 @_TRANSPORTS
-async def test_a_stream_per_object_survives_path_changes(tmp_path, use_quic):
-    """Each object on its own stream, the route moving as a group's streams
-    open: far's viewers get every object once."""
+async def test_far_viewers_get_each_object_once_across_path_changes(
+        tmp_path, use_quic, subgroups):
+    """One stream per group, or one per object, the route moving early and
+    late in a group."""
     pm = free_udp_port()
     mid = FabricNode(label="mid", bind="127.0.0.1", port=pm, cert=CERT,
                      key=KEY, transit=True)
-    async with _far_viewer(tmp_path, use_quic, mid, pm, RATE, GROUP) as (
+    async with _far_viewer(tmp_path, use_quic, mid, pm, RATE, subgroups) as (
             fabric, viewer, mids, flip):
         got = viewer.got["video"]
         for i in range(10):
             g, mid_got = max(got)[0], mids["video"].got
             await _until(lambda: max(got)[0] > g + 2)
             n = len(mid_got)
-            while len(mid_got) < n + 1 + i % 5:
+            while len(mid_got) < n + 1 + 2 * (i % 5):
                 await asyncio.sleep(0)
             flip(i % 2 == 0)
         g = max(got)[0]

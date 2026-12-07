@@ -5,7 +5,6 @@ callbacks, FabricSource pulls, and two tracks on one node. Sans-I/O
 against an in-memory peer, then over localhost raw QUIC on one shared
 client engine."""
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 from aiopquic.asyncio.client import QuicClientEngine
@@ -268,7 +267,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     assert wire.quic.data[tsid].hex() == want
     assert wire.quic.data[hsid].hex() == want
     assert {tsid, hsid} <= wire.quic.fins
-    assert hop.streams == 1 and hop.top_group == 5
+    assert hop.streams == 1
 
     assert track.datagram(7, 0, b"hi") == 1
     dgram = ObjectDatagram(track_alias=H, group_id=7, object_id=0,
@@ -289,9 +288,7 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     assert hop.track_alias == inner_alias(H, prof)
     await track.write(5, 0, 0, b"hello")
     await track.end_subgroup(5, 0, end_of_group=1)
-    assert hop.top_group is None
     hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
-    assert hop.top_group == 6
     tsid = min(wire.quic.data)
     for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
         data = bytes(wire.quic.data[sid])[19:]
@@ -306,44 +303,14 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
 
 
 @pytest.mark.asyncio
-async def test_the_streams_an_sns_change_can_pass(monkeypatch):
-    """Those written within two round trips, at least 10 ms; a withdrawal
-    waits for the open ones."""
-    node, wire, far, (track,), hops, _ = _subscribed_edge((NS, b"video"))
-    hop = hops[(H, 1)]
-    now = [100.0]
-    monkeypatch.setattr(edge, "time",
-                        SimpleNamespace(monotonic=lambda: now[0]))
+async def test_how_long_an_sns_change_can_pass_data(monkeypatch):
+    """Two round trips, and at least 10 ms."""
+    node, _, _, _, hops, _ = _subscribed_edge((NS, b"video"))
     monkeypatch.setattr(node, "sample_srtt", lambda session: None)
-    session = node.sessions[1]
-
-    async def start(gid, sgid):
-        h = _relay_header(H, gid, sgid, prof=hop._profile)
-        return await hop.open_uni_stream(h.serialize().data
-                                         + h.next_object_bytes(
-                                             payload=b"x", extensions=None,
-                                             object_id=sgid))
-    await start(5, 0)
-    now[0] += 0.008
-    await start(5, 1)
-    assert hop.passable() == {(5, 0), (5, 1)}
-    now[0] += 0.004
-    assert hop.passable() == {(5, 1)}
-    session.srtt_us = 20_000
-    assert hop.passable() == {(5, 0), (5, 1)}
-    now[0] += 0.04
-    assert hop.passable() == set()
-
-    done = await _relay_group(hop, H, 6, [b"x"])
-    await start(7, 0)
-    assert (H, 1) in hops and hop.opened.keys() == {(6, 0), (7, 0)}
-    assert (1, done) not in track._hop_streams
-    assert hop.passable() == {(6, 0), (7, 0)}
-    monkeypatch.setattr(FabricHop, "sns_id", None)
-    assert hop.passable() == {(6, 0)}
-
-    hop.take_over(8, {(8, 0)})
-    assert hop.top_group == 8 and hop.passable() == set()
+    hop, session = hops[(H, 1)], node.sessions[1]
+    for srtt_us, want in ((None, 0.01), (300, 0.01), (40_000, 0.08)):
+        session.srtt_us = srtt_us
+        assert hop.pass_s() == pytest.approx(want)
 
 
 @pytest.mark.asyncio

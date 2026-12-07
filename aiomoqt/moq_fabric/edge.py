@@ -10,10 +10,8 @@ announce names, reach the handlers registered under its fullname hash as
 aiomoqt message objects (relay_object()).
 """
 import asyncio
-import math
-import time
 from collections import Counter
-from typing import Any, Callable, Dict, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from aiomoqt.context import stream_reset_code
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader
@@ -27,9 +25,7 @@ from aiomoqt.moq_fabric.report import track_text
 from aiomoqt.moq_fabric.session import Inbound, log
 from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
                                   WireError)
-from aiomoqt.types import (SUBGROUP_ID_EXPLICIT, MOQTStreamStopped,
-                           StreamResetCode)
-from aiomoqt.utils.buffer import Buffer, BufferReadError
+from aiomoqt.types import MOQTStreamStopped, StreamResetCode
 
 class HopRetiring(MOQTStreamStopped):
     """FabricHop.open_uni_stream on a hop whose SNS moved to another
@@ -46,8 +42,8 @@ RETRY_POLL_S = 0.01
 # reset while other sessions are up) waits to continue on another session
 # before it ends as reset.
 CLOSED_HOLD_S = 1.0
-# How long after a stream opens an SNS message can still pass it on the
-# way to the peer: this many round trips, and at least PASS_MIN_S.
+# How long after data leaves an SNS message can still pass it on the way to
+# the peer: this many round trips, and at least PASS_MIN_S.
 PASS_RTTS = 2
 PASS_MIN_S = 0.01
 
@@ -94,12 +90,6 @@ class FabricHop:
         self.streams = 0
         self.datagrams = 0
         self.datagrams_dropped = 0
-        # Highest group a stream opened here carries.
-        self.top_group: Optional[int] = None
-        # (group, subgroup) -> (stream id, when it was written), for that
-        # group and the one opened before it.
-        self.opened: Dict[Tuple[int, int],
-                          Tuple[Optional[int], float]] = {}
         if self._proto is not None:
             peer = getattr(self._proto._quic, "peer_address", None)
             addr = peer() if peer is not None else None
@@ -132,23 +122,11 @@ class FabricHop:
     def retiring(self) -> bool:
         return self.track.retiring(self.session_id)
 
-    def passable(self) -> Set[Tuple[int, int]]:
-        """The subgroups in `opened` that the peer may get only after an
-        SNS message sent now. A withdrawal waits for the open streams."""
+    def pass_s(self) -> float:
+        """Seconds in which an SNS message can pass data sent before it."""
         session = self.node.sessions[self.session_id]
         self.node.sample_srtt(session)
-        since = time.monotonic() - max(
-            PASS_RTTS * (session.srtt_us or 0) / 1e6, PASS_MIN_S)
-        waits = self.sns_id is None
-        return {k for k, (sid, at) in self.opened.items() if at > since
-                and not (waits and (self.session_id, sid)
-                         in self.track._hop_streams)}
-
-    def take_over(self, group: int, elsewhere: Set[Tuple[int, int]]) -> None:
-        """Start at `group`; the subgroups `elsewhere` went on the hops
-        this one takes nodes from."""
-        self.top_group = group
-        self.opened = {k: (None, 0.0) for k in elsewhere}
+        return max(PASS_RTTS * (session.srtt_us or 0) / 1e6, PASS_MIN_S)
 
     def close(self) -> None:
         if not self._moqt_session_closed.done():
@@ -199,9 +177,6 @@ class FabricHop:
                           origin.priority, origin.ttl_ms).encode()
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
-        key = self._subgroup_of(initial)
-        if key is not None:
-            self._note_open(key, sid)
         assert self._proto is not None
         self._proto.tx_streams += 1
         if not end_stream:
@@ -214,31 +189,7 @@ class FabricHop:
         except BaseException:
             self.stream_reset(sid, StreamResetCode.CANCELLED)
             raise
-        if key in self.opened:
-            self.opened[key] = (sid, time.monotonic())
         return sid
-
-    def _note_open(self, key: Tuple[int, int], sid: int) -> None:
-        last = self.top_group
-        if last is None or key[0] > last:
-            self.top_group = key[0]
-            if last is not None:
-                self.opened = {k: v for k, v in self.opened.items()
-                               if k[0] >= last}
-        self.opened[key] = (sid, math.inf)
-
-    def _subgroup_of(self, initial) -> Optional[Tuple[int, int]]:
-        """(group, subgroup) of a subgroup header: its third and fourth
-        varints, subgroup 0 when the header has no such field."""
-        buf = Buffer(data=bytes(initial[:40]), vi64=self._profile.vi64)
-        try:
-            kind = buf.pull_vint()
-            buf.pull_vint()
-            gid = buf.pull_vint()
-            explicit = (kind >> 1) & 0x03 == SUBGROUP_ID_EXPLICIT
-            return gid, buf.pull_vint() if explicit else 0
-        except BufferReadError:
-            return None
 
     def stream_write(self, stream_id: int, data: bytes,
                      end_stream: bool = False) -> None:

@@ -775,9 +775,8 @@ async def test_a_relay_track_moves_between_next_hops_without_loss():
             assert e.ftrack.drain_cut == 0
             # The new hop left out the stream in flight.
             (hop,) = e.hops.values()
-            first, _ = e.track.find(hop, None).window[0]
-            assert first >= gid
-            assert (id(hop), first, 0) in e.track._stopped
+            ((g, sg),) = e.track.find(hop, None).elsewhere
+            assert g >= gid and sg == 0
             _complete(sink.got, per=40)
 
 

@@ -836,7 +836,8 @@ class _Downstream:
                  "joined_at", "replaying", "location_filter", "group_order",
                  "fills", "range_params", "filters", "lane", "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
-                 "bytes_sent", "largest_sent", "priority", "reply_start")
+                 "bytes_sent", "largest_sent", "priority", "reply_start",
+                 "since", "hop_at", "elsewhere")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -858,6 +859,11 @@ class _Downstream:
         # Waiting for the cache replay queued for it; live objects skip it
         # until then and reach it through the replay.
         self.replaying = False
+        # A fabric hop joined at `hop_at`; it gets what arrived from `since`
+        # on, except the (group, subgroup)s `elsewhere`, which another hop
+        # finishes.
+        self.since = self.hop_at = None
+        self.elsewhere = frozenset()
         # d20+ Location Filter and group order, for fill ranges (§3.4).
         self.location_filter = None
         self.group_order = None
@@ -1244,6 +1250,17 @@ class _ObjectCache:
     def group(self, gid) -> list:
         i = self._row(gid)
         return [] if i < 0 else self._scan(i)
+
+    def since(self, born) -> list:
+        """Objects that arrived from `born` on, newest group first, back
+        to the first group without one."""
+        out = []
+        for i in reversed(range(self._h, len(self._gid))):
+            recs = [r for r in self._scan(i) if r[8] >= born]
+            if not recs:
+                break
+            out += recs
+        return out
 
     def group_oids(self, gid) -> list:
         """(object, status) of a group's objects, in arrival order;
@@ -3473,9 +3490,45 @@ class _RelayedTrack:
         self._ensure_drain()
         return d
 
-    def leave_out(self, session, subgroups) -> None:
-        """Send `session` nothing of these (group, subgroup)s."""
-        self._stopped.update((id(session), *k) for k in subgroups)
+    def add_hop(self, hop, since=None, elsewhere=frozenset()):
+        """add_downstream() for a fabric hop: live, or from what arrived at
+        `since` on, less the (group, subgroup)s `elsewhere`."""
+        replay = since is not None and self.largest is not None
+        d = self.add_downstream(hop, hop.track_alias, None, replay=replay)
+        d.hop_at = time.monotonic()
+        d.since = since if replay else d.hop_at
+        d.elsewhere = elsewhere
+        self._stopped.update((id(hop), *k) for k in elsewhere)
+        return d
+
+    def unsent_since(self, hop) -> float:
+        """Every object that arrived before this has left for `hop`."""
+        now = time.monotonic()
+        d = self.find(hop, None)
+        if d is None:
+            return now
+        lane = d.lane
+        if d.replaying or (lane is not None and lane.replay_bytes):
+            return d.since
+        if lane is None:
+            return now
+        since = now
+        if not lane.idle:
+            # Its last write, once that is a live object.
+            since = self._tx_born.get(id(hop))
+            if since is None or not d.hop_at <= since <= now:
+                since = d.since
+        lane._probe(lane.floor)
+        if lane.tx_bytes:
+            born = lane._oldest_born()
+            if born is not None:
+                since = min(since, born - self._mark_s)
+        return since
+
+    def open_on(self, hop) -> set:
+        """(group, subgroup) of the streams open on `hop`."""
+        sk = id(hop)
+        return {k[1:] for k in self._streams if k[0] == sk}
 
     def find(self, session, request_id):
         return next((d for d in self.downstream if d.session is session
@@ -4250,8 +4303,9 @@ class _RelayedTrack:
             return
         self._expire_cache()
         d.lost = {g for g, o in self._lost.items() if (g, o) >= d.start}
-        objs = sorted((c for c in self._cache.between(d.start[0],
-                                                      d.window[1])
+        objs = sorted((c for c in (
+                           self._cache.between(d.start[0], d.window[1])
+                           if d.since is None else self._cache.since(d.since))
                        if d.passes(c[0], c[2])
                        and (d.filters is None
                             or d.admits(c[1], c[2], c[5], c[4]))),
@@ -9292,9 +9346,8 @@ class _Fabric:
                 continue
             olds = [old for old, was in seen.items()
                     if old != sid and old in e.hops and old in live
-                    and was & nodes
-                    and e.hops[old].top_group is not None]
-            if olds:
+                    and was & nodes]
+            if olds and e.track is not None and not e.track._datagrams:
                 starts[sid] = self._handover(e, olds)
         for sid in [sid for sid in e.hops if sid not in held
                     and not e.ftrack.retiring(sid)]:
@@ -9307,35 +9360,31 @@ class _Fabric:
                 continue
             e.hops[sid] = hop
             if e.track is not None:
-                self._add_hop(e, hop, starts.get(sid))
+                self._add_hop(e, hop, starts.get(sid, ()))
 
     def _handover(self, e, olds):
-        """For a hop taking nodes from the sessions `olds`: the group it
-        starts at, and the subgroups from there to leave out. A stream
-        stays on the session it opened on and later ones go on the new
-        hop; one the SNS change can pass on the way goes on both."""
-        hops = [e.hops[sid] for sid in olds]
-        passable = [hop.passable() for hop in hops]
-        start = min([hop.top_group for hop in hops]
-                    + [gid for keys in passable for gid, _ in keys])
-        carried = set.intersection(*(hop.opened.keys() - keys for hop, keys
-                                     in zip(hops, passable)))
-        return start, {k for k in carried if k[0] >= start}
+        """add_hop()'s (since, elsewhere) for a hop taking nodes from the
+        sessions `olds`: it gets every object the SNS change may pass on
+        the way to the old next hop, and all that follow. A withdrawal
+        waits for the streams open on its session, which finish there."""
+        track = e.track
+        since, elsewhere = math.inf, []
+        for sid in olds:
+            hop = e.hops[sid]
+            since = min(since, track.unsent_since(hop) - hop.pass_s())
+            d = track.find(hop, None)
+            stay = set(d.elsewhere) if d is not None else set()
+            if sid not in e.ftrack.origin.sns:
+                stay |= track.open_on(hop)
+            elsewhere.append(stay)
+        return since, frozenset(set.intersection(*elsewhere))
 
-    def _add_hop(self, e, hop, start=None) -> None:
-        """Join the fan-out live, or where _handover() says with the cached
-        objects from there replayed."""
+    def _add_hop(self, e, hop, start=()) -> None:
+        """Join the fan-out live, or where _handover() says."""
         track = e.track
         if track.find(hop, None) is not None or track.finished:
             return
-        if start is not None and track.largest is not None:
-            group, carried = start
-            hop.take_over(group, carried)
-            track.leave_out(hop, carried)
-            d = track.add_downstream(hop, hop.track_alias, None,
-                                     window=((group, 0), None), replay=True)
-        else:
-            d = track.add_downstream(hop, hop.track_alias, None)
+        d = track.add_hop(hop, *start)
         d.timeout = e.timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
