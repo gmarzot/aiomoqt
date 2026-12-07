@@ -1,5 +1,5 @@
 """cancel_fetch() stops a FETCH in flight (FETCH_CANCEL at d16, request
-stream reset from d18), and an MSFTS repair past its deadline is
+stream reset from d18), its data stream open or not, and an MSFTS repair past its deadline is
 cancelled while live keeps flowing, its FETCH one subscriber priority
 below the subscription."""
 import asyncio
@@ -9,6 +9,8 @@ import time
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import _LocRepair
+from aiomoqt.media.loc import LocTrackSubscriber
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
 from aiomoqt.messages.data import FetchHeader, FetchObject
 from aiomoqt.server import MOQTServer
@@ -161,6 +163,85 @@ async def test_cancel_fetch_releases_held_receive_bytes(draft, use_quic):
         assert await session.await_fetch_done(done.request_id, timeout=5.0)
         assert got == [big]
         assert session._rx_held_bytes == base
+
+
+def _late_publisher(opens_after, told, written):
+    """on_session for a publisher that opens each FETCH's data stream
+    `opens_after` s after its FETCH_OK, unless told of a cancel; by track
+    name, the cancels it is told of and the objects it writes."""
+    def objects(name):
+        for o in range(_RANGE):
+            written[name] = written.get(name, 0) + 1
+            yield FetchObject(group_id=0, subgroup_id=0, object_id=o,
+                              publisher_priority=128,
+                              payload=b"\x47" + bytes(TS_PACKET - 1))
+
+    def setup(server):
+        async def on_fetch(session, msg):
+            name = msg.track_name.decode()
+            session.register_request_cancel_handler(
+                msg.request_id, lambda _r: told.append(name))
+            session.fetch_ok(request_id=msg.request_id, largest_group_id=0,
+                             largest_object_id=_RANGE - 1)
+            await asyncio.sleep(opens_after)
+            if name not in told:
+                await session.serve_fetch(msg.request_id, objects(name))
+        server.register_handler(MOQTMessageType.FETCH, on_fetch)
+    return setup
+
+
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", _DRAFTS)
+async def test_a_fetch_is_cancelled_before_its_stream_opens(draft, use_quic):
+    """Two FETCHes time out with no data stream open. Cancelled, one is
+    never sent; the other is awaited again and arrives whole."""
+    told, written = [], {}
+    got = {"a": 0, "b": 0}
+    async with _loopback(_port(18660, draft, use_quic), draft, use_quic,
+                         _late_publisher(0.5, told, written)) as session:
+        rid = {n: session.fetch(
+            "ns", n, start_group=0, start_object=0, end_group=0,
+            end_object=_RANGE, on_object=lambda *_, n=n: got.__setitem__(
+                n, got[n] + 1)).request_id for n in got}
+        for n in got:
+            assert not await session.await_fetch_done(rid[n], timeout=0.1)
+            assert not await session.await_fetch_done(rid[n], timeout=0.01)
+        assert session.cancel_fetch(rid["a"])
+        assert not session.cancel_fetch(rid["a"]), "not idempotent"
+        assert rid["a"] not in session._fetch_object_handlers
+        assert not await session.await_fetch_done(rid["a"], timeout=0.1)
+        assert await session.await_fetch_done(rid["b"], timeout=10.0)
+        await asyncio.sleep(0.1)
+    assert told == ["a"] and written == {"b": _RANGE}
+    assert got == {"a": 0, "b": _RANGE}
+
+
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", _DRAFTS)
+@pytest.mark.parametrize("kind", ["msfts", "loc"])
+async def test_a_repair_expired_before_its_stream_opens_is_not_sent(
+        kind, draft, use_quic):
+    told, written = [], {}
+    base = 18680 + 10 * (kind == "loc")
+    async with _loopback(_port(base, draft, use_quic), draft, use_quic,
+                         _late_publisher(0.5, told, written)) as session:
+        due = asyncio.get_running_loop().time() + 0.15
+        subs = []
+        for n in ("a", "b"):
+            if kind == "msfts":
+                s = MsftsTrackSubscriber(session, "ns", n, repair_s=0.15)
+                s._send_repair((0, 0, 0, 0), range(0, 1), due, session, [])
+            else:
+                s = _LocRepair(LocTrackSubscriber(session, "ns", n), 0.15)
+                s._send((0, 0, 0, 0), due, session, [])
+            subs.append(s)
+        async with asyncio.timeout(5.0):
+            while any(s.repairs_expired < 1 for s in subs):
+                await asyncio.sleep(0.01)
+        assert not session._fetch_object_handlers
+        await asyncio.sleep(0.6)
+    assert sorted(told) == ["a", "b"] and not written
+    assert [s.repairs_expired for s in subs] == [1, 1]
 
 
 _GROUPS = 30
