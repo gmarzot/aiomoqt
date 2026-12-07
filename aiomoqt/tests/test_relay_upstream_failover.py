@@ -35,6 +35,11 @@ _REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 # Target: delivery resumes this soon after the serving origin dies.
 _SWITCH_TARGET_S = 2.0
+# A pause in delivery is the switch's if it starts this soon after the kill
+# (an origin told to stop drains for 1 s); a later one counts only if it is
+# too long for scheduling jitter.
+_SWITCH_WINDOW_S = 1.5
+_LONG_PAUSE_S = 1.0
 
 
 def _reset():
@@ -172,29 +177,35 @@ class _Rx:
 
 def _measure(arrivals, t_kill, t_end):
     """One track's (time, group, object) arrivals around the kill: when
-    delivery stalled and resumed (seconds after the kill), the Locations
-    skipped at the stall, those recovered later, and all missing."""
+    delivery stalled and resumed (seconds after the kill) in its longest
+    stall, the Locations skipped there, those recovered later, and all
+    missing."""
     got = {(g, o) for _t, g, o in arrivals}
     out = {"objects": len(arrivals)}
     if not arrivals:
         return out
-    # A stall: three object periods with nothing, from the kill on.
+
+    def stalls(t0, t1):
+        """Nothing for three object periods, too soon after the kill or
+        too long to be jitter."""
+        return t1 - t0 > 3 * _STEP and (t0 - t_kill <= _SWITCH_WINDOW_S
+                                        or t1 - t0 > _LONG_PAUSE_S)
+
     prev_t, prev_loc = t_kill, max(((g, o) for t, g, o in arrivals
                                     if t < t_kill), default=None)
     stall = None
     for t, g, o in arrivals:
         if t < t_kill:
             continue
-        if t - prev_t > 3 * _STEP:
+        if stalls(prev_t, t) and (stall is None
+                                  or t - prev_t > stall[2] - stall[0]):
             stall = (prev_t, prev_loc, t, (g, o))
-            break
         prev_t, prev_loc = t, max(prev_loc or (g, o), (g, o))
-    if stall is None:
-        if t_end - prev_t > 3 * _STEP:
-            out.update(stall_s=round(prev_t - t_kill, 3), switch_s=None,
-                       last=prev_loc)
-        else:
-            out.update(stall_s=None, switch_s=0.0, gap=0, recovered=0)
+    if stalls(prev_t, t_end):
+        out.update(stall_s=round(prev_t - t_kill, 3), switch_s=None,
+                   last=prev_loc)
+    elif stall is None:
+        out.update(stall_s=None, switch_s=0.0, gap=0, recovered=0)
     else:
         t0, last, t1, first = stall
         out.update(stall_s=round(t0 - t_kill, 3),
@@ -209,6 +220,38 @@ def _measure(arrivals, t_kill, t_end):
                                        hi[0] * _GROUP + hi[1] + 1)
                       if _loc(n) not in got)
     return out
+
+
+def _arrivals(*pauses, end=6.0):
+    """Objects _STEP apart from 1 s before a kill at 0 to `end`, none lost;
+    each (start, length) pause holds back those due in it."""
+    out = []
+    for n in range(int((end + 1) / _STEP)):
+        t = n * _STEP - 1
+        for start, length in pauses:
+            if start < t < start + length:
+                t = start + length
+        out.append((t, *_loc(n)))
+    return out
+
+
+@pytest.mark.parametrize("pauses,switch_s", [
+    ([], 0.0),
+    ([(2.75, 0.07)], 0.0),                  # jitter long after the switch
+    ([(4.0, 0.2), (5.9, 0.2)], 0.0),        # and at the end of the run
+    ([(0.1, 0.5)], 0.6),
+    ([(0.1, 0.07), (0.3, 3.0)], 3.3),       # jitter before a real stop
+    ([(1.0, 2.5)], 3.5),                    # at the end of the drain
+    ([(2.5, 1.5)], 4.0),                    # a real stop, later
+    ([(0.1, 9.0)], None),
+    ([(4.0, 9.0)], None),
+])
+def test_the_switch_is_the_longest_stall_it_can_explain(pauses, switch_s):
+    got = [a for a in _arrivals(*pauses) if a[0] <= 6.0]
+    m = _measure(got, 0.0, 6.0)
+    assert m["switch_s"] == (None if switch_s is None
+                             else pytest.approx(switch_s, abs=0.001)), m
+    assert m["lost"] == 0
 
 
 _LOGGERS = ("relay", "control", "protocol", "transport")
