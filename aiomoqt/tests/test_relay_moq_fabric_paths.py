@@ -24,7 +24,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import ObjectStatus
-from aiomoqt.moq_fabric import FabricHop, FabricNode, track_hashes
+from aiomoqt.moq_fabric import FabricHop, FabricNode, edge, track_hashes
 from aiomoqt.moq_fabric.inner import SubgroupReader
 from aiomoqt.moq_fabric.wire import parse_data_header
 from aiomoqt.tools import moq_interop_relay as relay
@@ -817,30 +817,37 @@ def test_where_a_new_hop_takes_over(olds, since, elsewhere):
     (dict(idle=False), 99.0, False, 99.0),
     (dict(idle=False), None, False, 90.0),
     (dict(idle=False), 91.0, False, 90.0),
-    (dict(tx_bytes=9, oldest=97.0), 99.0, False, 96.95),
-    (dict(idle=False, tx_bytes=9, oldest=None), 99.0, False, 99.0),
+    (dict(tx_bytes=1), 99.0, False, 99.5),
+    (dict(tx_bytes=250), 99.0, False, 98.0),
+    (dict(idle=False, tx_bytes=150), 99.0, False, 98.0),
+    (dict(tx_bytes=9999), 99.0, False, 97.0),
     (dict(replay_bytes=9), 99.0, False, 90.0),
     (None, None, True, 90.0),
 ], ids=["nothing-sent", "idle", "queued", "first-queued", "end-of-replay",
-        "in-transport", "marker-in-transport", "replay-queued", "replay-due"])
+        "last-in-transport", "more-in-transport", "both", "all-in-transport",
+        "replay-queued", "replay-due"])
 def test_what_has_left_for_a_hop(monkeypatch, lane, written, replaying,
                                  since):
     """The hop joined at 95, for what arrived from 90 on; it is 100 now and
-    the last object written arrived at `written`."""
+    the last object written arrived at `written`. Four objects of 100
+    bytes are cached."""
     if lane is not None:
-        lane = {"idle": True, "tx_bytes": 0, "replay_bytes": 0, "floor": None,
-                "oldest": None, **lane}
-        lane = SimpleNamespace(_probe=lambda floor: None,
-                               _oldest_born=lambda o=lane["oldest"]: o, **lane)
+        lane = SimpleNamespace(**{"idle": True, "tx_bytes": 0, "floor": None,
+                                  "replay_bytes": 0,
+                                  "_probe": lambda floor: None, **lane})
     d = SimpleNamespace(lane=lane, since=90.0, hop_at=95.0,
                         replaying=replaying)
+    cache = relay._ObjectCache()
+    for gid, oid, born in ((6, 8, 97.0), (6, 9, 98.0), (7, 0, 99.0),
+                           (7, 1, 99.5)):
+        cache.append(gid, 0, oid, bytes(100), None, 128, None, None, born,
+                     100)
     hop = object()
-    track = SimpleNamespace(find=lambda hop, _: d, _mark_s=0.05,
+    track = SimpleNamespace(find=lambda hop, _: d, _cache=cache,
                             _tx_born={id(hop): written})
     monkeypatch.setattr(relay, "time",
                         SimpleNamespace(monotonic=lambda: 100.0))
-    got = relay._RelayedTrack.unsent_since(track, hop)
-    assert got == pytest.approx(since)
+    assert relay._RelayedTrack.unsent_since(track, hop) == since
 
 
 class _Mid(FabricNode):
@@ -960,11 +967,12 @@ async def _far_viewer(tmp_path, use_quic, mid, pm, rate, subgroups=1):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["overtaken", "both", "reset", "stall"])
 @_TRANSPORTS
-async def test_the_group_in_flight_reaches_far_viewers_once(tmp_path, case,
-                                                            use_quic):
+async def test_the_group_in_flight_reaches_far_viewers_once(
+        monkeypatch, tmp_path, case, use_quic):
     """mid keeps both tracks for its own viewers, so the route change
     shrinks its sets. Whatever reaches far of the group in flight through
     mid, far's viewers get every object once, and so do mid's."""
+    monkeypatch.setattr(edge, "PASS_MIN_S", 0.1)
     pm = free_udp_port()
     mid = _Mid(label="mid", bind="127.0.0.1", port=pm, cert=CERT, key=KEY,
                transit=True)

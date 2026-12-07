@@ -1262,6 +1262,17 @@ class _ObjectCache:
             out += recs
         return out
 
+    def born_back(self, born, n) -> float:
+        """Arrival of the object that starts the last `n` payload bytes of
+        those that arrived up to `born`; `born` for none."""
+        for r in reversed(self):
+            if r[8] <= born and n > 0:
+                n -= len(r[3] or b"")
+                born = r[8]
+            if n <= 0:
+                break
+        return born
+
     def group_oids(self, gid) -> list:
         """(object, status) of a group's objects, in arrival order;
         status -1 for none."""
@@ -3519,11 +3530,7 @@ class _RelayedTrack:
             if since is None or not d.hop_at <= since <= now:
                 since = d.since
         lane._probe(lane.floor)
-        if lane.tx_bytes:
-            born = lane._oldest_born()
-            if born is not None:
-                since = min(since, born - self._mark_s)
-        return since
+        return self._cache.born_back(since, lane.tx_bytes)
 
     def open_on(self, hop) -> set:
         """(group, subgroup) of the streams open on `hop`."""
