@@ -3,6 +3,8 @@
 ## v0.15.0 (unreleased)
 
 - `sub_media`'s mpeg2ts status line adds the objects passed over, the groups cut short and the streams reset (`MediaOrder.skipped_objects`, `short_groups`; `MsftsTrackSubscriber.resets`), and every end-of-run status line prints before the session closes.
+- `pub_media --msfts` delivers from the first TS packet: it sets up its sessions before reading the input, PUBLISHes with Forward State 1, holds the open group until a peer forwards (up to `--delivery-timeout`, else 2 s), and leads the first object with the packets before the first random access point (`TsPackager(lead=True)`). `--msfts-track NAME` names the track and PUBLISHes it before the PSI arrives.
+- `sub_media` on an mpeg2ts track joins at the head of the open group: FILL_PARAMETERS on d20+, a joining FETCH on d16/d18 (`MsftsTrackSubscriber(fill=True)`, `filled`, `fill_late`, `fill_expired`); objects that arrive before its TS lane starts are no longer dropped.
 - The `abr` extra takes cymedia 0.1.4 or later: in realtime mode a rung keeps its first group, where most NVENC rungs lost it at every start.
 - `pub_media` LOC and CMAF audio defaults to 10 frames per group (was 1), so each subscriber opens a tenth of the subgroup streams; `--audio-frames-per-group 1` restores one frame per group. LOCMAF (~1 s) and `-D` audio (1) are unchanged.
 - Requires aiopquic 0.8.0rc3 or later.
