@@ -17,9 +17,9 @@ from aiomoqt.media import Catalog
 from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
     FAILOVER, FIRST_OBJECT_SPAN_S, LEAD_WAIT_S, MERGE, MIN_LOSS_SPAN_S,
-    MediaFeeds, MediaPublisher, MsftsFeeds,
+    MediaFeeds, MediaPublisher, MsftsFeeds, _LocRepair,
 )
-from aiomoqt.media.loc import LocTrackPublisher
+from aiomoqt.media.loc import LocTrackPublisher, LocTrackSubscriber
 from aiomoqt.media.msfts import (
     MODE_UNMODIFIED_PROGRAM, MsftsTrackSubscriber, TS_PACKET, TsPackager,
     catalog_track,
@@ -729,6 +729,123 @@ async def test_loc_tracks_through_relays_lost_in_turn(
         assert f"relay {u}: " in err, err
 
 
+@contextlib.asynccontextmanager
+async def _two_sessions(draft, use_quic, track_cls, ns, names):
+    """`names` published over two sessions of one client: the same
+    Objects on each; yields the server ends, the relays' stand-ins."""
+    from aiomoqt.server import MOQTServer
+    from aiomoqt.types import MOQTMessageType
+    port = free_udp_port()
+    server = MOQTServer(host='localhost', port=port, certificate=CERT,
+                        private_key=KEY, path='/', use_quic=use_quic,
+                        supported_drafts=draft)
+    rx = []
+
+    async def on_publish_namespace(session, msg):
+        rx.append(session)
+        session.publish_namespace_ok(msg)
+    server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE,
+                            on_publish_namespace)
+    handle = await server.serve()
+    tracks = None
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            for _ in range(2):
+                client = MOQTClient('localhost', port, path='/',
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=draft)
+                session = await stack.enter_async_context(client.connect())
+                await session.client_session_init()
+                if tracks is None:
+                    tracks = [track_cls(session, ns, n,
+                                        fetch_history_bytes=1 << 20)
+                              for n in names]
+                else:
+                    for t in tracks:
+                        t.add_session(session)
+                for t in tracks:
+                    t.attach(session)
+                await session.publish_namespace(namespace=ns,
+                                                wait_response=True)
+            yield rx
+    finally:
+        handle.close()
+
+
+@requires_certs
+@pytest.mark.parametrize('draft, use_quic, delivery_timeout', [
+    (18, True, 0), (22, False, 2000),
+], ids=['d18-quic-hold', 'd22-wt-deadline'])
+async def test_loc_failover_mid_group_repairs_skipped_groups(
+        monkeypatch, draft, use_quic, delivery_timeout):
+    """Two LOC tracks, each failed over partway into a group past a
+    whole skipped one: the repair FETCHes the open group's tail, the
+    skipped group and the landing group's head, and every Object from
+    the first on arrives once, in order."""
+    from aiomoqt.tests.test_receiver_deadline import (
+        _GROUPS, _PER_GROUP, _LiveLoc,
+    )
+    # Only the test fails a feed over.
+    monkeypatch.setattr(MsftsFeeds, '_silent', lambda self, f: False)
+    ns, names = 'ha-gap', ('v', 's')
+    got = {n: [] for n in names}
+    feeds, raw, landed = {}, {n: (0, 0) for n in names}, {}
+    async with _two_sessions(draft, use_quic, _LiveLoc, ns, names) as rx:
+        for n in names:
+            tf = feeds[n] = MsftsFeeds(FAILOVER, ['a', 'b'], repair_s=2.0,
+                                       delivery_timeout=delivery_timeout)
+            on_object = tf._on_object
+
+            def drop(f, msg, size, recv_us, g, sg, n=n, on_object=on_object):
+                at = (g, msg.object_id)
+                if f.key == 'a':
+                    raw[n] = max(raw[n], at)
+                    if at >= (1, 4):
+                        return
+                elif n not in landed:
+                    if at[1] == 0:
+                        return
+                    landed[n] = at
+                on_object(f, msg, size, recv_us, g, sg)
+            ended = tf._stream_ended
+
+            def cut(f, sub, g, sg, *a, ended=ended):
+                if f.key != 'a' or g < 1:
+                    ended(f, sub, g, sg, *a)
+            tf._on_object, tf._stream_ended = drop, cut
+            tf.up('a', rx[0])
+            tf.up('b', rx[1])
+            await tf.attach(LocTrackSubscriber(
+                rx[0], ns, n,
+                on_frame=lambda fr, g, o, n=n: got[n].append((g, o))))
+        await _until(lambda: all(raw[n] >= (3, 2) for n in names), 10,
+                     "group 3 published")
+        for tf in feeds.values():
+            tf._lost(tf.feeds['a'], 'test')
+        last = (_GROUPS - 1, _PER_GROUP - 1)
+        await _until(lambda: all(got[n] and got[n][-1] == last
+                                 for n in names), 10, "the last object")
+        for tf in feeds.values():
+            tf.close()
+    every = [(g, o) for g in range(_GROUPS) for o in range(_PER_GROUP)]
+    for n in names:
+        tf = feeds[n]
+        assert tf.switches == 1 and tf.active == 'b', n
+        assert landed[n][0] >= 3 and landed[n][1] > 0, (n, landed[n])
+        assert tf.track.repairs == 2, (n, tf.track.repairs,
+                                       tf.track.repairs_skipped)
+        first = every.index(min(got[n]))
+        missing = sorted(set(every[first:]) - set(got[n]))
+        assert not missing and len(got[n]) == len(set(got[n])), (n, missing)
+        # Each group in Object order; without a deadline the two FETCHes
+        # may interleave groups.
+        for g in range(_GROUPS):
+            mine = [o for gg, o in got[n] if gg == g]
+            assert mine == sorted(mine), (n, g)
+        if delivery_timeout:
+            assert got[n] == every[first:], n
+
+
 # -- hole filling, no I/O ------------------------------------------------------
 
 class _FakeSession:
@@ -966,6 +1083,34 @@ async def test_failover_into_a_later_group_fetches_tail_and_head():
     # Group 0 from Object 4 to its end, all of group 1, group 2 to 3.
     assert sorted(track.session.fetches) == [(0, 4, 0, 0), (1, 0, 1, 0),
                                              (2, 0, 2, 3)]
+
+
+@pytest.mark.parametrize('deadline_s', [0.0, 0.5], ids=['hold', 'deadline'])
+async def test_loc_failover_mid_group_fetches_skipped_groups(deadline_s):
+    """A LOC track's failover lands partway into a group with whole
+    groups skipped: one FETCH brings the skipped groups and the landing
+    group's head."""
+    feeds, _track, got = _feeds(FAILOVER)
+    loc = LocTrackSubscriber(_FakeSession(), 'ns', 't',
+                             on_frame=lambda f, g, o: got.append((g, o)))
+    track = feeds.track = _LocRepair(loc, 5.0, deadline_s)
+    _carry(feeds, 'a')
+    feeds.active = 'a'
+    try:
+        for o in range(4):
+            _rx(feeds, 'a', 0, o)
+        feeds._lose(feeds.feeds['a'], 'test')
+        _carry(feeds, 'b')
+        feeds._failover(feeds.feeds['a'])
+        _rx(feeds, 'b', 3, 5)
+        session = feeds.feeds['b'].session
+        assert track.session is session
+        # Group 0 from Object 4, then groups 1-2 and group 3 to Object 5.
+        assert sorted(session.fetches) == [(0, 4, 0, 0), (1, 0, 3, 5)]
+        assert got == [(0, o) for o in range(4)]
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
 
 
 async def test_repair_falls_back_to_a_relay_that_has_the_range():
