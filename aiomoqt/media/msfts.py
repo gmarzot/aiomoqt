@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from collections import deque
 from functools import partial
 from typing import (
-    Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set, Tuple, cast,
+    TYPE_CHECKING, Any, Callable, Deque, Dict, List, NamedTuple, Optional, Set,
+    Tuple, cast,
 )
 
 from ..messages.params import D20ParamType, LocationFilter
@@ -37,6 +38,9 @@ from .catalog import (
 )
 from .loc import LocFrame, LocTrackPublisher, LocTrackSubscriber
 from .order import HOLD_S, MediaClock, MediaOrder
+
+if TYPE_CHECKING:
+    from .tsplayout import ObjectLog
 
 logger = logging.getLogger(__name__)
 
@@ -1131,7 +1135,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     Once a subgroup other than 0 is seen the track is sliced (`sliced`):
     a subgroup's FIN no longer ends its group, End of Group does, and a
     reset loses, or repairs, only the rest of that subgroup. `resets`
-    counts the subgroup streams that ended in one.
+    counts the subgroup streams that ended in one. With a deadline the
+    objects behind a reset wait until due, as behind any other gap.
+
+    `object_log` (tsplayout.ObjectLog) records each object as received
+    and as output or discarded.
 
     With `fill`, a direct subscribe() also asks for the open group from
     Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
@@ -1197,6 +1205,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         # The object being handled: its receive time (µs) and source.
         self._rx_us: Optional[int] = None
         self._src = 'live'
+        self.object_log: Optional[ObjectLog] = None
+        # The last group a skip was logged in.
+        self._skip_group: Optional[int] = None
         # Set at End of Track or PUBLISH_DONE; on_end() is then called.
         self.ended = False
         self.on_end: Optional[Callable[[], None]] = None
@@ -1390,6 +1401,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 # Too late to repair, as is what the publisher skips next.
                 if self._top_group is None or group >= self._top_group:
                     self._top_group = self._dt_group = group
+                self._stalls.add((group, first))
             else:
                 later = [s for g, s in self._sg_top
                          if g == group and s > subgroup]
@@ -1420,6 +1432,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             if msg.object_id > self._sg_top.get(k, -1):
                 self._sg_top[k] = msg.object_id
         self._rx_us = recv_us
+        if self.object_log is not None and status in (None,
+                                                      ObjectStatus.NORMAL):
+            self.object_log.received(
+                self.trackname, gid,
+                None if self._src == 'fec' else subgroup_id or 0,
+                msg.object_id, len(msg.payload), recv_us, self._src)
         super()._on_object(msg, size, recv_us, group_id, subgroup_id)
         self._starting = False
         if status in (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK):
@@ -1569,6 +1587,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             if self.objects_rejected <= 3:
                 logger.warning(f"msfts: {self.trackname}: object "
                                f"{group_id}.{msg.object_id} rejected: {e}")
+            self._dropped(group_id, msg.object_id, 'rejected')
             now = _loop_time()
             self._release(self.order.push(
                 group_id, msg.object_id, None, now,
@@ -1596,12 +1615,21 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 # Fill objects are judged on the clock this one set.
                 self._flush_fill()
                 now = _loop_time()
-        dropped = order.late_fetched + order.early
+        early, behind = order.early, order.late + order.late_fetched
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
                          start=start, media_at=media_at)
-        if fetched and order.late_fetched + order.early == dropped:
+        if order.early != early:
+            self._dropped(group_id, object_id, 'early')
+        elif order.late + order.late_fetched != behind:
+            self._dropped(group_id, object_id, 'late')
+        elif fetched:
             self.repaired += 1
         self._release(out)
+
+    def _dropped(self, group_id: int, object_id: int, reason: str) -> None:
+        if self.object_log is not None:
+            self.object_log.discarded(self.trackname, group_id, object_id,
+                                      reason)
 
     def _deliver_fill(self, frame: LocFrame, group_id: int,
                       object_id: int) -> None:
@@ -1613,6 +1641,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         order = self.order
         if order.passed(group_id, object_id):
             self.fill_late += 1
+            self._dropped(group_id, object_id, 'late')
             return
         now = _loop_time()
         media_at = self._media_time(frame.payload, now)
@@ -1620,6 +1649,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         if (order.budget_s is not None and media_at is not None
                 and media_at + order.budget_s <= now):
             self.fill_expired += 1
+            self._dropped(group_id, object_id, 'expired')
             item = None
         else:
             self.filled += 1
@@ -1631,10 +1661,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._release(self.order.drain())
 
     def _release(self, released: List[tuple]) -> None:
-        if self.on_frame:
-            for g, o, frame in released:
-                if frame is not None:
-                    self.on_frame(frame, g, o)
+        log = self.object_log
+        for g, o, frame in released:
+            if frame is None:
+                continue
+            if log is not None:
+                log.output(self.trackname, g, o)
+            if self.on_frame:
+                self.on_frame(frame, g, o)
         due = self.order.deadline
         if due is not None and self._stall() is not None:
             # A stall is FETCHed halfway, while it can still arrive.
@@ -1676,7 +1710,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._release([])
             return
         released = self.order.timeout(_loop_time())
-        if released:
+        if released and released[0][0] != self._skip_group:
+            self._skip_group = released[0][0]
             why = ("past its deadline" if self.order.budget_s
                    else f"in {self.order.hold_s:g} s")
             logger.warning(f"msfts: {self.trackname}: no end of the open "

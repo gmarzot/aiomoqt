@@ -21,6 +21,7 @@ from __future__ import annotations
 import bisect
 import collections
 import json
+import time
 from typing import IO, Any, Deque, Dict, List, Optional, Tuple
 
 from .msfts import Psi
@@ -46,6 +47,57 @@ _TIMELINE_GROUPS = 256
 def _ns(ticks) -> int:
     """27 MHz ticks as ns."""
     return int(ticks * 1000 // 27)
+
+
+class ObjectLog:
+    """JSON lines of what became of each object of an mpeg2ts track:
+    `event` "received", before ordering, then "output" or "discarded",
+    with track, group, subgroup, object, size (payload bytes), rx_ns (its
+    network arrival) and src as a LocFrame has them; the last two also
+    with at_ns, and "discarded" with a `reason`: "late" (the order had
+    passed it), "early" (before the start), "expired" (a join's fill
+    object past its deadline), "rejected" (not whole TS packets) or
+    "duplicate" (another copy took its place). Times are wall-clock ns.
+    An object rebuilt by FEC has src "fec" and no subgroup."""
+
+    def __init__(self, out: IO[str]):
+        self._out: Optional[IO[str]] = out
+        # Received, neither output nor discarded yet.
+        self._open: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+
+    def received(self, track: str, group: int, subgroup: Optional[int],
+                 obj: int, size: int, rx_us: Optional[int],
+                 src: str) -> None:
+        key = (track, group, obj)
+        if key in self._open:
+            self.discarded(track, group, obj, "duplicate")
+        row = self._open[key] = {
+            "track": track, "group": group, "subgroup": subgroup,
+            "object": obj, "size": size,
+            "rx_ns": None if rx_us is None else rx_us * 1000, "src": src}
+        self._write({"event": "received", **row})
+
+    def output(self, track: str, group: int, obj: int) -> None:
+        self._end("output", track, group, obj)
+
+    def discarded(self, track: str, group: int, obj: int,
+                  reason: str) -> None:
+        self._end("discarded", track, group, obj, reason=reason)
+
+    def _end(self, event: str, track: str, group: int, obj: int,
+             **more) -> None:
+        row = self._open.pop((track, group, obj), None)
+        if row is not None:
+            self._write({"event": event, **row, "at_ns": time.time_ns(),
+                         **more})
+
+    def _write(self, row: Dict[str, Any]) -> None:
+        if self._out is not None:
+            self._out.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+    def close(self) -> None:
+        """Write no more; the file is the caller's."""
+        self._out = None
 
 
 class _Hist:

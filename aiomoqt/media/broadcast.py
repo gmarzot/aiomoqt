@@ -54,6 +54,7 @@ from .msfts import (
     _in_time, _srtt_s,
 )
 from .order import MediaClock, MediaOrder
+from .tsplayout import ObjectLog
 
 logger = get_logger(__name__)
 
@@ -553,6 +554,8 @@ class MediaSubscriber:
         self.on_frame = on_frame
         self.on_arrival = on_arrival
         self.on_catalog = on_catalog
+        # Given to each mpeg2ts track subscribed.
+        self.object_log: Optional[ObjectLog] = None
         self.track_filter = track_filter or (lambda t: True)
         self.catalog: Optional[Catalog] = None
         # Location of the last catalog object applied; the joining FETCH
@@ -767,6 +770,7 @@ class MediaSubscriber:
                 timestamp_errors=self.timestamp_errors,
                 repair_s=self.repair_s,
                 deadline_s=self.deadline_ms / 1000, fill=True, **kw)
+            sub.object_log = self.object_log
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,
