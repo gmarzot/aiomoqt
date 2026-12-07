@@ -67,7 +67,7 @@ Limits:
     subgroup's start, or at any datagram, if it takes every object from
     there on unchanged, its lane has nothing outstanding for that group
     or later and no byte bound, and it has not fallen behind (late, shed
-    or refused by a full ring) within its deadline. It leaves for its lane
+    or its transport ring full) within its deadline. It leaves for its lane
     at once when any of that ends. A lane with no deadline (--lag-limit 0
     and no timeout) has a byte bound, as all do over --cache-bytes.
     A subscriber at its link limit may get slightly less video and be shed
@@ -229,13 +229,13 @@ from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
 from aiomoqt.utils.url import parse_relay_url
 
 try:
-    from aiopquic.fanout import (DestSet as _DestSet, FANOUT_EVENT_RING_FULL,
-                                 FANOUT_RING_FULL)
-    # Refusals after which a member waits a deadline to rejoin.
-    _BACKPRESSURE = (FANOUT_RING_FULL, FANOUT_EVENT_RING_FULL)
+    # _RING_FULL: the member's own ring is full, so it has fallen behind.
+    # The event ring is the worker's: full, it refuses every member.
+    from aiopquic.fanout import (DestSet as _DestSet,
+                                 FANOUT_RING_FULL as _RING_FULL)
 except ImportError:  # aiopquic without fanout(): --fanout is refused
     _DestSet = None
-    _BACKPRESSURE = ()
+    _RING_FULL = None
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
 # PR #95) — or older MOQT_DRAFT — to pin the relay to one draft; the client
@@ -3884,7 +3884,7 @@ class _RelayedTrack:
                 refused = [(i, 0) for i in members]
             for index, code in refused or ():
                 m = members[index]
-                if code in _BACKPRESSURE:
+                if code == _RING_FULL:
                     m.lane._cool(time.monotonic())
                 self._fanout_leave(m, f"refused ({code})")
                 live -= 1

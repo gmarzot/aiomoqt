@@ -843,8 +843,9 @@ async def _feed(track, viewers, groups, objects, size=3000, gap=0.0,
 
 @needs_fanout
 async def test_a_refused_member_loses_and_repeats_nothing(fake_relay):
-    """Ring full and event ring full: the lane takes the object and, the
-    viewer having fallen behind, the rest of the run."""
+    """The lane takes a refused object. With the worker's event ring full
+    the viewer rejoins at the next subgroup; with its own ring full it
+    keeps to its lane for the rest of the run."""
     runs = {}
     for fanout in (True, False):
         t = _FakeTransport()
@@ -857,7 +858,7 @@ async def test_a_refused_member_loses_and_repeats_nothing(fake_relay):
         if fanout:
             assert any(refused for _w, refused in t.calls), t.calls
             for v in viewers[1:]:
-                assert v.fanned == min(v.refuse), v.fanned
+                assert v.fanned == max(v.refuse), v.fanned
             assert track._objects_out == 3 * 3 * 6
         else:
             assert not t.calls
@@ -1312,16 +1313,16 @@ async def test_datagrams_go_by_one_fanout_datagram_per_object(fake_relay):
 
 async def test_a_refused_datagram_member_gets_the_object_by_lane(
         fake_relay):
-    """Ring full and event ring full: that object goes by the member's
-    lane and, the member having fallen behind, so do the next ones."""
+    """The member's lane takes a refused object, and the next ones too if
+    its own ring was full, not the worker's event ring."""
     on, _off = await _dgram_on_off(fake_relay, lambda t: [
         _DgramViewer(t), _DgramViewer(t, drefuse={3: FANOUT_RING_FULL}),
         _DgramViewer(t, drefuse={2: FANOUT_EVENT_RING_FULL,
                                  6: FANOUT_RING_FULL})])
     assert all(len(g) == len(_DGRAMS) for g in on.got)
-    assert sum(len(r) for _w, r in on.t.dcalls) == 2
+    assert sum(len(r) for _w, r in on.t.dcalls) == 3
     for v in on.viewers[1:]:
-        assert v.dfanned == min(v.drefuse), v.dfanned
+        assert v.dfanned == max(v.drefuse), v.dfanned
     assert on.got[0] == on.got[1] == on.got[2]
 
 

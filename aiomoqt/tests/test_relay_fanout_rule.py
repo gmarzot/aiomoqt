@@ -1,6 +1,6 @@
 """aiomoqt-relay --fanout: when a viewer joins and leaves. It joins only
 where it takes every object from there on in the same bytes as the others,
-with its lane in step; a viewer refused by a full ring keeps to its lane
+with its lane in step; a viewer whose own ring is full keeps to its lane
 for a deadline. Each case compares what the viewers get with fanout off."""
 import asyncio
 import logging
@@ -33,9 +33,6 @@ _ = fake_relay
 _BASE_PORT = 28700
 _OBJECTS = 5
 _LAG = 60.0
-_FULL = pytest.mark.parametrize(
-    "code", [FANOUT_RING_FULL, FANOUT_EVENT_RING_FULL],
-    ids=["ring", "event ring"])
 
 
 @pytest.fixture(autouse=True)
@@ -99,9 +96,8 @@ def _ids(viewer):
     return [end for _data, end in streams]
 
 
-@_FULL
-async def test_a_stream_member_refused_by_a_full_ring_waits_to_rejoin(
-        code, fake_relay, monkeypatch):
+async def test_a_stream_member_with_a_full_ring_waits_to_rejoin(
+        fake_relay, monkeypatch):
     """It finishes the subgroup and takes the next ones on its lane until a
     deadline has passed, then rejoins at a subgroup's start. Its other track
     on the same session keeps its fanout."""
@@ -115,7 +111,7 @@ async def test_a_stream_member_refused_by_a_full_ring_waits_to_rejoin(
         other = fake_relay(viewers, fanout=fanout, lag=_LAG)
         await _groups(track, viewers, [0])
         await _groups(other, viewers, [0])
-        slow.refuse = {slow.fanned + 2: code}
+        slow.refuse = {slow.fanned + 2: FANOUT_RING_FULL}
         await _groups(track, viewers, [1, 2, 3])
         await _groups(other, viewers, [1, 2])
         if fanout:
@@ -139,9 +135,8 @@ async def test_a_stream_member_refused_by_a_full_ring_waits_to_rejoin(
     assert runs[True][1:] == (3 * 6 * _OBJECTS, 3 * 3 * _OBJECTS)
 
 
-@_FULL
-async def test_a_datagram_member_refused_by_a_full_ring_waits_to_rejoin(
-        code, fake_relay):
+async def test_a_datagram_member_with_a_full_ring_waits_to_rejoin(
+        fake_relay):
     """Its lane takes the refused datagram and the next ones until a
     deadline has passed, then it rejoins at the next datagram. Its other
     track on the same session keeps its fanout."""
@@ -154,7 +149,7 @@ async def test_a_datagram_member_refused_by_a_full_ring_waits_to_rejoin(
         other = fake_relay(viewers, fanout=fanout, lag=_LAG)
         await _dgrams(track, [0])
         await _dgrams(other, [0])
-        slow.drefuse = {slow.dfanned + 1: code}
+        slow.drefuse = {slow.dfanned + 1: FANOUT_RING_FULL}
         key = (id(slow), *relay._DGRAM_FO)
         await _dgrams(track, range(1, 4))
         if fanout:
@@ -175,13 +170,14 @@ async def test_a_datagram_member_refused_by_a_full_ring_waits_to_rejoin(
     assert runs[True] == runs[False]
 
 
-@pytest.mark.parametrize("code", [FANOUT_TOO_LARGE, FANOUT_GONE,
-                                  FANOUT_NO_MEMORY],
-                         ids=["too large", "gone", "no memory"])
+@pytest.mark.parametrize("code", [FANOUT_EVENT_RING_FULL, FANOUT_TOO_LARGE,
+                                  FANOUT_GONE, FANOUT_NO_MEMORY],
+                         ids=["event ring", "too large", "gone",
+                              "no memory"])
 async def test_other_refusals_start_no_wait(code, fake_relay, monkeypatch):
-    """An object too large for the ring, a stream that is gone or a failed
-    allocation says nothing of the viewer's pace: its lane takes the object
-    and it rejoins at the next boundary."""
+    """The worker's event ring full, an object too large for the ring, a
+    stream that is gone or a failed allocation says nothing of the viewer's
+    pace: its lane takes the object and it rejoins at the next boundary."""
     joins = _watch_joins(monkeypatch)
     runs = {}
     for fanout in (True, False):
@@ -213,7 +209,7 @@ async def test_refused_sessions_keep_to_their_lanes_on_that_track_only(
     wait ends, audio datagrams on the same sessions stay in their fanout,
     and every viewer gets the bytes it gets with fanout off."""
     monkeypatch.setattr(relay, "_fanout", True)
-    monkeypatch.setattr(relay, "_BACKPRESSURE", (FANOUT_TOO_LARGE,))
+    monkeypatch.setattr(relay, "_RING_FULL", FANOUT_TOO_LARGE)
     monkeypatch.setattr(relay, "_lag_limit", _LAG)
     joins = _watch_joins(monkeypatch)
     shape = _shape(groups=16, gap=0.01, reset=None, dgram_audio=True,
