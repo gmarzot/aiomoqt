@@ -62,6 +62,9 @@ _GAP_WINDOW_US = 1_000_000
 _AUDIO_GROUP_PTS = 90_000
 # Warn when no random access point has started a group by then.
 _RAP_WARN_PACKETS = 20_000
+# With `lead`: most packets before a track's first random access point
+# that lead its first object; older ones are dropped.
+LEAD_PACKETS = 2048
 # Longest PSI run held for the next group before it goes to the open one.
 _RUN_PACKETS = 64
 # Consecutive sync bytes that settle the source packet size.
@@ -389,9 +392,11 @@ class TsPackager:
     or IRAP (H.265) in its first packet; without video, the first PES
     start of the first stream a second after the group's. The PSI (PAT,
     CAT, PMTs) right before it opens the group with it; any other packet
-    in between stays in the previous group. Packets before the first
-    random access point are dropped (`dropped`); bytes outside a packet
-    are skipped (`resyncs`).
+    in between stays in the previous group. Packets before a track's
+    first random access point are dropped (`dropped`); with `lead`, the
+    last LEAD_PACKETS of them lead its first object instead, which still
+    holds that point (§5.2). Bytes outside a packet are skipped
+    (`resyncs`).
 
     A PAT that changes a field the track declares, the mode (one program
     or several) or an unmodified-program's program number, starts the
@@ -424,7 +429,8 @@ class TsPackager:
 
     def __init__(self, packets: int = DEFAULT_PACKETS,
                  flush_s: float = FLUSH_S,
-                 packet_size: Optional[int] = None, slice_ms: int = 0):
+                 packet_size: Optional[int] = None, slice_ms: int = 0,
+                 lead: bool = False):
         if packets < 1:
             raise ValueError("packets must be positive")
         if slice_ms < 0:
@@ -432,6 +438,7 @@ class TsPackager:
         if packet_size is not None and packet_size not in PACKET_SIZES:
             raise ValueError(f"packet_size {packet_size} is not 188 or 192")
         self.packets = packets
+        self.lead = lead
         self.packet_size: Optional[int] = None
         # Subgroup length in 27 MHz ticks, 0 for one subgroup per group;
         # the open subgroup's start on that clock.
@@ -487,6 +494,8 @@ class TsPackager:
         self._pcr0: Optional[Tuple[int, int]] = None
         self._group_pts: Optional[int] = None
         self._warned = False
+        # Packets in since the track last had no open group.
+        self._prefix_in = 0
         # The fields the current generation declares, once it has a PSI.
         self._fields: Optional[Tuple[str, Optional[int]]] = None
         self._cut = False
@@ -669,7 +678,10 @@ class TsPackager:
                 out = self.feed(buf[pos:], self._now)
         self._buf = bytearray()
         self._mark = None
-        return out + self.flush(self._now)
+        out += self.flush(self._now)
+        if self.lead and not self._open:
+            self._discard()
+        return out
 
     def _packet(self, data, pos: int, out: List[TsObject]) -> None:
         b1 = data[pos + 1]
@@ -683,11 +695,13 @@ class TsPackager:
                 self._cut = False
                 self._next_generation(out)
             if self._mark is None:
-                if not self._open:
+                if not (self._open or self.lead):
                     self._discard()
                 self._mark = len(self._pend)
                 self._mark_at = self._now
             self._append(data, pos)
+            if not self._open and self.lead:
+                self._held()
             return
         step = self._pcr(data, pos) if pid == self.pcr_pid else None
         if (pid == self.rap_pid and b1 & 0x40 and data[pos + 3] & 0x10
@@ -699,12 +713,12 @@ class TsPackager:
         # Any other packet: the PSI run before it leads no group.
         self._mark = None
         if not self._open:
-            self._discard()
-            self.dropped += 1
-            if self.dropped == _RAP_WARN_PACKETS and not self._warned:
-                self._warned = True
-                logger.warning(f"msfts: no random access point in "
-                               f"{_RAP_WARN_PACKETS} packets; nothing sent")
+            if self.lead:
+                self._append(data, pos)
+            else:
+                self._discard()
+                self.dropped += 1
+            self._held()
             if step is not None:
                 self._log_step(step, None)
             return
@@ -722,6 +736,25 @@ class TsPackager:
         """Drop what is held while no group is open."""
         self.dropped += len(self._pend) // (self.packet_size or TS_PACKET)
         self._pend.clear()
+
+    def _held(self) -> None:
+        """A packet in before the first random access point; with
+        `lead`, the last LEAD_PACKETS stay."""
+        self._prefix_in += 1
+        if self._prefix_in == _RAP_WARN_PACKETS and not self._warned:
+            self._warned = True
+            logger.warning(f"msfts: no random access point in "
+                           f"{_RAP_WARN_PACKETS} packets; nothing sent")
+        if not self.lead:
+            return
+        size = TS_PACKET + self._pre
+        over = len(self._pend) - LEAD_PACKETS * size
+        if over > 0:
+            self._drop(over)
+            self.dropped += over // size
+            self._pend_at = self._now
+            if self._mark is not None:
+                self._mark = max(0, self._mark - over)
 
     def _psi(self) -> None:
         """A PAT or PMT that differs from the last one."""
@@ -831,18 +864,20 @@ class TsPackager:
 
     def _open_group(self, data, pos: int, out: List[TsObject]) -> None:
         """A random access point: what precedes the PSI run before it
-        ends the open group, and the run opens the next with it. Object 0
-        holds the random access point (§5.2), so a run of `packets` or
-        more makes it longer."""
+        ends the open group, and the run opens the next with it; with no
+        group open and `lead`, all that is held opens it. Object 0 holds
+        the random access point (§5.2), so a lead of `packets` or more
+        makes it longer."""
         head = len(self._pend) if self._mark is None else self._mark
         if self._open and head:
             self._emit(head, out)
-        elif head:
+        elif head and not self.lead:
             self._drop(head)
         self._mark = None
         self._key = True
         self._open = True
         self._in_group = 0
+        self._prefix_in = 0
         self.groups += 1
         self.group_id += 1
         self._append(data, pos)

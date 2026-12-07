@@ -92,15 +92,10 @@ def _past_catalog_psi(out: bytes, data: bytes, size: int = P) -> bytes:
     return out[2 * size:]
 
 
-def _check_suffix(data: bytes, out: bytes, min_groups: int) -> None:
-    """The source from a group start to its end, byte for byte."""
+def _check_whole(data: bytes, out: bytes) -> None:
+    """The source from its first packet to its end, byte for byte."""
     assert out, "no objects delivered"
-    assert len(out) % P == 0
-    assert data.endswith(out)
-    # A group opens with the PSI right before its key frame.
-    assert out[1:3] == b'\x40\x00'
-    pats = sum(1 for i in range(0, len(out), P) if out[i + 1:i + 3] == b'\x40\x00')
-    assert pats >= min_groups
+    assert out == data
 
 
 @requires_certs
@@ -114,7 +109,7 @@ async def test_fifo_ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
         ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts'],
         ['--ts-out', str(out), '-t', '30'])
     assert rc == 0
-    _check_suffix(data, out.read_bytes(), 4)
+    _check_whole(data, out.read_bytes())
 
 
 @requires_certs
@@ -128,11 +123,7 @@ async def test_m2ts_round_trips_byte_for_byte(monkeypatch, tmp_path,
         ['--ts', _paced_fifo(tmp_path, data, 3), '--msfts'],
         ['--ts-out', str(out), '--analyze', '-i', '1', '-t', '30'])
     assert rc == 0
-    got = out.read_bytes()
-    assert got and len(got) % 192 == 0 and data.endswith(got)
-    assert got[5:7] == b'\x40\x00'
-    assert sum(1 for i in range(0, len(got), 192)
-               if got[i + 5:i + 7] == b'\x40\x00') >= 4
+    assert out.read_bytes() == data
 
 
 @requires_certs
@@ -265,11 +256,10 @@ async def test_udp_in_and_out(monkeypatch, tmp_path, size):
     assert got and all(len(d) % size == 0 and len(d) <= 7 * size
                        for d in got)
     out = b''.join(got)
-    # UDP has no end of stream: the run ends on -t, so the output is a
-    # contiguous run of the source from a group start.
-    pre = size - P
-    assert out and out[pre + 1:pre + 3] == b'\x40\x00'
-    run = _past_catalog_psi(out, data, size)
+    # UDP has no end of stream: the run ends on -t, so the output is the
+    # source from its first packet on, or from a group start when the
+    # subscriber came past the publisher's hold.
+    run = out if data.startswith(out) else _past_catalog_psi(out, data, size)
     assert run in data and len(run) > len(data) // 3
 
 
@@ -420,7 +410,7 @@ async def test_sub_media_writes_the_track_without_ts_out(monkeypatch,
         monkeypatch, _PORT + 5, False,
         ['--ts', _paced_fifo(tmp_path, data, 2), '--msfts', '-T', 'feed'],
         ['--out', str(out), '-t', '30'])
-    _check_suffix(data, (out / 'feed-program-1.ts').read_bytes(), 2)
+    _check_whole(data, (out / 'feed-program-1.ts').read_bytes())
 
 
 @requires_certs
@@ -531,7 +521,9 @@ def test_flag_defaults(monkeypatch):
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--timestamp-mapping')
     assert a.timestamp_mapping
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-packets', '348')
-    assert a.msfts_packets == 348
+    assert a.msfts_packets == 348 and a.msfts_track is None
+    a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-track', 'feed')
+    assert a.msfts_track == 'feed' and a.trackname is None
     s = _sub(monkeypatch)
     assert s.ts_out is None and s.frame_log is None
     assert (s.ts_playout, s.ts_late, s.break_ms, s.arrival_log) == (
@@ -558,6 +550,10 @@ def test_flag_defaults(monkeypatch):
     ['--ts', '-', '--msfts', '--no-catalog'],
     ['--ts', '-', '--msfts', '--annexb'],
     ['--ts', '-', '--msfts', '--video-subgroups', 'object'],
+    ['--ts', '-', '--msfts-track', 'feed'],
+    ['--ts', '-', '--msfts', '--msfts-track', 'feed', '-T', 'x'],
+    ['--ts', '-', '--msfts', '--msfts-track', 'catalog'],
+    ['--ts', '-', '--msfts', '--msfts-track', ''],
     ['--ts', 'udp://@:port'],
     ['--ts', 'udp://@:5000?pkt_size=1316'],
     ['--ts', 'udp://@'],
@@ -773,14 +769,10 @@ async def test_the_receiver_follows_a_track_change(
     summary = [json.loads(ln) for ln in err.out.splitlines()
                if ln.startswith('{')][-1]
     assert summary['switches'] == 1 and summary['cc_errors_total'] == 0
-    # The source up to the changed PAT, then from the next track's first
-    # random access point: only the span between them is missing.
-    got = out.read_bytes()
-    (_, change), (start2, _) = marks
-    tail = data[start2 * P:]
-    assert got.endswith(tail)
-    head = got[:-len(tail)]
-    assert head and data[:change * P].endswith(head)
+    # The whole source: the span from the changed PAT leads the next
+    # track's first object.
+    assert out.read_bytes() == data
+    (_, change), _ = marks
     first = [c for c in catalogs if c['tracks'][0]['name'] == 'program-1']
     last = catalogs[-1]
     assert first and [t['name'] for t in first[0]['tracks']] == [
@@ -862,12 +854,8 @@ async def test_a_name_comes_back_and_group_ids_go_on(monkeypatch, capsys,
     groups = [g for _, g, o in seen if o == 0]
     assert groups == sorted(groups) and len(set(groups)) == len(groups)
     assert [n for n, _, _ in seen][-1] == 'program-1'
-    # Each track from its first random access point; only the spans
-    # from each changed PAT to the next GOP are missing.
-    got = out.read_bytes()
-    (_, c1), (s2, c2), (s3, _) = marks
-    tail = data[s2 * P:c2 * P] + data[s3 * P:]
-    assert got.endswith(tail) and data[:c1 * P].endswith(got[:-len(tail)])
+    # The whole source across the three tracks.
+    assert out.read_bytes() == data
 
 
 @requires_certs
@@ -898,7 +886,7 @@ async def test_initial_group_id_numbers_the_track_and_its_timeline(
          '--initial-group-id', str(base)],
         ['--ts-out', str(out), '--ts-playout', '300', '-t', '30'])
     assert rc == 0
-    _check_suffix(data, out.read_bytes(), 4)
+    _check_whole(data, out.read_bytes())
     assert len(groups) >= 4 and min(groups) >= base, groups
     assert groups == list(range(groups[0], groups[0] + len(groups)))
     assert records and {g for _, (g, _o), _w in records} <= set(
