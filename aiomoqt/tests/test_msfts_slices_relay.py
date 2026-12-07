@@ -247,6 +247,7 @@ async def test_a_timed_out_slice_is_not_repaired(draft, use_quic):
                      spans=spans[n], late=sub.order.late,
                      skipped=sub.order.skipped)
         assert sub.sliced and (dt or spans[n]), state
+        assert sub.resets == len(resets[n]), state
         for g, sg in dt:
             assert not any(
                 (fg, fo) <= (g, sg) and (g < lg or (g == lg and (
