@@ -91,8 +91,9 @@ Routing model (cross-session, single relay instance):
     a spec-correct
     rejection. For --startup-hold seconds after start, such a SUBSCRIBE
     first waits for a publisher, so viewers that reconnect after a
-    restart before their publishers are answered; with the fabric on it
-    waits that long at any time, for the fabric's announcement.
+    restart before their publishers are answered. A SUBSCRIBE with
+    RENDEZVOUS_TIMEOUT waits up to that long (capped) at any time, for a
+    local publisher or the fabric's announcement, else gets TIMEOUT.
   - PUBLISH_NAMESPACE_DONE: drop that session's hold on the namespace.
   - --upstream origins: a track pulled from one holds a paused standby
     SUBSCRIBE (Forward State 0) on each other, in --upstream order. When
@@ -364,7 +365,6 @@ _active_rules: list = []
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
-_hold_s = STARTUP_HOLD_S
 # Loop time the startup hold ends, None when off.
 _hold_until = None
 # --lag-limit: delivery deadline in seconds for live objects on a lane
@@ -391,8 +391,7 @@ _pause_sweep = None
 
 def _begin_startup_hold(seconds: float) -> None:
     """Hold SUBSCRIBEs for unserved tracks for `seconds` from now."""
-    global _hold_until, _hold_s
-    _hold_s = seconds
+    global _hold_until
     _hold_until = (asyncio.get_running_loop().time() + seconds
                    if seconds > 0 else None)
 
@@ -402,12 +401,6 @@ def _startup_hold_s() -> float:
     if _hold_until is None:
         return 0.0
     return max(_hold_until - asyncio.get_running_loop().time(), 0.0)
-
-
-def _fabric_hold_s() -> float:
-    """With the fabric on, an unserved SUBSCRIBE waits the startup hold's
-    length for an announcement; 0 = off."""
-    return _hold_s if _fabric is not None else 0.0
 
 
 async def _await_upstream(timeout: float = None) -> bool:
@@ -6678,17 +6671,14 @@ async def _relay_subscribe(session, msg):
     ns = _ns_tuple(msg.track_namespace)
 
     # §10.2.6: hold for a publisher up to RENDEZVOUS_TIMEOUT, then TIMEOUT;
-    # else, within the startup hold or with the fabric on, for the hold's
-    # length, then refuse as usual. Once one appears the SUBSCRIBE
-    # proceeds as if it had just arrived.
+    # else, within the startup hold, until it ends, then refuse as usual.
+    # Once one appears the SUBSCRIBE proceeds as if it had just arrived.
     rendezvous_s = _rendezvous_s(session, msg)
-    startup_s = _startup_hold_s()
-    wait_s = rendezvous_s or startup_s or _fabric_hold_s()
+    wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
         logger.info(f"relay: subscribe ns={ns} track={msg.track_name} "
                     f"held up to {wait_s:.3f}s for a publisher"
-                    + ("" if rendezvous_s else " (startup hold)"
-                       if startup_s else " (fabric hold)"))
+                    + ("" if rendezvous_s else " (startup hold)"))
         key = (ns, msg.track_name)
         wants = msg.forward is None or bool(msg.forward)
         _held_forwards.setdefault(key, []).append(wants)
@@ -6884,9 +6874,7 @@ def parse_args(argv=None):
                              "for a track no publisher serves until one "
                              "does, then refuse it as usual, so viewers "
                              "reconnecting after a restart before their "
-                             "publishers are answered. With the fabric on, "
-                             "such a SUBSCRIBE waits SEC at any time for "
-                             "the fabric's announcement. 0 = off. Default: "
+                             "publishers are answered. 0 = off. Default: "
                              f"{STARTUP_HOLD_S:g}")
     parser.add_argument("--trace-subscribers", action="store_true",
                         help="Count the objects and bytes each subscription "

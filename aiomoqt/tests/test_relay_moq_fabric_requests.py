@@ -1,6 +1,8 @@
 """aiomoqt-relay as a moq-fabric node, requests that arrive ahead of or
-around the fabric's state: a SUBSCRIBE before the track's announcement
-(PUBLISH and namespace) held, then served or refused DOES_NOT_EXIST;
+around the fabric's state (§10.2.6): a SUBSCRIBE before the track's
+announcement refused DOES_NOT_EXIST at once without RENDEZVOUS_TIMEOUT,
+held with it and served on the announcement (PUBLISH and namespace) or
+answered TIMEOUT, and held through the startup window;
 a track the fabric announces offered to SUBSCRIBE_TRACKS subscribers,
 before and after they subscribe; an empty-named track and another,
 each way across the fabric; POST /moq-fabric/peer?op=add refusing a URL
@@ -32,63 +34,136 @@ _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
 
 
-# -- a SUBSCRIBE ahead of the announcement -------------------------------
+# -- a SUBSCRIBE ahead of the announcement (§10.2.6) ---------------------
+
+_RV_MS = 10_000
+
+
+async def _refused(session, name, params=None):
+    """(error code, seconds to the answer) of a refused SUBSCRIBE."""
+    loop = asyncio.get_running_loop()
+    sub = SubscribedTrack(session, NS, name)
+    sub._quiet = True
+    t0 = loop.time()
+    with pytest.raises(MOQTRequestError) as e:
+        await sub.subscribe(timeout=15.0, parameters=params)
+    return e.value.error_code, loop.time() - t0
+
+
+class _ParamViewer(_Viewer):
+    """_Viewer whose SUBSCRIBEs carry `parameters`."""
+
+    async def subscribe(self, name, parameters=None):
+        def done(d, n=name):
+            self.done[n] = d
+        sub = SubscribedTrack(self.session, NS, name,
+                              on_object=self._on_object, on_done=done)
+        sub._quiet = True
+        await sub.subscribe(timeout=15.0, parameters=parameters)
+        self.subs[name] = sub
+        return sub
+
+
+async def _held_then_served(fabric, connect, fport, flow, params=None):
+    """Two SUBSCRIBEs ahead of the fabric's announcement wait, then are
+    served once it announces the tracks (`publish`) or their namespace
+    (`announce`)."""
+    pub = _pub_node(fport)
+    async with pub:
+        await _until(lambda: pub.connected() and fabric.node.connected())
+        viewer = _ParamViewer(await connect())
+        subs = [asyncio.create_task(viewer.subscribe(n, parameters=params))
+                for n in NAMES]
+        await asyncio.sleep(0.5)
+        assert not any(t.done() for t in subs)
+        if flow == "announce":
+            pub.announce(NS)
+        tracks = {n: pub.publish(NS, n, announce=flow == "publish")
+                  for n in NAMES}
+        await asyncio.gather(*subs)
+        feeder = _Feeder(tracks)
+        await _until(lambda: all(t.subscribed for t in tracks.values()))
+        g0 = feeder.groups
+        await _until(lambda: feeder.groups >= g0 + 4)
+        await feeder.stop()
+        await asyncio.sleep(0.2)
+        for n in NAMES:
+            _complete(viewer.got[n])
+
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flow", ["publish", "announce"])
 @_TRANSPORTS
-async def test_a_subscribe_before_the_announcement_is_held(flow, use_quic,
-                                                           monkeypatch):
-    monkeypatch.setattr(relay, "_hold_s", 3.0)
-    case = 2 * (flow == "announce") + (not use_quic)
+async def test_without_rendezvous_an_unannounced_track_is_refused_at_once(
+        use_quic):
+    case = 4 + (not use_quic)
     port, fport = _PORT + case, _FABRIC_PORT + case
     async with _relay(port, use_quic, fabric_port=fport) as (
             fabric, connect):
         pub = _pub_node(fport)
         async with pub:
             await _until(lambda: pub.connected() and fabric.node.connected())
-            viewer = _Viewer(await connect())
-            subs = [asyncio.create_task(viewer.subscribe(n)) for n in NAMES]
-            await asyncio.sleep(0.5)
-            assert not any(t.done() for t in subs)
-            if flow == "announce":
-                pub.announce(NS)
-            tracks = {n: pub.publish(NS, n, announce=flow == "publish")
-                      for n in NAMES}
-            await asyncio.gather(*subs)
-            feeder = _Feeder(tracks)
-            await _until(lambda: all(t.subscribed for t in tracks.values()))
-            g0 = feeder.groups
-            await _until(lambda: feeder.groups >= g0 + 4)
-            await feeder.stop()
-            await asyncio.sleep(0.2)
-            for n in NAMES:
-                _complete(viewer.got[n])
+            session = await connect()
+            results = await asyncio.gather(
+                *(_refused(session, n) for n in NAMES))
+        for code, waited in results:
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert waited < 1.0, waited
+        assert (NS_T, b"video") not in relay._tracks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow", ["publish", "announce"])
+@_TRANSPORTS
+async def test_a_rendezvous_subscribe_is_served_on_the_announcement(
+        flow, use_quic):
+    case = 2 * (flow == "announce") + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        await _held_then_served(fabric, connect, fport, flow,
+                                {relay.RENDEZVOUS_TIMEOUT: _RV_MS})
 
 
 @pytest.mark.asyncio
 @_TRANSPORTS
-async def test_a_subscribe_nothing_announces_is_refused_after_the_hold(
-        use_quic, monkeypatch):
-    monkeypatch.setattr(relay, "_hold_s", 0.5)
-    case = 4 + (not use_quic)
+async def test_a_rendezvous_nothing_announces_is_answered_timeout(use_quic):
+    case = 16 + (not use_quic)
     port, fport = _PORT + case, _FABRIC_PORT + case
     async with _relay(port, use_quic, fabric_port=fport) as (_f, connect):
         session = await connect()
-        loop = asyncio.get_running_loop()
-
-        async def refused(name):
-            sub = SubscribedTrack(session, NS, name)
-            sub._quiet = True
-            t0 = loop.time()
-            with pytest.raises(MOQTRequestError) as e:
-                await sub.subscribe(timeout=5.0)
-            return e.value.error_code, loop.time() - t0
-
-        for code, waited in await asyncio.gather(*map(refused, NAMES)):
-            assert code == RequestErrorCode.DOES_NOT_EXIST
-            assert 0.4 <= waited < 3.0
+        params = {relay.RENDEZVOUS_TIMEOUT: 500}
+        results = await asyncio.gather(
+            *(_refused(session, n, params) for n in NAMES))
+        for code, waited in results:
+            assert code == RequestErrorCode.TIMEOUT
+            assert 0.45 <= waited < 3.0, waited
         assert (NS_T, b"video") not in relay._tracks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["served", "refused"])
+@_TRANSPORTS
+async def test_the_startup_hold_waits_for_the_fabric(outcome, use_quic,
+                                                    monkeypatch):
+    monkeypatch.setattr(relay, "_hold_until", None)
+    case = 18 + 2 * (outcome == "refused") + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        if outcome == "served":
+            relay._begin_startup_hold(5.0)
+            await _held_then_served(fabric, connect, fport, "publish")
+            return
+        relay._begin_startup_hold(0.5)
+        session = await connect()
+        results = await asyncio.gather(*(_refused(session, n) for n in NAMES))
+        for code, waited in results:
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert waited < 1.0, waited
+        await asyncio.sleep(0.1)
+        code, waited = await _refused(session, NAMES[0])
+        assert code == RequestErrorCode.DOES_NOT_EXIST
+        assert waited < 0.3, waited
 
 
 # -- fabric PUBLISHes offered to SUBSCRIBE_TRACKS -------------------------
