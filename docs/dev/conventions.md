@@ -92,7 +92,7 @@ against, so docs say alpha and experimental. `examples/a2a_example.py` is on the
 `[tool.ruff]` in `pyproject.toml`: `line-length = 100`, `select = ["E","F","W"]`,
 `ignore = ["E501"]`, with per-file ignores for the star-import modules. CI's `lint` job runs a
 pinned ruff and must pass. `types` runs a pinned `ty` and reports a count above
-`.github/ty-baseline` without failing the run; lower the baseline as diagnostics are fixed.
+`.github/ty-baseline` as a warning, never a failure; lower the baseline as diagnostics are fixed.
 Do not run `ruff format` across existing files: it reflows code the change never touched.
 
 The package ships `py.typed`, so downstream `mypy --strict` follows these annotations. Keep
