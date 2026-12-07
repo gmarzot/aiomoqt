@@ -2525,7 +2525,8 @@ class SubscribedTrack(Track):
                         group_order: Optional[GroupOrder] = None,
                         location_filter: Optional[LocationFilter] = None,
                         expected_trackname: Optional[str] = None,
-                        parameters: Optional[Dict[int, Any]] = None):
+                        parameters: Optional[Dict[int, Any]] = None,
+                        on_sent: Optional[Callable[[int], None]] = None):
         """Subscribe to the track.
 
         Auto-routed on trackname presence:
@@ -2551,6 +2552,8 @@ class SubscribedTrack(Track):
             expected_trackname: discovery only: wait for this track's
                 PUBLISH and drop the namespace's other tracks.
             parameters: extra parameters for a direct SUBSCRIBE.
+            on_sent: direct SUBSCRIBE only: called with its Request ID
+                as it is sent, before any reply is parsed.
         """
         if self.trackname is not None:
             params = dict(parameters or {})
@@ -2574,6 +2577,7 @@ class SubscribedTrack(Track):
                 # Registered before SUBSCRIBE goes out: a PUBLISH_DONE
                 # can be parsed before this await resumes.
                 on_done=self._publish_done_handler(),
+                on_sent=on_sent,
             )
             if getattr(ok, 'request_id', None) is not None:
                 self.request_id = ok.request_id

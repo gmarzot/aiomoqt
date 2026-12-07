@@ -164,6 +164,8 @@ FAILOVER_REPAIR_MS = 2000
 HA_KEEPALIVE_S = 10.0
 # -Q/-W: the feeds key of the publisher session.
 _PUBLISHER = 'publisher'
+# TS lane: frames kept for its track until it starts.
+_EARLY_MAX = 4096
 
 
 def parse_args():
@@ -219,6 +221,12 @@ def parse_args():
              'history (pub_media --fetch-history). '
              'Default: 0, no repair')
     ts_group.add_argument(
+        '--fec', action='store_true',
+        help='Experimental. Take the Reed-Solomon repair tracks the '
+             'catalog lists for the mpeg2ts track (pub_media --fec-repair; '
+             'draft-ramadan-moq-fec-core-01) and rebuild lost objects from '
+             'them before the output passes them. Not with --ha or -Q/-W')
+    ts_group.add_argument(
         '--ha', choices=HA_MODES, default=None,
         help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
              'track (or with no mpeg2ts flag, its media tracks) received as '
@@ -241,8 +249,13 @@ def parse_args():
     ts_group.add_argument(
         '--arrival-log', type=str, default=None, metavar='FILE',
         help='Write a JSON line per PCR: pcr (27 MHz), arrival_ns and '
-             'release_ns, wall clock; src (live or fetch) and rx_ns, its '
-             'object\'s network arrival, wall clock')
+             'release_ns, wall clock; src (live, fetch or, with --fec, '
+             'fec) and rx_ns, its '
+             'object\'s network arrival, wall clock. Also a line per '
+             'object as it is received, before ordering, and as it is '
+             'output or discarded: event, track, group, subgroup, object, '
+             'size, rx_ns, src, then at_ns and, when discarded, the reason '
+             '(late, early, expired, rejected or duplicate)')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
                         help='Write a JSON line per LOC frame received: '
@@ -278,16 +291,19 @@ def parse_args():
                              'else 500)')
     parser.add_argument('--delivery-timeout', type=int, default=0,
                         metavar='MS',
-                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT asked of '
-                             'the publisher in every media track SUBSCRIBE '
-                             '(MOQT §8): it resets a subgroup MS late '
-                             'instead of delivering it. Here, each mpeg2ts '
-                             'object (and, with --ha, each LOC object behind '
-                             'a repair) is due its media time plus MS: a gap '
-                             'is skipped once an object held behind it is '
-                             'due, and --repair asks only for what can '
-                             'arrive by then. 0 sets none, and the output '
-                             f'waits {msfts.HOLD_S:g} s for a gap. Default: 0')
+                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in '
+                             'every media track SUBSCRIBE (MOQT §8): the '
+                             'publisher resets a subgroup MS late instead of '
+                             'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--deadline', type=int, default=None, metavar='MS',
+                        help='Receiver playout deadline: each mpeg2ts object '
+                             '(and, with --ha, each LOC object behind a '
+                             'repair) is due its media time plus MS; a gap is '
+                             'skipped once an object held behind it is due, '
+                             'and --repair asks only for what can arrive by '
+                             f'then. 0 sets none: the output waits '
+                             f'{msfts.HOLD_S:g} s for a gap. Default: '
+                             '--delivery-timeout')
     parser.add_argument('--report', type=str, default=None, metavar='PATH',
                         help='With --analyze: write interval and summary '
                              'rows as CSV to PATH (- = stdout); JSON lines '
@@ -334,8 +350,15 @@ def parse_args():
         parser.error('--report requires --analyze')
     if args.repair < 0:
         parser.error('--repair: milliseconds, or 0 for none')
+    if args.fec and (args.ha or args.listen):
+        parser.error('--fec takes one relay or publisher: not with --ha '
+                     'or -Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
+    if args.deadline is None:
+        args.deadline = args.delivery_timeout
+    elif args.deadline < 0:
+        parser.error('--deadline: milliseconds, or 0 for none')
     if args.ts_playout is not None:
         if args.ts_playout <= 0:
             parser.error('--ts-playout must be positive')
@@ -577,7 +600,10 @@ class _TsLane:
         self.packet_size = TS_PACKET
         self.init: Optional[bytes] = None
         self._started = False
-        self._log = None
+        path = getattr(args, 'arrival_log', None)
+        self._log = open(path, 'w') if path else None
+        self.object_log = (None if self._log is None
+                           else tsplayout.ObjectLog(self._log))
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self.switches = 0
@@ -585,6 +611,9 @@ class _TsLane:
         self._next = None
         self._parked: list = []
         self._park_timer = None
+        # Frames that came before start(): its track's go out once it
+        # starts.
+        self._early: list = []
         # --ha or -Q/-W: the feeds; with --ha the counts at the last
         # interval.
         self.feeds: Optional[Union[MsftsFeeds, MediaFeeds]] = None
@@ -597,8 +626,6 @@ class _TsLane:
         if args.ts_out:
             self.sink = _ts_sink(args.ts_out, self.packet_size)
         if args.analyze or args.ts_playout is not None or args.arrival_log:
-            if args.arrival_log:
-                self._log = open(args.arrival_log, 'w')
             self.player = tsplayout.TsPlayout(
                 args.ts_playout, late=args.ts_late, break_ms=args.break_ms,
                 pcr_pid=entry.extra.get('mpeg2tsPcrPid'),
@@ -612,6 +639,9 @@ class _TsLane:
         self._use_clock(track)
         if self.player is not None and self.player.release:
             self._task = asyncio.ensure_future(self._play())
+        early, self._early = self._early, []
+        for args in early:
+            self.on_frame(*args)
 
     def follow(self, entry, track, init: Optional[bytes] = None) -> None:
         """Go on in `track` (catalog entry `entry`, initialization data
@@ -671,6 +701,12 @@ class _TsLane:
             self.player.timeline(records)
 
     def on_frame(self, name, frame, group_id, object_id) -> None:
+        if self.track is None:
+            if len(self._early) < _EARLY_MAX:
+                self._early.append((name, frame, group_id, object_id))
+            else:
+                self.stale += 1
+            return
         if name != self.name:
             nxt = self._next
             if nxt is not None and name == nxt[0].name:
@@ -734,6 +770,9 @@ class _TsLane:
                                   expired=t.repairs_expired,
                                   skipped=t.repairs_skipped,
                                   late=t.repairs_late)
+        if kind != 'interval' and getattr(t, 'fec', None) is not None:
+            body['fec'] = dict(rebuilt=t.rebuilt, failed=t.fec.failed,
+                               discarded=t.fec.discarded)
         if self.feeds is not None:
             body['reconnects'] = self.feeds.rejoins
             if self.args.ha:
@@ -787,7 +826,10 @@ class _TsLane:
                     sink.write(rest)
         if sink is not None:
             sink.close()
-        if self._log is not None:
+        if self._log is not None and self.object_log is not None:
+            self.object_log.close()
+            if p is not None:
+                p.arrival_log = None
             self._log.close()
 
 
@@ -1572,28 +1614,33 @@ async def run(args):
     feeds = None
     listen = getattr(args, 'listen', False)
     pub_feeds: Optional[MediaFeeds] = None
+    delivery_timeout = getattr(args, 'delivery_timeout', 0)
+    deadline = getattr(args, 'deadline', delivery_timeout)
     if getattr(args, 'ha', None) or listen:
         def _on_feed(feed_session):
             if lane.player is not None and sub is not None and lane.name:
                 asyncio.ensure_future(_follow_timeline(
                     feed_session, args.namespace, sub.catalog, lane,
                     lane.name))
-        dt = getattr(args, 'delivery_timeout', 0)
         if listen:
             # The tracks follow the publisher session across reconnects.
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=dt)
+                delivery_timeout=delivery_timeout, deadline_ms=deadline)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed,
+                               delivery_timeout=delivery_timeout,
+                               deadline_ms=deadline)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                repair_s=args.repair / 1000,
-                               on_subscribed=_on_feed, delivery_timeout=dt)
+                               on_subscribed=_on_feed,
+                               delivery_timeout=delivery_timeout,
+                               deadline_ms=deadline)
         lane.feeds = feeds
 
     # --ha on media tracks: the catalog through every relay up.
@@ -1697,11 +1744,13 @@ async def run(args):
             track_filter=_select,
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
-            feeds=feeds, delivery_timeout=getattr(args, 'delivery_timeout', 0))
+            feeds=feeds, delivery_timeout=delivery_timeout,
+            deadline_ms=deadline, fec=getattr(args, 'fec', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
         sub.on_frame = _on_frame
+        sub.object_log = lane.object_log
         if args.frame_log:
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
@@ -1832,31 +1881,32 @@ async def run(args):
                 frame_log.close()
             for t in catalog_tasks:
                 t.cancel()
-    if ts_mode:
-        return _ts_status(args, lane)
-    for line in _feeds_lines(args, feeds):
-        _status(line)
-    if writers is None:
+        # Before the session closes: a peer that is gone delays that.
+        if ts_mode:
+            return _ts_status(args, lane)
+        for line in _feeds_lines(args, feeds):
+            _status(line)
+        if writers is None:
+            return rc
+        for name in sorted(set(writers.counts) | set(sub.tracks)):
+            line = f"  {name}: {writers.counts.get(name, 0)} frames"
+            track = sub.tracks.get(name)
+            rejected = getattr(track, 'objects_rejected', None)
+            if rejected is not None:
+                line += f", {rejected} rejected"
+            _status(line)
+        if args.pipe is None:
+            files = [os.path.basename(fh.name) for fh in writers.h264.values()]
+            files += [n for n, f in (("video.ivf", writers.ivf),
+                                     ("audio.wav", writers.wav),
+                                     ("audio.aac", writers.aac)) if f]
+            files += [os.path.basename(fh.name)
+                      for fh in writers.cmaf.values()
+                      if fh is not sys.stdout.buffer]
+            files += [os.path.basename(fh.name) for fh in writers.ts.values()]
+            _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
+                    f"play each with ffplay")
         return rc
-    for name in sorted(set(writers.counts) | set(sub.tracks)):
-        line = f"  {name}: {writers.counts.get(name, 0)} frames"
-        track = sub.tracks.get(name)
-        rejected = getattr(track, 'objects_rejected', None)
-        if rejected is not None:
-            line += f", {rejected} rejected"
-        _status(line)
-    if args.pipe is None:
-        files = [os.path.basename(fh.name) for fh in writers.h264.values()]
-        files += [n for n, f in (("video.ivf", writers.ivf),
-                                 ("audio.wav", writers.wav),
-                                 ("audio.aac", writers.aac)) if f]
-        files += [os.path.basename(fh.name)
-                  for fh in writers.cmaf.values()
-                  if fh is not sys.stdout.buffer]
-        files += [os.path.basename(fh.name) for fh in writers.ts.values()]
-        _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
-                f"play each with ffplay")
-    return rc
 
 
 def _ha_lines(feeds) -> list:
@@ -1900,6 +1950,8 @@ def _ts_status(args, lane: _TsLane) -> int:
                      f"objects, {track.repairs_expired} expired, "
                      f"{track.repairs_skipped} skipped, "
                      f"{track.repairs_late} late")
+        if getattr(track, 'fec', None) is not None:
+            line += f", FEC {track.rebuilt} rebuilt"
     if lane.switches:
         line += f", {lane.switches} track switches"
     feeds = lane.feeds
@@ -1907,6 +1959,10 @@ def _ts_status(args, lane: _TsLane) -> int:
     if p is not None and p.model is not None:
         line += (f"; playout {p.buffer_ms} ms: {p.model.late} late, "
                  f"{p.model.breaks} breaks")
+    if track is not None:
+        line += (f"; {track.order.skipped_objects} objects passed over, "
+                 f"{track.order.short_groups} groups cut short, "
+                 f"{track.resets} streams reset")
     _status(line)
     for ln in _feeds_lines(args, feeds):
         _status(ln)

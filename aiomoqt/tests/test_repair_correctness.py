@@ -648,6 +648,7 @@ async def test_arrival_log_marks_live_and_fetched_pcrs(draft, use_quic,
                      lambda: got[-3:])
     lane.close()
     lines = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert all('event' not in r for r in lines)
     assert {'pcr', 'arrival_ns', 'release_ns', 'src', 'rx_ns'} == set(
         lines[0])
     by_src = {s: [r for r in lines if r['src'] == s] for s in ('live',

@@ -5544,6 +5544,7 @@ class _MOQTSessionMixin:
         on_object: Optional[Callable] = None,
         on_done: Optional[Callable] = None,
         on_reply: Optional[Callable] = None,
+        on_sent: Optional[Callable[[int], None]] = None,
     ) -> Optional[MOQTMessage]:
         """Subscribe to a track with configurable options.
 
@@ -5560,7 +5561,9 @@ class _MOQTSessionMixin:
         sees any object. A d20
         FILL_PARAMETERS fill stream comes under this Request ID:
         await_fetch_done() waits for it, and its objects reach
-        on_fetch_object or register_fetch_object_handler()."""
+        on_fetch_object or register_fetch_object_handler(). `on_sent` is
+        called with the Request ID as SUBSCRIBE is sent, before any reply
+        or object is parsed."""
         if parameters is None:
             parameters = {}
         if location_filter is not None and not uses_location_filter(
@@ -5598,6 +5601,8 @@ class _MOQTSessionMixin:
         if on_done is not None:
             self.register_publish_done_handler(request_id, on_done)
         self._send_request(request_id, message)
+        if on_sent is not None:
+            on_sent(request_id)
 
         if not wait_response:
             return message

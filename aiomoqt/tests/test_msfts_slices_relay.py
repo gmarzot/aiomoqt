@@ -1,8 +1,8 @@
 """MSFTS slice subgroups through the interop relay: pub_media
 --msfts-subgroup-ms to sub_media byte for byte; two sliced tracks on one
 session, a slice reset by the publisher's delivery timeout lost alone or
-repaired by FETCH; two publishers merged, one joining ahead partway into
-a group."""
+repaired by FETCH, a delayed one kept behind a reset one; two publishers
+merged, one joining ahead partway into a group."""
 import asyncio
 import contextlib
 import time
@@ -11,6 +11,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.messages import SubgroupHeader
 from aiomoqt.types import MOQTMessageType, StreamResetCode
 from aiomoqt.tests._certs import CERT, KEY
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
@@ -247,12 +248,100 @@ async def test_a_timed_out_slice_is_not_repaired(draft, use_quic):
                      spans=spans[n], late=sub.order.late,
                      skipped=sub.order.skipped)
         assert sub.sliced and (dt or spans[n]), state
+        assert sub.resets == len(resets[n]), state
         for g, sg in dt:
             assert not any(
                 (fg, fo) <= (g, sg) and (g < lg or (g == lg and (
                     not eo or sg < eo))) for fg, fo, lg, eo in spans[n]), state
         assert locs == sorted(set(locs)) and locs[-_PER_GROUP:] == last, state
         assert all(p == _payload(g, o) for g, o, p in got[n]), state
+
+
+class _ResetAndDelayed(PublishedTrack):
+    """Groups of 12 objects in slices at 0, 4 and 8: slice 0 is reset
+    after object 1, and slice 4 is sent last."""
+
+    groups = 8
+
+    async def generate(self, session, track_alias):
+        async def write(g, sg, oids, end=False):
+            sid = await session.open_uni_stream()
+            hdr = SubgroupHeader(
+                track_alias=track_alias, group_id=g, subgroup_id=sg,
+                publisher_priority=128, extensions_present=True,
+                prof=session._profile)
+            session.stream_write(sid, hdr.serialize().data)
+            for o in oids:
+                session.stream_write(sid, hdr.next_object(
+                    payload=_payload(g, o), object_id=o).data,
+                    end_stream=end and sg != 8 and o == oids[-1])
+            if end and sg == 8:
+                session.stream_write(sid, hdr.end_group(object_id=12).data,
+                                     end_stream=True)
+            return sid
+        for g in range(self.groups):
+            first = await write(g, 0, (0, 1))
+            await write(g, 8, range(8, 12), end=True)
+            await asyncio.sleep(0.04)
+            session.stream_reset(first, StreamResetCode.DELIVERY_TIMEOUT)
+            await asyncio.sleep(0.04)
+            await write(g, 4, range(4, 8), end=True)
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(1.0)
+
+
+@requires_certs
+@_DRAFTS
+@_TRANSPORTS
+async def test_a_delayed_slice_behind_a_reset_one_is_delivered(draft,
+                                                               use_quic):
+    """With a receiver deadline only what the reset took is missing, on
+    two tracks of one session."""
+    port = _PORT + 40 + 2 * (draft == 22) + (not use_quic)
+    server = MOQTServer(host='localhost', port=port, certificate=CERT,
+                        private_key=KEY, path='/', use_quic=use_quic,
+                        supported_drafts=draft)
+    names = ('a', 'b')
+    got = {n: [] for n in names}
+    subs = {}
+    ready = asyncio.get_running_loop().create_future()
+
+    async def on_publish_namespace(session, msg):
+        session.publish_namespace_ok(msg)
+        ready.set_result(session)
+    server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE,
+                            on_publish_namespace)
+    handle = await server.serve()
+    want = [(g, o) for g in range(_ResetAndDelayed.groups)
+            for o in range(12) if o not in (2, 3)]
+    try:
+        client = MOQTClient('localhost', port, path='/', use_quic=use_quic,
+                            verify_tls=False, supported_drafts=draft)
+        async with client.connect() as ps:
+            await ps.client_session_init()
+            for n in names:
+                _ResetAndDelayed(ps, _NS, n, object_size=TS_PACKET).attach()
+            await ps.publish_namespace(namespace=_NS, wait_response=True)
+            rx = await asyncio.wait_for(ready, 5)
+            for n in names:
+                subs[n] = MsftsTrackSubscriber(
+                    rx, _NS, n, deadline_s=0.4,
+                    on_frame=lambda f, g, o, n=n: got[n].append(
+                        (g, o, bytes(f.payload))))
+                await subs[n].subscribe()
+            deadline = time.monotonic() + 15
+            while (any(len(got[n]) < len(want) for n in names)
+                   and time.monotonic() < deadline):
+                await asyncio.sleep(0.05)
+    finally:
+        handle.close()
+    for n in names:
+        assert [(g, o) for g, o, _p in got[n]] == want, n
+        assert all(p == _payload(g, o) for g, o, p in got[n]), n
+        order = subs[n].order
+        assert subs[n].resets == _ResetAndDelayed.groups, n
+        assert (order.late, order.skipped_objects) == (
+            0, 2 * _ResetAndDelayed.groups), n
 
 
 # -- two publishers ---------------------------------------------------------
@@ -264,7 +353,6 @@ class _ClockedSlices(rf._Clocked):
     joining = False
 
     async def generate(self, session, track_alias):
-        from aiomoqt.messages import SubgroupHeader
         from aiomoqt.types import SUBGROUP_ID_FIRST_OBJ
         loop = asyncio.get_running_loop()
         sub = self._sub_for(session)

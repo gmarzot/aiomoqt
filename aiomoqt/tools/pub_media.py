@@ -93,14 +93,15 @@ from aiomoqt.media import (
     StreamMapping,
 )
 from aiomoqt.media.catalog import (
-    INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY, INIT_TYPE_TRACK_PROPERTY,
-    MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF, PACKAGING_LOC,
-    PACKAGING_LOCMAF, PACKAGING_MPEG2TS, STREAM_MAPPING_OBJECT,
+    CATALOG_TRACK_NAME, INIT_TYPE_INLINE, INIT_TYPE_OBJECT_PROPERTY,
+    INIT_TYPE_TRACK_PROPERTY, MEDIA_PACKAGINGS, MSF_VERSION, PACKAGING_CMAF,
+    PACKAGING_LOC, PACKAGING_LOCMAF, PACKAGING_MPEG2TS, STREAM_MAPPING_OBJECT,
 )
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
-from aiomoqt.media import analytics, msfts
+from aiomoqt.media import analytics, fec, msfts
+from aiomoqt.media.broadcast import FEC_BLOCK_SPAN_S, FecMsftsTrackPublisher
 from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
@@ -190,7 +191,8 @@ def parse_args():
                              'as one mpeg2ts track (draft-gregoire-moq-'
                              'msfts-02, as moq2ts --unmodified), named '
                              'program-<PAT program number>, or mux for a '
-                             'multi-program stream (-T NAME prefixes it), '
+                             'multi-program stream (-T NAME prefixes it; '
+                             '--msfts-track NAME replaces it), '
                              'and its MSF media timeline <name>.timeline. '
                              'Groups start at the first program\'s random '
                              'access points; the PAT and PMT ride the '
@@ -198,6 +200,13 @@ def parse_args():
                              'arrive, no pacing. A PSI change to the program '
                              'number, or from one program to several or '
                              'back, ends the track and publishes the next.')
+    parser.add_argument('--msfts-track', metavar='NAME', default=None,
+                        help='With --msfts: the track name, as given (-T '
+                             'does not apply). NAME and NAME.timeline are '
+                             'PUBLISHed right after setup, before the '
+                             'input\'s PSI is read; the catalog follows '
+                             'once it is. A PAT change that starts a new '
+                             'track names it as -T NAME would.')
     parser.add_argument('--msfts-packets', type=int,
                         default=msfts.DEFAULT_PACKETS, metavar='N',
                         help='With --msfts: TS packets per object, sent '
@@ -220,6 +229,24 @@ def parse_args():
                              'reset then loses that subgroup, not the rest '
                              'of the group (default: 0, one subgroup per '
                              'group)')
+    parser.add_argument('--fec-repair', type=int, default=0, metavar='M',
+                        help='Experimental. With --msfts: Reed-Solomon '
+                             'repair (draft-ramadan-moq-fec-core-01, '
+                             'object carriage): M repair objects per block '
+                             'of --fec-block objects, sent as datagrams at '
+                             'priority 240 on <name>/repair and listed in '
+                             'the catalog, so a subscriber that takes them '
+                             '(sub_media --fec) rebuilds up to M lost '
+                             'objects per block. Default: 0, off')
+    parser.add_argument('--fec-block', type=int, default=_FEC_BLOCK,
+                        metavar='N',
+                        help='Experimental. With --fec-repair: objects per '
+                             'block; a block also closes '
+                             f'{FEC_BLOCK_SPAN_S * 1000:g} ms after it opens. '
+                             'Objects are cut into symbols of at most '
+                             f'{fec.MAX_SYMBOL_SIZE} bytes, and a block '
+                             'and its repair hold at most 255 symbols '
+                             f'(default: {_FEC_BLOCK})')
     parser.add_argument('--input', type=str, default=None, metavar='URL',
                         help='Publish anything FFmpeg opens (HLS or DASH '
                              'playlist, file, ...) as CMAF tracks, paced '
@@ -302,11 +329,12 @@ def parse_args():
     pub_mode.add_argument('--pub-both', action='store_true',
                           help='PUBLISH_NAMESPACE plus per-track PUBLISH '
                                '(relays that want both)')
-    parser.add_argument('--forward', type=int, default=0, choices=(0, 1),
+    parser.add_argument('--forward', type=int, default=None, choices=(0, 1),
                         help='Initial Forward State in PUBLISH (§9.13). '
-                             '0 (default): send nothing until PUBLISH_OK, '
-                             'SUBSCRIBE or an update carries forward=1. '
-                             '1: start right after PUBLISH.')
+                             '0: send nothing until PUBLISH_OK, SUBSCRIBE '
+                             'or an update carries forward=1. 1: start '
+                             'right after PUBLISH. Default: 1 with --msfts, '
+                             'else 0.')
     parser.add_argument('--no-catalog', action='store_true',
                         help='Publish no catalog track (LOC only): '
                              'receivers configure from the media; '
@@ -451,8 +479,11 @@ def parse_args():
         _check_msfts(parser, args)
     elif args.msfts_packets != msfts.DEFAULT_PACKETS:
         parser.error('--msfts-packets applies to --msfts only')
+    elif args.msfts_track is not None:
+        parser.error('--msfts-track applies to --msfts only')
     elif args.msfts_subgroup_ms:
         parser.error('--msfts-subgroup-ms applies to --msfts only')
+    _check_fec(parser, args)
     if args.input:
         if args.packaging == PACKAGING_LOC:
             parser.error('--input publishes cmaf or locmaf packaging')
@@ -566,6 +597,12 @@ def _check_msfts(parser, args) -> None:
         parser.error('--msfts needs --ts')
     if not 1 <= args.msfts_packets <= _MSFTS_MAX_PACKETS:
         parser.error(f'--msfts-packets must be 1-{_MSFTS_MAX_PACKETS}')
+    if args.msfts_track is not None:
+        if args.trackname:
+            parser.error('--msfts-track names the track: -T does not apply')
+        if args.msfts_track in ('', CATALOG_TRACK_NAME):
+            parser.error(f'--msfts-track: {args.msfts_track!r} is not a '
+                         f'track name')
     for flag, on in (
             ('--packaging', args.packaging not in (None, PACKAGING_LOC)),
             ('--ts-cadence', args.ts_cadence is not None),
@@ -585,6 +622,41 @@ def _check_msfts(parser, args) -> None:
              args.audio_frames_per_group is not None)):
         if on:
             parser.error(f'{flag} does not apply to --msfts')
+
+
+# --fec-block default: objects per block.
+_FEC_BLOCK = 16
+
+
+def _check_fec(parser, args) -> None:
+    """--fec-repair protects an mpeg2ts track only, within K + P <= 255."""
+    if args.fec_repair < 0:
+        parser.error('--fec-repair: repair objects per block, or 0 for none')
+    if not args.fec_repair:
+        if args.fec_block != _FEC_BLOCK:
+            parser.error('--fec-block applies with --fec-repair only')
+        return
+    if not args.msfts:
+        parser.error('--fec-repair protects MSFTS tracks only (--ts --msfts)')
+    if args.fec_block < 1:
+        parser.error('--fec-block must be at least 1')
+    cfg = _fec_config(args, msfts.M2TS_PACKET, 'x')
+    if cfg.source_symbols + cfg.repair_symbols > fec.RS_MAX_SYMBOLS:
+        parser.error(f'--fec-block {args.fec_block} and --fec-repair '
+                     f'{args.fec_repair} make {cfg.source_symbols} + '
+                     f'{cfg.repair_symbols} symbols of '
+                     f'{cfg.symbol_size} bytes; at most '
+                     f'{fec.RS_MAX_SYMBOLS}')
+
+
+def _fec_config(args, packet_size: int, name: str) -> fec.FecConfig:
+    """K and P count symbols: each a full object's share, T the size that
+    splits a full object into the fewest datagram-sized symbols."""
+    largest = (args.msfts_packets * packet_size + fec.UNIT_OVERHEAD
+               + len(fec.immutable_properties(0, True)))
+    t, s = fec.symbol_size(largest)
+    return fec.FecConfig(args.fec_block * s, t, [
+        fec.RepairLayer(f'{name}/repair', args.fec_repair * s)])
 
 
 def _group_id(text: str) -> int:
@@ -1162,14 +1234,12 @@ def _now_us() -> int:
     return int(time.time() * 1_000_000)
 
 
-def _open_msfts(args, fh=None):
+def _open_msfts(args, fh=None, packager=None):
     """Read the stream until the PAT and the first program's PMT are in;
-    returns (fh, packager, objects so far)."""
+    returns (fh, packager, objects so far). The packets before the first
+    random access point lead the first object."""
     fh = fh or _ts_input(args.ts)
-    per_object = args.msfts_subgroup_ms == SUBGROUP_OBJECT
-    packager = msfts.TsPackager(
-        args.msfts_packets, per_object=per_object,
-        slice_ms=0 if per_object else args.msfts_subgroup_ms)
+    packager = packager or _msfts_packager(args)
     first = []
     while not packager.ready:
         if packager.packets_in > _MSFTS_PSI_PACKETS:
@@ -1182,20 +1252,33 @@ def _open_msfts(args, fh=None):
     return fh, packager, first
 
 
+def _msfts_packager(args) -> msfts.TsPackager:
+    per_object = args.msfts_subgroup_ms == SUBGROUP_OBJECT
+    return msfts.TsPackager(
+        args.msfts_packets, lead=True, per_object=per_object,
+        slice_ms=0 if per_object else args.msfts_subgroup_ms)
+
+
 def _msfts_name(args, packager) -> str:
-    """The track name the stream's PSI gives: program-<PAT program
-    number>, or mux for a multiplex; -T NAME prefixes it, NAME-program-N
-    or NAME-mux."""
+    """--msfts-track NAME for the first track, else the name the
+    stream's PSI gives: program-<PAT program number>, or mux for a
+    multiplex; -T NAME or a later track's --msfts-track NAME prefixes it,
+    NAME-program-N or NAME-mux."""
+    given = getattr(args, 'msfts_track', None)
+    if given is not None and packager.generation == 1:
+        return given
+    prefix = args.trackname or given
     if packager.mode == msfts.MODE_UNMODIFIED_MULTIPLEX:
         name = 'mux'
     else:
         programs = packager.programs
         name = f'program-{programs[0][0] if programs else 1}'
-    return f'{args.trackname}-{name}' if args.trackname else name
+    return f'{prefix}-{name}' if prefix else name
 
 
-# A new track's objects wait this long for its first subscriber, so a
-# receiver that follows the catalog to it misses none.
+# Without --delivery-timeout, a track's objects wait this long for its
+# first forwarding subscriber, so a receiver that follows the catalog to
+# it misses none.
 _SWITCH_HOLD_S = 2.0
 
 
@@ -1219,8 +1302,23 @@ class _MsftsRun:
         self.timeline_track: Any = None
         self.timeline: Optional[MediaTimeline] = None
         self._timeline_stats = _TrackStats()
-        self._backlog: Optional[list] = None
-        self._backlog_at = 0.0
+        # Objects held until the track forwards to a peer; None once it has.
+        self._backlog: Optional[list] = []
+        self.hold_s = (args.delivery_timeout / 1000 if args.delivery_timeout
+                       else _SWITCH_HOLD_S)
+
+    @property
+    def fec(self) -> Optional[fec.FecConfig]:
+        """--fec-repair: this generation's FEC instance."""
+        if not getattr(self.args, 'fec_repair', 0):
+            return None
+        return _fec_config(self.args, self.packager.packet_size, self.name)
+
+    def tracks(self) -> list:
+        """This generation's published tracks."""
+        return [t for t in (self.track, self.timeline_track,
+                            *getattr(self.track, 'repair_tracks', ()))
+                if t is not None]
 
     def catalog(self) -> Catalog:
         """This generation's catalog: its track, its timeline, the PAT
@@ -1231,6 +1329,11 @@ class _MsftsRun:
             target_latency=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
+        cfg = self.fec
+        if cfg is not None:
+            entry.extra['fec'] = [cfg.instance()]
+            tracks += [CatalogTrack.from_dict(e)
+                       for e in cfg.repair_entries(self.name)]
         return Catalog(version=_msf_version(self.args),
                        generatedAt=int(time.time() * 1000), tracks=tracks,
                        initDataList=[InitData.from_bytes(
@@ -1241,9 +1344,21 @@ class _MsftsRun:
         group its objects start at."""
         self.pub = pub
         history = self.args.fetch_history
-        self.track = pub.add_track(msfts.MsftsTrackPublisher(
-            self.session, self.args.namespace, self.name,
-            fetch_history_bytes=history))
+        cfg = self.fec
+        if cfg is None:
+            self.track = pub.add_track(msfts.MsftsTrackPublisher(
+                self.session, self.args.namespace, self.name,
+                fetch_history_bytes=history))
+        else:
+            self.track = pub.add_track(FecMsftsTrackPublisher(
+                self.session, self.args.namespace, self.name, fec=cfg,
+                fetch_history_bytes=history))
+            for t in self.track.repair_tracks:
+                pub.add_track(t)
+            print(f"  {self.name}: FEC (experimental) reed-solomon, "
+                  f"{cfg.source_symbols} + {cfg.repair_symbols} symbols of "
+                  f"{cfg.symbol_size} bytes per block on "
+                  f"{cfg.layers[0].name}")
         if self.args.timestamp_mapping:
             self.track.frindell = msfts.PcrTimestamps(
                 first_group + getattr(self.args, 'initial_group_id', 0),
@@ -1253,30 +1368,42 @@ class _MsftsRun:
         self.timeline_track = pub.add_track(MediaTimelinePublisher(
             self.session, self.args.namespace, timeline_name(self.name),
             fetch_history_bytes=history))
-        return [self.track, self.timeline_track]
+        return self.tracks()
 
     async def send(self, o) -> None:
         if o.track != self.generation:
             await self._next(o.track, o.group)
-        if self._backlog is not None:
-            self._backlog.append(o)
+        held = self._backlog
+        if held is not None:
+            if held or o.key:
+                held.append(o)
+            else:
+                self.stats[self.name].dropped += 1
             await self.drain()
             return
         await self._send(o)
 
-    async def drain(self) -> None:
-        """Release a new track's held objects once it has a subscriber;
-        past the hold, drop them as a live start would."""
+    async def drain(self, final: bool = False) -> None:
+        """Send the held objects in order once the track forwards to a
+        peer. Until then the groups whose head is older than `hold_s` go,
+        so what is held starts at a group head no older than that;
+        `final` drops it all."""
         held = self._backlog
         if held is None:
             return
-        if self.track.demand[0] > 0:
+        if self.track.producing:
             self._backlog = None
             for o in held:
                 await self._send(o)
-        elif time.monotonic() - self._backlog_at > _SWITCH_HOLD_S:
-            self._backlog = None
-            self.stats[self.name].dropped += len(held)
+            return
+        n = len(held)
+        if not final:
+            oldest = _now_us() - int(self.hold_s * 1_000_000)
+            n = next((i for i, o in enumerate(held)
+                      if o.key and o.at_us >= oldest), len(held))
+        if n:
+            del held[:n]
+            self.stats[self.name].dropped += n
 
     @property
     def holding(self) -> bool:
@@ -1302,10 +1429,9 @@ class _MsftsRun:
     async def _next(self, generation: int, first_group: int) -> None:
         """End this generation's tracks and publish the next's."""
         old = self.name
-        for t in (self.track, self.timeline_track):
-            if t is not None:
-                await t.finish()
-                self.pub.remove_track(t.trackname)
+        for t in self.tracks():
+            await t.finish()
+            self.pub.remove_track(t.trackname)
         self.stats.pop(old, None)
         self.generation = generation
         self.name = _msfts_name(self.args, self.packager)
@@ -1319,7 +1445,6 @@ class _MsftsRun:
             cat.tracks, cat.initDataList = fresh.tracks, fresh.initDataList
         await _republish(self.pub)
         self._backlog = []
-        self._backlog_at = time.monotonic()
         print(f"  {old}: the PSI changed a track field; ended it, "
               f"publishing {self.name}")
 
@@ -1346,9 +1471,8 @@ class _MsftsRun:
         await _republish(self.pub)
 
     async def finish(self) -> None:
-        for t in (self.track, self.timeline_track):
-            if t is not None:
-                await t.finish()
+        for t in self.tracks():
+            await t.finish()
 
 
 # A new track's backlog checks for its subscriber this often.
@@ -1405,9 +1529,13 @@ async def _feed_msfts(run: _MsftsRun, fh, first, args):
             objs, eof = packager.close(), True
     if isinstance(fh, UdpInput):
         fh.close()
-    if run.holding:
-        run._backlog_at = 0.0
+    # At the end of the input, what is held still waits its hold for a
+    # subscriber.
+    until = time.monotonic() + (run.hold_s if eof else 0.0)
+    while run.holding and time.monotonic() < until:
+        await asyncio.sleep(_HOLD_POLL_S)
         await run.drain()
+    await run.drain(final=True)
     await run.finish()
 
 
@@ -2368,8 +2496,65 @@ async def _open_ts(opener, args):
         raise
 
 
+async def _open_endpoints(endpoints) -> list:
+    """Dial every endpoint; the ones up. A relay that cannot be reached
+    is left out; the run fails only when none can."""
+    await asyncio.gather(*(ep.open() for ep in endpoints))
+    up = [ep for ep in endpoints if ep.session is not None]
+    if not up:
+        print("  error: no relay reachable")
+        raise SystemExit(EXIT_UNAVAILABLE)
+    return up
+
+
+async def _connect_then_read(endpoints, args):
+    """--msfts: open the input, set up the sessions, then read the
+    input's PSI off the loop; (endpoints up, _open_msfts()). With
+    --msfts-track the PSI is left to _read_psi(). The sessions close on
+    a failure."""
+    fh = _ts_input(args.ts)
+    try:
+        up = await _open_endpoints(endpoints)
+        if args.msfts_track is not None:
+            return up, (fh, _msfts_packager(args), [])
+        return up, await asyncio.get_running_loop().run_in_executor(
+            None, _open_msfts, args, fh)
+    except BaseException:
+        if isinstance(fh, (UdpInput, SrtInput)):
+            fh.close()
+        await _close_endpoints(endpoints)
+        raise
+
+
+async def _read_psi(msfts_in) -> None:
+    """Read the PSI _connect_then_read() left, off the loop; the
+    objects so far join its list."""
+    fh, packager, first = msfts_in
+    _, _, objs = await asyncio.get_running_loop().run_in_executor(
+        None, _open_msfts, None, fh, packager)
+    first += objs
+
+
+def _forward(args) -> int:
+    """PUBLISH's Forward State: --forward, else 1 for --msfts, whose
+    objects may go before PUBLISH_OK on every draft, and 0 otherwise."""
+    if args.forward is not None:
+        return args.forward
+    return 1 if args.ts and getattr(args, 'msfts', False) else 0
+
+
 async def _run(args, events: Optional[_MttEvents]) -> str:
-    """The run; 'duration' or 'signal' for how it ended."""
+    """The run; 'duration' or 'signal' for how it ended. Its sessions
+    close however it ends."""
+    endpoints: list = []
+    try:
+        return await _run_on(args, events, endpoints)
+    finally:
+        await _close_endpoints(endpoints)
+
+
+async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
+    """_run() on `endpoints`, filled with one _Endpoint per URL."""
     _cli.apply_logging(args)
     libquicr = apply_compat(getattr(args, 'compat', ''))
     urls = args.url if isinstance(args.url, list) else [args.url]
@@ -2384,13 +2569,16 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     live = _open_live_h264(args) if args.h264 else None
     if live:
         videos = [live[3]]
-    msfts_in = (await _open_ts(_open_msfts, args)
-                if args.ts and getattr(args, 'msfts', False) else None)
-    msfts_run = None
-    if msfts_in:
+    endpoints += [_Endpoint(u, r, args, libquicr)
+                  for u, r in zip(urls, relays)]
+    msfts_on = bool(args.ts and getattr(args, 'msfts', False))
+    msfts_in = msfts_run = up = None
+    if msfts_on:
         args.no_audio = True
+        # Sessions first: the handshake stays off the media path.
+        up, msfts_in = await _connect_then_read(endpoints, args)
         msfts_run = _MsftsRun(args, msfts_in[1], None)
-    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_in
+    ts = (await _open_ts(_open_live_ts, args) if args.ts and not msfts_on
           else None)
     ts_audio = None
     if ts:
@@ -2424,12 +2612,13 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     if ingest is not None:
         catalog = _build_ingest_catalog(args, ingest)
     elif msfts_run is not None:
-        catalog = msfts_run.catalog()
+        # None until _read_psi() with --msfts-track.
+        catalog = msfts_run.catalog() if msfts_run.packager.ready else None
     else:
         catalog = _build_catalog(args, videos, mp4_audio or ts_audio,
                                  chunkers)
     # Republished catalogs are this object, so the entry stays in them.
-    if args.analytics:
+    if args.analytics and catalog is not None:
         catalog.publishTracks = [_analytics_track(args)]
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
@@ -2458,11 +2647,11 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
     if args.start_at is not None:
         _check_start_at(args.start_at, grid, _grid(v_time) == grid)
 
-    endpoints = [_Endpoint(u, r, args, libquicr)
-                 for u, r in zip(urls, relays)]
     print(f"  relay: {', '.join(str(r) for r in relays)}  "
           f"namespace: {args.namespace}")
-    print(f"  tracks: {', '.join(t.name for t in catalog.tracks)}")
+    names = ([t.name for t in catalog.tracks] if catalog is not None
+             else [msfts_run.name, timeline_name(msfts_run.name)])
+    print(f"  tracks: {', '.join(names)}")
     async with contextlib.AsyncExitStack() as stack:
         if ingest is not None:
             stack.callback(ingest.close)
@@ -2470,13 +2659,8 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
             if opened and isinstance(opened[0], (UdpInput, SrtInput)):
                 stack.callback(opened[0].close)
         stack.push_async_callback(_close_endpoints, endpoints)
-        # A relay that cannot be reached is left out; the run fails only
-        # when none can.
-        await asyncio.gather(*(ep.open() for ep in endpoints))
-        up = [ep for ep in endpoints if ep.session is not None]
-        if not up:
-            print("  error: no relay reachable")
-            raise SystemExit(EXIT_UNAVAILABLE)
+        if up is None:
+            up = await _open_endpoints(endpoints)
         ready = [dict(url=ep.url,
                       state='up' if ep.session is not None else 'down',
                       draft=ep.draft) for ep in endpoints]
@@ -2618,8 +2802,19 @@ async def _run(args, events: Optional[_MttEvents]) -> str:
                     clock=clock))
         start = dict(announce_namespace=(args.pub_ns or args.pub_both),
                      publish_track=(not args.pub_ns or args.pub_both),
-                     forward=args.forward)
-        await pub.start(**start)
+                     forward=_forward(args))
+        if catalog is not None or not start['announce_namespace']:
+            await pub.start(**start)
+        if catalog is None and msfts_run is not None:
+            # --msfts-track: the tracks are PUBLISHed; the catalog
+            # follows the PSI. An announced namespace waits for it.
+            await _read_psi(msfts_in)
+            catalog = msfts_run.catalog()
+            if args.analytics:
+                catalog.publishTracks = [_analytics_track(args)]
+            await pub.add_catalog(catalog)
+            if start['announce_namespace']:
+                await pub.start(**start)
         print("  publishing...")
         for ep in up:
             await _start_analytics(ep, pub, stats, args)

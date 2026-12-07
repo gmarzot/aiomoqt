@@ -3,6 +3,8 @@ boundaries on PCR time, the publisher's streams, the delivery timeout
 per subgroup, the receiver's order and repair, and the merge's join rule
 per subgroup."""
 import asyncio
+import io
+import json
 from collections import defaultdict
 
 import pytest
@@ -15,6 +17,7 @@ from aiomoqt.media.msfts import (
     TsPackager,
 )
 from aiomoqt.media.order import MediaOrder
+from aiomoqt.media.tsplayout import ObjectLog
 from aiomoqt.messages.data import ObjectHeader, SubgroupHeader
 from aiomoqt.types import (
     SUBGROUP_ID_EXPLICIT, SUBGROUP_ID_FIRST_OBJ, ObjectStatus,
@@ -245,6 +248,7 @@ def test_order_cut_goes_on_at_the_next_slice():
     assert got == [(0, 0), (0, 1)]
     got = [(g, o) for g, o, _ in q.cut(0, 2, 0.0)]
     assert got == [(0, 4), (0, 5)] and q.skipped == 0
+    assert (q.skipped_objects, q.short_groups) == (2, 0)
 
 
 def test_order_cut_before_the_next_slice_arrives():
@@ -259,6 +263,7 @@ def test_order_cut_of_the_last_slice_goes_to_the_next_group():
     _push_all(q, [(0, 0, False), (0, 1, False), (0, 2, True)])
     assert _push_all(q, [(1, 0, False)]) == []
     assert [(g, o) for g, o, _ in q.cut(0, 3, 0.0)] == [(1, 0)]
+    assert (q.skipped_objects, q.short_groups) == (0, 1)
 
 
 def test_order_a_later_cut_waits_its_turn():
@@ -267,6 +272,29 @@ def test_order_a_later_cut_waits_its_turn():
     q.cut(0, 3, 0.0)
     got = _push_all(q, [(0, 2, True), (0, 6, True), (0, 1, False)])
     assert got == [(0, 1), (0, 2), (0, 6)]
+
+
+def test_order_cut_with_a_budget_keeps_a_delayed_slice():
+    # Slices at 0, 4 and 8: slice 0 is cut at 2, slice 4 comes last.
+    q = MediaOrder(budget_s=0.4)
+    assert _push_all(q, [(0, 0, False), (0, 1, False), (0, 8, True),
+                         (0, 9, False)]) == [(0, 0), (0, 1)]
+    assert q.cut(0, 2, 0.02) == []
+    assert _push_all(q, [(0, 4, True), (0, 5, False), (0, 6, False),
+                         (0, 7, False)], now=0.03) == []
+    assert q.deadline == pytest.approx(0.4)
+    assert q.timeout(0.39) == []
+    assert [o for _g, o, _i in q.timeout(0.4)] == [4, 5, 6, 7, 8, 9]
+    assert (q.late, q.skipped, q.skipped_objects) == (0, 1, 2)
+
+
+def test_order_cut_with_a_budget_skips_a_lost_slice_at_the_deadline():
+    q = MediaOrder(budget_s=0.4)
+    _push_all(q, [(0, 0, False), (0, 1, False), (0, 8, True)])
+    q.cut(0, 2, 0.02)
+    assert [o for _g, o, _i in q.timeout(0.4)] == [8]
+    assert _push_all(q, [(0, 4, True)], now=0.41) == []
+    assert (q.late, q.skipped, q.skipped_objects) == (1, 1, 6)
 
 
 def test_order_end_of_group_waits_for_a_missing_slice():
@@ -303,6 +331,7 @@ def test_order_lost_slices_in_a_row_cost_one_deadline():
     assert len(out_at) == 2000 - len(lost)
     assert max(out_at[o] - o * 0.0005 for o in out_at) <= 0.4 + 1e-9
     assert q.skipped == 3 and q.late == 0
+    assert (q.skipped_objects, q.short_groups) == (len(lost), 0)
 
 
 class _Obj:
@@ -337,6 +366,107 @@ async def test_a_reset_slice_loses_only_itself():
     sub._on_object(end, 0, 0, 0, 6)
     assert got[-1] == (1, 0) and sub.sliced
     assert sub.order.skipped == 0 and sub.order.late == 0
+    assert (sub.resets, sub.order.skipped_objects) == (1, 2)
+
+
+async def test_a_reset_group_counts_as_one_stream():
+    got = []
+    sub = MsftsTrackSubscriber(object(), 'ns', 't',
+                               on_frame=lambda f, g, o: got.append((g, o)))
+    _arrive(sub, 0, 0, 0)
+    sub._stream_ended(0, 0, clean=False)
+    _arrive(sub, 1, 0, 0)
+    sub._stream_ended(1, 0, clean=True)
+    assert got == [(0, 0), (1, 0)] and not sub.sliced
+    assert (sub.resets, sub.order.skipped_objects) == (1, 0)
+
+
+@pytest.mark.parametrize('budget', [None, 0.4], ids=['hold', 'deadline'])
+def test_order_timeout_counts_what_it_passes_over(budget):
+    q = MediaOrder(hold_s=0.4, budget_s=budget)
+    _push_all(q, [(0, 0, False), (0, 5, False)])
+    assert [(g, o) for g, o, _ in q.timeout(0.5)] == [(0, 5)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (1, 4, 0)
+    # Group 0's end and the head of group 1 never arrive.
+    _push_all(q, [(1, 3, False)], now=1.0)
+    assert [(g, o) for g, o, _ in q.timeout(1.5)] == [(1, 3)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (2, 7, 1)
+    # Group 1 ended; only the head of group 2 is missing.
+    q.end_group(1, 1.5)
+    _push_all(q, [(2, 2, False)], now=2.0)
+    assert [(g, o) for g, o, _ in q.timeout(2.5)] == [(2, 2)]
+    assert (q.skipped, q.skipped_objects, q.short_groups) == (3, 9, 1)
+
+
+async def test_a_timed_out_slice_is_not_fetched_while_it_holds_the_order():
+    """With a deadline and repair, the order waits behind a slice reset
+    with DELIVERY_TIMEOUT, and nothing FETCHes it meanwhile."""
+    got, sent = [], []
+
+    class Session:
+        def fetch(self, *a, **kw):
+            sent.append(kw)
+            raise RuntimeError
+    sub = MsftsTrackSubscriber(Session(), 'ns', 't', repair_s=1.0,
+                               deadline_s=0.2,
+                               on_frame=lambda f, g, o: got.append((g, o)))
+    _arrive(sub, 0, 0, 0)
+    _arrive(sub, 0, 1, 1)
+    end = _Obj(0, 2)
+    end.status = ObjectStatus.END_OF_GROUP
+    sub._on_object(end, 0, 0, 0, 1)
+    got.clear()
+    for o in (0, 1):
+        _arrive(sub, 1, 0, o)
+    _arrive(sub, 1, 8, 8)
+    sub._stream_ended(1, 0, clean=False,
+                      reset_code=StreamResetCode.DELIVERY_TIMEOUT)
+    for o in (4, 5, 6, 7):
+        _arrive(sub, 1, 4, o)
+    await asyncio.sleep(0.15)
+    assert got == [(1, 0), (1, 1)] and not sent
+    await asyncio.sleep(0.15)
+    assert got == [(1, o) for o in (0, 1, 4, 5, 6, 7, 8)] and not sent
+    assert (sub.resets, sub.order.late) == (1, 0)
+
+
+async def test_the_object_log_says_what_became_of_each_object():
+    out = io.StringIO()
+    sub = MsftsTrackSubscriber(object(), 'ns', 't', deadline_s=0.05,
+                               on_frame=lambda *_a: None)
+    sub.object_log = ObjectLog(out)
+    sub.order.start_at(1, 0)
+    _arrive(sub, 0, 0, 9)                    # before the start
+    _arrive(sub, 1, 0, 0)
+    _arrive(sub, 1, 2, 2)
+    _arrive(sub, 1, 2, 2)                    # a second copy
+    bad = _Obj(1, 3)
+    bad.payload = b'\x00' * 10
+    sub._on_object(bad, 10, 5, 1, 2)
+    await asyncio.sleep(0.1)                 # object 1 is passed over
+    _arrive(sub, 1, 0, 1)
+    rows = [json.loads(ln) for ln in out.getvalue().splitlines()]
+    assert [(r['event'], r['group'], r['object'], r.get('reason'))
+            for r in rows] == [
+        ('received', 0, 9, None), ('discarded', 0, 9, 'early'),
+        ('received', 1, 0, None), ('output', 1, 0, None),
+        ('received', 1, 2, None), ('discarded', 1, 2, 'duplicate'),
+        ('received', 1, 2, None),
+        ('received', 1, 3, None), ('discarded', 1, 3, 'rejected'),
+        ('output', 1, 2, None),
+        ('received', 1, 1, None), ('discarded', 1, 1, 'late')]
+    base = {'event', 'track', 'group', 'subgroup', 'object', 'size', 'rx_ns',
+            'src'}
+    for r in rows:
+        assert set(r) == base | {
+            'received': set(), 'output': {'at_ns'},
+            'discarded': {'at_ns', 'reason'}}[r['event']]
+        assert (r['track'], r['src']) == ('t', 'live')
+    assert [r['subgroup'] for r in rows if r['object'] == 2] == [2] * 4
+    assert next(r for r in rows if r['object'] == 3)['rx_ns'] == 5000
+    sub.object_log.close()
+    _arrive(sub, 1, 2, 4)
+    assert len(out.getvalue().splitlines()) == len(rows)
 
 
 async def test_a_reset_slice_is_fetched_up_to_the_next():
@@ -453,3 +583,4 @@ def test_order_cut_goes_on_at_a_slice_of_a_later_group():
     assert _push_all(q, [(2, 5, True), (2, 6, False)]) == []
     got = [(g, o) for g, o, _ in q.cut(0, 2, 0.0)]
     assert got == [(2, 5), (2, 6)]
+    assert (q.skipped_objects, q.short_groups) == (5, 1)
