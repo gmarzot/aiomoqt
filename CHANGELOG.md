@@ -2,7 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
-- `cancel_fetch()` cancels a FETCH whose `await_fetch_done()` timed out before its data stream opened: it did nothing, so expired mpeg2ts and LOC repairs and `sub_media`'s join fill were still sent in full. A second `await_fetch_done()` after a timeout waits again; it raised CancelledError.
+- `cancel_fetch()` works after `await_fetch_done()` timed out before the data stream opened; expired repairs were still sent in full.
 - `sub_media --deadline`: after a reset slice of an mpeg2ts track, the objects behind it wait until due, as behind any other gap; a slice that was only delayed was dropped. Without a deadline the order still goes on at once.
 - `--arrival-log` also has a line per mpeg2ts object as it is received, before ordering, and as it is output or discarded, with the reason (`aiomoqt.media.tsplayout.ObjectLog`, `MediaSubscriber.object_log`); its PCR lines are unchanged.
 - `A2aAgent.subscribe_to_task()` no longer yields an update the Task it just yielded already holds, when the subscription starts between the two.
