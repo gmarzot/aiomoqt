@@ -2444,7 +2444,7 @@ class _RelayedTrack:
         self._turn = 0
         # A one-object subgroup held for fanout_open() until its end
         # follows: ((group, subgroup), item, subscribers).
-        self._whole = None
+        self._whole: tuple | None = None
         # The datagram fanout, once a datagram object meets FANOUT_MIN
         # subscribers.
         self._fanout_dg = None
@@ -3784,8 +3784,10 @@ class _RelayedTrack:
         """At the next item, the held subgroup goes by fanout_open() if
         that item is its end, else to each subscriber's lane. The ids of
         the subscribers written whole, or None."""
-        key, item, ds = self._whole
-        self._whole = None
+        whole, self._whole = self._whole, None
+        if whole is None:
+            return None
+        key, item, ds = whole
         if (status in _STREAM_ENDS and key == (gid, sgid) and _fanout
                 and not _fanout_paused and not self._finished):
             return self._whole_open(item, ds, (oid, status))
