@@ -685,3 +685,10 @@ def stream_band_table(rank: int = 0, ranks: int = 1, *,
     low = 1 if discipline == "fifo" else 0
     return bytes(STREAM_BAND_DATA_FLOOR + 2 * (start + p * width // 256) | low
                  for p in range(256))
+
+
+def fill_band(table: bytes, publisher_priority: int) -> int:
+    """Band for a fill fetch stream: one level ahead of the live streams of
+    its publisher priority (d22 §5.1.2 rule 4), within its subscriber
+    priority's bands `table`."""
+    return max(table[0], table[publisher_priority] - 2)

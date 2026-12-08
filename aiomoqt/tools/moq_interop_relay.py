@@ -176,7 +176,7 @@ from aiomoqt.types import (
     ParamType,
     RequestErrorCode, SCHEDULING, SessionCloseCode, StreamResetCode,
     SubscribeDoneCode,
-    parse_draft_spec, to_stream_priority,
+    fill_band, parse_draft_spec, to_stream_priority,
 )
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, SendLane,
                               SubgroupTimer, properties_charge,
@@ -665,10 +665,11 @@ def _band_of(priority, discipline) -> int:
 
 
 def _stream_band(session, priority, subscriber_priority=None,
-                 fetch=False) -> int:
+                 fetch=False, fill=False) -> int:
     """Transport band for a downstream data stream of this publisher
     priority under a request of this subscriber priority; with `fetch`,
-    a FETCH's, below every live band on the session."""
+    a FETCH's, below that subscriber priority's live bands; with `fill`,
+    a fill's, ahead of its publisher priority's live band."""
     if priority is None or not 0 <= priority <= 255:
         priority = 128
     sched = getattr(session, 'stream_scheduling', None) or STREAM_SCHEDULING
@@ -678,6 +679,8 @@ def _stream_band(session, priority, subscriber_priority=None,
     sub = 128 if subscriber_priority is None else subscriber_priority
     if fetch:
         return table(sub, sched, fetch=True)[priority]
+    if fill:
+        return fill_band(table(sub, sched), priority)
     return table(sub, sched)[priority]
 
 
@@ -834,7 +837,8 @@ class _Downstream:
 
     __slots__ = ("session", "alias", "request_id", "forward", "window",
                  "joined_at", "replaying", "location_filter", "group_order",
-                 "fills", "range_params", "filters", "lane", "lost",
+                 "fills", "fill_rebands", "range_params", "filters", "lane",
+                 "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
                  "bytes_sent", "largest_sent", "priority", "reply_start")
 
@@ -863,6 +867,8 @@ class _Downstream:
         self.group_order = None
         # Fill fetch stream tasks; cancelling one resets its stream.
         self.fills: set = set()
+        # Request ID -> moves the open fill stream to its band now.
+        self.fill_rebands: dict = {}
         # Range Filter parameters in effect (§3.3.2), and their compiled
         # form for this track; None passes every object.
         self.range_params: dict = {}
@@ -3506,6 +3512,8 @@ class _RelayedTrack:
         if self._bands.get(sk) == table:
             return
         self._bands[sk] = table
+        for reband in list(d.fill_rebands.values()):
+            reband()
         for k, (stream_id, header) in self._streams.items():
             if k[0] == sk:
                 p = header.publisher_priority
@@ -6444,10 +6452,30 @@ async def _serve_fill(track, d, request_id, fill, rng,
             _counted_fetch(objs, track, source, up_keys),
             () if tail is None else (tail,))
         serving = True
-        await session.serve_fetch(
-            request_id, served, group_order=order,
-            stream_priority=_stream_band(session, objs[0][5] if objs else None,
-                                         d.priority))
+        prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+        # §5.1.2 rules 3 and 4: older groups, and the start of the open
+        # one, go first only in ascending order.
+        first = (order == int(d.group_order or GroupOrder.ASCENDING)
+                 == int(GroupOrder.ASCENDING))
+        pub = objs[0][5] if objs else None
+
+        def band():
+            return _stream_band(session, pub,
+                                d.priority if prio is None else prio,
+                                fill=first)
+        reband = partial(_reband_fetch, session, request_id, band)
+        hold = getattr(session, 'hold_subscriber_priority', None)
+        if prio is None:
+            d.fill_rebands[request_id] = reband
+        elif hold is not None:
+            hold(('fill', request_id), prio, reband)
+        try:
+            await session.serve_fetch(request_id, served, group_order=order,
+                                      stream_priority=band())
+        finally:
+            d.fill_rebands.pop(request_id, None)
+            if prio is not None and hold is not None:
+                hold(('fill', request_id), None)
         logger.info(f"relay: fill {track.key} request {request_id} served "
                     f"{len(objs)} object(s) {start}..{end} from {source}")
     except asyncio.CancelledError:

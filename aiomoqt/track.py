@@ -35,7 +35,7 @@ from .types import (
     FetchType, MOQTRequestError, MOQTStreamStopped, ParamType, FilterType,
     ForwardingPreference, GroupOrder, LOC_TIMESTAMP, ObjectStatus,
     RequestErrorCode, StreamResetCode, SubscribeDoneCode,
-    SCHEDULING, STREAM_BAND_PADDING, to_stream_priority,
+    SCHEDULING, STREAM_BAND_PADDING, fill_band, to_stream_priority,
 )
 from .delivery import (
     PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, HeadTrace,
@@ -522,7 +522,8 @@ class _Subscription:
                  'subscribe_request_id', 'subscribers', 'state', '_forward',
                  'done', 'stream_count', '_generating', 'delivery', 'joining',
                  '_window', 'open_streams', 'end_status', 'senders',
-                 'fill_streams', 'fills', 'location_filter', 'group_order',
+                 'fill_streams', 'fills', 'fill_rebands', 'location_filter',
+                 'group_order',
                  'object_timeout', 'subgroup_timeout', 'updated_request',
                  'priorities', 'tasks')
 
@@ -558,6 +559,8 @@ class _Subscription:
         # tasks serving them.
         self.fill_streams = 0
         self.fills: set = set()
+        # Request ID -> moves the open fill stream to its band now.
+        self.fill_rebands: Dict[int, Callable] = {}
         # The subscription's Location Filter and group order, for fills.
         self.location_filter = None
         self.group_order = None
@@ -898,10 +901,11 @@ class PublishedTrack(Track):
 
     def _stream_band(self, session, priority: Optional[int] = None,
                      sub=None, subscriber_priority: Optional[int] = None,
-                     fetch: bool = False) -> int:
+                     fetch: bool = False, fill: bool = False) -> int:
         """Transport band for this track's data streams on `session`, under
         the peer's subscriber priority (§5.1.2) or `subscriber_priority`;
-        with `fetch`, for a FETCH, below every live one."""
+        with `fetch`, for a FETCH, below that priority's live ones; with
+        `fill`, for a fill, ahead of its publisher priority's."""
         if self.stream_priority is not None:
             if fetch:
                 return min(self.stream_priority + 2, STREAM_BAND_PADDING - 1)
@@ -917,6 +921,8 @@ class PublishedTrack(Track):
         disc = self._scheduling(session)
         if fetch:
             return table(subscriber_priority, disc, fetch=True)[pub]
+        if fill:
+            return fill_band(table(subscriber_priority, disc), pub)
         return table(subscriber_priority, disc)[pub]
 
     def _set_priority(self, sub, request_id: int,
@@ -949,6 +955,8 @@ class PublishedTrack(Track):
             sender.band = self._stream_band(session, sender.priority, sub)
             if sender.stream_id is not None:
                 session.set_stream_priority(sender.stream_id, sender.band)
+        for reband in list(sub.fill_rebands.values()):
+            reband()
 
     def _chain(self, session, track_alias: int) -> Optional[int]:
         """Transport stream chain of this track's streams to `session`
@@ -1664,11 +1672,32 @@ class PublishedTrack(Track):
                 logger.info(f"Track: fill for request {msg.request_id} "
                             f"failed: no object history")
                 return
-            await session.serve_fill(
-                msg, self._history, largest,
-                subscription_filter=sub.location_filter,
-                group_order=sub.group_order,
-                stream_priority=self._stream_band(session, sub=sub))
+            rid = msg.request_id
+            fill = msg.parameters[D20ParamType.FILL_PARAMETERS]
+            prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+            # d22 §5.1.2 rules 3 and 4: older groups, and the start of the
+            # open one, go first only in ascending order.
+            orders = {int(o or GroupOrder.ASCENDING) for o in (
+                sub.group_order,
+                fill.get(ParamType.GROUP_ORDER) or sub.group_order)}
+            band = partial(self._stream_band, session, sub=sub,
+                           subscriber_priority=prio,
+                           fill=orders == {int(GroupOrder.ASCENDING)})
+            reband = partial(self._reband_fetch, session, rid, band)
+            holder = ('fill', id(self), rid)
+            if prio is None:
+                sub.fill_rebands[rid] = reband
+            else:
+                session.hold_subscriber_priority(holder, prio, reband)
+            try:
+                await session.serve_fill(
+                    msg, self._history, largest,
+                    subscription_filter=sub.location_filter,
+                    group_order=sub.group_order, stream_priority=band())
+            finally:
+                sub.fill_rebands.pop(rid, None)
+                if prio is not None:
+                    session.hold_subscriber_priority(holder, None)
         except asyncio.CancelledError:
             pass  # serve_fetch reset the stream
         except Exception:

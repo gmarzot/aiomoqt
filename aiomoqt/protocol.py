@@ -4652,7 +4652,7 @@ class _MOQTSessionMixin:
     # bands, every FETCH after every subscription.
     _prio_holders: Optional[dict] = None
     _prio_ranks: Optional[dict] = None
-    # ((fetch, subscriber priority), discipline) -> band_table() result.
+    # ((subscriber priority, fetch), discipline) -> band_table() result.
     _band_tables: Optional[dict] = None
 
     def data_stream_band(self, publisher_priority: int,
@@ -4671,11 +4671,11 @@ class _MOQTSessionMixin:
                    fetch: bool = False) -> bytes:
         """Bands by publisher priority for a request of this subscriber
         priority: the session's distinct subscriber priorities each take a
-        slice of the data bands (§5.1.2), FETCHes (`fetch`) the slices
-        after every subscription's, so their streams are never more urgent
-        than the session's live ones; one rank keeps to_stream_priority's."""
+        slice of the data bands (§5.1.2), a FETCH's (`fetch`) right after
+        the subscriptions' of the same subscriber priority; one rank keeps
+        to_stream_priority's."""
         disc = discipline or self.stream_scheduling
-        key = (bool(fetch), subscriber_priority)
+        key = (subscriber_priority, bool(fetch))
         tables = self._band_tables
         if tables is not None:
             table = tables.get((key, disc))
@@ -4705,7 +4705,7 @@ class _MOQTSessionMixin:
         if holders is None:
             holders = self._prio_holders = {}
         old = holders.get(holder)
-        key = None if priority is None else (bool(fetch), priority)
+        key = None if priority is None else (priority, bool(fetch))
         if key is None:
             if old is None:
                 return
@@ -6166,28 +6166,21 @@ class _MOQTSessionMixin:
         """Cancel a FETCH this end sent: FETCH_CANCEL at d16; from d18
         its request stream is terminated (§3.3.2). Its data stream is
         stopped, objects still in flight are dropped, its object handler
-        is unregistered and await_fetch_done() returns False. Returns
-        False, doing nothing, for an unknown or finished FETCH."""
+        is unregistered and await_fetch_done() returns False. From d20
+        also a fill, by the Request ID of its SUBSCRIBE or REQUEST_UPDATE:
+        only its stream is stopped, the subscription goes on (d22 §3.4.1).
+        Returns False, doing nothing, for an unknown or finished FETCH."""
         stream_id = self._fetch_stream_by_request.get(request_id)
         fut = self._fetch_done_futures.get(request_id)
         if stream_id is None and (fut is None or fut.done()):
             return False
-        if not any(isinstance(m, Fetch)
-                   for m in self._subscriptions.get(request_id) or ()):
+        fill = self._fill_requests.pop(request_id, None) is not None
+        if not fill and not any(isinstance(m, Fetch) for m in
+                                self._subscriptions.get(request_id) or ()):
             return False
         # A data stream that opens later is refused at admission.
-        self._subscriptions.pop(request_id, None)
-        if self._profile.control_uni_pair:
-            sid = self._bidi_streams.pop(request_id, None)
-            if sid is not None:
-                self._forget_fetch_stream(sid)
-                if not (self._request_stream_ends or {}).get(
-                        sid, 0) & self._LOCAL_HALF:
-                    self.stream_reset(sid, StreamResetCode.CANCELLED)
-                self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
-            self._fail_waiting_updates(request_id, "cancelled")
-        else:
-            self.send_control_message(FetchCancel(request_id=request_id))
+        if not fill:
+            self._cancel_fetch_request(request_id)
         self._fetch_object_handlers.pop(request_id, None)
         if stream_id is not None:
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
@@ -6200,8 +6193,23 @@ class _MOQTSessionMixin:
         self._fetch_done_results[request_id] = False
         while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
             self._fetch_done_results.popitem(last=False)
-        control_log.info(f"MOQT: fetch cancelled: request_id={request_id}")
+        control_log.info(f"MOQT: {'fill' if fill else 'fetch'} cancelled: "
+                         f"request_id={request_id}")
         return True
+
+    def _cancel_fetch_request(self, request_id: int) -> None:
+        self._subscriptions.pop(request_id, None)
+        if not self._profile.control_uni_pair:
+            self.send_control_message(FetchCancel(request_id=request_id))
+            return
+        sid = self._bidi_streams.pop(request_id, None)
+        if sid is not None:
+            self._forget_fetch_stream(sid)
+            if not (self._request_stream_ends or {}).get(
+                    sid, 0) & self._LOCAL_HALF:
+                self.stream_reset(sid, StreamResetCode.CANCELLED)
+            self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+        self._fail_waiting_updates(request_id, "cancelled")
 
     @staticmethod
     def _joining_filter(fetch_type: int, joining_start: int) -> LocationFilter:

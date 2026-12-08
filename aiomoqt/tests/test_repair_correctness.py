@@ -334,13 +334,13 @@ async def test_loc_expired_repair_is_cancelled():
     assert not rep._pending
 
 
-# -- 5: FETCH bands below live, no I/O -----------------------------------------------------
+# -- 5: FETCH bands against live, no I/O -----------------------------------------------------
 
 class _BandSession(_MOQTSessionMixin):
     stream_scheduling = "round_robin"
 
 
-def test_fetch_bands_rank_after_every_subscription():
+def test_fetch_bands_rank_by_subscriber_priority_then_after_live():
     s = object.__new__(_BandSession)
     moved = []
     s.hold_subscriber_priority('live-a', 128, lambda: moved.append('a'))
@@ -349,10 +349,11 @@ def test_fetch_bands_rank_after_every_subscription():
     for prio in (0, 128, 129):
         s.hold_subscriber_priority(('fetch', prio), prio, fetch=True)
     assert set(moved) == {'a', 'b'}        # live moved for the FETCHes
-    live_max = max(max(s.band_table(128)), max(s.band_table(200)))
-    for prio in (0, 128, 129):
-        assert min(s.band_table(prio, fetch=True)) > live_max, prio
-        assert s.data_stream_band(0, prio, fetch=True) > live_max
+    order = [s.band_table(0, fetch=True), s.band_table(128),
+             s.band_table(128, fetch=True), s.band_table(129, fetch=True),
+             s.band_table(200)]
+    assert all(max(a) < min(b) for a, b in zip(order, order[1:]))
+    assert s.data_stream_band(0, 129, fetch=True) > s.data_stream_band(255)
     for prio in (0, 128, 129):
         s.hold_subscriber_priority(('fetch', prio), None)
     assert max(s.band_table(128)) < min(s.band_table(200))
@@ -450,13 +451,15 @@ def _lose_tail(sub):
 
 def _pace_fetches(session, seconds, sids=None):
     """Delay each write of the FETCH streams `session` serves, noting
-    their stream IDs in `sids`."""
+    their Request ID by stream ID in `sids`."""
     orig = session.stream_write_drain
 
     async def paced(sid, data, end_stream=False, **kw):
-        if sid in (session._served_fetch_streams or {}).values():
+        rid = next((r for r, i in (session._served_fetch_streams or {}).items()
+                    if i == sid), None)
+        if rid is not None:
             if sids is not None:
-                sids.add(sid)
+                sids[sid] = rid
             await asyncio.sleep(seconds)
         return await orig(sid, data, end_stream=end_stream, **kw)
     session.stream_write_drain = paced
@@ -544,11 +547,11 @@ async def test_a_reset_tail_is_repaired_only_in_time(mode, draft, use_quic):
 @requires_certs
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", _DRAFTS)
-async def test_fetch_streams_band_below_live(draft, use_quic, monkeypatch):
-    """Two live tracks and two FETCHes on one publisher session, one at
-    the live subscriber priority + 1 and one more urgent than live: every
-    band the publisher gives a FETCH stream is above (less urgent than)
-    every band it gives a live stream while they are served."""
+async def test_fetch_streams_band_by_subscriber_priority(draft, use_quic,
+                                                        monkeypatch):
+    """Two live tracks and two FETCHes on one publisher session: while
+    they are served, the one at the live subscriber priority + 1 stays
+    above (less urgent than) every live band, the one at 0 below."""
     port = _port(41340, 0, draft, use_quic)
     seen = []
     orig_open = _MOQTSessionMixin.open_uni_stream
@@ -565,15 +568,17 @@ async def test_fetch_streams_band_below_live(draft, use_quic, monkeypatch):
     monkeypatch.setattr(_MOQTSessionMixin, "open_uni_stream", spy_open)
     monkeypatch.setattr(_MOQTSessionMixin, "set_stream_priority", spy_set)
     live = {n: 0 for n in _NAMES}
-    fetch_sids = set()
+    fetch_sids = {}
     async with _loopback(port, draft, use_quic) as (pub, rx, _tracks):
         _pace_fetches(pub, 0.05, fetch_sids)
-        window = []
+        held_at, held_to, prios = {}, {}, {}
         hold = pub.hold_subscriber_priority
 
         def held(holder, prio, *args, fetch=False, **kw):
             if fetch:
-                window.append((len(seen), prio))
+                held_at[holder[-1]], prios[holder[-1]] = len(seen), prio
+            elif holder.__class__ is tuple and prio is None:
+                held_to[holder[-1]] = len(seen)
             return hold(holder, prio, *args, fetch=fetch, **kw)
         pub.hold_subscriber_priority = held
         for n in _NAMES:
@@ -591,19 +596,21 @@ async def test_fetch_streams_band_below_live(draft, use_quic, monkeypatch):
                    for p in fetched}
         for p, msg in fetches.items():
             assert await rx.await_fetch_done(msg.request_id, timeout=10), p
-        end = len(seen)
 
     assert all(v == 2 * _PER_GROUP for v in fetched.values()), fetched
-    assert sorted(p for _, p in window if p is not None) == [0, 129], window
+    assert sorted(prios.values()) == [0, 129], prios
     assert len(fetch_sids) == 2, fetch_sids
-    start = window[0][0]
-    mine = [(sid, band) for s, sid, band in seen[start:end]
-            if s is pub and band is not None
-            and band >= STREAM_BAND_DATA_FLOOR]
-    fetch_bands = [b for sid, b in mine if sid in fetch_sids]
-    live_bands = [b for sid, b in mine if sid not in fetch_sids]
-    assert len(fetch_bands) >= 2 and live_bands, (fetch_bands, live_bands)
-    assert max(live_bands) < min(fetch_bands), (live_bands, fetch_bands)
+    for rid, prio in prios.items():
+        mine = [(sid, band) for s, sid, band in seen[held_at[rid]:held_to[rid]]
+                if s is pub and band is not None
+                and band >= STREAM_BAND_DATA_FLOOR]
+        bands = [b for sid, b in mine if fetch_sids.get(sid) == rid]
+        live = [b for sid, b in mine if sid not in fetch_sids]
+        assert bands and live, (prio, bands, live)
+        if prio == 0:
+            assert max(bands) < min(live), (bands, live)
+        else:
+            assert max(live) < min(bands), (bands, live)
 
 
 def _ts_payloads(g):
@@ -767,7 +774,7 @@ async def test_cancelled_fetch_stops_on_the_publisher(signal, draft, phase,
     live = []
     async with _loopback(port, draft, use_quic) as (pub, rx, _tracks):
         if phase == "serving":
-            _pace_fetches(pub, 0.02, sids)
+            _pace_fetches(pub, 0.02)
         orig_write = pub.stream_write_drain
 
         async def counted(sid, data, end_stream=False, **kw):
