@@ -6429,8 +6429,9 @@ async def _serve_fill(track, d, request_id, fill, rng,
                       filters=None) -> None:
     """A fill fetch stream from the cache, else from an upstream FETCH.
     Under FILL_TIMEOUT what neither holds is a Timed-Out gap (§9.20.5);
-    without it the fill fails, which is a reset (§3.4.1), after what an
-    upstream FETCH that was cut short brought."""
+    without it, an Unknown gap where an upstream FETCH was cut short
+    (§3.2.3), and with nothing to send the fill fails, which is a reset
+    (§3.4.1)."""
     session = d.session
     start, end = rng
     ns, name = track.key
@@ -6479,7 +6480,11 @@ async def _serve_fill(track, d, request_id, fill, rng,
         elif objs is None:
             # Cached while upstream was asked.
             objs = cached()
-            unknown = track.cut_within(start, end) if objs else []
+            if objs:
+                unknown = track.cut_within(start, end)
+        if unknown and not total:
+            objs, unknown = _with_held(track, objs, unknown, start, end)
+            objs = objs or None
         gap = tail = None
         if objs is None and timeout_ms is not None:
             # What is held, with Timed-Out gaps for a missing head or tail.
@@ -6489,8 +6494,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
                 gap = FetchObject(group_id=g if o else g - 1,
                                   object_id=o - 1 if o else U64_MAX,
                                   end_of_range=FETCH_FLAGS_END_TIMED_OUT)
-            if objs:
-                unknown = track.cut_within((g, o), end)
+            unknown = track.cut_within((g, o), end) if objs else []
             if objs and not track.holds_through(end):
                 tail = FetchObject(group_id=end[0], object_id=end[1],
                                    end_of_range=FETCH_FLAGS_END_TIMED_OUT)
@@ -6503,21 +6507,18 @@ async def _serve_fill(track, d, request_id, fill, rng,
         if order == int(GroupOrder.DESCENDING):
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
         served = _counted_fetch(objs, track, source, up_keys)
-        if unknown and total:
+        if unknown:
             served = _marked(served, unknown, order, session._profile,
-                             FETCH_FLAGS_END_TIMED_OUT,
-                             (start, end) if tail is None else None)
-        elif unknown:
-            served = _marked(served, unknown, order, session._profile)
+                             None if tail is not None else (start, end),
+                             FETCH_FLAGS_END_TIMED_OUT if total
+                             else FETCH_FLAGS_END_UNKNOWN)
         served = itertools.chain(() if gap is None else (gap,), served,
                                  () if tail is None else (tail,))
         serving = True
-        band = _stream_band(session, objs[0][5] if objs else None, d.priority)
-        if unknown and not total:
-            await _serve_cut(session, request_id, served, order, band)
-        else:
-            await session.serve_fetch(request_id, served, group_order=order,
-                                      stream_priority=band)
+        await session.serve_fetch(
+            request_id, served, group_order=order,
+            stream_priority=_stream_band(session, objs[0][5] if objs else None,
+                                         d.priority))
         logger.info(f"relay: fill {track.key} request {request_id} served "
                     f"{len(objs)} object(s) {start}..{end} from {source}"
                     f"{_cut_note(unknown)}")
@@ -6602,9 +6603,9 @@ def _skipped(a, b, descending) -> list:
     return _clipped(out, (0, 0), None)
 
 
-def _unfetched(items, lo, hi, descending) -> list:
-    """The spans of [lo, hi] a FETCH response that ended without a FIN
-    after `items`, its objects and End of Range markers, leaves unknown."""
+def _unfetched(items, lo, hi, descending, done=False) -> list:
+    """The spans of [lo, hi] a FETCH response leaves unknown after `items`,
+    its objects and End of Range markers; `done` once a FIN ended it."""
     spans, at = [], None
     for o in items:
         loc = (o.group_id, o.object_id)
@@ -6612,7 +6613,9 @@ def _unfetched(items, lo, hi, descending) -> list:
                               FETCH_FLAGS_END_TIMED_OUT):
             spans += [*_skipped(at, loc, descending), (loc, loc)]
         at = loc
-    if at is None:
+    if done:
+        pass
+    elif at is None:
         spans.append((lo, hi))
     elif descending:
         spans += [(_after(at), (at[0], U64_MAX)), (lo, _before((at[0], 0)))]
@@ -6621,11 +6624,11 @@ def _unfetched(items, lo, hi, descending) -> list:
     return _joined_spans(_clipped(spans, lo, hi))
 
 
-def _marked(served, unknown, order, prof, flag=FETCH_FLAGS_END_UNKNOWN,
-            rng=None):
+def _marked(served, unknown, order, prof, rng,
+            flag=FETCH_FLAGS_END_UNKNOWN):
     """The FetchObjects `served`, in group order `order`, with an End of
-    Range `flag` where they pass over a span of `unknown`; after the last
-    one only for a response to the range `rng`, which a FIN ends."""
+    Range `flag` where they pass over a span of `unknown`, and after the
+    last one up to the end of the range `rng` (None: not there)."""
     descending = int(order) == int(GroupOrder.DESCENDING)
     top = U64_MAX if prof.vi64 else MAX_OBJECT_ID
 
@@ -6652,27 +6655,13 @@ def _marked(served, unknown, order, prof, flag=FETCH_FLAGS_END_UNKNOWN,
             yield marker(last)
 
 
-async def _serve_cut(session, request_id, served, order, band) -> None:
-    """serve_fetch() for a response that stops short: its stream is reset,
-    not FINed, once it carries `served`. RESET_STREAM_AT delivers them all;
-    without it the reset waits until they have left the send ring."""
-    stream_id = await session.serve_fetch(
-        request_id, served, group_order=int(order), fin=False,
-        stream_priority=band)
-    quic, streams = session._quic, session._served_fetch_streams
-    try:
-        while (streams.get(request_id) == stream_id and _session_live(session)
-               and not quic.reset_stream_at_negotiated()
-               and quic.tx_data_ring_used(stream_id)):
-            await asyncio.sleep(0.01)
-    finally:
-        # Absent once the subscriber cancelled it, which reset it.
-        if streams.get(request_id) == stream_id:
-            del streams[request_id]
-            session.stream_reset(stream_id,
-                                 StreamResetCode.UNKNOWN_OBJECT_STATUS,
-                                 reliable_size=0xFFFFFFFF)
-            session._end_fetch_request(request_id)
+def _with_held(track, objs, unknown, start, end):
+    """`objs` with the cached objects of [start, end], and the spans of
+    `unknown` without them."""
+    held = track.cached_range(start, end)
+    at = [((o[0], o[2]), (o[0], o[2])) for o in held]
+    return (_merged(objs, held),
+            [s for u in unknown for s in _spans_less(u, at)])
 
 
 def _cut_note(unknown) -> str:
@@ -7522,9 +7511,9 @@ _fetch_marked: set = set()
 
 
 class _Cut(NamedTuple):
-    """An upstream FETCH that got no reply or ended without a FIN: the
-    spans it leaves unknown, and the (code, reason) to refuse with when
-    it brought nothing."""
+    """An upstream FETCH that got no reply, ended without a FIN or marked
+    objects as unknown: the spans it leaves unknown, and the (code,
+    reason) to refuse with when nobody replied."""
     spans: list
     error: tuple
 
@@ -7661,7 +7650,7 @@ async def _fetch_one(pub, ns, name, msg, timeout):
     )
     key = (id(pub), req.request_id)
     _fetch_sinks[key] = []
-    ok, error, mandatory, done = None, None, False, False
+    ok, error, mandatory, done, marked = None, None, False, False, False
     try:
         ok = await pub._await_response(req.request_id, timeout=timeout)
         mandatory = _mandatory(pub, _track_properties(pub, ok))
@@ -7680,14 +7669,16 @@ async def _fetch_one(pub, ns, name, msg, timeout):
         objs = items = _fetch_sinks.pop(key, [])
         if key in _fetch_marked:
             _fetch_marked.discard(key)
+            marked = True
             objs = [o for o in items if o.end_of_range is None]
     if mandatory:
         logger.info(f"relay: upstream FETCH {ns}/{name} -> "
                     f"UNSUPPORTED_EXTENSION")
         _cancel_request(pub, req.request_id)
         return None, None, _MANDATORY_REFUSAL
-    if not done:
-        late = _session_live(pub) and pub.cancel_fetch(req.request_id)
+    if not done or marked:
+        late = (not done and _session_live(pub)
+                and pub.cancel_fetch(req.request_id))
         if ok is None:
             # Without its Track Properties nothing can be used.
             objs = items = []
@@ -7697,11 +7688,12 @@ async def _fetch_one(pub, ns, name, msg, timeout):
             error = ((RequestErrorCode.TIMEOUT, "upstream FETCH timed out")
                      if late else
                      (RequestErrorCode.INTERNAL_ERROR,
+                      "objects unknown upstream" if done else
                       "upstream FETCH ended early"))
             lo, hi = _fetch_range(msg, _publisher_end(ok) or (
                 ok.largest_group_id, U64_MAX))
         spans = _unfetched(items, lo, hi,
-                           msg.group_order == GroupOrder.DESCENDING)
+                           msg.group_order == GroupOrder.DESCENDING, done)
         if spans:
             logger.info(f"relay: upstream FETCH {ns}/{name} {lo}..{hi} "
                         f"stopped after {len(objs)} object(s): {error[1]}")
@@ -7857,7 +7849,8 @@ async def _serve_fetch_request(session, msg):
                                                          up_msg)
         if upstream is not None and refusal:
             unknown, refusal = refusal
-            upstream = upstream or None
+            if up_ok is None:
+                upstream = None
         if (not upstream and track is not None and _track_live(track)
                 and track.cache_covers(start)
                 and (not track.paused
@@ -7866,7 +7859,7 @@ async def _serve_fetch_request(session, msg):
             # to its requested End: short, the rest would read as
             # non-existent (§3.2.2).
             objs = track.cached_range(start, end)
-            if not gapped:
+            if objs and not gapped:
                 unknown = track.cut_within(start, end)
         if objs:
             end_of_track = int(objs[-1][6] == ObjectStatus.END_OF_TRACK)
@@ -7894,7 +7887,9 @@ async def _serve_fetch_request(session, msg):
                 objs = [o for o in objs if lo <= (o[0], o[2])
                         and (hi is None or (o[0], o[2]) <= hi)]
             up_keys = {(o[0], o[2]) for o in objs}
-            if gapped and track.cache_covers(start):
+            if unknown and live:
+                objs, unknown = _with_held(track, objs, unknown, start, end)
+            elif gapped and track.cache_covers(start):
                 objs = _merged(objs, track.cached_range(start, end))
             end_of_track = int(getattr(up_ok, 'end_of_track', 0) or 0)
             props = dict(getattr(up_ok, "track_extensions", None) or {})
@@ -7912,8 +7907,11 @@ async def _serve_fetch_request(session, msg):
     # the publisher's End, which counts what a FETCH stream cannot carry
     # (a trailing End of Group), at most the requested End and never
     # before the last Object served; with none served, the publisher's.
+    # Never before the end of what is unknown.
     # fetch_ok() takes End as the last Object plus one at every draft.
     last = (objs[-1][0], objs[-1][2]) if objs else None
+    end_loc = None
+    unknown = _clipped(unknown, start, end)
     if objs:
         end_loc = last
         if source == "cache" and end is not None:
@@ -7923,7 +7921,12 @@ async def _serve_fetch_request(session, msg):
             pub = _publisher_end(up_ok)
             if pub is not None:
                 end_loc = max(last, pub if end is None else min(pub, end))
-        end_next = (end_loc[0], end_loc[1] + 1)
+    if unknown:
+        end_loc = max(end_loc or start, *(hi for _, hi in unknown))
+    if end_loc is not None:
+        whole = (end_loc[1] == U64_MAX
+                 and not session._profile.fetch_location_filter)
+        end_next = (end_loc[0], 0 if whole else end_loc[1] + 1)
     else:
         end_next = (up_ok.largest_group_id, up_ok.largest_object_id)
         if not end_next[1] and session._profile.fetch_location_filter:
@@ -7948,16 +7951,13 @@ async def _serve_fetch_request(session, msg):
              partial(_reband_fetch, session, msg.request_id, band),
              fetch=True)
     served = _counted_fetch(objs, track, source, up_keys)
+    if unknown:
+        served = _marked(served, unknown, order, session._profile,
+                         (start, end_loc))
     try:
-        if unknown:
-            await _serve_cut(
-                session, msg.request_id,
-                _marked(served, unknown, order, session._profile), order,
-                band())
-        else:
-            await session.serve_fetch(
-                msg.request_id, served, group_order=int(order),
-                stream_priority=band())
+        await session.serve_fetch(
+            msg.request_id, served, group_order=int(order),
+            stream_priority=band())
     finally:
         if hold is not None:
             hold(holder, None, fetch=True)

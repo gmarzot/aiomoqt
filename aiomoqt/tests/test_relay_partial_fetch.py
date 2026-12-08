@@ -3,14 +3,11 @@ asks the next source for the rest, and never passes on or caches the hole
 as objects that do not exist. Two tracks per session, raw QUIC and
 WebTransport."""
 import asyncio
-import ssl
 from types import SimpleNamespace
 
 import pytest
-from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import stream_is_unidirectional
 
-from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset, profile_for
 from aiomoqt.messages import FetchHeader
 from aiomoqt.messages.data import FetchObject
@@ -19,7 +16,7 @@ from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import (FetchType, FilterType, GroupOrder,
                            MOQTRequestError, ObjectStatus, ParamType,
-                           RequestErrorCode, StreamResetCode, moqt_alpn_for_version)
+                           RequestErrorCode, StreamResetCode)
 
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests._mcp import via_relay
@@ -72,7 +69,8 @@ async def _until(cond, timeout=6.0):
 class _Source(PublishedTrack):
     """A history served whole, or, while `how` is set, the first `keep`
     objects of the response and then nothing ("stall"), a reset
-    ("reset") or, for "silent", no reply at all."""
+    ("reset") or the rest marked as unknown and a FIN ("marked"), or, for
+    "silent", no reply at all."""
 
     how, keep = None, 0
 
@@ -104,8 +102,11 @@ class _Source(PublishedTrack):
         objs = self._history.fetch(
             start, last, session,
             descending=msg.group_order == GroupOrder.DESCENDING)
+        rest = [FetchObject(group_id=last[0], object_id=last[1],
+                            end_of_range=UNKNOWN)]
         sid = await session.serve_fetch(
-            rid, objs[:self.keep], fin=False,
+            rid, objs[:self.keep] + rest * (self.how == "marked"),
+            fin=self.how == "marked",
             group_order=int(msg.group_order or GroupOrder.ASCENDING))
         if self.how == "reset":
             session._served_fetch_streams.pop(rid, None)
@@ -175,7 +176,8 @@ class _Viewer:
             kw["location_filter"] = LocationFilter.absolute(*start, *end)
         else:
             kw.update(start_group=start[0], start_object=start[1],
-                      end_group=end[0], end_object=end[1] + 1)
+                      end_group=end[0],
+                      end_object=0 if end[1] == U64_MAX else end[1] + 1)
         ok = await self.session.fetch(NS, name, wait_response=True, **kw)
         return await self.result(ok.request_id, name)
 
@@ -188,7 +190,7 @@ class _Viewer:
             assert bytes(o.payload).startswith(
                 f"{o.group_id}.{o.object_id}".encode())
         if not clean:
-            assert self.codes[rid] == StreamResetCode.UNKNOWN_OBJECT_STATUS
+            assert self.codes[rid] == StreamResetCode.INTERNAL_ERROR
         return (clean, [(o.group_id, o.object_id) for o in objs],
                 self.gaps.get(rid, []))
 
@@ -212,7 +214,7 @@ async def test_a_cut_fetch_is_passed_on_as_cut(draft, use_quic, how):
         tracks = await _announce(connect, how, 13)
         rx = _Viewer(await connect())
         for got in (await rx.both((0, 0), (2, 9))).values():
-            assert got == (False, ALL[:13], [])
+            assert got == (True, ALL[:13], [(UNKNOWN, 2, 9)])
         if how == "stall":
             await _all_cancelled(tracks)
         assert not relay._fetch_sinks
@@ -224,22 +226,68 @@ async def test_a_cut_fetch_is_passed_on_as_cut(draft, use_quic, how):
         assert rx.session._close_err is None
 
 
+@_cases(*DRAFTS)
+@CUTS
+async def test_a_fetch_that_brings_nothing_is_all_unknown(draft, use_quic,
+                                                          how):
+    async with via_relay(_port(2 + (how == "reset"), draft, use_quic),
+                         use_quic, draft) as connect:
+        await _announce(connect, how)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, [], [(UNKNOWN, 2, 9)])
+
+
 @_cases(18, 22)
-@pytest.mark.parametrize("how", ["stall", "reset", "silent"])
-async def test_a_fetch_that_brings_nothing_is_refused(draft, use_quic, how):
-    case = 2 + ["stall", "reset", "silent"].index(how)
-    async with via_relay(_port(case, draft, use_quic), use_quic,
+async def test_a_fetch_without_a_reply_is_refused(draft, use_quic):
+    async with via_relay(_port(4, draft, use_quic), use_quic,
                          draft) as connect:
-        tracks = await _announce(connect, how)
+        tracks = await _announce(connect, "silent")
         rx = _Viewer(await connect())
         for name in SIZES:
             with pytest.raises(MOQTRequestError) as e:
                 await rx.fetch(name, (0, 0), (2, 9))
-            assert e.value.error_code == (
-                RequestErrorCode.INTERNAL_ERROR if how == "reset"
-                else RequestErrorCode.TIMEOUT)
-        if how != "reset":
-            await _all_cancelled(tracks)
+            assert e.value.error_code == RequestErrorCode.TIMEOUT
+        await _all_cancelled(tracks)
+
+
+@_cases(*DRAFTS)
+async def test_what_the_source_marks_as_unknown_stays_unknown(draft,
+                                                              use_quic):
+    async with via_relay(_port(26, draft, use_quic), use_quic,
+                         draft) as connect:
+        await _announce(connect, "marked", 13)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, ALL[:13], [(UNKNOWN, 2, 9)])
+        second = await _announce(connect, "marked", 20)
+        third = await _announce(connect, "marked", 13)
+        for t in second.values():
+            t.how = None
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, ALL, [])
+        assert all(len(t.asked) == 1 for t in third.values())
+        assert all(t.asked == [((1, 3), (2, 9))] for t in second.values())
+
+
+@_cases(18, 22)
+async def test_objects_held_past_a_cut_are_sent(draft, use_quic):
+    async with via_relay(_port(27, draft, use_quic), use_quic,
+                         draft) as connect:
+        await _published(connect, ALL[20:], "reset", 13)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, ALL[:13] + ALL[20:], [(UNKNOWN, 1, U64_MAX)])
+
+
+@_cases(18, 22)
+async def test_a_group_between_held_ones_is_unknown(draft, use_quic):
+    async with via_relay(_port(30, draft, use_quic), use_quic,
+                         draft) as connect:
+        await _published(connect, ALL[:10] + ALL[20:], "reset", 0)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((1, 0), (1, 9))).values():
+            assert got == (True, [], [(UNKNOWN, 1, 9)])
 
 
 @_cases(16, 18, 22)
@@ -267,7 +315,7 @@ async def test_a_next_source_that_is_behind_does_not_complete_it(draft,
         await _announce(connect, "reset", 13)
         rx = _Viewer(await connect())
         for got in (await rx.both((0, 0), (2, 9))).values():
-            assert got == (False, ALL[:20], [])
+            assert got == (True, ALL[:20], [(UNKNOWN, 2, 9)])
 
 
 @_cases(18, 22)
@@ -279,7 +327,7 @@ async def test_a_cut_descending_fetch(draft, use_quic):
         down = sorted(ALL, key=lambda k: (-k[0], k[1]))
         kw = {"group_order": GroupOrder.DESCENDING}
         for got in (await rx.both((0, 0), (2, 9), **kw)).values():
-            assert got == (False, down[:13], [])
+            assert got == (True, down[:13], [(UNKNOWN, 0, U64_MAX)])
         for t in first.values():
             t.how = None
         await _announce(connect, "reset", 13)
@@ -301,7 +349,7 @@ async def test_a_cut_gap_fill_is_marked_and_asked_again(draft, use_quic,
             connect, [k for k in ALL if k not in hole], how, 2)
         rx = _Viewer(await connect())
         for got in (await rx.both((0, 0), (2, 9))).values():
-            assert got == (False, [k for k in ALL if k not in hole[2:]],
+            assert got == (True, [k for k in ALL if k not in hole[2:]],
                            [(UNKNOWN, 1, 7)])
         if how == "stall":
             await _all_cancelled(tracks)
@@ -325,7 +373,7 @@ async def test_objects_that_arrive_after_a_cut_are_not_missing(draft,
             connect, [k for k in ALL if k not in hole], "reset", 2)
         rx = _Viewer(await connect())
         for got in (await rx.both((0, 0), (2, 9))).values():
-            assert not got[0]
+            assert got[2] == [(UNKNOWN, 1, 7)]
         for name, t in tracks.items():
             t.asked.clear()
             for g, o in hole[2:]:
@@ -340,7 +388,7 @@ async def test_objects_that_arrive_after_a_cut_are_not_missing(draft,
 @_cases(18, 22)
 async def test_one_fetch_at_a_time_waits_for_a_cut_span(draft, use_quic):
     hole = [(1, o) for o in range(2, 8)]
-    short = (False, [k for k in ALL if k not in hole], [(UNKNOWN, 1, 7)])
+    short = (True, [k for k in ALL if k not in hole], [(UNKNOWN, 1, 7)])
     async with via_relay(_port(25, draft, use_quic), use_quic,
                          draft) as connect:
         tracks = await _published(
@@ -373,15 +421,19 @@ async def test_the_tail_of_a_cut_group_stays_missing(draft, use_quic):
         rx = _Viewer(await connect())
         last = (1, U64_MAX)
         for got in (await rx.both((0, 0), (2, 9))).values():
-            assert got == (False, ALL[:14] + ALL[20:],
+            assert got == (True, ALL[:14] + ALL[20:],
                            [(UNKNOWN, *last)])
+        # As the end of the range, too, where four more objects come.
+        for clean, got, gaps in (await rx.both((1, 0), last)).values():
+            assert (clean, got) == (True, ALL[10:18])
+            assert len(gaps) == 1 and (UNKNOWN, 1, 9) <= gaps[0]
         for t in tracks.values():
             t.how = None
             t.asked.clear()
         for got in (await rx.both((0, 0), (2, 9))).values():
             assert got == (True, ALL, [])
         for t in tracks.values():
-            assert t.asked[0][0] == (1, 4) and len(t.asked) == 1
+            assert t.asked[0][0] == (1, 8) and len(t.asked) == 1
 
 
 # -- viewers that join ------------------------------------------------------
@@ -408,7 +460,7 @@ async def test_a_joining_fetch_is_not_told_a_hole_is_complete(
                 out.append(await rx.result(req.request_id, name))
             return out
         for got in await join():
-            assert got == (False, [k for k in ALL[20:] if k not in hole[1:]],
+            assert got == (True, [k for k in ALL[20:] if k not in hole[1:]],
                            [(UNKNOWN, 2, 5)])
         for t in tracks.values():
             t.how = None
@@ -448,8 +500,8 @@ async def test_a_fill_is_not_told_a_hole_is_complete(draft, use_quic, how,
                 out.append(await rx.result(ok.request_id, name))
             return out
         for got in await join():
-            assert got == (False, known, [] if held == "none"
-                           else [(UNKNOWN, 2, 7)])
+            assert got == (True, known,
+                           [(UNKNOWN, 2, 9 if held == "none" else 7)])
         if held == "part":
             # Nothing is asked upstream: (2, 4)..(2, 7) stay a gap.
             for got in await join(timeout=0):
@@ -461,6 +513,31 @@ async def test_a_fill_is_not_told_a_hole_is_complete(draft, use_quic, how,
             t.how = None
         for got in await join():
             assert got == (True, ALL[20:], [])
+
+
+@_cases(20, 22)
+@pytest.mark.parametrize("timeout", [None, 5000])
+@pytest.mark.parametrize("held", [0, 1])
+async def test_a_fill_that_brings_nothing_sends_what_is_held(
+        draft, use_quic, held, timeout):
+    fill = {ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+    if timeout is not None:
+        fill[D20ParamType.FILL_TIMEOUT] = timeout
+    case = 28 + held + 3 * (timeout is not None)
+    async with via_relay(_port(case, draft, use_quic), use_quic,
+                         draft) as connect:
+        await _published(connect, ALL[20:20 + held], "reset", 0)
+        rx = _Viewer(await connect())
+        for name in SIZES:
+            _relayed(name).note_largest((2, 9))
+            ok = await rx.session.subscribe(
+                NS, name, location_filter=LocationFilter.next_object(),
+                parameters={D20ParamType.FILL_PARAMETERS: fill},
+                wait_response=True)
+            got = await rx.result(ok.request_id, name)
+            flag = UNKNOWN if timeout is None else TIMED_OUT
+            assert got == ((True, ALL[20:20 + held], [(flag, 2, 9)])
+                           if held or timeout else (False, [], []))
 
 
 @_cases(16, 18, 22)
@@ -555,29 +632,7 @@ async def test_a_cut_failover_repair_is_not_applied_as_whole(draft,
             assert [a[0] for a in t.asked] == [(0, 8)]
 
 
-# -- how the stream ends ----------------------------------------------------
-
-async def test_a_peer_without_reliable_reset_gets_the_objects_first():
-    cfg = QuicConfiguration(
-        alpn_protocols=[moqt_alpn_for_version(22)], is_client=True,
-        max_data=2**24, max_stream_data=2**24, server_name="localhost",
-        reset_stream_at=False)
-    cfg.verify_mode = ssl.CERT_NONE
-    port = _port(23, 22, True)
-    async with via_relay(port, True, 22) as connect:
-        await _announce(connect, "reset", 13)
-        client = MOQTClient("localhost", port, path="/", use_quic=True,
-                            verify_tls=False, supported_drafts=22,
-                            configuration=cfg)
-        async with client.connect() as session:
-            await session.client_session_init()
-            assert not session._quic.reset_stream_at_negotiated()
-            rx = _Viewer(session)
-            for clean, got, gaps in (await rx.both((0, 0), (2, 9))).values():
-                # A plain reset may overtake the last packets.
-                assert not clean and not gaps
-                assert got and got == ALL[:len(got)] and len(got) <= 13
-
+# -- units -------------------------------------------------------------------
 
 async def test_fill_timeout_bounds_all_the_sources_together(monkeypatch):
     asked = []
@@ -618,6 +673,12 @@ def test_what_a_cut_response_leaves_unknown(items, descending, want):
                             descending) == want
 
 
+def test_a_finished_response_leaves_unknown_what_it_marks():
+    items = _objs((0, 2), (0, 5, UNKNOWN), (0, 6), (1, 3, 0x8C), (1, 4))
+    assert relay._unfetched(items, (0, 2), (2, 9), False, True) == [
+        ((0, 3), (0, 5))]
+
+
 @pytest.mark.parametrize("draft, top", [(16, (1 << 62) - 1), (18, U64_MAX)])
 def test_unknown_spans_are_marked_in_either_group_order(draft, top):
     prof = profile_for(draft)
@@ -636,7 +697,7 @@ def test_unknown_spans_are_marked_in_either_group_order(draft, top):
     assert marked(down, GroupOrder.DESCENDING) == [
         (2, 0), (2, 2), (2, 5, UNKNOWN), (2, 6), (1, 0), (1, 3),
         (1, top, UNKNOWN), (0, 0)]
-    # With a FIN to follow, a missing end is marked too.
+    # Up to the end of the range.
     assert marked([(1, 0), (2, 0)], GroupOrder.ASCENDING,
                   ((1, 0), (2, 4)))[-1] == (2, 4, UNKNOWN)
 
