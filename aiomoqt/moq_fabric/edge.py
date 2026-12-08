@@ -11,7 +11,7 @@ aiomoqt message objects (relay_object()).
 """
 import asyncio
 from collections import Counter
-from typing import Any, Callable, Dict, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from aiomoqt.context import stream_reset_code
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader
@@ -25,13 +25,15 @@ from aiomoqt.moq_fabric.report import track_text
 from aiomoqt.moq_fabric.session import Inbound, log
 from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
                                   WireError)
-from aiomoqt.types import MOQTStreamStopped, StreamResetCode
+from aiomoqt.types import (SUBGROUP_ID_EXPLICIT, MOQTStreamStopped,
+                           StreamResetCode)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
 
 class HopRetiring(MOQTStreamStopped):
-    """FabricHop.open_uni_stream on a hop whose SNS moved to another
-    session: open no new stream here; the hop's open streams still
-    write until they end, then on_sns(track, session, None) fires."""
+    """FabricHop.open_uni_stream for a subgroup that a route move leaves to
+    another session: one begun elsewhere before it, or any later one on
+    the session the track left, whose open streams still write until they
+    end; on_sns(track, session, None) follows."""
 
 
 # Fraction of the TX event ring past which a nowait write refuses.
@@ -87,10 +89,6 @@ class FabricHop:
         self.streams = 0
         self.datagrams = 0
         self.datagrams_dropped = 0
-        # Highest group a stream opened here carries.
-        self.top_group: Optional[int] = None
-        # Streams opened for it.
-        self._top_streams: Set[int] = set()
         if self._proto is not None:
             peer = getattr(self._proto._quic, "peer_address", None)
             addr = peer() if peer is not None else None
@@ -123,17 +121,11 @@ class FabricHop:
     def retiring(self) -> bool:
         return self.track.retiring(self.session_id)
 
-    @property
-    def top_open(self) -> bool:
-        """A stream of top_group is still open."""
-        return any((self.session_id, sid) in self.track._hop_streams
-                   for sid in self._top_streams)
-
     def close(self) -> None:
         if not self._moqt_session_closed.done():
             self._moqt_session_closed.set_result(None)
-        for key in [k for k, (hop, _) in self.track._hop_streams.items()
-                    if hop is self]:
+        for key in [k for k, v in self.track._hop_streams.items()
+                    if v[0] is self]:
             self.track._hop_ended(*key)
 
     def _ended(self, stream_id: int) -> None:
@@ -165,10 +157,12 @@ class FabricHop:
                               order: int = 0) -> int:
         """Open a data stream: NEW_STREAM, then `initial` (a subgroup
         header and its first objects). Returns the stream id.
-        HopRetiring while the hop is retiring; CancelledError once
-        closed or without an SNS."""
-        sns_id = self.sns_id
-        if sns_id is None and self._writable() and self.retiring:
+        HopRetiring when another session sends the subgroup;
+        CancelledError once closed or without an SNS."""
+        key = self._subgroup_of(initial)
+        sns_id = self.track.sns_for(self.session_id, key)
+        if sns_id is None and self._writable() and (
+                self.retiring or self.sns_id is not None):
             raise HopRetiring()
         if not self._writable() or sns_id is None:
             self.close()
@@ -178,17 +172,10 @@ class FabricHop:
                           origin.priority, origin.ttl_ms).encode()
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
-        gid = self._group_of(initial)
-        if gid is not None and (self.top_group is None
-                                or gid > self.top_group):
-            self.top_group = gid
-            self._top_streams.clear()
-        if gid == self.top_group:
-            self._top_streams.add(sid)
         assert self._proto is not None
         self._proto.tx_streams += 1
         if not end_stream:
-            self.track._hop_opened(self, sid, sns_id)
+            self.track._hop_opened(self, sid, sns_id, key)
         try:
             await self.stream_write_drain(sid, head + bytes(initial),
                                           end_stream=end_stream,
@@ -199,13 +186,16 @@ class FabricHop:
             raise
         return sid
 
-    def _group_of(self, initial) -> Optional[int]:
-        """Group id of a subgroup header: its third varint."""
-        buf = Buffer(data=bytes(initial[:32]), vi64=self._profile.vi64)
+    def _subgroup_of(self, initial) -> Optional[Tuple[int, int]]:
+        """(group, subgroup) of a subgroup header: its third and fourth
+        varints, subgroup 0 when the header has no such field."""
+        buf = Buffer(data=bytes(initial[:40]), vi64=self._profile.vi64)
         try:
+            kind = buf.pull_vint()
             buf.pull_vint()
-            buf.pull_vint()
-            return buf.pull_vint()
+            gid = buf.pull_vint()
+            explicit = (kind >> 1) & 0x03 == SUBGROUP_ID_EXPLICIT
+            return gid, buf.pull_vint() if explicit else 0
         except BufferReadError:
             return None
 

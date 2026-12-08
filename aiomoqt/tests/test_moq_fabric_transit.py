@@ -11,6 +11,7 @@ from aiopquic.quic.events import (DatagramFrameReceived, StreamDataReceived,
                                   StreamReset)
 
 from aiomoqt.messages import ObjectStatus
+from aiomoqt.moq_fabric import node as node_mod
 from aiomoqt.moq_fabric import FabricHop, FabricNode, HopRetiring, track_hashes
 from aiomoqt.moq_fabric import transit as transit_mod
 from aiomoqt.moq_fabric.inner import SubgroupWriter, encode_datagram
@@ -362,7 +363,9 @@ def test_stash_replays_data_before_its_sns_and_is_bounded(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_origin_finishes_open_subgroups_on_the_old_session():
+async def test_origin_finishes_open_subgroups_on_the_old_session(
+        monkeypatch):
+    _hold(monkeypatch)
     pub = FabricNode(label="pub")
     w1 = _Wire(pub, 1, _remote(A, "t1"))
     w2 = _Wire(pub, 2, _remote(C, "t2"))
@@ -381,9 +384,22 @@ async def test_origin_finishes_open_subgroups_on_the_old_session():
     await track.write(0, 0, 1, b"b")
     await track.write(1, 0, 0, b"c")
     await track.end_subgroup(0, 0, end_of_group=2)
-    assert _sent(w1, MsgType.SNS_WD) == 1
+    assert _sent(w1, MsgType.SNS_WD) == 0
+    await _soon(lambda: _sent(w1, MsgType.SNS_WD) == 1)
     (s1,) = w1.quic.data
     assert s1 in w1.quic.fins and len(w2.quic.data) == 1
+
+
+def _hold(monkeypatch, hold=0.05, longest=10.0):
+    monkeypatch.setattr(node_mod, "SNS_HOLD_S", hold)
+    monkeypatch.setattr(node_mod, "DRAIN_POLL_S", 0.01)
+    monkeypatch.setattr(node_mod, "DRAIN_MAX_S", longest)
+
+
+async def _soon(cond):
+    async with asyncio.timeout(5):
+        while not cond():
+            await asyncio.sleep(0.005)
 
 
 # -- over localhost QUIC ---------------------------------------------------
@@ -704,7 +720,8 @@ async def _hop_open(hop, h, gid):
 
 
 @pytest.mark.asyncio
-async def test_hop_retires_on_a_move_and_finishes_its_group():
+async def test_hop_retires_on_a_move_and_finishes_its_group(monkeypatch):
+    _hold(monkeypatch)
     pub, w1, w2, hops, track = _pub_two_paths()
     h = track.fullname_hash
     (hop1,) = hops.live(track)
@@ -721,7 +738,8 @@ async def test_hop_retires_on_a_move_and_finishes_its_group():
             payload=b"o", extensions=None, object_id=oid))
     assert _sent(w1, MsgType.SNS_WD) == 0
     hop1.stream_write(s1, b"", end_stream=True)
-    assert hops.calls[-1] == (1, None) and hop1.closed
+    assert hop1.retiring and _sent(w1, MsgType.SNS_WD) == 0
+    await _soon(lambda: hops.calls[-1] == (1, None) and hop1.closed)
     assert _sent(w1, MsgType.SNS_WD) == 1
     _, s2 = await _hop_open(hop2, h, 1)
     assert s1 in w1.quic.fins and s2 in w2.quic.data
@@ -730,17 +748,188 @@ async def test_hop_retires_on_a_move_and_finishes_its_group():
 
 @pytest.mark.asyncio
 async def test_hop_drain_is_bounded(monkeypatch):
-    from aiomoqt.moq_fabric import node as node_mod
-    monkeypatch.setattr(node_mod, "DRAIN_MAX_S", 0.05)
+    """A moved set's stream still open at the bound is reset, and the new
+    session goes on with its subgroup."""
+    _hold(monkeypatch, longest=0.05)
     pub, w1, w2, hops, track = _pub_two_paths()
+    h = track.fullname_hash
+    taken = []
+    track.on_take_over = lambda sid, keys: taken.append((sid, keys))
     (hop1,) = hops.live(track)
-    _, s1 = await _hop_open(hop1, track.fullname_hash, 0)
+    _, s1 = await _hop_open(hop1, h, 0)
     _move_to_t2(w1)
     assert hop1.retiring
-    await asyncio.sleep(0.15)
+    (hop2,) = hops.live(track)
+    with pytest.raises(HopRetiring):
+        await _hop_open(hop2, h, 0)
+    await _soon(lambda: hop1.closed)
     assert track.drain_cut == 1 and s1 in w1.quic.resets
-    assert hops.calls[-1] == (1, None) and hop1.closed
-    assert _sent(w1, MsgType.SNS_WD) == 1
+    assert hops.calls[-1] == (1, None) and _sent(w1, MsgType.SNS_WD) == 1
+    assert taken == [(2, {(0, 0)})]
+    await _hop_open(hop2, h, 0)
+
+
+def _sets(w):
+    """SNS id -> nodes, as the peer of `w` holds them."""
+    return {i: set(rec.body.nodes) for i, rec in w.remote.sns_in.items()}
+
+
+def _shared():
+    """_pub_two_paths() with the next hop A subscribed too."""
+    pub, w1, w2, hops, track = _pub_two_paths()
+    w1.send(MsgType.SUBSCRIBE_INFO_ADV, _sub(A, NS, b"video"))
+    (hop1,) = hops.live(track)
+    assert _sets(w1) == {1: {A, B}}
+    return pub, w1, w2, hops, track, hop1
+
+
+def _move_back(w1):
+    w1.send(MsgType.NODE_INFO_ADV, NodeInfo(
+        B, contact="b", path=(PathItem(A, 1, 100),)))
+
+
+def _opened_under(track, hop, stream):
+    return track._hop_streams[(hop.session_id, stream)][1]
+
+
+@pytest.mark.asyncio
+async def test_a_move_leaves_the_set_in_use_as_it_is(monkeypatch):
+    """A keeps the track when B moves: the subgroup begun goes on under the
+    old set on A's session only, later ones open under new sets on both."""
+    _hold(monkeypatch)
+    pub, w1, w2, hops, track, hop1 = _shared()
+    h = track.fullname_hash
+    _, s0 = await _hop_open(hop1, h, 0)
+    _move_to_t2(w1)
+    assert _sets(w1) == {1: {A, B}, 2: {A}} and _sets(w2) == {1: {B}}
+    assert not hop1.retiring
+    hop2 = hops.hops[(h, 2)]
+    with pytest.raises(HopRetiring):
+        await _hop_open(hop2, h, 0)
+    _, s1 = await _hop_open(hop1, h, 1)
+    await _hop_open(hop2, h, 1)
+    assert _opened_under(track, hop1, s0) == 1
+    assert _opened_under(track, hop1, s1) == 2
+    await asyncio.sleep(0.1)
+    assert 1 in _sets(w1)
+    hop1.stream_write(s0, b"", end_stream=True)
+    assert 1 in _sets(w1)
+    await _soon(lambda: _sets(w1) == {2: {A}})
+    assert not track._cuts and not track._draining and not hop1.closed
+
+
+@pytest.mark.asyncio
+async def test_subgroups_a_relay_has_begun_stay_on_the_old_sets(monkeypatch):
+    """A hop running behind opens a begun subgroup under the old set after
+    the move; the set waits while objects of it are queued."""
+    _hold(monkeypatch)
+    pub, w1, w2, hops, track, hop1 = _shared()
+    h = track.fullname_hash
+    queued = {(5, 0)}
+    track.begun = lambda: {(4, 0), (5, 0)}
+    track.queued = lambda sid, keys: sid == 1 and bool(queued & keys)
+    _move_to_t2(w1)
+    with pytest.raises(HopRetiring):
+        await _hop_open(hops.hops[(h, 2)], h, 5)
+    await asyncio.sleep(0.15)
+    _, s5 = await _hop_open(hop1, h, 5)
+    assert _opened_under(track, hop1, s5) == 1
+    queued.clear()
+    hop1.stream_write(s5, b"", end_stream=True)
+    await _soon(lambda: _sets(w1) == {2: {A}})
+
+
+@pytest.mark.asyncio
+async def test_two_moves_within_a_group(monkeypatch):
+    """B moves away and back while group 0 is open."""
+    _hold(monkeypatch)
+    pub, w1, w2, hops, track, hop1 = _shared()
+    h = track.fullname_hash
+    _, s0 = await _hop_open(hop1, h, 0)
+    _move_to_t2(w1)
+    hop2 = hops.hops[(h, 2)]
+    _, s1 = await _hop_open(hop1, h, 1)
+    _, t1 = await _hop_open(hop2, h, 1)
+    _move_back(w1)
+    assert _sets(w1) == {1: {A, B}, 2: {A}, 3: {A, B}}
+    assert _sets(w2) == {1: {B}} and hop2.retiring
+    with pytest.raises(HopRetiring):
+        await _hop_open(hop2, h, 2)
+    _, s2 = await _hop_open(hop1, h, 2)
+    assert [_opened_under(track, hop1, x) for x in (s0, s1, s2)] == [1, 2, 3]
+    for hop, stream in ((hop1, s0), (hop1, s1), (hop2, t1)):
+        hop.stream_write(stream, b"", end_stream=True)
+    await _soon(lambda: _sets(w1) == {3: {A, B}} and not _sets(w2))
+    assert hop2.closed and not hop1.closed and not track._cuts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_moved_subscriber_leaves_during_the_hold(monkeypatch, shared):
+    _hold(monkeypatch, hold=60)
+    if shared:
+        pub, w1, w2, hops, track, hop1 = _shared()
+    else:
+        pub, w1, w2, hops, track = _pub_two_paths()
+        (hop1,) = hops.live(track)
+    _, s0 = await _hop_open(hop1, track.fullname_hash, 0)
+    _move_to_t2(w1)
+    for w in (w1, w2):
+        w.send(MsgType.SUBSCRIBE_INFO_WD, _sub(B, NS, b"video"))
+    assert not _sets(w2)
+    if shared:
+        assert _sets(w1) == {1: {A}, 2: {A}}
+        assert s0 not in w1.quic.resets and not hop1.closed
+    else:
+        assert not _sets(w1)
+        assert s0 in w1.quic.resets and hop1.closed
+
+
+@pytest.mark.asyncio
+async def test_a_subscriber_joins_the_old_session_during_the_hold(
+        monkeypatch):
+    _hold(monkeypatch, hold=60)
+    pub, w1, w2, hops, track = _pub_two_paths()
+    (hop1,) = hops.live(track)
+    h = track.fullname_hash
+    _, s0 = await _hop_open(hop1, h, 0)
+    _move_to_t2(w1)
+    assert hop1.retiring
+    w1.send(MsgType.SUBSCRIBE_INFO_ADV, _sub(A, NS, b"video"))
+    assert _sets(w1) == {1: {B}, 2: {A}} and not hop1.retiring
+    _, s1 = await _hop_open(hop1, h, 1)
+    assert _opened_under(track, hop1, s1) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_old_session_drops_during_the_hold(monkeypatch):
+    """The new session goes on with the subgroup begun on the lost one."""
+    _hold(monkeypatch, hold=60)
+    pub, w1, w2, hops, track = _pub_two_paths()
+    h = track.fullname_hash
+    taken = []
+    track.on_take_over = lambda sid, keys: taken.append((sid, keys))
+    (hop1,) = hops.live(track)
+    await _hop_open(hop1, h, 0)
+    _move_to_t2(w1)
+    (hop2,) = hops.live(track)
+    w1.close()
+    assert taken == [(2, {(0, 0)})]
+    assert hop1.closed and not track._draining and not track._cuts
+    await _hop_open(hop2, h, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_shared_set_past_the_bound_drops_the_moved_node(monkeypatch):
+    """A long subgroup goes on for the node that stayed."""
+    _hold(monkeypatch, longest=0.05)
+    pub, w1, w2, hops, track, hop1 = _shared()
+    _, s0 = await _hop_open(hop1, track.fullname_hash, 0)
+    _move_to_t2(w1)
+    await _soon(lambda: _sets(w1) == {1: {A}, 2: {A}})
+    assert s0 not in w1.quic.resets and track.drain_cut == 0
+    hop1.stream_write(s0, b"", end_stream=True)
+    await _soon(lambda: _sets(w1) == {2: {A}})
 
 
 @pytest.mark.asyncio

@@ -379,10 +379,10 @@ async def test_ts_report_lines_nest_both_views(monkeypatch, tmp_path):
             if (x["session_metrics"]["local"] or {}).get("rtt_us")
             and x["session_metrics"]["peer"]]
     assert live, "no report line from a live session"
-    last = live[-1]
-    assert last["local"]["rtt_us"] > 0
-    assert last["local"]["objects_received"] > 0
-    assert last["peer"]["objects_sent"] > 0
+    assert live[-1]["local"]["rtt_us"] > 0
+    assert live[-1]["local"]["objects_received"] > 0
+    # The publisher has no send counters once its tracks have ended.
+    assert max(x["peer"].get("objects_sent", 0) for x in live) > 0
 
 
 async def test_sub_media_metrics_follow_a_returning_publisher():

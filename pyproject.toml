@@ -35,7 +35,7 @@ classifiers = [
 ]
 dependencies = [
     "certifi",
-    "aiopquic>=0.8.0rc3",
+    "aiopquic>=0.8.0rc4",
     "sortedcontainers>=2.4.0",
 ]
 

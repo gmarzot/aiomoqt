@@ -10,6 +10,10 @@ A gap of `break_ms` or more in the released media is an output break.
 A model late for RESYNC_MS with no packet on time re-buffers from the
 next object, as a player re-syncs (`rebuffers`).
 
+When a join's fetched objects come first, the first live PCR sets the
+clock. Those of them already due go out at once, for a decoder to catch
+up with, and are not late.
+
 The model runs for the configured buffer and for each of BUFFERS_MS at
 once, so one run answers every buffer size. Times are monotonic ns; each
 object's arrival on the wall clock dates the arrival log, the breaks and
@@ -22,7 +26,7 @@ import bisect
 import collections
 import json
 import time
-from typing import IO, Any, Deque, Dict, List, Optional, Tuple
+from typing import IO, Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from .msfts import Psi
 
@@ -55,9 +59,8 @@ class ObjectLog:
     with track, group, subgroup, object, size (payload bytes), rx_ns (its
     network arrival) and src as a LocFrame has them; the last two also
     with at_ns, and "discarded" with a `reason`: "late" (the order had
-    passed it), "early" (before the start), "expired" (a join's fill
-    object past its deadline), "rejected" (not whole TS packets) or
-    "duplicate" (another copy took its place). Times are wall-clock ns.
+    passed it), "early" (before the start), "rejected" (not whole TS
+    packets) or "duplicate" (another copy took its place). Times are wall-clock ns.
     An object rebuilt by FEC has src "fec" and no subgroup."""
 
     def __init__(self, out: IO[str]):
@@ -155,13 +158,16 @@ class _Model:
         self.log: List[Tuple[int, int]] = []
 
     def take(self, avail: int, due0: int, taus: List[int], emit: bool,
-             break_ns: int) -> int:
+             break_ns: int, catch_up: bool = False) -> int:
         """Release one object whose packets are due at due0 + buffer +
         taus; the late ones, a prefix, are counted and with `emit`
-        released at `avail`. Returns how many were late."""
+        released at `avail`. Returns how many were late. With `catch_up`
+        the late ones leave no trace in the model."""
         due0 += self.ns + self.shift
         k = bisect.bisect_left(taus, avail - due0)
-        if k < len(taus):
+        if catch_up:
+            pass
+        elif k < len(taus):
             self.late_since = None
         elif self.late_since is None:
             self.late_since = avail
@@ -172,9 +178,10 @@ class _Model:
             self.rebuffers += 1
             self.late_since = None
             k = 0
-        self.late += k
-        if emit and k:
-            self._out(avail, break_ns)
+        if not catch_up:
+            self.late += k
+            if emit and k:
+                self._out(avail, break_ns)
         if k < len(taus):
             if taus[-1] - taus[k] >= break_ns:
                 for t in taus[k:]:
@@ -286,11 +293,18 @@ class TsPlayout:
         self._off = wall_offset_ns
         self._rx_ns: Optional[int] = None
         self._src: Optional[str] = None
+        # The first live PCR (27 MHz) and its arrival, as `avail`, or None:
+        # the clock when a join's fetched objects come first.
+        self.live_pcr: Optional[Callable[[], Optional[Tuple[int, int]]]] = (
+            None)
+        # A live object has come; the object at hand is fetched, before it.
+        self._live = False
+        self._catch_up = False
         self._jitter = 0.0
         # Objects whose packets wait for a PCR to place them: until two
         # give the rate, and after missing media (`_lost`), which no
-        # rate spans.
-        self._held: List[Tuple[Any, int, List]] = []
+        # rate spans; each with its `_catch_up`.
+        self._held: List[Tuple[Any, int, List, bool]] = []
         self._hold = True
         self._lost = False
         self._loc: Optional[Tuple[int, int]] = None
@@ -314,6 +328,8 @@ class TsPlayout:
         go to the arrival log."""
         self._wall = avail + self.wall_offset_ns if wall_ns is None else wall_ns
         self._rx_ns, self._src = rx_ns, src
+        self._live = self._live or src != 'fetch'
+        self._catch_up = not self._live
         self._off = self._wall - avail
         w = self._win
         if group is not None and obj is not None and self._location(
@@ -324,12 +340,12 @@ class TsPlayout:
             self._e2e(self._wall - wall_us * 1000)
         taus = self._packets(payload, avail, w)
         if self._hold:
-            self._held.append((payload, avail, taus))
+            self._held.append((payload, avail, taus, self._catch_up))
             return
-        for p, a, t in self._held:
-            self._release(p, a, t)
+        for held in self._held:
+            self._release(*held)
         self._held = []
-        self._release(payload, avail, taus)
+        self._release(payload, avail, taus, self._catch_up)
 
     def switch(self, init: Optional[bytes] = None) -> None:
         """The stream goes on in the next track, whose initialization
@@ -473,7 +489,7 @@ class TsPlayout:
         step = 0.0 if self._rate is None else self._rate * 1000 / 27
         floor = self._tau
         d = 0
-        for lst in [taus] + [t for _, _, t in reversed(self._held)]:
+        for lst in [taus] + [h[2] for h in reversed(self._held)]:
             for j in range(len(lst) - 1, -1, -1):
                 if lst[j] is not None:
                     return
@@ -491,6 +507,9 @@ class TsPlayout:
             self._offset = -raw
             self._last = (0, idx, avail)
             self._anchor = avail
+            live = self.live_pcr() if self._catch_up and self.live_pcr else None
+            if live is not None and (live[0] - raw) % _WRAP < _WRAP // 2:
+                self._anchor = live[1] - _ns((live[0] - raw) % _WRAP)
             self._log(raw, avail, 0)
             return 0
         prev, at, prev_avail = last
@@ -543,6 +562,8 @@ class TsPlayout:
         m = self.model
         release = (None if m is None else
                    (self._anchor or 0) + m.ns + m.shift + tau + self._off)
+        if release is not None and self._catch_up:
+            release = max(release, avail + self._off)
         self.arrival_log.write(json.dumps(
             {"pcr": raw, "arrival_ns": avail + self._off,
              "release_ns": release, "src": self._src, "rx_ns": self._rx_ns},
@@ -550,19 +571,21 @@ class TsPlayout:
 
     # -- the model --
 
-    def _release(self, payload, avail: int, taus: List[int]) -> None:
+    def _release(self, payload, avail: int, taus: List[int],
+                 catch_up: bool) -> None:
         if not taus:
             return
         w = self._win
         due0 = self._anchor or 0
-        w.delay.add(avail - due0 - taus[0])
+        if not catch_up:
+            w.delay.add(avail - due0 - taus[0])
         for m in self.models.values():
-            m.take(avail, due0, taus, self.emit_late, self.break_ns)
+            m.take(avail, due0, taus, self.emit_late, self.break_ns, catch_up)
         m = self.model
         if m is None:
             return
         breaks = len(m.log)
-        k = m.take(avail, due0, taus, self.emit_late, self.break_ns)
+        k = m.take(avail, due0, taus, self.emit_late, self.break_ns, catch_up)
         w.breaks.extend((at + self._off, d) for at, d in m.log[breaks:])
         depth = due0 + m.ns + m.shift + taus[-1] - avail
         lo, hi = w.depth_min, w.depth_max
@@ -570,7 +593,8 @@ class TsPlayout:
         w.depth_max = depth if hi is None else max(hi, depth)
         w.depth_sum += depth
         w.depth_n += 1
-        if k and not self.emit_late:
+        emit = self.emit_late or catch_up
+        if k and not emit:
             self.dropped += k
         if not self.release:
             return
@@ -579,7 +603,7 @@ class TsPlayout:
         due0 += m.ns + m.shift
         for j, tau in enumerate(taus):
             if j < k:
-                if not self.emit_late:
+                if not emit:
                     continue
                 at = avail
             else:

@@ -267,7 +267,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     assert wire.quic.data[tsid].hex() == want
     assert wire.quic.data[hsid].hex() == want
     assert {tsid, hsid} <= wire.quic.fins
-    assert hop.streams == 1 and hop.top_group == 5
+    assert hop.streams == 1
 
     assert track.datagram(7, 0, b"hi") == 1
     dgram = ObjectDatagram(track_alias=H, group_id=7, object_id=0,
@@ -288,9 +288,7 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     assert hop.track_alias == inner_alias(H, prof)
     await track.write(5, 0, 0, b"hello")
     await track.end_subgroup(5, 0, end_of_group=1)
-    assert hop.top_group is None
     hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
-    assert hop.top_group == 6
     tsid = min(wire.quic.data)
     for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
         data = bytes(wire.quic.data[sid])[19:]

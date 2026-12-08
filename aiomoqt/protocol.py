@@ -43,7 +43,7 @@ from .messages import (
     PublishOk, RequestOk, RequestUpdate, ServerSetup, Subscribe,
     SubscribeDone, SubscribeNamespace, SubscribeTracks, TrackStatus,
 )
-from .messages.base import MOQTMalformedKVP
+from .messages.base import MOQTMalformedKVP, without_query
 from .messages.subscribe import SubscribeOk
 from .types import *
 from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTException,
@@ -1589,7 +1589,9 @@ class _MOQTSessionMixin:
 
         configured = configured.strip('/')
         path = path.strip('/')
-        transport_log.debug(f"H3 event: configured path: {configured} request path: {path}")
+        transport_log.debug(f"H3 event: configured path: "
+                            f"{without_query(configured)} request path: "
+                            f"{without_query(path)}")
         return configured == path
 
     # Drain-loop sentinel: an ignorable (skip-unknown) message was

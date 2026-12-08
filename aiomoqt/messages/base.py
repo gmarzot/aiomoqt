@@ -58,6 +58,13 @@ class AuthTokenRef:
     value: Optional[bytes] = field(default=None, repr=False)
 
 
+def without_query(path):
+    """A path (str or bytes) for logs: its query can hold a token."""
+    mark = b"?" if isinstance(path, bytes) else "?"
+    head, found, _ = path.partition(mark)
+    return head + mark + (b"..." if mark == b"?" else "...") if found else path
+
+
 class AuthToken(bytes):
     """A token's Value carrying its Token Type (§10.2.2). Equal to the bare
     Value, so code that handles tokens as bytes keeps working; a plain
@@ -587,6 +594,12 @@ class MOQTMessage:
                 # Parameters dict - special formatting
                 str_val = self._format_parameters(value, class_name(self), prof)
 
+            elif fld.name == "options" and isinstance(value, dict):
+                # Setup Options
+                str_val = str({k: without_query(v)
+                               if k == SetupParamType.PATH else v
+                               for k, v in value.items()})
+
             elif (isinstance(value, (list, tuple)) and value
                   and all(isinstance(v, bytes) for v in value)):
                 # Namespace tuple - decode each part
@@ -624,6 +637,9 @@ class MOQTMessage:
                     pname = f"0x{k:02x}"
             else:
                 pname = param_name(k, prof)
+
+            if is_setup and k == SetupParamType.PATH:
+                v = without_query(v)
 
             # Format value - even types are ints, odd types are bytes
             if k % 2 == 0:

@@ -127,6 +127,12 @@ class MediaOrder:
         self._settle(now, out, False)
         return out
 
+    def ended(self, group: int) -> bool:
+        """Group `group` is known to deliver nothing more."""
+        return (group in self._ended or self._started
+                and (group < self._group
+                     or group == self._group and self._done))
+
     def start_at(self, group: int, obj: int) -> None:
         """Start over at Location {group, obj}, nothing held."""
         self.drain()
