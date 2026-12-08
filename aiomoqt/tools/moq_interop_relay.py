@@ -3337,8 +3337,12 @@ class _RelayedTrack:
             if self.merge.multi:
                 self.merge.head(feed, gid, len(payload), time.monotonic(),
                                 True)
-        if self._gaps and self._gaps[-1][1] is None and not self.paused:
-            self._gaps[-1][1] = (gid, msg.object_id)
+        if self._gaps and self._gaps[-1][1] is None:
+            if not self.paused:
+                self._gaps[-1][1] = (gid, msg.object_id)
+            elif self._gaps[-1][0] == (gid, msg.object_id):
+                # Sent before the pause reached the publisher.
+                self._gaps[-1][0] = (gid, msg.object_id + 1)
         if self._resync:
             # Objects before this one went unsent while paused.
             self._resync = False
@@ -3450,6 +3454,13 @@ class _RelayedTrack:
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._forward_loop())
             self.task.add_done_callback(self._drain_ended)
+
+    async def settle(self) -> None:
+        """Let the drain cache what has arrived: Largest counts it
+        already."""
+        while (self.task is not None and not self.task.done()
+               and not self.queue.empty()):
+            await asyncio.sleep(0)
 
     def _drain_ended(self, task) -> None:
         """Only the terminal and close() may end the drain; anything else
@@ -6360,6 +6371,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
     unknown: list = []
     total = timeout_ms is not None
     try:
+        await track.settle()
         objs = cached()
         if objs and timeout_ms != 0:
             wait = FILL_UPSTREAM_S if timeout_ms is None else min(
@@ -7738,6 +7750,8 @@ async def _serve_fetch_request(session, msg):
         logger.info(f"relay: joining FETCH {key} groups {start_group}.."
                     f"{anchor[0]} (anchor {anchor})")
     track = _tracks.get((ns, track_name))
+    if track is not None:
+        await track.settle()
     largest = None if track is None else track.largest
     start, end = _fetch_range(msg, largest)
     # d20+: the range resolved against the relay's Largest (§3.2) goes

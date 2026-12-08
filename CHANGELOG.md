@@ -3,6 +3,8 @@
 ## v0.15.0 (unreleased)
 
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
+- aiomoqt-relay no longer loses objects where a joining FETCH and the subscription meet (drafts 16 and 18), and answers a FETCH or fill with objects that arrived just after it asked for a pause from its cache.
+- moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.
 - aiomoqt-relay no longer passes on or caches an upstream FETCH that stalled, was reset or was refused as complete: it asks the next source for the rest, else sends what it has and marks the rest as unknown (End of Unknown Range).
 - Experimental, d18+: `aiomoqt-relay --session-analytics` serves each session a `.session/analytics` track with JSON reports about that session only. See `docs/session-analytics.md`.
 - aiomoqt-relay sends each session a random ID in its SETUP (Setup Option SESSION_UID, provisional; `session.session_uid` on the client) and records it in a private `sessions.json` in `--status-dir`.

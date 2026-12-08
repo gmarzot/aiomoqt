@@ -242,7 +242,13 @@ def _line(*downstream):
     return t, wp, wires
 
 
-def test_sns_maps_per_next_hop_and_bytes_differ_only_in_sns_id():
+@pytest.fixture
+def short_hold(monkeypatch):
+    monkeypatch.setattr(transit_mod, "SNS_HOLD_S", 0.1)
+
+
+async def test_sns_maps_per_next_hop_and_bytes_differ_only_in_sns_id(
+        short_hold):
     t, wp, (wb, wc) = _line(B, C)
     h = track_hashes(NS, b"video").fullname
     sink = _Sink()
@@ -278,13 +284,15 @@ def test_sns_maps_per_next_hop_and_bytes_differ_only_in_sns_id():
     assert wb.quic.datagrams == [rewrite_sns(dg, 1)]
     assert wc.quic.datagrams == [rewrite_sns(dg, 1)]
     assert (9, None, 0) in sink.objects and not sink.dups
-    # Withdraw: the egress sets go too.
+    # Withdraw: the egress sets go too, a hold after their last use.
     wp.send(MsgType.SNS_WD, NodeSet(7))
+    assert wb.remote.sns_in and wc.remote.sns_in
+    await asyncio.sleep(0.15)
     assert not t.transit.ingress
     assert not wb.remote.sns_in and not wc.remote.sns_in
 
 
-def test_sns_update_keeps_the_remaining_node_whole():
+async def test_sns_update_keeps_the_remaining_node_whole(short_hold):
     t, wp, (wb, wc) = _line(B, C)
     h = track_hashes(NS, b"video").fullname
     wp.send(MsgType.SNS_ADV, NodeSet(7, 128, (B, C)))
@@ -292,11 +300,14 @@ def test_sns_update_keeps_the_remaining_node_whole():
     _chunk(t, wp, 3, head + objs[0])
     _chunk(t, wp, 3, objs[1])
     wp.send(MsgType.SNS_ADV, NodeSet(7, 128, (B,)))
-    # C's set drains: the stream in flight finishes there, then SNS_WD.
+    # C's set drains: the stream in flight finishes there; a hold later,
+    # SNS_WD.
     assert _sent(wc, MsgType.SNS_WD) == 0
     for o in objs[2:]:
         _chunk(t, wp, 3, o)
     _chunk(t, wp, 3, eog, fin=True)
+    assert _sent(wc, MsgType.SNS_WD) == 0
+    await asyncio.sleep(0.15)
     assert _sent(wc, MsgType.SNS_WD) == 1
     head2, objs2, eog2 = _stream(7, h, 1, 3)
     _chunk(t, wp, 11, head2 + b"".join(objs2) + eog2, fin=True)
@@ -308,7 +319,8 @@ def test_sns_update_keeps_the_remaining_node_whole():
     assert len(wb.quic.fins) == 2 and len(wc.quic.fins) == 1
 
 
-def test_route_change_moves_new_streams_and_finishes_old_ones():
+async def test_route_change_moves_new_streams_and_finishes_old_ones(
+        short_hold):
     t, wp, (wx, wy) = _line(A, C)
     h = track_hashes(NS, b"video").fullname
     for w, metric in ((wx, 100), (wy, 200)):
@@ -331,7 +343,67 @@ def test_route_change_moves_new_streams_and_finishes_old_ones():
         rewrite_sns(head + b"".join(objs) + eog, 1)]
     assert [bytes(v) for v in wy.quic.data.values()] == [
         rewrite_sns(head2 + b"".join(objs2) + eog2, 1)]
+    assert _sent(wx, MsgType.SNS_WD) == 0
+    await asyncio.sleep(0.15)
     assert set(ing.egress) == {3} and _sent(wx, MsgType.SNS_WD) == 1
+
+
+def _used_set():
+    """A line to B whose onward set has carried one whole group."""
+    t, wp, (wb,) = _line(B)
+    h = track_hashes(NS, b"video").fullname
+    wp.send(MsgType.SNS_ADV, NodeSet(7, 128, (B,)))
+    head, objs, eog = _stream(7, h, 0, 2)
+    _chunk(t, wp, 3, head + b"".join(objs) + eog, fin=True)
+    return t, wp, wb, h
+
+
+async def test_a_set_wanted_again_during_the_hold_stays(short_hold):
+    t, wp, wb, h = _used_set()
+    wp.send(MsgType.SNS_WD, NodeSet(7))
+    wp.send(MsgType.SNS_ADV, NodeSet(7, 128, (B,)))
+    await asyncio.sleep(0.15)
+    assert _sent(wb, MsgType.SNS_WD) == 0
+    head, objs, eog = _stream(7, h, 1, 2)
+    _chunk(t, wp, 7, head + b"".join(objs) + eog, fin=True)
+    assert len(wb.quic.fins) == 2
+
+
+async def test_a_set_unused_for_the_hold_goes_at_once(short_hold):
+    t, wp, wb, _ = _used_set()
+    await asyncio.sleep(0.15)
+    wp.send(MsgType.SNS_WD, NodeSet(7))
+    assert _sent(wb, MsgType.SNS_WD) == 1 and not t.transit.ingress
+
+
+def test_a_set_never_used_goes_at_once():
+    t, wp, (wb,) = _line(B)
+    wp.send(MsgType.SNS_ADV, NodeSet(7, 128, (B,)))
+    wp.send(MsgType.SNS_WD, NodeSet(7))
+    assert _sent(wb, MsgType.SNS_WD) == 1 and not t.transit.ingress
+
+
+async def test_the_hold_waits_for_bytes_still_to_write(short_hold):
+    t, wp, wb, _ = _used_set()
+    (eg,) = next(iter(t.transit.ingress.values())).egress.values()
+    late = transit_mod._Out(wb.proto, 99)
+    late.queue.append((b"x", True, None))
+    eg.ending.append(late)
+    wp.send(MsgType.SNS_WD, NodeSet(7))
+    await asyncio.sleep(0.25)
+    assert _sent(wb, MsgType.SNS_WD) == 0
+    late.queue.clear()
+    await asyncio.sleep(0.25)
+    assert _sent(wb, MsgType.SNS_WD) == 1
+
+
+async def test_a_next_hop_that_closes_during_the_hold(short_hold):
+    t, wp, wb, _ = _used_set()
+    wp.send(MsgType.SNS_WD, NodeSet(7))
+    wb.close()
+    await asyncio.sleep(0.15)
+    assert _sent(wb, MsgType.SNS_WD) == 0
+    assert not t.transit.ingress
 
 
 def test_stash_replays_data_before_its_sns_and_is_bounded(monkeypatch):
