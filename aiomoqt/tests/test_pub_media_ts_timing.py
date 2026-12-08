@@ -108,8 +108,9 @@ async def test_ts_cadence_maps_timing(tmp_path, monkeypatch, received,
                               use_quic=use_quic)
     finally:
         watch.cancel()
-    # Pacing is monotonic, latency wall clock: a clock step shifts latency.
-    floor = -1000 if spread[0] > 5 else 0
+    # Pacing is monotonic, latency wall clock: a clock step back takes as
+    # much off the latency.
+    floor = -spread[0]
     for name, scale in (('video', 30000), ('audio', 48000)):
         props = received['track'][name]
         objects = received['objects'][name]

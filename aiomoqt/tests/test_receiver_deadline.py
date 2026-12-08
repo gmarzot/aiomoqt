@@ -258,27 +258,41 @@ def _timed(sub, arrived, released, drop=()):
 _D = 0.25
 
 
+async def _loop_pauses(longest):
+    """Keep longest[0] at the event loop's longest pause, in seconds."""
+    while True:
+        t = time.monotonic()
+        await asyncio.sleep(0.005)
+        longest[0] = max(longest[0], time.monotonic() - t - 0.005)
+
+
 @requires_certs
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", _DRAFTS)
 async def test_holes_in_a_row_cost_one_deadline(draft, use_quic):
     holes = {(2, k) for k in (2, 4, 6, 8)}
     arrived, released = {}, {}
+    pause = [0.0]
     async with _loopback(_port(41600, 0, draft, use_quic), draft, use_quic,
                          _LiveTs) as (_pub, rx, _t):
         sub = MsftsTrackSubscriber(rx, _NS, "a", deadline_s=_D)
         _timed(sub, arrived, released, holes)
         await sub.subscribe()
-        await _until(lambda: (3, _PER_GROUP - 1) in released, 10,
-                     lambda: sorted(released)[-3:])
+        watch = asyncio.create_task(_loop_pauses(pause))
+        try:
+            await _until(lambda: (3, _PER_GROUP - 1) in released, 10,
+                         lambda: sorted(released)[-3:])
+        finally:
+            watch.cancel()
         skipped, late = sub.order.skipped, sub.order.late
     held = {k: released[k][0] - arrived[k] for k in released
             if k in arrived and k[0] == 2}
     assert skipped == len(holes) and late == 0, (skipped, late)
     assert all(k not in released for k in holes)
-    # Each object behind a hole waits about the budget, never stacked.
+    # Each object behind a hole waits about the budget, never stacked; a
+    # pause of the event loop delays the release as long.
     behind = [held[(2, k + 1)] for _g, k in holes]
-    assert max(behind) < _D + 0.12, behind
+    assert max(behind) < _D + 0.12 + pause[0], (behind, pause)
     assert min(behind) > _D / 2, behind
 
 
