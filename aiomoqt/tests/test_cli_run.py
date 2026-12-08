@@ -197,9 +197,39 @@ def test_sigterm_left_alone(sigterm):
     assert signal.getsignal(signal.SIGTERM) is prev
 
 
+@posix_only
+@pytest.mark.parametrize("run, broken", [(asyncio.run, 1), (cli.run, 0)],
+                         ids=["asyncio", "cli"])
+def test_sigint_inside_event_set(run, broken):
+    """SIGINT between Event.set()'s done() check and its set_result()."""
+    errors, sent = [], []
+
+    class Waiter(asyncio.Future):
+        def done(self):
+            was = super().done()
+            if not sent:
+                sent.append(True)
+                signal.raise_signal(signal.SIGINT)
+            return was
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(
+            lambda _, ctx: errors.append(type(ctx.get("exception"))))
+        ev = asyncio.Event()
+        loop.create_future = lambda: Waiter(loop=loop)
+        loop.call_soon(ev.set)
+        await ev.wait()
+        del loop.create_future
+        await asyncio.Event().wait()
+    with pytest.raises(KeyboardInterrupt):
+        run(main())
+    assert sent
+    assert errors == [asyncio.InvalidStateError] * broken
+
+
 # Callbacks keep setting an Event the main task waits on, while a helper
-# process sends SIGINT at random moments. asyncio.run's handler can cancel
-# the waiter between Event.set()'s done() check and set_result().
+# process sends SIGINT at random moments.
 _STRESS = r'''
 import asyncio, json, os, signal, subprocess, sys
 from aiomoqt.utils import cli
@@ -211,18 +241,11 @@ while os.read(0, 1):
     os.write(1, b"k")
 """, str(os.getpid())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     bufsize=0)
-hits = 0
+errors = []
 
 async def main():
     loop = asyncio.get_running_loop()
-
-    def on_error(loop, ctx):
-        global hits
-        if isinstance(ctx.get("exception"), asyncio.InvalidStateError):
-            hits += 1
-        else:
-            loop.default_exception_handler(ctx)
-    loop.set_exception_handler(on_error)
+    loop.set_exception_handler(lambda _, ctx: errors.append(repr(ctx)))
     ev = asyncio.Event()
 
     def setter():
@@ -234,24 +257,18 @@ async def main():
         ev.clear()
         await ev.wait()
 
-result = {}
-for name, run, trials, stop_on_hit in (("asyncio", asyncio.run, 4000, True),
-                                       ("cli", cli.run, 600, False)):
-    hits, ends = 0, {}
-    for _ in range(trials):
-        try:
-            run(main())
-            end = "returned"
-        except KeyboardInterrupt:
-            end = "KeyboardInterrupt"
-        helper.stdout.read(1)
-        ends[end] = ends.get(end, 0) + 1
-        if stop_on_hit and hits:
-            break
-    result[name] = {"hits": hits, "ends": ends}
+ends = {}
+for _ in range(600):
+    try:
+        cli.run(main())
+        end = "returned"
+    except KeyboardInterrupt:
+        end = "KeyboardInterrupt"
+    helper.stdout.read(1)
+    ends[end] = ends.get(end, 0) + 1
 helper.stdin.close()
 helper.wait()
-print(json.dumps(result))
+print(json.dumps({"errors": errors, "ends": ends}))
 '''
 
 
@@ -260,9 +277,8 @@ def test_sigint_stress():
     p = subprocess.run([sys.executable, "-c", _STRESS], capture_output=True,
                        text=True, timeout=120, cwd=REPO, env=ENV)
     assert p.returncode == 0, p.stderr
-    r = json.loads(p.stdout)
-    assert r["asyncio"]["hits"] > 0, r
-    assert r["cli"] == {"hits": 0, "ends": {"KeyboardInterrupt": 600}}, r
+    assert json.loads(p.stdout) == {
+        "errors": [], "ends": {"KeyboardInterrupt": 600}}
 
 
 def _calls_asyncio_run(path):
