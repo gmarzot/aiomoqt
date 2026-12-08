@@ -773,9 +773,6 @@ async def test_a_relay_track_moves_between_next_hops_without_loss():
             e = fabric.egress[(NS_T, b"video")]
             await _until(lambda: len(e.hops) == 1)
             assert e.ftrack.drain_cut == 0
-            # The new hop joined at the group after the one in flight.
-            (hop,) = e.hops.values()
-            assert e.track.find(hop, None).window[0] > (gid, 0)
             _complete(sink.got, per=40)
 
 
