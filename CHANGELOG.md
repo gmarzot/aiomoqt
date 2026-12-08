@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay no longer passes on or caches an upstream FETCH that stalled, was reset or was refused as complete: it asks the next source for the rest, else sends what it has and marks the rest as unknown (End of Unknown Range).
 - `sub_media --ts-playout` keeps its delay behind live when it joins a group in progress: the live objects set the clock, and the group's head goes out at once, for a decoder to catch up with. Live waits for the head no longer than the delay or `--deadline`, which no longer cuts it short. A `joined:` status line gives the time to the first byte and key frame.
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
 - Session log lines and close reasons call the other end "client" or "server", by who connected, instead of "peer".
