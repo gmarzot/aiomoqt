@@ -260,6 +260,9 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
     async def fail_fill(_session, request_id):
         failed.append(request_id)
 
+    async def settle():
+        pass
+
     monkeypatch.setattr(relay, "_fetch_sources", lambda *_: [object()])
     monkeypatch.setattr(relay, "_fetch_upstream", no_upstream)
     monkeypatch.setattr(relay, "_fail_fill", fail_fill)
@@ -271,7 +274,8 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
         track = SimpleNamespace(
             key=((b"relay", b"fill"), name.encode()),
             crosses_gap=lambda *_: False, cache_covers=lambda _: True,
-            holds_through=lambda _: True, cached_range=lambda *_: [])
+            holds_through=lambda _: True, cached_range=lambda *_: [],
+            settle=settle)
         await relay._serve_fill(track, d, rid, fill, ((2, 0), (2, 4)))
     if timeout_ms is None:
         assert failed == [0, 1] and not served, (failed, served)
