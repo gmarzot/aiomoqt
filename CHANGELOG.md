@@ -17,7 +17,7 @@
 - `sub_media` on an mpeg2ts track joins at the head of the open group: FILL_PARAMETERS on d20+, a joining FETCH on d16/d18 (`MsftsTrackSubscriber(fill=True)`, `filled`, `fill_late`); objects that arrive before its TS lane starts are no longer dropped.
 - The `abr` extra takes cymedia 0.1.4 or later: in realtime mode a rung keeps its first group, where most NVENC rungs lost it at every start.
 - `pub_media` LOC and CMAF audio defaults to 10 frames per group (was 1), so each subscriber opens a tenth of the subgroup streams; `--audio-frames-per-group 1` restores one frame per group. LOCMAF (~1 s) and `-D` audio (1) are unchanged.
-- Requires aiopquic 0.8.0rc3 or later.
+- Requires aiopquic 0.8.0rc4 or later: with earlier ones, streams reset on a lossy path use up the receiver's stream and data limits, and delivery stops.
 - `sub_bench --rendezvous-timeout SEC` (d18+, with `-T`) sends RENDEZVOUS_TIMEOUT on its SUBSCRIBE, so a relay holds it for a publisher not yet there; `cli.add_rendezvous()` in the shared grid.
 - aiomoqt-relay's warning that the send lanes are over `--cache-bytes`, and `--status-dir`'s platform `streams`, show aiopquic's unreleased streams and undrained RX events (null on an aiopquic without the counters).
 - MSF catalogs are draft-ietf-moq-msf-02 (`"version": "draft-02"`) by default; `--msf-version draft-01` on `pub_media`, `abr_ingest` and `moq-interop-client` publishes msf-01. Both versions are read.
