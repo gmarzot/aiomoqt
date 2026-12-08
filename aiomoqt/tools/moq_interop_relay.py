@@ -8260,7 +8260,7 @@ async def _session_rows() -> list[dict]:
             "lane_stalls": 0, "lane_stalled_s": 0}
         cid = getattr(s, "correlation_id", None)
         if cid:
-            row["correlationId"] = cid.hex()
+            row["correlation_id"] = cid.hex()
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue
@@ -8348,6 +8348,7 @@ class _Status:
                     await asyncio.to_thread(
                         relay_status.write_sessions, self.sessions_path,
                         {"generated": time.time(),
+                         "started": self.relay["started"],
                          "interval_s": SESSIONS_INTERVAL_S}, rows)
             except Exception:
                 logger.warning("relay: status write failed", exc_info=True)

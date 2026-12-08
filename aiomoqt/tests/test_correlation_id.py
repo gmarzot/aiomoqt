@@ -319,11 +319,11 @@ async def test_session_rows(tables, monkeypatch):
         {"id": 1, "transport": "quic", "draft": 22, "since": 101.0,
          "watches": ["live/a", "other"], "lane_bytes": 17, "lane_objects": 4,
          "shed_objects": 3, "lane_expired": 4, "lane_stalls": 3,
-         "lane_stalled_s": 12, "correlationId": cid.hex()},
+         "lane_stalled_s": 12, "correlation_id": cid.hex()},
         {"id": 2, "transport": "wt", "draft": 22, "since": 102.0,
          "watches": ["live/a"], "lane_bytes": 0, "lane_objects": 0,
          "shed_objects": 0, "lane_expired": 0, "lane_stalls": 0,
-         "lane_stalled_s": 0, "correlationId": cid.hex()}]
+         "lane_stalled_s": 0, "correlation_id": cid.hex()}]
 
 
 async def test_collecting_lets_the_loop_run(tables):
@@ -466,14 +466,17 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
                     if use_quic:
                         want[in_url.hex()] = (kind, 22, [])
                 rows = await _listed(root, 18)
-                got = {r["correlationId"]: (r["transport"], r["draft"],
-                                            r["watches"])
-                       for r in rows if "correlationId" in r}
+                got = {r["correlation_id"]: (r["transport"], r["draft"],
+                                             r["watches"])
+                       for r in rows if "correlation_id" in r}
                 snap = json.loads((root / "status/status.json").read_text())
                 ids = {s["id"]: (s["transport"], s["draft"], s["since"])
                        for s in snap["sessions"]}
+                head = json.loads(
+                    (root / "status/sessions.json").read_text())
     finally:
         stop(proc)
+    assert head["started"] == snap["relay"]["started"]
     # The URL's value over WebTransport depends on aiopquic.
     got.pop(hidden[1].hex(), None)
     assert got == want
@@ -505,8 +508,8 @@ async def test_an_upstream_session_has_its_own_value(tmp_path):
             rows = await _listed(origin_root, 2)
             upstream = next(r for r in rows if r["watches"] == ["up/live"])
             cid = viewer.correlation_id
-            assert len(upstream["correlationId"]) == 32
-            assert upstream["correlationId"] not in (
+            assert len(upstream["correlation_id"]) == 32
+            assert upstream["correlation_id"] not in (
                 cid.hex(), pub.correlation_id.hex())
             assert cid.hex() not in json.dumps(rows)
     finally:
