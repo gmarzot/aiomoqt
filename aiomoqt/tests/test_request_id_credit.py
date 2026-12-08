@@ -177,7 +177,7 @@ async def test_compat_lets_requests_out_without_max_request_id(
         s._ingest_request_limit({})
     assert s._peer_request_limit is None
     assert [r.message for r in caplog.records].count(
-        "MOQT: peer SETUP has no MAX_REQUEST_ID; sending requests without "
+        "MOQT: server SETUP has no MAX_REQUEST_ID; sending requests without "
         "credit (--compat missing-request-credit)") == 1
     for _ in range(3):
         s.track_status("n", "t")
@@ -259,7 +259,7 @@ async def test_credit_waits_while_the_peer_holds_too_many_requests_open(
                 await asyncio.sleep(0.2)
                 assert session._peer_request_limit == 20
             assert [r.message for r in caplog.records].count(
-                "MOQT: peer holds 6 open requests (cap 4): MAX_REQUEST_ID "
+                "MOQT: client holds 6 open requests (cap 4): MAX_REQUEST_ID "
                 "held at 20") == 1
             for srv, rid in held:
                 srv.subscribe_error(rid, error_code=RequestErrorCode.TIMEOUT,

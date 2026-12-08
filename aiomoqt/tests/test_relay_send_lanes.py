@@ -1020,7 +1020,7 @@ async def test_ending_a_subscription_on_a_closing_session_is_quiet(closing,
     fake.subscribe_done = refuse
     if closing:
         fake._close_err = (SessionCloseCode.PROTOCOL_VIOLATION,
-                           "peer closed its control stream 4")
+                           "client closed its control stream 4")
     d = track.add_downstream(fake, 1, 1)
     try:
         track._end(d, SubscribeDoneCode.TRACK_ENDED, None, "ended")
