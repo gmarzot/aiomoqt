@@ -2509,6 +2509,8 @@ class _RelayedTrack:
         self._filled = []
         # [lo, hi] spans an upstream FETCH ended without, not fetched since.
         self._cut = []
+        # A FETCH is asking upstream for some of them again.
+        self._cut_asked = False
         # Track Properties as last received from upstream (§8.4): sent on
         # every reply for the track, replaced whole, never merged.
         self.properties: dict = {}
@@ -4415,9 +4417,17 @@ class _RelayedTrack:
         self._cut = _joined_spans(self._cut + spans)[-GAP_FILLED_MAX:]
 
     def cut_within(self, start, end) -> list:
-        """The spans of [start, end] (None: to the live edge) known to be
-        missing since an upstream FETCH ended without them."""
-        return _clipped(self._cut, start, end) if self._cut else []
+        """The spans of [start, end] (None: to the live edge) missing since
+        an upstream FETCH ended without them, less what is cached by now."""
+        cut = _clipped(self._cut, start, end) if self._cut else []
+        if not cut:
+            return cut
+        groups = list(self._cache.groups())
+        held = [((g, o), (g, o)) for g in groups[
+            bisect_left(groups, cut[0][0][0]):
+            bisect_right(groups, cut[-1][1][0])]
+            for o, _ in self._cache.group_oids(g)]
+        return [s for c in cut for s in _spans_less(c, held)]
 
     def cache_fetched(self, objs) -> None:
         """Cache fetch tuples the cache does not hold; a live copy that
@@ -6682,24 +6692,37 @@ async def _fill_gaps(track, objs, start, end, timeout=10.0, total=False):
     """`objs`, cached_range(start, end), with what upstream holds of the
     spans the cache lacks, one FETCH per span; those fetched are cached.
     Returns the objects in Location order, the Locations fetched and the
-    spans left unknown by an upstream FETCH that was cut short.
+    spans left unknown by an upstream FETCH that was cut short. While one
+    call asks for such spans again, others go without them.
     `timeout` and `total` are _fetch_upstream()'s."""
     holes = track.cache_holes(start, end, objs)
+    cut = track.cut_within(start, end)
+    unknown = []
+    if cut and track._cut_asked:
+        unknown = cut
+        holes = [s for h in holes for s in _spans_less(h, cut)]
     if not holes:
-        return objs, set(), []
+        return objs, set(), unknown
     spans = _gap_spans(holes)
     ns, name = track.key
-    results = await asyncio.gather(
-        *(_fetch_upstream(ns, name, _span_request(lo, hi), timeout=timeout,
-                          total=total) for lo, hi in spans),
-        return_exceptions=True)
-    got, missed, unknown = [], 0, []
+    again = bool(cut) and not unknown
+    track._cut_asked |= again
+    try:
+        results = await asyncio.gather(
+            *(_fetch_upstream(ns, name, _span_request(lo, hi),
+                              timeout=timeout, total=total)
+              for lo, hi in spans), return_exceptions=True)
+    finally:
+        if again:
+            track._cut_asked = False
+    got, missed = [], 0
     for (lo, hi), res in zip(spans, results):
         up, cut = (None, None) if isinstance(res, BaseException) else res[1:]
         if up is None:
             missed += 1
             unknown += track.cut_within(lo, hi)
             continue
+        unknown = [s for u in unknown for s in _spans_less(u, [(lo, hi)])]
         if cut:
             left = _clipped(cut.spans, lo, hi)
             track.note_cut(lo, hi, left)

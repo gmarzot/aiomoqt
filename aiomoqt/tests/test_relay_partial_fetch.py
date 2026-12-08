@@ -316,6 +316,53 @@ async def test_a_cut_gap_fill_is_marked_and_asked_again(draft, use_quic,
 
 
 @_cases(18, 22)
+async def test_objects_that_arrive_after_a_cut_are_not_missing(draft,
+                                                               use_quic):
+    hole = [(1, o) for o in range(2, 8)]
+    async with via_relay(_port(24, draft, use_quic), use_quic,
+                         draft) as connect:
+        tracks = await _published(
+            connect, [k for k in ALL if k not in hole], "reset", 2)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert not got[0]
+        for name, t in tracks.items():
+            t.asked.clear()
+            for g, o in hole[2:]:
+                _relayed(name)._remember(
+                    g, 0, o, f"{g}.{o}".encode().ljust(SIZES[name]), None,
+                    128, ObjectStatus.NORMAL)
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, ALL, [])
+        assert not any(t.asked for t in tracks.values())
+
+
+@_cases(18, 22)
+async def test_one_fetch_at_a_time_waits_for_a_cut_span(draft, use_quic):
+    hole = [(1, o) for o in range(2, 8)]
+    short = (False, [k for k in ALL if k not in hole], [(UNKNOWN, 1, 7)])
+    async with via_relay(_port(25, draft, use_quic), use_quic,
+                         draft) as connect:
+        tracks = await _published(
+            connect, [k for k in ALL if k not in hole], "stall", 0)
+        rx = _Viewer(await connect())
+        assert set(map(str, (await rx.both((0, 0), (2, 9))).values())) == {
+            str(short)}
+        for t in tracks.values():
+            t.asked.clear()
+        first = asyncio.ensure_future(rx.both((0, 0), (2, 9)))
+        await _until(lambda: all(t.asked for t in tracks.values()))
+        others = _Viewer(await connect())
+        for got in (await others.both((0, 0), (2, 9))).values():
+            assert got == short
+        assert not first.done()
+        assert [len(t.asked) for t in tracks.values()] == [1, 1]
+        for got in (await first).values():
+            assert got == short
+        assert not any(_relayed(n)._cut_asked for n in SIZES)
+
+
+@_cases(18, 22)
 async def test_the_tail_of_a_cut_group_stays_missing(draft, use_quic):
     # Group 1 is not held and only its head comes: the group after it is
     # held from its first object, which says nothing about group 1's end.
