@@ -14,7 +14,8 @@ reserved `.session` namespace (d22 §6.5, §2.4.3 and §16.10; d18
   does nothing.
 - **Direct sessions only.** A relay must not forward `.session` requests:
   aiomoqt-relay refuses them with DOES_NOT_EXIST, so through a relay each
-  end gets no metrics track.
+  end gets no metrics track. Its own view of a session is on another
+  track: [session-analytics.md](session-analytics.md).
 
 ## Turning it on
 

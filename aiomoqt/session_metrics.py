@@ -21,8 +21,12 @@ from .utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Provisional Full Track Name: (namespace, track name).
-METRICS_NAME: Tuple[Tuple[bytes, ...], bytes] = ((b".session",), b"metrics")
+FullTrackName = Tuple[Tuple[bytes, ...], bytes]
+
+# The namespace of session-level tracks.
+SESSION_NAMESPACE: Tuple[bytes, ...] = (b".session",)
+# Provisional Full Track Name.
+METRICS_NAME: FullTrackName = (SESSION_NAMESPACE, b"metrics")
 
 INTERVAL_S = 1.0
 PRIORITY = 255
@@ -56,19 +60,19 @@ SNAPSHOT_FIELDS = (
 )
 
 
-def _name_str() -> Tuple[str, str]:
-    ns, name = METRICS_NAME
+def _name_str(full_name: FullTrackName = METRICS_NAME) -> Tuple[str, str]:
+    ns, name = full_name
     return "/".join(f.decode() for f in ns), name.decode()
 
 
 def _subscriptions(session):
     """The publisher-side subscriptions `session` holds: those its
     requests are bound to and those of the tracks attached to it, the
-    metrics track excluded."""
-    own = session._metrics_track
+    session-level tracks excluded."""
+    own = (session._metrics_track, session._analytics_track)
     subs = {}
     for entry in list(session._requests.values()):
-        if entry.sub is not None and entry.track is not own:
+        if entry.sub is not None and entry.track not in own:
             subs[id(entry.sub)] = entry.sub
     for track in list(session._published_tracks.values()):
         for sub in getattr(track, "_subs", ()):
@@ -154,14 +158,20 @@ def snapshot(session, rates: _Rates,
 class MetricsTrack(PublishedTrack):
     """The session's metrics track, served only to its own peer."""
 
+    full_name = METRICS_NAME
+    # Whether a resumed or new subscription waits out the interval since
+    # the last object, or is sent one at once.
+    paced = False
+
     def __init__(self, session, interval: float = INTERVAL_S):
-        ns, name = _name_str()
+        ns, name = _name_str(self.full_name)
         super().__init__(session, namespace=ns, trackname=name,
                          priority=PRIORITY)
         self._quiet = True
         self.interval = interval
         self.ticking = False
         self.sent = 0
+        self._due = 0.0
         self._kick = asyncio.Event()
         self._rates = _Rates()
 
@@ -170,32 +180,42 @@ class MetricsTrack(PublishedTrack):
         snap = snapshot(session, self._rates, session._metrics_source)
         return json.dumps(snap, separators=(",", ":"), default=str).encode()
 
+    def _next_group(self) -> int:
+        return self.sent
+
+    def _next_interval(self) -> float:
+        return self.interval
+
+    def _takes_object(self, out) -> bool:
+        """False skips this interval's object."""
+        return True
+
     async def produce(self, out) -> None:
         loop = asyncio.get_running_loop()
-        group = 0
         while True:
             self._kick.clear()
             if not self.producing:
                 self.ticking = False
+                if not self.paced:
+                    self._due = 0.0
                 await self._kick.wait()
                 continue
             self.ticking = True
-            await out.write(group, 0, self.payload(), group_start=True,
-                            end_of_group=True)
-            self.sent += 1
-            group += 1
-            due = loop.time() + self.interval
-            # A demand change wakes the wait; the last subscriber leaving
-            # stops the timer at once.
-            while self.producing:
-                self._kick.clear()
-                left = due - loop.time()
-                if left <= 0:
-                    break
+            left = self._due - loop.time()
+            if left > 0:
+                # A demand change wakes the wait; the last subscriber
+                # leaving stops the timer at once.
                 try:
                     await asyncio.wait_for(self._kick.wait(), left)
                 except TimeoutError:
-                    break
+                    pass
+                continue
+            if self._takes_object(out):
+                payload = self.payload()
+                await out.write(self._next_group(), 0, payload,
+                                group_start=True, end_of_group=True)
+                self.sent += 1
+            self._due = loop.time() + self._next_interval()
 
     async def _start_generating(self, session, trigger: str, sub=None):
         await super()._start_generating(session, trigger, sub=sub)

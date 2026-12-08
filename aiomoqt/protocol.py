@@ -184,6 +184,9 @@ class MOQTPeer:
     _concurrent_subscribes = True
     # Serve this end's `.session` metrics track to each peer (d18+).
     session_metrics = False
+    # Serve each peer the `.session` analytics track (d18+) with the metric
+    # sets session_analytics(session, now_ms) adds to the session's own.
+    session_analytics: Optional[Callable[[Any, int], List[Dict]]] = None
 
     def __init__(self, libquicr_compat: bool = False,
                  tx_max_inflight_bytes: Optional[int] =
@@ -619,9 +622,10 @@ class _MOQTSessionMixin:
         # Tracks this session serves, by full track name; control
         # messages addressed to one are routed to it.
         self._published_tracks: Dict[Tuple[Tuple[bytes, ...], bytes], Any] = {}
-        # The `.session` metrics track, made on the peer's first SUBSCRIBE,
-        # and the app hook its snapshots merge.
+        # The `.session` tracks, each made on the peer's first SUBSCRIBE,
+        # and the app hook the metrics snapshots merge.
         self._metrics_track = None
+        self._analytics_track = None
         self._metrics_source: Optional[Callable[[], Dict[str, Any]]] = None
         # Request ids, ours and the peer's, to the entry that owns them.
         # Client ids are even and server ids odd, so they cannot collide.
@@ -1133,18 +1137,34 @@ class _MOQTSessionMixin:
         return (self._profile.reserved_period_namespaces
                 and (tuple(ns), bytes(name or b"")) == METRICS_NAME)
 
+    def _serves_analytics(self, ns, name) -> bool:
+        """_serves_metrics for the analytics track."""
+        if getattr(getattr(self, '_session', None), 'session_analytics',
+                   None) is None:
+            return False
+        from .session_analytics import ANALYTICS_NAME
+        return (self._profile.reserved_period_namespaces
+                and (tuple(ns), bytes(name or b"")) == ANALYTICS_NAME)
+
     def _served_track(self, key, create: bool = False):
-        """The track serving full name `key`: a published one, else the
-        metrics track, made on demand with `create`. The metrics track
-        stays out of `_published_tracks`, so it is never offered to
+        """The track serving full name `key`: a published one, else a
+        session-level one, made on demand with `create`. Those stay out
+        of `_published_tracks`, so they are never offered to
         SUBSCRIBE_TRACKS nor reported under SUBSCRIBE_NAMESPACE."""
         track = self._published_tracks.get(key)
-        if track is not None or not self._serves_metrics(*key):
+        if track is not None:
             return track
-        if self._metrics_track is None and create:
-            from .session_metrics import MetricsTrack
-            self._metrics_track = MetricsTrack(self)
-        return self._metrics_track
+        if self._serves_metrics(*key):
+            if self._metrics_track is None and create:
+                from .session_metrics import MetricsTrack
+                self._metrics_track = MetricsTrack(self)
+            return self._metrics_track
+        if self._serves_analytics(*key):
+            if self._analytics_track is None and create:
+                from .session_analytics import AnalyticsTrack
+                self._analytics_track = AnalyticsTrack(self)
+            return self._analytics_track
+        return None
 
     def _bind_request(self, request_id: int, track, sub=None,
                       alias: Optional[int] = None) -> None:
@@ -1180,7 +1200,7 @@ class _MOQTSessionMixin:
                 if entry is not None and entry.sub is not None:
                     track = entry.track
                 elif peer is not None and peer[0] is Subscribe:
-                    track = self._published_tracks.get(peer[1])
+                    track = self._served_track(peer[1])
                 else:
                     track = None
             else:
@@ -3535,10 +3555,11 @@ class _MOQTSessionMixin:
         self._pending_control_msgs.clear()
         self._uni_peek_stash.clear()
         self._published_tracks.clear()
-        metrics = getattr(self, '_metrics_track', None)
-        if metrics is not None:
-            metrics.close()
-            self._metrics_track = None
+        for slot in ('_metrics_track', '_analytics_track'):
+            track = getattr(self, slot, None)
+            if track is not None:
+                track.close()
+                setattr(self, slot, None)
         self._requests.clear()
         self._early_stream_ends.clear()
         # Callbacks are mostly bound methods of tracks that hold this
@@ -4994,10 +5015,11 @@ class _MOQTSessionMixin:
         code = None
         if (self.negotiated_draft >= 18 and ns
                 and ns[0] in (b".", b".session")
-                and not (kind is Subscribe and self._serves_metrics(
-                    ns, getattr(msg, 'track_name', None)))):
-            # The metrics track, when served, is the one session-level
-            # track recognized.
+                and not (kind is Subscribe
+                         and (self._serves_metrics(ns, msg.track_name)
+                              or self._serves_analytics(
+                                  ns, msg.track_name)))):
+            # The session-level tracks served are the only ones recognized.
             code = RequestErrorCode.DOES_NOT_EXIST
             reason = f"reserved namespace {ns[0].decode()}"
         elif kind is Subscribe:

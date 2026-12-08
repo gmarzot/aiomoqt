@@ -84,6 +84,10 @@ flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
 d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
 (`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
 
+aiomoqt-relay answers one `.session` SUBSCRIBE, with `--session-analytics` (experimental, off by default,
+d18 and later): `(".session",)/analytics`, JSON Metric Reports about the subscribing session only. Read it
+with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `docs/session-analytics.md`.
+
 ## Session UID
 
 aiomoqt-relay sends a random 16-byte SESSION_UID Setup Option (provisional type 0xA11C1D) in its SETUP, a new

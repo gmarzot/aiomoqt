@@ -389,6 +389,10 @@ LANE_MARK_S = 0.05
 LANE_MARKS = 100
 # --trace-subscribers: count what each subscription is sent.
 _trace_subscribers = False
+# --session-analytics: serve each session its `.session/analytics` track.
+_session_analytics = False
+# Queued items up to which its reports add up `queuedBytes`.
+QUEUED_BYTES_SCAN = 1000
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
 _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
@@ -850,13 +854,16 @@ class _Downstream:
                  "joined_at", "replaying", "location_filter", "group_order",
                  "fills", "range_params", "filters", "lane", "lost",
                  "fence", "timeout", "subgroup_timeout", "objects_sent",
-                 "bytes_sent", "largest_sent", "priority", "reply_start")
+                 "bytes_sent", "largest_sent", "priority", "reply_start",
+                 "key")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
         self.session = session
         self.alias = alias
         self.request_id = request_id
+        # The track's (namespace, name).
+        self.key = None
         # SUBSCRIBER_PRIORITY (§5.1.1); 128 when omitted (§9.20.7).
         self.priority = 128 if priority is None else priority
         # Forward State (§5.1): objects flow only while True.
@@ -3460,6 +3467,7 @@ class _RelayedTrack:
         self.attaching = False
         d = _Downstream(session, track_alias, request_id, forward, window,
                         priority)
+        d.key = self.key
         self._hold_priority(d)
         d.fence = self.fence
         if forward:
@@ -7013,6 +7021,13 @@ def parse_args(argv=None):
                         help="Count the objects and bytes each subscription "
                              "is sent, for status and GET /sessions; off, "
                              "nothing is counted per object")
+    parser.add_argument("--session-analytics", action="store_true",
+                        help="Experimental, d18+: serve each session that "
+                             "subscribes to it a .session/analytics track, "
+                             "a JSON report about that session only, about "
+                             "once a second: its transport as the relay "
+                             "measures it and its subscriptions' queues. "
+                             "Default: off")
     parser.add_argument("--fanout", action="store_true",
                         help="Experimental: write a subgroup's later objects "
                              "to the subscribers in step on it with one "
@@ -8102,6 +8117,10 @@ def _build_server(bind, port, cert, key, use_quic, draft, **transport):
     server.stream_scheduling = STREAM_SCHEDULING
     # Downstream tables are per session: one subscription to a track each.
     server._concurrent_subscribes = False
+    if _session_analytics:
+        # Loaded now: a first subscriber's import would hold the loop.
+        from aiomoqt import session_analytics  # noqa: F401
+        server.session_analytics = _subscription_sets
     server.register_handler(
         MOQTMessageType.PUBLISH_NAMESPACE, _answered(_on_publish_namespace))
     server.register_handler(
@@ -8514,6 +8533,52 @@ async def _session_rows() -> list[dict]:
             if stalled > row["lane_stalled_s"]:
                 row["lane_stalled_s"] = stalled
     return list(rows.values())
+
+
+_GROUP_ORDERS = {GroupOrder.ASCENDING: "ascending",
+                 GroupOrder.DESCENDING: "descending"}
+
+
+def _text_name(key) -> tuple:
+    """A track's namespace fields and name as text; (None, None) when one
+    is not UTF-8."""
+    ns, name = key
+    try:
+        return ([f.decode() for f in ns],
+                name.decode() if isinstance(name, bytes) else name)
+    except UnicodeDecodeError:
+        return None, None
+
+
+def _queued_payload(lane):
+    """Payload bytes queued on a lane; None past QUEUED_BYTES_SCAN items."""
+    if len(lane.items) > QUEUED_BYTES_SCAN:
+        return None
+    # A control item has no group and no payload.
+    return sum(len(it[6] or b"") for it in lane.items
+               if it[0].__class__ is not str)
+
+
+def _subscription_sets(session, now_ms: int) -> list[dict]:
+    """The `subscription` metric sets of a session's own subscriptions, for
+    its `.session/analytics` track. Reads state, counts nothing."""
+    from aiomoqt.media.analytics import metric_set
+    sets = []
+    # The session's own table of what it is served: no walk over the tracks.
+    for d in list(session._prio_holders or ()):
+        if d.__class__ is not _Downstream:
+            continue
+        ns, name = _text_name(d.key)
+        lane = d.lane
+        sets.append(metric_set(
+            "subscription", f"R{d.request_id}", now_ms, namespace=ns,
+            trackName=name, sessionId="S1", requestId=d.request_id,
+            state="active", forward=bool(d.forward), priority=d.priority,
+            groupOrder=_GROUP_ORDERS.get(d.group_order),
+            objectsDropped=lane.shed + lane.expired if lane else 0,
+            queuedObjects=lane.objects if lane else 0,
+            queuedBytes=_queued_payload(lane) if lane else 0))
+    return sets
 
 
 class _Status:
@@ -10196,9 +10261,10 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
-    global _active_rules, _fanout
+    global _active_rules, _fanout, _session_analytics
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
+    _session_analytics = args.session_analytics
     if args.fanout and _DestSet is None:
         sys.exit("error: --fanout needs aiopquic with fanout() "
                  "(aiopquic.fanout); this aiopquic has none")
