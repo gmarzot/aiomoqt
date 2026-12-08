@@ -1149,7 +1149,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     run. `filled` counts fill objects placed, `fill_late` those the
     order had passed, `fill_expired` those already past their deadline,
     dropped; with a budget, fill objects wait for the first live one,
-    the clock's reference."""
+    the clock's reference. When the live objects start in a later group
+    (the publisher was paused, and resumes at its next one), the rest of
+    the fill's group will not come: the order starts there instead."""
 
     # Longest a fill may take; the order stops waiting for it sooner.
     FILL_TIMEOUT_S = 30.0
@@ -1224,6 +1226,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._pending_fill = False
         # With a budget: fill objects held for the first live one.
         self._fill_wait: List[tuple] = []
+        self._fill_over = False
+        # The fill's group, and whether its end, or a live object of it,
+        # has come; the first live object's group.
+        self._join_group: Optional[int] = None
+        self._join_goes_on = False
+        self._live_group: Optional[int] = None
         self._live_seen = False
 
     @property
@@ -1275,6 +1283,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             return
         g, o = largest
         self._fill_end = (g, o)
+        self._join_group = g
         if not self.order.started:
             self.order.start_at(g, 0)
         session = self.session
@@ -1291,6 +1300,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             except Exception as e:
                 logger.warning(f"msfts: {self.trackname}: joining FETCH "
                                f"not sent: {e}")
+                self._fill_over = True
                 self._fill_failed()
                 return
             rid = self._fill_rid = msg.request_id
@@ -1323,15 +1333,43 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                     cancel(rid)
         if self._fill_rid == rid:
             self._fill_rid = None
-        self._flush_fill()
         end = self._fill_end
+        self._fill_over = True
+        self._meet_live()
         logger.info(f"msfts: {self.trackname}: fill to "
                     f"{end[0] if end else '?'}.{end[1] if end else '?'} "
                     f"{'done' if ok else 'failed'} in "
                     f"{(_loop_time() - t0) * 1000:.0f} ms: {self.filled} "
                     f"objects, {self.fill_late} late, {self.fill_expired} "
-                    f"expired")
-        if end is not None and not self.order.passed(*end):
+                    f"expired, {len(self._fill_wait)} held")
+
+    def _past_fill(self) -> bool:
+        """The live objects start in a later group than the fill's, with no
+        sign of the rest of that one."""
+        join, live = self._join_group, self._live_group
+        return (join is not None and live is not None and live > join
+                and not self._join_goes_on and not self.order.ended(join))
+
+    def _fill_waits(self) -> bool:
+        """With a budget, fill objects wait for the first live object, and
+        when that is in a later group for the fill to end."""
+        return self.order.budget_s is not None and (
+            not self._live_seen
+            or not self._fill_over and self._past_fill())
+
+    def _meet_live(self) -> None:
+        """The fill ended or the first live object came: go on from the
+        one to the other."""
+        if self._fill_waits():
+            return
+        if self._fill_over and self._past_fill():
+            self._join_group = self._fill_end = None
+            self._release(self.order.skip_to(cast(int, self._live_group), 0,
+                                             _loop_time()))
+        self._flush_fill()
+        end = self._fill_end
+        if self._fill_over and end is not None and not self.order.passed(
+                *end):
             self._fill_failed()
 
     def _fill_failed(self) -> None:
@@ -1345,11 +1383,14 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _on_fill_object(self, msg, size, recv_us, request_id) -> None:
         if request_id != self._fill_rid:
             return
-        if (self.order.budget_s is not None and not self._live_seen
-                and getattr(msg, 'status', None) in (None,
-                                                     ObjectStatus.NORMAL)):
+        if (msg.group_id == self._join_group
+                and getattr(msg, 'status', None) in (
+                    ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)):
+            self._join_goes_on = True
+        if self._fill_waits():
             self._fill_wait.append((msg, size, recv_us))
             return
+        self._flush_fill()
         self._fill_object(msg, size, recv_us)
 
     def _fill_object(self, msg, size, recv_us) -> None:
@@ -1414,6 +1455,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         status = getattr(msg, "status", None)
         gid = getattr(msg, 'group_id', None)
         gid = group_id if gid is None else gid
+        if self._src == 'live' and gid == self._join_group:
+            self._join_goes_on = True
         if subgroup_id:
             if not self.sliced:
                 # A FIN of this group's subgroup 0 did not end it.
@@ -1610,10 +1653,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         now = _loop_time()
         media_at = self._media_time(frame.payload, now)
         if not fetched and not self._live_seen:
-            self._live_seen = True
-            if self._fill_wait:
-                # Fill objects are judged on the clock this one set.
-                self._flush_fill()
+            # Fill objects are judged on the clock this one set.
+            self._live_seen, self._live_group = True, group_id
+            if self._join_group is not None:
+                self._meet_live()
                 now = _loop_time()
         early, behind = order.early, order.late + order.late_fetched
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
@@ -1658,6 +1701,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""
+        self._flush_fill()
         self._release(self.order.drain())
 
     def _release(self, released: List[tuple]) -> None:

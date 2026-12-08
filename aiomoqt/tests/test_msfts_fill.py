@@ -2,19 +2,30 @@
 order as one run, with no duplicate and no gap at the seam; a failed
 fill releases the live objects held behind it; with a budget a fill
 object already past its deadline is not released, without one every
-fill object is. The TS lane keeps frames that come before it starts."""
+fill object is. When live starts in a later group, the rest of the fill's
+is not waited for. The TS lane keeps frames that come before it starts."""
 import asyncio
+import contextlib
+import time
 from types import SimpleNamespace
 
+import pytest
+
+from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages.params import D20ParamType, LocationFilter
+from aiomoqt.server import MOQTServer
+from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests.test_msfts import ts
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_repair_correctness import _Session
 from aiomoqt.tools import sub_media
-from aiomoqt.types import FetchType, MOQTRequestError, ParamType
+from aiomoqt.track import PublishedTrack
+from aiomoqt.types import (
+    FetchType, MOQTMessageType, MOQTRequestError, ObjectStatus, ParamType,
+)
 
 
 class _FillSession(_Session):
@@ -232,6 +243,150 @@ async def test_without_a_budget_every_fill_object_is_released():
     _settle()
 
 
+def _end(session, clean=True, error=None):
+    """The joining FETCH is answered and its stream ends."""
+    rid = next(iter(session.replies))
+    if error is not None:
+        session.replies[rid].set_exception(error)
+        return
+    session.replies[rid].set_result(None)
+    session.finish(rid, clean=clean)
+
+
+async def _turns(n=4):
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+def _eog(g, o):
+    return SimpleNamespace(group_id=g, object_id=o, subgroup_id=0,
+                           status=ObjectStatus.END_OF_GROUP, payload=b'',
+                           extensions=None)
+
+
+_BUDGET = pytest.mark.parametrize('deadline_s', [0.0, 5.0],
+                                  ids=['hold', 'deadline'])
+
+
+@_BUDGET
+@pytest.mark.parametrize('live_first', [False, True])
+async def test_a_paused_publisher_resuming_at_its_next_group(deadline_s,
+                                                             live_first):
+    """The fill of group 4 is refused and live starts at group 5: the rest
+    of group 4 is not waited for, whichever comes first."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=deadline_s)
+    sub._fill_start(_ok(4, 345))
+    base = 100 * _PCR_S
+    refused = MOQTRequestError(3, 'no history')
+    if not live_first:
+        _end(s, error=refused)
+        await _turns()
+    _live(sub, 5, 0, _ts_object(0, pcr=base))
+    _live(sub, 5, 1, _ts_object(1))
+    if live_first:
+        assert out == []
+        _end(s, error=refused)
+        await _turns()
+    assert [(g, o) for g, o, _ in out] == [(5, 0), (5, 1)]
+    order = sub.order
+    assert (order.skipped, order.short_groups, order.late) == (0, 0, 0)
+    _settle()
+
+
+async def test_an_old_group_s_fill_is_dropped_for_live():
+    """The relay holds the start of group 0, 4 s old. It waits for live,
+    then goes, and the clock is the live objects'."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=1.0)
+    sub._fill_start(_ok(0, 2))
+    base = 100 * _PCR_S
+    for k in range(3):
+        _fill(s, 0, k, _ts_object(k, pcr=base))
+    _end(s)
+    await _turns()
+    assert out == []
+    now = asyncio.get_running_loop().time()
+    _live(sub, 4, 0, _ts_object(0, pcr=base + 4 * _PCR_S))
+    _live(sub, 4, 2, _ts_object(2, pcr=base + 4 * _PCR_S))
+    assert [(g, o) for g, o, _ in out] == [(4, 0)]
+    assert sub.order.deadline == pytest.approx(now + 1.0, abs=0.1)
+    assert (sub.filled, sub.fill_late, sub.order.skipped) == (0, 3, 0)
+    _settle()
+
+
+async def test_without_a_budget_live_follows_an_old_fill_at_once():
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub._fill_start(_ok(0, 1))
+    for k in range(2):
+        _fill(s, 0, k, _ts_object(k))
+    _end(s)
+    await _turns()
+    _live(sub, 4, 0, _ts_object(0))
+    assert [(g, o) for g, o, _ in out] == [(0, 0), (0, 1), (4, 0)]
+    assert sub.order.skipped == 0
+    _settle()
+
+
+@_BUDGET
+async def test_the_rest_of_the_group_behind_the_next_one_is_kept(deadline_s):
+    """Live brings group 4 before the rest of group 3: nothing is lost."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=deadline_s)
+    sub._fill_start(_ok(3, 1))
+    base = 100 * _PCR_S
+    _live(sub, 4, 0, _ts_object(9, pcr=base))
+    _live(sub, 3, 2, _ts_object(2, pcr=base))
+    for k in range(2):
+        _fill(s, 3, k, _ts_object(k, pcr=base))
+    _end(s)
+    await _turns()
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (3, 2)]
+    sub._on_object(_eog(3, 3), 0, 0, 3, 0)
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (3, 2), (4, 0)]
+    assert (sub.fill_late, sub.order.late, sub.order.skipped) == (0, 0, 0)
+    _settle()
+
+
+@_BUDGET
+@pytest.mark.parametrize('live_first', [False, True])
+async def test_a_whole_group_filled_is_followed_by_the_next(deadline_s,
+                                                            live_first):
+    """Joined between two groups: the fill ends with End of Group."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=deadline_s)
+    sub._fill_start(_ok(3, 2))
+    base = 100 * _PCR_S
+    if live_first:
+        _live(sub, 4, 0, _ts_object(9, pcr=base))
+    rid, cb = next(iter(s.handlers.items()))
+    for k in range(2):
+        _fill(s, 3, k, _ts_object(k, pcr=base))
+    cb(_eog(3, 2), 0, 0, rid)
+    _end(s)
+    await _turns()
+    if not live_first:
+        _live(sub, 4, 0, _ts_object(9, pcr=base))
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (4, 0)]
+    assert (sub.filled, sub.fill_late, sub.order.skipped) == (2, 0, 0)
+    _settle()
+
+
+async def test_a_fill_with_no_live_object_after_it_goes_out_at_the_end():
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=1.0)
+    sub._fill_start(_ok(3, 1))
+    for k in range(2):
+        _fill(s, 3, k, _ts_object(k, pcr=100 * _PCR_S))
+    _end(s)
+    await _turns()
+    assert out == []
+    sub._done(None)
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1)]
+    _settle()
+
+
 def test_skip_to_releases_what_is_held_and_goes_on():
     o = MediaOrder()
     o.start_at(5, 0)
@@ -271,3 +426,86 @@ def test_lane_bounds_the_frames_it_keeps(monkeypatch):
     for k in range(n + 5):
         lane.on_frame('t', f, 0, k)
     assert len(lane._early) == n and lane.stale == 5
+
+
+# -- sessions ------------------------------------------------------------
+
+_GROUP = 10
+
+
+class _Resuming(PublishedTrack):
+    """A track paused in group 4, after object 4.3, with no history: a
+    subscriber gets that as the Largest Object, and then groups from 5,
+    objects 20 ms apart."""
+
+    async def produce(self, out):
+        await asyncio.sleep(0.1)
+        for g in (5, 6, 7):
+            for o in range(_GROUP):
+                at = (g - 5) * _GROUP + o
+                await out.write(g, o, _ts_object(o, pcr=_PCR_S * (
+                    100 + at // 50) + _PCR_S // 50 * (at % 50)),
+                    group_start=o == 0, end_of_group=o == _GROUP - 1)
+                await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def _loopback(port, draft, use_quic, names):
+    """A publisher of _Resuming tracks `names`: those, and the session of
+    the server end, which subscribes."""
+    server = MOQTServer(host='localhost', port=port, certificate=CERT,
+                        private_key=KEY, path='/', use_quic=use_quic,
+                        supported_drafts=draft)
+    ready = asyncio.get_running_loop().create_future()
+
+    async def on_publish_namespace(session, msg):
+        session.publish_namespace_ok(msg)
+        ready.set_result(session)
+    server.register_handler(MOQTMessageType.PUBLISH_NAMESPACE,
+                            on_publish_namespace)
+    handle = await server.serve()
+    client = MOQTClient('localhost', port, path='/', use_quic=use_quic,
+                        verify_tls=False, supported_drafts=draft)
+    try:
+        async with client.connect() as session:
+            await session.client_session_init()
+            tracks = {n: _Resuming(session, 'ns', n) for n in names}
+            for t in tracks.values():
+                t.attach()
+            await session.publish_namespace(namespace='ns',
+                                            wait_response=True)
+            yield tracks, await asyncio.wait_for(ready, 5)
+    finally:
+        handle.close()
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+@pytest.mark.parametrize('draft', [16, 18, 20, 22])
+async def test_two_paused_tracks_start_as_they_resume(draft, use_quic):
+    """On one session with a 1 s deadline, each track's first live object
+    goes out as it arrives, not a deadline later."""
+    port = 39700 + 2 * [16, 18, 20, 22].index(draft) + (not use_quic)
+    names = ('a', 'b')
+    arrived, released, subs = {}, {}, {}
+    async with _loopback(port, draft, use_quic, names) as (tracks, rx):
+        for n in names:
+            tracks[n]._largest = (4, 3)
+            subs[n] = MsftsTrackSubscriber(
+                rx, 'ns', n, fill=True, deadline_s=1.0,
+                on_arrival=lambda m, _rx, g, _sg, _f, n=n:
+                    arrived.setdefault((n, g, m.object_id),
+                                       time.monotonic()),
+                on_frame=lambda f, g, o, n=n: released.setdefault(
+                    (n, g, o), time.monotonic()))
+            await subs[n].subscribe()
+            assert subs[n]._join_group == 4
+        async with asyncio.timeout(10):
+            while any((n, 7, _GROUP - 1) not in released for n in names):
+                await asyncio.sleep(0.01)
+    for n in names:
+        got = [k[1:] for k in released if k[0] == n]
+        assert got == [(g, o) for g in (5, 6, 7) for o in range(_GROUP)], n
+        assert released[(n, 5, 0)] - arrived[(n, 5, 0)] < 0.5, n
+        order = subs[n].order
+        assert (order.skipped, order.short_groups, order.late) == (0, 0, 0)
