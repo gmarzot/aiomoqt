@@ -119,6 +119,17 @@ def test_relay_serves_only_the_requested_range(monkeypatch, cached_largest,
     assert s.served == [want]
 
 
+def test_a_range_the_source_cannot_be_asked_is_not_supported(monkeypatch):
+    monkeypatch.setattr(relay, "_fetch_sources",
+                        lambda ns, name: [_stub_session(18)])
+    s = _stub_session()
+    asyncio.run(relay._on_fetch(s, Fetch(
+        fetch_type=1, request_id=1, group_order=None, namespace=(b"ns",),
+        track_name=b"t", location_filter=LocationFilter.relative(1))))
+    assert s.errors == [RequestErrorCode.NOT_SUPPORTED]
+    assert s.oks == s.served == []
+
+
 DRAFTS = (20, 22)
 CASES = pytest.mark.parametrize(
     "draft, use_quic", [(d, q) for d in DRAFTS for q in (True, False)],

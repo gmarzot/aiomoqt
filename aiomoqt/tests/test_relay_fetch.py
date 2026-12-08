@@ -253,7 +253,9 @@ def test_a_d22_whole_group_fetch_ends_at_its_last_object(groups):
         location_filter=LocationFilter.absolute(0, 0, 0))))
     assert s._errors == []
     served, _ = s._served[0]
-    assert [(o.group_id, o.object_id) for o in served] == [(0, 0), (0, 2)]
+    # No source to ask for (0, 1): unknown.
+    assert [(o.group_id, o.object_id, o.end_of_range) for o in served] == [
+        (0, 0, None), (0, 1, 0x10C), (0, 2, None)]
     ok = s._oks[0]
     # End {0, 2}, in FETCH_OK's last-plus-one form.
     assert (ok['largest_group_id'], ok['largest_object_id']) == (0, 3)
@@ -1260,7 +1262,7 @@ async def test_a_fetch_parked_on_its_budget_returns_once_cancelled(
                 return (sid is not None and down._quic.tx_data_ring_used(sid)
                         > _PARK_BUDGET)
             for _ in range(250):
-                if parked():
+                if parked() and received:
                     break
                 await asyncio.sleep(0.02)
             assert parked()

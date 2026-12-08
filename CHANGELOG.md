@@ -4,7 +4,9 @@
 
 - Data streams go by subscriber priority first, FETCHes and fills included: a FETCH follows the live streams of its own subscriber priority, not all of the session's; SUBSCRIBER_PRIORITY inside FILL_PARAMETERS is honoured, and a fill without one goes just ahead of its track's live streams. `cancel_fetch()` also stops a fill (d20+). `sub_media` asks for the open group's head one priority ahead of live on an mpeg2ts track, and gives it up as soon as its rate shows it cannot arrive within `--ts-playout` or `--deadline`.
 - `sub_media --ts-playout` keeps its delay behind live when it joins a group in progress: the clock is the live edge SUBSCRIBE_OK reports, not when data held up by the join arrives (which could double the delay in 0.15.0rc5), and packets already late go out at once until the join has caught up, for a decoder to catch up with. A `joined:` status line gives the time to the first byte and key frame.
+- aiomoqt-relay no longer passes on or caches an upstream FETCH that stalled, was reset or was refused as complete: it asks the next source for the rest, else sends what it has and marks the rest as unknown (End of Unknown Range).
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
+- Session log lines and close reasons call the other end "client" or "server", by who connected, instead of "peer".
 - Logs leave out the query of a session's path, where a connect URL can carry a token; raw QUIC sessions logged it at INFO.
 - aiomoqt-relay's `--status-dir` gives each namespace and track an `origin_session`, the `id` of its publisher's session in `sessions`, or null.
 - `cancel_fetch()` works after `await_fetch_done()` timed out before the data stream opened; expired repairs were still sent in full.
