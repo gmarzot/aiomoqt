@@ -2513,6 +2513,7 @@ async def test_a_publisher_closing_on_a_held_publish_done_ends_the_track_once(
             track = PublishedTrack(pub, namespace=ns, trackname="video",
                                    object_size=500, group_size=5, rate=50)
             await track.publish(publish_track=True, forward=1)
+            await until_published(ns, ["video"])
             rx = await connect()
             done = asyncio.get_running_loop().create_future()
             await rx.subscribe(ns, "video", wait_response=True,
