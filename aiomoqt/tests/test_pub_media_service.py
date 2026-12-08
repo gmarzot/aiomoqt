@@ -25,6 +25,7 @@ from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import (  # noqa: F401  (fixtures)
     _mtt_events, arrivals, h264_aac,
 )
+from aiomoqt.tests.test_pub_media_ts_timing import _wall_steps
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.track import PublishedTrack
@@ -428,6 +429,8 @@ async def test_reconnect_resumes_the_timeline_after_a_relay_restart(
     before, after = tmp_path / 'before.csv', tmp_path / 'after.csv'
     srv, handle = await _serve(port, use_quic, 18)
     pub = None
+    steps = [0.0]
+    watch = asyncio.create_task(_wall_steps(steps))
     try:
         pub = asyncio.ensure_future(pub_media.run(pub_args))
         await _until(lambda: relay._announced or pub.done(), 10)
@@ -442,6 +445,7 @@ async def test_reconnect_resumes_the_timeline_after_a_relay_restart(
         second = arrivals[len(first):]
         await asyncio.wait_for(pub, 15)
     finally:
+        watch.cancel()
         if pub is not None and not pub.done():
             pub.cancel()
         await _stop(srv, handle)
@@ -455,7 +459,9 @@ async def test_reconnect_resumes_the_timeline_after_a_relay_restart(
             assert int(row['objects']) > 0, row
             assert row['ts_source'] == 'frindell', row
             assert row['ts_malformed'] == '0', row
-            assert 0 <= float(row['lat_p50_ms']) < 1000, row
+            # Pacing is monotonic, latency wall clock: a clock step back
+            # takes as much off the latency.
+            assert -steps[0] <= float(row['lat_p50_ms']) < 1000, (row, steps)
     events = _pub_events(capsys.readouterr().out)
     kinds = [e['event'] for e in events if e['event'] != 'stats']
     assert kinds == ['ready', 'anchor', 'endpoint_lost', 'endpoint_up',

@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
+- `cancel_fetch()` works after `await_fetch_done()` timed out before the data stream opened; expired repairs were still sent in full.
 - `sub_media --deadline`: after a reset slice of an mpeg2ts track, the objects behind it wait until due, as behind any other gap; a slice that was only delayed was dropped. Without a deadline the order still goes on at once.
 - `--arrival-log` also has a line per mpeg2ts object as it is received, before ordering, and as it is output or discarded, with the reason (`aiomoqt.media.tsplayout.ObjectLog`, `MediaSubscriber.object_log`); its PCR lines are unchanged.
 - `A2aAgent.subscribe_to_task()` no longer yields an update the Task it just yielded already holds, when the subscription starts between the two.

@@ -806,7 +806,8 @@ class _MOQTSessionMixin:
         SUBSCRIBE or REQUEST_UPDATE; an empty fill completes as the reply
         shows it.
         Returns True if the stream completed cleanly, False on
-        error/timeout.
+        error/timeout. A timeout ends only this wait: the fetch can be
+        awaited again or cancelled with cancel_fetch().
 
         Args:
             request_id: The fetch request_id (from the Fetch message
@@ -828,7 +829,9 @@ class _MOQTSessionMixin:
 
         try:
             async with asyncio.timeout(timeout):
-                return await fut
+                # Shielded, or giving up would cancel the stored future and
+                # so mark the fetch as ended.
+                return await asyncio.shield(fut)
         except asyncio.TimeoutError:
             return False
 

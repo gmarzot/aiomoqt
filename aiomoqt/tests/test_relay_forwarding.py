@@ -2045,12 +2045,20 @@ async def test_a_publisher_joining_ahead_mid_group_leaves_no_hole(draft,
 @pytest.mark.asyncio
 @_MP_DRAFTS
 @_TRANSPORTS
-async def test_a_copy_that_differs_is_dropped_and_logged_once(draft, use_quic,
-                                                             caplog):
+async def test_a_copy_that_differs_is_dropped_and_logged_once(
+        draft, use_quic, caplog, monkeypatch):
     # §2.1: a further publisher's Object 0 differing in size from the one
     # taken is still dropped as a copy; it is counted and logged once per
-    # publisher and track.
+    # publisher and track. The viewer gets the copy that came first.
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    first = {}
+    on_object = relay._RelayedTrack.on_object
+
+    def noted(self, msg, size, recv_us, group_id, *args, **kw):
+        first.setdefault((self.key[1].decode(), group_id, msg.object_id),
+                         bytes(msg.payload or b""))
+        return on_object(self, msg, size, recv_us, group_id, *args, **kw)
+    monkeypatch.setattr(relay._RelayedTrack, "on_object", noted)
     port = _push_port(32 + (draft == 22), use_quic)
     _reset_relay_state()
     server = relay._build_server("localhost", port, CERT, KEY,
@@ -2065,14 +2073,18 @@ async def test_a_copy_that_differs_is_dropped_and_logged_once(draft, use_quic,
                                      tag=b"+"))
         assert await _until(lambda: all(
             t is not None and len(t.standby) == 1 for t in _mp_tracks()))
+        # Both are paused until the viewer joins. Joining past the lag, it
+        # may get groups the first publisher skipped from the second.
+        await asyncio.sleep(0.4)
         async with contextlib.AsyncExitStack() as stack:
             rx = _MpRx()
             await rx.subscribe(port, use_quic, draft, stack)
             assert await _until(lambda: all(t.merge.changed >= 4
                                             for t in _mp_tracks()))
             rx.assert_clean()
-            assert not any(p.endswith(b"+") for ps in rx.payloads.values()
-                           for p in ps)
+            for name in _MP_TRACKS:
+                assert rx.payloads[name] == [
+                    first[(name, g, o)] for g, _sg, o in rx.objects[name]]
     finally:
         for cm, _s, _t in pubs:
             await cm.__aexit__(None, None, None)
