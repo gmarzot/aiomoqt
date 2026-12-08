@@ -2261,8 +2261,8 @@ def test_session_uid_past_the_setup_length_is_a_protocol_violation(draft):
     assert "01" * 4 not in str(e.value)
 
 
-@pytest.mark.parametrize("draft", [20, 22])
-def test_repeated_session_uid_is_a_protocol_violation(draft):
-    body = _uid_body(draft, [(_UID, b"\x01" * 16), (_UID, b"\x02" * 16)])
-    with pytest.raises(MOQTProtocolViolation, match="SESSION_UID repeated"):
-        _uid_parse(draft, body)
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+def test_repeated_session_uid_still_parses(draft):
+    values = [b"\x01" * 16, b"\x02" * 16]
+    body = _uid_body(draft, [(_UID, v) for v in values])
+    assert _uid_parse(draft, body)[_UID] in values
