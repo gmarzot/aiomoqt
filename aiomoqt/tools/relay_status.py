@@ -5,6 +5,7 @@ only; elsewhere they are empty.
 """
 
 import asyncio
+import contextlib
 import datetime
 import gc
 import ipaddress
@@ -676,6 +677,26 @@ def write_json_atomic(path: str, obj: Any) -> None:
     with open(tmp, "w") as f:
         f.write(text)
     os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def write_sessions(path: str, head: dict, rows: list) -> None:
+    """Replace `path` whole with `head` plus `rows` as "sessions", in a file
+    others can never read."""
+    tmp = f"{path}.tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    with open(fd, "w") as f:
+        # The umask may have taken the group's read bit.
+        os.fchmod(fd, 0o640)
+        f.write(json.dumps(head, separators=(",", ":"))[:-1] + ',"sessions":[')
+        # In slices: one dumps() of them all would hold the GIL throughout.
+        for i in range(0, len(rows), 100):
+            text = json.dumps(rows[i:i + 100], separators=(",", ":"))[1:-1]
+            f.write("," + text if i else text)
+            f.flush()
+        f.write("]}")
     os.replace(tmp, path)
 
 

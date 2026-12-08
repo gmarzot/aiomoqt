@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Clients send a random CORRELATION_ID Setup Option per session (`session.correlation_id`); aiomoqt-relay records it, per session, in a private `sessions.json` in `--status-dir`.
 - `sub_media --ts-playout` keeps its delay behind live when it joins a group in progress: the live objects set the clock, and the group's head goes out at once, for a decoder to catch up with. Live waits for the head no longer than the delay or `--deadline`, which no longer cuts it short. A `joined:` status line gives the time to the first byte and key frame.
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
 - Logs leave out the query of a session's path, where a connect URL can carry a token; raw QUIC sessions logged it at INFO.

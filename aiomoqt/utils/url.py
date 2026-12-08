@@ -6,13 +6,32 @@ Scheme determines transport:
 
 Default ports: moqt:// -> 443, https:// -> 443
 """
+import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import urlparse
 
 
 MOQT_DEFAULT_PORT = 443
 HTTPS_DEFAULT_PORT = 443
+
+# The connect URL's query parameter with the session's correlation ID
+# (draft-marzot-moq-client-analytics): 8 to 32 bytes in hexadecimal.
+CORRELATION_ID_PARAM = "moq-correlation-id"
+_CORRELATION_ID_HEX = re.compile(r"(?:[0-9A-Fa-f]{2}){8,32}")
+
+
+def query_correlation_id(path: Union[str, bytes, None]) -> Optional[bytes]:
+    """The correlation ID in a request path's query; None if it has none
+    or an invalid one."""
+    if isinstance(path, bytes):
+        path = path.decode("latin-1")
+    for field in (path or "").partition("?")[2].split("&"):
+        name, _, value = field.partition("=")
+        if name == CORRELATION_ID_PARAM:
+            return (bytes.fromhex(value)
+                    if _CORRELATION_ID_HEX.fullmatch(value) else None)
+    return None
 
 
 def normalize_wt_path(path: Optional[str]) -> Optional[str]:

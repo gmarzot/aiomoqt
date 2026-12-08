@@ -2204,3 +2204,66 @@ def test_session_metrics_subscribe_bytes(draft):
     assert _decode_subscribe(draft, empty).track_name == b""
     with pytest.raises(MOQTProtocolViolation, match="overruns"):
         _decode_subscribe(draft, body[:-4])
+
+
+# -- CORRELATION_ID Setup Option (draft-marzot-moq-client-analytics) ---
+
+from aiomoqt.messages.d18 import Setup as D18Setup  # noqa: E402
+from aiomoqt.messages.session_setup import ClientSetup  # noqa: E402
+
+_CID = 0xA11C1D
+
+
+def _cid_setup(draft, options):
+    if draft == 16:
+        return ClientSetup(parameters=options)
+    return (D18Setup if draft == 18 else D20Setup)(options=options)
+
+
+def _cid_body(draft, items):
+    """The options as on the wire: counted RFC 9000 varints at d16,
+    uncounted vi64 from d18."""
+    if draft == 16:
+        return ref_rfc9000(len(items)) + _ref_kvps(items, ref_rfc9000)
+    return _ref_kvps(items, ref_vi64)
+
+
+def _cid_parse(draft, body):
+    cls = type(_cid_setup(draft, {}))
+    msg = cls.deserialize(Buffer(data=body, vi64=draft >= 18),
+                          prof=profile_for(draft), buf_end=len(body))
+    return msg.parameters if draft == 16 else msg.options
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+@pytest.mark.parametrize("size", [8, 16, 32])
+def test_correlation_id_bytes_and_round_trip(draft, size):
+    items = [(0x07, b"x"), (_CID, bytes(range(size)))]
+    body = _cid_body(draft, items)
+    raw = bytes(_cid_setup(draft, dict(items))
+                .serialize(prof=profile_for(draft)).data)
+    head = b"\x20" if draft == 16 else ref_vi64(0x2F00)
+    assert raw == head + len(body).to_bytes(2, "big") + body
+    assert _cid_parse(draft, body) == dict(items)
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+@pytest.mark.parametrize("size", [0, 7, 33])
+def test_correlation_id_of_a_wrong_size_still_parses(draft, size):
+    items = [(_CID, b"\x01" * size)]
+    assert _cid_parse(draft, _cid_body(draft, items)) == dict(items)
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+def test_correlation_id_past_the_setup_length_is_a_protocol_violation(draft):
+    body = _cid_body(draft, [(_CID, b"\x01" * 16)])
+    with pytest.raises(MOQTProtocolViolation) as e:
+        _cid_parse(draft, body[:-1])
+    assert "01" * 4 not in str(e.value)
+
+
+@pytest.mark.parametrize("draft", [20, 22])
+def test_repeated_correlation_id_is_a_protocol_violation(draft):
+    body = _cid_body(draft, [(_CID, b"\x01" * 16), (_CID, b"\x02" * 16)])
+    with pytest.raises(MOQTProtocolViolation, match="CORRELATION_ID repeated"):
+        _cid_parse(draft, body)

@@ -84,6 +84,14 @@ flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
 d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
 (`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
 
+## Correlation ID
+
+A client sends a random 16-byte CORRELATION_ID Setup Option per session (draft-marzot-moq-client-analytics,
+provisional type), which links its reports to the relay's record of the session. `session.correlation_id`
+reads it; set it before `client_session_init()` to 8 to 32 random bytes of your own, or to None to send
+none. On a server session it is the value received, or None. Use a value for one session only, and
+never log or publish it.
+
 ## MCP over MoQT (experimental)
 
 `aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on
