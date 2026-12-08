@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import functools
 import inspect
@@ -119,6 +120,38 @@ transport_log = get_category_logger("transport")
 # to opt out. Future API: tx_target_latency_ms with auto-tracked
 # drain rate derives both.
 DEFAULT_TX_MAX_INFLIGHT_BYTES = 1 * 1024 * 1024
+
+
+_SETUP_TYPES = frozenset((MOQTMessageType.CLIENT_SETUP,
+                          MOQTMessageType.SERVER_SETUP, MOQTMessageType.SETUP))
+
+
+def _head_hex(buf, prof=None) -> str:
+    """The first 64 bytes of `buf` in hex, for logs, up to the options of a
+    SETUP, which can hold secrets. `prof` is the session's on a control or
+    request stream, None on a data stream."""
+    head = bytes(buf.data_slice(0, min(64, buf.capacity)))
+    # On a data stream, 0x20 and 0x21 can start an object.
+    hidden = _SETUP_TYPES if prof is not None else (MOQTMessageType.SETUP,)
+    pos = 0
+    while pos < len(head):
+        # The peer may be using the other draft's varints.
+        for vi64 in (False, True):
+            b = Buffer(data=head[pos:], vi64=vi64)
+            with contextlib.suppress(BufferReadError):
+                if b.pull_vint() in hidden:
+                    return (f"{head[:pos + b.tell()].hex()} "
+                            f"(SETUP options not shown)")
+        if prof is None:
+            break
+        b = Buffer(data=head[pos:], vi64=prof.vi64)
+        try:
+            b.pull_vint()
+            length = b.pull_uint16()
+        except BufferReadError:
+            break
+        pos += b.tell() + length
+    return head.hex()
 
 
 class MOQTStreamReject(Exception):
@@ -380,6 +413,9 @@ class _MOQTSessionMixin:
     _close_logged = False
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
+    # SESSION_UID, 16 bytes the server chose for this session: sent in a
+    # server's SETUP unless None; on a client, the one received. Never log it.
+    session_uid: Optional[bytes] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
@@ -1620,7 +1656,7 @@ class _MOQTSessionMixin:
         if control_log.isEnabledFor(TRACE):
             control_log.log(TRACE,
                 f"MOQT event: handle control message: ({buf_len} bytes) "
-                f"0x{buf.data_slice(0, min(buf_len, 64)).hex()}")
+                f"0x{_head_hex(buf, self._profile)}")
         start_pos = buf.tell()
         # d18 control framing uses vi64 for the Message Type (0x2F00
         # -> AF 00); pre-d18 uses the RFC9000 varint. Length stays
@@ -2107,7 +2143,7 @@ class _MOQTSessionMixin:
             except MOQTProtocolViolation as e:
                 # The chain starts at the failing message: earlier ones
                 # were committed.
-                head = chain.data_slice(0, min(64, chain.capacity)).hex()
+                head = _head_hex(chain)
                 logger.warning(
                     f"MOQT stream({stream_id}): {e.reason_phrase}; "
                     f"stream offset {state.bytes_total}, bytes {head}"
@@ -2117,9 +2153,7 @@ class _MOQTSessionMixin:
                 return
             except Exception as e:
                 tell = chain.tell()
-                hex_anchor = chain.data_slice(
-                    0, min(64, chain.capacity)
-                ).hex()
+                hex_anchor = _head_hex(chain)
                 last_obj = getattr(self, '_last_parse_obj_id', None)
                 logger.error(
                     f"MOQT stream({stream_id}): PARSE EXCEPTION "
@@ -2854,7 +2888,7 @@ class _MOQTSessionMixin:
                     f"MOQT control stream({stream_id}): parse exception at "
                     f"tell={chain.tell()} of {chain.capacity}: "
                     f"{type(e).__name__}: {e} head_hex="
-                    f"{chain.data_slice(0, min(64, chain.capacity)).hex()}")
+                    f"{_head_hex(chain, self._profile)}")
                 self._close_session(
                     SessionCloseCode.PROTOCOL_VIOLATION,
                     f"control parse error: {type(e).__name__}")
@@ -2865,7 +2899,7 @@ class _MOQTSessionMixin:
                     logging.DEBUG if self._close_err is not None
                     else logging.ERROR,
                     f"MOQT control stream({stream_id}): rejected message head_hex="
-                    f"{chain.data_slice(0, min(64, chain.capacity)).hex()}")
+                    f"{_head_hex(chain, self._profile)}")
                 if self._close_err is None:
                     self._close_session(
                         SessionCloseCode.PROTOCOL_VIOLATION,
@@ -4570,6 +4604,13 @@ class _MOQTSessionMixin:
                 return True
         return False
 
+    def _note_session_uid(self, options: Optional[Dict]) -> None:
+        """Client: take SESSION_UID from the server's SETUP, None unless it
+        is 16 bytes. A server ignores the option."""
+        if self._is_client:
+            uid = (options or {}).get(SetupParamType.SESSION_UID, b"")
+            self.session_uid = uid if len(uid) == 16 else None
+
     def _refuse_setup_auth(self, options: Optional[Dict]) -> bool:
         """Close the session unless SETUP carries a token this server admits."""
         auth = (None if self._is_client
@@ -4767,6 +4808,12 @@ class _MOQTSessionMixin:
         impl = getattr(getattr(self, '_session', None), 'implementation',
                        USER_AGENT)
         return {} if impl is None else {SetupParamType.IMPLEMENTATION: impl.encode()}
+
+    def _server_setup_options(self) -> Dict[int, bytes]:
+        options = self._implementation_option()
+        if self.session_uid is not None:
+            options[SetupParamType.SESSION_UID] = self.session_uid
+        return options
 
     def _setup_message(self, options: Dict[int, Any]) -> Setup:
         """SETUP of the negotiated draft's class (d18, or d20 for d20+)."""
@@ -5510,7 +5557,7 @@ class _MOQTSessionMixin:
     ) -> ServerSetup:
         """Send SERVER_SETUP message in response to CLIENT_SETUP."""
         self._check_setup_location(parameters)
-        parameters = {**self._implementation_option(), **(parameters or {})}
+        parameters = {**self._server_setup_options(), **(parameters or {})}
         if not self._profile.control_uni_pair:
             self._local_request_max = self.REQUEST_ID_WINDOW
             parameters.setdefault(SetupParamType.MAX_REQUEST_ID,
@@ -6944,6 +6991,7 @@ class _MOQTSessionMixin:
             self._settle_draft(selected_draft)
             if self._refuse_setup_location(msg.parameters):
                 return
+            self._note_session_uid(msg.parameters)
             self._ingest_request_limit(msg.parameters)
 
             # indicate moqt session setup is complete
@@ -7468,6 +7516,7 @@ class _MOQTSessionMixin:
         opts = getattr(msg, 'options', None) or {}
         if self._refuse_setup_location(opts) or self._refuse_setup_auth(opts):
             return
+        self._note_session_uid(opts)
         # Server side has no separate session-init step: bring up our own
         # control write-uni and send SETUP on first receipt of the peer's
         # SETUP. The client brings its write-uni up eagerly in
@@ -7481,7 +7530,7 @@ class _MOQTSessionMixin:
                 f"MOQT: d18 server control write-uni: "
                 f"{self._d18_control_write_sid}")
             self.send_control_message(self._setup_message(
-                self._implementation_option()))
+                self._server_setup_options()))
             # Replies that raced the write-uni bring-up were deferred;
             # SETUP is on the wire, so release them now.
             self._flush_pending_control()

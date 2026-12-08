@@ -84,6 +84,15 @@ flags instead. `-h` (also `-?`, `--help`) prints help on every tool.
 d18 and later, direct sessions only: relays refuse `.session` requests. The name is provisional
 (`aiomoqt.session_metrics.METRICS_NAME`); see `docs/session-metrics.md`.
 
+## Session UID
+
+aiomoqt-relay sends a random 16-byte SESSION_UID Setup Option (provisional type 0xA11C1D) in its SETUP, a new
+one per session, and keeps it in its private `sessions.json`. A client reads it as `session.session_uid`
+after `client_session_init()` (None if the server sent none, or not 16 bytes) and can put it in its
+reports, to link them to the relay's record of the session. Other servers send none unless
+`session_uid` is set on the session before its SETUP goes out. Clients never send it. Never log or
+publish it.
+
 ## MCP over MoQT (experimental)
 
 `aiomoqt.agent.mcp` implements draft-jennings-agentproto-mcp-over-moqt-01, standalone mode, on

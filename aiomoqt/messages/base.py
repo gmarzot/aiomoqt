@@ -65,6 +65,15 @@ def without_query(path):
     return head + mark + (b"..." if mark == b"?" else "...") if found else path
 
 
+def _loggable_option(key: int, value):
+    """A Setup Option's value for logs."""
+    if key == SetupParamType.PATH:
+        return without_query(value)
+    if key == SetupParamType.SESSION_UID:
+        return f"<{len(value)} bytes>"
+    return value
+
+
 class AuthToken(bytes):
     """A token's Value carrying its Token Type (§10.2.2). Equal to the bare
     Value, so code that handles tokens as bytes keeps working; a plain
@@ -596,8 +605,7 @@ class MOQTMessage:
 
             elif fld.name == "options" and isinstance(value, dict):
                 # Setup Options
-                str_val = str({k: without_query(v)
-                               if k == SetupParamType.PATH else v
+                str_val = str({k: _loggable_option(k, v)
                                for k, v in value.items()})
 
             elif (isinstance(value, (list, tuple)) and value
@@ -638,8 +646,8 @@ class MOQTMessage:
             else:
                 pname = param_name(k, prof)
 
-            if is_setup and k == SetupParamType.PATH:
-                v = without_query(v)
+            if is_setup:
+                v = _loggable_option(k, v)
 
             # Format value - even types are ints, odd types are bytes
             if k % 2 == 0:

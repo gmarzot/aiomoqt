@@ -13,6 +13,7 @@ from .protocol import (
     MOQTPeer, MOQTSessionQuic, MOQTSessionWTClient,
     DEFAULT_TX_MAX_INFLIGHT_BYTES, USER_AGENT,
 )
+from .messages.base import without_query
 from .messages.data import DEFAULT_MAX_OBJECT_BYTES
 from .types import moqt_alpn_for_version, normalize_supported_drafts
 from .utils.logger import *
@@ -153,7 +154,8 @@ class MOQTClient(MOQTPeer):
         self.auth = auth
 
         logger.debug(
-            f"MOQT: client session: {self} use_quic={use_quic} path={path}")
+            f"MOQT: client session: {self} use_quic={use_quic} "
+            f"path={without_query(path or '')}")
 
     def connect(self) -> AbstractAsyncContextManager[
             Union[MOQTSessionQuic, MOQTSessionWTClient]]:

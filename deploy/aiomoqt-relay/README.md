@@ -35,7 +35,9 @@ site/relay/, site/private/
                           dashboard, platform, log viewer and private index (site/ here)
 site/assets, site/g5-broadcast, site/g5-player, site/VERSION
                           moq-playa examples/dist
-status/                   status.json and platform.json, written by the relay, read-only to nginx
+status/                   status.json and platform.json, written by the relay, read-only to nginx;
+                          sessions.json, which nginx must not serve (session UIDs, what each
+                          session watches)
 relay-logs/               relay.log (10 MB, 4 rotations) and crash.log, written by the relay,
                           read-only to nginx
 cores/                    relay core files

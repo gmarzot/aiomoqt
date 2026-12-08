@@ -320,6 +320,7 @@ class SetupParamType(IntEnum):
     MAX_REQUEST_UPDATES = 0x08  # d20+
     GREASE_1_PARAM = 0x77
     GREASE_2_PARAM = 0x92
+    SESSION_UID = 0xA11C1D      # provisional; sent by servers only
 
 class SessionCloseCode(IntEnum):
     """Session close error codes."""

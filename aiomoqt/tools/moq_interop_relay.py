@@ -167,6 +167,7 @@ import time
 import tomllib
 from typing import Any, NamedTuple
 import urllib.parse
+import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -348,6 +349,10 @@ STATUS_INTERVAL_S = 2.0
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
+# sessions.json: write period, and the sessions or subscriptions collected
+# per event loop turn.
+SESSIONS_INTERVAL_S = 5.0
+SESSIONS_SLICE = 200
 # MSF catalog track name (§5.2.3), and the watchdog's own namespace,
 # kept off the dashboard.
 CATALOG_TRACK = b"catalog"
@@ -7064,7 +7069,10 @@ def parse_args(argv=None):
                         help="Write DIR/status.json every "
                              f"{STATUS_INTERVAL_S:g}s for the dashboard: "
                              "namespaces, tracks, subscribers, bandwidth, "
-                             "host metrics. Off by default.")
+                             "host metrics. Also DIR/sessions.json (mode "
+                             "0640), each session with its session_uid: "
+                             "a web server must not serve it. Off by "
+                             "default.")
     parser.add_argument("--log-dir", type=str, default=None, metavar="DIR",
                         help="Also log to DIR/relay.log (rotated, "
                              f"{LOG_FILE_BYTES >> 20} MB x {LOG_FILE_BACKUPS}) "
@@ -8070,10 +8078,18 @@ def _answered(handler):
     return _wrapped
 
 
+class _RelayServer(MOQTServer):
+    """Gives each session a SESSION_UID, before its SETUP goes out."""
+
+    def _adopt(self, session):
+        session.session_uid = uuid.uuid4().bytes
+        return super()._adopt(session)
+
+
 def _build_server(bind, port, cert, key, use_quic, draft, **transport):
     """Construct a MOQTServer with the relay's control-plane handlers.
     `transport` passes MOQTServer transport settings through."""
-    server = MOQTServer(
+    server = _RelayServer(
         host=bind, port=port,
         certificate=cert, private_key=key,
         path="/",
@@ -8453,9 +8469,57 @@ def _lane_delay_ms(lane, in_bps: float) -> float:
     return round((lane.bytes + lane.tx_bytes) * 8000 / in_bps, 1)
 
 
+async def _session_rows() -> list[dict]:
+    """sessions.json's rows: every session of status.json with its
+    session_uid, the namespaces it subscribes in and its lanes' totals."""
+    now = time.monotonic()
+    rows: dict[int, dict] = {}
+    seen = 0
+    for info in list(_sessions.values()):
+        seen += 1
+        if seen % SESSIONS_SLICE == 0:
+            await asyncio.sleep(0)
+        s = info["session"]
+        if not _session_live(s) or _internal_session(info):
+            continue
+        row = rows[info["id"]] = {
+            "id": info["id"], "transport": _transport(s), "draft": _draft(s),
+            "since": info["since"], "watches": [], "lane_bytes": 0,
+            "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
+            "lane_stalls": 0, "lane_stalled_s": 0}
+        if s.session_uid:
+            row["session_uid"] = s.session_uid.hex()
+    for key, t in list(_tracks.items()):
+        if _internal_ns(key[0]):
+            continue
+        ns = _ns_str(key[0])
+        for d in list(t.downstream):
+            seen += 1
+            if seen % SESSIONS_SLICE == 0:
+                await asyncio.sleep(0)
+            row = rows.get(_session_id(d.session))
+            if row is None:
+                continue
+            if ns not in row["watches"]:
+                row["watches"].append(ns)
+            lane = d.lane
+            if lane is None:
+                continue
+            row["lane_bytes"] += lane.bytes + lane.replay_bytes
+            row["lane_objects"] += lane.objects
+            row["shed_objects"] += lane.shed
+            row["lane_expired"] += lane.expired
+            row["lane_stalls"] += lane.stalls
+            stalled = int(lane.stalled_s(now))
+            if stalled > row["lane_stalled_s"]:
+                row["lane_stalled_s"] = stalled
+    return list(rows.values())
+
+
 class _Status:
     """The dashboard's status.json, rewritten every STATUS_INTERVAL_S, and
-    platform.json, every PLATFORM_INTERVAL_S."""
+    platform.json, every PLATFORM_INTERVAL_S; and sessions.json, not for
+    the dashboard, every SESSIONS_INTERVAL_S."""
 
     def __init__(self, path: str, relay: dict, handles=()) -> None:
         self.path = path
@@ -8463,6 +8527,8 @@ class _Status:
         self.handles = list(handles)
         self.platform_path = os.path.join(os.path.dirname(path),
                                           "platform.json")
+        self.sessions_path = os.path.join(os.path.dirname(path),
+                                          "sessions.json")
         self.relay = relay
         self.host = relay_status.HostSampler(udp_port=relay.get("port"))
         self.lag = relay_status.LoopLag()
@@ -8490,7 +8556,7 @@ class _Status:
     async def run(self) -> None:
         _background.add(asyncio.create_task(self.lag.run()))
         loop = asyncio.get_running_loop()
-        platform_due = 0.0
+        platform_due = sessions_due = 0.0
         while True:
             try:
                 now = loop.time()
@@ -8504,6 +8570,14 @@ class _Status:
                     platform_due = now + PLATFORM_INTERVAL_S
                     await asyncio.to_thread(relay_status.write_json_atomic,
                                             self.platform_path, self.platform)
+                if now >= sessions_due:
+                    sessions_due = now + SESSIONS_INTERVAL_S
+                    rows = await _session_rows()
+                    await asyncio.to_thread(
+                        relay_status.write_sessions, self.sessions_path,
+                        {"generated": time.time(),
+                         "started": self.relay["started"],
+                         "interval_s": SESSIONS_INTERVAL_S}, rows)
             except Exception:
                 logger.warning("relay: status write failed", exc_info=True)
             await asyncio.sleep(STATUS_INTERVAL_S)

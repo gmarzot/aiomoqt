@@ -2204,3 +2204,65 @@ def test_session_metrics_subscribe_bytes(draft):
     assert _decode_subscribe(draft, empty).track_name == b""
     with pytest.raises(MOQTProtocolViolation, match="overruns"):
         _decode_subscribe(draft, body[:-4])
+
+
+# -- SESSION_UID Setup Option (provisional) ---
+
+from aiomoqt.messages.d18 import Setup as D18Setup  # noqa: E402
+from aiomoqt.messages.session_setup import ServerSetup  # noqa: E402
+
+_UID = 0xA11C1D
+
+
+def _uid_setup(draft, options):
+    if draft == 16:
+        return ServerSetup(parameters=options)
+    return (D18Setup if draft == 18 else D20Setup)(options=options)
+
+
+def _uid_body(draft, items):
+    """The options as on the wire: counted RFC 9000 varints at d16,
+    uncounted vi64 from d18."""
+    if draft == 16:
+        return ref_rfc9000(len(items)) + _ref_kvps(items, ref_rfc9000)
+    return _ref_kvps(items, ref_vi64)
+
+
+def _uid_parse(draft, body):
+    cls = type(_uid_setup(draft, {}))
+    msg = cls.deserialize(Buffer(data=body, vi64=draft >= 18),
+                          prof=profile_for(draft), buf_end=len(body))
+    return msg.parameters if draft == 16 else msg.options
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+def test_session_uid_bytes_and_round_trip(draft):
+    items = [(0x07, b"x"), (_UID, bytes(range(16)))]
+    body = _uid_body(draft, items)
+    raw = bytes(_uid_setup(draft, dict(items))
+                .serialize(prof=profile_for(draft)).data)
+    head = b"\x21" if draft == 16 else ref_vi64(0x2F00)
+    assert raw == head + len(body).to_bytes(2, "big") + body
+    assert _uid_parse(draft, body) == dict(items)
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+@pytest.mark.parametrize("size", [0, 15, 17])
+def test_session_uid_of_a_wrong_size_still_parses(draft, size):
+    items = [(_UID, b"\x01" * size)]
+    assert _uid_parse(draft, _uid_body(draft, items)) == dict(items)
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+def test_session_uid_past_the_setup_length_is_a_protocol_violation(draft):
+    body = _uid_body(draft, [(_UID, b"\x01" * 16)])
+    with pytest.raises(MOQTProtocolViolation) as e:
+        _uid_parse(draft, body[:-1])
+    assert "01" * 4 not in str(e.value)
+
+
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+def test_repeated_session_uid_still_parses(draft):
+    values = [b"\x01" * 16, b"\x02" * 16]
+    body = _uid_body(draft, [(_UID, v) for v in values])
+    assert _uid_parse(draft, body)[_UID] in values
