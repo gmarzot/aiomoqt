@@ -554,8 +554,10 @@ class MediaSubscriber:
         self.on_frame = on_frame
         self.on_arrival = on_arrival
         self.on_catalog = on_catalog
-        # Given to each mpeg2ts track subscribed.
+        # For each mpeg2ts track subscribed: its log, and the playout delay
+        # in ms when its output is paced (0: it is not).
         self.object_log: Optional[ObjectLog] = None
+        self.playout_ms = 0
         self.track_filter = track_filter or (lambda t: True)
         self.catalog: Optional[Catalog] = None
         # Location of the last catalog object applied; the joining FETCH
@@ -771,6 +773,9 @@ class MediaSubscriber:
                 repair_s=self.repair_s,
                 deadline_s=self.deadline_ms / 1000, fill=True, **kw)
             sub.object_log = self.object_log
+            if self.playout_ms:
+                sub.playout = True
+                sub.fill_limit_s = self.playout_ms / 1000
         elif init is not None:
             sub = LocmafTrackSubscriber(self.session, namespace, name,
                                         init=init,

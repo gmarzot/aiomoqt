@@ -1,9 +1,9 @@
 """MsftsTrackSubscriber `fill`, no I/O: fill and live objects leave the
 order as one run, with no duplicate and no gap at the seam; a failed
-fill releases the live objects held behind it; with a budget a fill
-object already past its deadline is not released, without one every
-fill object is. When live starts in a later group, the rest of the fill's
-is not waited for. The TS lane keeps frames that come before it starts."""
+fill releases the live objects held behind it, as does one that takes
+longer than they may wait. The head of a group that goes on is released
+however old. When live starts in a later group, the rest of the fill's is
+not waited for, and a fill too old to play is dropped. The TS lane keeps frames that come before it starts."""
 import asyncio
 import contextlib
 import time
@@ -213,7 +213,8 @@ async def test_d20_asks_by_fill_parameters():
 _PCR_S = 27_000_000
 
 
-async def test_with_a_budget_a_fill_past_its_deadline_is_not_released():
+async def test_the_head_of_the_group_goes_out_however_old():
+    """Live goes on in the fill's group: a decoder needs all of it."""
     s, out = _FillSession(16), []
     sub = _sub(s, out, deadline_s=0.3)
     sub._fill_start(_ok(4, 3))
@@ -224,8 +225,8 @@ async def test_with_a_budget_a_fill_past_its_deadline_is_not_released():
         _fill(s, 4, k, _ts_object(k, pcr=base - int(age * _PCR_S)))
     assert out == []                    # waiting for the clock's reference
     _live(sub, 4, 4, _ts_object(4, pcr=base))
-    assert [(g, o) for g, o, _ in out] == [(4, 2), (4, 3), (4, 4)]
-    assert (sub.filled, sub.fill_expired) == (2, 2)
+    assert [(g, o) for g, o, _ in out] == [(4, k) for k in range(5)]
+    assert (sub.filled, sub.fill_late, sub.order.late) == (4, 0, 0)
     _settle()
 
 
@@ -239,7 +240,7 @@ async def test_without_a_budget_every_fill_object_is_released():
     assert [(g, o) for g, o, _ in out] == [(4, k) for k in range(4)]
     _live(sub, 4, 4, _ts_object(4, pcr=base))
     assert [o for _, o, _ in out] == [0, 1, 2, 3, 4]
-    assert (sub.filled, sub.fill_expired) == (4, 0)
+    assert (sub.filled, sub.fill_late) == (4, 0)
     _settle()
 
 
@@ -370,6 +371,78 @@ async def test_a_whole_group_filled_is_followed_by_the_next(deadline_s,
         _live(sub, 4, 0, _ts_object(9, pcr=base))
     assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (4, 0)]
     assert (sub.filled, sub.fill_late, sub.order.skipped) == (2, 0, 0)
+    _settle()
+
+
+@pytest.mark.parametrize('age, kept', [(0.2, True), (0.9, False)])
+async def test_a_whole_group_too_old_to_play_gives_way_to_the_next(age, kept):
+    """The next group opens with its own key frame: the one before is worth
+    playing only within the limit."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=5.0)
+    sub.playout, sub.fill_limit_s = True, 0.5
+    sub._fill_start(_ok(3, 2))
+    base = 100 * _PCR_S
+    rid, cb = next(iter(s.handlers.items()))
+    for k in range(2):
+        _fill(s, 3, k, _ts_object(k, pcr=base - int(age * _PCR_S)))
+    cb(_eog(3, 2), 0, 0, rid)
+    _end(s)
+    await _turns()
+    _live(sub, 4, 0, _ts_object(9, pcr=base))
+    assert [(g, o) for g, o, _ in out] == (
+        [(3, 0), (3, 1)] if kept else []) + [(4, 0)]
+    assert sub.fill_late == (0 if kept else 2) and sub.order.skipped == 0
+    _settle()
+
+
+async def test_with_playout_the_fill_waits_for_a_live_pcr():
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub.playout = True
+    sub._fill_start(_ok(3, 1))
+    base = 100 * _PCR_S
+    for k in range(2):
+        _fill(s, 3, k, _ts_object(k, pcr=base + k))
+    _live(sub, 3, 2, _ts_object(2))
+    assert out == [] and sub.live_pcr is None
+    now = asyncio.get_running_loop().time()
+    _live(sub, 3, 3, _ts_object(3, pcr=base + 3))
+    assert [(g, o) for g, o, _ in out] == [(3, k) for k in range(4)]
+    raw, at = sub.live_pcr
+    assert raw == base + 3 and at / 1e9 == pytest.approx(now, abs=0.05)
+    # The clock is the first one's.
+    _live(sub, 3, 4, _ts_object(4, pcr=base + 4))
+    assert sub.live_pcr == (raw, at)
+    _settle()
+
+
+@pytest.mark.parametrize('deadline_s, limit_s', [
+    (0.15, None), (5.0, 0.15), (0.0, 0.15)],
+    ids=['deadline', 'playout shorter', 'playout only'])
+async def test_live_waits_for_the_fill_no_longer_than_the_budget(deadline_s,
+                                                                 limit_s):
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=deadline_s)
+    sub.playout, sub.fill_limit_s = limit_s is not None, limit_s
+    sub._fill_start(_ok(3, 9))
+    base = 100 * _PCR_S
+    rid, cb = next(iter(s.handlers.items()))
+    _live(sub, 3, 10, _ts_object(10, pcr=base))
+    for k in range(3):
+        _fill(s, 3, k, _ts_object(k, pcr=base - _PCR_S // 2))
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (3, 2)]
+    await asyncio.sleep(0.05)
+    assert len(out) == 3
+    await asyncio.sleep(0.2)
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (3, 1), (3, 2), (3, 10)]
+    assert s.cancelled == [rid]
+    # What still comes of the fill is ignored, and nothing counts as lost.
+    cb(_obj(3, 3, _ts_object(3)), TS_PACKET, 0, rid)
+    _live(sub, 3, 11, _ts_object(11))
+    assert [o for _, o, _ in out] == [0, 1, 2, 10, 11]
+    order = sub.order
+    assert (order.skipped, order.skipped_objects, order.late) == (0, 0, 0)
     _settle()
 
 

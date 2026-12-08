@@ -321,6 +321,57 @@ def test_arrival_log_has_a_line_per_pcr():
     assert rec['src'] is None and rec['rx_ns'] is None
 
 
+def _joined(p, age_ms, live_ms, start=0, at=BASE):
+    """Push a join into `p`: `age_ms` of 1 packet/ms media fetched at
+    `at`, then `live_ms` more, live, on time; the first live PCR is known
+    beforehand. Returns each packet's release time after `at`, in ms."""
+    objs = objects(cbr(age_ms + live_ms, start=start))
+    raw = start + age_ms * 27_000
+    p.live_pcr = lambda: (raw % ((1 << 33) * 300), at)
+    fetched = age_ms // 7
+    for k, o in enumerate(objs):
+        on = at + max(0, (k + 1) * 7 - 1 - age_ms) * MS
+        p.push(o, on if k >= fetched else at, 3, k,
+               src='live' if k >= fetched else 'fetch')
+    return [(t - at) / MS for t, _ in p.queue]
+
+
+@pytest.mark.parametrize('start', [0, (1 << 33) * 300 - 400 * 27_000],
+                         ids=['', 'wrap'])
+def test_a_join_catches_up_at_once_then_keeps_the_delay(start):
+    p = TsPlayout(300)
+    out = _joined(p, 840, 700, start=start)
+    assert len(out) == 1540
+    # Packet k is due k - 840 + 300 ms after the join; none waits longer,
+    # and those due before it go out with it.
+    for k, t in enumerate(out):
+        assert t == pytest.approx(max(0, k - 540), abs=1), k
+    assert (p.model.late, p.model.breaks, p.dropped) == (0, 0, 0)
+    assert not any(m.late or m.breaks for m in p.models.values())
+
+
+def test_a_join_within_the_delay_is_paced_throughout():
+    out = _joined(TsPlayout(2000), 840, 700)
+    for k, t in enumerate(out):
+        assert t == pytest.approx(k - 840 + 2000, abs=1), k
+
+
+def test_a_join_without_a_live_pcr_is_timed_from_its_first():
+    p = TsPlayout(300)
+    for k, o in enumerate(objects(cbr(70))):
+        p.push(o, BASE, 3, k, src='fetch')
+    assert (p.queue[0][0] - BASE) / MS == 300
+
+
+def test_a_late_repair_after_the_join_still_counts():
+    p = TsPlayout(100)
+    objs = objects(cbr(700))
+    for k, o in enumerate(objs[:50]):
+        p.push(o, BASE + _on_time(k) * MS, 3, k, src='live')
+    p.push(objs[50], BASE + (_on_time(50) + 400) * MS, 3, 50, src='fetch')
+    assert p.model.late == 7 and p.dropped == 7
+
+
 def test_report_lines_match_the_schema():
     with open(SCHEMA) as fh:
         schema = json.load(fh)

@@ -6,6 +6,8 @@ FETCH; fill and live objects come out as one run, over raw QUIC and
 WebTransport."""
 import asyncio
 import contextlib
+import json
+import re
 import shutil
 import subprocess
 import time
@@ -14,6 +16,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.media.msfts import MsftsTrackSubscriber
+from aiomoqt.media.tsplayout import TsPlayout
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests.test_msfts import P, _ffmpeg_mpeg2
 from aiomoqt.tests.test_pub_media_frindell import _argv
@@ -175,7 +178,8 @@ def _ffmpeg_tone(path, freq, seconds):
 async def test_two_tracks_fill_on_one_session(monkeypatch, tmp_path, fills,
                                               use_quic, draft):
     """Two MSFTS tracks joined late on one session each fill from their own
-    group head, each from its own input."""
+    group head, each from its own input; one is played out, on the clock
+    of its own live objects."""
     port = _port(10, draft, use_quic)
     url = _url(port, use_quic)
     inputs = {name: _ffmpeg_tone(tmp_path / f'{name}.ts', freq, _SECONDS)
@@ -188,6 +192,7 @@ async def test_two_tracks_fill_on_one_session(monkeypatch, tmp_path, fills,
     monkeypatch.setattr(relay, '_hold_until', None)
     relay._begin_startup_hold(relay.STARTUP_HOLD_S)
     got = {name: [] for name in inputs}
+    player = TsPlayout(300)
     pubs = []
     try:
         for name, data in inputs.items():
@@ -204,10 +209,16 @@ async def test_two_tracks_fill_on_one_session(monkeypatch, tmp_path, fills,
             await session.client_session_init()
             tracks = []
             for name in inputs:
-                t = MsftsTrackSubscriber(
-                    session, nss[name], 'feed', fill=True,
-                    on_frame=lambda f, g, o, _n=name: got[_n].append(
-                        (g, o, bytes(f.payload))))
+                def on_frame(f, g, o, _n=name):
+                    got[_n].append((g, o, bytes(f.payload)))
+                    if _n == 'b':
+                        player.push(f.payload, time.monotonic_ns(), g, o,
+                                    src=f.src)
+                t = MsftsTrackSubscriber(session, nss[name], 'feed',
+                                         fill=True, on_frame=on_frame)
+                if name == 'b':
+                    t.playout, t.fill_limit_s = True, 0.3
+                    player.live_pcr = lambda t=t: t.live_pcr
                 await t.subscribe()
                 tracks.append(t)
             await asyncio.wait_for(asyncio.gather(*pubs), _SECONDS + 20)
@@ -230,4 +241,55 @@ async def test_two_tracks_fill_on_one_session(monkeypatch, tmp_path, fills,
         run = b''.join(p for *_, p in objs)
         assert data.endswith(run), name
     for t in tracks:
-        assert t.filled > 0 and t.fill_late == 0 and t.fill_expired == 0
+        assert t.filled > 0 and t.fill_late == 0
+    raw, at = tracks[1].live_pcr
+    assert player.pcr_wall_ns(raw) == pytest.approx(at, abs=2000)
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize('draft', [18, 22])
+async def test_a_join_mid_group_keeps_its_playout_delay(
+        monkeypatch, capsys, tmp_path, use_quic, draft):
+    """--ts-playout 300, joined half a group in: the group's head goes out
+    at once, and what follows 300 ms after it arrives."""
+    data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
+    port = _port(60, draft, use_quic)
+    ns = f'catchup/{port}'
+    monkeypatch.setattr(relay, '_active_rules', [relay._active_rule(ns)])
+    url = _url(port, use_quic)
+    srv, handle = await _serve(port, use_quic, draft)
+    monkeypatch.setattr(relay, '_hold_until', None)
+    relay._begin_startup_hold(relay.STARTUP_HOLD_S)
+    out, log = tmp_path / 'out.ts', tmp_path / 'arrival.jsonl'
+    try:
+        pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
+                         str(draft), '-N', ns, '--stats', '0', '--msfts',
+                         '--ts', _paced_fifo(tmp_path, data, _SECONDS))
+        pub = asyncio.ensure_future(pub_media.run(pub_args))
+        await asyncio.sleep(_LATE_S)
+        args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
+                     str(draft), '-N', ns, '--ts-out', str(out),
+                     '--ts-playout', '300', '--arrival-log', str(log),
+                     '-t', '30')
+        sub = asyncio.ensure_future(sub_media.run(args))
+        await _wait(pub, [sub])
+    finally:
+        await _stop(srv, handle)
+    rows = [json.loads(ln) for ln in log.read_text().splitlines()]
+    objs = [r for r in rows if r.get('event') == 'output']
+    assert objs[0]['object'] == 0 and objs[0]['src'] == 'fetch', objs[:1]
+    pcrs = [r for r in rows if 'pcr' in r]
+    head = [r for r in pcrs if r['src'] == 'fetch']
+    live = [r for r in pcrs if r['src'] == 'live']
+    assert len(head) > 5 and len(live) > 20
+    assert (head[0]['release_ns'] - head[0]['arrival_ns']) / 1e6 < 100
+    # Half a group more when the head sets the clock.
+    delays = sorted((r['release_ns'] - r['rx_ns']) / 1e6 for r in live)
+    assert 200 < delays[len(delays) // 2] < 600, delays
+    run = _run_of(out.read_bytes())
+    assert run and data.endswith(run)
+    err = capsys.readouterr().err
+    line = next(ln for ln in err.splitlines() if ln.startswith('  joined: '))
+    byte, key = (int(w) for w in re.findall(r'(\d+) ms', line))
+    assert byte == key, line
