@@ -65,9 +65,10 @@ def _encode(path, fmt, *, vcodec='libx264', acodec='libopus',
     return str(path)
 
 
-def _paced_fifo(tmp_path, data: bytes, seconds: float) -> str:
+def _paced_fifo(tmp_path, data: bytes, seconds: float, go=None) -> str:
     """A FIFO fed with `data` spread over `seconds`, as a live encoder
-    feeds pub_media --ts."""
+    feeds pub_media --ts; with `go`, from when that threading.Event is
+    set."""
     path = str(tmp_path / 'live.ts')
     os.mkfifo(path)
 
@@ -76,6 +77,8 @@ def _paced_fifo(tmp_path, data: bytes, seconds: float) -> str:
         chunks = [data[i:i + step] for i in range(0, len(data), step)]
         try:
             with open(path, 'wb', buffering=0) as fh:
+                if go is not None:
+                    go.wait(30)
                 t0 = time.monotonic()
                 for k, chunk in enumerate(chunks):
                     delay = t0 + seconds * k / len(chunks) - time.monotonic()
