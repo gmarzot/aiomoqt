@@ -39,7 +39,7 @@ the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session` | `transportId`, `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `sessionReference`, and `correlationId` if the client sent one |
+| `session` | `transportId`, `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `sessionUid` |
 | `transport` | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `cwnd`, `bytesInFlight`; `availableBitrate` with `--cc-algo` bbr or bbr1, their bandwidth estimate |
 | `subscription`, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `requestId`, `state`, `forward`, `priority`, `groupOrder` if the peer asked for one, `objectsDropped`, `queuedObjects`, `queuedBytes` |
 
@@ -56,7 +56,8 @@ the relay cannot measure as defined are absent.
   `bytesForwarded` and `lastForwardAge`, which need a count per object
   sent, and `bytesDropped`, as the relay's count includes overhead.
 
-`sessionReference` is 16 random bytes in hexadecimal, made when the session
-first subscribes to the track. `--status-dir`'s private `sessions.json` has
-it too, as `session_reference`, so that a collector can join a client's reports with the relay's
-record of the session. Keep it out of logs and public files.
+`sessionUid` is the random UUID the relay makes for each session and sends
+in its SETUP (`session.session_uid` on the client), as 32 lowercase
+hexadecimal digits. `--status-dir`'s private `sessions.json` has it too, as
+`session_uid`, so that a collector can join a client's reports with the
+relay's record of the session. Keep it out of logs and public files.

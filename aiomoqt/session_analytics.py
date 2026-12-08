@@ -12,7 +12,6 @@ keep their distance across a pause or a new subscription.
 """
 import json
 import random
-import secrets
 import time
 from typing import Any, Dict, List
 
@@ -25,7 +24,6 @@ from .types import STREAM_BAND_PADDING
 # Provisional Full Track Name.
 ANALYTICS_NAME: FullTrackName = (SESSION_NAMESPACE, b"analytics")
 
-REFERENCE_BYTES = 16
 # Past this many metric sets a report's interval grows in proportion.
 SETS_PER_INTERVAL = 100
 # Congestion controllers whose `cc_param` is their bandwidth estimate in
@@ -42,9 +40,6 @@ class AnalyticsTrack(MetricsTrack):
     def __init__(self, session, interval: float = INTERVAL_S):
         super().__init__(session, interval)
         self.stream_priority = STREAM_BAND_PADDING - 1
-        # `sessionReference`: whoever holds it can find the session's
-        # records, so it is never logged.
-        self.reference = secrets.token_hex(REFERENCE_BYTES)
         self.reporter_id = new_reporter_id()
         self._group = -1
         self._sets = 0
@@ -86,9 +81,8 @@ class AnalyticsTrack(MetricsTrack):
         own = session_set(session, now_ms, transport_id=transport["id"])
         if session._goaway_sent:
             own["state"] = "draining"
-        if session.correlation_id:
-            own["correlationId"] = session.correlation_id.hex()
-        own["sessionReference"] = self.reference
+        if session.session_uid:
+            own["sessionUid"] = session.session_uid.hex()
         sets: List[Dict[str, Any]] = [
             own, transport,
             *session._session.session_analytics(session, now_ms)]

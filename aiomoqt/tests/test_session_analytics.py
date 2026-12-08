@@ -25,7 +25,7 @@ from aiomoqt.types import (
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, stop, wait_for
-from aiomoqt.tests.test_correlation_id import (
+from aiomoqt.tests.test_session_uid import (
     _captured, _client, _files, _lane, _listed, _publish, _shown, _spawn_relay,
 )
 from aiomoqt.tests.test_request_admission import _refused, _session, _sub
@@ -70,8 +70,7 @@ _SETS = {
         "binding": _one_of("quic", "webtransport"),
         "state": _one_of("connecting", "established", "draining", "closed"),
         "setupTime": _number, "goawaysReceived": _uint,
-        "correlationId": _text, "peerReporterId": _text,
-        "sessionReference": _matches("([0-9a-f]{2}){8,32}")},
+        "peerReporterId": _text, "sessionUid": _matches("[0-9a-f]{32}")},
     "transport": {
         "sessionId": _text,
         **dict.fromkeys(("latestRtt", "minRtt", "smoothedRtt", "rttVar",
@@ -137,7 +136,7 @@ def _own(report):
 
 @pytest.mark.parametrize("change", [
     lambda r: r["sets"][0].update(extra=1),
-    lambda r: r["sets"][0].update(sessionReference="AB" * 16),
+    lambda r: r["sets"][0].update(sessionUid="AB" * 16),
     lambda r: r["sets"][1].update(bytesSent=-1),
     lambda r: r["sets"][1].update(cwnd=1.5),
     lambda r: r["sets"][1].pop("id"),
@@ -207,7 +206,7 @@ async def test_a_joining_fetch_read_with_its_subscribe_is_the_tracks():
 def _fake_session(pq=None, algorithm="bbr", sets=(), **kw):
     return SimpleNamespace(**{
         "negotiated_draft": 22, "_is_wt": False, "_goaway_sent": False,
-        "_path_stats": lambda: pq or {}, "correlation_id": None,
+        "_path_stats": lambda: pq or {}, "session_uid": None,
         "_session": SimpleNamespace(
             congestion_control_algorithm=algorithm,
             session_analytics=lambda *_: list(sets)), **kw})
@@ -244,19 +243,16 @@ async def test_what_is_not_measured_is_left_out():
     assert "availableBitrate" not in transport(pq=_PQ, algorithm="cubic")
     early = transport(pq={**_PQ, "rtt_sample": 0})
     assert not {"latestRtt", "minRtt", "smoothedRtt", "rttVar"} & set(early)
-    assert "correlationId" not in _own(
+    assert "sessionUid" not in _own(
         AnalyticsTrack(_fake_session()).report(1))
 
 
 async def test_the_session_set():
-    cid = b"\xab" * 8
-    track = AnalyticsTrack(_fake_session(correlation_id=cid))
+    track = AnalyticsTrack(_fake_session(session_uid=b"\xab" * 16))
     own = _own(track.report(1))
-    assert own["correlationId"] == cid.hex() and own["state"] == "established"
-    assert re.fullmatch("[0-9a-f]{32}", own["sessionReference"])
+    assert own["sessionUid"] == "ab" * 16 and own["state"] == "established"
     leaving = _own(AnalyticsTrack(_fake_session(_goaway_sent=True)).report(1))
     assert leaving["state"] == "draining"
-    assert leaving["sessionReference"] != own["sessionReference"]
 
 
 async def test_the_subscription_sets(monkeypatch):
@@ -405,7 +401,7 @@ async def _until(cond, timeout=6.0):
 def _server_side(connect, viewer):
     """The relay's end of a viewer's session."""
     return next(s for s in connect.server._live
-                if s.correlation_id == viewer.session.correlation_id)
+                if s.session_uid == viewer.session.session_uid)
 
 
 @requires_certs
@@ -429,7 +425,8 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
             assert _watched(v.reports[-1]) == sorted(
                 [(ns, "t"), ("an/shared", "t")])
             own = _own(v.reports[-1])
-            assert own["correlationId"] == v.session.correlation_id.hex()
+            assert {_own(r)["sessionUid"] for r in v.reports} == {
+                v.session.session_uid.hex()}
             assert own["version"] == f"draft-{draft}"
             assert own["binding"] == ("quic" if use_quic else "webtransport")
             transport = check_report(v.reports[-1])["transport"][0]
@@ -439,14 +436,10 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
             assert all(b - a >= 990 for a, b in zip(v.groups, v.groups[1:]))
             assert [r["sequence"] for r in v.reports] == list(
                 range(len(v.reports)))
-            assert len({_own(r)["sessionReference"]
-                        for r in v.reports}) == 1
         a, b = one.reports[-1], two.reports[-1]
         assert a["reporter"]["id"] != b["reporter"]["id"]
         for v, other in ((one, two), (two, one)):
-            text = json.dumps(v.reports)
-            assert _own(other.reports[-1])["sessionReference"] not in text
-            assert other.session.correlation_id.hex() not in text
+            assert other.session.session_uid.hex() not in json.dumps(v.reports)
         assert "an/two" not in {n for r in one.reports for n, _ in _watched(r)}
         assert "an/one" not in {n for r in two.reports for n, _ in _watched(r)}
         # The session that does not subscribe has no track, timer or task.
@@ -461,11 +454,8 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         assert all(ns[:1] != _NS for ns in relay._announced)
         assert all(ns[:1] != _NS for i in relay._sessions.values()
                    for ns in i["ns"])
-        rows = {r.get("correlation_id"): r for r in await relay._session_rows()}
-        for v in (one, two):
-            assert rows[v.session.correlation_id.hex()][
-                "session_reference"] == _own(v.reports[-1])["sessionReference"]
-        assert "session_reference" not in rows[pub.correlation_id.hex()]
+        assert {r["session_uid"] for r in await relay._session_rows()} == {
+            s.session_uid.hex() for s in (pub, s1, s2)}
 
 
 @requires_certs
@@ -518,9 +508,9 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
         sent = served.sent
         await asyncio.sleep(1.3)
         assert served.sent == sent
-        reference = _own(v.reports[-1])["sessionReference"]
         again = await _Viewer(session).follow()
-        assert _own(await again.next())["sessionReference"] == reference
+        assert _own(await again.next())["sessionUid"] == (
+            session.session_uid.hex())
         groups = v.groups + again.groups
         assert all(b - a >= 990 for a, b in zip(groups, groups[1:]))
 
@@ -610,7 +600,7 @@ def test_flag_and_config(tmp_path):
 
 
 @requires_certs
-async def test_the_reference_is_in_sessions_json_only(tmp_path):
+async def test_the_session_uid_is_in_sessions_json_only(tmp_path):
     """An edge relay with an upstream, everything logged at TRACE."""
     origin_port, origin_root, origin = _spawn_relay(
         tmp_path, "origin", "--session-analytics")
@@ -630,23 +620,16 @@ async def test_the_reference_is_in_sessions_json_only(tmp_path):
                 for v in viewers:
                     await v.watch("an/live")
                 await asyncio.gather(*(v.next(2) for v in viewers))
-                want = {v.session.correlation_id.hex():
-                        _own(v.reports[-1])["sessionReference"]
-                        for v in viewers}
-                for _ in range(100):
-                    rows = await _listed(edge_root, 2)
-                    got = {r.get("correlation_id"): r["session_reference"]
-                           for r in rows if "session_reference" in r}
-                    if got == want:
-                        break
-                    await asyncio.sleep(0.2)
-                assert got == want
+                want = {_own(v.reports[-1])["sessionUid"] for v in viewers}
+                assert want == {s.session_uid.hex() for s in (s1, s2)}
+                rows = await _listed(edge_root, 2)
+                assert {r["session_uid"] for r in rows} == want
                 status = json.loads(
                     (edge_root / "status/status.json").read_text())
                 assert {t["namespace"] for t in status["tracks"]} == {
                     "an/live"}
                 upstream = await _listed(origin_root, 2)
-                assert not any("session_reference" in r for r in upstream)
+                assert not want & {r["session_uid"] for r in upstream}
     finally:
         if edge is not None:
             stop(edge)
@@ -655,10 +638,8 @@ async def test_the_reference_is_in_sessions_json_only(tmp_path):
              "clients": "\n".join(m for _, m in lines)}
     assert {"status.json", "relay.log", "out"} <= {
         p.name for p in texts if p != "clients"}
-    for cid, reference in want.items():
+    for uid in map(bytes.fromhex, want):
         for where, text in texts.items():
-            assert not _shown(text, bytes.fromhex(reference)), where
-            assert reference[:8].encode().hex() not in text, where
-            assert not _shown(text, bytes.fromhex(cid)), where
+            assert not _shown(text, uid), where
     origin_text = "".join(_files(origin_root).values())
     assert "analytics" not in origin_text.replace("session_analytics", "")

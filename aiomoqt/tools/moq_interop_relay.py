@@ -6908,8 +6908,7 @@ def parse_args(argv=None):
                              "a JSON report about that session only, about "
                              "once a second: its transport as the relay "
                              "measures it and its subscriptions' queues. "
-                             "sessions.json gives the session's "
-                             "session_reference. Default: off")
+                             "Default: off")
     parser.add_argument("--fanout", action="store_true",
                         help="Experimental: write a subgroup's later objects "
                              "to the subscribers in step on it with one "
