@@ -4776,6 +4776,12 @@ def _peer_address(session):
         return None
 
 
+def _session_id(session):
+    """The session's id in --status-dir; None for one not listed there."""
+    info = _sessions.get(id(session))
+    return None if info is None else info["id"]
+
+
 def _addr_of(session):
     """The session's (host, port), cached once known; None until then."""
     info = _sessions.get(id(session))
@@ -8401,6 +8407,7 @@ class _Status:
                            if owner is not None else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(owner))
                                 if owner is not None else None),
+                "origin_session": _session_id(owner),
                 "since": t.created,
             }))
         self._track_prev = prev
@@ -8415,6 +8422,8 @@ class _Status:
                            if holders else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(holders[-1]))
                                 if holders else None),
+                "origin_session": (_session_id(holders[-1]) if holders
+                                   else None),
                 "tracks": 0, "subscribers": len(ns_viewers.get(ns, ())),
                 "subscriptions": 0, "in_bps": 0, "out_bps": 0,
                 "bytes_out": 0, "format": _catalogs.get(ns),
@@ -8431,6 +8440,7 @@ class _Status:
             if sp["origin"] is None:
                 sp["origin"] = row["origin"]
                 sp["origin_addr"] = row["origin_addr"]
+                sp["origin_session"] = row["origin_session"]
         self._ns_peak = {ns: max(self._ns_peak.get(ns, 0), sp["subscribers"])
                          for ns, sp in spaces.items()}
         for ns, sp in spaces.items():

@@ -5,6 +5,7 @@
 - `sub_media --ts-playout` keeps its delay behind live when it joins a group in progress: the live objects set the clock, and the group's head goes out at once, for a decoder to catch up with. Live waits for the head no longer than the delay or `--deadline`, which no longer cuts it short. A `joined:` status line gives the time to the first byte and key frame.
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
 - Logs leave out the query of a session's path, where a connect URL can carry a token; raw QUIC sessions logged it at INFO.
+- aiomoqt-relay's `--status-dir` gives each namespace and track an `origin_session`, the `id` of its publisher's session in `sessions`, or null.
 - `cancel_fetch()` works after `await_fetch_done()` timed out before the data stream opened; expired repairs were still sent in full.
 - `sub_media --deadline`: after a reset slice of an mpeg2ts track, the objects behind it wait until due, as behind any other gap; a slice that was only delayed was dropped. Without a deadline the order still goes on at once.
 - `--arrival-log` also has a line per mpeg2ts object as it is received, before ordering, and as it is output or discarded, with the reason (`aiomoqt.media.tsplayout.ObjectLog`, `MediaSubscriber.object_log`); its PCR lines are unchanged.

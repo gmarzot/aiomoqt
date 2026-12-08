@@ -452,6 +452,7 @@ async def test_snapshot_reports_namespaces_tracks_and_sessions(
     listed = {s["session"] for t in tracks.values()
               for s in t["subscriber_list"]}
     assert listed == set(ids["sub"])
+    assert [video["origin_session"], space["origin_session"]] == ids["pub"] * 2
     assert all(s["rtt_ms"] is not None for s in tracks["video"]["subscriber_list"])
     history = snap["track_history"][tracks["video"]["id"]]
     assert history["subscribers"][-1] == 2 and history["out_bps"][-1] > 0
