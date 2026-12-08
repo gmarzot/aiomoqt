@@ -4,7 +4,6 @@ import copy
 import functools
 import inspect
 import logging
-import secrets
 import time
 from asyncio import Future
 from collections import OrderedDict, deque
@@ -57,7 +56,7 @@ from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTE
 from .utils.buffer import Buffer, BufferReadError
 from .utils.logger import *
 from .utils.logger import TRACE, get_category_logger, quiet_session
-from .utils.url import moqt_setup_path, query_correlation_id
+from .utils.url import moqt_setup_path
 from .utils.timing import TIMING_IDS
 from aiopquic.streamchain import StreamChain
 from aiopquic.asyncio.webtransport import WebTransportError
@@ -153,10 +152,6 @@ def _head_hex(buf, prof=None) -> str:
             break
         pos += b.tell() + length
     return head.hex()
-
-
-def _valid_correlation_id(value) -> bool:
-    return isinstance(value, (bytes, bytearray)) and 8 <= len(value) <= 32
 
 
 class MOQTStreamReject(Exception):
@@ -421,10 +416,9 @@ class _MOQTSessionMixin:
     _close_logged = False
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
-    # The session's correlation ID, 8 to 32 bytes: the one a client sends in
-    # SETUP (random; set it before client_session_init(), None to send
-    # none), or the one a server received, None without one. Never log it.
-    correlation_id: Optional[bytes] = None
+    # SESSION_UID, 16 bytes the server chose for this session: sent in a
+    # server's SETUP unless None; on a client, the one received. Never log it.
+    session_uid: Optional[bytes] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
@@ -519,8 +513,6 @@ class _MOQTSessionMixin:
                                  else MOQTDraft.DRAFT_16)
         self._moqt_session_setup: Future[bool] = self._loop.create_future()
         self._moqt_session_closed: Future[Tuple[int,str]] = self._loop.create_future()
-        if self._is_client:
-            self.correlation_id = secrets.token_bytes(16)
         self._next_request_id = 0 if self._is_client else 1
         # Largest request id received from the peer (§10.1: the peer
         # increments by 2 per request). Arrival order across request
@@ -3705,11 +3697,6 @@ class _MOQTSessionMixin:
                                    parameters: Optional[Dict[int, bytes]]
                                    ) -> bool:
         self._check_setup_location(parameters)
-        self.correlation_id = (parameters or {}).get(
-            SetupParamType.CORRELATION_ID, self.correlation_id)
-        if (self.correlation_id is not None
-                and not _valid_correlation_id(self.correlation_id)):
-            raise ValueError("correlation_id must be 8 to 32 bytes")
         use_quic = not self._is_wt
         _t0 = time.monotonic()
         params = {}
@@ -3789,10 +3776,6 @@ class _MOQTSessionMixin:
             params[SetupParamType.AUTH_TOKEN] = auth.mint()
         if parameters:
             params.update(parameters)  # caller SETUP options (e.g. AUTH_TOKEN)
-        if self.correlation_id is None:
-            params.pop(SetupParamType.CORRELATION_ID, None)
-        else:
-            params[SetupParamType.CORRELATION_ID] = bytes(self.correlation_id)
         self._auth_token_cache_max = int(
             params.get(SetupParamType.MAX_AUTH_TOKEN_CACHE_SIZE, 0))
         if self._profile.control_uni_pair:
@@ -4636,22 +4619,12 @@ class _MOQTSessionMixin:
                 return True
         return False
 
-    def _note_correlation_id(self, options: Optional[Dict]) -> None:
-        """Server: take the client's correlation ID from its SETUP option,
-        else from the query of the request path (WebTransport) or PATH."""
+    def _note_session_uid(self, options: Optional[Dict]) -> None:
+        """Client: take SESSION_UID from the server's SETUP, None unless it
+        is 16 bytes. A server ignores the option."""
         if self._is_client:
-            return
-        options = options or {}
-        sent = options.get(SetupParamType.CORRELATION_ID)
-        if not _valid_correlation_id(sent):
-            sent = None
-        queried = query_correlation_id(
-            getattr(self, 'request_path', None) if self._is_wt
-            else options.get(SetupParamType.PATH))
-        if sent and queried and sent != queried:
-            control_log.warning("MOQT: the correlation IDs in SETUP and the "
-                                "URL differ; using the one in SETUP")
-        self.correlation_id = sent or queried
+            uid = (options or {}).get(SetupParamType.SESSION_UID, b"")
+            self.session_uid = uid if len(uid) == 16 else None
 
     def _refuse_setup_auth(self, options: Optional[Dict]) -> bool:
         """Close the session unless SETUP carries a token this server admits."""
@@ -4850,6 +4823,12 @@ class _MOQTSessionMixin:
         impl = getattr(getattr(self, '_session', None), 'implementation',
                        USER_AGENT)
         return {} if impl is None else {SetupParamType.IMPLEMENTATION: impl.encode()}
+
+    def _server_setup_options(self) -> Dict[int, bytes]:
+        options = self._implementation_option()
+        if self.session_uid is not None:
+            options[SetupParamType.SESSION_UID] = self.session_uid
+        return options
 
     def _setup_message(self, options: Dict[int, Any]) -> Setup:
         """SETUP of the negotiated draft's class (d18, or d20 for d20+)."""
@@ -5594,7 +5573,7 @@ class _MOQTSessionMixin:
     ) -> ServerSetup:
         """Send SERVER_SETUP message in response to CLIENT_SETUP."""
         self._check_setup_location(parameters)
-        parameters = {**self._implementation_option(), **(parameters or {})}
+        parameters = {**self._server_setup_options(), **(parameters or {})}
         if not self._profile.control_uni_pair:
             self._local_request_max = self.REQUEST_ID_WINDOW
             parameters.setdefault(SetupParamType.MAX_REQUEST_ID,
@@ -7028,6 +7007,7 @@ class _MOQTSessionMixin:
             self._settle_draft(selected_draft)
             if self._refuse_setup_location(msg.parameters):
                 return
+            self._note_session_uid(msg.parameters)
             self._ingest_request_limit(msg.parameters)
 
             # indicate moqt session setup is complete
@@ -7061,7 +7041,6 @@ class _MOQTSessionMixin:
             if (self._refuse_setup_location(msg.parameters)
                     or self._refuse_setup_auth(msg.parameters)):
                 return
-            self._note_correlation_id(msg.parameters)
             self._ingest_request_limit(msg.parameters)
             self.server_setup()
             self._moqt_session_setup.set_result(True)
@@ -7553,7 +7532,7 @@ class _MOQTSessionMixin:
         opts = getattr(msg, 'options', None) or {}
         if self._refuse_setup_location(opts) or self._refuse_setup_auth(opts):
             return
-        self._note_correlation_id(opts)
+        self._note_session_uid(opts)
         # Server side has no separate session-init step: bring up our own
         # control write-uni and send SETUP on first receipt of the peer's
         # SETUP. The client brings its write-uni up eagerly in
@@ -7567,7 +7546,7 @@ class _MOQTSessionMixin:
                 f"MOQT: d18 server control write-uni: "
                 f"{self._d18_control_write_sid}")
             self.send_control_message(self._setup_message(
-                self._implementation_option()))
+                self._server_setup_options()))
             # Replies that raced the write-uni bring-up were deferred;
             # SETUP is on the wire, so release them now.
             self._flush_pending_control()

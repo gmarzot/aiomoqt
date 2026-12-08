@@ -88,13 +88,14 @@ aiomoqt-relay answers one `.session` SUBSCRIBE, with `--session-analytics` (expe
 d18 and later): `(".session",)/analytics`, JSON Metric Reports about the subscribing session only. Read it
 with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `docs/session-analytics.md`.
 
-## Correlation ID
+## Session UID
 
-A client sends a random 16-byte CORRELATION_ID Setup Option per session (draft-marzot-moq-client-analytics,
-provisional type), which links its reports to the relay's record of the session. `session.correlation_id`
-reads it; set it before `client_session_init()` to 8 to 32 random bytes of your own, or to None to send
-none. On a server session it is the value received, or None. Use a value for one session only, and
-never log or publish it.
+aiomoqt-relay sends a random 16-byte SESSION_UID Setup Option (provisional type 0xA11C1D) in its SETUP, a new
+one per session, and keeps it in its private `sessions.json`. A client reads it as `session.session_uid`
+after `client_session_init()` (None if the server sent none, or not 16 bytes) and can put it in its
+reports, to link them to the relay's record of the session. Other servers send none unless
+`session_uid` is set on the session before its SETUP goes out. Clients never send it. Never log or
+publish it.
 
 ## MCP over MoQT (experimental)
 
