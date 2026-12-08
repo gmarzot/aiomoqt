@@ -172,8 +172,9 @@ SIGUSR1.
   and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
   behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
   `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link
-  limit may get slightly less video, and one that went late or was shed joins no fanout within its
-  deadline), and logging a `lane stalled` WARNING for one that makes no progress for 10 s;
+  limit may get slightly less video, and one that went late, was shed or had its transport ring full
+  joins no fanout within its deadline), and logging a `lane stalled` WARNING for one that makes no
+  progress for 10 s;
   per-session caps on namespace requests and SUBSCRIBEs (`--max-namespaces-per-session`,
   `--max-subscriptions-per-session`), refused past them with EXCESSIVE_LOAD; tracks no subscriber
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except

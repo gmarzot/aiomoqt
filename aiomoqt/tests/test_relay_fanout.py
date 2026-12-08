@@ -550,10 +550,10 @@ async def test_a_member_leaves_on(action, use_quic, monkeypatch, caplog):
         skey, sid = m.skey, video._streams[m.skey][0]
         real_leave = video._fanout_leave
 
-        def leave(member, last, total):
-            real_leave(member, last, total)
+        def leave(member, why):
+            real_leave(member, why)
             if member.skey == skey and st.left is None:
-                st.left = (last, total)
+                st.left = why
         video._fanout_leave = leave
         session = d.session
 
@@ -843,8 +843,9 @@ async def _feed(track, viewers, groups, objects, size=3000, gap=0.0,
 
 @needs_fanout
 async def test_a_refused_member_loses_and_repeats_nothing(fake_relay):
-    """Ring full, event ring full and gone: the lane takes the object, and
-    the viewer rejoins at the next subgroup."""
+    """The lane takes a refused object. With the worker's event ring full
+    the viewer rejoins at the next subgroup; with its own ring full it
+    keeps to its lane for the rest of the run."""
     runs = {}
     for fanout in (True, False):
         t = _FakeTransport()
@@ -856,9 +857,8 @@ async def test_a_refused_member_loses_and_repeats_nothing(fake_relay):
         runs[fanout] = [v.streams() for v in viewers]
         if fanout:
             assert any(refused for _w, refused in t.calls), t.calls
-            # The refused viewers were written by fanout again later.
             for v in viewers[1:]:
-                assert v.fanned > max(v.refuse), v.fanned
+                assert v.fanned == max(v.refuse), v.fanned
             assert track._objects_out == 3 * 3 * 6
         else:
             assert not t.calls
@@ -980,13 +980,13 @@ async def test_one_object_subgroups_take_no_fanout_candidacy(fake_relay,
     calls = []
     real = track._fanout_ready
 
-    def ready(d, gid, sgid):
-        calls.append(gid)
-        return real(d, gid, sgid)
+    def ready(d, loc, key):
+        calls.append(loc[0])
+        return real(d, loc, key)
     monkeypatch.setattr(track, "_fanout_ready", ready)
     await _feed(track, viewers, groups=6, objects=1)
     assert sorted(set(calls)) == [0], calls
-    assert not track._fanout_first and not t.calls
+    assert not track._fanouts and not t.calls
     for v in viewers:
         assert [end for _b, end in v.streams()] == ["fin"] * 6
     calls.clear()
@@ -1313,8 +1313,8 @@ async def test_datagrams_go_by_one_fanout_datagram_per_object(fake_relay):
 
 async def test_a_refused_datagram_member_gets_the_object_by_lane(
         fake_relay):
-    """Ring full and event ring full: that object goes by the member's
-    lane, and the member keeps receiving by fanout."""
+    """The member's lane takes a refused object, and the next ones too if
+    its own ring was full, not the worker's event ring."""
     on, _off = await _dgram_on_off(fake_relay, lambda t: [
         _DgramViewer(t), _DgramViewer(t, drefuse={3: FANOUT_RING_FULL}),
         _DgramViewer(t, drefuse={2: FANOUT_EVENT_RING_FULL,
@@ -1322,7 +1322,7 @@ async def test_a_refused_datagram_member_gets_the_object_by_lane(
     assert all(len(g) == len(_DGRAMS) for g in on.got)
     assert sum(len(r) for _w, r in on.t.dcalls) == 3
     for v in on.viewers[1:]:
-        assert v.dfanned > max(v.drefuse), v.dfanned
+        assert v.dfanned == max(v.drefuse), v.dfanned
     assert on.got[0] == on.got[1] == on.got[2]
 
 
