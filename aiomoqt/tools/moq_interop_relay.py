@@ -6429,8 +6429,8 @@ async def _serve_fill(track, d, request_id, fill, rng,
                       filters=None) -> None:
     """A fill fetch stream from the cache, else from an upstream FETCH.
     Under FILL_TIMEOUT what neither holds is a Timed-Out gap (§9.20.5);
-    without it, an Unknown gap where an upstream FETCH was cut short
-    (§3.2.3), and with nothing to send the fill fails, which is a reset
+    without it, an Unknown gap where an upstream FETCH failed or was cut
+    short (§3.2.3), and with nothing to send the fill fails, which is a reset
     (§3.4.1)."""
     session = d.session
     start, end = rng
@@ -6459,7 +6459,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             objs, up_keys, unknown = await _fill_gaps(
                 track, objs, start, end, wait, total=total)
         elif objs:
-            unknown = track.cut_within(start, end)
+            unknown = track.cache_holes(start, end, objs)
         if objs is None and timeout_ms != 0 and _fetch_sources(ns, name):
             wait = FILL_UPSTREAM_S if timeout_ms is None else min(
                 timeout_ms / 1000, FILL_UPSTREAM_S)
@@ -6481,7 +6481,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             # Cached while upstream was asked.
             objs = cached()
             if objs:
-                unknown = track.cut_within(start, end)
+                unknown = track.cache_holes(start, end, objs)
         if unknown and not total:
             objs, unknown = _with_held(track, objs, unknown, start, end)
             objs = objs or None
@@ -6494,7 +6494,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
                 gap = FetchObject(group_id=g if o else g - 1,
                                   object_id=o - 1 if o else U64_MAX,
                                   end_of_range=FETCH_FLAGS_END_TIMED_OUT)
-            unknown = track.cut_within((g, o), end) if objs else []
+            unknown = track.cache_holes((g, o), end, objs) if objs else []
             if objs and not track.holds_through(end):
                 tail = FetchObject(group_id=end[0], object_id=end[1],
                                    end_of_range=FETCH_FLAGS_END_TIMED_OUT)
@@ -6687,8 +6687,8 @@ async def _fill_gaps(track, objs, start, end, timeout=10.0, total=False):
     """`objs`, cached_range(start, end), with what upstream holds of the
     spans the cache lacks, one FETCH per span; those fetched are cached.
     Returns the objects in Location order, the Locations fetched and the
-    spans left unknown by an upstream FETCH that was cut short. While one
-    call asks for such spans again, others go without them.
+    spans left unknown: upstream refused them, or its FETCH was cut short.
+    While one call asks again for spans cut short, others go without them.
     `timeout` and `total` are _fetch_upstream()'s."""
     holes = track.cache_holes(start, end, objs)
     cut = track.cut_within(start, end)
@@ -6715,7 +6715,7 @@ async def _fill_gaps(track, objs, start, end, timeout=10.0, total=False):
         up, cut = (None, None) if isinstance(res, BaseException) else res[1:]
         if up is None:
             missed += 1
-            unknown += track.cut_within(lo, hi)
+            unknown += _clipped(holes, lo, hi)
             continue
         unknown = [s for u in unknown for s in _spans_less(u, [(lo, hi)])]
         if cut:
@@ -7640,7 +7640,8 @@ async def _fetch_one(pub, ns, name, msg, timeout):
         logger.info(f"relay: upstream FETCH {ns}/{name}: "
                     f"{msg.location_filter} has no "
                     f"draft-{pub._profile.draft} form, source skipped")
-        return None, None, None
+        return None, None, (RequestErrorCode.NOT_SUPPORTED,
+                            "range not supported by the publisher's draft")
     _install_fetch_sink(pub)
     req = pub.fetch(
         namespace=ns,
@@ -7860,7 +7861,7 @@ async def _serve_fetch_request(session, msg):
             # non-existent (§3.2.2).
             objs = track.cached_range(start, end)
             if objs and not gapped:
-                unknown = track.cut_within(start, end)
+                unknown = track.cache_holes(start, end, objs)
         if objs:
             end_of_track = int(objs[-1][6] == ObjectStatus.END_OF_TRACK)
         elif upstream is None and refusal is not None:

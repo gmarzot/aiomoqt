@@ -70,7 +70,7 @@ class _Source(PublishedTrack):
     """A history served whole, or, while `how` is set, the first `keep`
     objects of the response and then nothing ("stall"), a reset
     ("reset") or the rest marked as unknown and a FIN ("marked"), or, for
-    "silent", no reply at all."""
+    "silent", no reply at all, or, for an error code, a refusal."""
 
     how, keep = None, 0
 
@@ -90,6 +90,10 @@ class _Source(PublishedTrack):
         self.asked.append(relay._fetch_range(msg, None))
         if self.how is None:
             await super()._on_fetch(session, msg)
+            return
+        if isinstance(self.how, RequestErrorCode):
+            session.fetch_error(request_id=rid, error_code=self.how,
+                                reason="no history")
             return
         session.register_request_cancel_handler(rid, self.cancelled.append)
         if self.how == "silent":
@@ -361,6 +365,54 @@ async def test_a_cut_gap_fill_is_marked_and_asked_again(draft, use_quic,
             assert got == (True, ALL, [])
         for t in tracks.values():
             assert t.asked == [((1, 4), (1, 7))]
+
+
+@_cases(*DRAFTS)
+@pytest.mark.parametrize("code", [RequestErrorCode.INTERNAL_ERROR,
+                                  RequestErrorCode.DOES_NOT_EXIST])
+async def test_a_refused_gap_fill_is_marked_and_asked_again(draft, use_quic,
+                                                            code):
+    # Two holes in one group, asked as one span that covers (1, 4).
+    holes = [(1, 2), (1, 3), (1, 5)]
+    known = [k for k in ALL if k not in holes]
+    async with via_relay(
+            _port(33 + (code == RequestErrorCode.DOES_NOT_EXIST), draft,
+                  use_quic), use_quic, draft) as connect:
+        tracks = await _published(connect, known, code, 0)
+        rx = _Viewer(await connect())
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, known, [(UNKNOWN, 1, 3), (UNKNOWN, 1, 5)])
+        for t in tracks.values():
+            assert t.asked == [((1, 2), (1, 5))]
+            t.how = None
+        for got in (await rx.both((0, 0), (2, 9))).values():
+            assert got == (True, ALL, [])
+        assert rx.session._close_err is None
+
+
+@_cases(20, 22)
+@pytest.mark.parametrize("timeout", [0, 5000, None])
+async def test_a_fill_marks_what_no_source_confirmed(draft, use_quic,
+                                                     timeout):
+    hole = [(2, 4), (2, 5)]
+    fill = {ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+    if timeout is not None:
+        fill[D20ParamType.FILL_TIMEOUT] = timeout
+    case = 35 + [0, 5000, None].index(timeout)
+    async with via_relay(_port(case, draft, use_quic), use_quic,
+                         draft) as connect:
+        tracks = await _published(connect, [k for k in ALL if k not in hole],
+                                  RequestErrorCode.INTERNAL_ERROR, 0)
+        rx = _Viewer(await connect())
+        for name in SIZES:
+            ok = await rx.session.subscribe(
+                NS, name, location_filter=LocationFilter.next_object(),
+                parameters={D20ParamType.FILL_PARAMETERS: fill},
+                wait_response=True)
+            assert await rx.result(ok.request_id, name) == (
+                True, [k for k in ALL[20:] if k not in hole],
+                [(UNKNOWN if timeout is None else TIMED_OUT, 2, 5)])
+            assert len(tracks[name].asked) == (timeout != 0)
 
 
 @_cases(18, 22)
