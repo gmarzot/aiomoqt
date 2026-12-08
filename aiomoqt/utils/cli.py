@@ -53,7 +53,9 @@ keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
                   metrics track and subscribe to the peer's (d18+,
-                  experimental; a relay refuses it)
+                  experimental; a relay refuses it). Not the same as
+                  aiomoqt-relay's --session-analytics, its Metric Reports to
+                  each session
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-analytics Metric Reports (long only).
