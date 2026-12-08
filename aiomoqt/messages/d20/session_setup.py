@@ -25,8 +25,10 @@ SETUP_OPTIONS: Dict[int, str] = {
     SetupParamType.SESSION_UID: "SESSION_UID",
 }
 
-# §10.3.1.4: SETUP may carry one or more AUTHORIZATION TOKENs.
-REPEATABLE_OPTIONS = frozenset({SetupParamType.AUTH_TOKEN})
+# §10.3.1.4: SETUP may carry one or more AUTHORIZATION TOKENs. SESSION_UID's
+# type is not registered, so a peer may use it for something else.
+REPEATABLE_OPTIONS = frozenset({SetupParamType.AUTH_TOKEN,
+                                SetupParamType.SESSION_UID})
 
 SETUP_LENGTH_MAX = 0xFFFF       # Length (16)
 OPTION_VALUE_MAX = 0xFFFF       # §1.4.3: a Value is at most 2^16-1 bytes
@@ -39,8 +41,8 @@ class Setup(_D18Setup):
     16-bit Length, then delta-coded Setup Options up to the Length.
 
     `options` holds the known options. Unknown ones are skipped, as the
-    spec requires; their types land in `ignored`. A repeated
-    AUTHORIZATION TOKEN keeps its first instance; another repeated known
+    spec requires; their types land in `ignored`. A repeated option of
+    REPEATABLE_OPTIONS keeps its first instance; another repeated known
     option is a PROTOCOL_VIOLATION.
     """
     ignored: List[int] = field(default_factory=list)
