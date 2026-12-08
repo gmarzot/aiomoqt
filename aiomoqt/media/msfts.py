@@ -1213,10 +1213,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.object_log: Optional[ObjectLog] = None
         # The last group a skip was logged in.
         self._skip_group: Optional[int] = None
-        # Set at End of Track or PUBLISH_DONE; on_end() is then called.
+        # Set once the track's last objects are in, after its PUBLISH_DONE;
+        # on_end() is then called.
         self.ended = False
         self.on_end: Optional[Callable[[], None]] = None
-        self.on_done = self._done
+        self._end_timer: Optional[asyncio.TimerHandle] = None
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
         self.fill = fill
         self.fill_limit_s: Optional[float] = None
@@ -1536,8 +1537,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             gid = getattr(msg, 'group_id', None)
             gid = gid if gid is not None else group_id
             self._release(self.order.end_group(gid, _loop_time()))
-        if status == ObjectStatus.END_OF_TRACK:
-            self._done(None)
+        if (status == ObjectStatus.END_OF_TRACK and not self.ended
+                and self._end_timer is None):
+            # It can pass earlier objects: PUBLISH_DONE ends the track.
+            self._end_timer = asyncio.get_running_loop().call_later(
+                self.session.PUBLISH_DONE_GRACE_S, self._done, None)
 
     def _seen(self, group: int, obj: int) -> None:
         """Track the highest Object per group; a jump over whole groups
@@ -1662,10 +1666,17 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         for g in groups:
             self._release(self.order.end_group(g, now))
 
+    def _received(self) -> None:
+        super()._received()
+        self._done(None)
+
     def _done(self, msg) -> None:
         if self.ended:
             return
         self.ended = True
+        if self._end_timer is not None:
+            self._end_timer.cancel()
+            self._end_timer = None
         self.flush()
         if self.on_end is not None:
             self.on_end()

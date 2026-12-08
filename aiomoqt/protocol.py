@@ -722,7 +722,7 @@ class _MOQTSessionMixin:
         self.on_fetch_gap: Optional[Callable] = None
         # d20+ fill fetch streams we asked for: SUBSCRIBE or REQUEST_UPDATE
         # request id -> (FILL_PARAMETERS, subscription Location Filter,
-        # group order).
+        # group order, the subscription's request id).
         self._fill_requests: Dict[int, tuple] = {}
         # FETCH request id -> callback for its objects, ahead of
         # on_fetch_object (same signature).
@@ -1437,7 +1437,8 @@ class _MOQTSessionMixin:
             return
         if isinstance(msg, FetchOk):
             self._check_fetch_ok_end(msg)
-        if not self._profile.fetch_location_filter:
+        if (not self._profile.fetch_location_filter
+                or isinstance(msg, SubscribeDone)):
             return
         fill = self._fill_requests.get(getattr(msg, 'request_id', None))
         if fill is not None and fill_range(
@@ -1954,6 +1955,7 @@ class _MOQTSessionMixin:
         key = state.key if state is not None else None
         if key and len(key) == 2 and key[0] == 'subgroup':
             alias, group_id, subgroup_id = key[1]
+            self._count_ended(self._track_aliases.get(alias))
             # §11.4.2: FIN on an END_OF_GROUP-bit stream fixes the
             # group's final object.
             if (error_code == QuicErrorCode.NO_ERROR
@@ -1978,8 +1980,10 @@ class _MOQTSessionMixin:
             request_id = key[1]
             clean = error_code == QuicErrorCode.NO_ERROR
             self._end_fetch_request(request_id)
-            if self._profile.fetch_location_filter:
-                self._fill_requests.pop(request_id, None)
+            fill = (self._fill_requests.pop(request_id, None)
+                    if self._profile.fetch_location_filter else None)
+            if fill is not None:
+                self._count_ended(fill[3])
             self._fetch_object_handlers.pop(request_id, None)
             fut = self._fetch_done_futures.pop(request_id, None)
             if fut and not fut.done():
@@ -1988,6 +1992,8 @@ class _MOQTSessionMixin:
             while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
                 self._fetch_done_results.popitem(last=False)
         self._unbind_key(key)
+        if self._receiving:
+            self._check_received()
 
     FETCH_RESULTS_KEPT = 256
 
@@ -2617,6 +2623,7 @@ class _MOQTSessionMixin:
             old = self._data_streams.get(existing)
             if old is not None:
                 old.key = None
+                self._count_ended(self._track_aliases.get(key[0]))
         self._subgroup_stream_by_key[key] = stream_id
         state = self._data_streams.get(stream_id)
         if state is not None:
@@ -3562,6 +3569,9 @@ class _MOQTSessionMixin:
                 setattr(self, slot, None)
         self._requests.clear()
         self._early_stream_ends.clear()
+        for alias in list(self._receiving or ()):
+            self._received(alias)
+        self._ended_streams = None
         # Callbacks are mostly bound methods of tracks that hold this
         # session: dropped here, a closed session is freed without a GC pass.
         for name in ("_request_cancel_handlers", "_timing_watch",
@@ -5663,7 +5673,8 @@ class _MOQTSessionMixin:
         )
         message.libquicr_compat = self._session.libquicr_compat
         self._subscriptions[request_id] = [message]
-        self._register_fill(request_id, parameters, self._sent_filter(message),
+        self._register_fill(request_id, request_id, parameters,
+                            self._sent_filter(message),
                             group_order, forward)
         if on_object is not None:
             self._pending_object_handlers[request_id] = on_object
@@ -5737,7 +5748,8 @@ class _MOQTSessionMixin:
                     if isinstance(m, Subscribe)), None)
         if sub is not None:
             lf = params.get(ParamType.LOCATION_FILTER, self._sent_filter(sub))
-            self._register_fill(request_id, params, lf, sub.group_order,
+            self._register_fill(request_id, existing_request_id, params, lf,
+                                sub.group_order,
                                 params.get(ParamType.FORWARD))
         if self._profile.control_uni_pair:
             sid = self._bidi_streams.get(existing_request_id)
@@ -5858,7 +5870,8 @@ class _MOQTSessionMixin:
         return LocationFilter.from_subscription_filter(
             msg.filter_type, msg.start_group, msg.start_object, msg.end_group)
 
-    def _register_fill(self, request_id: int, params: Dict[int, Any],
+    def _register_fill(self, request_id: int, subscription: int,
+                       params: Dict[int, Any],
                        subscription_filter: Optional[LocationFilter],
                        group_order: Optional[int],
                        forward: Optional[int]) -> None:
@@ -5872,7 +5885,7 @@ class _MOQTSessionMixin:
         order = (fill.get(ParamType.GROUP_ORDER) or group_order
                  or GroupOrder.ASCENDING)
         self._fill_requests[request_id] = (fill, subscription_filter,
-                                           int(order))
+                                           int(order), subscription)
         self._fetch_done_futures[request_id] = self._loop.create_future()
 
     def subscribe_ok(
@@ -7133,6 +7146,10 @@ class _MOQTSessionMixin:
     def _bind_track_alias(self, alias: int, request_id: int) -> None:
         """Key received track `alias` to the subscription SUBSCRIBE_OK or
         PUBLISH_OK established; the grace release looks it up here."""
+        if alias not in self._track_aliases:
+            early = len(self._early_stream_ends.get(alias, ()))
+            if early:
+                self._count_ended(request_id, early)
         self._track_aliases[alias] = request_id
         self._resolve_unbound_alias(alias)
 
@@ -7147,12 +7164,76 @@ class _MOQTSessionMixin:
                                   alias, request_id)
         return alias
 
+    # How long late streams are waited for when PUBLISH_DONE's Stream Count
+    # is its maximum, for a publisher that cannot tell.
+    UNKNOWN_STREAM_COUNT_S = 1.0
+    UNKNOWN_STREAM_COUNT = (1 << 62) - 1  # 2^64 - 1 in later drafts
+
+    # Our subscriptions' data streams that have ended, by request id, as
+    # PUBLISH_DONE counts them; from d20 fills too.
+    _ended_streams: Optional[Dict[int, int]] = None
+    # Track alias -> (request id, streams to end, callback) after a
+    # PUBLISH_DONE; see _when_received.
+    _receiving: Optional[Dict[int, Tuple[int, int, Callable]]] = None
+
+    def _count_ended(self, request_id: Optional[int], n: int = 1) -> None:
+        if request_id is None:
+            return
+        if self._ended_streams is None:
+            self._ended_streams = {}
+        self._ended_streams[request_id] = (
+            self._ended_streams.get(request_id, 0) + n)
+
+    def _when_received(self, done: SubscribeDone, callback: Callable) -> None:
+        """Call callback() once the data of the subscription that `done`
+        ended is in (§10.11): its Stream Count of streams has ended and none
+        is open, PUBLISH_DONE_GRACE_S has passed, or the session closed."""
+        rid, need = done.request_id, int(done.stream_count or 0)
+        alias = next((ta for ta, r in self._track_aliases.items()
+                      if r == rid), None)
+        if alias is None or self._moqt_session_closed.done():
+            callback()
+            return
+        if self._receiving is None:
+            self._receiving = {}
+        self._receiving[alias] = (rid, need, callback)
+        if need >= self.UNKNOWN_STREAM_COUNT:
+            self._loop.call_later(self.UNKNOWN_STREAM_COUNT_S,
+                                  self._stop_counting, alias, rid)
+        self._check_received()
+
+    def _stop_counting(self, alias: int, request_id: int) -> None:
+        held = self._receiving.get(alias)
+        if held is not None and held[0] == request_id:
+            self._receiving[alias] = (request_id, 0, held[2])
+            self._check_received()
+
+    def _check_received(self) -> None:
+        ended = self._ended_streams or {}
+        for alias, (rid, need, _cb) in list(self._receiving.items()):
+            if (ended.get(rid, 0) >= need
+                    and not any(k[0] == alias
+                                for k in self._subgroup_stream_by_key)):
+                self._received(alias)
+
+    def _received(self, alias: int) -> None:
+        held = self._receiving.pop(alias, None)
+        if held is not None:
+            try:
+                held[2]()
+            except Exception:
+                logger.debug("track-received handler raised", exc_info=True)
+
     def _release_finished_track(self, track_alias: int,
                                 request_id: int) -> None:
         """Release a finished subscription's receive state: STOP_SENDING
         any subgroup stream still open so the publisher's write side can
         release cleanly. Skipped once the alias belongs to a newer
         subscription."""
+        if self._ended_streams:
+            self._ended_streams.pop(request_id, None)
+        if (self._receiving or {}).get(track_alias, (None,))[0] == request_id:
+            self._received(track_alias)
         if self._track_aliases.get(track_alias) != request_id:
             return
         for key, sid in list(self._subgroup_stream_by_key.items()):
