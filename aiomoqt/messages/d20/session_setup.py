@@ -11,7 +11,7 @@ from ...utils.logger import get_logger
 logger = get_logger(__name__)
 
 # Setup Options registry, d20 §15.4 (d22 §16.4 lists the same rows), and
-# the provisional CORRELATION_ID.
+# the provisional SESSION_UID.
 # The Value form follows the Type's parity (§1.4.3): odd = Length + bytes,
 # even = one varint.
 SETUP_OPTIONS: Dict[int, str] = {
@@ -22,7 +22,7 @@ SETUP_OPTIONS: Dict[int, str] = {
     SetupParamType.MAX_FILTER_RANGES: "MAX_FILTER_RANGES",
     SetupParamType.IMPLEMENTATION: "MOQT_IMPLEMENTATION",
     SetupParamType.MAX_REQUEST_UPDATES: "MAX_REQUEST_UPDATES",
-    SetupParamType.CORRELATION_ID: "CORRELATION_ID",
+    SetupParamType.SESSION_UID: "SESSION_UID",
 }
 
 # §10.3.1.4: SETUP may carry one or more AUTHORIZATION TOKENs.

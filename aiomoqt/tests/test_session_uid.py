@@ -1,6 +1,5 @@
-"""The session correlation ID: sent by clients in SETUP, taken by servers
-from SETUP or the connect URL, written to aiomoqt-relay's sessions.json and
-to no log or other file."""
+"""SESSION_UID: made by aiomoqt-relay for each session, sent in its SETUP,
+written to its sessions.json and to no log or other file."""
 import asyncio
 import contextlib
 import json
@@ -9,25 +8,24 @@ import os
 import secrets
 import stat
 import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
-from aiopquic.asyncio import webtransport
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
-from aiomoqt.messages import ClientSetup
+from aiomoqt.messages import ClientSetup, ServerSetup
 from aiomoqt.messages.d18 import Setup
 from aiomoqt.messages.d20 import Setup as D20Setup
-from aiomoqt.protocol import _MOQTSessionMixin, _head_hex
+from aiomoqt.protocol import _head_hex
 from aiomoqt.server import MOQTServer
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_status
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import SetupParamType
+from aiomoqt.types import MOQTRequestError, SetupParamType
 from aiomoqt.utils.buffer import Buffer
 from aiomoqt.utils.logger import TRACE, _loggers, get_log_level, set_log_level
-from aiomoqt.utils.url import CORRELATION_ID_PARAM, query_correlation_id
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
@@ -36,20 +34,16 @@ _DRAFTS = [16, 18, 20, 22]
 _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
 _ALL_DRAFTS = pytest.mark.parametrize("draft", _DRAFTS)
-_OPTION = SetupParamType.CORRELATION_ID
+_OPTION = SetupParamType.SESSION_UID
 
 
-def _query(value):
-    return f"/?{CORRELATION_ID_PARAM}={value}"
-
-
-def _shown(text, cid):
-    """Whether text (str) shows cid, or a part of it, in any form."""
+def _shown(text, uid):
+    """Whether text (str) shows uid, or a part of it, in any form."""
     low = text.lower()
-    return (cid.hex()[:10] in low or cid.hex()[-10:] in low
-            # A URL's digits in a hex dump.
-            or cid.hex()[:8].encode().hex() in low
-            or repr(cid)[2:-1] in text or str(list(cid))[1:-1] in text)
+    return (uid.hex()[:10] in low or uid.hex()[-10:] in low
+            or str(uuid.UUID(bytes=uid)) in low
+            or uid.hex()[:8].encode().hex() in low
+            or repr(uid)[2:-1] in text or str(list(uid))[1:-1] in text)
 
 
 @contextlib.contextmanager
@@ -73,63 +67,28 @@ def _captured():
         set_log_level(logging.INFO if saved is None else saved)
 
 
-@pytest.fixture
-def request_paths(monkeypatch):
-    """WebTransport server sessions get `request_path`, whichever aiopquic
-    is installed, from the event it makes them from."""
-    spawn_session = webtransport._Dispatcher._spawn_server_session
-
-    def with_path(self, ev):
-        path = bytes(ev[2]).decode()
-        spawn_session(self, ev)
-        self._sessions[ev[6]].request_path = path
-    monkeypatch.setattr(webtransport._Dispatcher, "_spawn_server_session",
-                        with_path)
-
-
-# -- parsing ------------------------------------------------------------
-
-@pytest.mark.parametrize("path, value", [
-    (_query("00" * 8), bytes(8)),
-    (_query("aB" * 32).encode(), b"\xab" * 32),
-    ("/live?token=x&" + _query("01" * 16)[2:] + "&z", b"\x01" * 16),
-    (_query("00" * 7), None),
-    (_query("00" * 33), None),
-    (_query("0" * 17), None),
-    (_query("zz" * 8), None),
-    (_query("00 " * 8), None),
-    (_query("00" * 8 + "\n"), None),
-    (_query(""), None),
-    ("/?" + CORRELATION_ID_PARAM, None),
-    ("/?x" + CORRELATION_ID_PARAM + "=" + "00" * 8, None),
-    ("/" + CORRELATION_ID_PARAM + "=" + "00" * 8, None),
-    (b"/?\xff=1", None), ("/", None), ("", None), (None, None),
-])
-def test_query_correlation_id(path, value):
-    assert query_correlation_id(path) == value
-
-
 # -- logs ---------------------------------------------------------------
 
 @pytest.mark.parametrize("draft, make", [
     (16, lambda o: ClientSetup(parameters=o)),
+    (16, lambda o: ServerSetup(parameters=o)),
     (18, lambda o: Setup(options=o)), (22, lambda o: D20Setup(options=o))])
 def test_setup_in_logs_leaves_the_value_out(draft, make):
-    cid = secrets.token_bytes(16)
-    msg = make({_OPTION: cid})
+    uid = secrets.token_bytes(16)
+    msg = make({_OPTION: uid})
     for line in (str(msg), repr(msg), msg.describe()):
-        assert not _shown(line, cid) and "16 bytes" in line
+        assert not _shown(line, uid) and "16 bytes" in line
     prof = profile_for(draft)
     wire = bytes(msg.serialize(prof=prof).data)
     # A session at another draft than the peer's hides it too.
     for other in _DRAFTS:
-        assert not _shown(_head_hex(Buffer(data=wire), profile_for(other)), cid)
+        assert not _shown(_head_hex(Buffer(data=wire), profile_for(other)), uid)
     if draft >= 18:
-        assert not _shown(_head_hex(Buffer(data=wire)), cid)
+        assert not _shown(_head_hex(Buffer(data=wire)), uid)
     # Behind another message in the same chunk.
     other = b"\x10\x00\x01\x00"
     line = _head_hex(Buffer(data=other + wire), prof)
-    assert line.startswith(other.hex()) and not _shown(line, cid)
+    assert line.startswith(other.hex()) and not _shown(line, uid)
 
 
 @_ALL_DRAFTS
@@ -146,26 +105,44 @@ def test_other_messages_are_logged_whole(draft):
 
 # -- sessions -----------------------------------------------------------
 
+class _Server(MOQTServer):
+    """Gives its sessions the values of `uids` in turn, then none."""
+    uids = ()
+
+    def _adopt(self, session):
+        if self.uids:
+            session.session_uid, *self.uids = self.uids
+        return super()._adopt(session)
+
+
+def _relay_server(port, use_quic, draft):
+    return relay._build_server("localhost", port, CERT, KEY,
+                               use_quic=use_quic, draft=draft)
+
+
+def _plain_server(port, use_quic, draft):
+    return _Server(host="localhost", port=port, certificate=CERT,
+                   private_key=KEY, path="/", use_quic=use_quic,
+                   supported_drafts=draft)
+
+
 @contextlib.asynccontextmanager
-async def _serve(use_quic, draft, path="/"):
-    """A server; yields (its sessions as they complete setup, a coroutine
-    that connects a client)."""
+async def _serve(make, use_quic, draft, uids=()):
+    """Serve make()'s server; yields a coroutine that connects a client and
+    returns both ends of the session."""
     port = free_udp_port()
-    server = MOQTServer(host="localhost", port=port, certificate=CERT,
-                        private_key=KEY, path=path, use_quic=use_quic,
-                        supported_drafts=draft)
+    server = make(port, use_quic, draft)
+    server.uids = uids
     arrived = asyncio.Queue()
     server.register_session_handler(arrived.put_nowait)
     handle = await server.serve()
     try:
         async with contextlib.AsyncExitStack() as stack:
-            async def connect(path="/", cid=..., **kw):
+            async def connect(path="/", **kw):
                 client = MOQTClient("localhost", port, path=path,
                                     use_quic=use_quic, verify_tls=False,
                                     supported_drafts=draft)
                 s = await stack.enter_async_context(client.connect())
-                if cid is not ...:
-                    s.correlation_id = cid
                 await s.client_session_init(timeout=5, **kw)
                 return s, await asyncio.wait_for(arrived.get(), 5)
             yield connect
@@ -173,94 +150,66 @@ async def _serve(use_quic, draft, path="/"):
         handle.close()
 
 
-@requires_certs
-@_TRANSPORTS
-@_ALL_DRAFTS
-async def test_each_session_has_its_own_value(use_quic, draft):
-    async with _serve(use_quic, draft) as connect:
-        a, at_a = await connect()
-        b, at_b = await connect()
-        own = secrets.token_bytes(8)
-        c, at_c = await connect(cid=own)
-        d, at_d = await connect(cid=None)
-        e, at_e = await connect(parameters={_OPTION: own[::-1]})
-        assert len(a.correlation_id) == len(b.correlation_id) == 16
-        assert a.correlation_id != b.correlation_id
-        assert at_a.correlation_id == a.correlation_id
-        assert at_b.correlation_id == b.correlation_id
-        assert at_c.correlation_id == c.correlation_id == own
-        assert at_d.correlation_id is d.correlation_id is None
-        assert at_e.correlation_id == e.correlation_id == own[::-1]
-
-
-@requires_certs
-@_TRANSPORTS
-@pytest.mark.parametrize("value", [b"", b"1234567", bytes(33), "0" * 16])
-async def test_a_client_refuses_to_send_an_invalid_value(use_quic, value):
-    async with _serve(use_quic, 22) as connect:
-        with pytest.raises(ValueError, match="8 to 32 bytes"):
-            await connect(cid=value)
-
-
-_send = _MOQTSessionMixin.send_control_message
-
-
-def _send_instead(monkeypatch, value):
-    """Clients put `value` in the option, as another implementation might."""
-
-    def changed(self, msg):
-        options = getattr(msg, "options", None) or getattr(
-            msg, "parameters", None)
-        if options and _OPTION in options:
-            options[_OPTION] = value
-        _send(self, msg)
-    monkeypatch.setattr(_MOQTSessionMixin, "send_control_message", changed)
+async def _goes_on(session):
+    """The session still answers a request."""
+    with pytest.raises(MOQTRequestError):
+        await session.subscribe("no/such", "track", wait_response=True)
+    assert session._close_err is None
 
 
 @requires_certs
 @_TRANSPORTS
 @_ALL_DRAFTS
-async def test_option_and_url(use_quic, draft, request_paths, monkeypatch):
-    one, two = secrets.token_bytes(16), secrets.token_bytes(32)
+async def test_relay_and_client_agree_on_a_value_per_session(use_quic, draft):
     with _captured() as lines:
-        async with _serve(use_quic, draft) as connect:
-            _, only_url = await connect(_query(one.hex().upper()), cid=None)
-            _, same = await connect(_query(one.hex()), cid=one)
-            assert not [m for lv, m in lines if lv >= logging.WARNING]
-            _, differ = await connect(_query(one.hex()), cid=two)
-            warned = [m for lv, m in lines if lv >= logging.WARNING]
-            _, bad_url = await connect(_query("xyz"), cid=two)
-            _, neither = await connect(_query(one.hex()[:-1]), cid=None)
-            got = []
-            for size in (0, 7, 33):
-                _send_instead(monkeypatch, b"\x01" * size)
-                got.append((await connect())[1].correlation_id)
-            assert got == [None] * 3
-            assert (await connect(_query(one.hex())))[1].correlation_id == one
-            assert only_url.correlation_id == same.correlation_id == one
-            assert differ.correlation_id == bad_url.correlation_id == two
-            assert neither.correlation_id is None
-    assert len(warned) == 1 and "differ" in warned[0]
-    assert [m for lv, m in lines if lv >= logging.WARNING] == warned
+        async with _serve(_relay_server, use_quic, draft) as connect:
+            a, at_a = await connect()
+            b, at_b = await connect()
+            # A client's own value changes nothing.
+            theirs = secrets.token_bytes(16)
+            c, at_c = await connect(parameters={_OPTION: theirs})
+            uids = [s.session_uid for s in (a, b, c)]
+            assert uids == [s.session_uid for s in (at_a, at_b, at_c)]
+            for uid in uids:
+                assert type(uid) is bytes and uuid.UUID(bytes=uid).version == 4
+            assert len({*uids, theirs}) == 4
     text = "\n".join(m for _, m in lines)
     assert "Setup(" in text and "handle control message" in text
-    assert not _shown(text, one) and not _shown(text, two)
+    assert not any(_shown(text, uid) for uid in (*uids, theirs))
 
 
 @requires_certs
 @_TRANSPORTS
-async def test_a_query_leaves_path_matching_alone(use_quic):
-    cid = secrets.token_hex(16)
-    query = _query(cid)[1:]
-    async with _serve(use_quic, 22, path="/live") as connect:
-        await connect("/live")
-        await connect("/live" + query)
-        if not use_quic:
-            for path in ("/other", "/other" + query, "/livex" + query):
-                with pytest.raises(Exception) as e:
-                    await connect(path)
-                assert not isinstance(e.value, AssertionError)
-                assert cid not in str(e.value)
+@_ALL_DRAFTS
+async def test_other_servers_send_what_is_set(use_quic, draft):
+    """One value, values of a wrong length, then none."""
+    uid = secrets.token_bytes(16)
+    wrong = [b"", uid[:15], uid + b"x"]
+    async with _serve(_plain_server, use_quic, draft,
+                      [uid, *wrong]) as connect:
+        a, at_a = await connect()
+        assert a.session_uid == at_a.session_uid == uid
+        for value in wrong:
+            s, at_s = await connect()
+            assert at_s.session_uid == value and s.session_uid is None
+            await _goes_on(s)
+        s, at_s = await connect(parameters={_OPTION: uid})
+        assert s.session_uid is at_s.session_uid is None
+        s, at_s = await connect(parameters={_OPTION: b"short"})
+        assert s.session_uid is at_s.session_uid is None
+        await _goes_on(s)
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_logs_leave_out_the_paths_query(use_quic):
+    secret = secrets.token_hex(16)
+    with _captured() as lines:
+        async with _serve(_plain_server, use_quic, 22) as connect:
+            await connect(f"/?token={secret}")
+    text = "\n".join(m for _, m in lines)
+    assert "path=/?..." in text
+    assert secret not in text and secret[:8].encode().hex() not in text
 
 
 # -- sessions.json ------------------------------------------------------
@@ -272,9 +221,9 @@ def _lane(**kw):
         "stalls": 0, "stalled_s": lambda now: stalled, **kw})
 
 
-def _fake_session(cid=None, closed=False, wt=False):
+def _fake_session(uid=None, closed=False, wt=False):
     return SimpleNamespace(
-        _is_wt=wt, negotiated_draft=22, correlation_id=cid,
+        _is_wt=wt, negotiated_draft=22, session_uid=uid,
         _moqt_session_closed=SimpleNamespace(done=lambda: closed))
 
 
@@ -299,9 +248,10 @@ def _track(*subs):
 
 async def test_session_rows(tables, monkeypatch):
     monkeypatch.setattr(relay, "SESSIONS_SLICE", 2)
-    cid = b"\xab" * 16
-    a = tables(1, _fake_session(cid))
-    b = tables(2, _fake_session(cid, wt=True))
+    uid, other = b"\xab" * 16, b"\xcd" * 16
+    a = tables(1, _fake_session(uid))
+    b = tables(2, _fake_session(other, wt=True))
+    tables(5, _fake_session())
     tables(3, _fake_session(closed=True))
     tables(4, _fake_session(), (relay.WATCHDOG_NS, b"x"))
     stranger = _fake_session()
@@ -319,11 +269,15 @@ async def test_session_rows(tables, monkeypatch):
         {"id": 1, "transport": "quic", "draft": 22, "since": 101.0,
          "watches": ["live/a", "other"], "lane_bytes": 17, "lane_objects": 4,
          "shed_objects": 3, "lane_expired": 4, "lane_stalls": 3,
-         "lane_stalled_s": 12, "correlation_id": cid.hex()},
+         "lane_stalled_s": 12, "session_uid": "ab" * 16},
         {"id": 2, "transport": "wt", "draft": 22, "since": 102.0,
          "watches": ["live/a"], "lane_bytes": 0, "lane_objects": 0,
          "shed_objects": 0, "lane_expired": 0, "lane_stalls": 0,
-         "lane_stalled_s": 0, "correlation_id": cid.hex()}]
+         "lane_stalled_s": 0, "session_uid": "cd" * 16},
+        {"id": 5, "transport": "quic", "draft": 22, "since": 105.0,
+         "watches": [], "lane_bytes": 0, "lane_objects": 0,
+         "shed_objects": 0, "lane_expired": 0, "lane_stalls": 0,
+         "lane_stalled_s": 0}]
 
 
 async def test_collecting_lets_the_loop_run(tables):
@@ -399,12 +353,10 @@ def _spawn_relay(tmp_path, name, *args):
 
 
 @contextlib.asynccontextmanager
-async def _client(port, use_quic, draft, path="/", cid=...):
-    client = MOQTClient("127.0.0.1", port, path=path, use_quic=use_quic,
+async def _client(port, use_quic, draft):
+    client = MOQTClient("127.0.0.1", port, path="/", use_quic=use_quic,
                         verify_tls=False, supported_drafts=draft)
     async with client.connect() as s:
-        if cid is not ...:
-            s.correlation_id = cid
         await s.client_session_init(timeout=10)
         yield s
 
@@ -438,9 +390,9 @@ async def _publish(session, ns):
 @requires_certs
 async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
     """A publisher and a subscriber at each draft and transport, all at
-    once, and one per transport with the value in its URL."""
+    once."""
     port, root, proc = _spawn_relay(tmp_path, "relay")
-    want, hidden = {}, []
+    want = {}
     try:
         wait_for(root / "out", "Listening on", proc)
         with _captured() as lines:
@@ -448,27 +400,18 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
                 for use_quic in (True, False):
                     kind = "quic" if use_quic else "wt"
                     for draft in _DRAFTS:
-                        ns = f"corr/{kind}{draft}"
+                        ns = f"uid/{kind}{draft}"
                         pub = await stack.enter_async_context(
                             _client(port, use_quic, draft))
                         await _publish(pub, ns)
                         sub = await stack.enter_async_context(
                             _client(port, use_quic, draft))
                         await SubscribedTrack(sub, ns, "t").subscribe(timeout=5)
-                        want[pub.correlation_id.hex()] = (kind, draft, [])
-                        want[sub.correlation_id.hex()] = (kind, draft, [ns])
-                    in_url = secrets.token_bytes(16)
-                    hidden.append(in_url)
-                    s = await stack.enter_async_context(_client(
-                        port, use_quic, 22, _query(in_url.hex()), cid=None))
-                    await s.publish_namespace(namespace=f"url/{kind}",
-                                              wait_response=True)
-                    if use_quic:
-                        want[in_url.hex()] = (kind, 22, [])
-                rows = await _listed(root, 18)
-                got = {r["correlation_id"]: (r["transport"], r["draft"],
-                                             r["watches"])
-                       for r in rows if "correlation_id" in r}
+                        want[pub.session_uid.hex()] = (kind, draft, [])
+                        want[sub.session_uid.hex()] = (kind, draft, [ns])
+                rows = await _listed(root, 16)
+                got = {r["session_uid"]: (r["transport"], r["draft"],
+                                          r["watches"]) for r in rows}
                 snap = json.loads((root / "status/status.json").read_text())
                 ids = {s["id"]: (s["transport"], s["draft"], s["since"])
                        for s in snap["sessions"]}
@@ -477,9 +420,7 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
     finally:
         stop(proc)
     assert head["started"] == snap["relay"]["started"]
-    # The URL's value over WebTransport depends on aiopquic.
-    got.pop(hidden[1].hex(), None)
-    assert got == want
+    assert len(want) == 16 and got == want
     assert {r["id"]: (r["transport"], r["draft"], r["since"])
             for r in rows} == ids
     texts = _files(root)
@@ -487,9 +428,9 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
         p.name for p in texts}
     assert "handle control message" in texts[root / "out"]
     texts["client"] = "\n".join(m for _, m in lines)
-    for cid in hidden + [bytes.fromhex(v) for v in want]:
+    for uid in map(bytes.fromhex, want):
         for where, text in texts.items():
-            assert not _shown(text, cid), where
+            assert not _shown(text, uid), where
 
 
 @requires_certs
@@ -507,13 +448,16 @@ async def test_an_upstream_session_has_its_own_value(tmp_path):
             await SubscribedTrack(viewer, "up/live", "t").subscribe(timeout=10)
             rows = await _listed(origin_root, 2)
             upstream = next(r for r in rows if r["watches"] == ["up/live"])
-            cid = viewer.correlation_id
-            assert len(upstream["correlation_id"]) == 32
-            assert upstream["correlation_id"] not in (
-                cid.hex(), pub.correlation_id.hex())
-            assert cid.hex() not in json.dumps(rows)
+            uid = viewer.session_uid
+            assert len(upstream["session_uid"]) == 32
+            assert upstream["session_uid"] not in (
+                uid.hex(), pub.session_uid.hex())
+            assert uid.hex() not in json.dumps(rows)
     finally:
         if edge is not None:
             stop(edge)
         stop(origin)
-    assert not any(_shown(t, cid) for t in _files(origin_root).values())
+    for root in (origin_root, edge_root):
+        for where, text in _files(root).items():
+            for value in (uid, bytes.fromhex(upstream["session_uid"])):
+                assert not _shown(text, value), where

@@ -69,7 +69,7 @@ def _loggable_option(key: int, value):
     """A Setup Option's value for logs."""
     if key == SetupParamType.PATH:
         return without_query(value)
-    if key == SetupParamType.CORRELATION_ID:
+    if key == SetupParamType.SESSION_UID:
         return f"<{len(value)} bytes>"
     return value
 

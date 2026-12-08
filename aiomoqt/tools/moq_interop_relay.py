@@ -165,6 +165,7 @@ import time
 import tomllib
 from typing import Any
 import urllib.parse
+import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -6946,7 +6947,7 @@ def parse_args(argv=None):
                              f"{STATUS_INTERVAL_S:g}s for the dashboard: "
                              "namespaces, tracks, subscribers, bandwidth, "
                              "host metrics. Also DIR/sessions.json (mode "
-                             "0640), each session with its correlation ID: "
+                             "0640), each session with its session_uid: "
                              "a web server must not serve it. Off by "
                              "default.")
     parser.add_argument("--log-dir", type=str, default=None, metavar="DIR",
@@ -7857,10 +7858,18 @@ def _answered(handler):
     return _wrapped
 
 
+class _RelayServer(MOQTServer):
+    """Gives each session a SESSION_UID, before its SETUP goes out."""
+
+    def _adopt(self, session):
+        session.session_uid = uuid.uuid4().bytes
+        return super()._adopt(session)
+
+
 def _build_server(bind, port, cert, key, use_quic, draft, **transport):
     """Construct a MOQTServer with the relay's control-plane handlers.
     `transport` passes MOQTServer transport settings through."""
-    server = MOQTServer(
+    server = _RelayServer(
         host=bind, port=port,
         certificate=cert, private_key=key,
         path="/",
@@ -8242,7 +8251,7 @@ def _lane_delay_ms(lane, in_bps: float) -> float:
 
 async def _session_rows() -> list[dict]:
     """sessions.json's rows: every session of status.json with its
-    correlation ID, the namespaces it subscribes in and its lanes' totals."""
+    session_uid, the namespaces it subscribes in and its lanes' totals."""
     now = time.monotonic()
     rows: dict[int, dict] = {}
     seen = 0
@@ -8258,9 +8267,8 @@ async def _session_rows() -> list[dict]:
             "since": info["since"], "watches": [], "lane_bytes": 0,
             "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
             "lane_stalls": 0, "lane_stalled_s": 0}
-        cid = getattr(s, "correlation_id", None)
-        if cid:
-            row["correlation_id"] = cid.hex()
+        if s.session_uid:
+            row["session_uid"] = s.session_uid.hex()
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue
