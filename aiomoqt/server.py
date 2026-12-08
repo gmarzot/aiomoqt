@@ -13,7 +13,8 @@ from aiopquic.quic.configuration import QuicConfiguration
 
 from .cat import CatAuth
 from .protocol import (DEFAULT_TX_MAX_INFLIGHT_BYTES, MOQTPeer,
-                        MOQTSessionQuic, MOQTSessionWTServer, USER_AGENT)
+                        MOQTSessionQuic, MOQTSessionWTServer, USER_AGENT,
+                        env_stream_limits)
 from .messages.data import DEFAULT_MAX_OBJECT_BYTES
 from .types import (SessionCloseCode, moqt_alpn_for_version,
                     normalize_supported_drafts)
@@ -221,6 +222,7 @@ class MOQTServer(MOQTPeer):
                 cfg.stream_ring_cap = self.stream_ring_cap
             if self.max_connections is not None:
                 cfg.max_connections = self.max_connections
+            env_stream_limits(cfg)
             cfg.load_cert_chain(self.certificate, self.private_key)
             def protocol(*a, **kw):
                 return self._adopt(MOQTSessionQuic(*a, **kw, session=self))
@@ -275,6 +277,7 @@ class MOQTServer(MOQTPeer):
             wt_cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             wt_cfg.max_connections = self.max_connections
+        env_stream_limits(wt_cfg)
 
         # WT-Protocol allowlist in supported_drafts order, as for raw-QUIC
         # ALPN: aiopquic selects the first one the client offered and
@@ -330,6 +333,7 @@ class MOQTServer(MOQTPeer):
             cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             cfg.max_connections = self.max_connections
+        env_stream_limits(cfg)
 
         def wt_factory(transport, state):
             return self._adopt(

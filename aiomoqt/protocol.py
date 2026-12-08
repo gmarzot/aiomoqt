@@ -3,6 +3,7 @@ import copy
 import functools
 import inspect
 import logging
+import os
 import time
 from asyncio import Future
 from collections import OrderedDict, deque
@@ -119,6 +120,14 @@ transport_log = get_category_logger("transport")
 # to opt out. Future API: tx_target_latency_ms with auto-tracked
 # drain rate derives both.
 DEFAULT_TX_MAX_INFLIGHT_BYTES = 1 * 1024 * 1024
+
+
+def env_stream_limits(cfg) -> None:
+    """Testing: AIOMOQT_MAX_STREAMS_UNI sets the unidirectional stream
+    limit `cfg` advertises."""
+    value = os.environ.get("AIOMOQT_MAX_STREAMS_UNI")
+    if value:
+        cfg.max_streams_uni = int(value)
 
 
 class MOQTStreamReject(Exception):

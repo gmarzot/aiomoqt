@@ -554,7 +554,7 @@ async def test_released_streams_are_not_reset(draft, use_quic):
                              for s in tracks[name]._subs]
                       for name in names}
             timed = timers["timed"][0]
-            queued = [sid for sid, _ in timed._due]
+            queued = [sid for _due, _seq, sid in timed._due]
             released = [timed._released(sid) for sid in queued]
             timed.cancel()
     finally:

@@ -874,6 +874,18 @@ class PublishedTrack(Track):
         return {index.get(id(lane.writer), -1): lane.shed
                 for lane in self._out.lanes if lane.shed}
 
+    @property
+    def expired(self) -> int:
+        """Past the delivery timeout (§8), over all peers: objects not
+        sent, plus streams the transport held reset."""
+        if self._out is None:
+            return 0
+        n = 0
+        for lane in self._out.lanes:
+            timer = getattr(lane.writer, '_subgroups', None)
+            n += lane.expired + (timer.expired if timer is not None else 0)
+        return n
+
     # -- produce() tracks ----------------------------------------------
 
     async def produce(self, out) -> None:

@@ -9,6 +9,8 @@ ids.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import os
 import time
 from collections import Counter, deque
 from enum import Enum
@@ -513,24 +515,28 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
 class SubgroupTimer:
     """§8 SUBGROUP_DELIVERY_TIMEOUT for one session's subgroup streams: a
     stream not released by the transport (all data acknowledged) within
-    `timeout` seconds of its FIN is reset with DELIVERY_TIMEOUT. FINed
-    streams queue in order; one timer sweeps those due."""
+    `timeout` seconds of its FIN is reset with DELIVERY_TIMEOUT. A stream
+    given `expires`, the monotonic time its newest object passes the
+    object delivery timeout, is reset then if that comes first. One timer
+    sweeps the streams due."""
 
-    __slots__ = ("session", "timeout", "_released", "_due", "_handle",
-                 "expired")
+    __slots__ = ("session", "timeout", "_released", "_due", "_seq",
+                 "_handle", "expired")
 
     def __init__(self, session, timeout: Optional[float] = None):
         self.session = session
         self.timeout = timeout or None
         self._released = None
-        self._due: deque = deque()
+        self._due: list = []     # heap of (due, seq, stream_id)
+        self._seq = 0
         self._handle = None
         self.expired = 0         # streams reset by the timeout
 
-    def complete(self, stream_id: int) -> None:
+    def complete(self, stream_id: int,
+                 expires: Optional[float] = None) -> None:
         """Stream `stream_id` holds its whole subgroup and is FINed."""
         timeout = self.timeout
-        if timeout is None:
+        if timeout is None and expires is None:
             return
         released = self._released
         if released is None:
@@ -539,9 +545,17 @@ class SubgroupTimer:
         if released is False:
             return
         loop = asyncio.get_running_loop()
-        due = loop.time() + timeout
-        self._due.append((stream_id, due))
-        if self._handle is None:
+        now = loop.time()
+        due = None if timeout is None else now + timeout
+        if expires is not None:
+            at = now + expires - time.monotonic()
+            if due is None or at < due:
+                due = at
+        self._seq += 1
+        heapq.heappush(self._due, (due, self._seq, stream_id))
+        if self._handle is None or due < self._handle.when():
+            if self._handle is not None:
+                self._handle.cancel()
             self._handle = loop.call_at(due, self._sweep)
 
     def _sweep(self) -> None:
@@ -552,8 +566,8 @@ class SubgroupTimer:
         released = self._released
         if not callable(released):
             return
-        while due and due[0][1] <= now:
-            sid = due.popleft()[0]
+        while due and due[0][0] <= now:
+            sid = heapq.heappop(due)[2]
             try:
                 done = released(sid)
             except Exception:
@@ -565,7 +579,7 @@ class SubgroupTimer:
                 self.session.stream_reset(sid,
                                           StreamResetCode.DELIVERY_TIMEOUT)
         if due:
-            self._handle = loop.call_at(due[0][1], self._sweep)
+            self._handle = loop.call_at(due[0][0], self._sweep)
 
     def cancel(self) -> None:
         """Stop sweeping; queued streams are left alone."""
@@ -634,6 +648,10 @@ class SubgroupDelivery:
         self.head_trace: Optional[HeadTrace] = None
         # SUBGROUP_DELIVERY_TIMEOUT (§8), set through subgroup_timeout.
         self._subgroups: Optional[SubgroupTimer] = None
+        # When the lane's object being written, and the newest object on
+        # the open stream, were made (monotonic), or None.
+        self._born: Optional[float] = None
+        self._stream_born: Optional[float] = None
 
     @property
     def subgroup_timeout(self) -> Optional[float]:
@@ -674,14 +692,16 @@ class SubgroupDelivery:
         self.session.stream_write(self._stream_id,
                                   self._end_bytes(self._header),
                                   end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header.group_id,
+                    self._stream_born)
 
     def _end_slice(self) -> None:
         """FIN the open stream, a subgroup that is not its group's last."""
         if self._stream_id is None:
             return
         self.session.stream_write(self._stream_id, b"", end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header.group_id,
+                    self._stream_born)
 
     def _end_bytes(self, hdr: SubgroupHeader) -> bytes:
         """What precedes the FIN that ends hdr's stream: END_OF_GROUP,
@@ -692,12 +712,23 @@ class SubgroupDelivery:
             return b""
         return hdr.end_group(object_id=end_id).data
 
-    def _ended(self, sid: int, group_id: int) -> None:
-        """Stream `sid` of `group_id` is FINed."""
-        if self.lane is not None:
+    def _ended(self, sid: int, group_id: int,
+               born: Optional[float] = None) -> None:
+        """Stream `sid` of `group_id` is FINed; `born` is when its newest
+        object was made. On a sliced track the stream is reset if still
+        undelivered once that object passes the lane's delivery timeout."""
+        lane = self.lane
+        if lane is not None:
             self._tx_streams[sid] = group_id
+        expires = None
+        if born is not None and self.sliced and lane is not None:
+            deadline = lane.deadline
+            if deadline is not None:
+                expires = born + deadline
+                if self._subgroups is None:
+                    self._subgroups = SubgroupTimer(self.session)
         if self._subgroups is not None:
-            self._subgroups.complete(sid)
+            self._subgroups.complete(sid, expires)
         if sid == self._stream_id:
             self._stream_id = None
             self._header = None
@@ -719,7 +750,7 @@ class SubgroupDelivery:
                                   status=ObjectStatus.END_OF_TRACK)
             self.session.stream_write(self._stream_id, buf.data,
                                       end_stream=True)
-            self._ended(self._stream_id, hdr.group_id)
+            self._ended(self._stream_id, hdr.group_id, self._stream_born)
             return
         group_id = 0 if largest is None else largest[0] + 1
         if self.passes is not None and not self.passes(group_id, 0):
@@ -870,8 +901,9 @@ class SubgroupDelivery:
                     if group_start and self.head_trace is not None:
                         self.head_trace.opened(self.session, group_id, sid,
                                                len(first))
+                    self._stream_born = self._born
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, group_id, self._born)
                     else:
                         self._stream_id, self._header = sid, hdr
                     if lane is not None:
@@ -886,8 +918,9 @@ class SubgroupDelivery:
                         sid, data, end_stream=end_of_group)
                     if self._epoch != epoch:
                         return False
+                    self._stream_born = self._born
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, group_id, self._born)
         except MOQTStreamStopped:
             # The session has reset the stream; a group's is not reopened.
             if (self.mapping is StreamMapping.PER_GROUP
@@ -986,6 +1019,7 @@ class SubgroupDelivery:
         is the END_GROUP queued behind it, closing the group in the same
         write."""
         start = item[7]
+        self._born = item[3]
         if start is SUBGROUP_START:
             return self.write(item[0], item[4], item[5], extensions=item[6],
                               encoded=item[8], subgroup_start=True,
@@ -1032,8 +1066,9 @@ class SubgroupDelivery:
             self._stream_id = None
             self._header = None
             return False
+        self._stream_born = item[3]
         if end:
-            self._ended(sid, group_id)
+            self._ended(sid, group_id, item[3])
         self._count_sent(group_id, object_id, payload)
         return True
 
@@ -1169,6 +1204,13 @@ class SendLane:
         self.shed_bytes = 0      # bytes shed, the transport's included
         self.sheds = 0           # shed episodes
         self.expired = 0         # objects past the delivery timeout (§8)
+        # Of those, objects dropped as predicted to arrive past it: with
+        # AIOMOQT_PREDICT_LATE=1, on a sliced writer, age plus half the
+        # smoothed RTT plus the bytes queued ahead at the pacing rate.
+        self.predicted = 0
+        self._predict = os.environ.get("AIOMOQT_PREDICT_LATE") == "1"
+        self._path = (0.0, 0.0)  # (one-way s, pacing bytes/s) as last read
+        self._path_at = 0.0
         # False while the peer's Forward State is 0 (§5.1): nothing is
         # sent, and the lane resumes at a later group.
         self.gate = True
@@ -1608,6 +1650,24 @@ class SendLane:
         finally:
             self.busy = False
 
+    def _predicted_late(self, item, deadline: float) -> bool:
+        """Object `item` would reach the peer past `deadline`."""
+        writer = self.writer
+        if not getattr(writer, "sliced", False):
+            return False
+        now = time.monotonic()
+        if now - self._path_at > 0.02:
+            self._path_at = now
+            q = _path_quality(writer.session)
+            self._path = ((q.get("rtt") or 0) / 2e6,
+                          float(q.get("pacing_rate") or 0))
+        owd, rate = self._path
+        ahead = writer.tx_queued() / rate if rate else 0.0
+        if now - item[3] + owd + ahead <= deadline:
+            return False
+        self.predicted += 1
+        return True
+
     async def _run(self) -> None:
         writer = self.writer
         ends = getattr(writer, "ends_stream", None)
@@ -1650,7 +1710,9 @@ class SendLane:
                     continue
                 deadline = self._deadline
                 if (deadline is not None and item[3] is not None
-                        and time.monotonic() - item[3] > deadline):
+                        and (time.monotonic() - item[3] > deadline
+                             or (self._predict
+                                 and self._predicted_late(item, deadline)))):
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]
@@ -1716,6 +1778,9 @@ class FanoutDelivery:
         # Group of the last object written, and its open subgroup's ID.
         self._group: Optional[int] = None
         self._subgroup = 0
+        # A subgroup_start was written: an expired object then costs its
+        # subgroup only, for peers that join later too.
+        self._sliced = False
         # Some lane has a delivery timeout: objects are stamped when made.
         self._timed = False
         # Given to each delivery added after it is set.
@@ -1735,6 +1800,8 @@ class FanoutDelivery:
         lane.on_sent = self._sent
         lane.on_fatal = self._fail
         lane.on_deadline = self._retime
+        if self._sliced:
+            delivery.sliced = True
         delivery.lane = lane
         delivery.head_trace = self.head_trace
         if joining and self._group is not None:
@@ -1811,6 +1878,10 @@ class FanoutDelivery:
         if subgroup_start:
             self._subgroup = object_id
             start = SUBGROUP_START
+            if not self._sliced:
+                self._sliced = True
+                for ln in self.lanes:
+                    ln.writer.sliced = True
         else:
             if group_start:
                 self._subgroup = 0
