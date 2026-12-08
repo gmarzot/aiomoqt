@@ -1222,8 +1222,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.fill = fill
         self.fill_limit_s: Optional[float] = None
         self.playout = False
-        # The first live PCR (27 MHz) and its arrival, monotonic ns.
-        self.live_pcr: Optional[Tuple[int, int]] = None
+        # The first live PCR (27 MHz), its arrival, monotonic ns, and PID.
+        self.live_pcr: Optional[Tuple[int, int, int]] = None
         # When the SUBSCRIBE was sent, monotonic s.
         self.asked_at: Optional[float] = None
         self.filled = 0
@@ -1711,6 +1711,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         order = self.order
         start = self._starting
         now = _loop_time()
+        frame.at_ns = int(now * 1e9)
         media_at = self._media_time(frame.payload, now)
         if not fetched and not self._live_ready:
             self._first_live(frame.payload, group_id, now)
@@ -1736,10 +1737,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                     and limit is not None):
                 self._fill_timer = asyncio.get_running_loop().call_later(
                     limit, self._give_up_fill)
-        raw = first_pcr(payload, self.packet_size)
-        if raw is not None:
-            self.live_pcr = (raw, int(now * 1e9))
-        if raw is not None or not self.playout:
+        found = _find_pcr(payload, self.packet_size)
+        if found is not None:
+            self.live_pcr = (found[0], int(now * 1e9), found[1])
+        if found is not None or not self.playout:
             self._live_ready = True
             if self._join_group is not None:
                 self._meet_live()
@@ -1867,16 +1868,24 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         return at
 
 
-def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
-    """The first PCR (27 MHz) among an object's packets, or None."""
+def _find_pcr(payload, packet_size: int) -> Optional[Tuple[int, int]]:
+    """The first PCR (27 MHz) among an object's packets and its PID, or
+    None."""
     pre = packet_size - TS_PACKET
     for i in range(pre, len(payload) - TS_PACKET + 1, packet_size):
         if (payload[i + 3] & 0x20 and payload[i + 4] >= 7
                 and payload[i + 5] & 0x10):
             b = payload[i + 6:i + 12]
             return ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
-                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]))
+                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]),
+                    (payload[i + 1] & 0x1F) << 8 | payload[i + 2])
     return None
+
+
+def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
+    """The first PCR (27 MHz) among an object's packets, or None."""
+    found = _find_pcr(payload, packet_size)
+    return None if found is None else found[0]
 
 
 def _srtt_s(session) -> Optional[float]:

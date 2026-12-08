@@ -210,7 +210,10 @@ def parse_args():
              'a fixed buffer of MS: the first live PCR\'s arrival + MS + (PCR '
              '- that PCR) / 27 MHz, across PCR discontinuities. Joining '
              'partway into a group, what is already due of its start goes '
-             'out at once. Default: as objects arrive.')
+             'out at once. For the first 2 to 10 s the clock moves forward '
+             'as live data the join held up catches up, or back (a '
+             're-buffer) if live stays later than MS. '
+             'Default: as objects arrive.')
     ts_group.add_argument(
         '--repair', type=int, default=0, metavar='MS',
         help='FETCH the Objects the subscription will not deliver (the rest '
@@ -242,7 +245,8 @@ def parse_args():
     ts_group.add_argument(
         '--ts-late', choices=('drop', 'emit'), default='drop',
         help='A packet past its release time: drop it (default) or emit it '
-             'at once; counted late either way')
+             'at once, as in the first 2 to 10 s of a join; counted late '
+             'either way')
     ts_group.add_argument(
         '--break-ms', type=int, default=tsplayout.BREAK_MS, metavar='MS',
         help='A gap of MS or more in the released media is an output '
@@ -736,7 +740,8 @@ class _TsLane:
         if p is not None:
             p.push(payload, time.monotonic_ns(), group_id, object_id,
                    self._frindell_us(frame, group_id, object_id),
-                   time.time_ns(), rx_ns=frame.rx_ns, src=frame.src)
+                   time.time_ns(), rx_ns=frame.rx_ns, src=frame.src,
+                   at=frame.at_ns)
             if p.release:
                 self._note_out(object_id, p.queue,
                                len(payload) // self.packet_size)
@@ -859,6 +864,7 @@ class _TsLane:
         if self._log is not None and self.object_log is not None:
             self.object_log.close()
             if p is not None:
+                p.flush_log()
                 p.arrival_log = None
             self._log.close()
 
