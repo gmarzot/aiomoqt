@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import ipaddress
 import itertools
+import math
 import os
 import ssl
 import tempfile
@@ -75,9 +76,12 @@ MAX_CLOSED_SESSIONS = 100
 HEADER_GAP_SAMPLES = 10_000
 # Longest a stop waits for its withdraws to be sent and acked.
 WITHDRAW_GRACE = 0.25
-# Longest a moved SNS keeps its open streams, when no subscriber's
-# delivery timeout is shorter.
-DRAIN_MAX_S = 5.0
+# After a route move the old SNS stays until its streams have been over
+# for SNS_HOLD_S, so that its SNS_WD passes none of their data, and at most
+# DRAIN_MAX_S from the move while one is open.
+SNS_HOLD_S = 2.0
+DRAIN_MAX_S = 10.0
+DRAIN_POLL_S = 0.25
 
 Name = Union[str, bytes, Sequence[Union[str, bytes]]]
 # A learned subscribe: (fullname hash, source node).
@@ -325,10 +329,24 @@ class _Egress:
         self.sns_of: Dict[int, int] = {}
 
 
+class _Cut:
+    """A route move of a track: the subgroups that had begun by then, and
+    the SNS id each session it touched held for them, None for none."""
+    __slots__ = ("seen", "sets")
+
+    def __init__(self, seen: Set[Tuple[int, int]],
+                 sets: Dict[int, Optional[int]]):
+        self.seen = seen
+        self.sets = sets
+
+
 class FabricTrack:
     """A track this node publishes (FabricNode.publish). Objects go to the
     sessions holding an SNS for it; a session gains a subgroup's stream
-    only when that subgroup opens."""
+    only when that subgroup opens.
+
+    A route move changes no SNS in use: subgroups that have begun stay on
+    the sets they began with, later ones open under new sets."""
 
     def __init__(self, node: "FabricNode", origin: OriginTrack,
                  announced: bool = True,
@@ -340,12 +358,24 @@ class FabricTrack:
         # Used while no announce of this node covers the track.
         self.default_encoding = encoding
         self._subgroups: Dict[Tuple[int, int], _Egress] = {}
-        # Session id -> withdrawn SNS still carrying open subgroups; each
-        # SNS_WD waits for its streams to end, at most the drain bound.
+        # Session id -> SNS a route move replaced, kept for the subgroups
+        # begun under them.
         self._draining: Dict[int, List[NodeSet]] = {}
         self._drain_timers: Dict[Tuple[int, int], asyncio.TimerHandle] = {}
-        # (session id, stream id) -> (FabricHop, SNS id) of open hop streams.
-        self._hop_streams: Dict[Tuple[int, int], Tuple[Any, int]] = {}
+        # Route moves with an SNS in _draining, oldest first.
+        self._cuts: List[_Cut] = []
+        # (session id, stream id) -> (FabricHop, SNS id, (group, subgroup)
+        # or None) of open hop streams.
+        self._hop_streams: Dict[Tuple[int, int],
+                                Tuple[Any, int, Any]] = {}
+        # Set by a relay: the (group, subgroup)s whose first object it has;
+        # whether a session's hop still has objects of some queued; and a
+        # call when a session takes over subgroups begun elsewhere.
+        self.begun: Optional[Callable[[], Set[Tuple[int, int]]]] = None
+        self.queued: Optional[Callable[[int, Set[Tuple[int, int]]],
+                                       bool]] = None
+        self.on_take_over: Optional[Callable[[int, Set[Tuple[int, int]]],
+                                             None]] = None
         # Streams the drain bound cut.
         self.drain_cut = 0
         self.objects = 0
@@ -438,87 +468,201 @@ class FabricTrack:
                 proto._quic.reset_stream(stream, 0)
             elif not proto.send_nowait(stream, tail, fin=True):
                 waits.append(proto.send_drained(stream, tail, fin=True))
-        if self._draining:
-            self._release_drained()
         if waits:
             await _gather(waits)
 
     def retiring(self, session_id: int) -> bool:
         """The session lost the track's SNS to a route move and only
-        finishes the streams it has open."""
+        finishes the subgroups begun on it."""
         return (session_id in self._draining
                 and session_id not in self.origin.sns)
+
+    def sns_for(self, session_id: int,
+                key: Optional[Tuple[int, int]]) -> Optional[int]:
+        """The SNS id a (group, subgroup) opens under on a session; None
+        when it is not sent there."""
+        for cut in self._cuts:
+            if key in cut.seen and session_id in cut.sets:
+                return cut.sets[session_id]
+        sns = self.origin.sns.get(session_id)
+        return None if sns is None else sns.sns_id
 
     def _open_on(self, session_id: int) -> Set[int]:
         """SNS ids of the open streams on a session, ours and hops'."""
         ids = {eg.sns_of[session_id] for eg in self._subgroups.values()
                if session_id in eg.streams}
-        ids.update(sns_id for (sid, _), (_, sns_id)
-                   in self._hop_streams.items() if sid == session_id)
+        ids.update(v[1] for (sid, _), v in self._hop_streams.items()
+                   if sid == session_id)
         return ids
 
-    def _hop_opened(self, hop, stream_id: int, sns_id: int) -> None:
-        self._hop_streams[(hop.session_id, stream_id)] = (hop, sns_id)
+    def _hop_opened(self, hop, stream_id: int, sns_id: int, key) -> None:
+        self._hop_streams[(hop.session_id, stream_id)] = (hop, sns_id, key)
 
     def _hop_ended(self, session_id: int, stream_id: int) -> None:
-        if self._hop_streams.pop((session_id, stream_id), None) is not None \
-                and self._draining:
-            self._release_drained()
+        self._hop_streams.pop((session_id, stream_id), None)
 
-    def _drain(self, session_id: int, sns: NodeSet, bound: float) -> bool:
-        """Hold a withdrawn SNS while its streams are open, at most
-        `bound` seconds; False when none is."""
-        if sns.sns_id not in self._open_on(session_id):
-            return False
-        self._draining.setdefault(session_id, []).append(sns)
-        self._drain_timers[(session_id, sns.sns_id)] = \
+    def _cut(self, sets: Dict[int, Optional[NodeSet]]) -> None:
+        """A route move replaced the SNS `sets` (None: the session had
+        none). They go on for the subgroups begun by now."""
+        seen = set(self._subgroups)
+        seen.update(v[2] for v in self._hop_streams.values()
+                    if v[2] is not None)
+        if self.begun is not None:
+            seen |= self.begun()
+        self._cuts.append(_Cut(seen, {
+            sid: None if sns is None else sns.sns_id
+            for sid, sns in sets.items()}))
+        now = asyncio.get_running_loop().time()
+        for sid, sns in sets.items():
+            if sns is not None:
+                self._draining.setdefault(sid, []).append(sns)
+                self._check_later(sid, sns.sns_id, now, now + DRAIN_MAX_S)
+
+    def _check_later(self, session_id: int, sns_id: int, busy_at: float,
+                     limit: float) -> None:
+        self._drain_timers[(session_id, sns_id)] = \
             asyncio.get_running_loop().call_later(
-                bound, self._drain_expired, session_id, sns.sns_id, bound)
-        return True
+                DRAIN_POLL_S, self._check_drain, session_id, sns_id,
+                busy_at, limit)
 
-    def _drain_expired(self, session_id: int, sns_id: int,
-                       bound: float) -> None:
-        """Cut the streams a moved SNS still holds past its bound."""
+    def _check_drain(self, session_id: int, sns_id: int, busy_at: float,
+                     limit: float) -> None:
+        """Withdraw a replaced SNS once unused for SNS_HOLD_S; past `limit`
+        its streams end here."""
         self._drain_timers.pop((session_id, sns_id), None)
-        if not any(sns.sns_id == sns_id
-                   for sns in self._draining.get(session_id, ())):
+        now = asyncio.get_running_loop().time()
+        if sns_id in self._open_on(session_id) or (
+                self.queued is not None and any(
+                    cut.sets.get(session_id) == sns_id
+                    and self.queued(session_id, cut.seen)
+                    for cut in self._cuts)):
+            if now < limit:
+                self._check_later(session_id, sns_id, now, limit)
+            else:
+                self._drain_expired(session_id, sns_id)
+        elif now - busy_at < SNS_HOLD_S:
+            self._check_later(session_id, sns_id, busy_at, limit)
+        else:
+            self._release(session_id, sns_id)
+
+    def _held(self, session_id: int, sns_id: int) -> Optional[NodeSet]:
+        return next((sns for sns in self._draining.get(session_id, ())
+                     if sns.sns_id == sns_id), None)
+
+    def _drain_expired(self, session_id: int, sns_id: int) -> None:
+        """Past the bound. Nodes still served on the session keep the
+        streams; a set of moved nodes only is cut, and their new session
+        goes on with its subgroups."""
+        sns = self._held(session_id, sns_id)
+        if sns is None:
             return
+        current = self.origin.sns.get(session_id)
+        stay = [n for n in sns.nodes
+                if current is not None and n in current.nodes]
+        if stay:
+            self._resize(session_id, sns, stay)
+            self._check_later(session_id, sns_id,
+                              asyncio.get_running_loop().time(), math.inf)
+            return
+        cut = self._end_streams(session_id, sns_id, reset=True)
+        self.drain_cut += cut
+        log.warning(f"fabric: track 0x{self.fullname_hash:016x} session "
+                    f"{session_id}: {cut} stream(s) still open "
+                    f"{DRAIN_MAX_S:g}s after its subscribers moved; reset")
+        self._take_over(session_id, sns)
+        self._release(session_id, sns_id)
+
+    def _end_streams(self, session_id: int, sns_id: int,
+                     reset: bool = False) -> int:
+        """End the streams opened under one SNS of a session: our own with
+        a FIN or a reset, a hop's with a reset."""
         proto = self.node._protocols.get(session_id)
-        cut = 0
+        live = proto is not None and not proto.terminated.is_set()
+        n = 0
         for eg in self._subgroups.values():
             if eg.sns_of.get(session_id) != sns_id:
                 continue
+            del eg.sns_of[session_id]
             stream = eg.streams.pop(session_id, None)
-            eg.sns_of.pop(session_id, None)
-            if stream is not None:
-                cut += 1
-                if proto is not None and not proto.terminated.is_set():
-                    proto._quic.reset_stream(stream, 0)
-        for (sid, stream), (hop, held) in list(self._hop_streams.items()):
+            if stream is None:
+                continue
+            n += 1
+            if live and reset:
+                proto._quic.reset_stream(stream, 0)
+            elif live:
+                self.node._spawn(proto.send_data(stream, b"", fin=True))
+        for (sid, stream), (hop, held, _) in list(self._hop_streams.items()):
             if sid == session_id and held == sns_id:
-                cut += 1
+                n += 1
                 self._hop_streams.pop((sid, stream), None)
-                hop.stream_reset(stream)
-        self.drain_cut += cut
-        log.warning(f"fabric: track 0x{self.fullname_hash:016x} session "
-                    f"{session_id}: {cut} stream(s) still open {bound:g}s "
-                    f"after its subscribers moved; reset")
-        self._release_drained()
+                if live:
+                    hop.stream_reset(stream)
+        return n
 
-    def _release_drained(self) -> None:
+    def _take_over(self, session_id: int, sns: NodeSet) -> None:
+        """`session_id` no longer finishes the subgroups begun under `sns`:
+        the sessions its nodes are on now go on with them."""
+        for cut in self._cuts:
+            if cut.sets.get(session_id) != sns.sns_id:
+                continue
+            cut.sets[session_id] = None
+            for sid, now in self.origin.sns.items():
+                if (cut.sets.get(sid, -1) is None
+                        and set(now.nodes) & set(sns.nodes)):
+                    del cut.sets[sid]
+                    if self.on_take_over is not None:
+                        self.on_take_over(sid, cut.seen)
+
+    def _resize(self, session_id: int, sns: NodeSet, nodes) -> None:
+        """Advertise a replaced SNS with fewer nodes."""
+        less = NodeSet(sns.sns_id, sns.priority, tuple(sorted(nodes)))
+        held = self._draining[session_id]
+        held[held.index(sns)] = less
+        self.node._send_sns(self, session_id, less)
+
+    def _prune(self, nodes: Set[int]) -> None:
+        """Replaced SNS keep no node that has unsubscribed (not in
+        `nodes`)."""
         for sid, held in list(self._draining.items()):
-            open_ids = self._open_on(sid)
-            keep = [sns for sns in held if sns.sns_id in open_ids]
-            if keep:
-                self._draining[sid] = keep
-            else:
-                del self._draining[sid]
-            for sns in held:
-                if sns.sns_id not in open_ids:
-                    timer = self._drain_timers.pop((sid, sns.sns_id), None)
-                    if timer is not None:
-                        timer.cancel()
-                    self.node._withdraw_sns(self, sid, sns)
+            for sns in list(held):
+                stay = [n for n in sns.nodes if n in nodes]
+                if len(stay) == len(sns.nodes):
+                    continue
+                if stay:
+                    self._resize(sid, sns, stay)
+                else:
+                    self._end_streams(sid, sns.sns_id)
+                    self._release(sid, sns.sns_id)
+
+    def _forget(self, session_id: int, sns_id: int) -> Optional[NodeSet]:
+        sns = self._held(session_id, sns_id)
+        if sns is None:
+            return None
+        held = self._draining[session_id]
+        held.remove(sns)
+        if not held:
+            del self._draining[session_id]
+        timer = self._drain_timers.pop((session_id, sns_id), None)
+        if timer is not None:
+            timer.cancel()
+        for cut in self._cuts:
+            if cut.sets.get(session_id) == sns_id:
+                del cut.sets[session_id]
+        self._cuts = [cut for cut in self._cuts
+                      if any(i is not None for i in cut.sets.values())]
+        return sns
+
+    def _release(self, session_id: int, sns_id: int) -> None:
+        sns = self._forget(session_id, sns_id)
+        if sns is not None:
+            self.node._withdraw_sns(self, session_id, sns)
+
+    def _session_lost(self, session_id: int) -> None:
+        """A session that finishes nothing more: the sessions its moved
+        nodes are on now go on with the subgroups begun on it."""
+        for sns in list(self._draining.get(session_id, ())):
+            self._take_over(session_id, sns)
+            self._forget(session_id, sns.sns_id)
 
     def datagram(self, group_id: int, object_id: int, payload: bytes,
                  extensions=None, end_of_group: bool = False) -> int:
@@ -542,19 +686,13 @@ class FabricTrack:
         return sent
 
     def _drop_session(self, session_id: int) -> None:
-        """FIN this track's streams on a session that lost its SNS."""
-        proto = self.node._protocols.get(session_id)
-        self._draining.pop(session_id, None)
-        for key in [k for k in self._drain_timers if k[0] == session_id]:
-            self._drain_timers.pop(key).cancel()
+        """FIN this track's streams on a session that lost its SNS. A hop
+        ends its own when it closes."""
+        self._session_lost(session_id)
         for key in [k for k in self._hop_streams if k[0] == session_id]:
             del self._hop_streams[key]
-        for eg in self._subgroups.values():
-            eg.sns_of.pop(session_id, None)
-            stream = eg.streams.pop(session_id, None)
-            if stream is not None and proto is not None \
-                    and not proto.terminated.is_set():
-                self.node._spawn(proto.send_data(stream, b"", fin=True))
+        for sns_id in self._open_on(session_id):
+            self._end_streams(session_id, sns_id)
 
 
 async def _gather(waits: List) -> None:
@@ -1030,6 +1168,7 @@ class FabricNode:
                 self.transit.session_closed(session, nodes)
             for track in list(self._origins.values()):
                 self._reconcile(track)
+                track._session_lost(session.id)
             if proto is not None and proto.accepted_host is not None:
                 self._dial_remembered(proto.accepted_host)
         closed = [s for s in self.sessions.values() if s.state == "closed"]
@@ -1095,60 +1234,76 @@ class FabricNode:
             sink.on_stream_end(session.id, stream_id, how)
 
     def _reconcile(self, track: FabricTrack) -> None:
-        """Send the SNS changes the track's subscribers call for."""
+        """Send the SNS changes the track's subscribers call for. Where a
+        route move added or took a node, the session gets a new SNS and
+        keeps the old one for what has begun (FabricTrack._cut)."""
+        before = dict(track.origin.sns)
         changes = reconcile(track.origin, self.connected(), self.node_id,
                             lambda s: s.next_sns_id(),
                             cost=self._session_cost)
-        held = {n for sns in track.origin.sns.values() for n in sns.nodes}
-        for ch in changes:
-            session = self.sessions.get(ch.session_id)
-            live = session is not None and session.state == "connected"
-            if (ch.withdraw and live and held.intersection(ch.sns.nodes)
-                    and track._drain(ch.session_id, ch.sns,
-                                     self._drain_bound(track, ch.sns))):
-                # Its subscribers moved: open streams finish here first,
-                # then _withdraw_sns() and on_sns(None).
+        live = {s.id for s in self.connected()}
+        now = {n: sid for sid, sns in track.origin.sns.items()
+               for n in sns.nodes}
+        if track._draining:
+            track._prune(set(now))
+        moved = {n for sid, sns in before.items() if sid in live
+                 for n in sns.nodes if now.get(n, sid) != sid}
+        kept: Dict[int, Optional[NodeSet]] = {}
+        for i, ch in enumerate(changes):
+            old = before.get(ch.session_id)
+            was = set(old.nodes) if old is not None else set()
+            new = set() if ch.withdraw else set(ch.sns.nodes)
+            if ch.session_id not in live or not moved & (was ^ new):
                 continue
-            if ch.withdraw:
-                track._drop_session(ch.session_id)
-                kind = "sns_withdrawn_originated"
+            kept[ch.session_id] = old
+            if old is not None and not ch.withdraw:
+                sns = NodeSet(self.sessions[ch.session_id].next_sns_id(),
+                              ch.sns.priority, ch.sns.nodes)
+                track.origin.sns[ch.session_id] = sns
+                changes[i] = ch._replace(sns=sns)
+        if kept:
+            track._cut(kept)
+        for ch in changes:
+            if not ch.withdraw:
+                self._send_sns(track, ch.session_id, ch.sns)
+                if self.on_sns is not None:
+                    self.on_sns(track, ch.session_id, ch.sns)
+            elif ch.session_id in kept:
+                # FabricTrack._release() withdraws it.
+                continue
+            elif ch.session_id in live and ch.session_id in track._draining:
+                track._end_streams(ch.session_id, ch.sns.sns_id)
+                self._withdraw_sns(track, ch.session_id, ch.sns)
             else:
-                kind = "sns_originated"
-            self._record(kind, session, hash=f"0x{track.fullname_hash:016x}",
-                         sns=ch.sns.sns_id,
-                         nodes=[node_id_format(n) for n in ch.sns.nodes])
-            if live and session is not None:
-                session.send(MsgType.SNS_WD if ch.withdraw else MsgType.SNS_ADV,
-                             ch.sns)
-                self._flush(self._protocols[session.id])
-            if self.on_sns is not None:
-                self.on_sns(track, ch.session_id,
-                            None if ch.withdraw else ch.sns)
+                track._drop_session(ch.session_id)
+                self._withdraw_sns(track, ch.session_id, ch.sns)
+
+    def _send_sns(self, track: FabricTrack, session_id: int,
+                  sns: NodeSet) -> None:
+        session = self.sessions.get(session_id)
+        self._record("sns_originated", session,
+                     hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
+                     nodes=[node_id_format(n) for n in sns.nodes])
+        if session is not None and session.state == "connected":
+            session.send(MsgType.SNS_ADV, sns)
+            self._flush(self._protocols[session_id])
 
     def _withdraw_sns(self, track: FabricTrack, session_id: int,
                       sns: NodeSet) -> None:
-        """SNS_WD for a drained SNS of a track; on_sns(None) unless the
-        session holds the track's SNS again."""
+        """SNS_WD; on_sns(None) unless the session holds another SNS of
+        the track."""
         session = self.sessions.get(session_id)
         self._record("sns_withdrawn_originated", session,
                      hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
                      nodes=[node_id_format(n) for n in sns.nodes])
+        log.info(f"fabric: track 0x{track.fullname_hash:016x} session "
+                 f"{session_id}: sns {sns.sns_id} withdrawn")
         if session is not None and session.state == "connected":
             session.send(MsgType.SNS_WD, sns)
             self._flush(self._protocols[session_id])
-        if self.on_sns is not None and session_id not in track.origin.sns:
+        if (self.on_sns is not None and session_id not in track.origin.sns
+                and not track.retiring(session_id)):
             self.on_sns(track, session_id, None)
-
-    def _drain_bound(self, track: FabricTrack, sns: NodeSet) -> float:
-        """The longest delivery timeout among the moved subscribers'
-        subscribes, at most DRAIN_MAX_S."""
-        timeouts = [rec.body.delivery_timeout_ms for s in self.connected()
-                    for n in sns.nodes
-                    for rec in (s.subscribes.get((track.fullname_hash, n)),)
-                    if rec is not None and rec.body.delivery_timeout_ms]
-        if not timeouts:
-            return DRAIN_MAX_S
-        return min(max(timeouts) / 1000, DRAIN_MAX_S)
 
     # -- session metrics ---------------------------------------------
 

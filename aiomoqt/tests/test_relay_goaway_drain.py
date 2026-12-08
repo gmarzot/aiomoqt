@@ -55,7 +55,7 @@ def close_lines(caplog):
     propagate)."""
     lg = logging.getLogger("aiomoqt.protocol")
     lg.addHandler(caplog.handler)
-    sides = ("MOQT: peer closed:", "MOQT: connection closed:")
+    sides = ("MOQT: server closed:", "MOQT: connection closed:")
     with caplog.at_level(logging.INFO, logger="aiomoqt.protocol"):
         yield lambda: [r.getMessage() for r in caplog.records
                        if r.getMessage().startswith(sides)]
@@ -264,7 +264,7 @@ async def test_relay_process_default_drain_wait(tmp_path, transport, uri,
     reason = "relay shutting down" if uri else "relay restarting"
     assert holder._close_err == (SessionCloseCode.GOAWAY_TIMEOUT, reason), \
         holder._close_err
-    assert any(line.startswith("MOQT: peer closed: GOAWAY_TIMEOUT (0x")
+    assert any(line.startswith("MOQT: server closed: GOAWAY_TIMEOUT (0x")
                and line.endswith(f"; reason: {reason}")
                for line in close_lines()), close_lines()
     assert rc == 0, out
@@ -413,7 +413,7 @@ async def test_relay_process_refuses_connections_while_draining(
     else:
         assert isinstance(exc, WebTransportError), repr(exc)
         assert "before READY" in str(exc), repr(exc)
-    assert any(line.startswith("MOQT: peer closed: CONNECTION_REFUSED (0x2)")
+    assert any(line.startswith("MOQT: server closed: CONNECTION_REFUSED (0x2)")
                for line in refused), refused
     assert not any("UNAUTHORIZED" in line for line in refused), refused
     assert elapsed < 0.5, (elapsed, out)

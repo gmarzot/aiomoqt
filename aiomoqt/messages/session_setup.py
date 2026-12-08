@@ -51,6 +51,9 @@ class ClientSetup(MOQTMessage):
     """
     parameters: Dict[int, Any] = None
 
+    def __repr__(self) -> str:
+        return self.describe()
+
     def __post_init__(self):
         self.type = MOQTMessageType.CLIENT_SETUP
 

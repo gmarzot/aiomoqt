@@ -43,7 +43,7 @@ from .messages import (
     PublishOk, RequestOk, RequestUpdate, ServerSetup, Subscribe,
     SubscribeDone, SubscribeNamespace, SubscribeTracks, TrackStatus,
 )
-from .messages.base import MOQTMalformedKVP
+from .messages.base import MOQTMalformedKVP, without_query
 from .messages.subscribe import SubscribeOk
 from .types import *
 from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTException,
@@ -398,6 +398,11 @@ class _MOQTSessionMixin:
             if cfg is not None:
                 return cfg.is_client
         return self.is_client
+
+    @property
+    def _remote_role(self) -> str:
+        """The other end's role, for log lines and close reasons."""
+        return "server" if self._is_client else "client"
 
     @property
     def _control_write_stream_id(self) -> Optional[int]:
@@ -806,7 +811,8 @@ class _MOQTSessionMixin:
         SUBSCRIBE or REQUEST_UPDATE; an empty fill completes as the reply
         shows it.
         Returns True if the stream completed cleanly, False on
-        error/timeout.
+        error/timeout. A timeout ends only this wait: the fetch can be
+        awaited again or cancelled with cancel_fetch().
 
         Args:
             request_id: The fetch request_id (from the Fetch message
@@ -828,7 +834,9 @@ class _MOQTSessionMixin:
 
         try:
             async with asyncio.timeout(timeout):
-                return await fut
+                # Shielded, or giving up would cancel the stored future and
+                # so mark the fetch as ended.
+                return await asyncio.shield(fut)
         except asyncio.TimeoutError:
             return False
 
@@ -1586,7 +1594,9 @@ class _MOQTSessionMixin:
 
         configured = configured.strip('/')
         path = path.strip('/')
-        transport_log.debug(f"H3 event: configured path: {configured} request path: {path}")
+        transport_log.debug(f"H3 event: configured path: "
+                            f"{without_query(configured)} request path: "
+                            f"{without_query(path)}")
         return configured == path
 
     # Drain-loop sentinel: an ignorable (skip-unknown) message was
@@ -1710,21 +1720,21 @@ class _MOQTSessionMixin:
                 if (rid & 1) != peer_parity:
                     raise MOQTException(
                         SessionCloseCode.INVALID_REQUEST_ID,
-                        f"peer request_id {rid} has wrong parity")
+                        f"{self._remote_role} request_id {rid} has wrong parity")
                 # §10.1 closes on a duplicate id, not on arrival order:
                 # requests ride separate streams, so concurrent ones can
                 # arrive out of order.
                 if rid < self._peer_request_low or rid in self._peer_request_seen:
                     raise MOQTException(
                         SessionCloseCode.INVALID_REQUEST_ID,
-                        f"duplicate peer request_id {rid} "
+                        f"duplicate {self._remote_role} request_id {rid} "
                         f"(max seen {self._peer_request_max})")
                 if (self._local_request_max is not None
                         and rid >= self._local_request_max):
                     raise MOQTException(
                         SessionCloseCode.TOO_MANY_REQUESTS,
-                        f"peer request_id {rid} at or beyond our MAX_REQUEST_ID "
-                        f"{self._local_request_max}")
+                        f"{self._remote_role} request_id {rid} at or beyond our "
+                        f"MAX_REQUEST_ID {self._local_request_max}")
                 self._note_peer_request_id(rid, peer_parity)
                 if (self._local_request_max is not None
                         and not isinstance(msg, RequestUpdate)):
@@ -2513,8 +2523,9 @@ class _MOQTSessionMixin:
             self._unbound_escalated.add(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
-                f"{streams} data streams over {age:.1f}s — the peer is "
-                f"sending under an alias no control message assigned. "
+                f"{streams} data streams over {age:.1f}s — the "
+                f"{self._remote_role} is sending under an alias no control "
+                f"message assigned. "
                 f"Objects still deliver (delivery does not consult the "
                 f"registry) but per-track routing cannot work. Check "
                 f"that SUBSCRIBE_OK/PUBLISH carried this alias.")
@@ -2922,7 +2933,7 @@ class _MOQTSessionMixin:
             if not is_request_bidi and stream_id == self._control_read_stream_id:
                 self._close_session(
                     SessionCloseCode.PROTOCOL_VIOLATION,
-                    f"peer closed its control stream {stream_id}")
+                    f"{self._remote_role} closed its control stream {stream_id}")
                 return
             ours = self._bidi_stream_requests.get(stream_id)
             if is_request_bidi and ours in self._tx_updates:
@@ -3156,7 +3167,7 @@ class _MOQTSessionMixin:
                 addr = None
             if addr:
                 host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
-                err.log_detail = f" (peer {host}:{addr[1]})"
+                err.log_detail = f" ({self._remote_role} {host}:{addr[1]})"
             return err
         return MOQTProtocolViolation(
             f"unknown data stream type 0x{stream_type:x}")
@@ -3289,7 +3300,7 @@ class _MOQTSessionMixin:
                     stream_id == self._session_id):
                 self._close_session(
                     SessionCloseCode.INTERNAL_ERROR,
-                    f"critical stream closed by remote peer: {stream_id}"
+                    f"critical stream closed by the {self._remote_role}: {stream_id}"
                 )
                 return
 
@@ -3419,9 +3430,9 @@ class _MOQTSessionMixin:
         if transmit:
             side, prep = "closing", "to"
         elif code:
-            side, prep = "peer closed", "from"
+            side, prep = f"{self._remote_role} closed", "from"
         else:
-            side, prep = "connection closed", "peer"
+            side, prep = "connection closed", self._remote_role
         msg = f"MOQT: {side}: {label}"
         self._note_peer_address()
         addr = self._peer_addr
@@ -5024,8 +5035,8 @@ class _MOQTSessionMixin:
         cls, ours = kind
         if (ours and cls is not Publish) or (not ours and cls is TrackStatus):
             raise MOQTProtocolViolation(
-                f"REQUEST_UPDATE for a {cls.__name__} the peer may not "
-                f"update")
+                f"REQUEST_UPDATE for a {cls.__name__} the {self._remote_role} "
+                f"may not update")
         params = msg.parameters or {}
         check_param_scope(params, f"RequestUpdate:{self._UPDATE_SCOPES[cls]}",
                           prof=self._profile)
@@ -5053,7 +5064,7 @@ class _MOQTSessionMixin:
         if not ((ours and cls is Subscribe) or (not ours and cls is Publish)):
             raise MOQTProtocolViolation(
                 f"PUBLISH_STATE_NOTIFY on a {cls.__name__} stream "
-                f"{'we' if ours else 'the peer'} opened")
+                f"{'we' if ours else f'the {self._remote_role}'} opened")
 
     def _publishing(self, key) -> bool:
         """True while our PUBLISH of this Full Track Name is bound: its
@@ -7103,7 +7114,7 @@ class _MOQTSessionMixin:
             if not self._credit_warned:
                 self._credit_warned = True
                 logger.warning(
-                    f"MOQT: peer holds {held} open requests (cap "
+                    f"MOQT: {self._remote_role} holds {held} open requests (cap "
                     f"{self.MAX_OPEN_PEER_REQUESTS}): MAX_REQUEST_ID held "
                     f"at {limit}")
             self._credit_held = True
@@ -7114,7 +7125,7 @@ class _MOQTSessionMixin:
         self._local_request_max = limit + self.REQUEST_ID_WINDOW
         if self._credit_held:
             self._credit_held = False
-            logger.info(f"MOQT: peer holds {held} open requests: "
+            logger.info(f"MOQT: {self._remote_role} holds {held} open requests: "
                         f"MAX_REQUEST_ID raised to {self._local_request_max}")
         self.send_control_message(
             MaxSubscribeId(request_id=self._local_request_max))
@@ -7139,8 +7150,8 @@ class _MOQTSessionMixin:
             return
         limit = (params or {}).get(SetupParamType.MAX_REQUEST_ID)
         if limit is None and self._tolerate_missing_request_credit:
-            logger.warning("MOQT: peer SETUP has no MAX_REQUEST_ID; sending "
-                           "requests without credit (--compat "
+            logger.warning(f"MOQT: {self._remote_role} SETUP has no "
+                           "MAX_REQUEST_ID; sending requests without credit (--compat "
                            "missing-request-credit)")
             self._peer_request_limit = None
             return

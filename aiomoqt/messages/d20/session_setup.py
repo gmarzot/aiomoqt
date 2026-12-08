@@ -43,6 +43,9 @@ class Setup(_D18Setup):
     """
     ignored: List[int] = field(default_factory=list)
 
+    def __repr__(self) -> str:
+        return self.describe()
+
     def serialize(self, *, prof: DraftProfile) -> Buffer:
         payload = Buffer(capacity=BUF_SIZE, vi64=prof.vi64)
         prev = 0

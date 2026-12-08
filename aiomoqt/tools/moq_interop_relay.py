@@ -4671,6 +4671,12 @@ def _peer_address(session):
         return None
 
 
+def _session_id(session):
+    """The session's id in --status-dir; None for one not listed there."""
+    info = _sessions.get(id(session))
+    return None if info is None else info["id"]
+
+
 def _addr_of(session):
     """The session's (host, port), cached once known; None until then."""
     info = _sessions.get(id(session))
@@ -8300,6 +8306,7 @@ class _Status:
                            if owner is not None else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(owner))
                                 if owner is not None else None),
+                "origin_session": _session_id(owner),
                 "since": t.created,
             }))
         self._track_prev = prev
@@ -8314,6 +8321,8 @@ class _Status:
                            if holders else None),
                 "origin_addr": (relay_status.display_addr(_addr_of(holders[-1]))
                                 if holders else None),
+                "origin_session": (_session_id(holders[-1]) if holders
+                                   else None),
                 "tracks": 0, "subscribers": len(ns_viewers.get(ns, ())),
                 "subscriptions": 0, "in_bps": 0, "out_bps": 0,
                 "bytes_out": 0, "format": _catalogs.get(ns),
@@ -8330,6 +8339,7 @@ class _Status:
             if sp["origin"] is None:
                 sp["origin"] = row["origin"]
                 sp["origin_addr"] = row["origin_addr"]
+                sp["origin_session"] = row["origin_session"]
         self._ns_peak = {ns: max(self._ns_peak.get(ns, 0), sp["subscribers"])
                          for ns, sp in spaces.items()}
         for ns, sp in spaces.items():
@@ -8882,7 +8892,7 @@ class _Egress:
     per session holding an SNS for it, and the fan-out the hops are
     downstreams of (None until established)."""
 
-    __slots__ = ("key", "ftrack", "hops", "track", "timeout_ms", "nodes")
+    __slots__ = ("key", "ftrack", "hops", "track", "timeout_ms")
 
     def __init__(self, key, ftrack):
         self.key = key
@@ -8890,8 +8900,30 @@ class _Egress:
         self.hops: dict = {}
         self.track = None
         self.timeout_ms = 0
-        # Session id -> subscriber nodes its SNS held at the last sync.
-        self.nodes: dict = {}
+        ftrack.begun = self._begun
+        ftrack.queued = self._queued
+        ftrack.on_take_over = self._take_over
+
+    def _begun(self) -> set:
+        return set() if self.track is None else set(self.track._opened)
+
+    def _queued(self, sid, subgroups) -> bool:
+        """The hop's lane still holds objects of `subgroups`."""
+        hop = self.hops.get(sid)
+        d = (None if hop is None or self.track is None
+             else self.track.find(hop, None))
+        lane = None if d is None else d.lane
+        return lane is not None and (lane.busy or any(
+            it[0].__class__ is not str and (it[0], it[4]) in subgroups
+            for it in lane.items))
+
+    def _take_over(self, sid, subgroups) -> None:
+        """The session's hop goes on with subgroups it had left to
+        another."""
+        hop = self.hops.get(sid)
+        if hop is not None and self.track is not None:
+            self.track._stopped.difference_update(
+                [(id(hop), *k) for k in subgroups])
 
 
 class _Fabric:
@@ -9182,22 +9214,9 @@ class _Fabric:
             self._sync_hops(e)
 
     def _sync_hops(self, e) -> None:
-        """One hop per session holding the track's SNS. A new hop taking
-        nodes from another live session starts where _handover() says."""
+        """One hop per session holding an SNS of the track, or finishing
+        what it began (FabricTrack.retiring)."""
         held = e.ftrack.origin.sns
-        seen = e.nodes
-        e.nodes = {sid: set(sns.nodes) for sid, sns in held.items()}
-        live = {s.id for s in self.node.connected()}
-        starts = {}
-        for sid, nodes in e.nodes.items():
-            if sid in e.hops:
-                continue
-            olds = [old for old, was in seen.items()
-                    if old != sid and old in e.hops and old in live
-                    and was & nodes
-                    and e.hops[old].top_group is not None]
-            if olds:
-                starts[sid] = (self._handover(e, olds), 0)
         for sid in [sid for sid in e.hops if sid not in held
                     and not e.ftrack.retiring(sid)]:
             self._drop_hop(e, sid)
@@ -9209,38 +9228,14 @@ class _Fabric:
                 continue
             e.hops[sid] = hop
             if e.track is not None:
-                self._add_hop(e, hop, starts.get(sid))
+                self._add_hop(e, hop)
 
-    def _handover(self, e, olds) -> int:
-        """The first group of a hop taking nodes from the sessions `olds`:
-        the one after the last they opened. A session that keeps the track
-        for other nodes shrinks its set at once, and the SNS_ADV can pass
-        the group in flight, so that group is sent on the new hop too."""
-        track = e.track
-        shrunk = []
-        for hop in (e.hops[sid] for sid in olds
-                    if sid in e.ftrack.origin.sns):
-            top = hop.top_group
-            in_flight = (track is not None and track.largest is not None
-                         and track.largest[0] == top and hop.top_open
-                         and any(oid == 0 for oid, _ in
-                                 track._cache.group_oids(top)))
-            shrunk.append(top if in_flight else top + 1)
-        if shrunk:
-            return min(shrunk)
-        return max(e.hops[sid].top_group for sid in olds) + 1
-
-    def _add_hop(self, e, hop, start=None) -> None:
-        """Join the fan-out live, or from `start` with the cached objects
-        from there replayed."""
+    def _add_hop(self, e, hop) -> None:
+        """Join the fan-out live."""
         track = e.track
         if track.find(hop, None) is not None or track.finished:
             return
-        if start is not None and track.largest is not None:
-            d = track.add_downstream(hop, hop.track_alias, None,
-                                     window=(start, None), replay=True)
-        else:
-            d = track.add_downstream(hop, hop.track_alias, None)
+        d = track.add_downstream(hop, hop.track_alias, None)
         d.timeout = e.timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "

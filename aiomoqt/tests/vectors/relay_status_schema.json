@@ -522,7 +522,6 @@
   "": [
    "object"
   ],
-  ".moq_fabric": [],
   ".generated": [
    "float"
   ],
@@ -694,6 +693,7 @@
   ".interval_s": [
    "float"
   ],
+  ".moq_fabric": [],
   ".namespaces": [
    "array"
   ],
@@ -718,6 +718,9 @@
   ],
   ".namespaces[].origin_addr": [
    "string"
+  ],
+  ".namespaces[].origin_session": [
+   "int"
   ],
   ".namespaces[].out_bps": [
    "int"
@@ -1108,6 +1111,9 @@
   ],
   ".tracks[].origin_addr": [
    "string"
+  ],
+  ".tracks[].origin_session": [
+   "int"
   ],
   ".tracks[].out_bps": [
    "int"
