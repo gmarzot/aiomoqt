@@ -207,9 +207,10 @@ def parse_args():
     ts_group.add_argument(
         '--ts-playout', type=int, default=None, metavar='MS',
         help='With --ts-out: release each TS packet at its PCR time behind '
-             'a fixed buffer of MS: first PCR arrival + MS + (PCR - first '
-             'PCR) / 27 MHz, across PCR discontinuities. Default: as '
-             'objects arrive.')
+             'a fixed buffer of MS: the first live PCR\'s arrival + MS + (PCR '
+             '- that PCR) / 27 MHz, across PCR discontinuities. Joining '
+             'partway into a group, what is already due of its start goes '
+             'out at once. Default: as objects arrive.')
     ts_group.add_argument(
         '--repair', type=int, default=0, metavar='MS',
         help='FETCH the Objects the subscription will not deliver (the rest '
@@ -255,7 +256,7 @@ def parse_args():
              'object as it is received, before ordering, and as it is '
              'output or discarded: event, track, group, subgroup, object, '
              'size, rx_ns, src, then at_ns and, when discarded, the reason '
-             '(late, early, expired, rejected or duplicate)')
+             '(late, early, rejected or duplicate)')
     parser.add_argument('--frame-log', type=str, default=None,
                         metavar='FILE',
                         help='Write a JSON line per LOC frame received: '
@@ -608,6 +609,11 @@ class _TsLane:
         self._task: Optional[asyncio.Task] = None
         self.switches = 0
         self.stale = 0
+        # When the first byte, and the first group's first, went out,
+        # monotonic ns.
+        self.first_out: Optional[int] = None
+        self.first_key: Optional[int] = None
+        self._first_id: Optional[int] = None
         self._next = None
         self._parked: list = []
         self._park_timer = None
@@ -682,6 +688,7 @@ class _TsLane:
         PCR clock."""
         if self.player is not None and hasattr(track, 'playout_clock'):
             track.playout_clock = self.player.pcr_wall_ns
+            self.player.live_pcr = lambda: track.live_pcr
 
     def _frindell_us(self, frame, group_id, object_id) -> Optional[int]:
         """The object's draft-frindell time on the publisher's wall
@@ -731,10 +738,33 @@ class _TsLane:
                    self._frindell_us(frame, group_id, object_id),
                    time.time_ns(), rx_ns=frame.rx_ns, src=frame.src)
             if p.release:
+                self._note_out(object_id, p.queue,
+                               len(payload) // self.packet_size)
                 self._wake.set()
                 return
         if self.sink is not None:
             self.sink.write(payload)
+        self._note_out(object_id)
+
+    def _note_out(self, object_id: int, queue=None, packets: int = 0) -> None:
+        """An object went out or, paced, its `packets` are the last of
+        `queue`, or wait for a second PCR to place them."""
+        if self._first_id is None:
+            self._first_id = object_id
+        if self.first_key is not None or (
+                self.first_out is not None and object_id):
+            return
+        now = time.monotonic_ns()
+        if self.first_out is None:
+            if queue is not None and not queue:
+                return
+            self.first_out = now if queue is None else max(now, queue[0][0])
+            if self._first_id == 0:
+                self.first_key = self.first_out
+                return
+        if object_id == 0:
+            self.first_key = (now if queue is None or len(queue) < packets
+                              else max(now, queue[-packets][0]))
 
     async def _play(self) -> None:
         """Release the queued packets as they fall due."""
@@ -1751,6 +1781,7 @@ async def run(args):
                                  wanted=functools.partial(_wanted, args)))
         sub.on_frame = _on_frame
         sub.object_log = lane.object_log
+        sub.playout_ms = args.ts_playout or 0
         if args.frame_log:
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
@@ -1964,6 +1995,13 @@ def _ts_status(args, lane: _TsLane) -> int:
                  f"{track.order.short_groups} groups cut short, "
                  f"{track.resets} streams reset")
     _status(line)
+    asked = getattr(track, 'asked_at', None)
+    if asked is not None and lane.first_out is not None and not lane.switches:
+        def after(at):
+            return ('none' if at is None
+                    else f"{at / 1e6 - asked * 1000:.0f} ms")
+        _status(f"  joined: first byte {after(lane.first_out)}, first key "
+                f"frame {after(lane.first_key)} after SUBSCRIBE")
     for ln in _feeds_lines(args, feeds):
         _status(ln)
     if args.ts_out:

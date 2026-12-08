@@ -1146,12 +1146,15 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     FILL_PARAMETERS (d22 §3.4), earlier drafts by a Relative Joining
     FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2). The order
     starts at that group's head, so fill and live objects go out as one
-    run. `filled` counts fill objects placed, `fill_late` those the
-    order had passed, `fill_expired` those already past their deadline,
-    dropped; with a budget, fill objects wait for the first live one,
-    the clock's reference. When the live objects start in a later group
-    (the publisher was paused, and resumes at its next one), the rest of
-    the fill's group will not come: the order starts there instead."""
+    run: fill objects go out as they come, however old, for a decoder to
+    catch up to live with. With a budget or `playout` they wait for the
+    first live one, and with `playout` its PCR (`live_pcr`), the clock's
+    reference; live objects wait for the fill no longer than the budget
+    or `fill_limit_s`, the smaller. When the live objects start in a
+    later group, the order starts there if the rest of the fill's group
+    will not come (the publisher was paused, and resumes at its next
+    one), or if the fill's head is older than that limit. `filled` counts
+    fill objects placed, `fill_late` those the order had passed."""
 
     # Longest a fill may take; the order stops waiting for it sooner.
     FILL_TIMEOUT_S = 30.0
@@ -1216,23 +1219,29 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.on_done = self._done
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
         self.fill = fill
+        self.fill_limit_s: Optional[float] = None
+        self.playout = False
+        # The first live PCR (27 MHz) and its arrival, monotonic ns.
+        self.live_pcr: Optional[Tuple[int, int]] = None
+        # When the SUBSCRIBE was sent, monotonic s.
+        self.asked_at: Optional[float] = None
         self.filled = 0
         self.fill_late = 0
-        self.fill_expired = 0
         # The fill's Request ID and the Location it ends at, inclusive.
         self._fill_rid: Optional[int] = None
         self._fill_end: Optional[Tuple[int, int]] = None
         self._filling = False
         self._pending_fill = False
-        # With a budget: fill objects held for the first live one.
         self._fill_wait: List[tuple] = []
         self._fill_over = False
+        self._fill_timer: Optional[asyncio.TimerHandle] = None
         # The fill's group, and whether its end, or a live object of it,
         # has come; the first live object's group.
         self._join_group: Optional[int] = None
         self._join_goes_on = False
         self._live_group: Optional[int] = None
-        self._live_seen = False
+        # The live objects' clock is known.
+        self._live_ready = False
 
     @property
     def repairs_late(self) -> int:
@@ -1242,6 +1251,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
+        self.asked_at = _loop_time()
         if self.fill and self.trackname is not None and not args and not (
                 kwargs.keys() & {'filter_type', 'location_filter'}):
             self._fill_ask(kwargs)
@@ -1331,17 +1341,56 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 cancel = getattr(self.session, 'cancel_fetch', None)
                 if cancel is not None:
                     cancel(rid)
-        if self._fill_rid == rid:
-            self._fill_rid = None
+        if self._fill_rid != rid:
+            return                              # given up
+        self._fill_rid = None
         end = self._fill_end
-        self._fill_over = True
-        self._meet_live()
+        self._end_fill()
         logger.info(f"msfts: {self.trackname}: fill to "
                     f"{end[0] if end else '?'}.{end[1] if end else '?'} "
                     f"{'done' if ok else 'failed'} in "
                     f"{(_loop_time() - t0) * 1000:.0f} ms: {self.filled} "
-                    f"objects, {self.fill_late} late, {self.fill_expired} "
-                    f"expired, {len(self._fill_wait)} held")
+                    f"objects, {self.fill_late} late, "
+                    f"{len(self._fill_wait)} held")
+
+    def _end_fill(self) -> None:
+        self._fill_over = True
+        if self._fill_timer is not None:
+            self._fill_timer.cancel()
+            self._fill_timer = None
+        self._meet_live()
+
+    def _limit(self) -> Optional[float]:
+        """How long live objects wait for the fill, None for no limit."""
+        limits = [s for s in (self.order.budget_s, self.fill_limit_s) if s]
+        return min(limits) if limits else None
+
+    def _give_up_fill(self) -> None:
+        """The live objects have waited long enough."""
+        rid, self._fill_rid = self._fill_rid, None
+        if self._fill_over:
+            return
+        cancel = getattr(self.session, 'cancel_fetch', None)
+        if rid is not None and cancel is not None:
+            cancel(rid)
+        logger.info(f"msfts: {self.trackname}: fill given up after "
+                    f"{self.filled} objects")
+        self._end_fill()
+
+    def _outdated(self) -> bool:
+        """The first live object opens a later group, and the fill's head
+        is older than live objects may wait: no use to a decoder."""
+        limit, live = self._limit(), self.live_pcr
+        if (limit is None or live is None or self._live_group is None
+                or self._join_group is None
+                or self._live_group <= self._join_group):
+            return False
+        head = next((raw for raw in (first_pcr(m.payload, self.packet_size)
+                                     for m, *_ in self._fill_wait
+                                     if m.payload) if raw is not None), None)
+        return head is not None and (
+            (live[0] - head) % _PCR_WRAP / 27_000_000
+            + _loop_time() - live[1] / 1e9) > limit
 
     def _past_fill(self) -> bool:
         """The live objects start in a later group than the fill's, with no
@@ -1351,18 +1400,18 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 and not self._join_goes_on and not self.order.ended(join))
 
     def _fill_waits(self) -> bool:
-        """With a budget, fill objects wait for the first live object, and
-        when that is in a later group for the fill to end."""
-        return self.order.budget_s is not None and (
-            not self._live_seen
-            or not self._fill_over and self._past_fill())
+        """With a budget or playout, fill objects wait for the first live
+        object, and when that is in a later group for the fill to end."""
+        return (self.order.budget_s is not None or self.playout) and (
+            not self._live_ready or not self._fill_over
+            and (self._live_group or 0) > (self._join_group or 0))
 
     def _meet_live(self) -> None:
         """The fill ended or the first live object came: go on from the
         one to the other."""
         if self._fill_waits():
             return
-        if self._fill_over and self._past_fill():
+        if self._fill_over and (self._past_fill() or self._outdated()):
             self._join_group = self._fill_end = None
             self._release(self.order.skip_to(cast(int, self._live_group), 0,
                                              _loop_time()))
@@ -1652,12 +1701,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         start = self._starting
         now = _loop_time()
         media_at = self._media_time(frame.payload, now)
-        if not fetched and not self._live_seen:
-            # Fill objects are judged on the clock this one set.
-            self._live_seen, self._live_group = True, group_id
-            if self._join_group is not None:
-                self._meet_live()
-                now = _loop_time()
+        if not fetched and not self._live_ready:
+            self._first_live(frame.payload, group_id, now)
+            now = _loop_time()
         early, behind = order.early, order.late + order.late_fetched
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
                          start=start, media_at=media_at)
@@ -1669,6 +1715,24 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self.repaired += 1
         self._release(out)
 
+    def _first_live(self, payload, group_id: int, now: float) -> None:
+        """The first live object, or with `playout` those up to the first
+        PCR."""
+        if self._live_group is None:
+            self._live_group = group_id
+            limit = self._limit()
+            if (self._join_group is not None and not self._fill_over
+                    and limit is not None):
+                self._fill_timer = asyncio.get_running_loop().call_later(
+                    limit, self._give_up_fill)
+        raw = first_pcr(payload, self.packet_size)
+        if raw is not None:
+            self.live_pcr = (raw, int(now * 1e9))
+        if raw is not None or not self.playout:
+            self._live_ready = True
+            if self._join_group is not None:
+                self._meet_live()
+
     def _dropped(self, group_id: int, object_id: int, reason: str) -> None:
         if self.object_log is not None:
             self.object_log.discarded(self.trackname, group_id, object_id,
@@ -1677,8 +1741,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _deliver_fill(self, frame: LocFrame, group_id: int,
                       object_id: int) -> None:
         """A fill object: placed as live (its release is progress)
-        unless the order passed it or, with a budget, it is past its
-        deadline."""
+        unless the order passed it."""
         frame.rx_ns = None if self._rx_us is None else self._rx_us * 1000
         frame.src = 'fetch'
         order = self.order
@@ -1687,20 +1750,17 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._dropped(group_id, object_id, 'late')
             return
         now = _loop_time()
-        media_at = self._media_time(frame.payload, now)
-        item: Optional[LocFrame] = frame
-        if (order.budget_s is not None and media_at is not None
-                and media_at + order.budget_s <= now):
-            self.fill_expired += 1
-            self._dropped(group_id, object_id, 'expired')
-            item = None
-        else:
-            self.filled += 1
-        self._release(order.push(group_id, object_id, item, now,
-                                 start=self._starting, media_at=media_at))
+        self.filled += 1
+        self._release(order.push(group_id, object_id, frame, now,
+                                 start=self._starting,
+                                 media_at=self._media_time(frame.payload,
+                                                           now)))
 
     def flush(self) -> None:
         """Release everything held, in order (the track is ending)."""
+        if self._fill_timer is not None:
+            self._fill_timer.cancel()
+            self._fill_timer = None
         self._flush_fill()
         self._release(self.order.drain())
 
@@ -1742,6 +1802,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _on_timer(self) -> None:
         self._timer = None
         self._due = None
+        if self._fill_timer is not None:
+            # What is due waits for the fill.
+            self._fill_timer.cancel()
+            self._give_up_fill()
+            self._release([])
+            return
         gap = self._stall()
         if gap is not None:
             g, first, end = gap
