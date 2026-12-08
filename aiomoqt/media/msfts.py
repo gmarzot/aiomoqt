@@ -15,6 +15,7 @@ import asyncio
 import base64
 import binascii
 import logging
+import math
 import time
 from dataclasses import dataclass
 from collections import deque
@@ -1144,17 +1145,21 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     With `fill`, a direct subscribe() also asks for the open group from
     Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
     FILL_PARAMETERS (d22 §3.4), earlier drafts by a Relative Joining
-    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2). The order
+    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2), one subscriber
+    priority ahead of live, and cancelled once given up. The order
     starts at that group's head, so fill and live objects go out as one
     run: fill objects go out as they come, however old, for a decoder to
     catch up to live with. With a budget or `playout` they wait for the
-    first live one, and with `playout` its PCR (`live_pcr`), the clock's
-    reference; live objects wait for the fill no longer than the budget
-    or `fill_limit_s`, the smaller. When the live objects start in a
-    later group, the order starts there if the rest of the fill's group
-    will not come (the publisher was paused, and resumes at its next
-    one), or if the fill's head is older than that limit. `filled` counts
-    fill objects placed, `fill_late` those the order had passed."""
+    first live one, and with `playout` for the clock's reference
+    (`live_pcr`): the first live PCR, at its arrival or, if sooner, when
+    it would have come had the Largest Object come with SUBSCRIBE_OK. The
+    fill is given up the budget or `fill_limit_s`, the smaller, after the
+    first object of either, or once its rate shows it will take longer.
+    When the live objects start in a later group, the order starts there
+    if the rest of the fill's group will not come (the publisher was
+    paused, and resumes at its next one), or if the fill's head is older
+    than that limit. `filled` counts fill objects placed, `fill_late`
+    those the order had passed."""
 
     # Longest a fill may take; the order stops waiting for it sooner.
     FILL_TIMEOUT_S = 30.0
@@ -1218,11 +1223,18 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
+        self.fill_priority = MOQT_DEFAULT_PRIORITY - 1
         self.fill = fill
         self.fill_limit_s: Optional[float] = None
         self.playout = False
-        # The first live PCR (27 MHz) and its arrival, monotonic ns.
-        self.live_pcr: Optional[Tuple[int, int]] = None
+        # The first live PCR (27 MHz), when it is at the live edge,
+        # monotonic ns, and its PID.
+        self.live_pcr: Optional[Tuple[int, int, int]] = None
+        # While live objects follow SUBSCRIBE_OK's Largest without a gap:
+        # when it came, the next Location, the bytes since Largest, and
+        # those before the first live PCR.
+        self._edge: Optional[Tuple[float, Tuple[int, int], int,
+                                   Optional[int]]] = None
         # When the SUBSCRIBE was sent, monotonic s.
         self.asked_at: Optional[float] = None
         self.filled = 0
@@ -1235,6 +1247,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._fill_wait: List[tuple] = []
         self._fill_over = False
         self._fill_timer: Optional[asyncio.TimerHandle] = None
+        self._fill_due: Optional[float] = None
+        # _fill_fits()'s step at hand: its start, length and bytes; the
+        # bytes of the best one before and the growth from one to the next.
+        self._fill_step: Tuple[float, float, int, float, float] = (
+            0.0, 0.0, 0, 0.0, 0.0)
         # The fill's group, and whether its end, or a live object of it,
         # has come; the first live object's group.
         self._join_group: Optional[int] = None
@@ -1251,6 +1268,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
+        self.fill_priority = max(0, live - 1)
         self.asked_at = _loop_time()
         if self.fill and self.trackname is not None and not args and not (
                 kwargs.keys() & {'filter_type', 'location_filter'}):
@@ -1267,6 +1285,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             return
         params = dict(kwargs.get('parameters') or {})
         params[D20ParamType.FILL_PARAMETERS] = {
+            ParamType.SUBSCRIBER_PRIORITY: self.fill_priority,
             ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
         kwargs['parameters'] = params
 
@@ -1294,6 +1313,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         g, o = largest
         self._fill_end = (g, o)
         self._join_group = g
+        self._edge = (_loop_time(), (cast(int, g), cast(int, o) + 1), 0, None)
         if not self.order.started:
             self.order.start_at(g, 0)
         session = self.session
@@ -1306,7 +1326,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             try:
                 msg = session.joining_fetch(
                     ok.request_id, joining_start=0,
-                    fetch_type=FetchType.RELATIVE_JOINING)
+                    fetch_type=FetchType.RELATIVE_JOINING,
+                    subscriber_priority=self.fill_priority)
             except Exception as e:
                 logger.warning(f"msfts: {self.trackname}: joining FETCH "
                                f"not sent: {e}")
@@ -1361,15 +1382,57 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._meet_live()
 
     def _limit(self) -> Optional[float]:
-        """How long live objects wait for the fill, None for no limit."""
+        """How long the fill may take, None for no limit."""
         limits = [s for s in (self.order.budget_s, self.fill_limit_s) if s]
         return min(limits) if limits else None
 
+    def _start_fill_budget(self) -> None:
+        """The first object of the join, fill or live, has come."""
+        limit = self._limit()
+        if (limit is None or self._fill_due is not None or self._fill_over
+                or self._join_group is None):
+            return
+        self._fill_due = _loop_time() + limit
+        self._fill_timer = asyncio.get_running_loop().call_later(
+            limit, self._give_up_fill)
+
+    def _fill_fits(self, msg) -> bool:
+        """Whether the rest of the fill can arrive by `_fill_due`. Judged
+        once per step, a round trip or a tenth of the limit if longer: each
+        one to come brings what the best so far did, grown by the recent
+        growth, which is at first a doubling per round trip."""
+        end, due, limit = self._fill_end, self._fill_due, self._limit()
+        if (end is None or due is None or limit is None
+                or msg.group_id != end[0]):
+            return True
+        now, size = _loop_time(), len(msg.payload or b'')
+        at, step, got, best, grow = self._fill_step
+        if at and now - at < step:
+            self._fill_step = (at, step, got + size, best, grow)
+            return True
+        rtt = _srtt_s(self.session)
+        if rtt is None:
+            return True
+        per = got * step / (now - at)
+        step = max(rtt, limit / 10)
+        top = 2 ** min(step / rtt, 32.0)
+        if best:
+            grow = math.sqrt(grow * min(top, max(1.0, per / best)))
+        best = max(best, per)
+        self._fill_step = (now, step, size, best, grow or top)
+        if not at:
+            return True
+        steps = max(0.0, due - now) / step
+        room = best * (steps if grow < 1.01 else
+                       grow * (grow ** steps - 1) / (grow - 1))
+        return (end[1] - msg.object_id) * size <= room
+
     def _give_up_fill(self) -> None:
-        """The live objects have waited long enough."""
+        """The fill has not come, or will not come, in time."""
         rid, self._fill_rid = self._fill_rid, None
         if self._fill_over:
             return
+        self._fill_wait.clear()
         cancel = getattr(self.session, 'cancel_fetch', None)
         if rid is not None and cancel is not None:
             cancel(rid)
@@ -1436,8 +1499,16 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 and getattr(msg, 'status', None) in (
                     ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)):
             self._join_goes_on = True
+        self._start_fill_budget()
+        if not self._fill_fits(msg):
+            self._give_up_fill()
+            return
         if self._fill_waits():
             self._fill_wait.append((msg, size, recv_us))
+            if (self.live_pcr is not None and not self._live_ready
+                    and self._settle_live_pcr(self._fill_byte_s())):
+                self._live_ready = True
+                self._meet_live()
             return
         self._flush_fill()
         self._fill_object(msg, size, recv_us)
@@ -1459,6 +1530,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
         self.resets += not clean
+        if not clean:
+            self._edge = None
         if subgroup_id and not self.sliced:
             self.sliced = True
             self.order.reopen(group_id)
@@ -1702,7 +1775,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         now = _loop_time()
         media_at = self._media_time(frame.payload, now)
         if not fetched and not self._live_ready:
-            self._first_live(frame.payload, group_id, now)
+            self._first_live(frame.payload, group_id, object_id, now)
             now = _loop_time()
         early, behind = order.early, order.late + order.late_fetched
         out = order.push(group_id, object_id, frame, now, fetched=fetched,
@@ -1715,23 +1788,80 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self.repaired += 1
         self._release(out)
 
-    def _first_live(self, payload, group_id: int, now: float) -> None:
-        """The first live object, or with `playout` those up to the first
-        PCR."""
+    def _first_live(self, payload, group_id: int, object_id: int,
+                    now: float) -> None:
+        """The first live object, or with `playout` those up to the one
+        that settles `live_pcr`."""
         if self._live_group is None:
             self._live_group = group_id
-            limit = self._limit()
-            if (self._join_group is not None and not self._fill_over
-                    and limit is not None):
-                self._fill_timer = asyncio.get_running_loop().call_later(
-                    limit, self._give_up_fill)
-        raw = first_pcr(payload, self.packet_size)
-        if raw is not None:
-            self.live_pcr = (raw, int(now * 1e9))
-        if raw is not None or not self.playout:
+            self._start_fill_budget()
+        if (self._date_live_pcr(payload, (group_id, object_id), now)
+                or not self.playout):
             self._live_ready = True
             if self._join_group is not None:
                 self._meet_live()
+
+    def _date_live_pcr(self, payload, at: Tuple[int, int],
+                       now: float) -> bool:
+        """Set `live_pcr` from the live object at Location `at`. True once
+        settled: to date it from SUBSCRIBE_OK takes the byte rate between
+        two PCRs, the fill's or live ones."""
+        first, edge = self.live_pcr, self._edge
+        found = _find_pcr(payload, self.packet_size, first and first[2])
+        if first is None and found is not None:
+            first = self.live_pcr = (found[1], int(now * 1e9), found[2])
+        if edge is None or not self.playout or not self._follows(at, now):
+            self._edge = None
+            return first is not None
+        ok_at, _, size, lead = edge
+        rate = None
+        if found is not None and first is not None:
+            pos = size + found[0]
+            if lead is None:
+                lead, rate = pos, self._fill_byte_s()
+            else:
+                rate = _byte_s(first[0], found[1], pos - lead)
+                if rate is None:
+                    self._edge = None
+                    return True
+        self._edge = (ok_at, (at[0], at[1] + 1), size + len(payload), lead)
+        return self._settle_live_pcr(rate)
+
+    def _follows(self, at: Tuple[int, int], now: float) -> bool:
+        """The live object at `at` is the next one after Largest and those
+        since, and not from a publisher that went on long after."""
+        if (self._edge is None
+                or now > self._edge[0] + (self._limit() or 0.0) + 1.0):
+            return False
+        _, (group, obj), size, _ = self._edge
+        return at == (group, obj) or (
+            at == (group + 1, 0) and size > 0 and self.order.ended(group))
+
+    def _settle_live_pcr(self, rate: Optional[float]) -> bool:
+        first, edge = self.live_pcr, self._edge
+        if rate is None or first is None or edge is None or edge[3] is None:
+            return False
+        self.live_pcr = (first[0], min(
+            first[1], int((edge[0] + rate * edge[3]) * 1e9)), first[2])
+        return True
+
+    def _fill_byte_s(self) -> Optional[float]:
+        """Seconds of media per byte, by the first two PCRs of the fill
+        objects held."""
+        size, first, after = 0, None, None
+        for msg, *_ in self._fill_wait:
+            if after is not None and msg.object_id != after:
+                return None
+            after = msg.object_id + 1
+            payload = msg.payload or b''
+            found = _find_pcr(payload, self.packet_size, first and first[2])
+            if found is not None:
+                if first is not None:
+                    return _byte_s(first[1], found[1],
+                                   size + found[0] - first[0])
+                first = (size + found[0], found[1], found[2])
+            size += len(payload)
+        return None
 
     def _dropped(self, group_id: int, object_id: int, reason: str) -> None:
         if self.object_log is not None:
@@ -1856,16 +1986,34 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         return at
 
 
-def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
-    """The first PCR (27 MHz) among an object's packets, or None."""
+def _find_pcr(payload, packet_size: int, pid: Optional[int] = None
+              ) -> Optional[Tuple[int, int, int]]:
+    """The first PCR among an object's packets, of `pid` if given: its
+    packet's offset, the PCR (27 MHz) and its PID; or None."""
     pre = packet_size - TS_PACKET
     for i in range(pre, len(payload) - TS_PACKET + 1, packet_size):
         if (payload[i + 3] & 0x20 and payload[i + 4] >= 7
                 and payload[i + 5] & 0x10):
+            at = (payload[i + 1] & 0x1F) << 8 | payload[i + 2]
+            if pid is not None and at != pid:
+                continue
             b = payload[i + 6:i + 12]
-            return ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
-                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]))
+            return i, ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
+                        | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5])), at
     return None
+
+
+def _byte_s(pcr: int, later: int, size: int) -> Optional[float]:
+    """Seconds of media per byte between two PCRs `size` bytes apart; None
+    across a discontinuity."""
+    span = (later - pcr) % _PCR_WRAP / 27_000_000
+    return span / size if size > 0 and span < MediaClock.JUMP_S else None
+
+
+def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
+    """The first PCR (27 MHz) among an object's packets, or None."""
+    found = _find_pcr(payload, packet_size)
+    return None if found is None else found[1]
 
 
 def _srtt_s(session) -> Optional[float]:

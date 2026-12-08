@@ -13,6 +13,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
+from aiomoqt.media import msfts
 from aiomoqt.media.msfts import MsftsTrackSubscriber, TS_PACKET
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages.params import D20ParamType, LocationFilter
@@ -200,6 +201,7 @@ async def test_d20_asks_by_fill_parameters():
     params = kwargs['parameters']
     assert params[ParamType.DELIVERY_TIMEOUT] == 500
     assert params[D20ParamType.FILL_PARAMETERS] == {
+        ParamType.SUBSCRIBER_PRIORITY: 127,
         ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
     kwargs['on_sent'](7)
     assert s.handlers == {7: sub._on_fill_object}
@@ -409,11 +411,96 @@ async def test_with_playout_the_fill_waits_for_a_live_pcr():
     now = asyncio.get_running_loop().time()
     _live(sub, 3, 3, _ts_object(3, pcr=base + 3))
     assert [(g, o) for g, o, _ in out] == [(3, k) for k in range(4)]
-    raw, at = sub.live_pcr
-    assert raw == base + 3 and at / 1e9 == pytest.approx(now, abs=0.05)
+    raw, at, pid = sub.live_pcr
+    assert (raw, pid) == (base + 3, 0x100)
+    assert at / 1e9 == pytest.approx(now, abs=0.05)
     # The clock is the first one's.
     _live(sub, 3, 4, _ts_object(4, pcr=base + 4))
-    assert sub.live_pcr == (raw, at)
+    assert sub.live_pcr == (raw, at, pid)
+    _settle()
+
+
+_MS = _PCR_S // 1000
+
+
+@pytest.mark.parametrize('fill', [2, 0], ids=['rate by the fill',
+                                              'rate by live'])
+async def test_the_clock_is_dated_from_subscribe_ok(monkeypatch, fill):
+    """Objects of 10 ms, live ones 200 ms late: the PCR of object 12, two
+    after the Largest, was at the live edge 10 ms after SUBSCRIBE_OK."""
+    now = [1000.0]
+    monkeypatch.setattr(msfts, '_loop_time', lambda: now[0])
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub.playout = True
+    sub._fill_start(_ok(3, 10))
+    base = 100 * _PCR_S
+    for k in range(fill):
+        _fill(s, 3, k, _ts_object(k, pcr=base + 10 * k * _MS))
+    now[0] += 0.2
+    _live(sub, 3, 11, _ts_object(11))
+    assert sub.live_pcr is None
+    _live(sub, 3, 12, _ts_object(12, pcr=base + 120 * _MS))
+    assert sub._live_ready == bool(fill)
+    _live(sub, 3, 13, _ts_object(13))
+    _live(sub, 3, 14, _ts_object(14, pcr=base + 140 * _MS))
+    assert sub._live_ready
+    raw, at, _ = sub.live_pcr
+    assert raw == base + 120 * _MS
+    assert at / 1e9 == pytest.approx(1000.01, abs=1e-6)
+    _settle()
+
+
+@pytest.mark.parametrize('clean', [True, False])
+async def test_the_clock_is_dated_across_a_group_boundary(monkeypatch, clean):
+    now = [1000.0]
+    monkeypatch.setattr(msfts, '_loop_time', lambda: now[0])
+    s = _FillSession(18)
+    sub = _sub(s, [])
+    sub.playout, sub.fill_limit_s = True, 0.3
+    sub._fill_start(_ok(3, 10))
+    now[0] += 0.2
+    base = 100 * _PCR_S
+    _live(sub, 3, 11, _ts_object(11, pcr=base))
+    sub._stream_ended(3, 0, clean=clean)
+    _live(sub, 4, 0, _ts_object(0, pcr=base + 10 * _MS))
+    assert sub._live_ready
+    assert sub.live_pcr[1] / 1e9 == pytest.approx(1000 if clean else 1000.2)
+    _settle()
+
+
+async def test_a_publisher_that_goes_on_later_sets_the_clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(msfts, '_loop_time', lambda: now[0])
+    s = _FillSession(18)
+    sub = _sub(s, [])
+    sub.playout, sub.fill_limit_s = True, 0.3
+    sub._fill_start(_ok(3, 10))
+    now[0] += 4
+    _live(sub, 3, 11, _ts_object(11, pcr=100 * _PCR_S))
+    assert sub._live_ready and sub.live_pcr[1] == int(1004 * 1e9)
+    _settle()
+
+
+@pytest.mark.parametrize('first, second', [
+    ((3, 12), (3, 13)), ((4, 0), (4, 1)), ((3, 11), (3, 13)),
+    ((3, 11), None)], ids=['gap', 'next group', 'gap later', 'new timebase'])
+async def test_a_clock_subscribe_ok_cannot_date_is_the_arrival(
+        monkeypatch, first, second):
+    now = [1000.0]
+    monkeypatch.setattr(msfts, '_loop_time', lambda: now[0])
+    s = _FillSession(18)
+    sub = _sub(s, [])
+    sub.playout = True
+    sub._fill_start(_ok(3, 10))
+    now[0] += 0.2
+    base = 100 * _PCR_S
+    _live(sub, *first, _ts_object(1, pcr=base))
+    jump = 10 * _MS if second else 60 * _PCR_S
+    now[0] += 0.01
+    _live(sub, *(second or (3, 12)), _ts_object(2, pcr=base + jump))
+    assert sub._live_ready
+    assert sub.live_pcr == (base, int(1000.2 * 1e9), 0x100)
     _settle()
 
 

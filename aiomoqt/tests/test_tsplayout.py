@@ -327,7 +327,7 @@ def _joined(p, age_ms, live_ms, start=0, at=BASE):
     beforehand. Returns each packet's release time after `at`, in ms."""
     objs = objects(cbr(age_ms + live_ms, start=start))
     raw = start + age_ms * 27_000
-    p.live_pcr = lambda: (raw % ((1 << 33) * 300), at)
+    p.live_pcr = lambda: (raw % ((1 << 33) * 300), at, PID)
     fetched = age_ms // 7
     for k, o in enumerate(objs):
         on = at + max(0, (k + 1) * 7 - 1 - age_ms) * MS
@@ -361,6 +361,62 @@ def test_a_join_without_a_live_pcr_is_timed_from_its_first():
     for k, o in enumerate(objects(cbr(70))):
         p.push(o, BASE, 3, k, src='fetch')
     assert (p.queue[0][0] - BASE) / MS == 300
+
+
+def _behind(p, late_ms, pid=PID):
+    """Push 2.1 s of live media into `p`, object k `late_ms(k)` behind the
+    live edge `p` is given. Returns each release after the edge, in ms."""
+    p.live_pcr = lambda: (0, BASE, pid)
+    for k, o in enumerate(objects(cbr(2100))):
+        p.push(o, BASE + (_on_time(k) + late_ms(k)) * MS, 3, k, src='live')
+    return [(t - BASE) / MS for t, _ in p.queue]
+
+
+def test_live_objects_late_in_the_join_go_out_at_once():
+    """The delay behind live grows to 450 ms over the first 350, then
+    shrinks to 0: nothing is dropped, and the set delay holds after it."""
+    def late(k):
+        at = 7 * k
+        return 200 + at * 250 // 350 if at < 350 else max(
+            0, 450 - (at - 350) * 4 // 5)
+    p = TsPlayout(300)
+    out = _behind(p, late)
+    assert len(out) == 2100
+    assert (p.model.late, p.model.breaks, p.dropped) == (0, 0, 0)
+    for k, t in enumerate(out):
+        o = k // 7
+        assert t == pytest.approx(max(k + 300, _on_time(o) + late(o)), abs=1)
+    assert max(t - k for k, t in enumerate(out)) > 440
+    assert all(t - k == pytest.approx(300, abs=1)
+               for k, t in enumerate(out) if k > 700)
+
+
+def test_packets_before_the_first_pcr_are_part_of_the_join():
+    p = TsPlayout(300)
+    p.live_pcr = lambda: (40 * 27_000, BASE, PID)
+    for k, o in enumerate(objects(cbr(700, every=40)[5:])):
+        p.push(o, BASE + (7 * k + 400) * MS, 3, k, src='live')
+    assert len(p.queue) == 695 and (p.model.late, p.dropped) == (0, 0)
+
+
+def test_after_the_join_late_objects_are_dropped_again():
+    p = TsPlayout(300)
+    out = _behind(p, lambda k: 400 if k == 250 else 100)
+    assert p.model.late == p.dropped == 7 and len(out) == 2093
+
+
+def test_a_join_that_never_catches_up_ends():
+    p = TsPlayout(300)
+    p.live_pcr = lambda: (0, BASE, PID)
+    for k, o in enumerate(objects(cbr(11_900))):
+        p.push(o, BASE + (_on_time(k) + 500) * MS, 3, k, src='live')
+    assert p.dropped == pytest.approx(1900, abs=10)
+
+
+def test_another_program_s_pcr_is_no_clock():
+    p = TsPlayout(300)
+    out = _behind(p, lambda k: 200, pid=PID + 1)
+    assert out[0] == pytest.approx(206 + 300, abs=1)
 
 
 def test_a_late_repair_after_the_join_still_counts():

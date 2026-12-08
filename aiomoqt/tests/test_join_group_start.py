@@ -1,6 +1,7 @@
 """The start of the open group on a join: its FETCH or fill goes by its own
 subscriber priority, a fill without one just ahead of live, and follows a
-REQUEST_UPDATE; cancel_fetch() stops a fill and leaves the subscription.
+REQUEST_UPDATE; cancel_fetch() stops a fill and leaves the subscription;
+MsftsTrackSubscriber gives a fill up once its rate shows it will be late.
 Two tracks per session, from a publisher and through the relay."""
 import asyncio
 import contextlib
@@ -8,10 +9,14 @@ import contextlib
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media import msfts
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests.test_msfts_fill import (
+    _PCR_S, _FillSession, _live, _obj, _ok, _settle, _sub, _ts_object,
+)
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import (
@@ -246,3 +251,74 @@ async def test_a_fill_is_cancelled_before_its_stream_opens(monkeypatch,
         assert await path.rx.await_fetch_done(b, timeout=10)
         assert a not in path.got and path.got[b] > _GROUP
         await _until(lambda: all(n > 10 for n in path.live.values()), "live")
+
+
+@pytest.mark.parametrize("flights, largest, kept", [
+    # 4 objects, and four round trips left: 8 + 16 + 32 + 64 at most.
+    ([4, 1], 110, True),
+    ([4, 1], 130, False),
+    # 8 objects a round trip, five in all: the growth expected wears off.
+    ([8, 8, 8, 1], 38, True),
+    ([8, 8, 8, 1], 50, False),
+    # A stall: the best round trip counts, not the last.
+    ([8, 1, 1], 40, True),
+], ids=["can double", "cannot double", "steady in time", "steady late",
+        "stalled"])
+async def test_a_fill_that_will_be_late_is_given_up_at_once(
+        monkeypatch, flights, largest, kept):
+    now = [1000.0]
+    monkeypatch.setattr(msfts, "_loop_time", lambda: now[0])
+    monkeypatch.setattr(msfts, "_srtt_s", lambda _s: 0.1)
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub.playout, sub.fill_limit_s = True, 0.5
+    sub._fill_start(_ok(3, largest))
+    rid, cb = next(iter(s.handlers.items()))
+    o = 0
+    for n in flights:
+        for _ in range(n):
+            cb(_obj(3, o, _ts_object(1, pcr=100 * _PCR_S)), 1316, 0, rid)
+            o += 1
+        now[0] += 0.101
+    assert s.cancelled == ([] if kept else [rid])
+    # Nothing of a fill given up goes out; live does, at once.
+    for k in (1, 2):
+        _live(sub, 3, largest + k, _ts_object(2, pcr=101 * _PCR_S + k))
+    assert [k for _, k, _ in out] == (list(range(o)) if kept
+                                      else [largest + 1, largest + 2])
+    _settle()
+
+
+async def test_a_short_round_trip_is_not_judged_by_a_few_ms(monkeypatch):
+    """A 1 ms round trip, 300 ms: a slow first 30 ms is no verdict."""
+    now = [1000.0]
+    monkeypatch.setattr(msfts, "_loop_time", lambda: now[0])
+    monkeypatch.setattr(msfts, "_srtt_s", lambda _s: 0.001)
+    s = _FillSession(18)
+    sub = _sub(s, [])
+    sub.playout, sub.fill_limit_s = True, 0.3
+    sub._fill_start(_ok(3, 2000))
+    rid, cb = next(iter(s.handlers.items()))
+    for o in range(12):
+        cb(_obj(3, o, _ts_object(1)), 1316, 0, rid)
+        now[0] += 0.005
+    assert s.cancelled == []
+    _settle()
+
+
+async def test_the_fill_budget_starts_with_the_first_object(monkeypatch):
+    """Nothing comes for longer than the limit, then the fill does."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out)
+    sub.playout, sub.fill_limit_s = True, 0.1
+    sub._fill_start(_ok(3, 1))
+    await asyncio.sleep(0.2)
+    rid, cb = next(iter(s.handlers.items()))
+    for o in range(2):
+        cb(_obj(3, o, _ts_object(1, pcr=100 * _PCR_S + o)), 1316, 0, rid)
+    assert s.cancelled == [] and sub._fill_due is not None
+    _live(sub, 3, 2, _ts_object(2, pcr=100 * _PCR_S + 2))
+    assert [k for _, k, _ in out] == [0, 1, 2]
+    await asyncio.sleep(0.15)
+    assert s.cancelled == [rid]
+    _settle()

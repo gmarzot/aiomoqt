@@ -242,7 +242,7 @@ async def test_two_tracks_fill_on_one_session(monkeypatch, tmp_path, fills,
         assert data.endswith(run), name
     for t in tracks:
         assert t.filled > 0 and t.fill_late == 0
-    raw, at = tracks[1].live_pcr
+    raw, at, _pid = tracks[1].live_pcr
     assert player.pcr_wall_ns(raw) == pytest.approx(at, abs=2000)
 
 

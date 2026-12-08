@@ -10,9 +10,11 @@ A gap of `break_ms` or more in the released media is an output break.
 A model late for RESYNC_MS with no packet on time re-buffers from the
 next object, as a player re-syncs (`rebuffers`).
 
-When a join's fetched objects come first, the first live PCR sets the
-clock. Those of them already due go out at once, for a decoder to catch
-up with, and are not late.
+With `live_pcr` the live edge at the join sets the clock. Until the join
+has caught up with it, packets already due go out at once, for a decoder
+to catch up with, and are not late: those fetched before the first live
+object, then live ones for at least the buffer and until one arrives
+within half of it, at most RESYNC_MS.
 
 The model runs for the configured buffer and for each of BUFFERS_MS at
 once, so one run answers every buffer size. Times are monotonic ns; each
@@ -162,7 +164,7 @@ class _Model:
         """Release one object whose packets are due at due0 + buffer +
         taus; the late ones, a prefix, are counted and with `emit`
         released at `avail`. Returns how many were late. With `catch_up`
-        the late ones leave no trace in the model."""
+        the late ones are released and not counted."""
         due0 += self.ns + self.shift
         k = bisect.bisect_left(taus, avail - due0)
         if catch_up:
@@ -180,8 +182,8 @@ class _Model:
             k = 0
         if not catch_up:
             self.late += k
-            if emit and k:
-                self._out(avail, break_ns)
+        if k and (self.last is not None if catch_up else emit):
+            self._out(avail, break_ns)
         if k < len(taus):
             if taus[-1] - taus[k] >= break_ns:
                 for t in taus[k:]:
@@ -293,12 +295,14 @@ class TsPlayout:
         self._off = wall_offset_ns
         self._rx_ns: Optional[int] = None
         self._src: Optional[str] = None
-        # The first live PCR (27 MHz) and its arrival, as `avail`, or None:
-        # the clock when a join's fetched objects come first.
-        self.live_pcr: Optional[Callable[[], Optional[Tuple[int, int]]]] = (
-            None)
-        # A live object has come; the object at hand is fetched, before it.
-        self._live = False
+        # A live PCR (27 MHz), when it is at the live edge, as `avail`, and
+        # its PID, or None: the clock. Read again until the rate is known.
+        self.live_pcr: Optional[
+            Callable[[], Optional[Tuple[int, int, int]]]] = None
+        # When the first live object came; the join, timed by `live_pcr`,
+        # has not caught up; the object at hand is part of it.
+        self._live_at: Optional[int] = None
+        self._joining = False
         self._catch_up = False
         self._jitter = 0.0
         # Objects whose packets wait for a PCR to place them: until two
@@ -328,8 +332,9 @@ class TsPlayout:
         go to the arrival log."""
         self._wall = avail + self.wall_offset_ns if wall_ns is None else wall_ns
         self._rx_ns, self._src = rx_ns, src
-        self._live = self._live or src != 'fetch'
-        self._catch_up = not self._live
+        if self._live_at is None and src != 'fetch':
+            self._live_at = avail
+        self._catch_up = self._live_at is None or self._joining
         self._off = self._wall - avail
         w = self._win
         if group is not None and obj is not None and self._location(
@@ -342,10 +347,21 @@ class TsPlayout:
         if self._hold:
             self._held.append((payload, avail, taus, self._catch_up))
             return
-        for held in self._held:
-            self._release(*held)
+        for held, at, when, catch_up in self._held:
+            self._release(held, at, when, catch_up or self._joining)
         self._held = []
         self._release(payload, avail, taus, self._catch_up)
+        if self._joining and taus:
+            self._joining = not self._caught_up(avail, taus[-1])
+
+    def _caught_up(self, avail: int, tau: int) -> bool:
+        if self.model is None:
+            return True
+        if self._live_at is None:
+            return False
+        since, buffer = avail - self._live_at, self.model.ns
+        return (since >= buffer and avail - (self._anchor or 0) - tau
+                <= buffer // 2 or since >= RESYNC_MS * 1_000_000)
 
     def switch(self, init: Optional[bytes] = None) -> None:
         """The stream goes on in the next track, whose initialization
@@ -507,11 +523,11 @@ class TsPlayout:
             self._offset = -raw
             self._last = (0, idx, avail)
             self._anchor = avail
-            live = self.live_pcr() if self._catch_up and self.live_pcr else None
-            if live is not None and (live[0] - raw) % _WRAP < _WRAP // 2:
-                self._anchor = live[1] - _ns((live[0] - raw) % _WRAP)
+            self._sync()
             self._log(raw, avail, 0)
             return 0
+        if self._rate is None:
+            self._sync()
         prev, at, prev_avail = last
         adj = raw + self._offset
         if adj < prev - _WRAP // 2:
@@ -539,6 +555,16 @@ class TsPlayout:
         tau = _ns(adj)
         self._log(raw, avail, tau)
         return tau
+
+    def _sync(self) -> None:
+        """Take the clock from `live_pcr`."""
+        live = self.live_pcr() if self.live_pcr else None
+        if live is None or live[2] != self.pcr_pid:
+            return
+        ahead = (live[0] + self._offset) % _WRAP
+        if ahead < _WRAP // 2:
+            self._anchor = live[1] - _ns(ahead)
+            self._joining = self._catch_up = True
 
     def pcr_wall_ns(self, raw: int) -> Optional[int]:
         """When the playout clock puts PCR `raw` (27 MHz), on the clock
