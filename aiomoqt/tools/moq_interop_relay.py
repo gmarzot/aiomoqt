@@ -6908,7 +6908,7 @@ def parse_args(argv=None):
                              "once a second: its transport as the relay "
                              "measures it and its subscriptions' queues. "
                              "sessions.json gives the session's "
-                             "sessionReference. Default: off")
+                             "session_reference. Default: off")
     parser.add_argument("--fanout", action="store_true",
                         help="Experimental: write a subgroup's later objects "
                              "to the subscribers in step on it with one "
@@ -8281,10 +8281,10 @@ async def _session_rows() -> list[dict]:
             "lane_stalls": 0, "lane_stalled_s": 0}
         cid = getattr(s, "correlation_id", None)
         if cid:
-            row["correlationId"] = cid.hex()
+            row["correlation_id"] = cid.hex()
         analytics = getattr(s, "_analytics_track", None)
         if analytics is not None:
-            row["sessionReference"] = analytics.reference
+            row["session_reference"] = analytics.reference
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue
@@ -8418,6 +8418,7 @@ class _Status:
                     await asyncio.to_thread(
                         relay_status.write_sessions, self.sessions_path,
                         {"generated": time.time(),
+                         "started": self.relay["started"],
                          "interval_s": SESSIONS_INTERVAL_S}, rows)
             except Exception:
                 logger.warning("relay: status write failed", exc_info=True)

@@ -58,5 +58,5 @@ the relay cannot measure as defined are absent.
 
 `sessionReference` is 16 random bytes in hexadecimal, made when the session
 first subscribes to the track. `--status-dir`'s private `sessions.json` has
-it too, so that a collector can join a client's reports with the relay's
+it too, as `session_reference`, so that a collector can join a client's reports with the relay's
 record of the session. Keep it out of logs and public files.

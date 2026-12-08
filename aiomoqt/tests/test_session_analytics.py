@@ -461,11 +461,11 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         assert all(ns[:1] != _NS for ns in relay._announced)
         assert all(ns[:1] != _NS for i in relay._sessions.values()
                    for ns in i["ns"])
-        rows = {r.get("correlationId"): r for r in await relay._session_rows()}
+        rows = {r.get("correlation_id"): r for r in await relay._session_rows()}
         for v in (one, two):
             assert rows[v.session.correlation_id.hex()][
-                "sessionReference"] == _own(v.reports[-1])["sessionReference"]
-        assert "sessionReference" not in rows[pub.correlation_id.hex()]
+                "session_reference"] == _own(v.reports[-1])["sessionReference"]
+        assert "session_reference" not in rows[pub.correlation_id.hex()]
 
 
 @requires_certs
@@ -635,8 +635,8 @@ async def test_the_reference_is_in_sessions_json_only(tmp_path):
                         for v in viewers}
                 for _ in range(100):
                     rows = await _listed(edge_root, 2)
-                    got = {r.get("correlationId"): r["sessionReference"]
-                           for r in rows if "sessionReference" in r}
+                    got = {r.get("correlation_id"): r["session_reference"]
+                           for r in rows if "session_reference" in r}
                     if got == want:
                         break
                     await asyncio.sleep(0.2)
@@ -646,7 +646,7 @@ async def test_the_reference_is_in_sessions_json_only(tmp_path):
                 assert {t["namespace"] for t in status["tracks"]} == {
                     "an/live"}
                 upstream = await _listed(origin_root, 2)
-                assert not any("sessionReference" in r for r in upstream)
+                assert not any("session_reference" in r for r in upstream)
     finally:
         if edge is not None:
             stop(edge)
