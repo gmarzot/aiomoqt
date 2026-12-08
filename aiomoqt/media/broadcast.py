@@ -101,6 +101,9 @@ class CatalogTrackPublisher(PublishedTrack):
     every publisher serving it (open_shared), so a group holds the same
     object on every relay; the emitter asks it for a group where it would
     open one itself.
+
+    With `catalog` None the track has no content yet: a SUBSCRIBE is
+    accepted and the first catalog published is sent to it.
     """
 
     # Queued when forwarding resumes: send the current catalog.
@@ -111,17 +114,21 @@ class CatalogTrackPublisher(PublishedTrack):
                          priority=CATALOG_PUBLISHER_PRIORITY,
                          fetch_history_bytes=CATALOG_FETCH_HISTORY)
         self.catalog = catalog
-        # The catalog track has content by construction: the current
-        # independent catalog stands at (next_group, 0) until the first
-        # group goes out, so SUBSCRIBE_OK says ContentExists and a joining
-        # FETCH relative to Largest finds it.
-        self._largest = (0, 0)
         self._updates: asyncio.Queue = asyncio.Queue()
         # A relay holding later groups would read a restarted 0 as stale.
         self._next_group = 0
         self._emitter: Optional[asyncio.Task] = None
         # The fan-out that opens this track's groups; see open_shared.
         self.shared: Optional[Any] = None
+        self._stand_in()
+
+    def _stand_in(self) -> None:
+        """Until the first group goes out the current catalog stands at
+        (next_group, 0), so SUBSCRIBE_OK says ContentExists and a joining
+        FETCH relative to Largest finds it."""
+        if (self.catalog is not None and not self._total_sent
+                and not (self._history is not None and len(self._history))):
+            self._largest = (self._next_group, 0)
 
     @property
     def next_group(self) -> int:
@@ -131,9 +138,7 @@ class CatalogTrackPublisher(PublishedTrack):
     @next_group.setter
     def next_group(self, group_id: int) -> None:
         self._next_group = group_id
-        if not self._total_sent and not (self._history is not None
-                                         and len(self._history)):
-            self._largest = (group_id, 0)
+        self._stand_in()
 
     def _serving(self) -> bool:
         return self._emitter is not None and not self._emitter.done()
@@ -206,7 +211,8 @@ class CatalogTrackPublisher(PublishedTrack):
         """FETCH from the catalog objects published; before any was, the
         current catalog is put at (next_group, 0) and groups go on past
         it."""
-        if self._history is not None and not len(self._history):
+        if (self.catalog is not None and self._history is not None
+                and not len(self._history)):
             group = self._next_group
             self._history.add(group, 0, self.catalog.to_json().encode(),
                               priority=self.priority)
@@ -269,6 +275,8 @@ class CatalogTrackPublisher(PublishedTrack):
 
         async def _emit_catalog():
             nonlocal can_append
+            if self.catalog is None:
+                return
             if self.shared is not None:
                 self.shared.open_group()
                 return
@@ -338,7 +346,8 @@ class MediaPublisher:
     session, with control demux by track name / request id.
 
     With `catalog` None no catalog track is published or served;
-    `catalog_track` stays, unpublished, so callers need no special case."""
+    `catalog_track` stays, unpublished, so callers need no special case.
+    expect_catalog() serves it ahead of its catalog."""
 
     def __init__(self, session, namespace: str,
                  catalog: Optional[Catalog]):
@@ -412,12 +421,25 @@ class MediaPublisher:
         else:
             track._sub_for(self.session).state = TrackState.ANNOUNCED
 
+    def expect_catalog(self) -> None:
+        """Before start(), on a publisher made with no catalog: offer the
+        catalog track with the others. A SUBSCRIBE for it is accepted and
+        gets the catalog that add_catalog() brings."""
+        self._by_name[CATALOG_TRACK_NAME] = self.catalog_track
+
     async def add_catalog(self, catalog: Catalog) -> None:
         """Serve `catalog` on the catalog track of a publisher made with
         none, offered as start() offered the other tracks."""
-        self.catalog_track.catalog = catalog
-        self._by_name[CATALOG_TRACK_NAME] = self.catalog_track
-        await self.publish_track(self.catalog_track)
+        track = self.catalog_track
+        if track.shared is None:
+            await track.publish_catalog(catalog)
+        else:
+            track.catalog = catalog
+        if not track._serving():
+            track._stand_in()
+        if CATALOG_TRACK_NAME not in self._by_name:
+            self._by_name[CATALOG_TRACK_NAME] = track
+            await self.publish_track(track)
 
     def remove_track(self, name: str) -> None:
         """Route nothing more to track `name`; a SUBSCRIBE for it is
@@ -595,12 +617,16 @@ class MediaSubscriber:
                 await self.session._await_response(fetch_msg.request_id)
         except MOQTRequestError as e:
             # Resubscribing would be a duplicate subscription (§5.1).
-            logger.warning(
-                f"MediaSubscriber: catalog joining FETCH refused ({e}); "
-                f"keeping the subscription. msf-01 §5 requires the fetch, "
-                f"and without it only a catalog still being republished "
-                f"will arrive — a late joiner to a settled broadcast gets "
-                f"nothing")
+            if not getattr(sub_ok, 'content_exists', 0):
+                logger.info("MediaSubscriber: no catalog published yet; "
+                            "waiting for the first")
+            else:
+                logger.warning(
+                    f"MediaSubscriber: catalog joining FETCH refused ({e}); "
+                    f"keeping the subscription. msf-01 §5 requires the "
+                    f"fetch, and without it only a catalog still being "
+                    f"republished will arrive — a late joiner to a settled "
+                    f"broadcast gets nothing")
         await asyncio.wait_for(self._have_catalog.wait(), timeout)
         await self._subscribe_media()
         return self.catalog
