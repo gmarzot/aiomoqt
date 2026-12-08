@@ -328,6 +328,8 @@ async def test_a_delayed_slice_behind_a_reset_one_is_delivered(draft,
                     rx, _NS, n, deadline_s=0.4,
                     on_frame=lambda f, g, o, n=n: got[n].append(
                         (g, o, bytes(f.payload))))
+                # Slice 8 can arrive first: the order would start there.
+                subs[n].order.start_at(0, 0)
                 await subs[n].subscribe()
             deadline = time.monotonic() + 15
             while (any(len(got[n]) < len(want) for n in names)
