@@ -77,7 +77,7 @@ def test_a_cancelled_fetch_counts_only_what_it_served(relay_tables):
     s.fetch_ok = lambda **kw: None
 
     async def _serve(request_id, objects, group_order=None, fin=True,
-                     stream_priority=None):
+                     stream_priority=None, chain=None):
         it = iter(objects)
         next(it)
         next(it)

@@ -4654,8 +4654,8 @@ class _MOQTSessionMixin:
         return sched
 
     # Subscriber priorities of this session's requests (§5.1.1): holder ->
-    # ((fetch, priority), on_change). Their distinct keys rank the data
-    # bands, every FETCH after every subscription.
+    # ((priority, fetch), on_change). Their distinct keys rank the data
+    # bands, a FETCH after the subscriptions of its priority.
     _prio_holders: Optional[dict] = None
     _prio_ranks: Optional[dict] = None
     # ((subscriber priority, fetch), discipline) -> band_table() result.
@@ -6253,7 +6253,8 @@ class _MOQTSessionMixin:
     async def serve_fetch(self, request_id: int, objects, *,
                           group_order: int = GroupOrder.ASCENDING,
                           fin: bool = True,
-                          stream_priority: Optional[int] = None) -> int:
+                          stream_priority: Optional[int] = None,
+                          chain: Optional[Tuple[int, int]] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -6264,10 +6265,13 @@ class _MOQTSessionMixin:
         fetch_ok() first (its End Location must be known). Returns the
         stream id. Cancelled mid-way, it resets the stream (§5.2); a
         failure resets it too. `stream_priority` is the stream's transport
-        band; None leaves the session default."""
+        band; None leaves the session default. `chain` is the transport
+        stream chain it joins and its rank there (set_stream_chain)."""
         stream_id = await self.open_uni_stream()
         if stream_priority is not None:
             self.set_stream_priority(stream_id, stream_priority)
+        if chain is not None:
+            self.set_stream_chain(stream_id, *chain)
         header = FetchHeader(request_id=request_id)
         prior = None
         if self._served_fetch_streams is None:
@@ -6319,6 +6323,7 @@ class _MOQTSessionMixin:
                          subscription_filter: Optional[LocationFilter] = None,
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
+                         chain: Optional[Tuple[int, int]] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -6349,7 +6354,8 @@ class _MOQTSessionMixin:
                          else FETCH_FLAGS_END_UNKNOWN))
         return await self.serve_fetch(msg.request_id, objects,
                                       group_order=int(order),
-                                      stream_priority=stream_priority)
+                                      stream_priority=stream_priority,
+                                      chain=chain)
 
     def fetch_error(
         self,

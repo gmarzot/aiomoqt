@@ -1145,8 +1145,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     With `fill`, a direct subscribe() also asks for the open group from
     Object 0 up to the Largest Object SUBSCRIBE_OK reports: d20+ by
     FILL_PARAMETERS (d22 §3.4), earlier drafts by a Relative Joining
-    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2), one subscriber
-    priority ahead of live, and cancelled once given up. The order
+    FETCH with Joining Start 0 (d16 §9.16.2, d18 §10.12.2), at the
+    subscription's priority, and cancelled once given up. The order
     starts at that group's head, so fill and live objects go out as one
     run: fill objects go out as they come, however old, for a decoder to
     catch up to live with. With a budget or `playout` they wait for the
@@ -1223,7 +1223,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.on_end: Optional[Callable[[], None]] = None
         self.on_done = self._done
         self.repair_priority = MOQT_DEFAULT_PRIORITY + 1
-        self.fill_priority = MOQT_DEFAULT_PRIORITY - 1
+        self._priority: Optional[int] = None
         self.fill = fill
         self.fill_limit_s: Optional[float] = None
         self.playout = False
@@ -1268,7 +1268,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
-        self.fill_priority = max(0, live - 1)
+        self._priority = priority
         self.asked_at = _loop_time()
         if self.fill and self.trackname is not None and not args and not (
                 kwargs.keys() & {'filter_type', 'location_filter'}):
@@ -1285,7 +1285,6 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             return
         params = dict(kwargs.get('parameters') or {})
         params[D20ParamType.FILL_PARAMETERS] = {
-            ParamType.SUBSCRIBER_PRIORITY: self.fill_priority,
             ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
         kwargs['parameters'] = params
 
@@ -1327,7 +1326,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 msg = session.joining_fetch(
                     ok.request_id, joining_start=0,
                     fetch_type=FetchType.RELATIVE_JOINING,
-                    subscriber_priority=self.fill_priority)
+                    subscriber_priority=self._priority)
             except Exception as e:
                 logger.warning(f"msfts: {self.trackname}: joining FETCH "
                                f"not sent: {e}")

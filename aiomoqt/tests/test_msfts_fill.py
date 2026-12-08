@@ -201,7 +201,6 @@ async def test_d20_asks_by_fill_parameters():
     params = kwargs['parameters']
     assert params[ParamType.DELIVERY_TIMEOUT] == 500
     assert params[D20ParamType.FILL_PARAMETERS] == {
-        ParamType.SUBSCRIBER_PRIORITY: 127,
         ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
     kwargs['on_sent'](7)
     assert s.handlers == {7: sub._on_fill_object}

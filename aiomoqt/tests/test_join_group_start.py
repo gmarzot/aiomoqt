@@ -1,6 +1,7 @@
-"""The start of the open group on a join: its FETCH or fill goes by its own
-subscriber priority, a fill without one just ahead of live, and follows a
-REQUEST_UPDATE; cancel_fetch() stops a fill and leaves the subscription;
+"""The start of the open group on a join: at its subscription's priority its
+fill or joining FETCH goes ahead of that track's live streams, in the
+track's own turn, so another track's are not held up; with one of its own
+it goes by that. cancel_fetch() stops a fill and leaves the subscription;
 MsftsTrackSubscriber gives a fill up once its rate shows it will be late.
 Two tracks per session, from a publisher and through the relay."""
 import asyncio
@@ -19,9 +20,7 @@ from aiomoqt.tests.test_msfts_fill import (
 )
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import (
-    GroupOrder, MOQTMessageType, ParamType, fill_band, stream_band_table,
-)
+from aiomoqt.types import GroupOrder, MOQTMessageType, ParamType
 
 _NS = "relay/start"
 _NAMES = ("a", "b")
@@ -34,35 +33,36 @@ _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
 _HOPS = pytest.mark.parametrize("hop", ["publisher", "relay"])
 
 
-def test_fill_band_is_one_level_ahead_within_its_subscriber_priority():
-    table = stream_band_table(1, 3, discipline="fifo")
-    assert fill_band(table, 255) == table[255] - 2
-    assert fill_band(table, 0) == table[0]
-
-
 def _port(case, draft, use_quic, hop):
     return (42700 + 12 * case + 4 * [18, 20, 22].index(draft)
             + 2 * (hop == "relay") + (not use_quic))
 
 
 class _Path:
-    """`rx` subscribes to both tracks; `bands` has the latest band of each
-    stream and `fetches` the (session, stream) that serves each of its
-    Request IDs, every object of which takes 5 ms."""
+    """`rx` subscribes to both tracks; `bands` and `chains` have the latest
+    band, and the chain and rank, of each stream and `fetches` the (session,
+    stream) that serves each of its Request IDs, every object of which
+    takes 5 ms."""
 
     def __init__(self, monkeypatch):
         self.rx = None
         self.live = dict.fromkeys(_NAMES, 0)
         self.got: dict = {}
         self.bands: dict = {}
+        self.chains: dict = {}
         self.fetches: dict = {}
         path = self
         orig_set = _MOQTSessionMixin.set_stream_priority
+        orig_chain = _MOQTSessionMixin.set_stream_chain
         orig_write = _MOQTSessionMixin.stream_write_drain
 
         def spy_set(self, stream_id, priority):
             path.bands[self, stream_id] = priority
             return orig_set(self, stream_id, priority)
+
+        def spy_chain(self, stream_id, chain, order):
+            path.chains[self, stream_id] = (chain, order)
+            return orig_chain(self, stream_id, chain, order)
 
         async def paced(self, stream_id, data, *args, **kw):
             rid = next((r for r, s in (self._served_fetch_streams or {}).items()
@@ -72,6 +72,7 @@ class _Path:
                 await asyncio.sleep(0.005)
             return await orig_write(self, stream_id, data, *args, **kw)
         monkeypatch.setattr(_MOQTSessionMixin, "set_stream_priority", spy_set)
+        monkeypatch.setattr(_MOQTSessionMixin, "set_stream_chain", spy_chain)
         monkeypatch.setattr(_MOQTSessionMixin, "stream_write_drain", paced)
 
     def serves(self, session):
@@ -82,6 +83,9 @@ class _Path:
 
     def band(self, request_id):
         return self.bands[self.fetches[request_id]]
+
+    def chain(self, request_id):
+        return self.chains.get(self.fetches[request_id])
 
     def table(self, priority=128):
         session = next(iter(self.fetches.values()))[0]
@@ -151,24 +155,32 @@ async def _until(cond, what, timeout=8.0):
         pytest.fail(f"timed out: {what}")
 
 
+def _ahead(ok):
+    """The rank before the open group's in its track's chain."""
+    return ok.track_alias + 1, ok.largest_group_id - 1
+
+
 @requires_certs
 @_HOPS
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", [20, 22])
-async def test_a_fill_goes_ahead_of_live(monkeypatch, draft, use_quic, hop):
+async def test_a_fill_goes_ahead_of_its_track_s_live(monkeypatch, draft,
+                                                     use_quic, hop):
     async with _path(monkeypatch, _port(0, draft, use_quic, hop), draft,
                      use_quic, hop) as path:
-        a = (await path.subscribe("a", parameters={_FILL: _START})).request_id
+        ok = await path.subscribe("a", parameters={_FILL: _START})
+        a = ok.request_id
         b = (await path.subscribe("b", parameters={
             _FILL: {**_START, _PRIO: 127}})).request_id
         await _until(lambda: path.got.get(a) and path.got.get(b), "fills")
-        live = path.table()[128]
-        assert path.band(a) == live - 2
-        assert path.band(b) < min(path.table())
+        assert path.chain(a) == _ahead(ok)
+        assert path.band(a) == path.table()[128]
+        # Its own subscriber priority: ahead of both tracks, in no chain.
+        assert path.chain(b) is None and path.band(b) < min(path.table())
         await path.rx.request_update(a, parameters={_PRIO: 200},
                                      wait_response=True)
         moved = path.table(200)[128]
-        assert path.band(a) == moved - 2 > path.table()[128], path.bands
+        assert path.band(a) == moved > path.table()[128], path.bands
         assert path.band(b) < min(path.table())
         for rid in (a, b):
             assert await path.rx.await_fetch_done(rid, timeout=10)
@@ -179,8 +191,7 @@ async def test_a_fill_goes_ahead_of_live(monkeypatch, draft, use_quic, hop):
 @requires_certs
 @_HOPS
 @_TRANSPORTS
-async def test_a_descending_fill_shares_the_live_band(monkeypatch, use_quic,
-                                                      hop):
+async def test_a_descending_fill_is_not_put_first(monkeypatch, use_quic, hop):
     async with _path(monkeypatch, _port(1, 22, use_quic, hop), 22, use_quic,
                      hop) as path:
         fill = {**_START, ParamType.GROUP_ORDER: GroupOrder.DESCENDING}
@@ -188,25 +199,33 @@ async def test_a_descending_fill_shares_the_live_band(monkeypatch, use_quic,
                 for n in _NAMES]
         await _until(lambda: all(path.got.get(r) for r in rids), "fills")
         assert {path.band(r) for r in rids} == {path.table()[128]}
+        assert {path.chain(r) for r in rids} == {None}
 
 
 @requires_certs
 @_HOPS
 @_TRANSPORTS
+@pytest.mark.parametrize("prio", [None, 127, 129])
 async def test_a_joining_fetch_goes_by_its_priority(monkeypatch, use_quic,
-                                                    hop):
-    async with _path(monkeypatch, _port(1, 18, use_quic, hop), 18, use_quic,
-                     hop) as path:
-        fetches = {}
-        for name, prio in zip(_NAMES, (127, 129)):
-            ok = await path.subscribe(name)
-            fetches[prio] = path.rx.joining_fetch(
-                ok.request_id, joining_start=1,
-                subscriber_priority=prio).request_id
-        await _until(lambda: all(path.got.get(r) for r in fetches.values()),
-                     "FETCHes")
-        assert path.band(fetches[127]) < min(path.table())
-        assert path.band(fetches[129]) > max(path.table())
+                                                    hop, prio):
+    """At its subscription's, ahead of that track's live."""
+    case = 4 + [None, 127, 129].index(prio)
+    async with _path(monkeypatch, _port(case, 18, use_quic, hop), 18,
+                     use_quic, hop) as path:
+        await path.subscribe("b")
+        ok = await path.subscribe("a")
+        rid = path.rx.joining_fetch(ok.request_id, joining_start=1,
+                                    subscriber_priority=prio).request_id
+        await _until(lambda: path.got.get(rid), "FETCH")
+        assert path.chain(rid) == (None if prio else _ahead(ok))
+        band, live = path.band(rid), path.table()
+        if prio is None:
+            assert band == live[128]
+        elif prio == 127:
+            assert band < min(live)
+        else:
+            assert band > max(live)
+        assert await path.rx.await_fetch_done(rid, timeout=10)
 
 
 @requires_certs

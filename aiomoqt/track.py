@@ -35,7 +35,7 @@ from .types import (
     FetchType, MOQTRequestError, MOQTStreamStopped, ParamType, FilterType,
     ForwardingPreference, GroupOrder, LOC_TIMESTAMP, ObjectStatus,
     RequestErrorCode, StreamResetCode, SubscribeDoneCode,
-    SCHEDULING, STREAM_BAND_PADDING, fill_band, to_stream_priority,
+    SCHEDULING, STREAM_BAND_PADDING, to_stream_priority,
 )
 from .delivery import (
     PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, HeadTrace,
@@ -559,7 +559,8 @@ class _Subscription:
         # tasks serving them.
         self.fill_streams = 0
         self.fills: set = set()
-        # Request ID -> moves the open fill stream to its band now.
+        # Request ID -> moves the open stream of a fill, or of a joining
+        # FETCH sent in this subscription's turn, to its band now.
         self.fill_rebands: Dict[int, Callable] = {}
         # The subscription's Location Filter and group order, for fills.
         self.location_filter = None
@@ -901,11 +902,10 @@ class PublishedTrack(Track):
 
     def _stream_band(self, session, priority: Optional[int] = None,
                      sub=None, subscriber_priority: Optional[int] = None,
-                     fetch: bool = False, fill: bool = False) -> int:
+                     fetch: bool = False) -> int:
         """Transport band for this track's data streams on `session`, under
         the peer's subscriber priority (§5.1.2) or `subscriber_priority`;
-        with `fetch`, for a FETCH, below that priority's live ones; with
-        `fill`, for a fill, ahead of its publisher priority's."""
+        with `fetch`, for a FETCH, below that priority's live ones."""
         if self.stream_priority is not None:
             if fetch:
                 return min(self.stream_priority + 2, STREAM_BAND_PADDING - 1)
@@ -921,8 +921,6 @@ class PublishedTrack(Track):
         disc = self._scheduling(session)
         if fetch:
             return table(subscriber_priority, disc, fetch=True)[pub]
-        if fill:
-            return fill_band(table(subscriber_priority, disc), pub)
         return table(subscriber_priority, disc)[pub]
 
     def _set_priority(self, sub, request_id: int,
@@ -965,6 +963,21 @@ class PublishedTrack(Track):
                 and self._scheduling(session) == "chain"):
             return track_alias + 1
         return None
+
+    def _head_rank(self, session, sub, priority: Optional[int],
+                   order: Optional[int], largest) -> Optional[Tuple[int, int]]:
+        """The chain, and rank in it, that send a fill or joining FETCH up
+        to `largest` ahead of its subscription's live streams, in the
+        track's own turn (d22 §5.1.2 rule 4); None for one of another
+        `priority` or not in ascending order, and in group 0, which has no
+        rank before it."""
+        asc = GroupOrder.ASCENDING
+        chain = self._chain(session, sub.track_alias)
+        if (chain is None or not largest or not largest[0]
+                or priority not in (None, sub.priority)
+                or (order or asc) != asc or (sub.group_order or asc) != asc):
+            return None
+        return chain, largest[0] - 1
 
     def _add_delivery(self, sub) -> None:
         """Give a peer its delivery of the object sequence under its
@@ -1675,14 +1688,8 @@ class PublishedTrack(Track):
             rid = msg.request_id
             fill = msg.parameters[D20ParamType.FILL_PARAMETERS]
             prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
-            # d22 §5.1.2 rules 3 and 4: older groups, and the start of the
-            # open one, go first only in ascending order.
-            orders = {int(o or GroupOrder.ASCENDING) for o in (
-                sub.group_order,
-                fill.get(ParamType.GROUP_ORDER) or sub.group_order)}
             band = partial(self._stream_band, session, sub=sub,
-                           subscriber_priority=prio,
-                           fill=orders == {int(GroupOrder.ASCENDING)})
+                           subscriber_priority=prio)
             reband = partial(self._reband_fetch, session, rid, band)
             holder = ('fill', id(self), rid)
             if prio is None:
@@ -1693,7 +1700,11 @@ class PublishedTrack(Track):
                 await session.serve_fill(
                     msg, self._history, largest,
                     subscription_filter=sub.location_filter,
-                    group_order=sub.group_order, stream_priority=band())
+                    group_order=sub.group_order, stream_priority=band(),
+                    chain=self._head_rank(
+                        session, sub, prio,
+                        fill.get(ParamType.GROUP_ORDER) or sub.group_order,
+                        largest))
             finally:
                 sub.fill_rebands.pop(rid, None)
                 if prio is not None:
@@ -1832,17 +1843,28 @@ class PublishedTrack(Track):
         prio = getattr(msg, 'subscriber_priority', None)
         prio = 128 if prio is None else prio
         holder = ('fetch', id(self), rid)
-        band = partial(self._stream_band, session, subscriber_priority=prio,
-                       fetch=True)
+        sub = (self._sub_of(session, msg.joining_request_id)
+               if _is_joining(msg.fetch_type) else None)
+        chain = None if sub is None else self._head_rank(
+            session, sub, prio, int(order), last)
+        if chain is None:
+            sub = None
+        band = (partial(self._stream_band, session, subscriber_priority=prio,
+                        fetch=True) if sub is None
+                else partial(self._stream_band, session, sub=sub))
+        reband = partial(self._reband_fetch, session, rid, band)
         hold = getattr(session, 'hold_subscriber_priority', None)
-        if hold is not None:
-            hold(holder, prio, partial(self._reband_fetch, session, rid, band),
-                 fetch=True)
+        if sub is not None:
+            sub.fill_rebands[rid] = reband
+        elif hold is not None:
+            hold(holder, prio, reband, fetch=True)
         try:
             await session.serve_fetch(rid, objects, group_order=int(order),
-                                      stream_priority=band())
+                                      stream_priority=band(), chain=chain)
         finally:
-            if hold is not None:
+            if sub is not None:
+                sub.fill_rebands.pop(rid, None)
+            elif hold is not None:
                 hold(holder, None)
             session._request_cancel_handlers.pop(rid, None)
             session._unbind_request(rid)
