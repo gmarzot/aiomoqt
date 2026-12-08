@@ -10,7 +10,7 @@ datagram's header get the egress SNS id, every other byte is copied. Data
 that arrives before its SNS waits in a bounded stash.
 
 When a route moves, new streams take the new next hop and streams in
-flight finish on the old one, whose set is withdrawn once they end.
+flight finish on the old one, whose set is withdrawn SNS_HOLD_S later.
 Tracks this node receives are decoded by the session as on a leaf.
 """
 import asyncio
@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 # How long a source's subscribe seqs are kept after it becomes
 # unreachable, as moq-fabric's kSubscribeSeqRetention.
 SUB_MARK_RETAIN_S = 30.0
+# A set no longer wanted is withdrawn this long after its last use, so that
+# the SNS_WD passes none of its data.
+SNS_HOLD_S = 2.0
 # Data held per session for SNS ids not yet advertised.
 STASH_MAX_BYTES = 1 << 20
 STASH_MAX_ITEMS = 1024
@@ -108,9 +111,9 @@ class _Out:
 
 class Egress:
     """One ingress set's share on one next-hop session. A draining one
-    opens no streams and is withdrawn once its streams end."""
+    opens no streams and is withdrawn SNS_HOLD_S after its last use."""
     __slots__ = ("session_id", "sns", "streams", "drain", "stream_count",
-                 "bytes")
+                 "bytes", "used", "ending", "timer")
 
     def __init__(self, session_id: int, sns: NodeSet):
         self.session_id = session_id
@@ -120,6 +123,11 @@ class Egress:
         self.drain = False
         self.stream_count = 0
         self.bytes = 0
+        # When a stream last ended or a datagram was sent.
+        self.used: Optional[float] = None
+        # Ended streams with bytes still to write.
+        self.ending: List[_Out] = []
+        self.timer: Optional[asyncio.TimerHandle] = None
 
 
 class Ingress:
@@ -453,17 +461,38 @@ class Transit:
             else:
                 eg.sns = NodeSet(eg.sns.sns_id, ing.sns.priority, members)
                 eg.drain = False
+                if eg.timer is not None:
+                    eg.timer.cancel()
+                    eg.timer = None
             self._send(session, MsgType.SNS_ADV, eg.sns)
             self._sns_event("sns_forwarded", session, ing, eg.sns)
         for sid, eg in list(ing.egress.items()):
-            if sid in want:
-                continue
-            if eg.streams:
+            if sid not in want:
                 eg.drain = True
-            else:
-                self._release(ing, eg)
+                self._release_idle(ing, eg)
+
+    def _release_idle(self, ing: Ingress, eg: Egress) -> None:
+        """Withdraw a draining set once unused for SNS_HOLD_S."""
+        if eg.timer is not None:
+            eg.timer.cancel()
+            eg.timer = None
+        if not eg.drain or eg.streams:
+            return
+        eg.ending = [out for out in eg.ending if out.queue]
+        now = time.monotonic()
+        if eg.ending:
+            eg.used = now
+        wait = 0.0 if eg.used is None else eg.used + SNS_HOLD_S - now
+        if wait > 0:
+            eg.timer = asyncio.get_running_loop().call_later(
+                wait, self._release_idle, ing, eg)
+        else:
+            self._release(ing, eg)
 
     def _release(self, ing: Ingress, eg: Egress) -> None:
+        if eg.timer is not None:
+            eg.timer.cancel()
+            eg.timer = None
         if ing.egress.get(eg.session_id) is eg:
             del ing.egress[eg.session_id]
         session = self.node.sessions.get(eg.session_id)
@@ -578,8 +607,11 @@ class Transit:
                 out.reset(reset)
             if eg.streams.get(stream_id) is out:
                 del eg.streams[stream_id]
-            if eg.drain and not eg.streams and ing is not None:
-                self._release(ing, eg)
+            eg.used = time.monotonic()
+            if out.queue:
+                eg.ending = [o for o in eg.ending if o.queue] + [out]
+            if eg.drain and ing is not None:
+                self._release_idle(ing, eg)
         st.outs = []
 
     def stream_reset(self, session: PeerSession, stream_id: int,
@@ -622,6 +654,7 @@ class Transit:
                 self.datagrams += 1
                 proto.tx_datagrams += 1
                 eg.bytes += len(data)
+                eg.used = time.monotonic()
             else:
                 self.datagrams_dropped += 1
 
@@ -704,7 +737,11 @@ class Transit:
                     self._release(ing, eg)
                 self.ingress.pop(key, None)
             else:
-                ing.egress.pop(sid, None)
+                eg = ing.egress.pop(sid, None)
+                if eg is not None and eg.timer is not None:
+                    eg.timer.cancel()
+                if ing.withdrawn and not ing.egress:
+                    del self.ingress[key]
         for key in [k for k in self._in if k[0] == sid]:
             del self._in[key]
         self._stash.pop(sid, None)
