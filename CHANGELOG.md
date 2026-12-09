@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay queues at most 16 MiB or 0.25 s of a track, whichever is more, for a subscriber inside its deadline, and 4 MiB or 0.25 s once it has fallen behind, until it has kept up for a deadline; it could queue 5 s at any bitrate, so one slower than a fast track ran seconds behind. The lanes' `--cache-bytes` limit is checked as they grow, not every 2 s.
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
 - aiomoqt-relay no longer loses objects where a joining FETCH and the subscription meet (drafts 16 and 18), and answers a FETCH or fill with objects that arrived just after it asked for a pause from its cache.
 - moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.

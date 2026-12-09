@@ -642,6 +642,192 @@ async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
         lane.stop()
 
 
+class _Clock:
+    """A relay lane whose viewer takes nothing until told to, offered live
+    objects `size` bytes long at the test's own times."""
+
+    def __init__(self, monkeypatch, deadline=5.0, name=b"t"):
+        self.now = time.monotonic()
+        monkeypatch.setattr(relay.time, "monotonic", lambda: self.now)
+        self.tx = 0
+        track = relay._RelayedTrack(((b"ns",), name))
+        track._tx_queued = lambda _session, _floor=None: self.tx
+        self.lane = relay._RelayLane(
+            track, track.add_downstream(_Fake(blocked=True), 1, 1))
+        self.lane.deadline = deadline
+        self.gid = 0
+
+    def offer(self, size, n=1, dt=0.0, group=10):
+        """`n` objects `dt` apart, a new group every `group`."""
+        for i in range(n):
+            if i % group == 0:
+                self.gid += 1
+            self.lane.offer(relay._item(
+                self.gid, True, 0, i % group, b"x" * size, None, 128, None,
+                None, {}, None, self.now))
+            self.now += dt
+
+    def drain(self):
+        self.lane._drop_below(self.gid + 1, count=False)
+
+
+@pytest.fixture
+def lone_lanes(monkeypatch):
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lane_due", [])
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_bytes", 0)
+    monkeypatch.setattr(relay, "_lane_grown", 0)
+
+
+@pytest.mark.parametrize("mbps,seconds,sheds", [
+    (16, 3.5, False),            # a link that dips for 3.5 s
+    (25, 4.9, False),
+    (40, 3.0, False),
+    (40, 4.0, True),
+    (1000, 0.24, False),         # 30 MB, but inside LANE_CAP_S
+    (1000, 0.3, True),
+])
+async def test_a_lane_inside_its_deadline_sheds_past_lane_cap_bytes(
+        monkeypatch, lone_lanes, caplog, mbps, seconds, sheds):
+    c = _Clock(monkeypatch)
+    n = int(120 * seconds)
+    c.offer(int(mbps * 1e6 / 8 / 120), n, 1 / 120)
+    assert bool(c.lane.sheds) is sheds, c.lane.bytes
+    rate = mbps * 1e6 / 8 * (relay.LANE_CAP_S + 2 / 120)
+    assert c.lane.bytes <= max(relay.LANE_CAP_BYTES, rate)
+    if sheds:
+        assert c.lane.cut_code == StreamResetCode.CANCELLED
+        assert f"at its {relay.LANE_CAP_BYTES}-byte cap" in caplog.text
+    c.lane.stop()
+
+
+async def test_a_lane_that_shed_is_held_to_lane_bytes_until_it_keeps_up(
+        monkeypatch, lone_lanes):
+    c = _Clock(monkeypatch)
+    lane, size = c.lane, 100_000
+    c.offer(size, 200, 0.01)
+    assert lane.sheds == 1
+    # Never drained: it sheds at LANE_BYTES, however long that lasts.
+    for _ in range(4):
+        c.offer(size, 100, 0.03)
+        assert lane.bytes <= relay.LANE_BYTES
+    # Kept up, but for less than its deadline.
+    c.drain()
+    c.offer(size, 10, 0.2)
+    c.drain()
+    shed = lane.shed
+    c.offer(size, 60, 0.01)
+    assert lane.shed > shed and lane.bytes <= relay.LANE_BYTES
+    # Kept up for its deadline: the whole allowance again.
+    c.drain()
+    c.now += 5.1
+    shed = lane.shed
+    c.offer(size, 150, 0.01)
+    assert lane.shed == shed and lane.bytes > relay.LANE_BYTES
+    lane.stop()
+
+
+async def test_a_late_lane_is_held_to_lane_bytes_too(monkeypatch, lone_lanes):
+    c = _Clock(monkeypatch, deadline=1.0)
+    c.offer(1000, 2)
+    c.now += 1.5
+    relay._time_lanes(c.now)
+    c.offer(1000)
+    assert c.lane.sheds == 1 and not c.lane._capped
+    c.offer(100_000, 60, 0.01)
+    assert c.lane.bytes <= relay.LANE_BYTES and c.lane._capped
+    c.lane.stop()
+
+
+async def test_an_old_transport_count_neither_sheds_nor_holds_a_lane(
+        monkeypatch, lone_lanes):
+    c = _Clock(monkeypatch)
+    lane = c.lane
+    # Read while the transport was full, which it no longer is.
+    lane.tx_bytes = relay.LANE_CAP_BYTES
+    c.offer(1000)
+    assert lane.sheds == 0 and lane.tx_bytes == 0
+    lane._tight_until = until = c.now + 1.0
+    lane.tx_bytes = relay.LANE_BYTES - 5000
+    c.offer(1000)
+    assert lane._tight_until == until and lane.tx_bytes == 0
+    c.tx = relay.LANE_BYTES - 5000
+    lane.tx_bytes = c.tx
+    c.offer(1000)
+    assert lane._tight_until == c.now + 5.0
+    lane.stop()
+
+
+async def test_the_budget_is_counted_as_the_lanes_grow(monkeypatch, lone_lanes):
+    budget, size = 8 << 20, 50_000
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", budget)
+    counts = []
+    real = relay._held_by_lanes
+    monkeypatch.setattr(relay, "_held_by_lanes",
+                        lambda: counts.append(1) or real())
+    a, b = (_Clock(monkeypatch, name=n) for n in (b"a", b"b"))
+    peak = 0
+    for _ in range(400):
+        for c in (a, b):
+            c.offer(size)
+        await _settle(2)
+        peak = max(peak, a.lane.bytes + b.lane.bytes)
+        if relay._lanes_over_budget:
+            break
+    assert relay._lanes_over_budget
+    assert budget < peak <= budget + budget // 64 + 4 * (size + 1000), peak
+    assert len(counts) <= 3, len(counts)
+    assert a.lane.bound == b.lane.bound == relay.LANE_BYTES
+    for c in (a, b):
+        c.lane.stop()
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_slow_viewer_of_two_fast_tracks_stays_inside_the_cap(
+        use_quic, relay_tables, monkeypatch):
+    # Inside the 5 s lag limit throughout: only the byte limits can shed.
+    cap, tight = 600_000, 200_000
+    monkeypatch.setattr(relay, "LANE_CAP_BYTES", cap)
+    monkeypatch.setattr(relay, "LANE_BYTES", tight)
+    port = _BASE_PORT + 24 + 2 * (not use_quic)
+    names = ("video", "alt")
+    fast = {n: _Sub() for n in names}
+    slow = {n: _Sub() for n in names}
+    async with _relay(port, use_quic, 18) as connect:
+        pub = await connect()
+        for name in names:
+            PublishedTrack(pub, namespace=_NS, trackname=name, object_size=_OBJ,
+                           group_size=5, rate=_RATE).attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        s_fast, s_slow = await connect(), await connect()
+        for name in names:
+            await fast[name].subscribe(s_fast, name)
+        tracks = [relay._tracks[(relay._ns_tuple(_NS), n.encode())]
+                  for n in names]
+        before = {id(d.session) for d in tracks[0].downstream}
+        for name in names:
+            await slow[name].subscribe(s_slow, name)
+        ds = [next(d for d in t.downstream if id(d.session) not in before)
+              for t in tracks]
+        _slow_down(ds[0].session, delay=0.5)
+        held = [0, 0]
+        for _ in range(350):
+            await asyncio.sleep(0.01)
+            held = [max(h, d.lane.bytes if d.lane else 0)
+                    for h, d in zip(held, ds)]
+        sheds = [d.lane.sheds for d in ds]
+        sent = [t._objects_in for t in tracks]
+
+    assert all(sheds), sheds
+    assert all(tight < h <= cap + _OBJ + 1000 for h in held), held
+    for i, name in enumerate(names):
+        assert fast[name].count >= sent[i] - _RATE, (fast[name].count, sent)
+        codes = {code for clean, code in slow[name].ends.values() if not clean}
+        assert codes <= {StreamResetCode.CANCELLED}, slow[name].ends
+
+
 @requires_certs
 @pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])

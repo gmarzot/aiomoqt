@@ -11,12 +11,13 @@ Limits:
   * Authorization only with --auth-key: SETUP and each request are
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet or while the lanes
-    together hold more than --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
-    streams reset.
+    subscriber holding what its deadline covers, up to LANE_CAP_BYTES or
+    LANE_CAP_S, whichever is more, counting its queued live objects and
+    what its streams still hold in the transport: a subscriber that falls
+    further behind loses whole groups, their streams reset, and is held
+    to LANE_BYTES or LANE_CAP_S until it has kept up for its deadline.
+    LANE_BYTES alone without a deadline, or while the lanes together hold
+    more than --cache-bytes.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -52,8 +53,7 @@ Limits:
     the group. A subscriber whose oldest unsent live object, in the lane
     or still in the transport, is past that deadline sheds whole groups,
     also reset with DELIVERY_TIMEOUT; a catalog track keeps its newest.
-    Once the lanes together pass --cache-bytes, each is also held to
-    LANE_BYTES, shedding with CANCELLED. Past the track's
+    Past its byte limit (above) a lane sheds with CANCELLED. Past the track's
     MAX_CACHE_DURATION an object is neither sent nor served from the
     cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -382,6 +382,11 @@ _hold_until = None
 # --lag-limit: delivery deadline in seconds for live objects on a lane
 # with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
+# Bytes one subscriber may be behind on a track inside its deadline, and the
+# seconds it may be behind whatever the bytes: a group of a very fast track
+# can exceed any byte limit, and one cut short leaves its subscriber idle.
+LANE_CAP_BYTES = 16 * 1024 * 1024
+LANE_CAP_S = 0.25
 _lag_limit = LAG_LIMIT_S
 # A track marks each session's bytes written once per LANE_MARK_S of its
 # arrivals, wider apart when LANE_MARKS have to span a longer deadline.
@@ -733,21 +738,35 @@ def _kib(n) -> str:
 
 def _held_by_lanes() -> int:
     """Bytes the send lanes hold. A track's lanes queue the same objects, so
-    each track counts its longest queue; transport backlog is per lane."""
+    each track counts its longest queue, its `_lane_peak` from here on;
+    transport backlog is per lane."""
     queued: dict = {}
     transport = 0
     for lane in _lanes:
-        if lane.bytes > queued.get(lane.track, 0):
-            queued[lane.track] = lane.bytes
+        queued[lane.track] = max(queued.get(lane.track, 0), lane.bytes)
         transport += lane.tx_bytes
+    for track, n in queued.items():
+        track._lane_peak = n
     return sum(queued.values()) + transport
+
+
+def _lanes_grew(n: int) -> None:
+    """A track's longest queue is `n` bytes longer: count the lanes again
+    once that may have put them over --cache-bytes."""
+    global _lane_grown
+    _lane_grown += n
+    if (not _lanes_over_budget and _lane_grown > CACHE_BUDGET_BYTES // 64
+            and _lane_bytes + _lane_grown > CACHE_BUDGET_BYTES):
+        _lane_grown = 0
+        asyncio.get_running_loop().call_soon(_budget_lanes)
 
 
 def _budget_lanes() -> None:
     """Hold every lane to LANE_BYTES once the lanes are over --cache-bytes,
     until they are back under 7/8 of it."""
-    global _lane_bytes, _lanes_over_budget
+    global _lane_bytes, _lane_grown, _lanes_over_budget
     _lane_bytes = _held_by_lanes()
+    _lane_grown = 0
     limit = CACHE_BUDGET_BYTES * 7 // 8 if _lanes_over_budget \
         else CACHE_BUDGET_BYTES
     over = _lane_bytes > limit
@@ -1706,6 +1725,8 @@ _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
 _lane_bytes = 0
 _lanes_over_budget = False
+# What their tracks' longest queues have grown by since _lane_bytes.
+_lane_grown = 0
 # The listeners' serve() handles, for the transport readout in lane warnings.
 _listeners: list = []
 
@@ -1984,9 +2005,10 @@ class _RelayLane(SendLane):
     not been sent is more than `deadline` old, counting what the
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
-    offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. A failed write drops the
-    subscriber."""
+    offered confirms. LANE_CAP_S behind, it also sheds past LANE_CAP_BYTES,
+    or past LANE_BYTES once it has shed, until it has kept up for a
+    deadline. Without a deadline, or while the lanes are over budget, it
+    sheds past LANE_BYTES alone. A failed write drops the subscriber."""
 
     log = logger
     prefix = "relay: "
@@ -2003,6 +2025,12 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Until when it joins no fanout, having fallen behind; 0 for none.
         self._cold_until = 0.0
+        # Until when it is held to LANE_BYTES, having shed; 0 for not.
+        self._tight_until = 0.0
+        # The byte limit _over() last applied, and until when its oldest
+        # object is less than LANE_CAP_S old.
+        self._limit = LANE_CAP_BYTES
+        self._cap_due = 0.0
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2101,10 +2129,39 @@ class _RelayLane(SendLane):
             return now + deadline
         return at if at > now else math.nextafter(now, math.inf)
 
+    def _byte_limit(self, now) -> int:
+        if self.bound:
+            return self.bound
+        left = self._tight_until - now
+        if left <= 0:
+            return LANE_CAP_BYTES
+        if (left < self._deadline / 2
+                and self.bytes + self.tx_bytes > LANE_BYTES // 2):
+            self._probe(self.floor)
+            if self.bytes + self.tx_bytes > LANE_BYTES // 2:
+                self._tight_until = now + self._deadline
+        return LANE_BYTES
+
+    def _past_cap(self, now) -> bool:
+        """Over its byte limit and, without a bound, LANE_CAP_S behind."""
+        return (self.bytes + self.tx_bytes > self._limit
+                and (bool(self.bound) or now > self._cap_due))
+
     def _over(self, item) -> bool:
-        held = self.bytes + self.tx_bytes
-        if self.bound and held > self.bound:
-            self._capped, self._held = True, held
+        grown = self.bytes - self.track._lane_peak
+        if grown > 0:
+            self.track._lane_peak = self.bytes
+            _lanes_grew(grown)
+        now = time.monotonic() if item[3] is None else item[3]
+        limit = self._limit = self._byte_limit(now)
+        if (self.bytes + self.tx_bytes > limit
+                and (self.bound or now > self._cap_due)):
+            # Without a bound, tx_bytes may be a deadline old.
+            self._probe(self.floor)
+            if self._oldest is not None:
+                self._cap_due = self._oldest + LANE_CAP_S
+        if self._past_cap(now):
+            self._capped, self._held = True, self.bytes + self.tx_bytes
             self.cut_code = StreamResetCode.CANCELLED
             self._cool(time.monotonic())
             return True
@@ -2132,10 +2189,17 @@ class _RelayLane(SendLane):
         if self._deadline is not None:
             self._cold_until = now + self._deadline
 
+    def _shed(self, item) -> None:
+        super()._shed(item)
+        if self._deadline is not None:
+            self._tight_until = time.monotonic() + self._deadline
+
     def _keeps(self, item) -> bool:
         if self._catalog:
             return True
-        if self.bound and self.bytes + self.tx_bytes > self.bound:
+        if self._oldest is not None:
+            self._cap_due = self._oldest + LANE_CAP_S
+        if self._past_cap(time.monotonic() if item[3] is None else item[3]):
             return False
         return self._deadline is None or not self._late(item)
 
@@ -2143,7 +2207,7 @@ class _RelayLane(SendLane):
         if self._capped:
             why = (" (send lanes over --cache-bytes)" if _lanes_over_budget
                    else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
+            return (f"at its {self._limit}-byte cap{why}, {self._held} bytes "
                     f"held")
         return (f"{self._behind:.2f} s behind (deadline "
                 f"{self._deadline:.1f} s), {self._held} bytes held")
@@ -2533,6 +2597,7 @@ class _RelayedTrack:
         # Dashboard counters: payload bytes, most subscribers at once,
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
+        self._lane_peak = 0      # longest lane queue since _held_by_lanes()
         self._bytes_in = 0
         self._bytes_out = 0
         self._peak_subs = 0

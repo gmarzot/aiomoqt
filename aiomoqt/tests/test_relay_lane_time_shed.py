@@ -371,10 +371,11 @@ async def test_lanes_over_the_budget_are_held_to_lane_bytes(
     for oid in range(3):
         _offer(lane, _obj(0, oid, 10_000, t))
         t += 0.01
+    assert lane.bound == 0
     await _settle(5)
-    assert lane.bound == 0 and lane.sheds == 0
-    relay._budget_lanes()
+    # Counted as the lane grew, not at the next _check_lanes().
     assert relay._lanes_over_budget and lane.bound == 50_000
+    assert lane.sheds == 0
     # Well inside the deadline, but past the cap.
     for gid in range(1, 4):
         for oid in range(3):
