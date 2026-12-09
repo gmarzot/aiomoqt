@@ -33,9 +33,11 @@ from typing import Any, Dict, Optional
 
 from aiomoqt.client import MOQTClient, SharedTransport
 from aiomoqt.messages.base import MOQTMessage
+from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import FilterType, MOQTRequestError, ObjectStatus
+from aiomoqt.types import FilterType, MOQTRequestError, ObjectStatus, ParamType
+from aiomoqt.utils import join_burst
 from aiomoqt.utils.url import parse_relay_url
 from aiomoqt.utils.logger import set_log_handler, set_log_level
 from aiomoqt.utils.stats import TrackStats, ViewerStats
@@ -387,6 +389,35 @@ def sub_worker_entry(config: Dict[str, Any], mp_stop_event, events_queue):
 # connections.
 # ---------------------------------------------------------------------------
 
+def viewer_client(config: Dict[str, Any], relay, shared=None) -> MOQTClient:
+    return MOQTClient(
+        relay.host, relay.port,
+        path=relay.path or "",
+        use_quic=relay.use_quic,
+        verify_tls=not config.get('insecure', False),
+        supported_drafts=config.get('draft'),
+        libquicr_compat=apply_compat(config.get('compat')),
+        shared_transport=shared,
+        **_transport_options(config),
+    )
+
+
+def ask_cached(session, on_object) -> Dict[str, Any]:
+    """SubscribedTrack.subscribe() arguments that also bring the current
+    group up to the live edge, asked for as session.join() does: a fill from
+    d20, below it a joining FETCH sent right behind the SUBSCRIBE."""
+    if session._profile.fetch_location_filter:
+        fill = {ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+        return {'parameters': {D20ParamType.FILL_PARAMETERS: fill},
+                'on_sent': lambda rid: session.register_fetch_object_handler(
+                    rid, on_object)}
+
+    def _sent(rid: int) -> None:
+        fetch = session.joining_fetch(rid)
+        session.register_fetch_object_handler(fetch.request_id, on_object)
+    return {'on_sent': _sent}
+
+
 async def _slot_supervisor(config, relay, stop_ev, stats, state,
                            initial_delay, shared=None):
     """Maintain ONE subscription for the batch's lifetime: connect,
@@ -409,12 +440,20 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
 
     names = viewer_tracks(config)
     multi = len(names) > 1
+    watch_log = state.get('watch_log')
+    cached = config.get('join_cached') and not state.get('watcher', True)
+
+    def _on_cached(msg, *_args):
+        if state['join_t0'] is not None and msg.status in _NORMAL:
+            join_first_object(state, time.monotonic())
 
     def _callback(name):
         def _on_object(msg, size_bytes, recv_time_us, group_id=None,
                        subgroup_id=None, *_args, **_kw):
             (stats.tracks[name] if multi else stats).on_object(
                 msg, size_bytes, recv_time_us, group_id, subgroup_id)
+            if watch_log is not None:
+                watch_log(name, msg, recv_time_us, group_id)
             if (state['join_t0'] is not None
                     and getattr(msg, 'status', None) in _NORMAL):
                 join_first_object(state, time.monotonic())
@@ -429,8 +468,9 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
             try:
                 ft = FilterType(config.get('sub_filter',
                                            FilterType.LATEST_OBJECT))
-                await track.subscribe(timeout=SUBSCRIBE_EACH_TIMEOUT_S,
-                                      filter_type=ft)
+                await track.subscribe(
+                    timeout=SUBSCRIBE_EACH_TIMEOUT_S, filter_type=ft,
+                    **(ask_cached(session, _on_cached) if cached else {}))
                 return track
             except Exception as e:
                 m = str(e)
@@ -454,23 +494,12 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                 return None
         return None
 
-    insecure = config.get('insecure', False)
     while not stop_ev.is_set():
         state['active'] = False
         redial = False
         join_begin(state, time.monotonic())
         try:
-            client = MOQTClient(
-                relay.host, relay.port,
-                path=relay.path or "",
-                use_quic=relay.use_quic,
-                verify_tls=not insecure,
-                supported_drafts=config.get('draft'),
-                libquicr_compat=apply_compat(config.get('compat')),
-                shared_transport=shared,
-                **_transport_options(config),
-            )
-            async with client.connect() as session:
+            async with viewer_client(config, relay, shared).connect() as session:
                 await session.client_session_init()
                 join_mark(state, 'join_setup_ms', time.monotonic())
                 resubscribe = True
@@ -521,6 +550,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         if redial:
             stats = renew_stats(state, stats)
             continue
+        state['reopened'] += 1
         # Self-heal: brief backoff, then reopen this slot. Interruptible
         # so a stop during backoff exits promptly.
         try:
@@ -655,7 +685,7 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'lost': 0, 'lost_at': float('-inf'), 'refused': 0,
             'refusing': False, 'refused_reason': None,
             'behind_since': None, 'resubscribe_at': 0.0,
-            'resubscribe': False, 'resubscribed': 0,
+            'resubscribe': False, 'resubscribed': 0, 'reopened': 0,
             'carried': {'loss': 0, 'total_bytes': 0, 'total_objs': 0},
             'track_hist': {},
             'tally': tally, 'join_t0': None, 'join_setup_ms': None,
@@ -826,6 +856,10 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     are watchers; once a trial has started the health fields (all but the
     totals and the join tally) cover watchers only. "eligible" counts the
     joiners a trial could pick now.
+
+    config 'watch_bursts': every slot only watches, and each trial posts what
+    they got around it (_watch_bursts) in place of cycling joiners; "head" is
+    then the main track's WatchLog.head().
     """
     worker_id = config['worker_id']
     K = max(1, int(config.get('batch_size', 1)))
@@ -850,6 +884,11 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
              for i in range(K)]
     for _, state in slots:
         state['new_stats'] = partial(new_viewer_stats, config)
+    log = None
+    if config.get('watch_bursts'):
+        log = join_burst.WatchLog(K, config['trackname'])
+        for i, (_, state) in enumerate(slots):
+            state['watch_log'] = partial(log.add, i)
 
     async def _batch_stats_loop():
         last_t = time.monotonic()
@@ -927,6 +966,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'behind': behind, 'resubscribed': resubscribed,
                 'lossy': lossy, 'late': late, 'track_starved': starved_n,
                 'judged': judged, 'eligible': ready,
+                'head': log.head() if log else None,
                 **take_join_tally(tally),
             })
             last_t = now
@@ -954,7 +994,11 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
         for i, (stats, state) in enumerate(slots)
     ]
     stats_task = asyncio.create_task(_batch_stats_loop())
-    if trial is not None:
+    if log is not None:
+        supervisors.append(asyncio.create_task(_watch_bursts(
+            worker_id, trial, log, [state for _, state in slots], stop_ev,
+            events_queue)))
+    elif trial is not None:
         supervisors.append(asyncio.create_task(_trial_loop()))
     stop_task = asyncio.create_task(stop_ev.wait())
     try:
@@ -982,6 +1026,115 @@ def sub_batch_worker_entry(config: Dict[str, Any], mp_stop_event,
                                            events_queue))
     except KeyboardInterrupt:
         pass
+
+
+async def _watch_bursts(worker_id, trial, log, states, stop_ev,
+                        events_queue) -> None:
+    """Post a "burst_watch" report on each burst: what the watchers got
+    around it (WatchLog.take) and the sessions they lost since its start."""
+    done, reopened = 0.0, None
+    while not stop_ev.is_set():
+        before = time.monotonic()
+        await asyncio.sleep(TRIAL_POLL_S)
+        now = time.monotonic()
+        log.lag.append((now, now - before - TRIAL_POLL_S))
+        t = trial[0]
+        if t <= done or now < t:
+            continue
+        total = sum(state['reopened'] for state in states)
+        if reopened is None:
+            reopened = total
+        if now >= t + join_burst.COLLECT_S:
+            _post(events_queue, {
+                'kind': 'burst_watch', 'worker_id': worker_id, 't': t,
+                'sessions_lost': total - reopened, **log.take(t)})
+            done, reopened = t, None
+
+
+async def _join_once(config, relay, shared, t: float, stop_ev) -> dict:
+    """One viewer joins for a burst at time.monotonic() t, watches until
+    LEAVE_S after it and leaves; its Joiner.record()."""
+    stats = {name: TrackStats(group_loss=True, **_stats_options(config))
+             for name in viewer_tracks(config)}
+    cached = bool(config.get('join_cached'))
+    joiner = join_burst.Joiner(config['trackname'], stats, t, cached)
+    leave = t + join_burst.LEAVE_S
+    stage, record = 'connect', None
+    try:
+        async with asyncio.timeout(leave - time.monotonic()) as limit:
+            async with viewer_client(config, relay, shared).connect() as session:
+                stage = 'setup'
+                await session.client_session_init()
+                stage = 'subscribe'
+                tracks = []
+                for name in stats:
+                    track = SubscribedTrack(session, config['namespace'],
+                                            trackname=name,
+                                            on_object=partial(joiner.live, name))
+                    ask = (ask_cached(session, partial(joiner.from_cache, name))
+                           if cached else {})
+                    await track.subscribe(filter_type=FilterType(
+                        config.get('sub_filter', FilterType.LATEST_OBJECT)), **ask)
+                    tracks.append(track)
+                joiner.sub_ms = joiner.since_ms()
+                stage = 'watch'
+                limit.reschedule(None)
+                waits = track_end_waiters(tracks) | {
+                    asyncio.ensure_future(stop_ev.wait())}
+                try:
+                    ended, _ = await asyncio.wait(
+                        waits, timeout=leave - time.monotonic(),
+                        return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    _cancel_all(waits)
+                if ended and not stop_ev.is_set():
+                    joiner.error = 'a track ended'
+                record = joiner.record()
+                session.close()
+    except TimeoutError:
+        joiner.error = f'{stage}: not done in {join_burst.LEAVE_S:g} s'
+    except Exception as e:
+        joiner.error = f'{stage}: {e or type(e).__name__}'
+    return record or joiner.record()
+
+
+async def _joiner_batch_task(config: Dict[str, Any], mp_stop_event,
+                             events_queue):
+    """Host config['batch_size'] joiners, off the relay until config 'trial'
+    (a shared Array: burst start time, joiners) sets a burst, then posting a
+    "burst_joins" report of it."""
+    relay = parse_relay_url(config['relay_url'],
+                            force_quic=config.get('force_quic', False))
+    stop_ev = _bridge_stop_event(mp_stop_event)
+    trial = config['trial']
+    done = 0.0
+    while not stop_ev.is_set():
+        await asyncio.sleep(TRIAL_POLL_S)
+        with trial.get_lock():
+            t, n = trial[0], int(trial[1])
+        if t <= done:
+            continue
+        done = t
+        # A transport per burst: no joiner resumes an earlier TLS session.
+        shared = SharedTransport(
+            ring_capacity=min(SHARED_RING_MAX, SHARED_RING_PER_SUB * max(1, n)),
+            sockets=n)
+        await asyncio.sleep(t - time.monotonic())
+        joins = await asyncio.gather(*(
+            _join_once(config, relay, shared, t, stop_ev) for _ in range(n)))
+        shared.close()
+        _post(events_queue, {'kind': 'burst_joins', 't': t, 'joins': joins,
+                             'worker_id': config['worker_id']})
+
+
+def joiner_batch_worker_entry(config: Dict[str, Any], mp_stop_event,
+                              events_queue):
+    """Process entrypoint for a batch of joiners."""
+    _setup_quiet_logging(config.get('logdir'),
+                         f"join-{config['worker_id']}",
+                         config.get('debug', False))
+    _ignore_sigint()
+    asyncio.run(_joiner_batch_task(config, mp_stop_event, events_queue))
 
 
 # ---------------------------------------------------------------------------
