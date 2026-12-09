@@ -59,6 +59,9 @@ Pass criteria:
 | `interop` | public | manual / weekly | live relays in `tests/relays.json` |
 | `bench` | localhost or relay | manual | adaptive throughput ceiling measurement |
 
+`tests/perf/` is separate: it compares two builds on an idle host and gates
+releases. See "Performance gate" in `docs/dev/ci-and-release.md`.
+
 Tier ≠ suite: a tier is just a named group of suites. The runner
 accepts either `--test-tier <tier>` (runs every suite in the tier)
 or `--test-suite <suite>` (runs a single suite, ignoring tier).
