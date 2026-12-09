@@ -32,7 +32,7 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 - **Client addresses** are in full only with `--otlp-client-address full`:
   in `peer`, and in log lines as relay.log has them. With `prefix`, events
   have only `peer_trunc` and log lines the same /24 or /48 in place of the
-  address. With `none` neither has any.
+  address, with or without brackets and port. With `none` neither has any.
 - **`session_uid`** is on events only with `--otlp-session-uid`, never in log
   lines. Whoever reads it can send reports in the session's name: turn it on
   for a private collector only.
@@ -83,9 +83,10 @@ the publisher's. Severity is `INFO` for status `ok` or none, `WARN` for
 watchdog's sessions have no events.
 
 Every record of a request has one span ID. A request that the relay sends
-while it handles a peer's, or up to a second later for it, such as the
-SUBSCRIBE to the publisher or the PUBLISH to a subscriber, is in the same
-trace and names it in `parent_session` and `parent_req`.
+while it handles a peer's, or from a task that works for it (the SUBSCRIBE to
+the publisher, a fill's FETCH, the PUBLISH that offers a track), is in the
+same trace and names it in `parent_session` and `parent_req`. A pause, a
+failover or the end of a session has none.
 
 | Attribute | On | Meaning |
 |---|---|---|
