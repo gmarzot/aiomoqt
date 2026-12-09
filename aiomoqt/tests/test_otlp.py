@@ -1,0 +1,376 @@
+"""OTLP export: the settings from the environment, the JSON sent, and a
+collector that is down, hangs, refuses or comes back."""
+import logging
+import socket
+import time
+
+import pytest
+
+from aiomoqt.tests._otlp import Collector, plain
+from aiomoqt.utils import otlp
+from aiomoqt.utils.logger import TRACE
+
+_LOG = logging.getLogger("test.otlp")
+_INFO = otlp.severity(logging.INFO)
+
+
+@pytest.fixture(autouse=True)
+def _quick(monkeypatch):
+    monkeypatch.setattr(otlp, "RETRY_MIN_S", 0.05)
+
+
+@pytest.fixture
+def collector():
+    with Collector() as c:
+        yield c
+
+
+def _exporter(url, **kw):
+    """Started; closed by the caller or left to its daemon thread."""
+    to = otlp.settings(url, {})._replace(timeout=kw.pop("timeout", 5.0))
+    e = otlp.LogExporter(to._replace(gzip=kw.pop("gzip", False)),
+                         {"service.name": "svc", "n": 7, "none": None},
+                         **{"scope": "s", "version": "1", "log": _LOG,
+                            "flush_s": 0.05, **kw})
+    e.start()
+    return e
+
+
+def _event(i=0, name="SUBSCRIBE"):
+    return otlp.Record(time.time_ns(), _INFO, {"i": i}, event=name)
+
+
+def _dead_url():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+# -- settings -----------------------------------------------------------
+
+@pytest.mark.parametrize("endpoint, env, url", [
+    ("", {}, "http://localhost:4318/v1/logs"),
+    ("http://c:4318", {}, "http://c:4318/v1/logs"),
+    ("http://c:4318/v1/logs", {}, "http://c:4318/v1/logs"),
+    ("https://c/otlp/", {}, "https://c/otlp/v1/logs"),
+    ("", {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://e:1"}, "http://e:1/v1/logs"),
+    # The logs endpoint is used as it is, and the flag wins over both.
+    ("", {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://e:1",
+          "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://l:2/x"}, "http://l:2/x"),
+    ("http://c:4318", {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://l:2/x"},
+     "http://c:4318/v1/logs"),
+])
+def test_endpoint(endpoint, env, url):
+    assert otlp.settings(endpoint, env).url == url
+
+
+def test_the_environment_sets_headers_timeout_and_compression():
+    to = otlp.settings("http://c", {
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=Bearer%20k, x-a=1",
+        "OTEL_EXPORTER_OTLP_TIMEOUT": "2500",
+        "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT": "1500",
+        "OTEL_EXPORTER_OTLP_COMPRESSION": "none",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE": "/ca.pem"})
+    assert to.headers == {"authorization": "Bearer k", "x-a": "1"}
+    assert (to.timeout, to.gzip, to.ca_file) == (1.5, False, "/ca.pem")
+    assert otlp.settings("http://c", {})[1:] == ({}, 10.0, True, None)
+
+
+@pytest.mark.parametrize("endpoint, env", [
+    ("ftp://c", {}), ("c:4318", {}), ("http://", {}), ("http://c:99999", {}),
+    ("http://user:secret@c", {}), ("http://c?key=secret", {}),
+    ("", {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}),
+    ("", {"OTEL_EXPORTER_OTLP_TIMEOUT": "soon"}),
+    ("", {"OTEL_EXPORTER_OTLP_COMPRESSION": "zstd"}),
+    ("", {"OTEL_EXPORTER_OTLP_HEADERS": "secret"}),
+])
+def test_bad_settings_are_refused_without_showing_credentials(endpoint, env):
+    with pytest.raises(ValueError) as e:
+        otlp.settings(endpoint, env)
+    assert "secret" not in str(e.value)
+
+
+def test_resource_attributes_from_the_environment():
+    assert otlp.resource_attributes(
+        {"service.name": "a", "host.name": "h"},
+        {"OTEL_RESOURCE_ATTRIBUTES": "host.name=edge-1,region=us%2Deast",
+         "OTEL_SERVICE_NAME": "b"}) == {
+             "service.name": "b", "host.name": "edge-1", "region": "us-east"}
+
+
+# -- records ------------------------------------------------------------
+
+def test_records_are_otlp_json(collector):
+    e = _exporter(collector.url)
+    e.put(otlp.Record(
+        1_700_000_000_000_000_001, otlp.severity(logging.ERROR),
+        {"count": 2**63, "flag": True, "ratio": 0.5, "text": "é\x00",
+         "absent": None},
+        event="FETCH", common={"session": 4}, trace_id="ab" * 16,
+        span_id="cd" * 8))
+    e.put(otlp.Record(5, _INFO, {"logger.name": "x"}, body="hello"))
+    e.close(5)
+    (path, headers, body), = collector.requests
+    assert path == "/v1/logs" and headers["Content-Type"] == "application/json"
+    resource, = body["resourceLogs"]
+    assert plain(resource["resource"]["attributes"]) == {
+        "service.name": "svc", "n": 7}
+    events, lines = resource["scopeLogs"]
+    assert events["scope"] == {"name": "s.events", "version": "1"}
+    assert lines["scope"]["name"] == "s.log"
+    event, = events["logRecords"]
+    assert event.pop("observedTimeUnixNano").isdigit()
+    assert event == {
+        "timeUnixNano": "1700000000000000001", "severityNumber": 17,
+        "severityText": "ERROR", "eventName": "FETCH",
+        "traceId": "ab" * 16, "spanId": "cd" * 8,
+        "attributes": [
+            {"key": "session", "value": {"intValue": "4"}},
+            {"key": "event.name", "value": {"stringValue": "FETCH"}},
+            {"key": "seq", "value": {"intValue": "1"}},
+            {"key": "count", "value": {"intValue": str(2**63)}},
+            {"key": "flag", "value": {"boolValue": True}},
+            {"key": "ratio", "value": {"doubleValue": 0.5}},
+            {"key": "text", "value": {"stringValue": "é\x00"}}]}
+    line, = lines["logRecords"]
+    assert line["body"] == {"stringValue": "hello"}
+    assert "eventName" not in line
+
+
+def test_batches_share_one_connection(collector):
+    e = _exporter(collector.url, batch_records=10, flush_s=30)
+    for i in range(25):
+        e.put(_event(i))
+    collector.wait(lambda c: len(c.requests) == 2)
+    e.close(5)
+    assert [len(b["resourceLogs"][0]["scopeLogs"][0]["logRecords"])
+            for _, _, b in collector.requests] == [10, 10, 5]
+    assert [a["i"] for _, a in collector.events()] == list(range(25))
+    assert [a["seq"] for _, a in collector.events()] == list(range(1, 26))
+    assert collector.connections == 1 and (e.sent, e.dropped) == (25, 0)
+
+
+def test_gzip(collector):
+    e = _exporter(collector.url, gzip=True)
+    e.put(_event(3))
+    e.close(5)
+    assert collector.requests[0][1]["Content-Encoding"] == "gzip"
+    assert collector.events()[0][1]["i"] == 3
+
+
+# -- a collector in trouble ---------------------------------------------
+
+def test_a_busy_collector_gets_the_batch_again(collector):
+    collector.script.extend([(503, {}, b""), (429, {"Retry-After": 1}, b"")])
+    e = _exporter(collector.url)
+    e.put(_event())
+    t0 = time.monotonic()
+    collector.wait(lambda c: len(c.requests) == 3)
+    assert time.monotonic() - t0 > 1.0
+    e.close(5)
+    assert (e.sent, e.dropped) == (1, 0)
+    assert collector.requests[0][2] == collector.requests[2][2]
+
+
+def test_a_refused_batch_is_dropped_and_reported(collector, caplog):
+    collector.script.append((400, {}, b"no"))
+    e = _exporter(collector.url)
+    e.put(_event(1))
+    e.put(_event(2))
+    collector.wait(lambda c: c.requests)
+    time.sleep(0.2)
+    e.put(_event(3))
+    e.close(5)
+    assert len(collector.requests) == 2
+    (_, kept), (name, lost) = collector.events()[-2:]
+    assert kept["i"] == 3
+    assert name == "LOG_DROPPED" and lost["dropped"] == 2
+    assert collector.records()[-1]["severityText"] == "WARN"
+    assert (e.sent, e.dropped) == (1, 2)
+    assert "HTTP 400; 2 records dropped" in caplog.text
+
+
+def test_records_a_partial_success_rejects_count_as_dropped(collector):
+    collector.script.append(
+        (200, {}, b'{"partialSuccess":{"rejectedLogRecords":"1"}}'))
+    e = _exporter(collector.url)
+    e.put(_event(1))
+    e.put(_event(2))
+    e.close(5)
+    assert (e.sent, e.dropped) == (1, 1)
+
+
+def test_an_idle_connection_the_collector_closed_is_not_a_failure(collector,
+                                                                  caplog):
+    collector.script.append("leave")
+    e = _exporter(collector.url)
+    for i in range(2):
+        e.put(_event(i))
+        collector.wait(lambda c: len(c.requests) == i + 1)
+        time.sleep(0.1)
+    e.close(5)
+    assert collector.connections == 2
+    assert (e.sent, e.dropped) == (2, 0) and not caplog.text
+
+
+def test_a_dead_collector_costs_the_caller_nothing(caplog):
+    """put() stays quick, the queue stays bounded with the newest records,
+    and the log says so once."""
+    e = _exporter(_dead_url(), queue_records=1000, batch_records=100)
+    took = []
+    for i in range(20_000):
+        t0 = time.perf_counter()
+        e.put(_event(i))
+        took.append(time.perf_counter() - t0)
+    assert sorted(took)[len(took) * 99 // 100] < 0.001
+    time.sleep(0.3)
+    assert len(e._queue) <= 1000 and e.dropped >= 18_900
+    assert e._queue[-1][0].attributes["i"] == 19_999
+    t0 = time.monotonic()
+    e.close(0.3)
+    assert time.monotonic() - t0 < 1.0
+    warned = [r for r in caplog.records if "records dropped" in r.message]
+    assert len(warned) == 1 and "ConnectionRefusedError" in warned[0].message
+
+
+def test_the_queue_is_bounded_in_bytes():
+    e = _exporter(_dead_url(), queue_bytes=100_000, batch_records=10_000)
+    for _ in range(100):
+        e.put(otlp.Record(0, _INFO, {}, body="x" * 10_000))
+    assert len(e._queue) < 10 and e.dropped > 90
+    e.close(0)
+
+
+def test_a_hung_collector_costs_a_timeout(collector, caplog):
+    collector.script.append("hang")
+    e = _exporter(collector.url, timeout=0.2)
+    e.put(_event(1))
+    collector.wait(lambda c: len(c.requests) == 2)
+    e.close(5)
+    assert (e.sent, e.dropped) == (1, 0)
+    assert "TimeoutError" in caplog.text
+
+
+def test_close_sends_what_was_queued_during_a_post(collector):
+    for n in range(50):
+        e = _exporter(collector.url, flush_s=0.001)
+        for i in range(3):
+            e.put(_event(i))
+            time.sleep(0.001)
+        e.close(5)
+        assert e.sent == 3
+
+
+def test_close_stops_at_its_deadline(collector):
+    collector.script.extend(["hang"] * 10)
+    e = _exporter(collector.url, timeout=30)
+    e.put(_event())
+    collector.wait(lambda c: c.requests)
+    t0 = time.monotonic()
+    e.close(0.3)
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_a_collector_that_comes_back_gets_what_was_queued(caplog):
+    caplog.set_level(logging.INFO)
+    url = _dead_url()
+    e = _exporter(url)
+    e.put(_event(1))
+    time.sleep(0.2)
+    e.put(_event(2))
+    with Collector(int(url.rpartition(":")[2])) as c:
+        c.wait(lambda c: len(c.events()) == 2)
+        e.close(5)
+    assert (e.sent, e.dropped) == (2, 0)
+    assert "takes records again" in caplog.text
+
+
+def test_retries_end(collector, monkeypatch):
+    monkeypatch.setattr(otlp, "RETRY_TOTAL_S", 0.3)
+    collector.script.extend([(503, {}, b"")] * 100)
+    e = _exporter(collector.url)
+    e.put(_event())
+    deadline = time.monotonic() + 5
+    while not e.dropped:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    tried = len(collector.requests)
+    time.sleep(0.5)
+    assert 2 < tried == len(collector.requests)
+    e.close(1)
+
+
+# -- text ---------------------------------------------------------------
+
+@pytest.mark.parametrize("text, secret", [
+    ("path /moq?token=s3cret&x=1 refused", "s3cret"),
+    ("GET https://h/x?jwt=s3cret", "s3cret"),
+    ("token=s3cret", "s3cret"), ("auth_token: 's3cret x'", "s3cret"),
+    ("{'password': b's3cret'}", "s3cret"),
+    ("Authorization: Bearer s3cret", "s3cret"),
+    ("authorization: s3cret", "s3cret"),
+    ("got eyJhbGciOi.eyJzdWIi.c2ln here", "c2ln"),
+])
+def test_scrub_removes_secrets(text, secret):
+    assert secret not in otlp.scrubber()(text)
+
+
+@pytest.mark.parametrize("text, prefix, none", [
+    ("from 203.0.113.7:50312", "from 203.0.113.0/24", "from [address]"),
+    ("('203.0.113.7', 5)", "('203.0.113.0/24', 5)", "('[address]', 5)"),
+    ("to [2001:db8:1:2::7]:443;", "to 2001:db8:1::/48;", "to [address];"),
+    ("2001:db8::5 left", "2001:db8::/48 left", "[address] left"),
+    ("::ffff:203.0.113.7", "203.0.113.0/24", "[address]"),
+    # Nobody's address, or none at all.
+    *((t, t, t) for t in ("127.0.0.1:4443", "[::]:4443", "at 12:34:56.789",
+                          "group 4:12 of 1.2.3", "aiopquic 0.8.0rc4")),
+])
+def test_scrub_addresses(text, prefix, none):
+    assert otlp.scrubber("full")(text) == text
+    assert otlp.scrubber("prefix")(text) == prefix
+    assert otlp.scrubber("none")(text) == none
+
+
+# -- logging ------------------------------------------------------------
+
+class _Seen(logging.Handler):
+    def __init__(self, level):
+        super().__init__(level)
+        self.seen = []
+
+    def emit(self, record):
+        self.seen.append(record.getMessage())
+
+
+def test_log_handler_sends_lines_with_their_exception(collector):
+    e = _exporter(collector.url, scrub=otlp.scrubber("prefix"))
+    log = logging.getLogger("test.otlp.lines")
+    log.propagate = False
+    log.setLevel(TRACE)
+    then = _Seen(logging.DEBUG)
+    handler = otlp.LogHandler(e, logging.INFO, then,
+                              lambda: ({"session": 3}, "ab" * 16, "cd" * 8))
+    log.addHandler(handler)
+    try:
+        log.log(TRACE, "object")
+        log.debug("detail")
+        log.info("from %s", "203.0.113.7:99")
+        try:
+            raise ValueError("bad token=s3cret")
+        except ValueError:
+            log.exception("failed")
+    finally:
+        log.removeHandler(handler)
+    e.close(5)
+    assert then.seen == ["detail", "from 203.0.113.7:99", "failed"]
+    info, failed = collector.lines()
+    assert info["body"]["stringValue"] == "from 203.0.113.0/24"
+    assert info["attributes"] == {"session": 3,
+                                  "logger.name": "test.otlp.lines"}
+    assert info["traceId"] == "ab" * 16
+    assert (failed["severityNumber"], failed["severityText"]) == (17, "ERROR")
+    a = failed["attributes"]
+    assert a["exception.type"] == "ValueError"
+    assert a["exception.message"] == "bad token=[removed]"
+    assert a["exception.stacktrace"].startswith("Traceback")
+    assert "s3cret" not in str(collector.requests)

@@ -1,0 +1,585 @@
+"""OpenTelemetry log records over OTLP/HTTP JSON, sent from a thread.
+
+LogExporter.put() only appends to a bounded queue: the caller never waits for
+the collector, whether it is down, slow or refusing. Records that do not fit,
+or that the collector will not take, are dropped and counted in a LOG_DROPPED
+record and in the log.
+
+settings() reads the standard OTEL_EXPORTER_OTLP_* environment variables.
+"""
+import gzip
+import http.client
+import ipaddress
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+from collections import deque
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
+
+from .logger import TRACE
+
+DEFAULT_ENDPOINT = "http://localhost:4318"
+LOGS_PATH = "/v1/logs"
+
+# One POST carries up to this many records, sent once the first has waited
+# FLUSH_S.
+BATCH_RECORDS = 256
+FLUSH_S = 1.0
+# Records waiting for the collector; past either the oldest are dropped.
+QUEUE_RECORDS = 16384
+QUEUE_BYTES = 32 << 20
+# Longest text kept of a log line, and of its stack trace.
+MAX_TEXT = 16 << 10
+# Wait before a batch is sent again, doubling, and how long one is retried.
+RETRY_MIN_S = 1.0
+RETRY_MAX_S = 30.0
+RETRY_TOTAL_S = 300.0
+# The same while close() waits.
+CLOSE_RETRY_S = 0.1
+# Shortest time between two warnings about lost records.
+WARN_EVERY_S = 60.0
+# Records encoded before other threads get a turn at the interpreter.
+ENCODE_SLICE = 8
+
+_RETRYABLE = frozenset((429, 502, 503, 504))
+_RESPONSE_MAX = 64 << 10
+
+# logging level -> OTLP severity, highest first.
+_SEVERITIES = ((logging.CRITICAL, 21, "FATAL"), (logging.ERROR, 17, "ERROR"),
+               (logging.WARNING, 13, "WARN"), (logging.INFO, 9, "INFO"),
+               (logging.DEBUG, 5, "DEBUG"), (TRACE, 1, "TRACE"))
+
+
+def severity(level: int) -> Tuple[int, str]:
+    """The OTLP severity number and text of a logging level."""
+    for floor, number, text in _SEVERITIES:
+        if level >= floor:
+            return number, text
+    return 1, "TRACE"
+
+
+# -- settings -----------------------------------------------------------
+
+class Settings(NamedTuple):
+    url: str
+    headers: Dict[str, str]
+    timeout: float
+    gzip: bool
+    ca_file: Optional[str]
+
+
+def _pairs(text: str, name: str) -> Dict[str, str]:
+    """`k=v,k=v` with percent-encoded values."""
+    out = {}
+    for entry in filter(None, (e.strip() for e in text.split(","))):
+        key, found, value = entry.partition("=")
+        if not found or not key.strip():
+            # The entry can hold a credential: it is not shown.
+            raise ValueError(f"{name}: expected key=value entries")
+        out[key.strip()] = urllib.parse.unquote(value.strip())
+    return out
+
+
+def settings(endpoint: str = "",
+             env: Mapping[str, str] = os.environ) -> Settings:
+    """Export settings: `endpoint`, the collector's base URL, else the
+    environment's, else localhost; the rest from OTEL_EXPORTER_OTLP_LOGS_*
+    and OTEL_EXPORTER_OTLP_*. Raises ValueError on a bad value."""
+    def var(name: str) -> Tuple[str, str]:
+        for full in (f"OTEL_EXPORTER_OTLP_LOGS_{name}",
+                     f"OTEL_EXPORTER_OTLP_{name}"):
+            if env.get(full, "").strip():
+                return full, env[full].strip()
+        return f"OTEL_EXPORTER_OTLP_{name}", ""
+
+    logs_url = env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "").strip()
+    if endpoint or not logs_url:
+        url = (endpoint or env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+               or DEFAULT_ENDPOINT).rstrip("/")
+        if not url.endswith(LOGS_PATH):
+            url += LOGS_PATH
+    else:
+        url = logs_url
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username or parts.query):
+        raise ValueError("endpoint: expected http(s)://host[:port][/path], "
+                         "credentials in OTEL_EXPORTER_OTLP_HEADERS")
+    parts.port  # raises ValueError when out of range
+    name, protocol = var("PROTOCOL")
+    if protocol == "grpc":
+        raise ValueError(f"{name}=grpc: only OTLP over HTTP is supported")
+    name, text = var("TIMEOUT")
+    timeout = 10.0
+    if text:
+        if not text.isdigit() or not int(text):
+            raise ValueError(f"{name}={text}: expected milliseconds")
+        timeout = int(text) / 1000
+    name, compression = var("COMPRESSION")
+    if compression not in ("", "none", "gzip"):
+        raise ValueError(f"{name}={compression}: expected gzip or none")
+    name, text = var("HEADERS")
+    return Settings(url, _pairs(text, name), timeout, compression != "none",
+                    var("CERTIFICATE")[1] or None)
+
+
+def resource_attributes(defaults: Mapping[str, Any],
+                        env: Mapping[str, str] = os.environ) -> Dict[str, Any]:
+    """`defaults` under OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME."""
+    out = {**defaults, **_pairs(env.get("OTEL_RESOURCE_ATTRIBUTES", ""),
+                                "OTEL_RESOURCE_ATTRIBUTES")}
+    if env.get("OTEL_SERVICE_NAME"):
+        out["service.name"] = env["OTEL_SERVICE_NAME"]
+    return out
+
+
+# -- text ---------------------------------------------------------------
+
+_QUOTED = r"""b?(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+_SECRETS = (
+    # The query of a URL or path.
+    (re.compile(r"""(?<=[\w/])\?[^\s'"<>)\]]+"""), "?[removed]"),
+    # A JWT.
+    (re.compile(r"\beyJ[\w-]+\.[\w-]+(?:\.[\w-]+)?"), "[removed]"),
+    (re.compile(r"(?i)\b(bearer )[\w.~+/=-]+"), r"\1[removed]"),
+    (re.compile(r"(?i)\b(authorization: )(?!bearer )\S+"), r"\1[removed]"),
+    (re.compile(rf"""(?i)((?:token|secret|password|authorization)\w{{0,16}}"""
+                rf"""['"]?(?:=|: ?)){_QUOTED}"""), r"\1[removed]"),
+    (re.compile(r"(?i)((?:token|secret|password|authorization)=)"
+                r"(?!AuthToken|None)[\w.~+/=-]+"), r"\1[removed]"),
+)
+# Found in any text _SECRETS changes.
+_SUSPECT = re.compile(r"\?|eyJ|(?i:bearer|authorization|token|secret|password)")
+_ADDRESS = re.compile(
+    r"(?<![\w.:])(?:"
+    r"(?:::ffff:)?(?P<v4>\d{1,3}(?:\.\d{1,3}){3})"
+    r"|\[(?P<v6b>[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(?:%\w+)?\]"
+    r"|(?P<v6>[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*[0-9A-Fa-f])"
+    r")(?P<port>:\d{1,5}\b)?(?![\w:]|\.\d)")
+
+
+def _ip(host: str) -> Any:
+    """The IP address in `host`, an IPv4-mapped one as IPv4; None for other
+    text."""
+    try:
+        ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return None
+    return (ip.version == 6 and ip.ipv4_mapped) or ip
+
+
+def truncate_address(host: str) -> Optional[str]:
+    """The /24 of an IPv4 address, the /48 of an IPv6 one; None for text
+    that is neither."""
+    ip = _ip(host)
+    if ip is None:
+        return None
+    return str(ipaddress.ip_network((ip, 24 if ip.version == 4 else 48),
+                                    strict=False))
+
+
+def _hides(m: "re.Match[str]") -> Optional[str]:
+    """The address matched, unless it is nobody's."""
+    host = m["v4"] or m["v6b"] or m["v6"]
+    ip = _ip(host)
+    return (None if ip is None or ip.is_loopback or ip.is_unspecified
+            else host)
+
+
+def _prefix(m: "re.Match[str]") -> str:
+    host = _hides(m)
+    return m[0] if host is None else truncate_address(host) or m[0]
+
+
+def _removed(m: "re.Match[str]") -> str:
+    return m[0] if _hides(m) is None else "[address]"
+
+
+CLIENT_ADDRESS = ("full", "prefix", "none")
+
+
+def scrubber(addresses: str = "full") -> Callable[[str], str]:
+    """A function that takes tokens and URL queries out of text and, per
+    `addresses`, keeps IP addresses, cuts them to their network
+    (truncate_address()) or takes them out."""
+    hide = {"full": None, "prefix": _prefix, "none": _removed}[addresses]
+
+    def scrub(text: str) -> str:
+        if _SUSPECT.search(text):
+            for pattern, to in _SECRETS:
+                text = pattern.sub(to, text)
+        return text if hide is None else _ADDRESS.sub(hide, text)
+    return scrub
+
+
+# -- records ------------------------------------------------------------
+
+class Record(NamedTuple):
+    """One log record: a log line with a `body`, or an `event`."""
+    time_ns: int
+    severity: Tuple[int, str]
+    attributes: Mapping[str, Any]
+    body: Optional[str] = None
+    event: Optional[str] = None
+    # Further attributes, shared between records.
+    common: Mapping[str, Any] = {}
+    trace_id: Optional[str] = None
+    span_id: Optional[str] = None
+
+    def size(self) -> int:
+        """Roughly the memory it holds."""
+        a = self.attributes
+        n = 100 * len(a) + 2 * len(a.get("ftn") or "") + 250
+        if self.body is not None:
+            n += len(self.body) + len(a.get("exception.stacktrace", ""))
+        return n
+
+
+_quote = json.encoder.encode_basestring_ascii
+# Attribute name -> the JSON before its typed value.
+_keys: Dict[str, str] = {}
+
+
+def _attributes(*tables: Mapping[str, Any]) -> str:
+    """A JSON list of KeyValues; None values are left out. Written out by
+    hand: json.dumps() of the nested dicts holds the interpreter three times
+    as long."""
+    out = []
+    for table in tables:
+        for k, v in table.items():
+            if v is None:
+                continue
+            key = _keys.get(k)
+            if key is None:
+                key = _keys[k] = f'{{"key":{_quote(k)},"value":{{'
+            if v is True or v is False:
+                out.append(f'{key}"boolValue":{"true" if v else "false"}}}}}')
+            elif isinstance(v, int):
+                # 64-bit integers are strings in protobuf's JSON.
+                out.append(f'{key}"intValue":"{v:d}"}}}}')
+            elif isinstance(v, float):
+                out.append(f'{key}"doubleValue":{json.dumps(v)}}}}}')
+            else:
+                out.append(f'{key}"stringValue":{_quote(str(v))}}}}}')
+    return f"[{','.join(out)}]"
+
+
+class _Reply(NamedTuple):
+    """What a POST came to: no `error` when the collector took the batch,
+    `rejected` records of it aside. `again`: it may take it later, after at
+    least `wait` seconds."""
+    error: Optional[str] = None
+    again: bool = False
+    wait: int = 0
+    rejected: int = 0
+
+
+class LogExporter:
+    """Sends records to an OTLP/HTTP endpoint in batches.
+
+    `scope` names the instrumentation scopes, `scope`.events and
+    `scope`.log, with `version`. Events are numbered in `seq`. `scrub` runs
+    over the text of log lines. `log` takes the exporter's own lines."""
+
+    def __init__(self, to: Settings, resource: Mapping[str, Any], *,
+                 scope: str, version: str, log: logging.Logger,
+                 scrub: Callable[[str], str] = scrubber(),
+                 batch_records: int = BATCH_RECORDS, flush_s: float = FLUSH_S,
+                 queue_records: int = QUEUE_RECORDS,
+                 queue_bytes: int = QUEUE_BYTES):
+        self.to = to
+        self.log = log
+        self.sent = 0
+        self.dropped = 0
+        self._scrub = scrub
+        self._batch_records = batch_records
+        self._flush_s = flush_s
+        self._queue_records = queue_records
+        self._queue_bytes = queue_bytes
+        self._head = ('{"resourceLogs":[{"resource":{"attributes":'
+                      f'{_attributes(resource)}}},"scopeLogs":[')
+        self._scopes = [json.dumps({"name": f"{scope}.{kind}",
+                                    "version": version})
+                        for kind in ("events", "log")]
+        # Guards the queue, its size and the counts of dropped records.
+        self._lock = threading.Lock()
+        self._queue: deque = deque()
+        self._bytes = 0
+        # Dropped records no LOG_DROPPED record has reported.
+        self._unreported = 0
+        self._seq = 0
+        self._wake = threading.Event()
+        self._closing = threading.Event()
+        self._close_at = float("inf")
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._failing = False
+        self._warned_at = float("-inf")
+        self._warned_drops = 0
+        self._thread = threading.Thread(target=self._run, name="otlp",
+                                        daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def put(self, record: Record) -> None:
+        """Queue a record; the oldest make room for it."""
+        size = record.size()
+        with self._lock:
+            queue = self._queue
+            queue.append((record, size))
+            self._bytes += size
+            while (len(queue) > self._queue_records
+                   or self._bytes > self._queue_bytes):
+                self._bytes -= queue.popleft()[1]
+                self.dropped += 1
+                self._unreported += 1
+            due = len(queue) == self._batch_records
+        if due:
+            self._wake.set()
+
+    def close(self, timeout: float) -> None:
+        """Send what is queued for up to `timeout` seconds and stop."""
+        if self._closing.is_set() or not self._thread.is_alive():
+            return
+        self._close_at = time.monotonic() + timeout
+        self._closing.set()
+        self._wake.set()
+        self._thread.join(timeout + CLOSE_RETRY_S)
+        with self._lock:
+            left = len(self._queue)
+        if left or self._thread.is_alive():
+            self.log.warning(f"otlp: stopped with {left} records queued")
+
+    # -- the thread
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait(self._flush_s)
+            self._wake.clear()
+            # Read first: what is queued before close() is taken below.
+            closing = self._closing.is_set()
+            while time.monotonic() < self._close_at:
+                batch = self._take()
+                if batch:
+                    try:
+                        self._send(batch)
+                    except Exception as e:
+                        self._lost(len(batch), f"{type(e).__name__}: {e}")
+                if len(batch) < self._batch_records:
+                    break
+            if closing:
+                self._disconnect()
+                return
+
+    def _take(self) -> List[Record]:
+        with self._lock:
+            queue = self._queue
+            batch = [queue.popleft()
+                     for _ in range(min(len(queue), self._batch_records))]
+            self._bytes -= sum(size for _, size in batch)
+        return [record for record, _ in batch]
+
+    def _send(self, batch: List[Record]) -> None:
+        """POST `batch` until the collector takes or refuses it, or it has
+        been retried for long enough."""
+        with self._lock:
+            reported, self._unreported = self._unreported, 0
+        if reported:
+            batch = [*batch, Record(
+                time.time_ns(), severity(logging.WARNING),
+                {"class": "internal", "dropped": reported},
+                event="LOG_DROPPED")]
+        n = len(batch) - bool(reported)
+        body = self._encode(batch)
+        delay = RETRY_MIN_S
+        give_up = time.monotonic() + RETRY_TOTAL_S
+        while True:
+            reply = self._post(body)
+            if reply.error is None:
+                self.sent += n - reply.rejected
+                if reply.rejected:
+                    self._lost(reply.rejected, "records refused")
+                elif self.dropped > self._warned_drops:
+                    self._warn("the queue was full")
+                elif self._failing:
+                    self._failing = False
+                    self.log.info(f"otlp: {self.to.url} takes records again, "
+                                  f"{self.dropped} dropped so far")
+                return
+            wait = (CLOSE_RETRY_S if self._closing.is_set()
+                    else min(max(delay, reply.wait), RETRY_MAX_S))
+            delay = min(delay * 2, RETRY_MAX_S)
+            if (not reply.again or time.monotonic() + wait
+                    > min(give_up, self._close_at)):
+                with self._lock:
+                    self._unreported += reported
+                self._lost(n, reply.error)
+                return
+            self._warn(reply.error)
+            self._closing.wait(wait)
+
+    def _encode(self, batch: List[Record]) -> bytes:
+        kinds: Tuple[List[str], List[str]] = ([], [])
+        now = time.time_ns()
+        for i, r in enumerate(batch):
+            if i % ENCODE_SLICE == ENCODE_SLICE - 1:
+                # Lets a waiting event loop in ahead of the switch interval.
+                time.sleep(0)
+            attributes = r.attributes
+            if r.event is not None:
+                self._seq += 1
+                what = f'"eventName":{_quote(r.event)}'
+                # The name again, for stores that keep only the attributes.
+                attributes = {"event.name": r.event, "seq": self._seq,
+                              **attributes}
+            else:
+                body = _quote(self._scrub(r.body or ""))
+                what = f'"body":{{"stringValue":{body}}}'
+                attributes = {
+                    k: self._scrub(v) if k.startswith("exception.") else v
+                    for k, v in attributes.items()}
+            if r.trace_id is not None:
+                what += f',"traceId":"{r.trace_id}","spanId":"{r.span_id}"'
+            number, text = r.severity
+            kinds[r.event is None].append(
+                f'{{"timeUnixNano":"{r.time_ns}","observedTimeUnixNano":"'
+                f'{now}","severityNumber":{number},"severityText":"{text}",'
+                f'{what},"attributes":{_attributes(r.common, attributes)}}}')
+        scopes = ",".join(f'{{"scope":{scope},"logRecords":[{",".join(rs)}]}}'
+                          for scope, rs in zip(self._scopes, kinds) if rs)
+        data = f"{self._head}{scopes}]}}]}}".encode()
+        return gzip.compress(data, 1) if self.to.gzip else data
+
+    def _post(self, body: bytes) -> _Reply:
+        reused = self._conn is not None
+        try:
+            try:
+                status, headers, data = self._request(body)
+            except (http.client.RemoteDisconnected, ConnectionError):
+                if not reused:
+                    raise
+                # It closed an idle connection.
+                status, headers, data = self._request(body)
+        except (OSError, http.client.HTTPException) as e:
+            self._disconnect()
+            return _Reply(f"{type(e).__name__}: {e}", again=True)
+        if 200 <= status < 300:
+            return _Reply(rejected=_rejected(data))
+        after = headers.get("Retry-After", "")
+        return _Reply(f"HTTP {status}", status in _RETRYABLE,
+                      int(after) if after.isdecimal() else 0)
+
+    def _request(self, body: bytes) -> tuple:
+        timeout = min(self.to.timeout,
+                      max(self._close_at - time.monotonic(), CLOSE_RETRY_S))
+        if self._conn is None:
+            self._conn = self._connect(timeout)
+        elif self._conn.sock is not None:
+            self._conn.sock.settimeout(timeout)
+        headers = {"Content-Type": "application/json", **self.to.headers}
+        if self.to.gzip:
+            headers["Content-Encoding"] = "gzip"
+        try:
+            self._conn.request("POST", urllib.parse.urlsplit(self.to.url).path,
+                               body, headers)
+            response = self._conn.getresponse()
+            data = response.read(_RESPONSE_MAX)
+            if not response.isclosed():
+                self._disconnect()
+            return response.status, response.headers, data
+        except BaseException:
+            self._disconnect()
+            raise
+
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        url = urllib.parse.urlsplit(self.to.url)
+        host = url.hostname or ""
+        if url.scheme == "http":
+            return http.client.HTTPConnection(host, url.port, timeout=timeout)
+        import ssl
+        return http.client.HTTPSConnection(
+            host, url.port, timeout=timeout,
+            context=ssl.create_default_context(cafile=self.to.ca_file))
+
+    def _disconnect(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.close()
+
+    def _lost(self, n: int, why: str) -> None:
+        with self._lock:
+            self.dropped += n
+            self._unreported += n
+        self._warn(why)
+
+    def _warn(self, why: str) -> None:
+        now = time.monotonic()
+        if now - self._warned_at < WARN_EVERY_S:
+            return
+        new = self.dropped - self._warned_drops
+        self._warned_at, self._warned_drops = now, self.dropped
+        self._failing = True
+        self.log.warning(f"otlp: {self.to.url}: {why}; {new} records dropped "
+                         f"since the last warning, {len(self._queue)} queued")
+
+
+def _rejected(data: bytes) -> int:
+    """rejectedLogRecords of a partialSuccess response, else 0."""
+    try:
+        partial = json.loads(data).get("partialSuccess") or {}
+        return int(partial.get("rejectedLogRecords") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return 0
+
+
+# -- logging ------------------------------------------------------------
+
+class LogHandler(logging.Handler):
+    """Puts log records from `level` up on an exporter.
+
+    It can stand in for a handler: `then` gets every record first.
+    `context()` returns further attributes and the trace and span IDs of
+    what the caller is doing, or None."""
+
+    def __init__(self, exporter: LogExporter, level: int = logging.INFO,
+                 then: Optional[logging.Handler] = None,
+                 context: Callable[[], Optional[tuple]] = lambda: None):
+        super().__init__()
+        self.exporter = exporter
+        self.floor = level
+        self.then = then
+        self.context = context
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        if self.then is not None and record.levelno >= self.then.level:
+            self.then.handle(record)
+        if record.levelno >= self.floor:
+            try:
+                self.emit(record)
+            except Exception:
+                self.handleError(record)
+        return True
+
+    def emit(self, record: logging.LogRecord) -> None:
+        attributes: Dict[str, Any] = {"logger.name": record.name}
+        if record.exc_info and record.exc_info[0] is not None:
+            kind, error, _tb = record.exc_info
+            attributes["exception.type"] = kind.__qualname__
+            attributes["exception.message"] = str(error)[:MAX_TEXT]
+            # `then` has formatted it already.
+            text = record.exc_text or logging.Formatter().formatException(
+                record.exc_info)
+            attributes["exception.stacktrace"] = text[-MAX_TEXT:]
+        trace_id = span_id = None
+        scope = self.context()
+        common: Mapping[str, Any] = {}
+        if scope is not None:
+            common, trace_id, span_id = scope
+        self.exporter.put(Record(
+            int(record.created * 1e9), severity(record.levelno), attributes,
+            body=record.getMessage()[:MAX_TEXT], common=common,
+            trace_id=trace_id, span_id=span_id))

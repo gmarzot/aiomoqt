@@ -414,6 +414,9 @@ class _MOQTSessionMixin:
     # drain(): every later peer SUBSCRIBE and FETCH is refused.
     _draining = False
     _close_logged = False
+    # Told of each control message received() and sent(), each request the
+    # peer cancelled() or this end withdrew(), and the session closed().
+    _observer: Any = None
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
     # SESSION_UID, 16 bytes the server chose for this session: sent in a
@@ -1533,6 +1536,8 @@ class _MOQTSessionMixin:
         said so: a terminated request stream at d18, UNSUBSCRIBE before
         it. Publishers stop feeding on this. With replies_pending the
         PUBLISH_DONE handler stays for a PUBLISH_DONE still inbound."""
+        if self._observer is not None:
+            self._observer.cancelled(self, request_id)
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
@@ -1810,6 +1815,8 @@ class _MOQTSessionMixin:
                 self._log_quiet = True
                 self._quiet_token = quiet_session.set(True)
             control_log.info(f"MOQT event: control message parsed: {self._msgstr(msg)})")
+            if self._observer is not None:
+                self._observer.received(self, msg)
             refusal = (self._resolve_auth_token(msg)
                        or self._authorize_request(msg)
                        or self._refuse_request(msg))
@@ -3465,6 +3472,9 @@ class _MOQTSessionMixin:
         if self._close_logged:
             return
         self._close_logged = True
+        if self._observer is not None:
+            self._observer.closed(self, error_code, reason_phrase, transmit,
+                                  kind, local)
         try:
             code = int(error_code)
         except (TypeError, ValueError):
@@ -4524,6 +4534,8 @@ class _MOQTSessionMixin:
 
     def _log_send(self, msg: MOQTMessage) -> None:
         """The one INFO line for a control message as it is written."""
+        if self._observer is not None:
+            self._observer.sent(self, msg)
         if not control_log.isEnabledFor(logging.INFO):
             return
         line = f"MOQT send: {self._msgstr(msg)}"
@@ -5985,6 +5997,8 @@ class _MOQTSessionMixin:
         d16 sends UNSUBSCRIBE (0x0A). d18 removed it: a request is
         cancelled by terminating its own bidi stream (§3.3.2) — reset
         our write half, STOP_SENDING the reply half. Returns None then."""
+        if self._observer is not None:
+            self._observer.withdrew(self, request_id)
         self._retire_alias(request_id)
         self._subscriptions.pop(request_id, None)
         self._release_track_later(request_id)
@@ -6263,6 +6277,8 @@ class _MOQTSessionMixin:
         if not any(isinstance(m, Fetch)
                    for m in self._subscriptions.get(request_id) or ()):
             return False
+        if self._observer is not None:
+            self._observer.withdrew(self, request_id)
         # A data stream that opens later is refused at admission.
         self._subscriptions.pop(request_id, None)
         if self._profile.control_uni_pair:
