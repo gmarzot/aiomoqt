@@ -10,7 +10,8 @@ change is the mean of the paired differences with its 95% range:
   unclear  anything else: run more rounds (run.py --rounds), then decide
 Limits are in cases.toml: points for lost_pct, percent for the rest, and a
 latency change under 1 ms never counts. Exit status: 1 if anything is worse or
-a run failed, 2 if something is unclear, else 0.
+a run failed, 2 if something is unclear, else 0; cases with `gate = false`
+are listed but don't count.
 """
 import argparse
 import json
@@ -94,7 +95,7 @@ def number(x):
     return f"{x:.0f}" if abs(x) >= 100 else f"{x:.3g}"
 
 
-def report(path, base, limits, everything):
+def report(path, base, limits, everything, stress=()):
     info = json.loads((path / "run.json").read_text())
     figures, errors = load(path)
     print(f"{info['system']} {info['machine']}. " + "; ".join(
@@ -114,9 +115,11 @@ def report(path, base, limits, everything):
                     continue
                 pairs = [(old[r], cur[r]) for r in rounds]
                 change, low, high, verdict = judge(measure, pairs, limits[measure])
+                if case.split(" ", 1)[0] in stress:
+                    verdict = f"{verdict}, not gating"
                 verdicts[verdict] += 1
                 unit = " pt" if measure == "lost_pct" else "%"
-                if everything or verdict != "pass":
+                if everything or not verdict.startswith("pass"):
                     rows.append((verdict, case, label, len(rounds),
                                  number(statistics.median(a for a, _ in pairs)),
                                  number(statistics.median(b for _, b in pairs)),
@@ -130,7 +133,8 @@ def report(path, base, limits, everything):
         print(f"| | Case | Measure | Pairs | {base} | {new} | Change (95%) |")
         print("|---|---|---|---|---|---|---|")
         order = {"worse": 0, "unclear": 1, "pass": 2}
-        for row in sorted(rows, key=lambda r: (order[r[0]], r[1])):
+        for row in sorted(rows, key=lambda r: (r[0] not in order,
+                                               order[r[0].split(",")[0]], r[1])):
             print("| " + " | ".join(map(str, row)) + " |")
     print("\n" + ", ".join(f"{n} {v}" for v, n in sorted(verdicts.items())))
     for key, error in errors.items():
@@ -146,8 +150,10 @@ def main():
     ap.add_argument("--all", action="store_true", help="also list what passes")
     ap.add_argument("--cases", type=Path, default=HERE / "cases.toml")
     args = ap.parse_args()
-    limits = tomllib.loads(args.cases.read_text())["limits"]
-    return report(args.dir, args.base, limits, args.all)
+    cases = tomllib.loads(args.cases.read_text())
+    stress = {name for name, case in cases["case"].items()
+              if not case.get("gate", True)}
+    return report(args.dir, args.base, cases["limits"], args.all, stress)
 
 
 if __name__ == "__main__":

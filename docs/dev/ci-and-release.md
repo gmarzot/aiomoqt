@@ -85,6 +85,7 @@ the cases and limits, `run.py` runs them, `report.py` gives pass, worse or uncle
   same command line resumes a stopped run.
 - Worse on any measure holds the release. Unclear: add rounds with a higher `--rounds`, then
   decide. The report goes in the release's tracking PR.
+- A case with `gate = false` is a stress shape no viewer meets: reported, never holding a release.
 - A build against itself must not come out worse: check that first on a new host.
 
 ## Release flow

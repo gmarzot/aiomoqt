@@ -241,6 +241,7 @@ def _run_relay(case, cc, python, args, log, links):
         if links:
             links.dip_from(start)
         time.sleep(max(start - time.time(), 0))
+        processes[1].check()
         cpu0, t0 = relay.usage()[0], time.time()
         while time.time() < end:
             peak = max(peak, relay.usage()[1])
@@ -378,7 +379,8 @@ def main():
         if (r, name, cc, build) in done:
             continue
         case = cases[name]
-        wait_for_host(args.gate, case["seconds"] + 45)
+        wait_for_host(args.gate, case["seconds"]
+                      + case.get("viewers", 0) // JOIN_PER_S + 45)
         row = dict(round=r, case=name, cc=cc, build=build,
                    at=round(time.time()), load=os.getloadavg()[0])
         log = logs / f"{r}-{name}-{cc}-{build}.log"

@@ -1,6 +1,7 @@
 # kind = "bench": aiomoqt.tools.loopback_bench of the build, both ends.
 # kind = "relay": the build's aiomoqt-relay between one fixed publisher and fixed viewers.
 # A case runs once per entry of `cc`; `linux = true` needs netem, links also sudo.
+# `gate = false`: reported, but its verdicts don't set report.py's exit status.
 
 [limits]                # worse by more than this fails; see report.py
 p50_ms = 10             # percent, and at least 1 ms
@@ -60,9 +61,11 @@ publisher = "-s 16000 -g 500 -r 3900"
 group = 500
 viewers = 1
 
-# Groups of 65 MB: the publisher outruns the relay for a whole group.
+# Groups of 65 MB: the publisher outruns the relay for a whole group. A
+# stress shape no viewer meets: reported, not gating.
 [case.relay-max]
 kind = "relay"
+gate = false
 cc = ["bbr1"]
 publisher = "-s 16000 -g 4096"
 group = 4096
@@ -75,6 +78,17 @@ publisher = "--video 720p -r 30 -g 60 --audio --catalog --audio-frames-per-group
 tracks = "v,audio,catalog"
 group = 60
 viewers = 50
+seconds = 40
+
+# 4K video in 2 s groups with audio and catalog, to more viewers than the
+# relay can serve.
+[case.relay-media-load]
+kind = "relay"
+cc = ["bbr"]
+publisher = "--video 4kuhd -r 30 -g 60 --audio --catalog --audio-frames-per-group 10"
+tracks = "v,audio,catalog"
+group = 60
+viewers = 150
 seconds = 40
 
 [case.relay-slow-viewers]
