@@ -7,7 +7,7 @@ import time
 import pytest
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
-from aiomoqt.tests._otlp import Collector, plain
+from aiomoqt.tests._otlp import HOSTILE, Collector, best_of_three, plain
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import TRACE
 
@@ -322,10 +322,56 @@ def test_retries_end(collector, monkeypatch):
     ("{'password': b's3cret'}", "s3cret"),
     ("Authorization: Bearer s3cret", "s3cret"),
     ("authorization: s3cret", "s3cret"),
-    ("got eyJhbGciOi.eyJzdWIi.c2ln here", "c2ln"),
+    ("authorization: Basic s3cret", "s3cret"),
+    ("token: s3cret-of-some-length", "s3cret"),
+    ("token=ab%2Bs3cret", "s3cret"),
+    ("secret='s3cret without an end", "s3cret"),
+    ("moqt://user:s3cret@host/x", "s3cret"),
+    *((before + "eyJhbGciOi.eyJzdWIi.c2ln" + after, "Ii.c2")
+      for before, after in (("", ""), ("=", "&x"), ("'", "'"), ("/", "/x"),
+                            ("got ", " here"), ("x-", ""), ("v1.", ".x"))),
 ])
 def test_scrub_removes_secrets(text, secret):
     assert secret not in otlp.scrubber()(text)
+
+
+@pytest.mark.parametrize("text", [
+    "invalid authorization token signature", "token: expired",
+    "token=AuthToken(<9 bytes>, token_type=0)", "aiomoqt.relay 1.2.3",
+    "relay: session quic d22 from 203.0.113.7:50312"])
+def test_scrub_keeps_the_rest(text):
+    assert otlp.scrubber()(text) == text
+
+
+@pytest.mark.parametrize("addresses", ["full", "prefix", "none"])
+@pytest.mark.parametrize("shape", HOSTILE)
+def test_scrub_takes_linear_time(shape, addresses):
+    """64 KB take some 10 ms; in quadratic time, seconds."""
+    scrub, text = otlp.scrubber(addresses), HOSTILE[shape](65535)
+    assert best_of_three(scrub, text) < 1.0
+
+
+@pytest.mark.parametrize("secret, shown", [
+    ("token=" + "s3cret" * 9, "s3"), ("token='" + "s3 cret " * 9 + "'", "s3"),
+    ("Bearer " + "s3/cret" * 9, "s3"), ("eyJ" + "s3cret." * 9, "s3"),
+    ("/x?" + "s3cret&" * 9, "s3"), ("2001:db8:1:77:77:77:77:7", "77"),
+    ("203.0.113.77", "77")])
+def test_a_cut_lets_no_part_of_a_secret_through(secret, shown):
+    """Wherever the cut falls in it."""
+    scrub = otlp.scrubber("prefix")
+    for at in range(len(secret) + 2):
+        text = "x" * 50 + " " + secret + " y" * 99
+        kept = scrub(otlp.cut(text, 51 + at))
+        assert shown not in kept and kept.startswith("x" * 50), kept
+        assert kept.endswith("[cut]") or "[removed]" in kept
+
+
+def test_cut():
+    assert otlp.cut("a b", 3) == "a b"
+    assert otlp.cut("ab cd", 4) == "ab  [cut]"
+    assert otlp.cut("abcde", 4) == " [cut]"
+    assert otlp.cut_head("ab\ncd\nef", 99) == "ab\ncd\nef"
+    assert otlp.cut_head("ab\ncd\nef", 5) == " [cut]\nef"
 
 
 @pytest.mark.parametrize("text, prefix, none", [
@@ -334,6 +380,10 @@ def test_scrub_removes_secrets(text, secret):
     ("to [2001:db8:1:2::7]:443;", "to 2001:db8:1::/48;", "to [address];"),
     ("2001:db8::5 left", "2001:db8::/48 left", "[address] left"),
     ("::ffff:203.0.113.7", "203.0.113.0/24", "[address]"),
+    ("addr:203.0.113.7;", "addr:203.0.113.0/24;", "addr:[address];"),
+    ("addr:2001:db8:1:2::7.", "addr:2001:db8:1::/48.", "addr:[address]."),
+    ("fe80::1%eth0 up", "fe80::/48 up", "[address] up"),
+    ("2001:db8:1:2::7/64", "2001:db8:1::/48", "[address]"),
     # Nobody's address, or none at all.
     *((t, t, t) for t in ("127.0.0.1:4443", "[::]:4443", "at 12:34:56.789",
                           "group 4:12 of 1.2.3", "aiopquic 0.8.0rc4")),
@@ -345,6 +395,21 @@ def test_scrub_addresses(text, prefix, none):
 
 
 # -- logging ------------------------------------------------------------
+
+@pytest.mark.parametrize("shape", HOSTILE)
+def test_a_hostile_log_line_is_sent_in_time(shape, collector):
+    e = _exporter(collector.url, scrub=otlp.scrubber("prefix"))
+    handler = otlp.LogHandler(e)
+    for text in (HOSTILE[shape](16000), HOSTILE[shape](65535)):
+        handler.handle(_LOG.makeRecord("x", logging.INFO, "", 0, text, (),
+                                       None))
+    t0 = time.monotonic()
+    collector.wait(lambda c: len(c.lines()) == 2)
+    assert time.monotonic() - t0 < 5.0
+    e.close(5)
+    assert all(len(r["body"]["stringValue"]) < 3 * otlp.MAX_TEXT
+               for r in collector.lines())
+
 
 class _Seen(logging.Handler):
     def __init__(self, level):

@@ -33,7 +33,7 @@ from aiomoqt.types import (FetchType, ParamType, RequestErrorCode,
                            SessionCloseCode, SetupParamType,
                            SubscribeDoneCode)
 from aiomoqt.utils.logger import get_category_logger
-from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings,
+from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings, cut,
                                 resource_attributes, scrubber, severity,
                                 truncate_address)
 
@@ -45,8 +45,10 @@ SERVICE_NAME = "aiomoqt-relay"
 STATS_INTERVAL_S = 5.0
 # Longest the SUB_STATS sweep holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
-# Longest free text taken from a peer, and longest name.
+# Longest free text taken from a peer, how much of it is read for that, and
+# longest name.
 MAX_TEXT = 256
+READ_TEXT = 512
 MAX_NAME = 1024
 
 _OK, _ERROR, _ABORTED, _REJECTED = "ok", "error", "aborted", "rejected"
@@ -97,12 +99,18 @@ _SAFE = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 def safe_name(field: bytes) -> str:
     """A namespace field or track name: bytes other than letters, digits
     and `_` as .hh."""
-    return "".join(chr(b) if b in _SAFE else f".{b:02x}" for b in field)
+    return "".join(chr(b) if b in _SAFE else f".{b:02x}"
+                   for b in field[:MAX_NAME])[:MAX_NAME]
 
 
 def safe_namespace(ns: Tuple[bytes, ...]) -> str:
     """Its fields' safe_name()s joined by `-`."""
-    return "-".join(map(safe_name, ns))
+    out = ""
+    for i, field in enumerate(ns):
+        if len(out) >= MAX_NAME:
+            break
+        out += f"-{safe_name(field)}" if i else safe_name(field)
+    return out[:MAX_NAME]
 
 
 def _hash(text: str, size: int) -> str:
@@ -274,6 +282,7 @@ class _Observer:
             event, _ = self._ended_by(r, peer=not shutdown)
             self._end(session, r, event,
                       "shutdown" if shutdown else "session_closed")
+        self.read_path(session)
         code = int(code or 0)
         if code == _H3_NO_ERROR and session._is_wt and kind != "transport":
             code = 0
@@ -292,7 +301,7 @@ class _Observer:
             "status": _ERROR if code else _OK, **why,
             "dir": None if cause else "tx" if ours else "rx",
             "duration_ms": _ms(self.opened), "requests": self.count,
-            **self.transport(session)})
+            **self.path})
 
     # -- sessions
 
@@ -337,16 +346,22 @@ class _Observer:
             found["peer_trunc"] = truncate_address(addr[0])
         self.attributes = {**self.attributes, **found}
 
-    def transport(self, session: Any) -> Dict[str, int]:
+    @_guarded
+    def read_path(self, session: Any) -> None:
         pq = session._path_stats()
         if pq.get("rtt"):
             self.path = {
                 "srtt_us": pq["rtt"], "min_rtt_us": pq.get("rtt_min"),
                 "cwnd": pq.get("cwin"), "inflight": pq.get("bytes_in_transit"),
                 "pkts_sent": pq.get("sent"), "pkts_lost": pq.get("lost")}
-        return self.path
 
     # -- requests
+
+    @_guarded
+    def scope(self, msg: Any) -> Optional[_Scope]:
+        """The scope of the request `msg` makes, if it is one."""
+        r = self.requests.get(getattr(msg, "request_id", -1))
+        return None if r is None else _Scope(self.id, r)
 
     def _message(self, session: Any, msg: Any, rx: bool) -> None:
         kind = type(msg)
@@ -357,7 +372,7 @@ class _Observer:
         elif kind in (SubscribeOk, PublishOk, RequestOk, FetchOk):
             r = self.requests.get(msg.request_id)
             if r is not None and r.established is None:
-                self.transport(session)
+                self.read_path(session)
                 self._answered(r, msg)
         elif kind is RequestError:
             r = self.requests.get(msg.request_id)
@@ -426,12 +441,12 @@ class _Observer:
         ns = next((v for v in (getattr(msg, n, None) for n in (
             "track_namespace", "namespace", "namespace_prefix"))
             if v is not None), ())
-        a["namespace"] = safe_namespace(ns)[:MAX_NAME]
+        a["namespace"] = safe_namespace(ns)
         name = getattr(msg, "track_name", None)
         if name is None:
             r.params["ns_prefix"] = a["ftn"] = a["namespace"]
             return
-        a["track"] = safe_name(name)[:MAX_NAME]
+        a["track"] = safe_name(name)
         a["ftn"] = f"{a['namespace']}--{a['track']}"
         r.key = (tuple(ns), name)
 
@@ -518,7 +533,7 @@ class _Observer:
                 "fetch_ms": _ms(r.started), **out, **counts})
             return
         if r.event in _HAS_STATS:
-            self.transport(session)
+            self.read_path(session)
             out.update(self._counters(session, r))
         if r.event in ("SUBSCRIBE_NAMESPACE", "SUBSCRIBE_TRACKS"):
             out.update({n: r.messages.get(n, 0) for n in _MESSAGE_COUNTS})
@@ -542,7 +557,7 @@ class _Observer:
         return counts
 
     @_guarded
-    def stats(self, session: Any, r: _Request, path: Dict[str, int]) -> None:
+    def stats(self, session: Any, r: _Request) -> None:
         """Write a subscription's SUB_STATS."""
         counts = self._counters(session, r)
         now = time.monotonic()
@@ -557,7 +572,7 @@ class _Observer:
         r.last, r.last_at = counts, (now, time.time())
         out.update(counts)
         out["age_ms"] = _ms(r.established or now)
-        out.update(path)
+        out.update(self.path)
         self._write_request(r, out, "SUB_STATS", "periodic")
 
     # -- records
@@ -568,14 +583,18 @@ class _Observer:
         printable ASCII as \\xHH. `url`: cut at the query."""
         if not value:
             return None
-        data = value.encode("utf-8", "replace") if isinstance(value, str) \
-            else bytes(value)
-        text = data.decode("latin-1")
+        # One character more shows cut() that there is more.
+        head = value[:READ_TEXT + 1]
+        if isinstance(head, str):
+            head = head.encode("utf-8", "replace")
+        text = bytes(head).decode("latin-1")
         if url:
             text = text.partition("?")[0]
+        # Cut before the patterns run: this is the event loop.
+        text = self.events.scrub(cut(text, READ_TEXT))
         return "".join(
             c if " " <= c <= "~" and c != "\\" else f"\\x{ord(c):02x}"
-            for c in self.events.scrub(text)[:MAX_TEXT])
+            for c in text[:MAX_TEXT])
 
     def _write(self, event: str, cls: str, attributes: Dict[str, Any],
                r: Optional[_Request] = None) -> None:
@@ -644,6 +663,14 @@ class RelayEvents:
                upstream: Optional[str] = None) -> None:
         """Observe a new session: one accepted at `local`, or one the relay
         opens to `upstream`."""
+        try:
+            self._attach(session, local, upstream)
+        except Exception:
+            session._observer = None
+            self.failed()
+
+    def _attach(self, session: Any, local: Optional[str],
+                upstream: Optional[str]) -> None:
         sid = next(self.ids)
         o = _Observer(self, session, sid, {
             "session": sid, "opened": "connected" if upstream else "accepted",
@@ -668,12 +695,11 @@ class RelayEvents:
         request, and requests it sends name it as their parent."""
         @functools.wraps(handler)
         async def run(session: Any, msg: Any) -> None:
-            o: Any = getattr(session, "_observer", None)
-            r = o and o.requests.get(getattr(msg, "request_id", None))
-            if r is None:
+            o = getattr(session, "_observer", None)
+            scope = None if o is None else o.scope(msg)
+            if scope is None:
                 await handler(session, msg)
                 return
-            scope = _Scope(o.id, r)
             token = _scope.set(scope)
             try:
                 await handler(session, msg)
@@ -712,13 +738,15 @@ class RelayEvents:
                 # The timer fired a little early.
                 wait += self.interval
             await asyncio.sleep(wait)
-            await self.sweep()
+            try:
+                await self.sweep()
+            except Exception:
+                self.failed()
 
     async def sweep(self) -> None:
         """Write every subscription's SUB_STATS, a few per loop turn."""
         until = time.monotonic() + SWEEP_SLICE_S
         for o in list(self.sessions.values()):
-            path = None
             for r in (None, *o.requests.values()):
                 if time.monotonic() > until:
                     await asyncio.sleep(0)
@@ -726,9 +754,8 @@ class RelayEvents:
                 session = o.session()
                 if session is None or session._observer is not o:
                     break
-                if path is None:
-                    path = o.transport(session)
-                if (r is not None and r.established is not None
-                        and r.event in _HAS_STATS
+                if r is None:
+                    o.read_path(session)
+                elif (r.established is not None and r.event in _HAS_STATS
                         and o.requests.get(r.req) is r):
-                    o.stats(session, r, path)
+                    o.stats(session, r)

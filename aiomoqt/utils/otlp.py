@@ -32,8 +32,9 @@ FLUSH_S = 1.0
 # Records waiting for the collector; past either the oldest are dropped.
 QUEUE_RECORDS = 16384
 QUEUE_BYTES = 32 << 20
-# Longest text kept of a log line, and of its stack trace.
+# Longest text kept of a log line, and of its stack trace; ends what is cut.
 MAX_TEXT = 16 << 10
+CUT = " [cut]"
 # Wait before a batch is sent again, doubling, and how long one is retried.
 RETRY_MIN_S = 1.0
 RETRY_MAX_S = 30.0
@@ -139,27 +140,42 @@ def resource_attributes(defaults: Mapping[str, Any],
 
 # -- text ---------------------------------------------------------------
 
-_QUOTED = r"""b?(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
-_SECRETS = (
+# These patterns run over text a peer chose: each has to take time linear in
+# its length. The quoted value may lack its end quote, as cut text does.
+_QUOTED = r"""b?(?:'(?:[^'\\]|\\[\s\S])*(?:'|\Z)|"(?:[^"\\]|\\[\s\S])*(?:"|\Z))"""
+_NAMED = r"(?i)((?:token|secret|password|authorization)"
+
+
+def _jwt(m: "re.Match[str]") -> str:
+    head, found, rest = m[0].partition("eyJ")
+    return f"{head}[removed]" if found and "." in rest else m[0]
+
+
+_SECRETS: Tuple[Tuple["re.Pattern[str]", Any], ...] = (
     # The query of a URL or path.
     (re.compile(r"""(?<=[\w/])\?[^\s'"<>)\]]+"""), "?[removed]"),
-    # A JWT.
-    (re.compile(r"\beyJ[\w-]+\.[\w-]+(?:\.[\w-]+)?"), "[removed]"),
+    # Words joined by dots, which a JWT is.
+    (re.compile(r"(?<![\w-])[\w-]++(?:\.[\w-]++)++"), _jwt),
     (re.compile(r"(?i)\b(bearer )[\w.~+/=-]+"), r"\1[removed]"),
-    (re.compile(r"(?i)\b(authorization: )(?!bearer )\S+"), r"\1[removed]"),
-    (re.compile(rf"""(?i)((?:token|secret|password|authorization)\w{{0,16}}"""
-                rf"""['"]?(?:=|: ?)){_QUOTED}"""), r"\1[removed]"),
-    (re.compile(r"(?i)((?:token|secret|password|authorization)=)"
-                r"(?!AuthToken|None)[\w.~+/=-]+"), r"\1[removed]"),
+    # A scheme and its credentials.
+    (re.compile(r"(?i)\b(authorization: )(?!bearer )(?:\w+ )?\S+"),
+     r"\1[removed]"),
+    (re.compile(rf"""{_NAMED}\w{{0,16}}['"]?(?:=|: ?)){_QUOTED}"""),
+     r"\1[removed]"),
+    (re.compile(rf"""{_NAMED}(?:=|: ?(?=[\w.~+/=%-]{{16}})))"""
+                r"""(?!AuthToken|None|\[removed)[^\s'",;&)\]}]+"""), r"\1[removed]"),
+    (re.compile(r"(?<=://)[^\s/@]+@"), "[removed]@"),
 )
 # Found in any text _SECRETS changes.
-_SUSPECT = re.compile(r"\?|eyJ|(?i:bearer|authorization|token|secret|password)")
-_ADDRESS = re.compile(
-    r"(?<![\w.:])(?:"
-    r"(?:::ffff:)?(?P<v4>\d{1,3}(?:\.\d{1,3}){3})"
-    r"|\[(?P<v6b>[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(?:%\w+)?\]"
-    r"|(?P<v6>[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*[0-9A-Fa-f])"
-    r")(?P<port>:\d{1,5}\b)?(?![\w:]|\.\d)")
+_SUSPECT = re.compile(
+    r"[?@]|eyJ|(?i:bearer|authorization|token|secret|password)")
+
+_IPV6 = re.compile(
+    r"\[(?P<host>[0-9A-Fa-f:.]{2,45})(?:%[\w.-]{1,16})?\](?::\d{1,5}\b)?"
+    r"|(?<![0-9A-Fa-f:.])(?P<bare>[0-9A-Fa-f:.]{2,45})"
+    r"(?:%[\w.-]{1,16}|(?!\w))(?:/\d{1,3}\b)?")
+_IPV4 = re.compile(r"(?<![\d.])(?P<host>\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)"
+                   r"(?::\d{1,5}\b|/\d{1,2}\b)?")
 
 
 def _ip(host: str) -> Any:
@@ -172,48 +188,69 @@ def _ip(host: str) -> Any:
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def truncate_address(host: str) -> Optional[str]:
-    """The /24 of an IPv4 address, the /48 of an IPv6 one; None for text
-    that is neither."""
-    ip = _ip(host)
-    if ip is None:
-        return None
+def _network(ip: Any) -> str:
     return str(ipaddress.ip_network((ip, 24 if ip.version == 4 else 48),
                                     strict=False))
 
 
-def _hides(m: "re.Match[str]") -> Optional[str]:
-    """The address matched, unless it is nobody's."""
-    host = m["v4"] or m["v6b"] or m["v6"]
+def truncate_address(host: str) -> Optional[str]:
+    """The /24 of an IPv4 address, the /48 of an IPv6 one; None for text
+    that is neither."""
     ip = _ip(host)
-    return (None if ip is None or ip.is_loopback or ip.is_unspecified
-            else host)
+    return None if ip is None else _network(ip)
 
 
-def _prefix(m: "re.Match[str]") -> str:
-    host = _hides(m)
-    return m[0] if host is None else truncate_address(host) or m[0]
-
-
-def _removed(m: "re.Match[str]") -> str:
-    return m[0] if _hides(m) is None else "[address]"
-
-
-CLIENT_ADDRESS = ("full", "prefix", "none")
+def _hider(shown: Callable[[Any], str]) -> Callable[["re.Match[str]"], str]:
+    """Replace an address matched with shown(it), unless it is nobody's."""
+    def hide(m: "re.Match[str]") -> str:
+        host, before, after = m["host"], "", ""
+        ip = None if host is None else _ip(host)
+        if host is None and m["bare"].count(":") > 1:
+            # Punctuation around it can look like a part of it.
+            bare = m["bare"]
+            for host in dict.fromkeys((bare, bare.rstrip(".:"),
+                                       bare.lstrip(".:"), bare.strip(".:"))):
+                ip = _ip(host)
+                if ip is not None:
+                    before, _, after = bare.partition(host)
+                    break
+        if ip is None or ip.is_loopback or ip.is_unspecified:
+            return m[0]
+        return f"{before}{shown(ip)}{after}"
+    return hide
 
 
 def scrubber(addresses: str = "full") -> Callable[[str], str]:
     """A function that takes tokens and URL queries out of text and, per
-    `addresses`, keeps IP addresses, cuts them to their network
-    (truncate_address()) or takes them out."""
-    hide = {"full": None, "prefix": _prefix, "none": _removed}[addresses]
+    `addresses`, keeps IP addresses ("full"), cuts them to their network
+    ("prefix", see truncate_address()) or takes them out ("none")."""
+    hide = {"full": None, "prefix": _hider(_network),
+            "none": _hider(lambda ip: "[address]")}[addresses]
 
     def scrub(text: str) -> str:
         if _SUSPECT.search(text):
             for pattern, to in _SECRETS:
                 text = pattern.sub(to, text)
-        return text if hide is None else _ADDRESS.sub(hide, text)
+        if hide is not None:
+            text = _IPV4.sub(hide, _IPV6.sub(hide, text))
+        return text
     return scrub
+
+
+def cut(text: str, limit: int) -> str:
+    """At most `limit` characters of `text`, up to a space or slash: half a
+    token or address would pass scrub()."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    return head[:max(map(head.rfind, " /\t\n")) + 1] + CUT
+
+
+def cut_head(text: str, limit: int) -> str:
+    """The last whole lines of `text`, at most `limit` characters."""
+    if len(text) <= limit:
+        return text
+    return f"{CUT}\n{text[-limit:].partition(chr(10))[2]}"
 
 
 # -- records ------------------------------------------------------------
@@ -569,11 +606,11 @@ class LogHandler(logging.Handler):
         if record.exc_info and record.exc_info[0] is not None:
             kind, error, _tb = record.exc_info
             attributes["exception.type"] = kind.__qualname__
-            attributes["exception.message"] = str(error)[:MAX_TEXT]
+            attributes["exception.message"] = cut(str(error), MAX_TEXT)
             # `then` has formatted it already.
             text = record.exc_text or logging.Formatter().formatException(
                 record.exc_info)
-            attributes["exception.stacktrace"] = text[-MAX_TEXT:]
+            attributes["exception.stacktrace"] = cut_head(text, MAX_TEXT)
         trace_id = span_id = None
         scope = self.context()
         common: Mapping[str, Any] = {}
@@ -581,5 +618,5 @@ class LogHandler(logging.Handler):
             common, trace_id, span_id = scope
         self.exporter.put(Record(
             int(record.created * 1e9), severity(record.levelno), attributes,
-            body=record.getMessage()[:MAX_TEXT], common=common,
+            body=cut(record.getMessage(), MAX_TEXT), common=common,
             trace_id=trace_id, span_id=span_id))

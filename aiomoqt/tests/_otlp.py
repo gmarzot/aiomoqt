@@ -18,6 +18,34 @@ def plain(attributes):
     return out
 
 
+# Text that makes a careless pattern take quadratic time, by length.
+HOSTILE = {
+    "colons": lambda n: ":" * n + " ",
+    "groups": lambda n: "a:" * (n // 2) + "!",
+    "bracket": lambda n: "[" + ":" * n,
+    "brackets": lambda n: "[::" * (n // 3),
+    "digits": lambda n: "1." * (n // 2),
+    "addresses": lambda n: ":: " * (n // 3),
+    "jwt-starts": lambda n: "eyJ-" * (n // 4),
+    "jwt-parts": lambda n: "a.eyJ" * (n // 5),
+    "names": lambda n: "token" * (n // 5),
+    "open-quote": lambda n: "token='" + "\\a" * (n // 2),
+    "quotes": lambda n: "token=\"x'" * (n // 9),
+    "schemes": lambda n: "authorization: bearer " * (n // 22),
+    "users": lambda n: "://a" * (n // 4),
+}
+
+
+def best_of_three(fn, *args):
+    """The shortest of three runs of fn(*args), in seconds."""
+    took = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        fn(*args)
+        took.append(time.perf_counter() - t0)
+    return min(took)
+
+
 class Collector:
     """`script` holds replies for the next requests, each (status, headers,
     body), "hang", or "leave": 200, then it closes the connection unasked.

@@ -15,7 +15,9 @@ import pytest
 from aiomoqt.cat import CatAuth
 from aiomoqt.client import MOQTClient
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.tools.relay_events import RelayEvents, safe_name, safe_namespace
+from aiomoqt.tools import relay_events
+from aiomoqt.tools.relay_events import (MAX_NAME, MAX_TEXT, READ_TEXT,
+                                        RelayEvents, safe_name, safe_namespace)
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (MOQTException, MOQTRequestError, SessionCloseCode,
                            SetupParamType)
@@ -24,7 +26,7 @@ from aiomoqt.utils.logger import (get_log_level, set_log_handler,
                                   set_log_level)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
-from aiomoqt.tests._otlp import Collector
+from aiomoqt.tests._otlp import HOSTILE, Collector, best_of_three
 from aiomoqt.tests._procs import ENV, REPO, free_udp_port, spawn, stop, wait_for
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_relay_forwarding import _reset_relay_state
@@ -86,6 +88,16 @@ async def _sub(session, name, objects=0):
     await t.subscribe(timeout=5.0)
     await _until(lambda: len(got) >= objects)
     return t
+
+
+@contextlib.contextmanager
+def capture_log(caplog):
+    """The relay's log in caplog: aiomoqt's loggers do not propagate."""
+    relay.logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        relay.logger.removeHandler(caplog.handler)
 
 
 @pytest.fixture
@@ -349,6 +361,59 @@ async def test_addresses_and_session_uid_are_sent_as_configured(address,
 
 
 @requires_certs
+@pytest.mark.parametrize("broken", [
+    "_Observer", "_Observer._open", "_Observer._write", "_Scope",
+    "truncate_address"])
+async def test_a_failing_event_costs_only_itself(broken, monkeypatch, caplog):
+    """The session is served as without the export."""
+    def fail(*_a, **_kw):
+        raise RuntimeError("broken")
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect):
+            where, _, name = broken.rpartition(".")
+            monkeypatch.setattr(getattr(relay_events, where, relay_events),
+                                name, fail)
+            with capture_log(caplog):
+                async with connect() as pub, connect() as sub:
+                    await _Prod(pub, _NS, "video").publish()
+                    await until_published(_NS, ["video"])
+                    await _sub(sub, "video", 3)
+    assert events._failures and "an event failed" in caplog.text
+
+
+@requires_certs
+async def test_sub_stats_go_on_after_a_failure(monkeypatch):
+    """One session's, and a whole sweep's."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch, interval=0.1) as (events, connect), \
+                connect() as pub, connect() as sub:
+            await _Prod(pub, _NS, "video").publish()
+            await until_published(_NS, ["video"])
+            await _sub(sub, "video", 1)
+
+            def fail(*_a):
+                raise RuntimeError("broken")
+            relayed = events.sessions[1].session()
+            monkeypatch.setattr(relayed, "_path_stats", fail)
+            await events.sweep()
+            assert events._failures == 1
+            await _until(lambda: {a["session"] for _, a in c.events(
+                "SUB_STATS")} == {1, 2})
+            sweep, left = events.sweep, [fail]
+
+            async def once():
+                if left:
+                    left.pop()()
+                await sweep()
+            monkeypatch.setattr(events, "sweep", once)
+            before = len(c.events("SUB_STATS"))
+            task = asyncio.create_task(events.run())
+            await _until(lambda: not left and len(
+                c.events("SUB_STATS")) > before)
+            task.cancel()
+
+
+@requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_closed_sessions_leave_no_garbage(use_quic, monkeypatch):
     with Collector() as c:
@@ -376,10 +441,42 @@ async def test_closed_sessions_leave_no_garbage(use_quic, monkeypatch):
     assert not left, left
 
 
+@pytest.fixture
+def text():
+    """What a record shows of a peer's text."""
+    events = RelayEvents(otlp.settings("http://127.0.0.1:9", {}), port=1,
+                         version="v", ids=itertools.count(1), counters=None)
+    return relay_events._Observer(events, test_safe_names, 1, {})._text
+
+
+@pytest.mark.parametrize("shape", HOSTILE)
+def test_hostile_text_does_not_hold_the_loop(shape, text):
+    """What a SETUP can carry before any authorization."""
+    for value in (HOSTILE[shape](65535), HOSTILE[shape](65535).encode()):
+        for url in (False, True):
+            assert best_of_three(text, value, url) < 0.1
+            assert len(text(value, url)) <= 4 * MAX_TEXT
+
+
+@pytest.mark.parametrize("secret, shown", [
+    ("token=" + "s3cret" * 200, "s3"), ("token='" + "s3 cret " * 200, "s3"),
+    ("2001:db8:1:77:77:77:77:7", "77"), ("203.0.113.77", "77")])
+@pytest.mark.parametrize("cut_at", [MAX_TEXT, READ_TEXT])
+def test_text_cut_within_a_secret(secret, shown, cut_at, text):
+    for before in range(cut_at - 30, cut_at + 1):
+        for lead in ("x " * (before // 2),
+                     # Removed, it moves what follows forward.
+                     "token=" + "y" * (before - 7) + " "):
+            kept = text(lead + secret + " z" * 999)
+            assert shown not in kept and len(kept) <= MAX_TEXT, kept
+
+
 def test_safe_names():
     assert safe_name(b"a_B9") == "a_B9"
     assert safe_name("é-/ .".encode()) == ".c3.a9.2d.2f.20.2e"
     assert safe_namespace((b"a", b"", b"b-c")) == "a--b.2dc"
+    assert len(safe_name(b"/" * 4096)) == MAX_NAME
+    assert len(safe_namespace((b"/" * 100,) * 32)) == MAX_NAME
 
 
 # -- the process --------------------------------------------------------
