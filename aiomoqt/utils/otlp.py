@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -174,6 +175,7 @@ _IPV6 = re.compile(
     r"\[(?P<host>[0-9A-Fa-f:.]{2,45})(?:%[\w.-]{1,16})?\](?::\d{1,5}\b)?"
     r"|(?<![0-9A-Fa-f:.])(?P<bare>[0-9A-Fa-f:.]{2,45})"
     r"(?:%[\w.-]{1,16}|(?!\w))(?:/\d{1,3}\b)?")
+_PORT = re.compile(r":\d{1,5}\Z")
 _IPV4 = re.compile(r"(?<![\d.])(?P<host>\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)"
                    r"(?::\d{1,5}\b|/\d{1,2}\b)?")
 
@@ -204,19 +206,24 @@ def _hider(shown: Callable[[Any], str]) -> Callable[["re.Match[str]"], str]:
     """Replace an address matched with shown(it), unless it is nobody's."""
     def hide(m: "re.Match[str]") -> str:
         host, before, after = m["host"], "", ""
-        ip = None if host is None else _ip(host)
+        ips = [] if host is None else [_ip(host)]
         if host is None and m["bare"].count(":") > 1:
-            # Punctuation around it can look like a part of it.
             bare = m["bare"]
+            # Punctuation around it, or a port after it, can look like a
+            # part of it.
+            unported = _PORT.sub("", bare)
             for host in dict.fromkeys((bare, bare.rstrip(".:"),
-                                       bare.lstrip(".:"), bare.strip(".:"))):
+                                       bare.lstrip(".:"), bare.strip(".:"),
+                                       unported, unported.lstrip(".:"))):
                 ip = _ip(host)
                 if ip is not None:
-                    before, _, after = bare.partition(host)
-                    break
-        if ip is None or ip.is_loopback or ip.is_unspecified:
+                    ips.append(ip)
+                    if len(ips) == 1:
+                        before, _, after = bare.partition(host)
+        ip = ips[0] if ips else None
+        if ip is None or any(i.is_loopback or i.is_unspecified for i in ips):
             return m[0]
-        return f"{before}{shown(ip)}{after}"
+        return f"{before}{shown(ip)}{_PORT.sub('', after)}"
     return hide
 
 
@@ -268,12 +275,13 @@ class Record(NamedTuple):
     span_id: Optional[str] = None
 
     def size(self) -> int:
-        """Roughly the memory it holds."""
+        """Roughly the memory it holds, in bytes."""
         a = self.attributes
-        n = 100 * len(a) + 2 * len(a.get("ftn") or "") + 250
-        if self.body is not None:
-            n += len(self.body) + len(a.get("exception.stacktrace", ""))
-        return n
+        return 250 + 100 * len(a) + sum(
+            sys.getsizeof(v) for v in (
+                self.body, a.get("exception.message"),
+                a.get("exception.stacktrace"), a.get("ftn"),
+                a.get("namespace"), a.get("track")) if v is not None)
 
 
 _quote = json.encoder.encode_basestring_ascii

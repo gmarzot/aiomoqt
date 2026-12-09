@@ -2,6 +2,7 @@
 collector that is down, hangs, refuses or comes back."""
 import logging
 import socket
+import sys
 import time
 
 import pytest
@@ -246,11 +247,19 @@ def test_a_dead_collector_costs_the_caller_nothing(caplog):
     assert len(warned) == 1 and "ConnectionRefusedError" in warned[0].message
 
 
-def test_the_queue_is_bounded_in_bytes():
+@pytest.mark.parametrize("char", ["x", "é", "😀"], ids=["1", "2", "4"])
+@pytest.mark.parametrize("where", ["body", "exception.message"])
+def test_the_queue_is_bounded_in_bytes(char, where):
+    """However many bytes a character takes."""
     e = _exporter(_dead_url(), queue_bytes=100_000, batch_records=10_000)
+    text = char * 10_000
     for _ in range(100):
-        e.put(otlp.Record(0, _INFO, {}, body="x" * 10_000))
-    assert len(e._queue) < 10 and e.dropped > 90
+        e.put(otlp.Record(0, _INFO, {} if where == "body" else {where: text},
+                          body=text if where == "body" else ""))
+    held = sum(sys.getsizeof(r.body) + sum(map(sys.getsizeof,
+                                               r.attributes.values()))
+               for r, _ in e._queue)
+    assert held < 100_000 and e.dropped > 90
     e.close(0)
 
 
@@ -355,7 +364,8 @@ def test_scrub_takes_linear_time(shape, addresses):
     ("token=" + "s3cret" * 9, "s3"), ("token='" + "s3 cret " * 9 + "'", "s3"),
     ("Bearer " + "s3/cret" * 9, "s3"), ("eyJ" + "s3cret." * 9, "s3"),
     ("/x?" + "s3cret&" * 9, "s3"), ("2001:db8:1:77:77:77:77:7", "77"),
-    ("203.0.113.77", "77")])
+    ("203.0.113.77", "77"), ("2600:1700:abcd:ef01::9abc:def0:51234", "ef01"),
+    ("2600:1700:abcd:ef01:1:2:9abc:def0:443", "ef01")])
 def test_a_cut_lets_no_part_of_a_secret_through(secret, shown):
     """Wherever the cut falls in it."""
     scrub = otlp.scrubber("prefix")
@@ -383,9 +393,16 @@ def test_cut():
     ("addr:203.0.113.7;", "addr:203.0.113.0/24;", "addr:[address];"),
     ("addr:2001:db8:1:2::7.", "addr:2001:db8:1::/48.", "addr:[address]."),
     ("fe80::1%eth0 up", "fe80::/48 up", "[address] up"),
+    *((f"viewer {host}:{port} shed", "viewer 2600:1700:abcd::/48 shed",
+       "viewer [address] shed")
+      for host in ("2600:1700:abcd:ef01::9abc:def0",
+                   "2600:1700:abcd:ef01:1:2:9abc:def0")
+      for port in ("5", "43", "443", "4433", "51234")),
+    ("::ffff:203.0.113.7:50312", "203.0.113.0/24", "[address]"),
     ("2001:db8:1:2::7/64", "2001:db8:1::/48", "[address]"),
     # Nobody's address, or none at all.
-    *((t, t, t) for t in ("127.0.0.1:4443", "[::]:4443", "at 12:34:56.789",
+    *((t, t, t) for t in ("127.0.0.1:4443", "[::]:4443", "::1:4443",
+                          "[::1]:4433", "at 12:34:56.789",
                           "group 4:12 of 1.2.3", "aiopquic 0.8.0rc4")),
 ])
 def test_scrub_addresses(text, prefix, none):

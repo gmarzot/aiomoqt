@@ -298,18 +298,56 @@ async def test_an_offered_track_names_its_cause(monkeypatch):
         2, cause["req"])
 
 
-def test_a_task_that_outlives_its_handler_stops_naming_it(monkeypatch):
-    r = relay_events._Request("SUBSCRIBE", True, 4)
-    scope = relay_events._Scope(1, r)
-    token = relay_events._scope.set(scope)
-    try:
-        assert relay_events.current_request() and scope.causes()
-        scope.ended = time.monotonic()
-        assert relay_events.current_request() is None and scope.causes()
-        scope.ended -= 2
-        assert not scope.causes()
-    finally:
-        relay_events._scope.reset(token)
+def test_a_task_names_a_cause_only_when_given_one():
+    """A task started while a request is handled names it only through
+    caused(); once the handler returns, nothing is handled."""
+    events = RelayEvents(otlp.settings("http://127.0.0.1:9", {}), port=1,
+                         version="v", ids=itertools.count(1), counters=None)
+    scope = relay_events._Scope(1, relay_events._Request("SUBSCRIBE", True, 4))
+    seen = []
+
+    async def task():
+        seen.append(relay_events.current_request())
+
+    async def main():
+        token = relay_events._scope.set(scope)
+        try:
+            pinned = asyncio.create_task(events.caused(task()))
+            plain = asyncio.create_task(task())
+            with events.uncaused():
+                assert relay_events.current_request() is None
+            assert relay_events.current_request()[0]["req"] == 4
+            scope.ended = time.monotonic()
+            await asyncio.gather(pinned, plain)
+        finally:
+            relay_events._scope.reset(token)
+    asyncio.run(main())
+    assert seen[0][0]["req"] == 4 and seen[1] is None
+    unscoped = task()
+    assert events.caused(unscoped) is unscoped
+    unscoped.close()
+
+
+@requires_certs
+async def test_a_fetch_that_fails_while_served_ends(monkeypatch):
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect() as pub, connect() as sub:
+            await _Prod(pub, _NS, "video").publish()
+            await until_published(_NS, ["video"])
+            await _sub(sub, "video", 6)
+            served = events.sessions[2]
+            relayed = served.session()
+
+            async def broken(*_a, **_kw):
+                raise RuntimeError("broken")
+            monkeypatch.setattr(relayed, "serve_fetch", broken)
+            req = sub.fetch(_NS, "video", start_group=0, start_object=0,
+                            end_group=1, end_object=0)
+            await _until(lambda: c.events("FETCH"))
+            assert req.request_id not in served.requests
+    a = _one(c.events("FETCH"), req=req.request_id)
+    assert (a["status"], a["end_reason"]) == ("error", "request_error")
 
 
 @requires_certs
@@ -491,7 +529,9 @@ def test_hostile_text_does_not_hold_the_loop(shape, text):
 
 @pytest.mark.parametrize("secret, shown", [
     ("token=" + "s3cret" * 200, "s3"), ("token='" + "s3 cret " * 200, "s3"),
-    ("2001:db8:1:77:77:77:77:7", "77"), ("203.0.113.77", "77")])
+    ("2001:db8:1:77:77:77:77:7", "77"), ("203.0.113.77", "77"),
+    ("2600:1700:abcd:ef01::9abc:def0:51234", "ef01"),
+    ("2600:1700:abcd:ef01:1:2:9abc:def0:443", "ef01")])
 @pytest.mark.parametrize("cut_at", [MAX_TEXT, READ_TEXT])
 def test_text_cut_within_a_secret(secret, shown, cut_at, text):
     for before in range(cut_at - 30, cut_at + 1):
@@ -500,6 +540,19 @@ def test_text_cut_within_a_secret(secret, shown, cut_at, text):
                      "token=" + "y" * (before - 7) + " "):
             kept = text(lead + secret + " z" * 999)
             assert shown not in kept and len(kept) <= MAX_TEXT, kept
+
+
+async def test_the_sweep_forgets_a_session_that_is_gone():
+    events = RelayEvents(otlp.settings("http://127.0.0.1:9", {}), port=1,
+                         version="v", ids=itertools.count(1), counters=None)
+
+    class Session:
+        _observer = None
+    session = Session()
+    events.sessions[7] = relay_events._Observer(events, session, 7, {})
+    del session
+    await events.sweep()
+    assert not events.sessions
 
 
 def test_safe_names():

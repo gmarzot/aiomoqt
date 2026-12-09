@@ -10,6 +10,8 @@ A session's `_observer` feeds them from its control messages. Nothing runs
 per object: the counters are those the relay keeps anyway.
 """
 import asyncio
+import contextlib
+import copy
 import datetime
 import functools
 import hashlib
@@ -45,9 +47,6 @@ SERVICE_NAME = "aiomoqt-relay"
 STATS_INTERVAL_S = 5.0
 # Longest the SUB_STATS sweep holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
-# How long after a handler ends the requests its tasks send still name its
-# request: an offered track, a fill's FETCH.
-CAUSE_MS = 1000
 # Longest text from a peer, how much is read for it, and longest name.
 MAX_TEXT = 256
 READ_TEXT = 512
@@ -150,14 +149,15 @@ def _address(addr: Any) -> str:
 
 
 class _Scope:
-    """The request a handler serves. Tasks it starts inherit it and may
-    outlive it, so it holds no session."""
+    """The request a handler serves, or that a task works for. Tasks inherit
+    it and may outlive both, so it holds no session."""
 
     __slots__ = ("ended", "session", "req", "trace_id", "span_id",
                  "attributes")
 
     def __init__(self, session: int, r: "_Request"):
-        # When the handler returned; None while it runs.
+        # When the handler returned; None while it runs, and for a task
+        # that works for the request.
         self.ended: Optional[float] = None
         self.session, self.req = session, r.req
         self.trace_id, self.span_id = r.trace_id, r.span_id
@@ -166,21 +166,26 @@ class _Scope:
             **{k: r.attributes[k] for k in ("namespace", "track")
                if k in r.attributes}}
 
-    def causes(self) -> bool:
-        """A request sent now is this one's doing."""
-        return self.ended is None or _ms(self.ended) < CAUSE_MS
+    def pinned(self) -> "_Scope":
+        """The same request, for a task that works for it."""
+        pin = copy.copy(self)
+        pin.ended = None
+        return pin
 
 
 _scope: ContextVar[Optional[_Scope]] = ContextVar("aiomoqt_relay_request",
                                                   default=None)
 
 
+def _current() -> Optional[_Scope]:
+    s = _scope.get()
+    return None if s is None or s.ended is not None else s
+
+
 def current_request() -> Optional[tuple]:
     """Attributes, trace and span ID of the request being handled."""
-    s = _scope.get()
-    if s is None or s.ended is not None:
-        return None
-    return s.attributes, s.trace_id, s.span_id
+    s = _current()
+    return None if s is None else (s.attributes, s.trace_id, s.span_id)
 
 
 class _Request:
@@ -462,8 +467,8 @@ class _Observer:
         it handles a peer's request is in that request's trace."""
         key = f"{self.events.boot_id}/{self.id}/{r.req}"
         r.span_id = _hash(key, 8)
-        scope = None if r.rx else _scope.get()
-        if scope is None or not scope.causes():
+        scope = None if r.rx else _current()
+        if scope is None:
             r.trace_id = _hash(key, 16)
             return
         r.trace_id = scope.trace_id
@@ -714,6 +719,29 @@ class RelayEvents:
                 _scope.reset(token)
         return run
 
+    def caused(self, coro: Any) -> Any:
+        """`coro`, to run as a task: the requests it sends name the request
+        being handled now as their cause."""
+        scope = _current()
+        if scope is None:
+            return coro
+        pinned = scope.pinned()
+
+        async def run() -> Any:
+            _scope.set(pinned)
+            return await coro
+        return run()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def uncaused() -> Iterator[None]:
+        """Within it, no request being handled causes what is sent."""
+        token = _scope.set(None)
+        try:
+            yield
+        finally:
+            _scope.reset(token)
+
     def fetched(self, session: Any, request_id: int, objects: int, size: int,
                 clean: bool = True) -> None:
         """A FETCH's data stream ended after `objects` of `size` payload
@@ -758,6 +786,8 @@ class RelayEvents:
                     await asyncio.sleep(0)
                     until = time.monotonic() + SWEEP_SLICE_S
                 session = o.session()
+                if session is None:
+                    self.sessions.pop(o.id, None)
                 if session is None or session._observer is not o:
                     break
                 if r is None:

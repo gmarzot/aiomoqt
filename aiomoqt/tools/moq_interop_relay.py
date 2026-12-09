@@ -4693,6 +4693,17 @@ _sessions: dict[int, dict] = {}
 _session_ids = itertools.count(1)
 
 
+def _caused(coro):
+    """--otlp: `coro`, to run as a task, sends its requests for the request
+    being handled now."""
+    return coro if _events is None else _events.caused(coro)
+
+
+def _uncaused():
+    """--otlp: no request being handled causes what is sent within."""
+    return contextlib.nullcontext() if _events is None else _events.uncaused()
+
+
 def _new_session_id(session) -> int:
     """The next session id, or the one --otlp's events already use."""
     sid = None if _events is None else _events.session_id(session)
@@ -4725,7 +4736,8 @@ def _watch_session(session, ns=None) -> None:
         finally:
             _watched.discard(session)
             _sessions.pop(id(session), None)
-            _forget_session(session)
+            with _uncaused():
+                _forget_session(session)
             logger.debug("relay: session closed, state released")
             _background.discard(asyncio.current_task())
 
@@ -5074,7 +5086,7 @@ async def _establish_upstream(ns, track_name, forward=True, sub=None,
         if isinstance(value, int):
             entry.params = {ParamType.NEW_GROUP_REQUEST: value}
         _establishing[key] = entry
-        entry.task = asyncio.create_task(_subscribe_upstream(entry))
+        entry.task = asyncio.create_task(_caused(_subscribe_upstream(entry)))
     entry.forwards.append(bool(forward))
     return await asyncio.shield(entry.fut)
 
@@ -5853,8 +5865,8 @@ def _offer_to_track_subs(track) -> bool:
                 and not _own_track(sub_session, track)
                 and _track_sub_admits(sub_session, rid, track)):
             offered = True
-            asyncio.create_task(
-                _offer_track(sub_session, track, track.key, rid))
+            asyncio.create_task(_caused(
+                _offer_track(sub_session, track, track.key, rid)))
     return offered
 
 
@@ -6138,15 +6150,18 @@ def _pause_upstream(track) -> None:
         return
     session, rid, _start = req
     try:
-        reply = session.request_update(rid, forward=0, wait_response=True)
+        with _uncaused():
+            reply = session.request_update(rid, forward=0,
+                                           wait_response=True)
     except Exception:
         logger.debug("relay: lowering the upstream forward state failed",
                      exc_info=True)
         return
     track.paused = True
     track.lowered = True
-    for f in track.standby:
-        f.update(0)
+    with _uncaused():
+        for f in track.standby:
+            f.update(0)
     track.open_gap()
     track.pause_largest = None
     track.pause_reply = asyncio.ensure_future(
@@ -6350,8 +6365,8 @@ def _start_fill(track, d, msg) -> None:
             track.properties)
     if filters is None:
         filters = _REJECT_ALL
-    task = asyncio.create_task(_serve_fill(track, d, msg.request_id, fill,
-                                           rng, filters))
+    task = asyncio.create_task(_caused(
+        _serve_fill(track, d, msg.request_id, fill, rng, filters)))
     d.fills.add(task)
     task.add_done_callback(d.fills.discard)
 
@@ -6715,7 +6730,7 @@ async def _on_request_update(session, msg):
         # subscriber is attached a loop turn after its PUBLISH_OK.
         if held is None:
             held = _held_updates[(session, rid)] = []
-            _spawn(_release_held_updates(session, rid))
+            _spawn(_caused(_release_held_updates(session, rid)))
         held.append(msg)
         logger.info(f"relay: update request {msg.request_id} held until "
                     f"subscription {rid} is established")
@@ -8002,7 +8017,7 @@ async def _on_subscribe_namespace(session, msg):
     for key, track in list(_tracks.items()):
         if _prefix_covers(prefix, key[0]) and (
                 track.pending_publish or track.upstream):
-            asyncio.create_task(_offer_track(session, track, key))
+            asyncio.create_task(_caused(_offer_track(session, track, key)))
     if _fabric is not None:
         for key in _fabric.track_keys(prefix):
             _spawn(_offer_from_fabric(key, session))
@@ -8102,8 +8117,8 @@ async def _on_subscribe_tracks(session, msg):
                 logger.info(f"relay: {key} filtered out of subscribe-tracks "
                             f"request {msg.request_id}")
                 continue
-            asyncio.create_task(
-                _offer_track(session, track, key, msg.request_id))
+            asyncio.create_task(_caused(
+                _offer_track(session, track, key, msg.request_id)))
     if _fabric is not None:
         for key in _fabric.track_keys(prefix):
             _spawn(_offer_from_fabric(key, session, msg.request_id))
