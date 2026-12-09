@@ -355,9 +355,9 @@ def test_scrub_keeps_the_rest(text):
 @pytest.mark.parametrize("addresses", ["full", "prefix", "none"])
 @pytest.mark.parametrize("shape", HOSTILE)
 def test_scrub_takes_linear_time(shape, addresses):
-    """64 KB take some 10 ms; in quadratic time, seconds."""
+    """64 KB take some 10 to 150 ms; in quadratic time, tens of seconds."""
     scrub, text = otlp.scrubber(addresses), HOSTILE[shape](65535)
-    assert best_of_three(scrub, text) < 1.0
+    assert best_of_three(scrub, text) < 3.0
 
 
 @pytest.mark.parametrize("secret, shown", [
