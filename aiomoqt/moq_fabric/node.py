@@ -49,7 +49,7 @@ from aiomoqt.moq_fabric.inner import (DEFAULT_PRIORITY, DatagramObject,
 from aiomoqt.moq_fabric.report import describe, event_fields, track_text
 from aiomoqt.moq_fabric.session import (DataFlow, Inbound, Learned, PeerSession,
                                      SessionEvent, Stamp, log, now_stamp)
-from aiomoqt.moq_fabric.transit import Transit
+from aiomoqt.moq_fabric.transit import SNS_HOLD_S, Transit
 from aiomoqt.moq_fabric.wire import (ALPN, ANNOUNCE_NAMESPACE,
                                   DEFAULT_ENCODING, DEFAULT_NODE_METRIC,
                                   DEFAULT_PORT, AnnounceInfo,
@@ -79,7 +79,6 @@ WITHDRAW_GRACE = 0.25
 # After a route move the old SNS stays until its streams have been over
 # for SNS_HOLD_S, so that its SNS_WD passes none of their data, and at most
 # DRAIN_MAX_S from the move while one is open.
-SNS_HOLD_S = 2.0
 DRAIN_MAX_S = 10.0
 DRAIN_POLL_S = 0.25
 
