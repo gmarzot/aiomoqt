@@ -8,6 +8,7 @@ p99_ms = 10
 jitter_ms = 10
 ttfb_ms = 10
 mbps = 5                # percent
+on_time_mbps = 5        # what arrived within 500 ms of being sent
 cpu_us = 5
 peak_mb = 10
 lost_pct = 0.5          # points

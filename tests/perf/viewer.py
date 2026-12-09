@@ -20,6 +20,7 @@ from aiomoqt.utils.url import parse_relay_url
 
 _NS = "perf"
 _SAMPLES = 20_000       # latencies kept per viewer
+ON_TIME_MS = 500        # the latency target: later is as good as lost
 
 
 class Viewer:
@@ -31,6 +32,7 @@ class Viewer:
         self.joined = self.first = None
         self.lat = []                   # ms, in arrival order
         self.bytes = 0
+        self.on_time = 0                # bytes within ON_TIME_MS
         self.seen = [None, None]        # first and last location in the window
         self.error = None
 
@@ -44,8 +46,11 @@ class Viewer:
                             msg.object_id)
         if sent is None or not self.lo <= sent < self.hi:
             return
-        self.lat.append((recv_us - sent) / 1000)
+        lat = (recv_us - sent) / 1000
+        self.lat.append(lat)
         self.bytes += size
+        if lat <= ON_TIME_MS:
+            self.on_time += size
         at = group_id * self.group + msg.object_id
         first, last = self.seen
         self.seen = [at if first is None else min(first, at),
@@ -78,7 +83,7 @@ class Viewer:
     def result(self):
         lat, (first, last) = self.lat, self.seen
         out = dict(n=self.n, error=self.error, objects=len(lat), first=first,
-                   last=last, bytes=self.bytes)
+                   last=last, bytes=self.bytes, on_time=self.on_time)
         if self.first is not None:
             out["ttfb_ms"] = (self.first - self.joined) * 1000
         if len(lat) > 1:

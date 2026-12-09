@@ -16,6 +16,7 @@ import platform
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,9 +53,10 @@ class Process:
     """A child in its own session, its output in `log`."""
 
     def __init__(self, argv, log, cpus=None, prefix=(), env=None):
-        self.pidfile = log.with_suffix(".pid")
+        self.pidfile = log.with_name(log.name + ".pid")
         self.pidfile.unlink(missing_ok=True)
         pin = ["taskset", "-c", cpus] if cpus and LINUX else []
+        self.command = str(argv[2] if argv[1] == "-m" else argv[1])
         with open(log, "w") as out:
             self.child = subprocess.Popen(
                 [*prefix, *_PIDFILE, str(self.pidfile), *pin, *map(str, argv)],
@@ -64,6 +66,12 @@ class Process:
     @property
     def pid(self):
         return int(self.pidfile.read_text())
+
+    def check(self):
+        """The pid is this command's, and it runs."""
+        if self.command not in sh(["ps", "-ww", "-o", "args=", "-p",
+                                   str(self.pid)], False):
+            raise RuntimeError(f"{self.command} is not running")
 
     def usage(self):
         """(CPU seconds, peak or current MB) of the process."""
@@ -80,19 +88,16 @@ class Process:
                 int(rss) / 1000)
 
     def stop(self):
-        if self.child.poll() is not None:
-            return
         for sig, wait in ((signal.SIGTERM, 4), (signal.SIGKILL, 2)):
+            if self.child.poll() is not None:
+                return
             try:
                 os.kill(self.pid, sig)
-            except (OSError, ValueError):
-                pass
-            try:
                 self.child.wait(wait)
-                return
-            except subprocess.TimeoutExpired:
+            except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
-        self.child.kill()
+        if self.child.poll() is None:
+            raise RuntimeError(f"pid {self.pid} did not stop")
 
 
 class Links:
@@ -212,6 +217,7 @@ def _run_relay(case, cc, python, args, log, links):
              "--cc-algo", cc], log, cpus[1], links.prefix() if links else ())
         processes.append(relay)
         time.sleep(3)
+        relay.check()
         join = time.time() + 5
         start = join + total / JOIN_PER_S + SETTLE_S
         end = start + seconds
@@ -279,7 +285,14 @@ def _summary(viewers, seconds):
         ttfb_ms=percentile(ttfb, 0.5),
         lost_pct=100 * (1 - sum(v["objects"] for v in viewers)
                         / (due * len(viewers))),
-        mbps=sum(v["bytes"] for v in viewers) * 8e-6 / seconds / len(viewers))
+        mbps=sum(v["bytes"] for v in viewers) * 8e-6 / seconds / len(viewers),
+        on_time_mbps=sum(v["on_time"] for v in viewers) * 8e-6 / seconds
+        / len(viewers))
+
+
+def interpreter(path):
+    """Absolute, but not through the symlink that makes it an environment."""
+    return os.path.abspath(path) if os.sep in path else shutil.which(path)
 
 
 def versions(python):
@@ -318,7 +331,9 @@ def parse_args():
     ap.add_argument("--key", default="certs/key.pem", type=os.path.abspath)
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
-    args.builds = dict(b.split("=", 1) for b in args.build)
+    args.builds = {name: interpreter(path) for name, path in
+                   (b.split("=", 1) for b in args.build)}
+    args.meter = interpreter(args.meter)
     if len(args.builds) < 2:
         ap.error("--build: at least two")
     return args
@@ -340,6 +355,9 @@ def plan(args, cases):
 
 def main():
     args = parse_args()
+    # Stopped from outside: the running case's finally stops its processes.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     args.out = args.out.resolve()
     logs = args.out / "logs"
     logs.mkdir(parents=True, exist_ok=True)

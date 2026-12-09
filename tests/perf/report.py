@@ -22,7 +22,9 @@ from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MEASURES = {"mbps": "throughput, Mb/s", "p50_ms": "latency p50, ms",
+MEASURES = {"mbps": "throughput, Mb/s",
+            "on_time_mbps": "throughput within 500 ms, Mb/s",
+            "p50_ms": "latency p50, ms",
             "p99_ms": "latency p99, ms", "jitter_ms": "jitter, ms",
             "ttfb_ms": "first byte, ms", "lost_pct": "lost, %",
             "cpu_us": "relay CPU, us/object", "peak_mb": "relay memory, MB"}
@@ -56,7 +58,7 @@ def judge(measure, pairs, limit):
                 for base, new in pairs]
         change = tuple(100 * (math.exp(min(x, 50)) - 1) for x in interval(logs))
     mean, low, high = change
-    if measure == "mbps":       # less is worse
+    if measure.endswith("mbps"):        # less is worse
         mean, low, high = -mean, -high, -low
     small = False
     if measure.endswith("_ms"):
