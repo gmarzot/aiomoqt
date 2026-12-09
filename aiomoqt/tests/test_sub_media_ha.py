@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
@@ -30,6 +31,7 @@ from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 from aiomoqt.tests.test_msfts import VIDEO_PID, gop_stream
 from aiomoqt.tests.test_pub_media_mtt import h264_aac  # noqa: F401
 from aiomoqt.tools import pub_media, sub_media
+from aiomoqt.types import SubscribeDoneCode
 
 GROUP_S = 0.25
 _SCHEMA = os.path.join(os.path.dirname(__file__), 'vectors',
@@ -913,7 +915,8 @@ def _feeds(mode):
 
 def _carry(feeds, key):
     f = feeds.feeds[key]
-    f.sub = type('Sub', (), {'track_alias': 1, 'unsubscribe': lambda s: 0})()
+    f.sub = type('Sub', (), {'track_alias': 1, 'publish_done': None,
+                             'unsubscribe': lambda s: 0})()
     feeds.merge.add(key)
 
 
@@ -1018,6 +1021,42 @@ async def test_jitter_under_the_span_floor_loses_no_relay(monkeypatch):
     finally:
         for t in asyncio.all_tasks() - {asyncio.current_task()}:
             t.cancel()
+
+
+async def test_the_end_waits_for_the_last_objects_and_failover_does_not(
+        monkeypatch):
+    """FAILOVER: after PUBLISH_DONE TRACK_ENDED the active relay is kept,
+    however silent, until its last objects are in. Any other PUBLISH_DONE
+    fails over at once."""
+    clock = [1000.0]
+    monkeypatch.setattr(broadcast, '_now', lambda: clock[0])
+
+    def done(code):
+        sub.publish_done = SimpleNamespace(status_code=code)
+        feeds._on_done(a, sub, sub.publish_done)
+    for code in (SubscribeDoneCode.TRACK_ENDED, SubscribeDoneCode.GOING_AWAY):
+        feeds, track, got = _feeds(FAILOVER)
+        _carry(feeds, 'a')
+        feeds.active = 'a'
+        a = feeds.feeds['a']
+        sub = a.sub
+        for o in range(3):
+            clock[0] += 0.02
+            _rx(feeds, 'a', 0, o)
+        try:
+            done(code)
+            if code != SubscribeDoneCode.TRACK_ENDED:
+                assert feeds.active == 'b' and not track.ended
+                continue
+            clock[0] += 10 * FIRST_OBJECT_SPAN_S
+            feeds._check_silence()
+            assert feeds.active == 'a' and not track.ended
+            _rx(feeds, 'a', 0, 3)
+            feeds._on_received(a, sub)
+            assert track.ended and got == [(0, o) for o in range(4)]
+        finally:
+            for t in asyncio.all_tasks() - {asyncio.current_task()}:
+                t.cancel()
 
 
 async def test_silent_from_subscribe_ok_loses_the_active_relay(monkeypatch):

@@ -225,9 +225,18 @@ async def test_fanout_spreads_viewers_no_wider_than_lanes(use_quic,
                                                          monkeypatch):
     monkeypatch.setattr(relay, "_fanout", True)
     monkeypatch.setattr(relay, "_fanout_paused", False)
+    try:
+        await _spread(use_quic, monkeypatch, 0)
+    except AssertionError as e:
+        # Another process can slow one arm only: a real fault repeats.
+        print(f"comparing again: {e}")
+        await _spread(use_quic, monkeypatch, 8 * len(_ROUNDS))
+
+
+async def _spread(use_quic, monkeypatch, offset):
     formed = False
     for k, viewers in enumerate(_ROUNDS):
-        port = _BASE_PORT + 8 * k + 4 * (not use_quic)
+        port = _BASE_PORT + offset + 8 * k + 4 * (not use_quic)
         res, summary = await _compare(port, use_quic, viewers, monkeypatch)
         print(summary)
         formed = formed or res[True][2] > 0

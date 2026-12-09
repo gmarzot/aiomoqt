@@ -51,6 +51,7 @@ def _session(draft, is_client=True):
     s._pending_requests = {}
     s._next_track_alias = 0
     s._track_aliases = {}
+    s._early_stream_ends = {}
     s._unbound_aliases = {}
     s._unbound_escalated = set()
     s._published_aliases = {}

@@ -1160,6 +1160,14 @@ class _FeedTrack(SubscribedTrack):
     def __init__(self, *args, out=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.out = out
+        # Called once the track ended and its last objects are in.
+        self.on_received: Optional[Callable[[], None]] = None
+
+    def _received(self) -> None:
+        super()._received()
+        if (self.end.code == SubscribeDoneCode.TRACK_ENDED
+                and self.on_received is not None):
+            self.on_received()
 
     def take_track_properties(self, msg) -> None:
         super().take_track_properties(msg)
@@ -1694,6 +1702,7 @@ class MsftsFeeds:
                          on_object=lambda *a, _f=f: self._on_object(_f, *a),
                          timestamp_errors=out.timestamp_errors, out=out)
         sub.on_done = lambda msg, _f=f, _s=sub: self._on_done(_f, _s, msg)
+        sub.on_received = lambda _f=f, _s=sub: self._on_received(_f, _s)
         f.reset_timing()
         if not self._carried():
             self._gap = self._top >= 0
@@ -1827,11 +1836,12 @@ class MsftsFeeds:
     def _on_done(self, f: _Feed, sub, msg) -> None:
         if f.sub is not sub:
             return
-        code = getattr(msg, 'status_code', None)
-        if code == SubscribeDoneCode.TRACK_ENDED and self.track is not None:
-            self.track._done(msg)
-            return
-        self._lost(f, "PUBLISH_DONE")
+        if getattr(msg, 'status_code', None) != SubscribeDoneCode.TRACK_ENDED:
+            self._lost(f, "PUBLISH_DONE")
+
+    def _on_received(self, f: _Feed, sub) -> None:
+        if f.sub is sub and self.track is not None:
+            self.track._done(sub.publish_done)
 
     # -- objects --
 
@@ -1979,6 +1989,8 @@ class MsftsFeeds:
         """`f`'s silence loses it: in MERGE once another feed delivers
         after it, in FAILOVER while a standby is up."""
         if self.track is not None and self.track.ended:
+            return False
+        if f.sub is not None and f.sub.publish_done is not None:
             return False
         if self.mode == MERGE:
             last = f.last_rx

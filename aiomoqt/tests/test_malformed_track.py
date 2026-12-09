@@ -35,6 +35,7 @@ def _stub():
     s._stream_torn_down_evict_after = 30.0
     s._stream_end_handlers = {}
     s._early_stream_ends = OrderedDict()
+    s._track_aliases = {}
     s._fetch_done_futures = {}
     s._subgroup_stream_by_key = {}
     s._fetch_stream_by_request = {}

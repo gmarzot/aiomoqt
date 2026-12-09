@@ -2399,7 +2399,8 @@ class SubscribedTrack(Track):
         self.on_object = on_object
         self.timestamp_errors = timestamp_errors
         self.malformed: Optional[str] = None
-        # Called with the PUBLISH_DONE that ends this subscription.
+        # Called with the PUBLISH_DONE that ends this subscription, as it
+        # arrives: the last objects can follow it.
         self.on_done = on_done
         self.report_interval = report_interval
         self.auth_token = auth_token
@@ -2421,6 +2422,7 @@ class SubscribedTrack(Track):
         self.timing = TrackTiming()
         self.timing_error: Optional[str] = None
         self._done_event = asyncio.Event()
+        self._done_end: Optional[TrackEnd] = None  # by the PUBLISH_DONE
 
     def take_track_properties(self, msg) -> None:
         """Keep the Track Properties of a SUBSCRIBE_OK, PUBLISH or
@@ -2660,8 +2662,8 @@ class SubscribedTrack(Track):
         # Register track_alias so incoming data streams pass admission.
         if hasattr(pub_msg, 'track_alias'):
             self.track_alias = pub_msg.track_alias
-            self.session._track_aliases[
-                pub_msg.track_alias] = pub_msg.request_id
+            self.session._bind_track_alias(pub_msg.track_alias,
+                                           pub_msg.request_id)
             if self.on_object:
                 self.session.register_object_handler(
                     self.track_alias, self._handler())
@@ -2737,20 +2739,26 @@ class SubscribedTrack(Track):
             self._cancel_malformed(self.timing_error)
 
     def _publish_done_handler(self) -> Callable:
-        """Handler that records this subscription's PUBLISH_DONE (§10.11)
-        and releases wait_closed(); the session stays up for other work."""
+        """Handler that records this subscription's PUBLISH_DONE (§10.11);
+        the track ends once the data still on its way is in. The session
+        stays up for other work."""
         def _done(msg):
-            self.session._timing_watch.pop(self.track_alias, None)
             self.publish_done = msg
             code = getattr(msg, 'status_code', None)
             reason = getattr(msg, 'reason', None)
             if isinstance(reason, bytes):
                 reason = reason.decode('utf-8', 'replace')
-            self._ended(TrackEnd(TrackEndKind.DONE,
-                                 None if code is None else int(code), reason))
+            self._done_end = TrackEnd(
+                TrackEndKind.DONE, None if code is None else int(code), reason)
+            self.session._when_received(msg, self._received)
             if self.on_done is not None:
                 self.on_done(msg)
         return _done
+
+    def _received(self) -> None:
+        """PUBLISH_DONE has come, and what it left on its way."""
+        self.session._timing_watch.pop(self.track_alias, None)
+        self._ended(self._done_end)
 
     def _watch_done(self, request_id) -> None:
         if request_id is None:
@@ -2768,7 +2776,7 @@ class SubscribedTrack(Track):
         if self.request_id is not None and self.publish_done is None:
             self.session._timing_watch.pop(self.track_alias, None)
             self.session.unsubscribe(self.request_id)
-        self._ended(TrackEnd(TrackEndKind.CANCELLED))
+        self._ended(self._done_end or TrackEnd(TrackEndKind.CANCELLED))
 
     def _ended(self, end: TrackEnd) -> None:
         """Record the first end and release wait_closed()."""
@@ -2778,8 +2786,9 @@ class SubscribedTrack(Track):
         self._done_event.set()
 
     async def wait_closed(self) -> TrackEnd:
-        """Wait for this track to end: its PUBLISH_DONE, unsubscribe(),
-        a malformed cancel, or the session closing under it. Returns
+        """Wait for this track to end: its PUBLISH_DONE and the objects
+        still on their way then (at most 5 s), unsubscribe(), a malformed
+        cancel, or the session closing under it. Returns
         `end`; `completed` is True only for a PUBLISH_DONE with
         TRACK_ENDED or SUBSCRIPTION_ENDED."""
         closed = asyncio.ensure_future(self.session.async_closed())
@@ -2792,6 +2801,8 @@ class SubscribedTrack(Track):
                 if not fut.done():
                     fut.cancel()
         self.state = TrackState.CLOSED
+        if self.end is None and self._done_end is not None:
+            self._received()
         if self.end is None:
             err = getattr(self.session, '_close_err', None)
             code, reason = err if err else (None, None)
