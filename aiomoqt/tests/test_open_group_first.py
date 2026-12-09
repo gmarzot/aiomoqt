@@ -339,7 +339,9 @@ async def test_a_new_priority_moves_a_fill_with_live(monkeypatch, draft,
             ok.request_id, wait_response=True,
             parameters={ParamType.SUBSCRIBER_PRIORITY: 20})
         assert bool(places[0].chain) is (draft >= 20)
-        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        # Out of live's order, a joining FETCH gets what both tracks leave.
+        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id,
+                     8.0 if draft >= 20 else 20.0)
         await asyncio.sleep(1)
         v.check_live("a", ok)
         v.check_live("b")
