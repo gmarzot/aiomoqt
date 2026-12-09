@@ -724,8 +724,6 @@ class _MOQTSessionMixin:
         # request id -> (FILL_PARAMETERS, subscription Location Filter,
         # group order, the subscription's request id).
         self._fill_requests: Dict[int, tuple] = {}
-        # Those cancelled before the reply that tells whether one opens.
-        self._fills_cancelled: Dict[int, tuple] = {}
         # FETCH request id -> callback for its objects, ahead of
         # on_fetch_object (same signature).
         self._fetch_object_handlers: Dict[int, Callable] = {}
@@ -1283,7 +1281,8 @@ class _MOQTSessionMixin:
         self._pending_reply_hooks.pop(request_id, None)
         self._publish_done_handlers.pop(request_id, None)
         self._fetch_object_handlers.pop(request_id, None)
-        self._fills_cancelled.pop(request_id, None)
+        if self._fills_cancelled:
+            self._fills_cancelled.pop(request_id, None)
         if (self._profile.fetch_location_filter
                 and self._fill_requests.pop(request_id, None) is not None):
             self._end_fill(request_id, False)
@@ -1446,7 +1445,7 @@ class _MOQTSessionMixin:
         rid = getattr(msg, 'request_id', None)
         if rid is None:
             return
-        cancelled = self._fills_cancelled.pop(rid, None)
+        cancelled = (self._fills_cancelled or {}).pop(rid, None)
         fill = cancelled or self._fill_requests.get(rid)
         if fill is None:
             return
@@ -6290,6 +6289,8 @@ class _MOQTSessionMixin:
             if stream_id is not None or fill[4]:
                 self._fill_ended(fill)
             else:
+                if self._fills_cancelled is None:
+                    self._fills_cancelled = {}
                 self._fills_cancelled[request_id] = fill
         self._fetch_object_handlers.pop(request_id, None)
         if stream_id is not None:
@@ -7207,6 +7208,8 @@ class _MOQTSessionMixin:
     # Our subscriptions' data streams that have ended, by request id, as
     # PUBLISH_DONE counts them; from d20 fills too.
     _ended_streams: Optional[Dict[int, int]] = None
+    # Fills cancelled before the reply that tells whether one opens.
+    _fills_cancelled: Optional[Dict[int, tuple]] = None
     # Track alias -> (request id, streams to end, callback) after a
     # PUBLISH_DONE; see _when_received.
     _receiving: Optional[Dict[int, Tuple[int, int, Callable]]] = None
