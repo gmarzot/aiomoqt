@@ -20,7 +20,8 @@ from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (MOQTException, MOQTRequestError, SessionCloseCode,
                            SetupParamType)
 from aiomoqt.utils import otlp
-from aiomoqt.utils.logger import set_log_handler
+from aiomoqt.utils.logger import (get_log_level, set_log_handler,
+                                  set_log_level)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import Collector
@@ -85,6 +86,19 @@ async def _sub(session, name, objects=0):
     await t.subscribe(timeout=5.0)
     await _until(lambda: len(got) >= objects)
     return t
+
+
+@pytest.fixture
+def debug_log():
+    """A function that sends aiomoqt's log, from DEBUG up, through events."""
+    level, shown = get_log_level(), relay.logger.handlers[0]
+
+    def start(events):
+        set_log_level(logging.DEBUG)
+        set_log_handler(events.log_handler(logging.DEBUG, shown))
+    yield start
+    set_log_handler(shown)
+    set_log_level(logging.INFO if level is None else level)
 
 
 async def _until(ready, timeout=10.0):
@@ -286,7 +300,7 @@ async def test_a_session_closed_for_an_error(monkeypatch):
 
 @requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-async def test_refused_tokens(use_quic, monkeypatch):
+async def test_refused_tokens(use_quic, monkeypatch, debug_log):
     """A refused SETUP is a SETUP record too, and no record or line shows
     a token."""
     auth = CatAuth("k", "a-secret-of-some-length")
@@ -294,17 +308,13 @@ async def test_refused_tokens(use_quic, monkeypatch):
     bad = CatAuth("k", "another-secret-here").mint()
     with Collector() as c:
         async with _serving(c, monkeypatch, use_quic, auth=auth) as (e, connect):
-            handler = e.log_handler(logging.DEBUG, relay.logger.handlers[0])
-            set_log_handler(handler)
-            try:
-                with pytest.raises(MOQTException):
-                    async with connect(token=bad):
-                        pass
-                async with connect(token=good) as s:
-                    with pytest.raises(MOQTRequestError):
-                        await _sub(s, "video")
-            finally:
-                set_log_handler(handler.then)
+            debug_log(e)
+            with pytest.raises(MOQTException):
+                async with connect(token=bad):
+                    pass
+            async with connect(token=good) as s:
+                with pytest.raises(MOQTRequestError):
+                    await _sub(s, "video")
             await _until(lambda: len(c.events("SESSION_END")) == 2)
     refused = _one(c.events("SETUP"), session=1)
     assert (refused["status"], refused["error_code"],
@@ -379,7 +389,7 @@ def _relay(tmp_path, *args, log="relay.txt"):
     path = tmp_path / log
     proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port", port,
                  "--cert", CERT, "--key", KEY, "--quic", "--startup-hold", 0,
-                 *args, log=path)
+                 "--log-level", "info", *args, log=path)
     wait_for(path, "Listening on", proc)
     return proc, port, path
 
