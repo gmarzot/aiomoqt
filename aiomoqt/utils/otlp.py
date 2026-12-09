@@ -246,9 +246,9 @@ def scrubber(addresses: str = "full") -> Callable[[str], str]:
 
 
 def _ended(head: str) -> str:
-    """`head` up to a space or slash: half a token or address would pass
+    """`head` up to its last whitespace: half a token or address would pass
     scrub()."""
-    return head[:max(map(head.rfind, " /\t\n")) + 1] + CUT
+    return head[:max(map(head.rfind, " \t\n")) + 1] + CUT
 
 
 def cut(text: str, limit: int) -> str:

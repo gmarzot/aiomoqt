@@ -47,8 +47,8 @@ exception's message and stack trace. Scrubbing and encoding a line on the
 export thread takes the interpreter from the event loop, and a peer can make
 the relay log many long lines: a SUBSCRIBE with a namespace near the 4 KB
 limit is logged with the namespace in full. A line is cut back to the last
-space or slash, so that no part of a token or address that crosses the limit
-is sent, and ends in ` [cut]`; `log.body.original_length` gives its length in
+space, so that no part of a token or address that crosses the limit is
+sent, and ends in ` [cut]`; `log.body.original_length` gives its length in
 characters. The relay's other log handlers, relay.log and stderr, keep every
 line whole.
 

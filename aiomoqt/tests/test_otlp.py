@@ -413,7 +413,7 @@ _STRADDLING = [
     ("token=" + "s3cret" * 9, "s3"), ("token='" + "s3 cret " * 9 + "'", "s3"),
     ("Bearer " + "s3/cret" * 9, "s3"), ("authorization: Basic s3cret", "s3"),
     ("eyJhbGciOi.eyJzdWIi.s3cret", "s3"), ("/x?" + "s3cret&" * 9, "s3"),
-    ("moqt://user:s3cret@host/x", "s3"),
+    ("moqt://user:s3cret@host/x", "s3"), ("token: s3/" + "cret" * 9, "s3"),
 ]
 
 
