@@ -68,10 +68,30 @@ test with at least two tracks on one session, over raw QUIC and WebTransport
 `.github/aiopquic-pin` (`owner/repo@ref`) builds aiopquic from source so a PR can pair with an
 unreleased aiopquic change. `pin-guard` hard-fails it on main or a release-labeled PR.
 
+## Performance gate
+
+`tests/perf/` compares builds on one host, in turn, and judges each measure: throughput, latency
+p50 and p99, jitter, time to first byte, loss, relay CPU per object and memory. `cases.toml` holds
+the cases and limits, `run.py` runs them, `report.py` gives pass, worse or unclear.
+
+    python tests/perf/run.py --build old=OLD/bin/python --build new=NEW/bin/python --meter NEW/bin/python --out DIR
+    python tests/perf/report.py DIR --base old
+
+- A build is an environment with one aiomoqt and the aiopquic it ships with. `--meter` holds the
+  publisher and viewers of the relay cases: keep it the same from release to release.
+- Compare a release candidate with the last release on an idle Linux host, 8 rounds, with `--cpus`
+  set. macOS runs the direct and relay cases only. A shared or hosted runner cannot decide.
+- On a host with other scheduled work, `--gate COMMAND` holds each case until COMMAND exits 0. The
+  same command line resumes a stopped run.
+- Worse on any measure holds the release. Unclear: add rounds with a higher `--rounds`, then
+  decide. The report goes in the release's tracking PR.
+- A build against itself must not come out worse: check that first on a new host.
+
 ## Release flow
 
 1. Work lands on the dev branch `gmarzot-X.Y.Z`, which has an open tracking PR to main.
 2. Release candidates: dispatch `release.yml` on the dev branch with `N.N.NrcN` (or `a`/`b`).
+   The last one before a final release passes the performance gate.
 3. Final release: squash-merge the tracking PR to main, then dispatch `release.yml` on main with
    `N.N.N`.
    `verify` requires a green `ci.yml` run and a green `moq-conformance.yml` run on a commit with

@@ -1,0 +1,90 @@
+# kind = "bench": aiomoqt.tools.loopback_bench of the build, both ends.
+# kind = "relay": the build's aiomoqt-relay between one fixed publisher and fixed viewers.
+# A case runs once per entry of `cc`; `linux = true` needs netem, links also sudo.
+
+[limits]                # worse by more than this fails; see report.py
+p50_ms = 10             # percent, and at least 1 ms
+p99_ms = 10
+jitter_ms = 10
+ttfb_ms = 10
+mbps = 5                # percent
+cpu_us = 5
+peak_mb = 10
+lost_pct = 0.5          # points
+
+[case.direct-paced-quic]
+kind = "bench"
+cc = ["bbr1"]
+args = "-Q -P 4 -g 500 -s 4096 -r 30000"
+
+[case.direct-paced-wt]
+kind = "bench"
+cc = ["bbr1"]
+args = "-W -P 4 -g 500 -s 4096 -r 30000"
+
+[case.direct-max-quic]
+kind = "bench"
+cc = ["bbr1"]
+args = "-Q -s 16000"
+
+[case.direct-max-wt]
+kind = "bench"
+cc = ["bbr1"]
+args = "-W -s 16000"
+
+[case.path-clean]
+kind = "bench"
+linux = true
+cc = ["bbr", "c4", "cubic"]
+args = "-Q -g 60 -s 4096 -r 1200 --rtt-ms 50 --link-mbps 50"
+
+[case.path-loss]
+kind = "bench"
+linux = true
+cc = ["bbr", "c4", "cubic"]
+args = "-Q -g 60 -s 4096 -r 1200 --rtt-ms 50 --link-mbps 50 --loss 1"
+
+[case.relay-paced-quic]
+kind = "relay"
+cc = ["bbr1"]
+publisher = "-s 16000 -g 500 -r 3900"
+group = 500
+viewers = 1
+
+[case.relay-paced-wt]
+kind = "relay"
+scheme = "https"
+cc = ["bbr1"]
+publisher = "-s 16000 -g 500 -r 3900"
+group = 500
+viewers = 1
+
+# Groups of 65 MB: the publisher outruns the relay for a whole group.
+[case.relay-max]
+kind = "relay"
+cc = ["bbr1"]
+publisher = "-s 16000 -g 4096"
+group = 4096
+viewers = 1
+
+[case.relay-50-viewers]
+kind = "relay"
+cc = ["bbr"]
+publisher = "--video 720p -r 30 -g 60 --audio --catalog --audio-frames-per-group 10"
+tracks = "v,audio,catalog"
+group = 60
+viewers = 50
+seconds = 40
+
+[case.relay-slow-viewers]
+kind = "relay"
+linux = true
+cc = ["bbr"]
+publisher = "--video 4kuhd -r 30 -g 60 --audio --catalog --audio-frames-per-group 10"
+tracks = "v,audio,catalog"
+group = 60
+viewers = 4
+seconds = 78
+# One more viewer per link, reported under its name; `dip` is the rate for
+# 3.5 s in every 25.
+links = { half = { rate = "8mbit" }, dips = { rate = "48mbit", dip = "2mbit" } }
