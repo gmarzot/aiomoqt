@@ -697,7 +697,7 @@ async def test_a_lane_inside_its_deadline_sheds_past_lane_cap_bytes(
     rate = mbps * 1e6 / 8 * (relay.LANE_CAP_S + 2 / 120)
     assert c.lane.bytes <= max(relay.LANE_CAP_BYTES, rate)
     if sheds:
-        assert c.lane.cut_code == StreamResetCode.CANCELLED
+        assert c.lane.cut_code == StreamResetCode.DELIVERY_TIMEOUT
         assert f"at its {relay.LANE_CAP_BYTES}-byte cap" in caplog.text
     c.lane.stop()
 
@@ -825,7 +825,7 @@ async def test_a_slow_viewer_of_two_fast_tracks_stays_inside_the_cap(
     for i, name in enumerate(names):
         assert fast[name].count >= sent[i] - _RATE, (fast[name].count, sent)
         codes = {code for clean, code in slow[name].ends.values() if not clean}
-        assert codes <= {StreamResetCode.CANCELLED}, slow[name].ends
+        assert codes <= {StreamResetCode.DELIVERY_TIMEOUT}, slow[name].ends
 
 
 @requires_certs

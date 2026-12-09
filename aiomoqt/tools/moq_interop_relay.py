@@ -53,7 +53,8 @@ Limits:
     the group. A subscriber whose oldest unsent live object, in the lane
     or still in the transport, is past that deadline sheds whole groups,
     also reset with DELIVERY_TIMEOUT; a catalog track keeps its newest.
-    Past its byte limit (above) a lane sheds with CANCELLED. Past the track's
+    So does one past its LANE_CAP_S limit above; a lane held to LANE_BYTES
+    alone sheds with CANCELLED. Past the track's
     MAX_CACHE_DURATION an object is neither sent nor served from the
     cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -2162,7 +2163,9 @@ class _RelayLane(SendLane):
                 self._cap_due = self._oldest + LANE_CAP_S
         if self._past_cap(now):
             self._capped, self._held = True, self.bytes + self.tx_bytes
-            self.cut_code = StreamResetCode.CANCELLED
+            # DELIVERY_TIMEOUT: too late for the subscriber to FETCH.
+            self.cut_code = (StreamResetCode.CANCELLED if self.bound
+                             else StreamResetCode.DELIVERY_TIMEOUT)
             self._cool(time.monotonic())
             return True
         if not self.late or self._deadline is None or item[3] is None:
