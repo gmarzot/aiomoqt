@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A viewer that joins a group in progress gets the group's start before that track's live objects, from aiomoqt-relay and from publishers, unless a delivery timeout applies, the viewer's or the track's. It applies to the first fill or joining FETCH after a join that asks for the open group alone, or for it first (descending order), at its subscription's priority, under `stream_scheduling="chain"` (the default). Other tracks keep their share of the link. The lead lasts at most 2.5 s, half the time live may wait (`--lag-limit`), or until live objects fill a quarter of what may be held for the viewer; what is left then goes where it went before.
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
 - aiomoqt-relay no longer loses objects where a joining FETCH and the subscription meet (drafts 16 and 18), and answers a FETCH or fill with objects that arrived just after it asked for a pause from its cache.
 - moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.

@@ -9,8 +9,8 @@ from asyncio import Future
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import (Any, Callable, Dict, List, Optional, Set, cast,
-                    Tuple, Type, Union)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set,
+                    cast, Tuple, Type, Union)
 
 from aiopquic.quic.connection import (
     QuicConnection as _AioPQuicConnection, QuicErrorCode, stream_is_unidirectional,
@@ -71,6 +71,9 @@ from aiopquic.asyncio.webtransport import (
     _EVT_WT_STREAM_RESET, _EVT_WT_STOP_SENDING,
     _EVT_WT_DATAGRAM, _EVT_WT_SESSION_CLOSED,
 )
+
+if TYPE_CHECKING:
+    from .delivery import FillLead
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -6327,7 +6330,8 @@ class _MOQTSessionMixin:
     async def serve_fetch(self, request_id: int, objects, *,
                           group_order: int = GroupOrder.ASCENDING,
                           fin: bool = True,
-                          stream_priority: Optional[int] = None) -> int:
+                          stream_priority: Optional[int] = None,
+                          lead: Optional['FillLead'] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -6338,7 +6342,8 @@ class _MOQTSessionMixin:
         fetch_ok() first (its End Location must be known). Returns the
         stream id. Cancelled mid-way, it resets the stream (§5.2); a
         failure resets it too. `stream_priority` is the stream's transport
-        band; None leaves the session default."""
+        band; None leaves the session default. With `lead` its group goes
+        before the subscription's live streams."""
         stream_id = await self.open_uni_stream()
         if stream_priority is not None:
             self.set_stream_priority(stream_id, stream_priority)
@@ -6348,12 +6353,17 @@ class _MOQTSessionMixin:
             self._served_fetch_streams = {}
         self._served_fetch_streams[request_id] = stream_id
         try:
+            if lead is not None:
+                lead.open(stream_id)
             await self.stream_write_drain(
                 stream_id, header.serialize(prof=self._profile).data)
             for obj in objects:
                 if (obj.end_of_range is None
                         and obj.status not in (None, ObjectStatus.NORMAL)):
                     continue
+                if (lead is not None and obj.group_id != lead.group
+                        and obj.end_of_range is None):
+                    await lead.sent()
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
                 await self.stream_write_drain(stream_id, buf.data)
@@ -6363,6 +6373,8 @@ class _MOQTSessionMixin:
                         f"{obj.group_id}.{obj.object_id} sent "
                         f"(request_id={request_id})")
                 if self._served_fetch_streams.get(request_id) != stream_id:
+                    if lead is not None:
+                        lead.close()
                     return stream_id  # FETCH_CANCEL reset it
                 if obj.end_of_range is None:
                     prior = obj
@@ -6379,20 +6391,27 @@ class _MOQTSessionMixin:
         except asyncio.CancelledError:
             if self._served_fetch_streams.get(request_id) == stream_id:
                 del self._served_fetch_streams[request_id]
+            if lead is not None:
+                lead.close()
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
             self._served_fetch_streams.pop(request_id, None)
+            if lead is not None:
+                lead.close()
             self.stream_reset(stream_id, StreamResetCode.INTERNAL_ERROR)
             raise
         if fin:
             self.stream_fin(stream_id)
+        if lead is not None:
+            lead.served()
         return stream_id
 
     async def serve_fill(self, msg, history, largest, *,
                          subscription_filter: Optional[LocationFilter] = None,
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
+                         lead: Optional['FillLead'] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -6423,7 +6442,8 @@ class _MOQTSessionMixin:
                          else FETCH_FLAGS_END_UNKNOWN))
         return await self.serve_fetch(msg.request_id, objects,
                                       group_order=int(order),
-                                      stream_priority=stream_priority)
+                                      stream_priority=stream_priority,
+                                      lead=lead)
 
     def fetch_error(
         self,
