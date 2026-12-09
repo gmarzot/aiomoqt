@@ -33,8 +33,9 @@ FLUSH_S = 1.0
 # Records waiting for the collector; past either the oldest are dropped.
 QUEUE_RECORDS = 16384
 QUEUE_BYTES = 32 << 20
-# Longest text kept of a log line, and of its stack trace; ends what is cut.
-MAX_TEXT = 16 << 10
+# Longest text of a log record, and of its exception, in UTF-8 bytes; what
+# ends a text that is cut.
+MAX_TEXT = 2 << 10
 CUT = " [cut]"
 # Wait before a batch is sent again, doubling, and how long one is retried.
 RETRY_MIN_S = 1.0
@@ -173,7 +174,7 @@ _SUSPECT = re.compile(
 
 _IPV6 = re.compile(
     r"\[(?P<host>[0-9A-Fa-f:.]{2,45})(?:%[\w.-]{1,16})?\](?::\d{1,5}\b)?"
-    r"|(?<![0-9A-Fa-f:.])(?P<bare>[0-9A-Fa-f:.]{2,45})"
+    r"|(?<![0-9A-Fa-f:.])(?=[0-9A-Fa-f.]{0,15}:)(?P<bare>[0-9A-Fa-f:.]{2,45})"
     r"(?:%[\w.-]{1,16}|(?!\w))(?:/\d{1,3}\b)?")
 _PORT = re.compile(r":\d{1,5}\Z")
 _IPV4 = re.compile(r"(?<![\d.])(?P<host>\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)"
@@ -244,20 +245,41 @@ def scrubber(addresses: str = "full") -> Callable[[str], str]:
     return scrub
 
 
-def cut(text: str, limit: int) -> str:
-    """At most `limit` characters of `text`, up to a space or slash: half a
-    token or address would pass scrub()."""
-    if len(text) <= limit:
-        return text
-    head = text[:limit]
+def _ended(head: str) -> str:
+    """`head` up to a space or slash: half a token or address would pass
+    scrub()."""
     return head[:max(map(head.rfind, " /\t\n")) + 1] + CUT
 
 
-def cut_head(text: str, limit: int) -> str:
-    """The last whole lines of `text`, at most `limit` characters."""
-    if len(text) <= limit:
+def cut(text: str, limit: int) -> str:
+    """At most `limit` characters of `text`, then CUT."""
+    return text if len(text) <= limit else _ended(text[:limit])
+
+
+def _utf8(text: str) -> bytes:
+    return text.encode("utf-8", "surrogatepass")
+
+
+def _fits(text: str, limit: int) -> bool:
+    return len(text) <= limit and len(_utf8(text)) <= limit
+
+
+def cut_utf8(text: str, limit: int) -> str:
+    """At most `limit` bytes of `text` in UTF-8, CUT included."""
+    if _fits(text, limit):
         return text
-    return f"{CUT}\n{text[-limit:].partition(chr(10))[2]}"
+    head = _utf8(text[:limit])[:max(limit - len(CUT), 0)]
+    return _ended(head.decode("utf-8", "ignore"))
+
+
+def cut_head(text: str, limit: int) -> str:
+    """The last whole lines of `text`, at most `limit` bytes in UTF-8 with
+    CUT."""
+    if _fits(text, limit):
+        return text
+    tail = _utf8(text[-limit:])
+    tail = tail[len(tail) - max(limit - len(CUT) - 1, 0):]
+    return f"{CUT}\n{tail.decode('utf-8', 'ignore').partition(chr(10))[2]}"
 
 
 # -- records ------------------------------------------------------------
@@ -614,7 +636,7 @@ class LogHandler(logging.Handler):
         if record.exc_info and record.exc_info[0] is not None:
             kind, error, _tb = record.exc_info
             attributes["exception.type"] = kind.__qualname__
-            attributes["exception.message"] = cut(str(error), MAX_TEXT)
+            attributes["exception.message"] = cut_utf8(str(error), MAX_TEXT)
             # `then` has formatted it already.
             text = record.exc_text or logging.Formatter().formatException(
                 record.exc_info)
@@ -624,7 +646,11 @@ class LogHandler(logging.Handler):
         common: Mapping[str, Any] = {}
         if scope is not None:
             common, trace_id, span_id = scope
+        message = record.getMessage()
+        body = cut_utf8(message, MAX_TEXT)
+        if body is not message:
+            attributes["log.body.original_length"] = len(message)
         self.exporter.put(Record(
             int(record.created * 1e9), severity(record.levelno), attributes,
-            body=cut(record.getMessage(), MAX_TEXT), common=common,
+            body=body, common=common,
             trace_id=trace_id, span_id=span_id))

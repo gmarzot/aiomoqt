@@ -40,6 +40,18 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
   record. Log lines and peers' texts are searched for them before they are
   sent.
 
+## Long log lines
+
+A log record holds at most 2,048 bytes of its line, in UTF-8, and of its
+exception's message and stack trace. Scrubbing and encoding a line on the
+export thread takes the interpreter from the event loop, and a peer can make
+the relay log many long lines: a SUBSCRIBE with a namespace near the 4 KB
+limit is logged with the namespace in full. A line is cut back to the last
+space or slash, so that no part of a token or address that crosses the limit
+is sent, and ends in ` [cut]`; `log.body.original_length` gives its length in
+characters. The relay's other log handlers, relay.log and stderr, keep every
+line whole.
+
 ## When the collector is in trouble
 
 Records wait in memory, at most 16,384 or about 32 MiB, and a thread sends
@@ -121,8 +133,7 @@ failover or the end of a session has none.
 
 - Counters of received data are the track's, on the request that feeds it: with
   several publishers the others' have none.
-- A peer's text is cut at 256 characters, a namespace or track name at 1,024
-  and a log line at 16,384.
+- A peer's text is cut at 256 characters, a namespace or track name at 1,024.
 - Objects with a status, such as End of Group, count as objects, except in
   `FETCH`.
 - `pkts_sent` counts packet numbers used, some of them skipped.

@@ -380,8 +380,77 @@ def test_cut():
     assert otlp.cut("a b", 3) == "a b"
     assert otlp.cut("ab cd", 4) == "ab  [cut]"
     assert otlp.cut("abcde", 4) == " [cut]"
+    assert otlp.cut_utf8("ab cd", 5) == "ab cd"
+    assert otlp.cut_utf8("ab cd efghij", 11) == "ab  [cut]"
     assert otlp.cut_head("ab\ncd\nef", 99) == "ab\ncd\nef"
-    assert otlp.cut_head("ab\ncd\nef", 5) == " [cut]\nef"
+    assert otlp.cut_head("ab\ncd\nef\ngh", 10) == " [cut]\ngh"
+
+
+@pytest.mark.parametrize("char", ["x", "é", "€", "😀"])
+def test_cut_utf8_counts_bytes(char):
+    for n in range(1, 700):
+        text = (char * 3 + " ") * n
+        kept = otlp.cut_utf8(text, otlp.MAX_TEXT)
+        assert len(kept.encode()) <= otlp.MAX_TEXT
+        assert kept == text or (kept.endswith(otlp.CUT)
+                                and text.startswith(kept[:-len(otlp.CUT)]))
+    tail = otlp.cut_head("\n".join([char * 80] * 99), otlp.MAX_TEXT)
+    assert len(tail.encode()) <= otlp.MAX_TEXT
+    marker, *lines = tail.split("\n")
+    assert marker == otlp.CUT and lines
+    assert all(line == char * 80 for line in lines)
+
+
+# Each with a part that must not be shown, under "prefix" and "none".
+_STRADDLING = [
+    ("[2600:1700:abcd:ef01::9]:443", "ef01"),
+    ("2600:1700:abcd:ef01::9abc:def0", "ef01"),
+    ("2600:1700:abcd:ef01::9abc:def0:51234", "ef01"),
+    ("2600:1700:abcd:ef01:1:2:9abc:def0", "ef01"),
+    ("2600:1700:abcd:ef01:1:2:9abc:def0:443", "ef01"),
+    ("fe80::abcd:1234%eth0", "abcd"), ("203.0.113.77", "113.77"),
+    ("203.0.113.77:50312", "113.77"), ("::ffff:203.0.113.77:5", "113.77"),
+    ("token=" + "s3cret" * 9, "s3"), ("token='" + "s3 cret " * 9 + "'", "s3"),
+    ("Bearer " + "s3/cret" * 9, "s3"), ("authorization: Basic s3cret", "s3"),
+    ("eyJhbGciOi.eyJzdWIi.s3cret", "s3"), ("/x?" + "s3cret&" * 9, "s3"),
+    ("moqt://user:s3cret@host/x", "s3"),
+]
+
+
+@pytest.mark.parametrize("filler", ["x", "é", "😀"])
+@pytest.mark.parametrize("secret, shown", _STRADDLING)
+def test_the_2_kb_cut_lets_no_part_of_a_secret_through(secret, shown, filler):
+    """Wherever the cut falls in it, after characters of 1, 2 or 4 bytes."""
+    limit, size = otlp.MAX_TEXT, len(secret.encode())
+    for mode in ("prefix", "none"):
+        scrub = otlp.scrubber(mode)
+        for at in range(size + 2):
+            lead = limit - at
+            text = filler * (lead // len(filler.encode()) - 1) + " "
+            text += " " * (lead - len(text.encode())) + secret + " y" * 99
+            kept = scrub(otlp.cut_utf8(text, limit))
+            assert shown not in kept, (mode, at, kept[-80:])
+
+
+def test_a_cut_line_says_how_long_it_was(collector):
+    e = _exporter(collector.url, scrub=otlp.scrubber("prefix"))
+    handler = otlp.LogHandler(e)
+    long = "relay: viewer 2600:1700:abcd:ef01::9abc:def0:51234 " * 99
+    for text in (long, "short"):
+        handler.handle(_LOG.makeRecord("x", logging.INFO, "", 0, text, (),
+                                       None))
+    e.close(5)
+    cut, short = collector.lines()
+    body = cut["body"]["stringValue"]
+    assert body.endswith(otlp.CUT) and len(body.encode()) <= otlp.MAX_TEXT + 99
+    assert "ef01" not in body
+    assert cut["attributes"]["log.body.original_length"] == len(long)
+    assert "log.body.original_length" not in short["attributes"]
+
+
+def test_an_address_candidate_needs_a_colon():
+    assert not otlp._IPV6.findall("deadbeef cafe 0123456789abcdef \\xab\\xcd")
+    assert otlp._IPV6.findall("x fe80::1 y") and otlp._IPV6.findall(".2001:db8::5")
 
 
 @pytest.mark.parametrize("text, prefix, none", [
