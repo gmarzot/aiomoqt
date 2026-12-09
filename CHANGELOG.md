@@ -4,6 +4,7 @@
 
 - `pub_media` reports a refused announcement at once and stops on Ctrl-C while the stdin or FIFO it publishes from is silent; both waited for the input's next bytes.
 - adaptive_bench `--join-burst 25,50,100` measures one burst of each size: the delay it adds for the viewers already watching, and the joiners' time to a key frame. `--join-cached`: joiners also ask for the current group's cached media.
+- `aiomoqt-relay --otlp [URL]` sends its log, and an event for each session and request with result and latency, to an OpenTelemetry collector (OTLP/HTTP JSON, no new dependency). Off by default; client addresses are cut to their network and `session_uid` left out unless asked for. See `docs/otlp.md`.
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
 - aiomoqt-relay no longer loses objects where a joining FETCH and the subscription meet (drafts 16 and 18), and answers a FETCH or fill with objects that arrived just after it asked for a pause from its cache.
 - moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.
