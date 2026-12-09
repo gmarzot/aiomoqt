@@ -282,6 +282,37 @@ async def test_requests_the_relay_sends_name_their_cause(monkeypatch):
 
 
 @requires_certs
+async def test_an_offered_track_names_its_cause(monkeypatch):
+    """The relay sends it from a task, once the publisher is answered."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (_, connect), \
+                connect() as sub, connect() as pub:
+            await sub.subscribe_tracks("otlp", wait_response=True)
+            await _Prod(pub, _NS, "video").publish()
+            sub.publish_ok(await sub.await_publish(timeout=5))
+            await _until(lambda: len(c.events("PUBLISH")) == 2)
+    offered = _one(c.events("PUBLISH"), dir="tx")
+    cause = _one(c.events("PUBLISH"), dir="rx")
+    assert (offered["session"], cause["session"]) == (1, 2)
+    assert (offered["parent_session"], offered["parent_req"]) == (
+        2, cause["req"])
+
+
+def test_a_task_that_outlives_its_handler_stops_naming_it(monkeypatch):
+    r = relay_events._Request("SUBSCRIBE", True, 4)
+    scope = relay_events._Scope(1, r)
+    token = relay_events._scope.set(scope)
+    try:
+        assert relay_events.current_request() and scope.causes()
+        scope.ended = time.monotonic()
+        assert relay_events.current_request() is None and scope.causes()
+        scope.ended -= 2
+        assert not scope.causes()
+    finally:
+        relay_events._scope.reset(token)
+
+
+@requires_certs
 async def test_namespace_messages_are_counted(monkeypatch):
     with Collector() as c:
         async with _serving(c, monkeypatch) as (_, connect):

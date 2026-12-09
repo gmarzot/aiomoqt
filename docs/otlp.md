@@ -82,8 +82,9 @@ the publisher's. Severity is `INFO` for status `ok` or none, `WARN` for
 watchdog's sessions have no events.
 
 Every record of a request has one span ID. A request that the relay sends
-while it handles a peer's, such as the SUBSCRIBE to the publisher, is in the
-same trace and names it in `parent_session` and `parent_req`.
+while it handles a peer's, or up to a second later for it, such as the
+SUBSCRIBE to the publisher or the PUBLISH to a subscriber, is in the same
+trace and names it in `parent_session` and `parent_req`.
 
 | Attribute | On | Meaning |
 |---|---|---|

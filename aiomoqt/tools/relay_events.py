@@ -45,6 +45,10 @@ SERVICE_NAME = "aiomoqt-relay"
 STATS_INTERVAL_S = 5.0
 # Longest the SUB_STATS sweep holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
+# A request the relay sends this long after a handler ended, from a task the
+# handler started, still names that handler's request: an offered track, a
+# fill's FETCH.
+CAUSE_MS = 1000
 # Longest free text taken from a peer, how much of it is read for that, and
 # longest name.
 MAX_TEXT = 256
@@ -149,19 +153,24 @@ def _address(addr: Any) -> str:
 
 class _Scope:
     """The request a handler serves. Tasks it starts inherit it and may
-    outlive it, so it holds no session; `active` ends with the handler."""
+    outlive it, so it holds no session."""
 
-    __slots__ = ("active", "session", "req", "trace_id", "span_id",
+    __slots__ = ("ended", "session", "req", "trace_id", "span_id",
                  "attributes")
 
     def __init__(self, session: int, r: "_Request"):
-        self.active = True
+        # When the handler returned; None while it runs.
+        self.ended: Optional[float] = None
         self.session, self.req = session, r.req
         self.trace_id, self.span_id = r.trace_id, r.span_id
         self.attributes = {
             "session": session, "req": r.req,
             **{k: r.attributes[k] for k in ("namespace", "track")
                if k in r.attributes}}
+
+    def causes(self) -> bool:
+        """A request sent now is this one's doing."""
+        return self.ended is None or _ms(self.ended) < CAUSE_MS
 
 
 _scope: ContextVar[Optional[_Scope]] = ContextVar("aiomoqt_relay_request",
@@ -171,7 +180,7 @@ _scope: ContextVar[Optional[_Scope]] = ContextVar("aiomoqt_relay_request",
 def current_request() -> Optional[tuple]:
     """Attributes, trace and span ID of the request being handled."""
     s = _scope.get()
-    if s is None or not s.active:
+    if s is None or s.ended is not None:
         return None
     return s.attributes, s.trace_id, s.span_id
 
@@ -456,8 +465,7 @@ class _Observer:
         key = f"{self.events.boot_id}/{self.id}/{r.req}"
         r.span_id = _hash(key, 8)
         scope = None if r.rx else _scope.get()
-        # The relay offers tracks from tasks its handlers leave behind.
-        if scope is None or not (scope.active or r.event == "PUBLISH"):
+        if scope is None or not scope.causes():
             r.trace_id = _hash(key, 16)
             return
         r.trace_id = scope.trace_id
@@ -704,7 +712,7 @@ class RelayEvents:
             try:
                 await handler(session, msg)
             finally:
-                scope.active = False
+                scope.ended = time.monotonic()
                 _scope.reset(token)
         return run
 
