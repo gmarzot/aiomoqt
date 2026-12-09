@@ -1,17 +1,16 @@
 """What a viewer gets when it joins over a link only a little faster than
-its streams: the start of the open group before that track's live objects,
-the rest of a long fill without starving it, and neither the other track nor
-live dropped for it. Two tracks a session, from a publisher and through the
-relay."""
+its streams: fills and joining FETCHes in d22 §5.1.2's order among the
+track's live objects (rules 3 and 4), the other track keeping its share and
+no live object dropped for it. Two tracks a session, from a publisher and
+through the relay."""
 import asyncio
 import contextlib
 import struct
 
 import pytest
 
-from aiomoqt import delivery
 from aiomoqt.client import MOQTClient
-from aiomoqt.delivery import FillLead
+from aiomoqt.delivery import FillPlace
 from aiomoqt.media.broadcast import delivery_timeout_params
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.server import MOQTServer
@@ -29,7 +28,8 @@ _SIZE, _PER_S, _GROUP = 1000, 250, 250          # 2 Mb/s a track, 1 s groups
 _RATE, _TIGHT = 5_500_000, 4_500_000
 _ASC, _DESC = GroupOrder.ASCENDING, GroupOrder.DESCENDING
 _CASES = [(18, True, "relay"), (18, False, "relay"), (22, True, "relay"),
-          (22, False, "relay"), (22, True, "publisher")]
+          (22, False, "relay"), (18, True, "publisher"),
+          (22, True, "publisher"), (22, False, "publisher")]
 _PATHS = pytest.mark.parametrize("draft, use_quic, hop", _CASES, ids=[
     f"d{d}-{'quic' if q else 'wt'}-{h}" for d, q, h in _CASES])
 
@@ -235,163 +235,68 @@ async def test_the_open_group_comes_first_in_descending_order(
         assert older and older == sorted(older, reverse=True)
 
 
-_FILLS = pytest.mark.parametrize("draft, use_quic, hop", [
-    c for c in _CASES if c[0] >= 20], ids=[
-    f"d{d}-{'quic' if q else 'wt'}-{h}" for d, q, h in _CASES if d >= 20])
+def _places(monkeypatch):
+    """The FillPlaces made, in order."""
+    made, init = [], FillPlace.__init__
+
+    def spy(self, *args, **kw):
+        init(self, *args, **kw)
+        made.append(self)
+    monkeypatch.setattr(FillPlace, "__init__", spy)
+    return made
 
 
-@_FILLS
-async def test_a_fill_longer_than_its_lead_is_not_starved(
-        monkeypatch, draft, use_quic, hop):
-    """What is left shares the link, as without a lead: with only what live
-    leaves, it would take 3 s."""
-    monkeypatch.setattr(delivery, "FILL_LEAD_S", 0.1)
-    async with _path(_port(2, draft, use_quic, hop), draft, use_quic, hop,
-                     _TIGHT) as v:
-        start = await _half_a_group(v)
-        ok, rid = await v.join()
-        done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        assert done - start < 1.6
-        await asyncio.sleep(1)
-        v.check_live("a", ok)
-        v.check_live("b")
-
-
-@_FILLS
-async def test_older_groups_first_are_not_starved(draft, use_quic, hop):
-    """Two groups back, ascending: all in 3.5 s on an equal share, 10 s on
-    what live leaves."""
-    async with _path(_port(3, draft, use_quic, hop), draft, use_quic, hop,
-                     _TIGHT) as v:
+@_PATHS
+async def test_older_groups_ascending_go_before_live(draft, use_quic, hop):
+    """Two groups back: all of it, then live, which catches up."""
+    async with _path(_port(2, draft, use_quic, hop), draft, use_quic,
+                     hop) as v:
         start = await _half_a_group(v)
         ok, rid = await v.join(back=2)
         done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        assert done - start < 5.5
-        assert v.check_live("a", ok) < 0.5
+        got = v.fetched[rid]
+        assert [g for _, g, _ in got] == sorted(g for _, g, _ in got)
+        assert got[0][1] == ok.largest_group_id - 2
+        before = sum(at < done for at, *_ in v.live["a"])
+        assert before < 0.35 * _PER_S * (done - start), (before, done - start)
+        await asyncio.sleep(3)
+        v.check_live("a", ok)
         v.check_live("b")
-
-
-_RELAYED = pytest.mark.parametrize("draft, use_quic", [
-    (18, True), (22, True), (22, False)])
+        assert v.late("b", start) < 0.5 * (done - start) + 0.1
 
 
 @_PATHS
 async def test_a_delivery_timeout_keeps_the_order(monkeypatch, draft,
                                                   use_quic, hop):
-    leads = _count_leads(monkeypatch)
+    places = _places(monkeypatch)
+    async with _path(_port(3, draft, use_quic, hop), draft, use_quic,
+                     hop) as v:
+        start = await _half_a_group(v)
+        ok, rid = await v.join(timeout_ms=600)
+        done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        await asyncio.sleep(1)
+        assert len(places) == 1 and places[0].chain
+        assert sum(at < done for at, *_ in v.live["a"]) < \
+            0.35 * _PER_S * (done - start)
+        v.check_live("a", ok)
+        v.check_live("b")
+
+
+@_PATHS
+async def test_every_fill_is_placed(monkeypatch, draft, use_quic, hop):
+    """Four in a row, and one after the subscription resumes."""
+    places = _places(monkeypatch)
     async with _path(_port(4, draft, use_quic, hop), draft, use_quic,
                      hop) as v:
         await _half_a_group(v)
-        ok, rid = await v.join(timeout_ms=600)
+        ok, rid = await v.join()
         await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        await asyncio.sleep(1)
-        assert leads == []
-        v.check_live("a", ok)
-        v.check_live("b")
-
-
-@_RELAYED
-async def test_a_short_lag_limit_costs_no_live_object(monkeypatch, draft,
-                                                      use_quic):
-    """Live may wait 1 s: the start leads for half of it, then shares, and
-    is whole as soon as without a lead."""
-    monkeypatch.setattr(relay, "_lag_limit", 1.0)
-    async with _path(_port(5, draft, use_quic, "relay"), draft, use_quic,
-                     "relay") as v:
-        start = await _half_a_group(v)
-        ok, rid = await v.join()
-        done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        assert done - start < 1.5
-        await asyncio.sleep(1)
-        v.check_live("a", ok)
-        v.check_live("b")
-
-
-@_RELAYED
-async def test_a_fill_costs_no_live_object_the_lane_s_bound(
-        monkeypatch, draft, use_quic):
-    """No time limit, 200 kB of live at most: 0.8 s of the track."""
-    monkeypatch.setattr(relay, "_lag_limit", 0)
-    monkeypatch.setattr(relay, "LANE_BYTES", 200_000)
-    async with _path(_port(6, draft, use_quic, "relay"), draft, use_quic,
-                     "relay") as v:
-        await _half_a_group(v)
-        ok, _rid = await v.join()
-        await asyncio.sleep(4)
-        v.check_live("a", ok)
-        v.check_live("b")
-
-
-def _count_leads(monkeypatch):
-    """The FillLeads, as their streams open."""
-    leads, opened = [], FillLead.open
-
-    def spy(self, stream_id):
-        leads.append(self)
-        opened(self, stream_id)
-    monkeypatch.setattr(FillLead, "open", spy)
-    return leads
-
-
-@_PATHS
-async def test_once_per_join(monkeypatch, draft, use_quic, hop):
-    """Four in a row: the later ones do not hold up live again. Who leaves
-    and subscribes again joins anew."""
-    leads = _count_leads(monkeypatch)
-    async with _path(_port(7, draft, use_quic, hop), draft, use_quic,
-                     hop) as v:
-        await _half_a_group(v)
-        ok, rid = await v.join()
-        done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
         for _ in range(3):
-            v.again(ok, 0)
-            await asyncio.sleep(0.3)
-        await asyncio.sleep(1.5)
-        v.check_live("a", ok)
-        got = [x for x in v.live["a"] if x[0] > done + 0.2]
-        assert max(b[0] - a[0] for a, b in zip(got, got[1:])) < 0.3
-        assert len(leads) == 1
-        v.session.unsubscribe(ok.request_id)
-        await asyncio.sleep(0.3)
-        await _half_a_group(v)
-        ok, rid = await v.join()
-        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        assert len(leads) == 2
-
-
-@_PATHS
-async def test_a_new_priority_during_the_lead(monkeypatch, draft, use_quic,
-                                              hop):
-    """A fill stays ahead of its subscription's live; a joining FETCH, which
-    has a priority of its own, does not."""
-    leads = _count_leads(monkeypatch)
-    async with _path(_port(8, draft, use_quic, hop), draft, use_quic, hop,
-                     _TIGHT) as v:
-        await _half_a_group(v)
-        ok, rid = await v.join()
-        async with asyncio.timeout(2):
-            while len(v.fetched.get(rid, ())) < 20:
-                await asyncio.sleep(0.005)
-        assert leads[0].leading
-        await v.session.request_update(
-            ok.request_id, wait_response=True,
-            parameters={ParamType.SUBSCRIBER_PRIORITY: 20})
-        assert leads[0].leading is (draft >= 20)
-        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
-        await asyncio.sleep(1)
-        v.check_live("a", ok)
-        v.check_live("b")
-
-
-@_PATHS
-async def test_a_resumed_subscription_joins_anew(monkeypatch, draft, use_quic,
-                                                 hop):
-    leads = _count_leads(monkeypatch)
-    async with _path(_port(9, draft, use_quic, hop), draft, use_quic,
-                     hop) as v:
-        await _half_a_group(v)
-        ok, rid = await v.join()
-        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+            if draft < 20:
+                v.again(ok, 0)
+            else:
+                await _fill_again(v, ok)
+            await asyncio.sleep(0.4)
         for forward in (0, 1):
             await v.session.request_update(ok.request_id, forward=forward,
                                            wait_response=True)
@@ -400,11 +305,41 @@ async def test_a_resumed_subscription_joins_anew(monkeypatch, draft, use_quic,
         if draft < 20:
             v.again(ok, 0)
         else:
-            await v.session.request_update(
-                ok.request_id, wait_response=True, parameters={
-                    D20ParamType.FILL_PARAMETERS: {
-                        ParamType.LOCATION_FILTER: LocationFilter.relative(1)
-                    }})
+            await _fill_again(v, ok)
         async with asyncio.timeout(3):
-            while len(leads) < 2:
+            while len(places) < 5:
                 await asyncio.sleep(0.01)
+        assert all(p.chain for p in places)
+        await asyncio.sleep(1)
+        v.check_live("b")
+
+
+async def _fill_again(v, ok):
+    await v.session.request_update(
+        ok.request_id, wait_response=True, parameters={
+            D20ParamType.FILL_PARAMETERS: {
+                ParamType.LOCATION_FILTER: LocationFilter.relative(1)}})
+
+
+@_PATHS
+async def test_a_new_priority_moves_a_fill_with_live(monkeypatch, draft,
+                                                     use_quic, hop):
+    """A fill takes its subscription's priority; a joining FETCH has one of
+    its own and leaves live's order when they part."""
+    places = _places(monkeypatch)
+    async with _path(_port(5, draft, use_quic, hop), draft, use_quic, hop,
+                     _TIGHT) as v:
+        await _half_a_group(v)
+        ok, rid = await v.join()
+        async with asyncio.timeout(2):
+            while len(v.fetched.get(rid, ())) < 20:
+                await asyncio.sleep(0.005)
+        assert places[0].chain
+        await v.session.request_update(
+            ok.request_id, wait_response=True,
+            parameters={ParamType.SUBSCRIBER_PRIORITY: 20})
+        assert bool(places[0].chain) is (draft >= 20)
+        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        await asyncio.sleep(1)
+        v.check_live("a", ok)
+        v.check_live("b")

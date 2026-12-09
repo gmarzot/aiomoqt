@@ -511,135 +511,72 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
     return fn
 
 
-# The longest the start of an open group goes before live, and how often its
-# place is checked.
-FILL_LEAD_S = 2.5
-FILL_LEAD_CHECK_S = 0.02
-# How full the live objects' lane may get while the start of a group leads.
-FILL_LEAD_FULL = 0.25
+# Fill and joining FETCH streams a subscription keeps moving with its band.
+FILLS_KEPT = 64
 
 
-def starts_open_group(order: int, sub_order: Optional[int], start, end,
-                      largest) -> bool:
-    """A fill or joining FETCH of `start`..`end` sends the start of the open
-    group, `largest`'s, first: it asks for no other, or for that one first
-    (`order` descending). Not under a subscription of descending order
-    (`sub_order`), nor of group 0, which has no rank before it in the
-    track's stream chain."""
-    asc = int(GroupOrder.ASCENDING)
-    return bool(largest and largest[0] and end[0] == largest[0]
-                and int(sub_order or asc) == asc
-                and (int(order) != asc or start[0] == end[0]))
+def keep_fill(fills: dict, request_id: int, place) -> None:
+    """Record a fill's or joining FETCH's FillPlace under `request_id` in a
+    subscription's `fills`, the newest FILLS_KEPT."""
+    fills[request_id] = place
+    while len(fills) > FILLS_KEPT:
+        del fills[next(iter(fills))]
 
 
-class FillLead:
-    """Sends the start of the open `group`, on the data stream of a fill or
-    joining FETCH, before its subscription's live streams (d22 §5.1.2): in
-    their transport band, `band()`, and stream `chain`, ranked before that
-    group. It takes the track's own turn; other tracks keep theirs.
+# Ranks in a track's stream chain: live streams of group g at 2g + 1, so a
+# fill's stream ranked 2g goes after live of group g - 1, before live of g.
+_RANK_MAX = (1 << 64) - 2
+FILL_BEHIND = _RANK_MAX + 1
 
-    The lead ends once that start is sent, after FILL_LEAD_S or half of
-    `wait_s`, the time live may wait, or with the live objects' lane a
-    quarter `full()`. The stream then goes where it would have been without
-    a lead: out of the chain, in band `after()` if given. `priority` is the
-    request's own subscriber priority, None for the subscription's."""
 
-    RETRIES = 50
+def live_rank(group: int) -> int:
+    """A live stream's rank in its track's stream chain."""
+    return min(2 * group + 1, _RANK_MAX)
 
-    def __init__(self, session, chain: int, group: int,
-                 band: Callable[[], int],
-                 after: Optional[Callable[[], int]] = None, *,
-                 wait_s: Optional[float] = None,
-                 full: Optional[Callable[[], float]] = None,
-                 priority: Optional[int] = None):
-        self.session = session
-        self.group = group
-        self.leading = True
-        self.closed = False
-        self._chain = chain
-        self._band = band
-        self._after = after or band
-        self._full = full
-        self._priority = priority
-        self._lead_s = min(FILL_LEAD_S, wait_s / 2 if wait_s else FILL_LEAD_S)
-        self._until = 0.0
-        self._stream_id: Optional[int] = None
-        self._used = _tx_used(session)
-        self._timer: Optional[asyncio.TimerHandle] = None
-        self._placed = self._served = False
-        self._tries = 0
 
-    def open(self, stream_id: int) -> None:
-        """Its stream has opened."""
-        self._stream_id = stream_id
-        self._until = asyncio.get_running_loop().time() + self._lead_s
-        self._check()
+class FillPlace:
+    """Where the data stream of a fill or joining FETCH goes among its
+    subscription's live streams, by d22 §5.1.2 rules 3 and 4: its rank in
+    their stream `chain` (0: none) and its band, `band()`. Its groups are
+    no later than live's.
 
-    def moved(self, priority: int) -> None:
-        """The bands moved; the subscription's priority is `priority`."""
-        if self._priority not in (None, priority):
-            self.end()
-        elif self._stream_id is not None and not self.closed:
-            self._placed = False
-            self._check()
+    Ascending under an ascending subscription, it goes before live of its
+    first group on. Otherwise only its part of the subscription's open
+    group, `largest`'s, goes before live; the rest goes behind live.
+    `prio`: a joining FETCH's own subscriber priority, None for a fill;
+    `own`: it left for that priority's band."""
 
-    async def sent(self) -> None:
-        """Wait until what was written so far is sent, or the lead ends:
-        what comes next does not lead."""
-        while self.leading and self._used(self._stream_id) > 0:
-            await asyncio.sleep(0.005)
-        self.end()
+    __slots__ = ("chain", "first", "open", "prio", "own", "band",
+                 "stream_id")
 
-    def served(self) -> None:
-        """All is written. What the transport still holds keeps its place."""
-        self._served = True
-        self._check()
+    def __init__(self, chain: int, order: int, sub_order: Optional[int],
+                 start, end, largest=None, prio: Optional[int] = None):
+        asc = int(GroupOrder.ASCENDING)
+        self.chain = chain
+        self.first = (start[0] if int(order) == asc
+                      and int(sub_order or asc) == asc else None)
+        self.open = (end[0] if largest is not None and end[0] == largest[0]
+                     else None)
+        self.prio = prio
+        self.own = False
+        self.band: Optional[Callable[[], int]] = None
+        self.stream_id: Optional[int] = None
 
-    def end(self) -> None:
-        if self.leading:
-            self.leading = self._placed = False
-            if self._stream_id is not None:
-                self._check()
+    def rank(self, group: int) -> int:
+        """Its rank while it sends `group`."""
+        if self.first is not None:
+            return min(2 * self.first, _RANK_MAX)
+        return min(2 * group, _RANK_MAX) if group == self.open \
+            else FILL_BEHIND
 
-    def close(self) -> None:
-        """Leave the stream as it is: it is sent, reset or in its place."""
-        self.closed, self.leading = True, False
-        # They refer to the subscription, which refers to this.
-        self._band = self._after = int
-        self._full = None
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-
-    def _check(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        # A finished stream is not named to the transport again.
-        if self.closed or self._served and not self._used(self._stream_id):
-            self.close()
-            return
-        loop = asyncio.get_running_loop()
-        if self.leading and (loop.time() >= self._until or (
-                self._full is not None and self._full() >= FILL_LEAD_FULL)):
-            self.leading = self._placed = False
-        if not self._placed:
-            self._placed = self._place()
-            self._tries = 0 if self._placed else self._tries + 1
-        if self._tries > self.RETRIES or self._placed and not self.leading:
-            self.close()
-            return
-        self._timer = loop.call_later(FILL_LEAD_CHECK_S, self._check)
-
-    def _place(self) -> bool:
-        """Tell the transport; False when it did not take it."""
-        session, sid = self.session, self._stream_id
-        if self.leading:
-            place, band = (self._chain, self.group - 1), self._band
-        else:
-            place, band = (0, 0), self._after
-        return (session.set_stream_chain(sid, *place)
-                and session.set_stream_priority(sid, band()) is not False)
+    def leave(self, session) -> None:
+        """Out of the chain for good, to its own band: its subscriber
+        priority no longer is the subscription's (rule 1)."""
+        self.own = True
+        if self.chain:
+            self.chain = 0
+            if self.stream_id is not None:
+                session.set_stream_chain(self.stream_id, 0, 0)
 
 
 class SubgroupTimer:
@@ -871,7 +808,7 @@ class SubgroupDelivery:
             # In the chain, so it follows the track's last group.
             sid = await self.session.open_uni_stream(
                 priority=self.stream_priority, chain=self.chain,
-                order=group_id)
+                order=live_rank(group_id))
         self.stream_count += 1
         hdr = SubgroupHeader(
             track_alias=self.track_alias, group_id=group_id, subgroup_id=0,
@@ -943,7 +880,8 @@ class SubgroupDelivery:
                 else:
                     sid = await self.session.open_uni_stream(
                         initial=first, priority=self.stream_priority,
-                        end_stream=True, chain=self.chain, order=group_id)
+                        end_stream=True, chain=self.chain,
+                        order=live_rank(group_id))
                 self.stream_count += 1
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
@@ -990,7 +928,7 @@ class SubgroupDelivery:
                             sid = await self.session.open_uni_stream(
                                 initial=first, priority=self.stream_priority,
                                 end_stream=end_of_group, chain=self.chain,
-                                order=group_id)
+                                order=live_rank(group_id))
                     finally:
                         self._opening = None
                     self.stream_count += 1
@@ -1476,13 +1414,6 @@ class SendLane:
     def _probe(self, floor) -> None:
         """Read what the transport holds of the lane's groups from `floor`."""
         self.tx_bytes = self.writer.tx_queued(floor)
-
-    def full(self) -> float:
-        """How near it is to shedding: 0 when it holds no live object, 1 at
-        its bound."""
-        self._probe(self.floor)
-        return ((self.bytes + self.tx_bytes) / self.bound if self.bound
-                else 0.0)
 
     def _over(self, item) -> bool:
         """Shed, live `item` just queued."""
