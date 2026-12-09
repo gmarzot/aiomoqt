@@ -2,20 +2,24 @@
 its track named by the PSI or by --msfts-track: the subscriber's --ts-out
 is the input byte for byte from its first packet dialing a listening
 sub_media, and through aiomoqt-relay with --active-tracks, over raw
-QUIC and WebTransport."""
+QUIC and WebTransport. With --pub-ns the broadcast is announced and its
+catalog subscribed before the input starts."""
 import asyncio
 import contextlib
+import threading
 import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import CatalogTrackPublisher
+from aiomoqt.media.catalog import Catalog
 from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests.test_msfts import _ffmpeg_mpeg2
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
-from aiomoqt.tests.test_pub_media_service import _serve, _stop, _url
+from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.track import TrackState
@@ -195,3 +199,63 @@ async def test_through_a_relay_with_active_tracks(monkeypatch, tmp_path,
     # Two whole groups from the first packet: GOPs are a second.
     assert len(held) > len(data) // 2 and data.startswith(held)
     _check(data, out, t0, first_frame)
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+@_NAMED
+async def test_the_catalog_is_subscribed_before_the_input_starts(
+        monkeypatch, tmp_path, use_quic, draft, named):
+    """Through a relay, for an encoder that starts after both ends: the
+    catalog SUBSCRIBE is accepted with no content, one catalog follows
+    the PSI, and every packet arrives."""
+    data = _ffmpeg_mpeg2(tmp_path / 'in.ts', seconds=_SECONDS)
+    port = (_PORT + 50 + 4 * named + 2 * [18, 22].index(draft)
+            + (not use_quic))
+    catalogs = []
+    subscribed = []
+    on_subscribe = CatalogTrackPublisher._on_subscribe
+    on_catalog = sub_media.MediaSubscriber._on_catalog_object
+
+    async def subscribe_spy(self, session, msg):
+        subscribed.append(self._largest)
+        await on_subscribe(self, session, msg)
+
+    def catalog_spy(self, msg, size, ts, group_id, subgroup_id):
+        if msg.payload:
+            catalogs.append(bytes(msg.payload))
+        on_catalog(self, msg, size, ts, group_id, subgroup_id)
+    monkeypatch.setattr(CatalogTrackPublisher, '_on_subscribe', subscribe_spy)
+    monkeypatch.setattr(sub_media.MediaSubscriber, '_on_catalog_object',
+                        catalog_spy)
+    ns = f'first/{port}'
+    out = tmp_path / 'out.ts'
+    url = _url(port, use_quic)
+    go = threading.Event()
+    srv, handle = await _serve(port, use_quic, draft)
+    try:
+        pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
+                         str(draft), '-N', ns, '--stats', '0', '--msfts',
+                         '--pub-ns', *_name_argv(named)[0], '--ts',
+                         _paced_fifo(tmp_path, data, _SECONDS, go))
+        sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
+                         str(draft), '-N', ns, '--ts-out', str(out),
+                         '-t', '30')
+        pub = asyncio.ensure_future(pub_media.run(pub_args))
+        await _until(lambda: relay._announced or pub.done(), 10)
+        sub = asyncio.ensure_future(sub_media.run(sub_args))
+        await _until(lambda: subscribed or sub.done(), 10)
+        await asyncio.sleep(0.3)
+        assert subscribed == [None] and not catalogs
+        go.set()
+        await _finish(pub, sub)
+    finally:
+        go.set()
+        await _stop(srv, handle)
+    got = out.read_bytes()
+    assert got, "no objects delivered"
+    assert got == data
+    # The first catalog names the track; a second may carry the mux rate.
+    name = _name_argv(named)[1]
+    assert Catalog.from_json(catalogs[0].decode()).find(name) is not None

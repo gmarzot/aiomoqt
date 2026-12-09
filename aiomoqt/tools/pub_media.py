@@ -1276,9 +1276,7 @@ class _MsftsRun:
         self.session = session
         self.pub: Any = None
         self.stats: dict = {}
-        self.generation = packager.generation
-        self.name = _msfts_name(args, packager)
-        packager.name = self.name
+        self.take_name()
         self.track: Any = None
         self.timeline_track: Any = None
         self.timeline: Optional[MediaTimeline] = None
@@ -1287,6 +1285,17 @@ class _MsftsRun:
         self._backlog: Optional[list] = []
         self.hold_s = (args.delivery_timeout / 1000 if args.delivery_timeout
                        else _SWITCH_HOLD_S)
+
+    def take_name(self) -> None:
+        """The track name and generation of the PSI read so far."""
+        self.generation = self.packager.generation
+        self.name = _msfts_name(self.args, self.packager)
+        self.packager.name = self.name
+
+    @property
+    def named(self) -> bool:
+        """The track's name is known: given, or read from the PSI."""
+        return self.packager.ready or self.args.msfts_track is not None
 
     @property
     def fec(self) -> Optional[fec.FecConfig]:
@@ -2485,12 +2494,12 @@ async def _open_endpoints(endpoints) -> list:
 async def _connect_then_read(endpoints, args):
     """--msfts: open the input, set up the sessions, then read the
     input's PSI off the loop; (endpoints up, _open_msfts()). With
-    --msfts-track the PSI is left to _read_psi(). The sessions close on
-    a failure."""
+    --msfts-track or --pub-ns the PSI is left to _read_psi(). The
+    sessions close on a failure."""
     fh = _ts_input(args.ts)
     try:
         up = await _open_endpoints(endpoints)
-        if args.msfts_track is not None:
+        if args.msfts_track is not None or args.pub_ns:
             return up, (fh, _msfts_packager(args), [])
         return up, await asyncio.get_running_loop().run_in_executor(
             None, _open_msfts, args, fh)
@@ -2587,7 +2596,7 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
     if ingest is not None:
         catalog = _build_ingest_catalog(args, ingest)
     elif msfts_run is not None:
-        # None until _read_psi() with --msfts-track.
+        # None until _read_psi() with --msfts-track or --pub-ns.
         catalog = msfts_run.catalog() if msfts_run.packager.ready else None
     else:
         catalog = _build_catalog(args, videos, mp4_audio or ts_audio,
@@ -2625,7 +2634,8 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
     print(f"  relay: {', '.join(str(r) for r in relays)}  "
           f"namespace: {args.namespace}")
     names = ([t.name for t in catalog.tracks] if catalog is not None
-             else [msfts_run.name, timeline_name(msfts_run.name)])
+             else [msfts_run.name, timeline_name(msfts_run.name)]
+             if msfts_run.named else ['named by the PAT and PMT'])
     print(f"  tracks: {', '.join(names)}")
     async with contextlib.AsyncExitStack() as stack:
         if ingest is not None:
@@ -2696,7 +2706,8 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
         elif msfts_run is not None and msfts_in is not None:
             fh, _, first = msfts_in
             msfts_run.session, msfts_run.stats = session, stats
-            msfts_run.add_tracks(pub)
+            if msfts_run.named:
+                msfts_run.add_tracks(pub)
             feeders.append(_feed_msfts(msfts_run, fh, first, args))
         elif ts is not None:
             fh, dmx, first, _, _ = ts
@@ -2778,17 +2789,30 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
         start = dict(announce_namespace=(args.pub_ns or args.pub_both),
                      publish_track=(not args.pub_ns or args.pub_both),
                      forward=_forward(args))
-        if catalog is not None or not start['announce_namespace']:
+        if catalog is not None:
             await pub.start(**start)
-        if catalog is None and msfts_run is not None:
-            # --msfts-track: the tracks are PUBLISHed; the catalog
-            # follows the PSI. An announced namespace waits for it.
-            await _read_psi(msfts_in)
+        else:
+            # The catalog, and an unnamed track, follow the PSI. With
+            # --pub-both the announcement waits for them.
+            print("  waiting for PAT and PMT on --ts")
+            if args.pub_ns:
+                # Read during the announcement: objects carry read times.
+                pub.expect_catalog()
+                await asyncio.gather(pub.start(**start),
+                                     _read_psi(msfts_in))
+            else:
+                if not args.pub_both:
+                    await pub.start(**start)
+                await _read_psi(msfts_in)
+            if msfts_run.track is None:
+                msfts_run.take_name()
+                for t in msfts_run.add_tracks(pub):
+                    await pub.publish_track(t)
             catalog = msfts_run.catalog()
             if args.analytics:
                 catalog.publishTracks = [_analytics_track(args)]
             await pub.add_catalog(catalog)
-            if start['announce_namespace']:
+            if args.pub_both:
                 await pub.start(**start)
         print("  publishing...")
         for ep in up:

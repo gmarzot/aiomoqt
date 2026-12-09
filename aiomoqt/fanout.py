@@ -103,6 +103,7 @@ class FanoutPublisher:
         self.tracks: Dict[str, PublishedTrack] = {}
         # Dropped sessions a track keeps as its last subscription.
         self._gone: List = []
+        self._expects_catalog = False
 
     @property
     def session(self):
@@ -128,6 +129,12 @@ class FanoutPublisher:
         await asyncio.gather(*(p.publish_track(track)
                                for p in self.publishers))
 
+    def expect_catalog(self) -> None:
+        """MediaPublisher.expect_catalog() on every session."""
+        self._expects_catalog = True
+        for p in self.publishers:
+            p.expect_catalog()
+
     async def add_catalog(self, catalog: Catalog) -> None:
         """Serve `catalog` from a publisher made with none, on every
         session."""
@@ -148,6 +155,8 @@ class FanoutPublisher:
         pub = MediaPublisher(session, self.namespace,
                              self.catalog_track.catalog)
         self.catalog_track.add(pub.catalog_track)
+        if self._expects_catalog:
+            pub.expect_catalog()
         for track in self.tracks.values():
             track.add_session(session)
             for gone in self._gone:
