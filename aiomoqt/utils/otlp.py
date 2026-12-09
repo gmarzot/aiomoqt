@@ -169,7 +169,7 @@ def _ip(host: str) -> Any:
         ip = ipaddress.ip_address(host.split("%")[0])
     except ValueError:
         return None
-    return (ip.version == 6 and ip.ipv4_mapped) or ip
+    return getattr(ip, "ipv4_mapped", None) or ip
 
 
 def truncate_address(host: str) -> Optional[str]:

@@ -28,10 +28,10 @@ def collector():
 def _exporter(url, **kw):
     """Started; closed by the caller or left to its daemon thread."""
     to = otlp.settings(url, {})._replace(timeout=kw.pop("timeout", 5.0))
-    e = otlp.LogExporter(to._replace(gzip=kw.pop("gzip", False)),
-                         {"service.name": "svc", "n": 7, "none": None},
-                         **{"scope": "s", "version": "1", "log": _LOG,
-                            "flush_s": 0.05, **kw})
+    to = to._replace(gzip=kw.pop("gzip", False))
+    kw.setdefault("flush_s", 0.05)
+    e = otlp.LogExporter(to, {"service.name": "svc", "n": 7, "none": None},
+                         scope="s", version="1", log=_LOG, **kw)
     e.start()
     return e
 

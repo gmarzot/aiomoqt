@@ -175,7 +175,7 @@ class _Request:
                  "trace_id", "span_id", "started", "latency_ms",
                  "established", "messages", "sub", "last", "last_at")
 
-    def __init__(self, event: str, rx: bool, req: Optional[int]):
+    def __init__(self, event: str, rx: bool, req: int):
         self.event = event
         # Sent by the peer, not the relay.
         self.rx = rx
@@ -389,9 +389,8 @@ class _Observer:
     def _open(self, msg: Any, event: str, rx: bool) -> None:
         r = _Request(event, rx, msg.request_id)
         a = r.attributes
-        joined = (self.requests.get(msg.joining_request_id)
-                  if event == "FETCH" and msg.joining_request_id is not None
-                  else None)
+        joins = msg.joining_request_id if event == "FETCH" else None
+        joined = None if joins is None else self.requests.get(joins)
         if joined is not None:
             a.update({k: joined.attributes.get(k)
                       for k in ("namespace", "track", "ftn")})
@@ -402,7 +401,7 @@ class _Observer:
             priority = getattr(msg, "priority" if event == "SUBSCRIBE"
                                else "subscriber_priority")
             p["priority"] = 128 if priority is None else priority
-        p["group_order"] = _GROUP_ORDERS.get(getattr(msg, "group_order", None))
+        p["group_order"] = _GROUP_ORDERS.get(getattr(msg, "group_order", 0))
         if event in _HAS_STATS:
             p["forward"] = msg.forward is None or bool(msg.forward)
         if event == "PUBLISH":
@@ -504,10 +503,11 @@ class _Observer:
         self.requests.pop(r.req, None)
         if r.established is None:
             # Never answered.
-            out = {"status": _ABORTED, "latency_ms": _ms(r.started)}
-            if r.event == "FETCH":
-                out.update(end_reason=why, fetch_ms=out["latency_ms"])
-            self._write_request(r, out)
+            waited = _ms(r.started)
+            self._write_request(r, {
+                "status": _ABORTED, "latency_ms": waited,
+                **({"end_reason": why, "fetch_ms": waited}
+                   if r.event == "FETCH" else {})})
             return
         out = {"end_reason": why, "error_code": code,
                "reason": self._text(reason)}
@@ -583,9 +583,10 @@ class _Observer:
         if cls == "session":
             attributes["moqt_impl"] = self.impl
         self.events.exporter.put(Record(
-            time.time_ns(), _SEVERITY.get(attributes.get("status"), _INFO),
+            time.time_ns(), _SEVERITY.get(attributes.get("status", ""), _INFO),
             attributes, event=event, common=self.attributes,
-            trace_id=r and r.trace_id, span_id=r and r.span_id))
+            trace_id=None if r is None else r.trace_id,
+            span_id=None if r is None else r.span_id))
 
     def _write_request(self, r: _Request, attributes: Dict[str, Any],
                        event: Optional[str] = None,
@@ -667,9 +668,8 @@ class RelayEvents:
         request, and requests it sends name it as their parent."""
         @functools.wraps(handler)
         async def run(session: Any, msg: Any) -> None:
-            o = getattr(session, "_observer", None)
-            r = None if o is None else o.requests.get(
-                getattr(msg, "request_id", None))
+            o: Any = getattr(session, "_observer", None)
+            r = o and o.requests.get(getattr(msg, "request_id", None))
             if r is None:
                 await handler(session, msg)
                 return
