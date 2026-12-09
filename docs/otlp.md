@@ -37,7 +37,8 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
   lines. Whoever reads it can send reports in the session's name: turn it on
   for a private collector only.
 - Tokens, authorization values and the query of any URL or path are in no
-  record. Log lines are searched for them once more before they are sent.
+  record. Log lines and peers' texts are searched for them before they are
+  sent.
 
 ## When the collector is in trouble
 
@@ -119,6 +120,8 @@ trace and names it in `parent_session` and `parent_req`.
 
 - Counters of received data are the track's, on the request that feeds it: with
   several publishers the others' have none.
+- A peer's text is cut at 256 characters, a namespace or track name at 1,024
+  and a log line at 16,384.
 - Objects with a status, such as End of Group, count as objects, except in
   `FETCH`.
 - `pkts_sent` counts packet numbers used, some of them skipped.

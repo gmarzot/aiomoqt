@@ -45,12 +45,10 @@ SERVICE_NAME = "aiomoqt-relay"
 STATS_INTERVAL_S = 5.0
 # Longest the SUB_STATS sweep holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
-# A request the relay sends this long after a handler ended, from a task the
-# handler started, still names that handler's request: an offered track, a
-# fill's FETCH.
+# How long after a handler ends the requests its tasks send still name its
+# request: an offered track, a fill's FETCH.
 CAUSE_MS = 1000
-# Longest free text taken from a peer, how much of it is read for that, and
-# longest name.
+# Longest text from a peer, how much is read for it, and longest name.
 MAX_TEXT = 256
 READ_TEXT = 512
 MAX_NAME = 1024

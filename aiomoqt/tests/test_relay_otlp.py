@@ -283,7 +283,7 @@ async def test_requests_the_relay_sends_name_their_cause(monkeypatch):
 
 @requires_certs
 async def test_an_offered_track_names_its_cause(monkeypatch):
-    """The relay sends it from a task, once the publisher is answered."""
+    """The relay sends it from a task that the publisher's handler starts."""
     with Collector() as c:
         async with _serving(c, monkeypatch) as (_, connect), \
                 connect() as sub, connect() as pub:
