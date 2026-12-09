@@ -2,6 +2,7 @@
 answers from a script."""
 import gzip
 import json
+import ssl
 import threading
 import time
 from collections import deque
@@ -20,9 +21,10 @@ def plain(attributes):
 class Collector:
     """`script` holds replies for the next requests, each (status, headers,
     body), "hang", or "leave": 200, then it closes the connection unasked.
-    After that every request gets 200."""
+    After that every request gets 200. `tls` is (certificate, key) for
+    https."""
 
-    def __init__(self, port=0):
+    def __init__(self, port=0, tls=None):
         self.script = deque()
         self.requests = []
         self.connections = 0
@@ -63,6 +65,12 @@ class Collector:
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_port}"
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.server.socket = context.wrap_socket(self.server.socket,
+                                                     server_side=True)
+            self.url = f"https://localhost:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, args=(0.02,),
                          daemon=True).start()
 

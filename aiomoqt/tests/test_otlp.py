@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import Collector, plain
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import TRACE
@@ -28,7 +29,8 @@ def collector():
 def _exporter(url, **kw):
     """Started; closed by the caller or left to its daemon thread."""
     to = otlp.settings(url, {})._replace(timeout=kw.pop("timeout", 5.0))
-    to = to._replace(gzip=kw.pop("gzip", False))
+    to = to._replace(gzip=kw.pop("gzip", False),
+                     ca_file=kw.pop("ca_file", None))
     kw.setdefault("flush_s", 0.05)
     e = otlp.LogExporter(to, {"service.name": "svc", "n": 7, "none": None},
                          scope="s", version="1", log=_LOG, **kw)
@@ -156,6 +158,17 @@ def test_gzip(collector):
     e.close(5)
     assert collector.requests[0][1]["Content-Encoding"] == "gzip"
     assert collector.events()[0][1]["i"] == 3
+
+
+@requires_certs
+def test_https_checks_the_certificate(caplog):
+    with Collector(tls=(CERT, KEY)) as c:
+        for ca_file, sent in ((None, 0), (CERT, 1)):
+            e = _exporter(c.url, ca_file=ca_file)
+            e.put(_event())
+            e.close(0.5 if ca_file is None else 5)
+            assert len(c.events()) == sent
+    assert "SSLCertVerificationError" in caplog.text
 
 
 # -- a collector in trouble ---------------------------------------------
