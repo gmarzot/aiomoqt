@@ -18,7 +18,8 @@ from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._slow_link import SlowLink
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import GroupOrder, MOQTMessageType, ParamType
+from aiomoqt.types import (GroupOrder, MOQTMessageType, ParamType,
+                           StreamResetCode)
 
 pytestmark = requires_certs
 
@@ -29,7 +30,8 @@ _RATE, _TIGHT = 5_500_000, 4_500_000
 _ASC, _DESC = GroupOrder.ASCENDING, GroupOrder.DESCENDING
 _CASES = [(18, True, "relay"), (18, False, "relay"), (22, True, "relay"),
           (22, False, "relay"), (18, True, "publisher"),
-          (22, True, "publisher"), (22, False, "publisher")]
+          (18, False, "publisher"), (22, True, "publisher"),
+          (22, False, "publisher")]
 _PATHS = pytest.mark.parametrize("draft, use_quic, hop", _CASES, ids=[
     f"d{d}-{'quic' if q else 'wt'}-{h}" for d, q, h in _CASES])
 
@@ -345,3 +347,77 @@ async def test_a_new_priority_moves_a_fill_with_live(monkeypatch, draft,
         await asyncio.sleep(1)
         v.check_live("a", ok)
         v.check_live("b")
+
+
+@_PATHS
+async def test_two_subscriptions_to_one_track_each_keep_their_order(
+        draft, use_quic, hop):
+    """A second subscription to track a joins with a fill while the first
+    watches it: the fill goes among the second's live streams, the first's
+    are not held up."""
+    if draft < 20 or hop == "relay":
+        pytest.skip("one subscription to a track per session: before d20, "
+                    "and at the relay")
+    async with _path(_port(6, draft, use_quic, hop), draft, use_quic, hop,
+                     9_000_000) as v:
+        first = []
+
+        def on_object(m, _size, _us, group, _sg):
+            if m.payload:
+                first.append((v.time(), struct.unpack(
+                    "!d", bytes(m.payload[:8]))[0], group, m.object_id))
+        await v.session.subscribe(_NS, "a", on_object=on_object,
+                                  wait_response=True)
+        await asyncio.sleep(1)
+        start = await _half_a_group(v)
+        ok, rid = await v.join()
+        done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        await asyncio.sleep(1.5)
+        # A session's second subscription starts live at the next group.
+        v.check_live("a")
+        v.check_live("b")
+        locs = [g * _GROUP + o for *_, g, o in first]
+        assert len(set(locs)) == len(locs)
+        assert not set(range(min(locs), max(locs) + 1)) - set(locs)
+        assert max(at - sent for at, sent, *_ in first if at >= start) < \
+            0.5 * (done - start) + 0.2
+
+
+async def _cancel(v, rid, draft):
+    """Cancel a joining FETCH, or stop a fill's stream (d22 §3.4.1)."""
+    if draft < 20:
+        assert v.session.cancel_fetch(rid)
+    else:
+        v.session.stream_stop_sending(
+            v.session._fetch_stream_by_request[rid], StreamResetCode.CANCELLED)
+
+
+@_PATHS
+@pytest.mark.parametrize("where", ["open", "behind"])
+async def test_a_fill_cancelled_among_live_streams_leaves_live_flowing(
+        where, draft, use_quic, hop):
+    """Cancelled while it goes before live, in the open group, or while
+    its older groups wait behind live: live goes on, nothing is lost."""
+    case = 7 if where == "open" else 8
+    async with _path(_port(case, draft, use_quic, hop), draft, use_quic, hop,
+                     _TIGHT) as v:
+        await _half_a_group(v)
+        if where == "open":
+            ok, rid = await v.join()
+            async with asyncio.timeout(2):
+                while len(v.fetched.get(rid, ())) < 20:
+                    await asyncio.sleep(0.005)
+        else:
+            ok, rid = await v.join(back=4, order=_DESC)
+            await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        at = v.time()
+        await _cancel(v, rid, draft)
+        await asyncio.sleep(2.5)
+        n = len(v.fetched.get(rid, ()))
+        await asyncio.sleep(0.5)
+        assert len(v.fetched.get(rid, ())) == n
+        v.check_live("a", ok)
+        v.check_live("b")
+        later = [b[0] - a[0] for a, b in zip(v.live["a"], v.live["a"][1:])
+                 if a[0] > at + 0.3]
+        assert later and max(later) < 0.5

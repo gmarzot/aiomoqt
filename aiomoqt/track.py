@@ -39,8 +39,8 @@ from .types import (
 )
 from .delivery import (
     PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, FillPlace,
-    HeadTrace, ObjectHistory, StreamMapping, SubgroupDelivery, keep_fill,
-    live_rank, properties_charge,
+    FillStreams, HeadTrace, ObjectHistory, StreamMapping, SubgroupDelivery,
+    default_group_order, live_rank, properties_charge,
 )
 from .messages import (
     FetchHeader, LocationFilter, MOQTMessage, ObjectDatagram, PublishOk,
@@ -559,9 +559,8 @@ class _Subscription:
         # tasks serving them.
         self.fill_streams = 0
         self.fills: set = set()
-        # FillPlaces of the fill and joining FETCH streams that move with
-        # its band, by request id.
-        self.filling: dict = {}
+        # Its fill and joining FETCH streams that move with its band.
+        self.filling = FillStreams(session)
         # The subscription's Location Filter and group order, for fills.
         self.location_filter = None
         self.group_order = None
@@ -932,11 +931,13 @@ class PublishedTrack(Track):
         sub.priorities[request_id] = priority
         self._hold_priority(sub)
         if sub.filling:
-            self._reband_fills(sub)
+            sub.filling.reband(sub.priority)
 
     def _hold_priority(self, sub, release: bool = False) -> None:
         """Tell the peer's session the subscriber priority it sends
         under, or that it sends nothing (`release`)."""
+        if release:
+            sub.filling.part()
         hold = getattr(sub.session, 'hold_subscriber_priority', None)
         if hold is not None:
             hold(sub, None if release else sub.priority,
@@ -957,23 +958,7 @@ class PublishedTrack(Track):
             if sender.stream_id is not None:
                 session.set_stream_priority(sender.stream_id, sender.band)
         if sub.filling:
-            self._reband_fills(sub)
-
-    def _reband_fills(self, sub) -> None:
-        """Move the peer's fill and joining FETCH streams still being sent
-        with its band (§5.1.1). A joining FETCH whose subscriber priority
-        the subscription no longer has leaves its stream chain for its own
-        band."""
-        session = sub.session
-        for rid, place in list(sub.filling.items()):
-            if (place.stream_id is not None
-                    and session._fetch_stream_sending(rid) is None):
-                del sub.filling[rid]
-                continue
-            if place.prio is not None and place.prio != sub.priority:
-                place.leave(session)
-            if place.stream_id is not None:
-                session.set_stream_priority(place.stream_id, place.band())
+            sub.filling.reband(sub.priority)
 
     def _chain(self, session, track_alias: int) -> Optional[int]:
         """Transport stream chain of this track's streams to `session`
@@ -983,25 +968,22 @@ class PublishedTrack(Track):
             return track_alias + 1
         return None
 
-    def _fill_place(self, session, sub, prio: Optional[int], order: int,
-                    start, end, largest) -> Optional[FillPlace]:
-        """The FillPlace of a fill (`prio` None) or joining FETCH at
-        subscriber priority `prio` of `start`..`end` in `order` for `sub`;
-        None for a joining FETCH at another priority than `sub`'s or
-        without a stream chain."""
-        chain = self._chain(session, sub.track_alias) or 0
-        if prio is not None and (prio != sub.priority or not chain):
-            return None
-        place = FillPlace(chain, order, sub.group_order, start, end, largest,
-                          prio)
-        place.band = partial(self._fill_band, session, sub, place)
-        return place
+    def _default_order(self) -> int:
+        """Its default group order, from its Track Properties (§10.5)."""
+        return default_group_order(self.track_properties)
 
-    def _fill_band(self, session, sub, place: FillPlace) -> int:
-        if place.own:
-            return self._stream_band(session, subscriber_priority=place.prio,
-                                     fetch=True)
-        return self._stream_band(session, sub=sub)
+    def _fill_place(self, session, sub, order: int, start, end, largest,
+                    prio: Optional[int] = None,
+                    holder=None) -> Optional[FillPlace]:
+        """`sub`'s FillPlace for a fill, or for a joining FETCH at
+        subscriber priority `prio` held as `holder` (FillStreams.place)."""
+        return sub.filling.place(
+            self._chain(session, sub.track_alias) or 0, sub.priority, order,
+            sub.group_order, start, end, largest,
+            partial(self._stream_band, session, sub=sub),
+            lambda p: self._stream_band(session, subscriber_priority=p,
+                                        fetch=True),
+            prio=prio, holder=holder, default_order=self._default_order())
 
     def _add_delivery(self, sub) -> None:
         """Give a peer its delivery of the object sequence under its
@@ -1711,18 +1693,21 @@ class PublishedTrack(Track):
                 return
             fill = msg.parameters[D20ParamType.FILL_PARAMETERS]
             rng = fill_range(fill, sub.location_filter, largest)
+            order = int(fill.get(ParamType.GROUP_ORDER) or sub.group_order
+                        or self._default_order())
             place = None if rng is None else self._fill_place(
-                session, sub, None,
-                int(fill.get(ParamType.GROUP_ORDER) or sub.group_order
-                    or GroupOrder.ASCENDING), *rng, largest)
-            if place is not None:
-                keep_fill(sub.filling, msg.request_id, place)
-            await session.serve_fill(
-                msg, self._history, largest,
-                subscription_filter=sub.location_filter,
-                group_order=sub.group_order,
-                stream_priority=self._stream_band(session, sub=sub),
-                place=place)
+                session, sub, order, *rng, largest)
+            sub.filling.keep(msg.request_id, place)
+            try:
+                await session.serve_fill(
+                    msg, self._history, largest,
+                    subscription_filter=sub.location_filter,
+                    group_order=sub.group_order or self._default_order(),
+                    stream_priority=self._stream_band(session, sub=sub),
+                    place=place)
+            finally:
+                if place is not None:
+                    place.served()
         except asyncio.CancelledError:
             pass  # serve_fetch reset the stream
         except Exception:
@@ -1860,8 +1845,8 @@ class PublishedTrack(Track):
         sub = place = None
         if _is_joining(msg.fetch_type):
             sub = self._sub_of(session, msg.joining_request_id)
-            place = self._fill_place(session, sub, prio, int(order), start,
-                                     last, self._largest)
+            place = self._fill_place(session, sub, int(order), start, last,
+                                     self._largest, prio, holder)
         hold = None
         if place is None:
             band = partial(self._stream_band, session,
@@ -1874,13 +1859,15 @@ class PublishedTrack(Track):
         else:
             # §5.1.2 rules 3 and 4, as a fill's: d18 leaves this order open.
             band = place.band
-            keep_fill(sub.filling, rid, place)
+            sub.filling.keep(rid, place)
         try:
             await session.serve_fetch(rid, objects, group_order=int(order),
                                       stream_priority=band(), place=place)
         finally:
             if hold is not None:
                 hold(holder, None)
+            if place is not None:
+                place.served()
             session._request_cancel_handlers.pop(rid, None)
             session._unbind_request(rid)
         logger.info(f"Track: FETCH {rid} served {len(objects)} object(s) "

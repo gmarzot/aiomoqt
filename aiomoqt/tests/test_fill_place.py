@@ -2,13 +2,14 @@
 subscription's live streams (aiomoqt.delivery.FillPlace), by d22 §5.1.2
 rules 3 and 4, and what the transport is told. No I/O."""
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
-from aiomoqt import delivery
 from aiomoqt.context import profile_for
-from aiomoqt.delivery import FILL_BEHIND, FillPlace, live_rank
+from aiomoqt.delivery import (DEFAULT_GROUP_ORDER_PROPERTY, FILL_BEHIND,
+                              FillPlace, FillStreams, live_rank)
 from aiomoqt.messages.data import FETCH_FLAGS_END_UNKNOWN, FetchObject
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tools import moq_interop_relay as relay
@@ -36,10 +37,11 @@ def _first(order, sub_order, fill_group, live_group):
     ((0, 0), (0, 4), (0, 4)), ((0, 0), (2, 4), (2, 4)),
     ((3, 0), (5, 9), (7, 2))])
 def test_ranks_follow_rules_3_and_4(order, sub_order, start, end, largest):
-    """Live sends the open group on. The open group's fill objects keep
-    their place once live opens the next one: there rules 3 and 4 form a
-    cycle under an ascending subscription, and the chain sends live groups
-    in ascending order."""
+    """Live sends the open group on. Not checked: the open group's fill
+    objects against live's of the next groups. They keep their place ahead
+    of them, where under an ascending subscription rules 3 and 4 form a
+    cycle, and under a descending one rule 3 puts them after: the chain
+    sends live groups in ascending order whatever the subscription's."""
     place = FillPlace(9, order, sub_order, start, end, largest)
     for g in range(start[0], end[0] + 1):
         for live in range(largest[0], largest[0] + 3):
@@ -116,8 +118,9 @@ class _Session(_MOQTSessionMixin):
 
 async def _serve(s, place, *groups, **kw):
     order = _DESC if list(groups) != sorted(groups) else _ASC
-    if place.band is None:
-        place.band = lambda: 50
+    place.session = s
+    if place.sub_band is None:
+        place.sub_band = lambda: 50
     return await s.serve_fetch(1, s.objects(*groups, **kw), place=place,
                                group_order=order)
 
@@ -125,7 +128,7 @@ async def _serve(s, place, *groups, **kw):
 async def test_the_band_is_read_once_the_stream_is_open():
     s = _Session()
     place = FillPlace(9, _ASC, None, (5, 0), (5, 9), (5, 9))
-    place.band = lambda: 60 if place.stream_id == 3 else 50
+    place.sub_band = lambda: 60 if place.stream_id == 3 else 50
     await _serve(s, place, 5)
     assert s.prio == 60
 
@@ -201,11 +204,12 @@ async def test_one_out_of_the_chain_stays_out():
     s = _Session()
     s.queued = 500
     place = FillPlace(9, _DESC, None, (3, 0), (5, 9), (5, 9))
+    place.own_band = lambda _p: 70
     task = asyncio.ensure_future(_serve(s, place, 5, 4))
     for _ in range(20):
         await asyncio.sleep(0)
-    place.leave(s)
-    place.leave(s)
+    place.leave()
+    place.leave()
     s.queued = 0
     s.drained.set()
     await asyncio.wait_for(task, 1)
@@ -221,22 +225,34 @@ async def test_nothing_queued_or_no_session_is_no_wait():
     assert not s.armed
 
 
-def _relay_side(s):
+def _relay_track(order=None):
+    track = object.__new__(relay._RelayedTrack)
+    track._bands, track._streams = {}, {}
+    track.properties = ({} if order is None
+                        else {DEFAULT_GROUP_ORDER_PROPERTY: order})
+    return track
+
+
+def _relay_side(s, default=None):
     d = SimpleNamespace(session=s, alias=7, priority=128, group_order=None,
-                        filling={})
+                        filling=FillStreams(s))
+    track = _relay_track(default)
 
     def ask(prio=None, order=_ASC):
-        return relay._fill_place(d, prio, order, (5, 0), (5, 9), (5, 9), 128)
+        return relay._fill_place(track, d, order, (5, 0), (5, 9), (5, 9),
+                                 128, prio)
     return d, ask
 
 
-def _publisher_side(s):
+def _publisher_side(s, default=None):
     track = PublishedTrack(s, "ns", "t")
+    if default is not None:
+        track.track_properties = {DEFAULT_GROUP_ORDER_PROPERTY: default}
     d = track._subs[0]
     d.track_alias = 7
 
     def ask(prio=None, order=_ASC):
-        return track._fill_place(s, d, prio, order, (5, 0), (5, 9), (5, 9))
+        return track._fill_place(s, d, order, (5, 0), (5, 9), (5, 9), prio)
     return d, ask
 
 
@@ -290,18 +306,18 @@ class _Hashable(SimpleNamespace):
 
 def _relay_sub(s):
     d = _Hashable(session=s, alias=7, priority=128, group_order=None,
-                  filling={})
-    track = object.__new__(relay._RelayedTrack)
-    track._bands, track._streams = {}, {}
+                  filling=FillStreams(s))
+    track = _relay_track()
 
-    def keep(prio):
-        place = relay._fill_place(d, prio, _ASC, (5, 0), (5, 9), (5, 9), 128)
-        delivery.keep_fill(d.filling, 4, place)
+    def keep(prio, holder=None):
+        place = relay._fill_place(track, d, _ASC, (5, 0), (5, 9), (5, 9),
+                                  128, prio, holder)
+        d.filling.keep(4, place)
         return place
-
-    def update(priority):
-        track.set_priority(d, priority)
-    return d, keep, update
+    return SimpleNamespace(
+        d=d, keep=keep, update=partial(track.set_priority, d),
+        hold=partial(track._hold_priority, d),
+        end=partial(track._hold_priority, d, release=True))
 
 
 def _publisher_sub(s):
@@ -310,14 +326,15 @@ def _publisher_sub(s):
     sub.track_alias = 7
     sub.priorities[1] = 128
 
-    def keep(prio):
-        place = track._fill_place(s, sub, prio, _ASC, (5, 0), (5, 9), (5, 9))
-        delivery.keep_fill(sub.filling, 4, place)
+    def keep(prio, holder=None):
+        place = track._fill_place(s, sub, _ASC, (5, 0), (5, 9), (5, 9), prio,
+                                  holder)
+        sub.filling.keep(4, place)
         return place
-
-    def update(priority):
-        track._set_priority(sub, 1, priority)
-    return sub, keep, update
+    return SimpleNamespace(
+        d=sub, keep=keep, update=partial(track._set_priority, sub, 1),
+        hold=partial(track._hold_priority, sub),
+        end=partial(track._hold_priority, sub, release=True))
 
 
 _SUBS = pytest.mark.parametrize("side", [_relay_sub, _publisher_sub])
@@ -326,7 +343,8 @@ _SUBS = pytest.mark.parametrize("side", [_relay_sub, _publisher_sub])
 @_SUBS
 def test_a_fill_moves_with_its_subscription_while_sent(side):
     s = _Bands()
-    d, keep, update = side(s)
+    t = side(s)
+    d, keep, update = t.d, t.keep, t.update
     place = keep(None)
     update(10)
     assert s.bands == [] and d.filling       # its stream is not open yet
@@ -343,7 +361,8 @@ def test_a_fill_moves_with_its_subscription_while_sent(side):
 def test_a_joining_fetch_leaves_live_when_their_priorities_part(side):
     """For good, and it keeps moving with the bands."""
     s = _Bands()
-    d, keep, update = side(s)
+    t = side(s)
+    d, keep, update = t.d, t.keep, t.update
     place = keep(128)
     place.stream_id = 11
     update(10)
@@ -357,17 +376,143 @@ def test_a_joining_fetch_leaves_live_when_their_priorities_part(side):
 @_SUBS
 def test_one_that_parts_before_its_stream_opens_never_joins(side):
     s = _Bands()
-    _d, keep, update = side(s)
-    place = keep(128)
-    update(10)
+    t = side(s)
+    place = t.keep(128)
+    t.update(10)
     assert (place.chain, place.own, place.band()) == (0, True, 228)
 
 
-def test_only_the_newest_are_kept():
-    fills = {}
-    for rid in range(delivery.FILLS_KEPT + 5):
-        delivery.keep_fill(fills, rid, None)
-    assert list(fills) == list(range(5, delivery.FILLS_KEPT + 5))
+class _Real(_Session):
+    """The session's own band tables; FETCH 4 is on stream 11 while
+    `sending`."""
+
+    def __init__(self):
+        super().__init__()
+        self.sending = True
+        self.moved = []
+
+    def set_stream_priority(self, sid, band):
+        self.moved.append((sid, band))
+        return True
+
+    def _fetch_stream_sending(self, request_id):
+        return 11 if self.sending and request_id == 4 else None
+
+
+_FETCH = ("fetch", 4)
+
+
+@_SUBS
+def test_a_joining_fetch_that_leaves_holds_a_fetch_band_of_its_own(side):
+    """Subscriptions at 128 and 200, a joining FETCH at 128 of the first;
+    the first moves to 10. The FETCH's band is a FETCH's, after both
+    subscriptions' slices, until it is served."""
+    s = _Real()
+    t = side(s)
+    t.hold()
+    s.hold_subscriber_priority("other", 200)
+    place = t.keep(128, _FETCH)
+    place.stream_id = 11
+    t.update(10)
+    assert place.own and place.held and place.chain == 0
+    assert s._prio_holders[_FETCH][0] == (True, 128)
+    assert len(s._prio_ranks) == 3
+    band = place.band()
+    assert band > max(s.band_table(200)) and band > max(s.band_table(10))
+    assert s.moved[-1] == (11, band)
+    place.served()
+    assert _FETCH not in s._prio_holders and len(s._prio_ranks) == 2
+
+
+@_SUBS
+def test_a_joining_fetch_outliving_its_subscription_keeps_moving(side):
+    s = _Real()
+    t = side(s)
+    t.hold()
+    place = t.keep(128, _FETCH)
+    place.stream_id = 11
+    t.end()
+    assert place.own and place.held and place.chain == 0 and not t.d.filling
+    assert s.log == [("chain", 0, 0)]
+    n = len(s.moved)
+    s.hold_subscriber_priority("other", 5)
+    assert s.moved[n:] and s.moved[-1] == (11, place.band())
+    assert place.band() > max(s.band_table(5))
+
+
+@_SUBS
+def test_a_fill_ends_with_its_subscription(side):
+    s = _Real()
+    t = side(s)
+    t.hold()
+    place = t.keep(None)
+    place.stream_id = 11
+    t.end()
+    assert not place.own and not place.held and not t.d.filling
+
+
+class _Sent(_Session):
+    """FETCH `rid` is on stream `rid` while in `sending`."""
+
+    def __init__(self):
+        super().__init__()
+        self.sending = set()
+
+    def _fetch_stream_sending(self, request_id):
+        return request_id if request_id in self.sending else None
+
+
+def _opened(fills, rid):
+    place = FillPlace(9, _ASC, None, (5, 0), (5, 9), (5, 9))
+    place.stream_id = rid
+    fills.keep(rid, place)
+    return place
+
+
+def test_places_go_once_sent_and_never_before():
+    s = _Sent()
+    fills = FillStreams(s)
+    s.sending = set(range(100))
+    for rid in range(100):
+        _opened(fills, rid)
+    assert len(fills) == 100
+    s.sending = set(range(50, 100))
+    _opened(fills, 100)
+    assert len(fills) == 51 and 0 not in fills and 99 in fills
+    waiting = FillPlace(9, _ASC, None, (5, 0), (5, 9), (5, 9))
+    fills.keep(200, waiting)
+    s.sending = set()
+    _opened(fills, 101)
+    assert 200 in fills and 100 not in fills
+    waiting.done = True
+    _opened(fills, 102)
+    assert 200 not in fills
+    fills.keep(103, None)
+    assert 103 not in fills
+
+
+@pytest.mark.parametrize("default", [None, 0, _ASC, _DESC])
+def test_an_omitted_group_order_is_the_track_s_default(default):
+    place = FillPlace(9, _ASC, default, (3, 0), (5, 9), (5, 9),
+                      default_order=_DESC)
+    assert place.first == (3 if default == _ASC else None)
+    place = FillPlace(9, default, _ASC, (3, 0), (5, 9), (5, 9),
+                      default_order=_DESC)
+    assert place.first == (3 if default == _ASC else None)
+    assert FillPlace(9, _ASC, default, (3, 0), (5, 9), (5, 9)).first == \
+        (None if default == _DESC else 3)
+
+
+@_SIDES
+@pytest.mark.parametrize("default", [None, _ASC, _DESC])
+def test_a_track_s_default_order_ranks_its_fills(side, default):
+    _d, ask = side(_Session(), default)
+    place = ask(None, 0)
+    if default == _DESC:
+        assert (place.first, place.rank(4), place.rank(5)) == \
+            (None, FILL_BEHIND, 10)
+    else:
+        assert place.first == 5
 
 
 def test_ranks_fit_the_transport_s_64_bits():

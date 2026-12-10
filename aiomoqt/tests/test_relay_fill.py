@@ -9,11 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.delivery import FillStreams
 from aiomoqt.messages import RequestOk, SubgroupHeader
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import ParamType
+from aiomoqt.types import GroupOrder, ParamType
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -266,9 +267,9 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
     monkeypatch.setattr(relay, "_fetch_sources", lambda *_: [object()])
     monkeypatch.setattr(relay, "_fetch_upstream", no_upstream)
     monkeypatch.setattr(relay, "_fail_fill", fail_fill)
-    d = SimpleNamespace(session=SimpleNamespace(serve_fetch=serve_fetch),
-                        group_order=None, priority=128, filling={},
-                        alias=1)
+    session = SimpleNamespace(serve_fetch=serve_fetch)
+    d = SimpleNamespace(session=session, group_order=None, priority=128,
+                        filling=FillStreams(session), alias=1)
     fill = ({} if timeout_ms is None
             else {D20ParamType.FILL_TIMEOUT: timeout_ms})
     for rid, name in enumerate(_SIZES):
@@ -276,7 +277,8 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
             key=((b"relay", b"fill"), name.encode()),
             crosses_gap=lambda *_: False, cache_covers=lambda _: True,
             holds_through=lambda _: True, cached_range=lambda *_: [],
-            largest=(2, 4), settle=settle)
+            largest=(2, 4), settle=settle,
+            default_order=lambda: GroupOrder.ASCENDING)
         await relay._serve_fill(track, d, rid, fill, ((2, 0), (2, 4)))
     if timeout_ms is None:
         assert failed == [0, 1] and not served, (failed, served)

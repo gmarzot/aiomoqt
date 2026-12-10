@@ -182,7 +182,8 @@ from aiomoqt.types import (
     parse_draft_spec, to_stream_priority,
 )
 from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, MAX_OBJECT_ID,
-                              FillPlace, SendLane, SubgroupTimer, keep_fill,
+                              DEFAULT_GROUP_ORDER_PROPERTY, FillStreams,
+                              SendLane, SubgroupTimer, default_group_order,
                               live_rank, properties_charge,
                               retained_object_bytes, END_DUE)
 from aiomoqt.utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,
@@ -361,8 +362,6 @@ CATALOG_TRACK = b"catalog"
 # publisher is live, and their send lanes never shed it.
 CATALOG_TRACKS = frozenset((CATALOG_TRACK, b"catalog.json"))
 WATCHDOG_NS = b"aiomoqt-watchdog"
-# DEFAULT_PUBLISHER_GROUP_ORDER (§10.5), decoded into group_order.
-DEFAULT_GROUP_ORDER_PROPERTY = 0x22
 # --catalog-probe: subscribe to an announced namespace's catalog after each
 # delay until one succeeds; interop test namespaces ("moq-test...") are skipped.
 CATALOG_PROBE_DELAYS_S = (0.5, 2.0)
@@ -698,24 +697,19 @@ def _stream_band(session, priority, subscriber_priority=None,
     return table(sub, sched)[priority]
 
 
-def _fill_place(d, prio, order, start, end, largest, pub):
-    """The FillPlace of a fill (`prio` None) or joining FETCH at subscriber
-    priority `prio` of `start`..`end` in `order` for `d`, its objects of
-    publisher priority `pub`; None for a joining FETCH at another priority
-    than `d`'s or without a stream chain. `largest`: the track's Largest."""
+def _fill_place(track, d, order, start, end, largest, pub, prio=None,
+                holder=None):
+    """d's FillPlace for a fill, or for a joining FETCH at subscriber
+    priority `prio` held as `holder`; its objects of publisher priority
+    `pub` (FillStreams.place)."""
+    session = d.session
     chain = (d.alias + 1 if d.alias is not None and getattr(
-        d.session, 'stream_scheduling', None) == "chain" else 0)
-    if prio is not None and (prio != d.priority or not chain):
-        return None
-    place = FillPlace(chain, order, d.group_order, start, end, largest, prio)
-    place.band = partial(_fill_band, d, pub, place)
-    return place
-
-
-def _fill_band(d, pub, place) -> int:
-    if place.own:
-        return _stream_band(d.session, pub, place.prio, fetch=True)
-    return _stream_band(d.session, pub, d.priority)
+        session, 'stream_scheduling', None) == "chain" else 0)
+    return d.filling.place(
+        chain, d.priority, order, d.group_order, start, end, largest,
+        lambda: _stream_band(session, pub, d.priority),
+        partial(_stream_band, session, pub, fetch=True), prio=prio,
+        holder=holder, default_order=track.default_order())
 
 
 def _reband_fetch(session, request_id, band) -> None:
@@ -724,22 +718,6 @@ def _reband_fetch(session, request_id, band) -> None:
            or {}).get(request_id)
     if sid is not None:
         session.set_stream_priority(sid, band())
-
-
-def _reband_fills(d) -> None:
-    """Move d's fill and joining FETCH streams still being sent with d's band
-    (§5.1.1). A joining FETCH whose subscriber priority d no longer has
-    leaves d's stream chain for its own band."""
-    session = d.session
-    for rid, place in list(d.filling.items()):
-        if (place.stream_id is not None
-                and session._fetch_stream_sending(rid) is None):
-            del d.filling[rid]
-            continue
-        if place.prio is not None and place.prio != d.priority:
-            place.leave(session)
-        if place.stream_id is not None:
-            session.set_stream_priority(place.stream_id, place.band())
 
 
 def _no_tx(_stream_id) -> int:
@@ -921,9 +899,8 @@ class _Downstream:
         self.group_order = None
         # Fill fetch stream tasks; cancelling one resets its stream.
         self.fills: set = set()
-        # FillPlaces of the fill and joining FETCH streams that move with
-        # its band, by request id.
-        self.filling: dict = {}
+        # Its fill and joining FETCH streams that move with its band.
+        self.filling = FillStreams(session)
         # Range Filter parameters in effect (§3.3.2), and their compiled
         # form for this track; None passes every object.
         self.range_params: dict = {}
@@ -3001,6 +2978,10 @@ class _RelayedTrack:
         ms = _min_nonzero(pub if isinstance(pub, int) else 0, d.timeout)
         return ms / 1000 if ms else None
 
+    def default_order(self) -> int:
+        """The publisher's default group order (§10.5)."""
+        return default_group_order(self.properties)
+
     def _max_age_s(self):
         """MAX_CACHE_DURATION (§12.3; d22 §10.3) in seconds, or None."""
         ms = self.properties.get(ParamType.MAX_CACHE_DURATION)
@@ -3552,6 +3533,7 @@ class _RelayedTrack:
             return
         hold(d, None if release else d.priority, partial(self._reband, d))
         if release:
+            d.filling.part()
             self._bands.pop(id(d.session), None)
         else:
             self._reband(d)
@@ -3564,7 +3546,7 @@ class _RelayedTrack:
                  or STREAM_SCHEDULING)
         table = session.band_table(d.priority, sched)
         if d.filling:
-            _reband_fills(d)
+            d.filling.reband(d.priority)
         sk = id(session)
         if self._bands.get(sk) == table:
             return
@@ -6399,7 +6381,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
     ns, name = track.key
     timeout_ms = fill.get(D20ParamType.FILL_TIMEOUT)
     order = int(fill.get(ParamType.GROUP_ORDER) or d.group_order
-                or GroupOrder.ASCENDING)
+                or track.default_order())
     objs, source, serving = None, "cache", False
     largest = track.largest
     gapped = track.crosses_gap(start, end)
@@ -6479,11 +6461,14 @@ async def _serve_fill(track, d, request_id, fill, rng,
         served = itertools.chain(() if gap is None else (gap,), served,
                                  () if tail is None else (tail,))
         serving = True
-        place = _fill_place(d, None, order, start, end, largest,
+        place = _fill_place(track, d, order, start, end, largest,
                             objs[0][5] if objs else None)
-        keep_fill(d.filling, request_id, place)
-        await session.serve_fetch(request_id, served, group_order=order,
-                                  place=place)
+        d.filling.keep(request_id, place)
+        try:
+            await session.serve_fetch(request_id, served, group_order=order,
+                                      place=place)
+        finally:
+            place.served()
         logger.info(f"relay: fill {track.key} request {request_id} served "
                     f"{len(objs)} object(s) {start}..{end} from {source}"
                     f"{_cut_note(unknown)}")
@@ -7930,8 +7915,8 @@ async def _serve_fetch_request(session, msg):
     holder = ('fetch', msg.request_id)
     pub = objs[0][5] if objs else None
     place = None if joined is None else _fill_place(
-        joined[1], prio, int(order), (msg.start_group, 0),
-        (msg.end_group, 0), joined[0].largest, pub)
+        joined[0], joined[1], int(order), (msg.start_group, 0),
+        (msg.end_group, 0), joined[0].largest, pub, prio, holder)
     hold = None
     if place is None:
         band = partial(_stream_band, session, pub, prio, fetch=True)
@@ -7943,7 +7928,7 @@ async def _serve_fetch_request(session, msg):
     else:
         # §5.1.2 rules 3 and 4, as a fill's: d18 leaves this order open.
         band = place.band
-        keep_fill(joined[1].filling, msg.request_id, place)
+        joined[1].filling.keep(msg.request_id, place)
     served = _counted_fetch(objs, track, source, up_keys)
     if unknown:
         served = _marked(served, unknown, order, session._profile,
@@ -7955,6 +7940,8 @@ async def _serve_fetch_request(session, msg):
     finally:
         if hold is not None:
             hold(holder, None, fetch=True)
+        if place is not None:
+            place.served()
     n_up = sum((o[0], o[2]) in up_keys for o in objs) if up_keys else 0
     size = sum(len(o[3] or b"") for o in objs)
     logger.info(f"relay: FETCH ns={ns} track={track_name} served "

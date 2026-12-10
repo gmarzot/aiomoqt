@@ -511,16 +511,16 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
     return fn
 
 
-# Fill and joining FETCH streams a subscription keeps moving with its band.
-FILLS_KEPT = 64
+# DEFAULT_PUBLISHER_GROUP_ORDER Track Property (§10.5).
+DEFAULT_GROUP_ORDER_PROPERTY = 0x22
 
 
-def keep_fill(fills: dict, request_id: int, place) -> None:
-    """Record a fill's or joining FETCH's FillPlace under `request_id` in a
-    subscription's `fills`, the newest FILLS_KEPT."""
-    fills[request_id] = place
-    while len(fills) > FILLS_KEPT:
-        del fills[next(iter(fills))]
+def default_group_order(properties: Optional[Dict[int, Any]]) -> int:
+    """A track's default publisher group order from its Track Properties;
+    omitted is Ascending."""
+    desc = int(GroupOrder.DESCENDING)
+    return (desc if (properties or {}).get(DEFAULT_GROUP_ORDER_PROPERTY)
+            == desc else int(GroupOrder.ASCENDING))
 
 
 # Ranks in a track's stream chain: live streams of group g at 2g + 1, so a
@@ -538,29 +538,39 @@ class FillPlace:
     """Where the data stream of a fill or joining FETCH goes among its
     subscription's live streams, by d22 §5.1.2 rules 3 and 4: its rank in
     their stream `chain` (0: none) and its band, `band()`. Its groups are
-    no later than live's.
+    no later than live's. Group orders 0 or None are `default_order`.
 
     Ascending under an ascending subscription, it goes before live of its
     first group on. Otherwise only its part of the subscription's open
     group, `largest`'s, goes before live; the rest goes behind live.
     `prio`: a joining FETCH's own subscriber priority, None for a fill;
-    `own`: it left for that priority's band."""
+    `own`: it left for that priority's band, held as `holder`."""
 
-    __slots__ = ("chain", "first", "open", "prio", "own", "band",
-                 "stream_id")
+    __slots__ = ("chain", "first", "open", "prio", "own", "stream_id",
+                 "done", "session", "holder", "held", "sub_band",
+                 "own_band")
 
-    def __init__(self, chain: int, order: int, sub_order: Optional[int],
-                 start, end, largest=None, prio: Optional[int] = None):
+    def __init__(self, chain: int, order: Optional[int],
+                 sub_order: Optional[int], start, end, largest=None,
+                 prio: Optional[int] = None, *,
+                 default_order: int = GroupOrder.ASCENDING):
         asc = int(GroupOrder.ASCENDING)
         self.chain = chain
-        self.first = (start[0] if int(order) == asc
-                      and int(sub_order or asc) == asc else None)
+        self.first = (start[0] if int(order or default_order) == asc
+                      and int(sub_order or default_order) == asc else None)
         self.open = (end[0] if largest is not None and end[0] == largest[0]
                      else None)
         self.prio = prio
         self.own = False
-        self.band: Optional[Callable[[], int]] = None
         self.stream_id: Optional[int] = None
+        # Served: its stream, if one opened, is written.
+        self.done = False
+        self.session = None
+        self.holder = None
+        self.held = False
+        # Its subscription's band now; a FETCH band at a priority.
+        self.sub_band: Optional[Callable[[], int]] = None
+        self.own_band: Optional[Callable[[int], int]] = None
 
     def rank(self, group: int) -> int:
         """Its rank while it sends `group`."""
@@ -569,14 +579,116 @@ class FillPlace:
         return min(2 * group, _RANK_MAX) if group == self.open \
             else FILL_BEHIND
 
-    def leave(self, session) -> None:
-        """Out of the chain for good, to its own band: its subscriber
-        priority no longer is the subscription's (rule 1)."""
+    def band(self) -> int:
+        """Its stream's band now."""
+        if self.own:
+            return self.own_band(self.prio)
+        return self.sub_band()
+
+    def leave(self) -> None:
+        """Out of the chain for good, to its own band, which it holds from
+        now on: its subscriber priority no longer is its subscription's
+        (rule 1), or its subscription is gone."""
         self.own = True
+        session = self.session
         if self.chain:
             self.chain = 0
             if self.stream_id is not None:
                 session.set_stream_chain(self.stream_id, 0, 0)
+        hold = getattr(session, 'hold_subscriber_priority', None)
+        if self.holder is not None and not self.held and hold is not None:
+            self.held = True
+            hold(self.holder, self.prio, self._moved, fetch=True)
+        self._moved()
+
+    def _moved(self) -> None:
+        if self.stream_id is not None:
+            self.session.set_stream_priority(self.stream_id, self.band())
+
+    def served(self) -> None:
+        """Its serving ended: drop the hold it took on leaving."""
+        self.done = True
+        if self.held:
+            self.held = False
+            self.session.hold_subscriber_priority(self.holder, None,
+                                                  fetch=True)
+
+
+class FillStreams:
+    """A subscription's fill and joining FETCH streams on `session` that
+    move with its band (§5.1.1), by request id, while it serves them or
+    the transport holds some of them."""
+
+    __slots__ = ("session", "_places")
+
+    def __init__(self, session):
+        self.session = session
+        self._places: Dict[int, FillPlace] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._places)
+
+    def __len__(self) -> int:
+        return len(self._places)
+
+    def __contains__(self, request_id: int) -> bool:
+        return request_id in self._places
+
+    def place(self, chain: int, priority: int, order: Optional[int],
+              sub_order: Optional[int], start, end, largest,
+              sub_band: Callable[[], int], own_band: Callable[[int], int],
+              *, prio: Optional[int] = None, holder=None,
+              default_order: int = GroupOrder.ASCENDING
+              ) -> Optional[FillPlace]:
+        """The FillPlace of a fill (`prio` None) or joining FETCH at
+        subscriber priority `prio`, held as `holder` if it leaves, among
+        the live streams of `chain` of a subscription at `priority`. None
+        for a joining FETCH at another priority or without a chain."""
+        if prio is not None and (prio != priority or not chain):
+            return None
+        place = FillPlace(chain, order, sub_order, start, end, largest, prio,
+                          default_order=default_order)
+        place.session, place.holder = self.session, holder
+        place.sub_band, place.own_band = sub_band, own_band
+        return place
+
+    def keep(self, request_id: int, place: Optional[FillPlace]) -> None:
+        """Move `place` with the bands until it is sent."""
+        if place is None:
+            return
+        self._prune()
+        self._places[request_id] = place
+
+    def reband(self, priority: int) -> None:
+        """Move the streams to the subscription's bands at `priority`; a
+        joining FETCH at another priority leaves for its own (rule 1)."""
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
+            elif place.prio is not None and place.prio != priority \
+                    and not place.own:
+                place.leave()
+            else:
+                place._moved()
+
+    def part(self) -> None:
+        """The subscription is gone: its joining FETCHes leave for their
+        own bands. Its fills end with it (§3.4.1)."""
+        places, self._places = self._places, {}
+        for rid, place in places.items():
+            if (place.prio is not None and not place.own
+                    and self._sending(rid, place)):
+                place.leave()
+
+    def _sending(self, request_id: int, place: FillPlace) -> bool:
+        if place.stream_id is None:
+            return not place.done
+        return self.session._fetch_stream_sending(request_id) is not None
+
+    def _prune(self) -> None:
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
 
 
 class SubgroupTimer:
