@@ -57,13 +57,13 @@ def describe(body: Any) -> str:
         kind = "namespace" if body.is_namespace else "track"
         return (f"source={node_id_format(body.source)} {kind} "
                 f"{track_text(body.namespace, body.name)} "
-                f"encoding={body.encoding} "
+                f"encoding={body.encoding} scope={body.scope_id} "
                 f"hash={hash_text(body.fullname_hash)}")
     if isinstance(body, SubscribeInfo):
         return (f"source={node_id_format(body.source)} "
                 f"{track_text(body.namespace, body.name)} epoch={body.epoch} "
                 f"seq={body.seq} forward={body.forward} "
-                f"priority={body.priority} "
+                f"priority={body.priority} scope={body.scope_id} "
                 f"hash={hash_text(body.fullname_hash)}")
     if isinstance(body, NodeSet):
         nodes = ",".join(node_id_format(n) for n in body.nodes)
@@ -101,6 +101,7 @@ def announce_json(a: AnnounceInfo) -> Dict[str, Any]:
         "name": text(a.name),
         "namespace": a.is_namespace,
         "encoding": a.encoding,
+        "scope": a.scope_id,
         "hash": hash_text(a.fullname_hash),
     }
 
@@ -117,6 +118,7 @@ def subscribe_json(s: SubscribeInfo) -> Dict[str, Any]:
         "delivery_timeout_ms": s.delivery_timeout_ms,
         "expires_ms": s.expires_ms,
         "new_group_request_id": s.new_group_request_id,
+        "scope": s.scope_id,
         "hash": hash_text(s.fullname_hash),
         "namespace_hash": hash_text(s.namespace_hash),
         "name_hash": hash_text(s.name_hash),
@@ -143,7 +145,8 @@ def event_fields(ev) -> Dict[str, Any]:
     elif isinstance(body, NodeSet):
         fields.update(sns_json(body))
     elif isinstance(body, DataHeader):
-        fields.update(hash=hash_text(body.fullname_hash), sns=body.sns_id)
+        fields.update(scope=body.scope_id, hash=hash_text(body.fullname_hash),
+                      sns=body.sns_id)
     if ev.hash_ok is not None:
         fields["hash_ok"] = ev.hash_ok
     if ev.note:
@@ -164,6 +167,7 @@ def session_json(node, s) -> Dict[str, Any]:
         "session": s.id,
         "origin": "dialed" if s.dialer else "accepted",
         "peer": s.peer,
+        "alpn": s.alpn,
         "remote_node": node_id_format(remote.node_id) if remote else None,
         "remote_node_int": remote.node_id if remote else None,
         "contact": remote.contact if remote else None,
@@ -189,6 +193,7 @@ def session_json(node, s) -> Dict[str, Any]:
         "stale_subscribes": s.stale,
         "self_echoes": s.self_echoes,
         "bad_data": s.bad_data,
+        "scope_skipped": s.scope_skipped,
     }
 
 
@@ -211,6 +216,7 @@ def rx_json(node, rx) -> Dict[str, Any]:
         lat.update(mean=round(st.lat_sum / st.lat_count, 3),
                    min=round(st.lat_min, 3), max=round(st.lat_max, 3))
     return {
+        "scope": rx.scope_id,
         "hash": hash_text(rx.fullname_hash),
         "ns": [text(t) for t in rx.namespace],
         "name": text(rx.name),
@@ -235,6 +241,7 @@ def rx_json(node, rx) -> Dict[str, Any]:
 def published_json(track) -> Dict[str, Any]:
     o = track.origin
     return {
+        "scope": o.scope_id,
         "hash": hash_text(o.fullname_hash),
         "ns": [text(t) for t in o.namespace],
         "name": text(o.name),
@@ -290,9 +297,10 @@ def build_report(node) -> Dict[str, Any]:
         fields["session"] = s.id
         sns_in.append(_stamped(node, rec, fields))
     data_in = []
-    for s, full_hash, flow in node.data_flows():
+    for s, (scope, full_hash), flow in node.data_flows():
         data_in.append({
-            "session": s.id, "hash": hash_text(full_hash), "sns": flow.sns,
+            "session": s.id, "scope": scope, "hash": hash_text(full_hash),
+            "sns": flow.sns,
             "streams": flow.streams, "datagrams": flow.datagrams,
             "bytes": flow.bytes, "t_ms": _ms(node, flow.first_mono_ns),
             "t_unix_ns": flow.first_unix_ns})

@@ -22,7 +22,9 @@ from aiomoqt.utils.buffer import Buffer
 
 H = 0xf9deacf2c69f506d   # (moq-test, live) / video
 
+# Unscoped (moq-fabric 0.1.3) NEW_STREAM; moq-fabric-01 adds scope 0.
 NEW_STREAM = "130200000001f9deacf2c69f506d8000001388"
+NEW_STREAM_01 = "1b0200000001f9deacf2c69f506d00000000000000008000001388"
 SG0_HEADER = "51fff9deacf2c69f506d0580"
 SG7_HEADER = "55fff9deacf2c69f506d050780"
 OBJ_HELLO = "00000568656c6c6f"
@@ -54,12 +56,14 @@ def test_subgroup_writer_matches_moqx():
 
 def test_new_stream_chunks_match_moqx():
     """chunk 1 = NEW_STREAM header + subgroup header + object 0."""
-    hdr = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode()
+    hdr = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode(False)
     w = SubgroupWriter(H, 5, 0)
     assert (hdr + w.header + w.object(0, b"hello")).hex() == (
         NEW_STREAM + SG0_HEADER + OBJ_HELLO)
     assert rewrite_sns(hdr, 18).hex() == (
         "130200000012f9deacf2c69f506d8000001388")
+    hdr01 = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode()
+    assert (hdr01 + w.header).hex() == NEW_STREAM_01 + SG0_HEADER
 
 
 @pytest.mark.parametrize("oid,hexed", [(0, DGRAM_OBJ0), (3, DGRAM_OBJ3)])
@@ -68,8 +72,12 @@ def test_datagram_matches_moqx(oid, hexed):
     assert decode_datagram(_h(hexed)) == DatagramObject(
         7, oid, ObjectStatus.NORMAL, None, b"hi", 128, False)
     frame = _h("0e0000000001f9deacf2c69f506d" + hexed)
+    hdr, off = parse_data_header(frame, datagram=True, scoped=False)
+    assert (hdr.sns_id, hdr.fullname_hash, hdr.scope_id) == (1, H, 0)
+    assert decode_datagram(frame[off:]).object_id == oid
+    frame = _h("160000000001f9deacf2c69f506d0000000000000007" + hexed)
     hdr, off = parse_data_header(frame, datagram=True)
-    assert (hdr.sns_id, hdr.fullname_hash) == (1, H)
+    assert (hdr.sns_id, hdr.fullname_hash, hdr.scope_id) == (1, H, 7)
     assert decode_datagram(frame[off:]).object_id == oid
 
 

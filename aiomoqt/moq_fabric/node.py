@@ -12,6 +12,10 @@ encoding, to every subscriber node, one SNS per session; pull() binds a
 track's received objects, decoded in the encoding its announce names, to
 a sink and subscribes; receive() pulls into an RxTrack that measures them.
 on_announce, on_subscribe and on_sns report learned state as it changes.
+
+A track is (scope ID, fullname hash); the methods taking a track name
+take scope_id, 0 by default. Sessions offer moq-fabric-01 and the
+unscoped moq-fabric; one on moq-fabric carries scope 0 only.
 """
 import asyncio
 import dataclasses
@@ -47,10 +51,11 @@ from aiomoqt.moq_fabric.inner import (DEFAULT_PRIORITY, DatagramObject,
                                    StreamObject, SubgroupWriter,
                                    encode_datagram, encoding_profile)
 from aiomoqt.moq_fabric.report import describe, event_fields, track_text
-from aiomoqt.moq_fabric.session import (DataFlow, Inbound, Learned, PeerSession,
-                                     SessionEvent, Stamp, log, now_stamp)
+from aiomoqt.moq_fabric.session import (DataFlow, Inbound, Learned,
+                                        PeerSession, SessionEvent, Stamp,
+                                        TrackKey, log, now_stamp)
 from aiomoqt.moq_fabric.transit import SNS_HOLD_S, Transit
-from aiomoqt.moq_fabric.wire import (ALPN, ANNOUNCE_NAMESPACE,
+from aiomoqt.moq_fabric.wire import (ALPNS, ANNOUNCE_NAMESPACE,
                                   DEFAULT_ENCODING, DEFAULT_NODE_METRIC,
                                   DEFAULT_PORT, AnnounceInfo,
                                   DataHeader, DataType, MsgType, NodeInfo,
@@ -83,10 +88,12 @@ DRAIN_MAX_S = 10.0
 DRAIN_POLL_S = 0.25
 
 Name = Union[str, bytes, Sequence[Union[str, bytes]]]
-# A learned subscribe: (fullname hash, source node).
-LearnedKey = Tuple[int, int]
-# An announce: AnnounceInfo.key, (fullname hash, source, is_namespace).
-AnnounceKey = Tuple[int, int, bool]
+# A learned subscribe: SubscribeInfo.key, (scope ID, fullname hash, source).
+LearnedKey = Tuple[int, int, int]
+# An announce: AnnounceInfo.key, (scope ID, fullname hash, source,
+# is_namespace).
+AnnounceKey = Tuple[int, int, int, bool]
+SEQ_FILE_VERSION = 3
 
 
 def _bytes(value: Union[str, bytes]) -> bytes:
@@ -133,9 +140,11 @@ def subscribe_seq_path(label: str, cert: Optional[str] = None) -> str:
                         f"subscribe-seq-{safe}")
 
 
-def load_subscribe_seqs(path: str) -> Dict[int, Tuple[int, int]]:
-    """Fullname hash -> (epoch, seq) from a moq-fabric sequence file
-    (versions 1 and 2); empty when it is missing or unreadable."""
+def load_subscribe_seqs(path: str) -> Dict[TrackKey, Tuple[int, int]]:
+    """(scope ID, fullname hash) -> (epoch, seq) from a moq-fabric
+    sequence file: version 3 rows `scope hash epoch seq`, version 2
+    `hash epoch seq` and version 1 `hash seq` (scope 0, epoch 0); empty
+    when it is missing or unreadable."""
     try:
         with open(path) as f:
             words = f.read().split()
@@ -145,33 +154,39 @@ def load_subscribe_seqs(path: str) -> Dict[int, Tuple[int, int]]:
         version, stamp = int(words[0]), int(words[1])
     except (IndexError, ValueError):
         return {}
-    if version not in (1, 2) or stamp <= 0:
+    if version not in (1, 2, 3) or stamp <= 0:
         return {}
-    width = 2 if version == 1 else 3
-    out: Dict[int, Tuple[int, int]] = {}
+    width = version + 1
+    out: Dict[TrackKey, Tuple[int, int]] = {}
     body = words[2:]
     for i in range(0, len(body) - width + 1, width):
         try:
             row = [int(w) for w in body[i:i + width]]
         except ValueError:
             break
-        h, epoch, seq = (row[0], 0, row[1]) if version == 1 else row
+        if version == 1:
+            scope, h, epoch, seq = 0, row[0], 0, row[1]
+        elif version == 2:
+            scope, (h, epoch, seq) = 0, row
+        else:
+            scope, h, epoch, seq = row
         if 0 <= epoch <= 0xFFFF and 0 <= seq <= 0xFFFF:
-            out[h] = (epoch, seq)
+            out[(scope, h)] = (epoch, seq)
     return out
 
 
-def save_subscribe_seqs(path: str, rows: Dict[int, Tuple[int, int]]) -> bool:
-    """Write the version 2 file through a temporary and a rename."""
+def save_subscribe_seqs(path: str,
+                        rows: Dict[TrackKey, Tuple[int, int]]) -> bool:
+    """Write the version 3 file through a temporary and a rename."""
     tmp = path + ".tmp"
     try:
         folder = os.path.dirname(path)
         if folder:
             os.makedirs(folder, exist_ok=True)
         with open(tmp, "w") as f:
-            f.write(f"2 {int(time.time() * 1000)}\n")
-            for h, (epoch, seq) in rows.items():
-                f.write(f"{h} {epoch} {seq}\n")
+            f.write(f"{SEQ_FILE_VERSION} {int(time.time() * 1000)}\n")
+            for (scope, h), (epoch, seq) in rows.items():
+                f.write(f"{scope} {h} {epoch} {seq}\n")
         os.replace(tmp, path)
     except OSError as e:
         log.debug(f"fabric: subscribe sequences not saved to {path}: {e}")
@@ -242,7 +257,7 @@ class _PeerProtocol(QuicConnectionProtocol):
         if isinstance(event, StreamDataReceived):
             self.node._on_stream_data(self, event)
         elif isinstance(event, HandshakeCompleted):
-            self.node._on_quic_up(self)
+            self.node._on_quic_up(self, event.alpn_protocol)
         elif isinstance(event, DatagramFrameReceived):
             self.node._on_datagram(self, event)
         elif isinstance(event, StreamReset):
@@ -388,6 +403,14 @@ class FabricTrack:
         return self.origin.fullname_hash
 
     @property
+    def scope_id(self) -> int:
+        return self.origin.scope_id
+
+    @property
+    def track(self) -> TrackKey:
+        return self.origin.track
+
+    @property
     def subscribed(self) -> bool:
         return bool(self.origin.sns)
 
@@ -397,7 +420,8 @@ class FabricTrack:
         are framed in it."""
         return self.node.origin_encoding(self.origin.namespace,
                                          self.origin.name,
-                                         self.default_encoding)
+                                         self.default_encoding,
+                                         self.origin.scope_id)
 
     def _sessions(self) -> List[Tuple[int, "_PeerProtocol", int]]:
         out = []
@@ -428,7 +452,8 @@ class FabricTrack:
                 stream = proto._quic.get_next_available_stream_id(True)
                 head = DataHeader(DataType.NEW_STREAM, sns_id,
                                   self.fullname_hash, self.origin.priority,
-                                  self.origin.ttl_ms).encode()
+                                  self.origin.ttl_ms, self.scope_id
+                                  ).encode(_scoped(proto))
                 eg.streams[sid] = stream
                 eg.sns_of[sid] = sns_id
                 self.streams += 1
@@ -674,8 +699,8 @@ class FabricTrack:
         self.bytes += len(payload)
         sent = 0
         for _, proto, sns_id in self._sessions():
-            head = DataHeader(DataType.DATAGRAM, sns_id,
-                              self.fullname_hash).encode()
+            head = DataHeader(DataType.DATAGRAM, sns_id, self.fullname_hash,
+                              scope_id=self.scope_id).encode(_scoped(proto))
             if proto._quic.send_datagram_frame(head + inner):
                 sent += 1
                 self.datagrams += 1
@@ -694,6 +719,11 @@ class FabricTrack:
             self._end_streams(session_id, sns_id)
 
 
+def _scoped(proto: "_PeerProtocol") -> bool:
+    """The connection speaks moq-fabric-01."""
+    return proto.session is None or proto.session.scoped
+
+
 async def _gather(waits: List) -> None:
     """Await every write; the first failure is raised once all end."""
     results = await asyncio.gather(*waits, return_exceptions=True)
@@ -708,9 +738,10 @@ class RxTrack:
     to first object gap."""
 
     def __init__(self, namespace: Tuple[bytes, ...], name: bytes,
-                 verify_every: int = 0, **stats_kw):
+                 verify_every: int = 0, scope_id: int = 0, **stats_kw):
         self.namespace = namespace
         self.name = name
+        self.scope_id = scope_id
         self.fullname_hash = track_hashes(namespace, name).fullname
         self.stats = TrackStats(**stats_kw)
         self.check = PayloadCheck(verify_every) if verify_every else None
@@ -720,6 +751,10 @@ class RxTrack:
         self.datagrams = 0
         self.header_gap_ms: List[float] = []
         self._open: Set[Tuple[int, Optional[int]]] = set()
+
+    @property
+    def track(self) -> TrackKey:
+        return self.scope_id, self.fullname_hash
 
     def on_object(self, where: Inbound,
                   obj: Union[StreamObject, DatagramObject]) -> None:
@@ -794,21 +829,23 @@ class FabricNode:
         self.events_dropped = 0
         self.event_seq = 0
         self.dial_failures: Counter = Counter()
+        # Our own state, by AnnounceInfo.key and by track.
         self._announces: Dict[AnnounceKey, AnnounceInfo] = {}
-        self._subscribes: Dict[int, SubscribeInfo] = {}
-        self._origins: Dict[int, FabricTrack] = {}
-        self._rx: Dict[int, RxTrack] = {}
-        # Fullname hash -> pull() sink; the sessions decode these hashes.
-        self._sinks: Dict[int, Any] = {}
-        # Fullname hash -> namespace of each pulled track.
-        self._pull_ns: Dict[int, Tuple[bytes, ...]] = {}
-        # Encodings resolved from learned announces (by fullname hash) and
-        # from our own (by (namespace, name)); cleared when those change.
-        self._rx_encoding: Dict[int, int] = {}
-        self._tx_encoding: Dict[Tuple[Tuple[bytes, ...], bytes], int] = {}
-        # Fullname hash -> (epoch, seq) last sent for our own subscribe,
-        # kept for the process; with a label-derived id also on disk.
-        self._last_seq: Dict[int, Tuple[int, int]] = {}
+        self._subscribes: Dict[TrackKey, SubscribeInfo] = {}
+        self._origins: Dict[TrackKey, FabricTrack] = {}
+        self._rx: Dict[TrackKey, RxTrack] = {}
+        # Track -> pull() sink; the sessions decode these tracks.
+        self._sinks: Dict[TrackKey, Any] = {}
+        # Track -> namespace of each pulled track.
+        self._pull_ns: Dict[TrackKey, Tuple[bytes, ...]] = {}
+        # Encodings resolved from learned announces (by track) and from our
+        # own (by (scope, namespace, name)); cleared when those change.
+        self._rx_encoding: Dict[TrackKey, int] = {}
+        self._tx_encoding: Dict[Tuple[int, Tuple[bytes, ...], bytes],
+                                int] = {}
+        # Track -> (epoch, seq) last sent for our own subscribe, kept for
+        # the process; with a label-derived id also on disk.
+        self._last_seq: Dict[TrackKey, Tuple[int, int]] = {}
         if subscribe_seq_file is None and self.node_id == libstdcxx_hash(
                 label.encode()):
             subscribe_seq_file = subscribe_seq_path(label, cert)
@@ -928,7 +965,7 @@ class FabricNode:
         await self.stop()
 
     def _quic_config(self, client: bool, host: str = "") -> QuicConfiguration:
-        cfg = QuicConfiguration(alpn_protocols=[ALPN], is_client=client,
+        cfg = QuicConfiguration(alpn_protocols=list(ALPNS), is_client=client,
                                 idle_timeout=self.idle_timeout,
                                 keep_alive_interval=self.keepalive,
                                 max_streams_bidi=MAX_STREAMS_BIDI,
@@ -984,7 +1021,8 @@ class FabricNode:
 
     # -- QUIC events -------------------------------------------------
 
-    def _on_quic_up(self, proto: _PeerProtocol) -> None:
+    def _on_quic_up(self, proto: _PeerProtocol,
+                    alpn: Optional[str] = None) -> None:
         sid = self._next_session
         self._next_session += 1
         peer = proto.peer
@@ -993,7 +1031,8 @@ class FabricNode:
             peer = _addr_text(*addr) if addr else "?"
         session = PeerSession(self.local, dialer=proto.dialer,
                               session_id=sid, peer=peer, clock=self.clock,
-                              start=proto.dial_start, on_event=self._event)
+                              start=proto.dial_start, on_event=self._event,
+                              alpn=alpn)
         session.decode = self._sinks
         session.encoding_of = self.inner_encoding
         session.on_object = self._on_object
@@ -1004,10 +1043,11 @@ class FabricNode:
             proto.accepted_host = addr[0] if addr else None
         self.sessions[sid] = session
         self._protocols[sid] = proto
-        log.debug(f"fabric: QUIC up {session.tag} "
+        log.debug(f"fabric: QUIC up {session.tag} alpn={session.alpn} "
                   f"origin={'dialed' if proto.dialer else 'accepted'}")
         self._record("quic_up", session,
-                     origin="dialed" if proto.dialer else "accepted")
+                     origin="dialed" if proto.dialer else "accepted",
+                     alpn=session.alpn)
         if proto.dialer:
             session.start(proto._quic.get_next_available_stream_id(False))
             self._flush(proto)
@@ -1075,8 +1115,13 @@ class FabricNode:
             self._sync(session)
         elif ev.kind == "connect_error":
             log.warning(f"fabric: {session.tag} CONNECT refused, "
-                        f"code {ev.body.code}")
+                        f"code {ev.body.code}; closing, to redial")
         self._record(ev.kind, session, ev.stamp, **event_fields(ev))
+        if ev.kind == "connect_error":
+            proto = self._protocols.get(session.id)
+            if proto is not None:
+                proto.close()
+            return
         if ev.kind == "connected":
             metric = self._configured_metric(session)
             if metric is not None:
@@ -1086,7 +1131,7 @@ class FabricNode:
         elif ev.kind in ("subscribe", "subscribe_withdrawn"):
             self._learned_subscribe(ev.body)
         if ev.kind in ("subscribe", "subscribe_withdrawn"):
-            track = self._origins.get(ev.body.fullname_hash)
+            track = self._origins.get(ev.body.track)
             if track is not None:
                 self._reconcile(track)
         elif ev.kind in ("connected", "node", "node_withdrawn"):
@@ -1120,7 +1165,7 @@ class FabricNode:
                 self.on_announce(gone, False)
 
     def _learned_subscribe(self, sub: SubscribeInfo) -> None:
-        key = (sub.fullname_hash, sub.source)
+        key = sub.key
         held = self._held("subscribes", key)
         known = self._remote_subscribes.get(key)
         if held:
@@ -1219,16 +1264,16 @@ class FabricNode:
         task.add_done_callback(self._tasks.discard)
 
     def _on_object(self, where: Inbound, obj) -> None:
-        sink = self._sinks.get(where.fullname_hash)
+        sink = self._sinks.get(where.track)
         if sink is None:
             return
         sink.on_object(where, obj)
         if self.object_hook is not None and isinstance(sink, RxTrack):
             self.object_hook(where, obj, sink)
 
-    def _on_stream_end(self, session: PeerSession, fullname_hash: int,
+    def _on_stream_end(self, session: PeerSession, track: TrackKey,
                        stream_id: int, how: str) -> None:
-        sink = self._sinks.get(fullname_hash)
+        sink = self._sinks.get(track)
         if sink is not None:
             sink.on_stream_end(session.id, stream_id, how)
 
@@ -1280,7 +1325,7 @@ class FabricNode:
     def _send_sns(self, track: FabricTrack, session_id: int,
                   sns: NodeSet) -> None:
         session = self.sessions.get(session_id)
-        self._record("sns_originated", session,
+        self._record("sns_originated", session, scope=track.scope_id,
                      hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
                      nodes=[node_id_format(n) for n in sns.nodes])
         if session is not None and session.state == "connected":
@@ -1293,6 +1338,7 @@ class FabricNode:
         the track."""
         session = self.sessions.get(session_id)
         self._record("sns_withdrawn_originated", session,
+                     scope=track.scope_id,
                      hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
                      nodes=[node_id_format(n) for n in sns.nodes])
         log.info(f"fabric: track 0x{track.fullname_hash:016x} session "
@@ -1509,6 +1555,7 @@ class FabricNode:
             rows.append({
                 "host": host, "port": port, "session": sid,
                 "origin": "dialed" if proto.dialer else "accepted",
+                "alpn": session.alpn,
                 "status": ("connected" if session.state == "connected"
                            else "connecting"),
                 "identified": remote is not None,
@@ -1537,7 +1584,7 @@ class FabricNode:
                 continue
             rows.append({
                 "host": host, "port": port, "session": None,
-                "origin": "dialed",
+                "origin": "dialed", "alpn": None,
                 "status": "closed" if self._stopping else "connecting",
                 "identified": False, "contact": None, "remote_node_id": None,
                 "srtt_us": None,
@@ -1576,7 +1623,8 @@ class FabricNode:
 
     def announce(self, namespace: Name, name: Union[str, bytes] = b"", *,
                  encoding: int = DEFAULT_ENCODING,
-                 track: Optional[bool] = None) -> Optional[AnnounceInfo]:
+                 track: Optional[bool] = None,
+                 scope_id: int = 0) -> Optional[AnnounceInfo]:
         """Announce a track, or with an empty name its namespace; with
         `track`, a track with an empty name. `encoding` is the publisher's
         MoQT draft. The first encoding this node stores for a name stays:
@@ -1587,16 +1635,19 @@ class FabricNode:
             raise ValueError("a namespace announce has no track name")
         encoding_profile(encoding)
         h = track_hashes(ns, nm).fullname
-        stored = [a for a in self._announces.values() if a.fullname_hash == h]
+        stored = [a for a in self._announces.values()
+                  if a.track == (scope_id, h)]
         if any(a.encoding != encoding for a in stored):
             log.warning(f"fabric: announce {track_text(ns, nm)} in encoding "
                         f"{encoding} ignored; it uses {stored[0].encoding}")
             return None
         ann = AnnounceInfo(self.node_id, h, ns, nm,
-                           0 if is_track else ANNOUNCE_NAMESPACE, encoding)
+                           0 if is_track else ANNOUNCE_NAMESPACE, encoding,
+                           scope_id)
         self._announces[ann.key] = ann
         self._tx_encoding.clear()
-        self._record("announce_originated", hash=f"0x{ann.fullname_hash:016x}",
+        self._record("announce_originated", scope=scope_id,
+                     hash=f"0x{ann.fullname_hash:016x}",
                      track=track_text(ns, nm), namespace=not is_track,
                      encoding=encoding)
         self._send_all(MsgType.ANNOUNCE_INFO_ADV, ann)
@@ -1610,9 +1661,10 @@ class FabricNode:
             self.unpublish(track)
         for ann in list(self._announces.values()):
             self.withdraw_announce(ann.namespace, ann.name,
-                                   track=not ann.is_namespace)
+                                   track=not ann.is_namespace,
+                                   scope_id=ann.scope_id)
         for sub in list(self._subscribes.values()):
-            self.unsubscribe(sub.namespace, sub.name)
+            self.unsubscribe(sub.namespace, sub.name, scope_id=sub.scope_id)
         protos = [p for p in self._protocols.values()
                   if p.session is not None and p.session.state == "connected"]
         loop = asyncio.get_running_loop()
@@ -1626,24 +1678,27 @@ class FabricNode:
                 priority: int = DEFAULT_PRIORITY,
                 ttl_ms: int = DEFAULT_TTL_MS,
                 announce: bool = True,
-                encoding: int = DEFAULT_ENCODING) -> FabricTrack:
+                encoding: int = DEFAULT_ENCODING,
+                scope_id: int = 0) -> FabricTrack:
         """Return a track's sender, holding an SNS on each session that
         reaches a subscriber; with `announce`, announce the track too, in
         `encoding`. Objects are framed in the encoding this node announced
         the track or its namespace in, else in `encoding`."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        track = FabricTrack(self, OriginTrack(ns, nm, priority, ttl_ms),
+        track = FabricTrack(self, OriginTrack(ns, nm, priority, ttl_ms,
+                                              scope_id),
                             announced=announce, encoding=encoding)
-        self._origins[track.fullname_hash] = track
+        self._origins[track.track] = track
         if announce:
-            self.announce(ns, nm, encoding=encoding, track=True)
+            self.announce(ns, nm, encoding=encoding, track=True,
+                          scope_id=scope_id)
         self._reconcile(track)
         return track
 
     def unpublish(self, track: FabricTrack) -> None:
         """SNS_WD on every session, FIN the track's streams, withdraw the
         announce."""
-        if self._origins.pop(track.fullname_hash, None) is None:
+        if self._origins.pop(track.track, None) is None:
             return
         held = [(sid, sns, True) for sid, sns in track.origin.sns.items()]
         held += [(sid, sns, False) for sid, sets in track._draining.items()
@@ -1657,23 +1712,24 @@ class FabricNode:
                 self._flush(self._protocols[sid])
             if live_sns and self.on_sns is not None:
                 self.on_sns(track, sid, None)
-        if track.announced and (track.fullname_hash, self.node_id,
+        if track.announced and (*track.track, self.node_id,
                                 False) in self._announces:
             self.withdraw_announce(track.origin.namespace, track.origin.name,
-                                   track=True)
+                                   track=True, scope_id=track.scope_id)
 
     def receive(self, namespace: Name, name: Union[str, bytes], *,
                 verify_every: int = 0, stats: Optional[dict] = None,
-                **subscribe_kw) -> RxTrack:
+                scope_id: int = 0, **subscribe_kw) -> RxTrack:
         """Subscribe to a track and measure its objects."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        rx = RxTrack(ns, nm, verify_every, **(stats or {}))
-        self.pull(ns, nm, rx, **subscribe_kw)
-        self._rx[rx.fullname_hash] = rx
+        rx = RxTrack(ns, nm, verify_every, scope_id, **(stats or {}))
+        self.pull(ns, nm, rx, scope_id=scope_id, **subscribe_kw)
+        self._rx[rx.track] = rx
         return rx
 
     def pull(self, namespace: Name, name: Union[str, bytes], sink: Any, *,
-             advertise: bool = True, **subscribe_kw) -> Optional[SubscribeInfo]:
+             advertise: bool = True, scope_id: int = 0,
+             **subscribe_kw) -> Optional[SubscribeInfo]:
         """Decode a track's data into `sink` and, with `advertise`,
         subscribe to it.
 
@@ -1683,39 +1739,43 @@ class FabricNode:
         unsubscribe() and subscribe() withdraw and re-advertise while it
         stays bound; unpull() unbinds and withdraws."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        h = track_hashes(ns, nm).fullname
-        held = self._sinks.get(h)
+        key = (scope_id, track_hashes(ns, nm).fullname)
+        held = self._sinks.get(key)
         if held is not None and held is not sink:
             raise ValueError(f"already pulled: {track_text(ns, nm)}")
-        sub = self.subscribe(ns, nm, **subscribe_kw) if advertise else None
-        self._sinks[h] = sink
-        self._pull_ns[h] = ns
-        self._rx_encoding.pop(h, None)
+        sub = (self.subscribe(ns, nm, scope_id=scope_id, **subscribe_kw)
+               if advertise else None)
+        self._sinks[key] = sink
+        self._pull_ns[key] = ns
+        self._rx_encoding.pop(key, None)
         return sub
 
-    def unpull(self, namespace: Name, name: Union[str, bytes]) -> None:
+    def unpull(self, namespace: Name, name: Union[str, bytes], *,
+               scope_id: int = 0) -> None:
         """Unbind a pulled track and withdraw its subscribe, if held."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        h = track_hashes(ns, nm).fullname
-        self._sinks.pop(h, None)
-        self._pull_ns.pop(h, None)
-        self._rx.pop(h, None)
-        if h in self._subscribes:
-            self.unsubscribe(ns, nm)
+        key = (scope_id, track_hashes(ns, nm).fullname)
+        self._sinks.pop(key, None)
+        self._pull_ns.pop(key, None)
+        self._rx.pop(key, None)
+        if key in self._subscribes:
+            self.unsubscribe(ns, nm, scope_id=scope_id)
 
     def withdraw_announce(self, namespace: Name,
                           name: Union[str, bytes] = b"", *,
-                          track: Optional[bool] = None) -> None:
+                          track: Optional[bool] = None,
+                          scope_id: int = 0) -> None:
         """Withdraw an announce of this node, in the encoding it holds;
         `track` as for announce()."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
         is_track = bool(nm) if track is None else track
         ann = self._announces.pop(
-            (track_hashes(ns, nm).fullname, self.node_id, not is_track), None)
+            (scope_id, track_hashes(ns, nm).fullname, self.node_id,
+             not is_track), None)
         if ann is None:
             raise KeyError(f"not announced: {track_text(ns, nm)}")
         self._tx_encoding.clear()
-        self._record("announce_withdrawn_originated",
+        self._record("announce_withdrawn_originated", scope=scope_id,
                      hash=f"0x{ann.fullname_hash:016x}",
                      track=track_text(ns, nm))
         self._send_all(MsgType.ANNOUNCE_INFO_WD, ann)
@@ -1723,71 +1783,78 @@ class FabricNode:
     def subscribe(self, namespace: Name, name: Union[str, bytes], *,
                   priority: int = 128, forward: int = 1,
                   delivery_timeout_ms: int = 5000,
-                  expires_ms: int = 5000) -> SubscribeInfo:
+                  expires_ms: int = 5000, scope_id: int = 0) -> SubscribeInfo:
         """Subscribe from this node; again for the same track, an update
-        at the next seq. The same seq goes on every session."""
+        at the next seq. The same seq goes on every session that carries
+        the scope."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
         th = track_hashes(ns, nm)
-        epoch, last = self._last_seq.get(th.fullname, (0, 0))
+        epoch, last = self._last_seq.get((scope_id, th.fullname), (0, 0))
         sub = SubscribeInfo(
             self.node_id, ns, nm, th.namespace, th.name, th.fullname,
             epoch=epoch, seq=(last + 1) & 0xFFFF,
             priority=priority, delivery_timeout_ms=delivery_timeout_ms,
-            expires_ms=expires_ms, forward=forward)
-        self._subscribes[th.fullname] = sub
+            expires_ms=expires_ms, forward=forward, scope_id=scope_id)
+        self._subscribes[sub.track] = sub
         self._note_seq(sub)
-        self._record("subscribe_originated", hash=f"0x{th.fullname:016x}",
+        self._record("subscribe_originated", scope=scope_id,
+                     hash=f"0x{th.fullname:016x}",
                      track=track_text(ns, nm), seq=sub.seq)
         self._send_all(MsgType.SUBSCRIBE_INFO_ADV, sub)
         return sub
 
-    def inner_encoding(self, fullname_hash: int) -> int:
+    def inner_encoding(self, fullname_hash: int, scope_id: int = 0) -> int:
         """The encoding a received track's objects are decoded in: the
         one its learned announce stored (ib.announced_encoding)."""
-        enc = self._rx_encoding.get(fullname_hash)
+        key = (scope_id, fullname_hash)
+        enc = self._rx_encoding.get(key)
         if enc is None:
             enc = announced_encoding(self._remote_announces.values(),
-                                     fullname_hash,
-                                     self._pull_ns.get(fullname_hash))
-            enc = self._rx_encoding[fullname_hash] = (
+                                     fullname_hash, self._pull_ns.get(key),
+                                     scope_id)
+            enc = self._rx_encoding[key] = (
                 DEFAULT_ENCODING if enc is None else enc)
         return enc
 
     def origin_encoding(self, namespace: Tuple[bytes, ...], name: bytes,
-                        default: int = DEFAULT_ENCODING) -> int:
+                        default: int = DEFAULT_ENCODING,
+                        scope_id: int = 0) -> int:
         """The encoding this node announced a track in, by its track
         announce else its longest namespace announce; `default` when
         none covers it."""
-        key = (namespace, name)
+        key = (scope_id, namespace, name)
         enc = self._tx_encoding.get(key)
         if enc is None:
             enc = announced_encoding(self._announces.values(),
                                      track_hashes(namespace, name).fullname,
-                                     namespace)
+                                     namespace, scope_id)
             if enc is None:
                 return default
             self._tx_encoding[key] = enc
         return enc
 
     def _note_seq(self, sub: SubscribeInfo) -> None:
-        self._last_seq[sub.fullname_hash] = (sub.epoch, sub.seq)
+        self._last_seq[sub.track] = (sub.epoch, sub.seq)
         if self.subscribe_seq_file:
             save_subscribe_seqs(self.subscribe_seq_file, self._last_seq)
 
-    def subscribed(self, namespace: Name, name: Union[str, bytes]) -> bool:
+    def subscribed(self, namespace: Name, name: Union[str, bytes], *,
+                   scope_id: int = 0) -> bool:
         """This node advertises a subscribe to the track."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        return track_hashes(ns, nm).fullname in self._subscribes
+        return (scope_id, track_hashes(ns, nm).fullname) in self._subscribes
 
-    def unsubscribe(self, namespace: Name, name: Union[str, bytes]) -> None:
+    def unsubscribe(self, namespace: Name, name: Union[str, bytes], *,
+                    scope_id: int = 0) -> None:
         """SUBSCRIBE_INFO_WD at seq + 1."""
         ns, nm = namespace_tuple(namespace), _bytes(name)
-        prev = self._subscribes.pop(track_hashes(ns, nm).fullname, None)
+        prev = self._subscribes.pop(
+            (scope_id, track_hashes(ns, nm).fullname), None)
         if prev is None:
             raise KeyError(f"not subscribed: {track_text(ns, nm)}")
         wd = dataclasses.replace(prev, seq=(prev.seq + 1) & 0xFFFF)
         self._note_seq(wd)
-        self._record("subscribe_withdrawn_originated",
+        self._record("subscribe_withdrawn_originated", scope=wd.scope_id,
                      hash=f"0x{wd.fullname_hash:016x}",
                      track=track_text(ns, nm), seq=wd.seq)
         self._send_all(MsgType.SUBSCRIBE_INFO_WD, wd)
@@ -1810,12 +1877,12 @@ class FabricNode:
         return list(self._rx.values())
 
     def remote_announces(self) -> List[AnnounceInfo]:
-        """Announces some session holds, one per (hash, source)."""
+        """Announces some session holds, one per AnnounceInfo.key."""
         return list(self._remote_announces.values())
 
     def remote_subscribes(self) -> List[SubscribeInfo]:
-        """Subscribes some session holds, one per (hash, source), as last
-        changed."""
+        """Subscribes some session holds, one per (scope, hash, source),
+        as last changed."""
         return list(self._remote_subscribes.values())
 
     def _learned(self, table: str) -> Iterator[Tuple[PeerSession, Learned]]:
@@ -1835,10 +1902,11 @@ class FabricNode:
     def learned_sns(self) -> Iterator[Tuple[PeerSession, Learned]]:
         return self._learned("sns_in")
 
-    def data_flows(self) -> Iterator[Tuple[PeerSession, int, DataFlow]]:
+    def data_flows(self) -> Iterator[Tuple[PeerSession, TrackKey, DataFlow]]:
+        """(session, (scope ID, fullname hash), flow) per received track."""
         for s in self.sessions.values():
-            for full_hash, flow in s.flows.items():
-                yield s, full_hash, flow
+            for track, flow in s.flows.items():
+                yield s, track, flow
 
     def notify(self) -> None:
         """Wake wait_changed()."""

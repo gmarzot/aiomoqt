@@ -417,7 +417,7 @@ def _session(sid, nodes=(), subs=()):
     for info in nodes:
         s.nodes[info.node_id] = Learned(info, 0, 0)
     for sub in subs:
-        s.subscribes[(sub.fullname_hash, sub.source)] = Learned(sub, 0, 0)
+        s.subscribes[sub.key] = Learned(sub, 0, 0)
     return s
 
 
@@ -450,7 +450,7 @@ def test_reconcile_one_sns_per_session_and_withdraw():
     assert {(c.session_id, c.sns.nodes, c.sns.sns_id, c.withdraw)
             for c in changes} == {(2, (30,), 1, True),
                                   (1, (20, 30), 1, False)}
-    s1.subscribes = {k: Learned(_sub(k[1], seq=2, forward=0), 0, 0)
+    s1.subscribes = {k: Learned(_sub(k[2], seq=2, forward=0), 0, 0)
                      for k in s1.subscribes}
     (ch,) = reconcile(track, [s1, s2], LOCAL.node_id,
                       PeerSession.next_sns_id)

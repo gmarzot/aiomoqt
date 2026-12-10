@@ -555,7 +555,8 @@ async def test_line_carries_objects_in_the_announced_encoding(encoding,
                      and len(sink.objects) == 21)
         assert b.inner_encoding(track.fullname_hash) == encoding
         (pb,) = b._protocols.values()
-        assert {bytes(v)[19] for v in pb.rx.values()} == {stype}
+        assert pb.session.alpn == "moq-fabric-01"
+        assert {bytes(v)[27] for v in pb.rx.values()} == {stype}
         assert not any(s.bad_data for s in b.sessions.values())
     assert not sink.dups
 
@@ -1292,8 +1293,8 @@ def test_subscribe_seqs_persist_as_moq_fabric_does(tmp_path):
     assert n1.subscribe(NS, b"video").seq == 1
     n1.unsubscribe(NS, b"video")
     head, row = open(path).read().splitlines()
-    assert head.startswith("2 ") and int(head.split()[1]) > 0
-    assert row == f"{h} 0 2"
+    assert head.startswith("3 ") and int(head.split()[1]) > 0
+    assert row == f"0 {h} 0 2"
     n2 = FabricNode(node_id=node_id, label=label, subscribe_seq_file=path)
     assert n2.subscribe(NS, b"video").seq == 3
     # A label-derived id keeps them where moq-fabric does by default.
@@ -1306,7 +1307,7 @@ def test_subscribe_seqs_persist_as_moq_fabric_does(tmp_path):
     assert FabricNode(label="via-1").subscribe_seq_file is None
     # Missing or unreadable: the counter starts over.
     assert load_subscribe_seqs(str(tmp_path / "missing")) == {}
-    for text in ("", "junk", "3 5\n1 0 2\n", "2 0\n1 0 2\n",
+    for text in ("", "junk", "4 5\n0 1 0 2\n", "2 0\n1 0 2\n",
                  b"\xff\xfe".decode("latin-1")):
         bad = tmp_path / "bad"
         bad.write_text(text)
@@ -1314,11 +1315,24 @@ def test_subscribe_seqs_persist_as_moq_fabric_does(tmp_path):
         n = FabricNode(node_id=node_id, label=label,
                        subscribe_seq_file=str(bad))
         assert n.subscribe(NS, b"video").seq == 1
-    # Version 1 has no epoch; out of range rows are skipped.
+    # Version 1 has no epoch, versions 1 and 2 no scope (scope 0); out
+    # of range rows are skipped.
     (tmp_path / "v1").write_text(f"1 7\n{h} 9\n5 70000\n")
-    assert load_subscribe_seqs(str(tmp_path / "v1")) == {h: (0, 9)}
+    assert load_subscribe_seqs(str(tmp_path / "v1")) == {(0, h): (0, 9)}
     (tmp_path / "v2").write_text(f"2 7\n{h} 0 9\n6 0 x\n")
-    assert load_subscribe_seqs(str(tmp_path / "v2")) == {h: (0, 9)}
+    assert load_subscribe_seqs(str(tmp_path / "v2")) == {(0, h): (0, 9)}
+    (tmp_path / "v3").write_text(f"3 7\n0 {h} 0 9\n7 {h} 2 4\n"
+                                 f"7 5 0 70000\n8 6 0 x\n")
+    assert load_subscribe_seqs(str(tmp_path / "v3")) == {(0, h): (0, 9),
+                                                         (7, h): (2, 4)}
+    # A v2 file continues per scope and is written back as v3.
+    v2 = tmp_path / "v2-up"
+    v2.write_text(f"2 7\n{h} 1 9\n")
+    n4 = FabricNode(node_id=node_id, label=label, subscribe_seq_file=str(v2))
+    assert (n4.subscribe(NS, b"video").seq, n4.subscribe(
+        NS, b"video", scope_id=7).seq) == (10, 1)
+    assert v2.read_text().splitlines()[1:] == [f"0 {h} 1 10", f"7 {h} 0 1"]
+    assert v2.read_text().startswith("3 ")
     # An unwritable path: the sequence still works in memory.
     ro = FabricNode(node_id=node_id, label=label,
                     subscribe_seq_file=str(tmp_path / "v2" / "under-a-file"))
@@ -1337,7 +1351,7 @@ async def test_restart_under_a_label_gets_past_held_marks(tmp_path):
     def edge(**kw):
         return _dial([port], label, node_id=node_id, **kw)
 
-    key = (track_hashes(NS, b"video").fullname, node_id)
+    key = (0, track_hashes(NS, b"video").fullname, node_id)
     async with t:
         a = edge(subscribe_seq_file=seqs)
         async with a:

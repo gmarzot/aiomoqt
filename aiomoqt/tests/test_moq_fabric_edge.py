@@ -39,6 +39,11 @@ OBJ_HELLO = "00000568656c6c6f"
 OBJ_WORLD = "000005776f726c64"
 OBJ_EOG = "00000003"
 DGRAM_OBJ0 = "0e0000000001f9deacf2c69f506d04fff9deacf2c69f506d07806869"
+# The same on moq-fabric-01: scope 0 after the hash.
+NEW_STREAM_01 = "1b0200000001f9deacf2c69f506d00000000000000008000001388"
+DGRAM_OBJ0_01 = ("160000000001f9deacf2c69f506d0000000000000000"
+                 "04fff9deacf2c69f506d07806869")
+UNSCOPED = "moq-fabric"
 
 
 def _vec(hexed: str) -> str:
@@ -136,7 +141,7 @@ class _Proto:
 class _Wire:
     """A node session dialed to a remote PeerSession, in memory."""
 
-    def __init__(self, node, sid, remote, dial_key=None):
+    def __init__(self, node, sid, remote, dial_key=None, alpn=None):
         self.node = node
         self.sent = []
         self.quic = _Quic()
@@ -144,7 +149,7 @@ class _Wire:
         self.proto.dial_key = dial_key
         self.session = s = PeerSession(node.local, dialer=True,
                                        session_id=sid, peer=f"peer{sid}",
-                                       on_event=node._event)
+                                       on_event=node._event, alpn=alpn)
         s.decode = node._sinks
         s.encoding_of = node.inner_encoding
         s.on_object = node._on_object
@@ -152,7 +157,8 @@ class _Wire:
         self.proto.session = s
         node.sessions[sid] = s
         node._protocols[sid] = self.proto
-        self.remote = PeerSession(remote, dialer=False, session_id=1)
+        self.remote = PeerSession(remote, dialer=False, session_id=1,
+                                  alpn=alpn)
         s.start(0)
         node._flush(self.proto)
 
@@ -180,18 +186,19 @@ def _remote(node_id, label="far"):
     return NodeInfo(node_id, contact=label)
 
 
-def _sub(source, ns, name, seq=1, forward=1):
+def _sub(source, ns, name, seq=1, forward=1, scope_id=0):
     th = track_hashes(ns, name)
     return SubscribeInfo(source, ns, name, th.namespace, th.name,
                          th.fullname, epoch=0, seq=seq, priority=128,
                          delivery_timeout_ms=5000, expires_ms=5000,
-                         forward=forward)
+                         forward=forward, scope_id=scope_id)
 
 
-def _ann(source, ns, name=b"", encoding=18, track=None):
+def _ann(source, ns, name=b"", encoding=18, track=None, scope_id=0):
     is_track = bool(name) if track is None else track
     return AnnounceInfo(source, track_hashes(ns, name).fullname, ns, name,
-                        0 if is_track else ANNOUNCE_NAMESPACE, encoding)
+                        0 if is_track else ANNOUNCE_NAMESPACE, encoding,
+                        scope_id)
 
 
 def _relay_header(alias, gid, sgid=0, first_object=True, prof=P18):
@@ -223,12 +230,12 @@ async def _relay_group(hop, alias, gid, payloads, sgid=0):
     return sid
 
 
-def _subscribed_edge(*tracks):
+def _subscribed_edge(*tracks, alpn=None):
     """A node publishing `tracks`, each subscribed by the far node on one
     session; FabricHops kept by on_sns."""
     node = _node()
     far = 0x0a0a0a0a0b0b0b0b
-    wire = _Wire(node, 1, _remote(far))
+    wire = _Wire(node, 1, _remote(far), alpn=alpn)
     hops, calls = {}, []
 
     def on_sns(track, sid, sns):
@@ -252,8 +259,13 @@ def _subscribed_edge(*tracks):
 # -- FabricHop bytes ---------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
-    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"))
+@pytest.mark.parametrize("alpn,stream,dgram_vec", [
+    (None, NEW_STREAM_01, DGRAM_OBJ0_01), (UNSCOPED, NEW_STREAM, DGRAM_OBJ0)],
+    ids=["01", "unscoped"])
+async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors(
+        alpn, stream, dgram_vec):
+    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"),
+                                                        alpn=alpn)
     assert track.fullname_hash == H
     await track.write(5, 0, 0, b"hello")
     await track.write(5, 0, 1, b"world")
@@ -263,7 +275,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     assert hop.sns_id == 1 and hop._profile is P18
     hsid = await _relay_group(hop, H, 5, [b"hello", b"world"])
     assert H >> 56     # a 9-byte varint alias, as in the vectors
-    want = _vec(NEW_STREAM + SG0_HEADER + OBJ_HELLO + OBJ_WORLD + OBJ_EOG)
+    want = _vec(stream + SG0_HEADER + OBJ_HELLO + OBJ_WORLD + OBJ_EOG)
     assert wire.quic.data[tsid].hex() == want
     assert wire.quic.data[hsid].hex() == want
     assert {tsid, hsid} <= wire.quic.fins
@@ -273,7 +285,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     dgram = ObjectDatagram(track_alias=H, group_id=7, object_id=0,
                            publisher_priority=128, payload=b"hi")
     assert hop.send_dgram_message(dgram.serialize(prof=P18)) == 14
-    assert [d.hex() for d in wire.quic.datagrams] == [_vec(DGRAM_OBJ0)] * 2
+    assert [d.hex() for d in wire.quic.datagrams] == [_vec(dgram_vec)] * 2
 
 
 @pytest.mark.asyncio
@@ -291,14 +303,14 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
     tsid = min(wire.quic.data)
     for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
-        data = bytes(wire.quic.data[sid])[19:]
+        data = bytes(wire.quic.data[sid])[27:]
         reader = SubgroupReader(encoding=encoding)
         objs = reader.feed(data)
         reader.finish()
         assert [(o.group_id, o.object_id) for o in objs] == [
             (gid, i) for i in range(n + 1)]
     assert track.datagram(7, 0, b"hi") == 1
-    assert decode_datagram(wire.quic.datagrams[0][14:],
+    assert decode_datagram(wire.quic.datagrams[0][22:],
                            encoding).payload == b"hi"
 
 
@@ -319,16 +331,19 @@ async def test_hop_follows_the_encoding_the_node_announced():
 
 
 @pytest.mark.asyncio
-async def test_hop_datagram_cap():
-    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"))
+@pytest.mark.parametrize("alpn,cap", [(None, 1178), (UNSCOPED, 1186)])
+async def test_hop_datagram_cap(alpn, cap):
+    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"),
+                                                        alpn=alpn)
     hop = hops[(H, 1)]
-    assert hop.datagram_max_payload() == DATAGRAM_MAX_INNER == 1186
-    assert hop.send_dgram_message(b"\x00" * 1186) == 1186
+    assert hop.datagram_max_payload() == cap
+    assert DATAGRAM_MAX_INNER == 1178
+    assert hop.send_dgram_message(b"\x00" * cap) == cap
     with pytest.raises(WireError):
-        hop.send_dgram_message(b"\x00" * 1187)
+        hop.send_dgram_message(b"\x00" * (cap + 1))
     assert isinstance(WireError("x"), ValueError)
     wire.quic.max_dgram = 1000
-    assert hop.datagram_max_payload() == 986
+    assert hop.datagram_max_payload() == cap - 200
     wire.quic.dgram_full = True
     assert hop.send_dgram_message(b"\x00" * 10) == 0
     assert (hop.datagrams, hop.datagrams_dropped) == (1, 1)
@@ -688,7 +703,7 @@ async def test_moq_fabric_source_pulls_two_tracks_on_one_node():
     assert seqs == [3]                  # ADV 1, WD 2, ADV 3
     source.unsubscribe(video.request_id)
     assert not node.subscribed(NS, b"video")
-    assert hv not in node._sinks and ha in node._sinks
+    assert (0, hv) not in node._sinks and (0, ha) in node._sinks
     with pytest.raises(KeyError):
         source.request_update(video.request_id, forward=1)
     source.close()
