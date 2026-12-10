@@ -8,6 +8,7 @@ reviews:
     drafts: true
     base_branches:
       - "^gmarzot-.*$"
+      - "^dev/.*$"
   path_instructions:
     - path: "aiomoqt/**/*.py"
       instructions: >-
