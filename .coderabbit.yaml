@@ -6,6 +6,8 @@ reviews:
   auto_review:
     enabled: true
     drafts: true
+    base_branches:
+      - "^gmarzot-.*$"
   path_instructions:
     - path: "aiomoqt/**/*.py"
       instructions: >-
