@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay starts a Largest Object subscription (drafts 16 and 18) after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; the joining FETCH's objects came on the subscription too.
 - `pub_media` reports a refused announcement at once and stops on Ctrl-C while the stdin or FIFO it publishes from is silent; both waited for the input's next bytes.
 - adaptive_bench `--join-burst 25,50,100` measures one burst of each size: the delay it adds for the viewers already watching, and the joiners' time to a key frame. `--join-cached`: joiners also ask for the current group's cached media.
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
