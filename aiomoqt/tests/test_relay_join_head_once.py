@@ -102,12 +102,11 @@ async def test_a_mid_group_join_gets_the_head_once(mid_group_lane, draft,
         await until(lambda: all(len(fetched.get(r.request_id, [])) >= 2
                                 for r in reqs.values()))
         tail.set()
+        want = [(g, o) for g in range(GROUPS) for o in range(GROUP)
+                if (g, o) > (0, 1)]
         assert await until(lambda: all(
-            (GROUPS - 1, GROUP - 1) in got for got in live.values()))
-        await asyncio.sleep(0.1)
+            set(want) <= set(got) for got in live.values()))
         for name in SIZES:
             assert fetched.get(reqs[name].request_id) == [(0, 0), (0, 1)], (
                 name, fetched)
-            assert sorted(live[name]) == [
-                (g, o) for g in range(GROUPS) for o in range(GROUP)
-                if (g, o) > (0, 1)], (name, sorted(live[name]))
+            assert sorted(live[name]) == want, (name, sorted(live[name]))
