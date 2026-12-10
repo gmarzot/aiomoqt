@@ -1142,7 +1142,8 @@ class SendLane:
     shed streams handed to reset_below() (None: the writer's). With
     `bound` 0 there is no byte bound: offer() neither probes the
     transport nor limits write-through by bytes. A subclass sets `late`
-    to stop write-through until its _over() decides.
+    to stop write-through until its _over() decides. skip_waiting()
+    drops queued groups the writer has not started; nothing is reset.
     """
 
     log = logger
@@ -1164,6 +1165,8 @@ class SendLane:
         self._probe_n = 0
         self.objects = 0
         self.floor = None        # objects of groups below it are not sent
+        self.sending = -1        # newest group handed to the writer
+        self._gap = None         # (lo, hi): groups between are not sent
         self._lost = None        # newest group shed, expired or failed
         self.shed = 0            # objects shed
         self.shed_bytes = 0      # bytes shed, the transport's included
@@ -1271,6 +1274,11 @@ class SendLane:
             if cost and self.gate:
                 self.shed += 1
             return False
+        gap = self._gap
+        if gap is not None and gap[0] < gid < gap[1]:
+            if cost and self.gate:
+                self.shed += 1
+            return False
         bound = self.bound
         if live and bound:
             if gid != self._probe_gid or self._probe_n >= LANE_TX_PROBE:
@@ -1293,6 +1301,8 @@ class SendLane:
                 if whole:
                     items.popleft()
                     self._uncount(held)
+                    if held[0] > self.sending:
+                        self.sending = held[0]
                     self.done += 2
                     if self.on_sent is not None:
                         self.on_sent(held)
@@ -1319,6 +1329,8 @@ class SendLane:
                 asyncio.get_running_loop().call_soon(self._release_held, item)
                 return True
             if sent is not None:
+                if gid > self.sending:
+                    self.sending = gid
                 self.done += 1
                 if sent and self.on_sent is not None:
                     self.on_sent(item)
@@ -1432,6 +1444,40 @@ class SendLane:
                 self.shed_bytes += item[1]
         self.items = kept
 
+    def skip_waiting(self, gid) -> bool:
+        """Drop the queued groups below `gid` that the writer has not
+        started, and their objects still to come; True if any were."""
+        lo = self.sending
+        if self.floor is not None and self.floor - 1 > lo:
+            lo = self.floor - 1
+        if gid - lo < 2:
+            return False
+        kept = deque()
+        n = size = 0
+        for item in self.items:
+            g = item[0]
+            if g.__class__ is not str and lo < g < gid:
+                self._uncount(item)
+                if item[1]:
+                    n += 1
+                    size += item[1]
+                continue
+            kept.append(item)
+        if not n:
+            return False
+        self.items = kept
+        self.shed += n
+        self.shed_bytes += size
+        self._gap = (lo, gid)
+        if self._lost is None or gid - 1 > self._lost:
+            self._lost = gid - 1
+        if not self.shedding:
+            self.shedding = True
+            self.sheds += 1
+            self._log_shed(f"skipping group {lo + 1}" if gid - lo == 2
+                           else f"skipping groups {lo + 1} to {gid - 1}")
+        return True
+
     def _skip(self, gid, count: bool = True) -> None:
         """Send nothing more of groups up to `gid`."""
         floor = gid + 1
@@ -1473,22 +1519,21 @@ class SendLane:
         else:
             self.writer.reset_below(self.floor, self.cut_code)
 
-    def _log_shed(self) -> None:
+    def _log_shed(self, what: Optional[str] = None) -> None:
         """WARNING on the first shed, then one INFO line per SHED_LOG_S
         with the episodes since the last line."""
         now = time.monotonic()
         if self._logged_at is not None and now - self._logged_at < SHED_LOG_S:
             return
         who = f"{self.prefix}{self._who()}"
+        if what is None:
+            what = f"resetting groups below {self.floor}"
         if self._logged_at is None:
-            self.log.warning(
-                f"{who} {self._shed_reason()}: resetting groups below "
-                f"{self.floor}")
+            self.log.warning(f"{who} {self._shed_reason()}: {what}")
         else:
             self.log.info(
                 f"{who} shed {self.sheds - self._logged_sheds} more "
-                f"time(s), last {self._shed_reason()}: resetting groups "
-                f"below {self.floor}")
+                f"time(s), last {self._shed_reason()}: {what}")
         self._logged_at, self._logged_sheds = now, self.sheds
 
     def stop(self) -> bool:
@@ -1661,6 +1706,8 @@ class SendLane:
                         self._lost = gid
                     self.done += 1
                     continue
+                if gid > self.sending:
+                    self.sending = gid
                 end = None
                 if items and ends is not None and ends(item, items[0]):
                     end = items.popleft()

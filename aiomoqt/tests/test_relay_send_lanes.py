@@ -192,11 +192,13 @@ async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
     assert fast.count >= sent - _RATE, (fast.count, sent)
     assert late.count >= _GROUP, late.count
     assert fast_audio.count and slow_audio.count
-    # The slow one shed whole groups; the first episode logs a WARNING.
+    # The slow one shed or skipped whole groups; the first episode logs a
+    # WARNING.
     assert shed > 0 and sheds >= 1, (shed, sheds)
     warned = [r for r in caplog.records
               if "/video request" in r.getMessage()
-              and "resetting groups below" in r.getMessage()]
+              and ("resetting groups below" in r.getMessage()
+                   or "skipping group" in r.getMessage())]
     assert len(warned) == 1, [r.getMessage() for r in warned]
     resets = {k: code for k, (clean, code) in slow.ends.items() if not clean}
     assert resets, slow.ends
@@ -578,6 +580,28 @@ async def test_no_rate_leaves_the_byte_bound_alone():
     await _settle()
 
 
+async def test_skip_waiting_drops_only_the_groups_not_started():
+    writer = _Writer()
+    lane = SendLane(writer, max_bytes=4_000_000)
+    lane.offer(_item(1))         # taken by the writer, which waits
+    await _settle(5)
+    assert lane.busy and lane.sending == 1
+    for gid in (1, 2, 2, 3):
+        lane.offer(_item(gid))
+    assert lane.skip_waiting(3)
+    assert [it[0] for it in lane.items] == [1, 3]
+    assert (lane.shed, lane.shed_bytes, lane.bytes) == (2, 2000, 2000)
+    assert lane.sheds == 1 and lane.floor is None
+    # The rest of the skipped group is dropped; its neighbours are not.
+    assert not lane.offer(_item(2))
+    assert lane.offer(_item(1)) and lane.offer(_item(3))
+    assert lane.shed == 3
+    assert not lane.skip_waiting(3)
+    assert writer.resets == []
+    lane.stop()
+    await _settle()
+
+
 def _lane(track, n=1):
     return relay._RelayLane(track, track.add_downstream(_Fake(), n, n))
 
@@ -656,6 +680,7 @@ class _Clock:
             track, track.add_downstream(_Fake(blocked=True), 1, 1))
         self.lane.deadline = deadline
         self.gid = 0
+        self.sent = []
 
     def offer(self, size, n=1, dt=0.0, group=10):
         """`n` objects `dt` apart, a new group every `group`."""
@@ -670,6 +695,29 @@ class _Clock:
     def drain(self):
         self.lane._drop_below(self.gid + 1, count=False)
 
+    def put(self, gid, oid, size):
+        """One live object of `size` bytes, now."""
+        self.lane.offer(relay._item(gid, True, 0, oid, b"x", None, 128, None,
+                                    None, {}, size, self.now))
+
+    def send(self):
+        """The viewer takes the oldest queued object."""
+        lane = self.lane
+        while lane.items:
+            item = lane.items.popleft()
+            lane._uncount(item)
+            if item[5] is not None:
+                lane.sending = max(lane.sending, item[0])
+                self.sent.append((item[0], item[5], self.now - item[3]))
+                return
+
+    def groups(self):
+        """Objects the viewer took, by group."""
+        got = defaultdict(set)
+        for gid, oid, _lag in self.sent:
+            got[gid].add(oid)
+        return got
+
 
 @pytest.fixture
 def lone_lanes(monkeypatch):
@@ -680,83 +728,93 @@ def lone_lanes(monkeypatch):
     monkeypatch.setattr(relay, "_lane_grown", 0)
 
 
-@pytest.mark.parametrize("mbps,seconds,sheds", [
-    (16, 3.5, False),            # a link that dips for 3.5 s
-    (25, 4.9, False),
-    (40, 3.0, False),
-    (40, 4.0, True),
-    (1000, 0.24, False),         # 30 MB, but inside LANE_CAP_S
-    (1000, 0.3, True),
-])
-async def test_a_lane_inside_its_deadline_sheds_past_lane_cap_bytes(
-        monkeypatch, lone_lanes, caplog, mbps, seconds, sheds):
+def _ticks(c, n, dt, per, size, takes):
+    """`n` ticks `dt` apart, each one object of a `per`-object group; the
+    viewer takes takes(t) objects at tick t."""
+    for t in range(n):
+        gid, oid = divmod(t, per)
+        c.put(gid + 1, oid, size)
+        for _ in range(takes(t)):
+            c.send()
+        relay._time_lanes(c.now)
+        c.now += dt
+
+
+async def test_a_viewer_at_half_rate_gets_whole_groups(monkeypatch,
+                                                       lone_lanes, caplog):
     c = _Clock(monkeypatch)
-    n = int(120 * seconds)
-    c.offer(int(mbps * 1e6 / 8 / 120), n, 1 / 120)
-    assert bool(c.lane.sheds) is sheds, c.lane.bytes
-    rate = mbps * 1e6 / 8 * (relay.LANE_CAP_S + 2 / 120)
-    assert c.lane.bytes <= max(relay.LANE_CAP_BYTES, rate)
-    if sheds:
-        assert c.lane.cut_code == StreamResetCode.DELIVERY_TIMEOUT
-        assert f"at its {relay.LANE_CAP_BYTES}-byte cap" in caplog.text
+    per = 20                     # 2 s groups
+    _ticks(c, 400, 0.1, per, 100_000, lambda t: t % 2)
+    got = c.groups()
+    done = sorted(got)[:-1]      # the last is in flight
+    assert all(got[g] == set(range(per)) for g in done), got
+    assert len(got) >= 8, sorted(got)
+    assert max(lag for *_, lag in c.sent) < 5.0
+    assert c.lane.sheds and c.lane.floor is None
+    warn = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and "skipping" in r.getMessage()]
+    assert len(warn) == 1 and " s behind (deadline 5.0 s), " in warn[0], warn
+    assert "bytes held: skipping group" in warn[0], warn
     c.lane.stop()
 
 
-async def test_a_lane_that_shed_is_held_to_lane_bytes_until_it_keeps_up(
-        monkeypatch, lone_lanes):
+async def test_a_group_larger_than_any_limit_is_not_cut(monkeypatch,
+                                                        lone_lanes):
     c = _Clock(monkeypatch)
-    lane, size = c.lane, 100_000
-    c.offer(size, 200, 0.01)
-    assert lane.sheds == 1
-    # Never drained: it sheds at LANE_BYTES, however long that lasts.
-    for _ in range(4):
-        c.offer(size, 100, 0.03)
-        assert lane.bytes <= relay.LANE_BYTES
-    # Kept up, but for less than its deadline.
-    c.drain()
-    c.offer(size, 10, 0.2)
-    c.drain()
-    shed = lane.shed
-    c.offer(size, 60, 0.01)
-    assert lane.shed > shed and lane.bytes <= relay.LANE_BYTES
-    # Kept up for its deadline: the whole allowance again.
-    c.drain()
-    c.now += 5.1
-    shed = lane.shed
-    c.offer(size, 150, 0.01)
-    assert lane.shed == shed and lane.bytes > relay.LANE_BYTES
+    lane, per, peak = c.lane, 200, 0   # 40 MB groups, 2 s each
+    for t in range(520):
+        gid, oid = divmod(t, per)
+        c.put(gid + 1, oid, 200_000)
+        if (t + 1) * 2 // 5 > t * 2 // 5:
+            c.send()
+        if t < 2 * per:
+            peak = max(peak, lane.bytes)
+            assert lane.shed == 0
+        relay._time_lanes(c.now)
+        c.now += 0.01
+    assert peak > 16 << 20
+    got = c.groups()
+    # Group 2 waited behind group 1 until group 3 began.
+    assert sorted(got) == [1, 3] and got[1] == set(range(per))
+    assert lane.floor is None
     lane.stop()
 
 
-async def test_a_late_lane_is_held_to_lane_bytes_too(monkeypatch, lone_lanes):
-    c = _Clock(monkeypatch, deadline=1.0)
-    c.offer(1000, 2)
-    c.now += 1.5
-    relay._time_lanes(c.now)
-    c.offer(1000)
-    assert c.lane.sheds == 1 and not c.lane._capped
-    c.offer(100_000, 60, 0.01)
-    assert c.lane.bytes <= relay.LANE_BYTES and c.lane._capped
+async def test_a_dip_costs_the_group_that_waited_through_it(monkeypatch,
+                                                            lone_lanes):
+    c = _Clock(monkeypatch)
+    per = 20
+    # Twice the track's rate, except for 3.5 s from t = 1 s.
+    _ticks(c, 120, 0.1, per, 100_000, lambda t: 0 if 10 <= t < 45 else 2)
+    got = c.groups()
+    assert sorted(got) == [1, 3, 4, 5, 6], sorted(got)
+    assert all(got[g] == set(range(per)) for g in (1, 3, 4, 5))
+    assert c.lane.floor is None
     c.lane.stop()
 
 
-async def test_an_old_transport_count_neither_sheds_nor_holds_a_lane(
-        monkeypatch, lone_lanes):
+async def test_small_groups_jump_to_the_newest_after_a_stall(monkeypatch,
+                                                             lone_lanes):
     c = _Clock(monkeypatch)
-    lane = c.lane
-    # Read while the transport was full, which it no longer is.
-    lane.tx_bytes = relay.LANE_CAP_BYTES
-    c.offer(1000)
-    assert lane.sheds == 0 and lane.tx_bytes == 0
-    lane._tight_until = until = c.now + 1.0
-    lane.tx_bytes = relay.LANE_BYTES - 5000
-    c.offer(1000)
-    assert lane._tight_until == until and lane.tx_bytes == 0
-    c.tx = relay.LANE_BYTES - 5000
-    lane.tx_bytes = c.tx
-    c.offer(1000)
-    assert lane._tight_until == c.now + 5.0
-    lane.stop()
+    # Audio: 10 frames of 20 ms per group; the viewer stops for 1 s.
+    _ticks(c, 150, 0.02, 10, 400, lambda t: 0 if 50 <= t < 100 else 2)
+    after = [lag for gid, _oid, lag in c.sent if gid > 5]
+    assert after and after[0] < 0.5, after[:3]
+    assert max(after) < 0.5
+    got = c.groups()
+    assert {6, 7, 9} & set(got) == set(), sorted(got)
+    assert c.lane.sheds and c.lane.floor is None
+    c.lane.stop()
+
+
+async def test_the_deadline_still_cuts_the_group_in_flight(monkeypatch,
+                                                           lone_lanes):
+    c = _Clock(monkeypatch)
+    # The viewer takes the first object, then nothing.
+    _ticks(c, 70, 0.1, 20, 100_000, lambda t: t == 0)
+    assert c.lane.floor is not None
+    assert c.lane.cut_code == StreamResetCode.DELIVERY_TIMEOUT
+    c.lane.stop()
 
 
 async def test_the_budget_is_counted_as_the_lanes_grow(monkeypatch, lone_lanes):
@@ -785,12 +843,9 @@ async def test_the_budget_is_counted_as_the_lanes_grow(monkeypatch, lone_lanes):
 
 @requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-async def test_a_slow_viewer_of_two_fast_tracks_stays_inside_the_cap(
+async def test_a_slow_viewer_of_two_fast_tracks_gets_whole_groups(
         use_quic, relay_tables, monkeypatch):
-    # Inside the 5 s lag limit throughout: only the byte limits can shed.
-    cap, tight = 600_000, 200_000
-    monkeypatch.setattr(relay, "LANE_CAP_BYTES", cap)
-    monkeypatch.setattr(relay, "LANE_BYTES", tight)
+    # A third of the track's rate, inside the 5 s lag limit throughout.
     port = _BASE_PORT + 24 + 2 * (not use_quic)
     names = ("video", "alt")
     fast = {n: _Sub() for n in names}
@@ -811,21 +866,24 @@ async def test_a_slow_viewer_of_two_fast_tracks_stays_inside_the_cap(
             await slow[name].subscribe(s_slow, name)
         ds = [next(d for d in t.downstream if id(d.session) not in before)
               for t in tracks]
-        _slow_down(ds[0].session, delay=0.5)
-        held = [0, 0]
-        for _ in range(350):
-            await asyncio.sleep(0.01)
-            held = [max(h, d.lane.bytes if d.lane else 0)
-                    for h, d in zip(held, ds)]
+        _slow_down(ds[0].session, delay=0.1)
+        await asyncio.sleep(3.5)
         sheds = [d.lane.sheds for d in ds]
         sent = [t._objects_in for t in tracks]
 
     assert all(sheds), sheds
-    assert all(tight < h <= cap + _OBJ + 1000 for h in held), held
     for i, name in enumerate(names):
         assert fast[name].count >= sent[i] - _RATE, (fast[name].count, sent)
-        codes = {code for clean, code in slow[name].ends.values() if not clean}
-        assert codes <= {StreamResetCode.DELIVERY_TIMEOUT}, slow[name].ends
+        got = defaultdict(set)
+        for (gid, _sg), oids in slow[name].objects.items():
+            got[gid] |= oids
+        # The first group may start mid-group; the last is in flight.
+        middle = sorted(got)[1:-1]
+        assert middle and all(got[g] == set(range(5)) for g in middle), got
+        assert len(got) < (max(got) - min(got) + 1), sorted(got)
+        # Skipped groups were never started: nothing to reset.
+        assert all(clean for clean, _code in slow[name].ends.values()), \
+            slow[name].ends
 
 
 @requires_certs

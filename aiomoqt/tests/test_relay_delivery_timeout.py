@@ -320,8 +320,9 @@ async def test_subscribe_and_update_set_the_timeout(
         await asyncio.sleep(1.5)
         video, audio = ds["video"].lane, ds["audio"].lane
         assert (video.deadline, audio.deadline) == (60.0, 0.5)
-        # The session is slow on both tracks; only audio has 0.5 s.
-        assert video.expired == 0 and video.sheds == 0
+        # The session is slow on both tracks; only audio has 0.5 s. Video
+        # may skip groups it has not started, but resets none.
+        assert video.expired == 0 and not subs["video"].resets
         assert audio.expired + audio.sheds > 0, audio.expired
         reply = viewer.request_update(
             rid, parameters={ParamType.DELIVERY_TIMEOUT: 200},
