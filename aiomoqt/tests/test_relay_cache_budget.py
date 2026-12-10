@@ -80,7 +80,7 @@ def _session(draft=18):
     s.fetch_ok = lambda **kw: None
 
     async def _serve(request_id, objects, group_order=None, fin=True,
-                     stream_priority=None):
+                     stream_priority=None, place=None):
         s._served.append(list(objects))
         return 0
     s.serve_fetch = _serve

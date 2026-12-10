@@ -9,8 +9,8 @@ from asyncio import Future
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import (Any, Callable, Dict, List, Optional, Set, cast,
-                    Tuple, Type, Union)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set,
+                    cast, Tuple, Type, Union)
 
 from aiopquic.quic.connection import (
     QuicConnection as _AioPQuicConnection, QuicErrorCode, stream_is_unidirectional,
@@ -71,6 +71,9 @@ from aiopquic.asyncio.webtransport import (
     _EVT_WT_STREAM_RESET, _EVT_WT_STOP_SENDING,
     _EVT_WT_DATAGRAM, _EVT_WT_SESSION_CLOSED,
 )
+
+if TYPE_CHECKING:
+    from .delivery import FillPlace
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -4268,6 +4271,17 @@ class _MOQTSessionMixin:
                 return rid
         return None
 
+    def _fetch_stream_sending(self, request_id: int) -> Optional[int]:
+        """The data stream of a FETCH served here while it is written or
+        the transport still holds some of it, else None."""
+        sid = (self._served_fetch_streams or {}).get(request_id)
+        if sid is None:
+            sid = (self._written_fetch_streams or {}).get(request_id)
+            used = getattr(self._quic, 'tx_data_ring_used', None)
+            if sid is not None and not (used is not None and used(sid)):
+                return None
+        return sid
+
     def _note_written_fetch(self, request_id: int, stream_id: int) -> None:
         written = self._written_fetch_streams
         if written is None:
@@ -6327,7 +6341,8 @@ class _MOQTSessionMixin:
     async def serve_fetch(self, request_id: int, objects, *,
                           group_order: int = GroupOrder.ASCENDING,
                           fin: bool = True,
-                          stream_priority: Optional[int] = None) -> int:
+                          stream_priority: Optional[int] = None,
+                          place: Optional['FillPlace'] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -6338,8 +6353,12 @@ class _MOQTSessionMixin:
         fetch_ok() first (its End Location must be known). Returns the
         stream id. Cancelled mid-way, it resets the stream (§5.2); a
         failure resets it too. `stream_priority` is the stream's transport
-        band; None leaves the session default."""
+        band; None leaves the session default. `place` ranks the stream
+        among its subscription's live streams and gives its band."""
         stream_id = await self.open_uni_stream()
+        if place is not None:
+            place.stream_id = stream_id
+            stream_priority = place.band()
         if stream_priority is not None:
             self.set_stream_priority(stream_id, stream_priority)
         header = FetchHeader(request_id=request_id)
@@ -6347,6 +6366,8 @@ class _MOQTSessionMixin:
         if self._served_fetch_streams is None:
             self._served_fetch_streams = {}
         self._served_fetch_streams[request_id] = stream_id
+        group = rank = None
+        retry = 0
         try:
             await self.stream_write_drain(
                 stream_id, header.serialize(prof=self._profile).data)
@@ -6354,6 +6375,11 @@ class _MOQTSessionMixin:
                 if (obj.end_of_range is None
                         and obj.status not in (None, ObjectStatus.NORMAL)):
                     continue
+                if (place is not None and obj.end_of_range is None
+                        and (obj.group_id != group or retry)):
+                    group = obj.group_id
+                    rank, retry = await self._fill_rank(stream_id, place,
+                                                        group, rank, retry)
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
                 await self.stream_write_drain(stream_id, buf.data)
@@ -6389,10 +6415,48 @@ class _MOQTSessionMixin:
             self.stream_fin(stream_id)
         return stream_id
 
+    # Tries of a stream chain post the transport refused, one an object.
+    PLACE_TRIES = 8
+
+    async def _fill_rank(self, stream_id: int, place: 'FillPlace',
+                         group: int, rank: Optional[int],
+                         retry: int) -> Tuple[int, int]:
+        """Rank a fill's stream for its objects of `group`, from `rank`;
+        the rank and the tries left of a refused post."""
+        want = place.rank(group)
+        if not place.chain or want == rank and not retry:
+            return rank, 0
+        if want != rank:
+            if rank is not None:
+                # What it holds of the groups before keeps their place.
+                await self._stream_sent(stream_id)
+            retry = self.PLACE_TRIES
+        if not place.chain or self.set_stream_chain(stream_id, place.chain,
+                                                    want):
+            return want, 0
+        return want, retry - 1
+
+    async def _stream_sent(self, stream_id: int) -> None:
+        """Wait until the transport has taken what was written to the
+        stream into packets, or the stream or session is gone."""
+        quic = self._quic
+        used = getattr(quic, 'tx_data_ring_used', None)
+        if used is None or not used(stream_id):
+            return
+        event = quic.get_tx_data_drain_event(stream_id)
+        while used(stream_id) and self._session_writable():
+            event.clear()
+            quic.set_tx_data_drain_pending(stream_id)
+            if not used(stream_id):
+                quic.clear_tx_data_drain_pending(stream_id)
+                break
+            await event.wait()
+
     async def serve_fill(self, msg, history, largest, *,
                          subscription_filter: Optional[LocationFilter] = None,
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
+                         place: Optional['FillPlace'] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -6423,7 +6487,8 @@ class _MOQTSessionMixin:
                          else FETCH_FLAGS_END_UNKNOWN))
         return await self.serve_fetch(msg.request_id, objects,
                                       group_order=int(order),
-                                      stream_priority=stream_priority)
+                                      stream_priority=stream_priority,
+                                      place=place)
 
     def fetch_error(
         self,
