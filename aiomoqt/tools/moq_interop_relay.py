@@ -1316,6 +1316,18 @@ class _ObjectCache:
                             None if st < 0 else _OBJECT_STATUS.get(st, st)))
         return out
 
+    def arrivals(self, lo, hi=None) -> dict:
+        """(group, object) -> arrival of the objects of groups `lo`
+        through `hi`."""
+        out = {}
+        colsl, bornl = self._cols, self._born
+        for k, a, b in self._ranges(lo, hi):
+            cols, born = colsl[k], bornl[k]
+            for j in range(a, b):
+                x = j * _STRIDE
+                out[cols[x], cols[x + 2]] = born[j]
+        return out
+
     def _span(self, lo, hi) -> list:
         """(held block, index) of the objects of groups `lo` through
         `hi`."""
@@ -4270,6 +4282,11 @@ class _RelayedTrack:
         oids = [oid for oid, _ in self._cache.group_oids(group_id)]
         return max(start, (group_id, max(oids) if oids else 0))
 
+    def arrivals(self, start, end) -> dict:
+        """(group, object) -> arrival of the cached objects of the groups
+        from `start` through `end`."""
+        return self._cache.arrivals(start[0], None if end is None else end[0])
+
     def cached_range(self, start, end):
         """Cached objects within [start, end], each (group, object)
         inclusive; `end` None means to the live edge. In Location order,
@@ -6456,7 +6473,11 @@ async def _serve_fill(track, d, request_id, fill, rng,
         objs = _filtered(objs, filters)
         if order == int(GroupOrder.DESCENDING):
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
-        served = _counted_fetch(objs, track, source, up_keys)
+        # §3.4: the fill inherits the subscription's delivery timeout.
+        timeout = track._timeout_s(d)
+        served = _counted_fetch(objs, track, source, up_keys,
+                                track.arrivals(start, end) if timeout
+                                else None)
         if unknown:
             served = _marked(served, unknown, order, session._profile,
                              None if tail is not None else (start, end),
@@ -6470,7 +6491,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
         d.filling.keep(request_id, place)
         try:
             await session.serve_fetch(request_id, served, group_order=order,
-                                      place=place)
+                                      place=place, delivery_timeout=timeout)
         finally:
             place.served()
         logger.info(f"relay: fill {track.key} request {request_id} served "
@@ -7514,15 +7535,18 @@ _fetch_bytes = {"cache": 0, "upstream": 0}
 _fetch_count = 0
 
 
-def _counted_fetch(objs, track, source, upstream=()):
+def _counted_fetch(objs, track, source, upstream=(), arrivals=None):
     """FetchObjects for serve_fetch(); each payload is counted once the
     next is asked for, i.e. written with the FETCH not cancelled. The
-    Locations in `upstream` count as upstream whatever `source`."""
+    Locations in `upstream` count as upstream whatever `source`.
+    `arrivals` maps Locations to their arrival time."""
     for gid, sgid, oid, payload, exts, prio, status in objs:
         payload = payload or b""
         yield FetchObject(group_id=gid, subgroup_id=sgid, object_id=oid,
                           publisher_priority=prio, extensions=exts,
-                          payload=payload, status=status)
+                          payload=payload, status=status,
+                          arrival=(None if arrivals is None
+                                   else arrivals.get((gid, oid))))
         src = "upstream" if (gid, oid) in upstream else source
         _fetch_bytes[src] += len(payload)
         if track is not None:
