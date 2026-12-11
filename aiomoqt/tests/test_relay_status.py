@@ -1001,8 +1001,11 @@ def test_stream_backlog_sums_transports_and_tolerates_old_aiopquic():
 
 
 def test_lane_budget_warning_carries_the_stream_backlog(monkeypatch, caplog):
+    class _Track:
+        _lane_peak = 0
+
     class _Lane:
-        track, bytes, tx_bytes = "t", 2000, 0
+        track, bytes, tx_bytes = _Track(), 2000, 0
 
         def _set_bound(self):
             pass
