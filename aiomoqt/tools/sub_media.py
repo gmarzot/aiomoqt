@@ -15,7 +15,8 @@ One publisher session at a time: when it closes, the next one to
 announce -N (pub_media --reconnect) takes its place, the tracks are
 subscribed again through it and the run goes on, counting a reconnect.
 A restarted publisher whose groups start again below those seen is
-taken from its first object.
+taken from its first object; a track it does not publish yet is asked
+for again, 0.5 s later and then up to every 5 s, while it is up.
 
 Reads the catalog track, subscribes every media track it describes
 (--packaging narrows to one packaging), and writes:
@@ -1661,7 +1662,7 @@ async def run(args):
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
                 delivery_timeout=delivery_timeout, deadline_ms=deadline,
-                publisher_restarts=True)
+                publisher_restarts=True, retry_refused=True)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),

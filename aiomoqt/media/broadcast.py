@@ -1129,6 +1129,9 @@ _KEEP_GROUPS = 8
 FIRST_OBJECT_SPAN_S = 3.0
 # FAILOVER: how long attach() waits for the first relay listed to come up.
 LEAD_WAIT_S = 2.0
+# retry_refused: the first wait before subscribing again, and the longest.
+RETRY_FIRST_S = 0.5
+RETRY_MAX_S = 5.0
 
 MERGE = "merge"
 FAILOVER = "failover"
@@ -1153,6 +1156,8 @@ class _Feed(ArrivalClock):
         self.copies = 0
         # Back after a loss: its first object may show a restart.
         self.back = False
+        # retry_refused: the last wait before subscribing again, or 0.
+        self.retry_s = 0.0
 
 
 class _FeedTrack(SubscribedTrack):
@@ -1542,7 +1547,11 @@ class MsftsFeeds:
     With `publisher_restarts`, a feed that comes back while no other
     carries the track, and whose first object is in a group below the
     newest taken, carries a publisher that started the track again: the
-    track starts over from that object (`restarts`)."""
+    track starts over from that object (`restarts`). With
+    `retry_refused`, a subscription refused through a session that stays
+    up is asked again through it RETRY_FIRST_S later, then twice as long
+    each time up to RETRY_MAX_S, until it is made or the session closes,
+    instead of on_lost(key)."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -1550,11 +1559,13 @@ class MsftsFeeds:
                  on_subscribed: Optional[Callable] = None,
                  delivery_timeout: int = 0,
                  deadline_ms: Optional[int] = None,
-                 publisher_restarts: bool = False):
+                 publisher_restarts: bool = False,
+                 retry_refused: bool = False):
         if mode not in HA_MODES:
             raise ValueError(f"mode {mode!r}")
         self.mode = mode
         self.publisher_restarts = publisher_restarts
+        self.retry_refused = retry_refused
         self.restarts = 0
         self.feeds: Dict[Any, _Feed] = {k: _Feed(k) for k in keys}
         self.setup_timeout = setup_timeout
@@ -1600,6 +1611,7 @@ class MsftsFeeds:
         if f.session is not None:
             self.down(key)
         f.session = session
+        f.retry_s = 0.0
         f.ups += 1
         if f.ups > 1:
             self.rejoins += 1
@@ -1748,10 +1760,12 @@ class MsftsFeeds:
                 f.sub = None
                 self._fold(f)
                 self.merge.drop(f.key)
-            logger.warning(f"MsftsFeeds: {f.key}: subscribe failed: {e}")
+            (logger.debug if f.retry_s else logger.warning)(
+                f"MsftsFeeds: {f.key}: subscribe failed: {e}")
             self._refused(f, session, e)
             return
         f.subscribing = False
+        f.retry_s = 0.0
         if f.sub is not sub or f.session is not session:
             return
         session.register_stream_end_handler(
@@ -1770,7 +1784,8 @@ class MsftsFeeds:
 
     def _refused(self, f: _Feed, session, err: Exception) -> None:
         """A subscription through `f` failed: try a standby (FAILOVER),
-        and re-dial `f` to retry it later."""
+        and re-dial `f` to retry it later, or with `retry_refused` ask
+        again through the same session."""
         if self._closing:
             return
         if self.mode == FAILOVER and self.active == f.key:
@@ -1779,8 +1794,28 @@ class MsftsFeeds:
                 g.sub is not None or g.subscribing
                 for g in self.feeds.values()):
             self._first.set_exception(err)
-        if f.session is session and self.on_lost is not None:
+        if f.session is not session:
+            return
+        if self.retry_refused:
+            f.retry_s = (min(f.retry_s * 2, RETRY_MAX_S) if f.retry_s
+                         else RETRY_FIRST_S)
+            asyncio.get_running_loop().call_later(
+                f.retry_s, self._resubscribe, f, session)
+        elif self.on_lost is not None:
             self.on_lost(f.key)
+
+    def _resubscribe(self, f: _Feed, session) -> None:
+        """retry_refused: subscribe through `f` again while `session` is
+        still its session."""
+        if (self._closing or f.session is not session or f.sub is not None
+                or f.subscribing):
+            return
+        if self.mode == FAILOVER:
+            if self.active is None:
+                self.active = f.key
+            elif self.active != f.key:
+                return
+        self._subscribe(f)
 
     def _repair_sources(self) -> list:
         """Sessions a repair may fall back to: carrying feeds first, then
@@ -2080,8 +2115,8 @@ class MediaFeeds:
     on_subscribed(session) runs as each subscription is made; `closed`
     resolves once every track has ended. `repair_s` is the FETCH budget
     of the tracks that do not repair themselves (all but mpeg2ts);
-    `delivery_timeout`, `deadline_ms` and `publisher_restarts` are as
-    MsftsFeeds'."""
+    `delivery_timeout`, `deadline_ms`, `publisher_restarts` and
+    `retry_refused` are as MsftsFeeds'."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -2089,7 +2124,8 @@ class MediaFeeds:
                  on_subscribed: Optional[Callable] = None,
                  delivery_timeout: int = 0,
                  deadline_ms: Optional[int] = None,
-                 publisher_restarts: bool = False):
+                 publisher_restarts: bool = False,
+                 retry_refused: bool = False):
         if mode not in HA_MODES:
             raise ValueError(f"mode {mode!r}")
         self.mode = mode
@@ -2102,6 +2138,7 @@ class MediaFeeds:
         self.delivery_timeout = delivery_timeout
         self.deadline_ms = deadline_ms
         self.publisher_restarts = publisher_restarts
+        self.retry_refused = retry_refused
         self.on_lost = on_lost
         self.on_subscribed = on_subscribed
         self.rejoins = 0
@@ -2133,7 +2170,8 @@ class MediaFeeds:
                         on_subscribed=self._subscribed,
                         delivery_timeout=self.delivery_timeout,
                         deadline_ms=self.deadline_ms,
-                        publisher_restarts=self.publisher_restarts)
+                        publisher_restarts=self.publisher_restarts,
+                        retry_refused=self.retry_refused)
         # One wait for the first relay, shared by every track.
         if self._wait_by is None:
             self._wait_by = _now() + LEAD_WAIT_S

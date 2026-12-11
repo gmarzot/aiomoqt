@@ -9,11 +9,13 @@ import contextlib
 import io
 import json
 import sys
+import threading
 import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
     FAILOVER, MsftsFeeds, _LocRepair, delivery_timeout_params,
 )
@@ -411,6 +413,42 @@ async def test_old_objects_from_a_publisher_that_stayed_are_dropped(
     assert got == _locs(range(13))
 
 
+@pytest.mark.parametrize('retry', [True, False], ids=['retry', 'redial'])
+async def test_a_refused_subscription_is_asked_again_while_the_session_is_up(
+        monkeypatch, retry):
+    """retry_refused: a refused subscription is asked again through the
+    same session, the waits doubling up to the cap, until that session
+    closes. Without it, on_lost() re-dials and nothing is retried."""
+    monkeypatch.setattr(broadcast, 'RETRY_FIRST_S', 0.02)
+    monkeypatch.setattr(broadcast, 'RETRY_MAX_S', 0.05)
+    loop = asyncio.get_running_loop()
+    asked = []
+
+    def subscribe(self, f):
+        asked.append(loop.time())
+        self._refused(f, f.session, RuntimeError('track not published'))
+    monkeypatch.setattr(MsftsFeeds, '_subscribe', subscribe)
+    feeds = MsftsFeeds(FAILOVER, ['p'], retry_refused=retry)
+    feeds._first.set_result(None)
+    feeds.track = MsftsTrackSubscriber(_FakeSession(), 'ns', 't')
+    lost = []
+    feeds.on_lost = lost.append
+    feeds.up('p', _FakeSession())
+    await asyncio.sleep(0.25)
+    if not retry:
+        assert len(asked) == 1 and lost == ['p']
+        return
+    assert not lost
+    gaps = [b - a for a, b in zip(asked, asked[1:])]
+    assert len(gaps) >= 4, gaps
+    for gap, want in zip(gaps, (0.02, 0.04, 0.05, 0.05)):
+        assert want * 0.9 <= gap < want + 0.06, gaps
+    feeds.down('p')
+    n = len(asked)
+    await asyncio.sleep(0.15)
+    assert len(asked) == n
+
+
 # -- sub_media -Q/-W with a restarted publisher -----------------------------
 
 def _listening(monkeypatch):
@@ -539,9 +577,17 @@ async def test_listener_takes_a_restarted_ts_publisher(monkeypatch, capsys,
                                                        tmp_path):
     """The same for an mpeg2ts track played out on its PCR: the new
     run's packets are on time, its PCR start is one discontinuity. The
-    track is named, so the new run publishes it before its PSI."""
+    new run publishes the track only once its PSI comes, 1.5 s after it
+    starts: the subscription refused before is asked again."""
     listening = _listening(monkeypatch)
     back, restarted = _spy_restarts(monkeypatch)
+    refused = []
+    on_refused = MsftsFeeds._refused
+
+    def spy(self, f, session, err):
+        refused.append(time.monotonic())
+        return on_refused(self, f, session, err)
+    monkeypatch.setattr(MsftsFeeds, '_refused', spy)
     frames = []
     on_frame = sub_media._TsLane.on_frame
 
@@ -557,25 +603,36 @@ async def test_listener_takes_a_restarted_ts_publisher(monkeypatch, capsys,
                      '--bind', 'localhost', '--cert', CERT, '--key', KEY,
                      '--draft', '18', '-N', ns, '--ts-out',
                      str(tmp_path / 'out.ts'), '--ts-playout', '300',
-                     '--analyze', '-i', '1', '-t', '7')
+                     '--analyze', '-i', '1', '-t', '8')
     runs = []
+    psi = []
+    go = threading.Event()
+
+    def start():
+        psi.append(time.monotonic())
+        go.set()
 
     def pub_args():
         d = tmp_path / f'run{len(runs)}'
         d.mkdir()
         runs.append(d)
+        if len(runs) > 1:
+            asyncio.get_running_loop().call_later(1.5, start)
         return _argv(monkeypatch, 'pub_media', f'moqt://localhost:{port}/',
                      '-k', '--pub-ns', '--draft', '18', '-N', ns, '--ts',
-                     _paced_fifo(d, data, 6.0), '--msfts', '--msfts-track',
-                     'program-1', '--stats', '0', '--reconnect')
+                     _paced_fifo(d, data, 6.0, go if len(runs) > 1 else None),
+                     '--msfts', '--stats', '0', '--reconnect')
     sub = asyncio.create_task(sub_media.run(sub_args))
     await asyncio.wait_for(listening.wait(), 10)
     rc, cut = await _restart_publisher(sub, pub_args, lambda: frames, 2.5)
     cap = capsys.readouterr()
     assert rc == 0, cap.err
     assert 'publisher: 1 reconnects' in cap.err
+    assert psi and [t for t in refused if cut < t < psi[0]], refused
     _check_restart(frames, back, cut, 'program-1')
     assert restarted == ['program-1']
+    first = next(t for t, _g, _o in frames if t > psi[0])
+    assert first - psi[0] < 3.0, first - psi[0]
     summary = [json.loads(ln) for ln in cap.out.splitlines()
                if ln.startswith('{')][-1]
     assert summary['type'] == 'summary' and summary['reconnects'] == 1
