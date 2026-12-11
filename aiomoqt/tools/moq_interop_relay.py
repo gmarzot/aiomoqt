@@ -6261,16 +6261,16 @@ def _resolve_against(msg, seen, track):
 
 def _window_largest(msg, largest, track):
     """The Largest the subscription's window resolves against: `largest`,
-    except that Largest Object, and a Next Object with a fill, start
-    after the Largest the reply reports, where a joining FETCH (d18
-    §10.12.2.1) or the fill (d22 §3.4) ends, so no Object comes on
-    both."""
+    except that Largest Object, Next Group Start and Next Object resolve
+    against the Largest the reply reports (d18 §5.1.2, d22 §3.1.4,
+    §9.20.17), where a joining FETCH (d18 §10.12.2.1) or a fill (d22
+    §3.4) ends, so no Object comes on both."""
     lf = getattr(msg, "location_filter", None)
     if lf is None:
-        if getattr(msg, "filter_type", None) == FilterType.LATEST_OBJECT:
+        if getattr(msg, "filter_type", None) in (
+                FilterType.LATEST_OBJECT, FilterType.NEXT_GROUP_START):
             return track.largest
-    elif (lf.type == LocationFilterType.NEXT_OBJECT
-            and D20ParamType.FILL_PARAMETERS in (msg.parameters or {})):
+    elif lf.type == LocationFilterType.NEXT_OBJECT:
         return track.largest
     return largest
 
