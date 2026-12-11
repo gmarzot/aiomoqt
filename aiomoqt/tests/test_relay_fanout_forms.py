@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt import subgroup_fanout
 from aiomoqt.context import profile_for
 from aiomoqt.messages.data import ObjectHeader, SubgroupHeader
 from aiomoqt.tools import moq_interop_relay as relay
@@ -195,7 +196,7 @@ async def test_fanout_off_lanes_hold_the_group_end_as_before(
         track = fake_relay(viewers, fanout=True)
     else:
         track = fake_relay(viewers, fanout=True)
-        monkeypatch.setattr(relay, "_DestSet", _NoDestSet)
+        monkeypatch.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         monkeypatch.setattr(relay, "_fanout_paused", True)
     seen = _lanes_at_first(monkeypatch, track)
     await _burst_feed(track, viewers, end, groups, objects)
@@ -362,6 +363,6 @@ async def test_two_tracks_form_fanouts_on_both_group_ends(use_quic,
         assert len(formed) >= _GROUPS - 2, (name, formed)
     with monkeypatch.context() as m:
         m.setattr(relay, "_fanout", False)
-        m.setattr(relay, "_DestSet", _NoDestSet)
+        m.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         off, _tracks = await _forms_run(port + 1, use_quic)
     assert off == on

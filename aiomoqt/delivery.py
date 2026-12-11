@@ -1390,6 +1390,8 @@ class SendLane:
         self._whole = (getattr(writer, "send_whole_nowait", None)
                        if self.write_through else None)
         self._held = None
+        # Until when it joins no fanout, having fallen behind; 0 for none.
+        self._cold_until = 0.0
         self.task = asyncio.ensure_future(self._run())
         self.task.add_done_callback(self._ended)
 
@@ -1437,6 +1439,25 @@ class SendLane:
     @property
     def idle(self) -> bool:
         return not self.items and not self.busy
+
+    def in_step(self, group_id: int) -> bool:
+        """The peer can take an object of `group_id` ahead of the lane:
+        nothing is outstanding but live items of earlier groups, there is
+        no byte bound, and it has not fallen behind within its deadline."""
+        floor = self.floor
+        return (not self.busy and not self.bound
+                and (floor is None or floor <= group_id)
+                and not (self.items and any(
+                    it[0].__class__ is str or it[0] >= group_id or not it[2]
+                    for it in self.items))
+                and not (self._cold_until
+                         and self._cold_until > time.monotonic()))
+
+    def cool(self, now: float) -> None:
+        """Fell behind: not in step for a deadline. Without one the byte
+        bound already keeps it out."""
+        if self._deadline is not None:
+            self._cold_until = now + self._deadline
 
     @property
     def opening(self) -> bool:
