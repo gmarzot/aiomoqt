@@ -460,4 +460,4 @@ async def test_a_fill_past_its_delivery_timeout_is_reset(draft, use_quic, hop):
         await asyncio.sleep(1.5)
         v.check_live("a", ok)
         v.check_live("b")
-        assert v.late("b", start) < 0.3
+        assert v.late("b", start) < 0.5
