@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media -Q/-W` goes on when the publisher process restarts and numbers its groups from 0 again; it delivered nothing until the new group numbers passed the old ones, and `--ts-playout` counted the new packets late. `MediaFeeds` and `MsftsFeeds` take `publisher_restarts`.
 - aiomoqt-relay starts Next Object (drafts 20 and 22) and Next Group Start (drafts 16 and 18) subscriptions after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; a fill added later by REQUEST_UPDATE repeated the head, and Next Group Start began at group 0.
 - A fill keeps its subscription's OBJECT_DELIVERY_TIMEOUT (drafts 20 and 22), from aiomoqt-relay and from publishers: an object that arrived longer ago is not sent, and the fill stream is reset with DELIVERY_TIMEOUT. `serve_fetch()` and `serve_fill()` take `delivery_timeout`.
 - Fills and joining FETCHes go among their subscription's live streams by d22 §5.1.2 rules 3 and 4, from aiomoqt-relay and from publishers under `stream_scheduling="chain"` (the default): a fill's objects of a group go before live objects of that group, and an ascending fill under an ascending subscription goes before live; a draft 18 joining FETCH at the subscription's priority is ordered the same way. Fill streams move with their subscription's priority, and a fill that names no group order takes the publisher's default.
