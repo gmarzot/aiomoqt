@@ -6,6 +6,7 @@ through the relay."""
 import asyncio
 import contextlib
 import struct
+import sys
 
 import pytest
 
@@ -13,13 +14,15 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset
 from aiomoqt.delivery import FillPlace
 from aiomoqt.media.broadcast import delivery_timeout_params
+from aiomoqt.media.msfts import MsftsTrackSubscriber
 from aiomoqt.messages import FetchHeader
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._slow_link import SlowLink
+from aiomoqt.tests.test_msfts import ts
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack
+from aiomoqt.track import PublishedTrack, _Subscription
 from aiomoqt.types import (GroupOrder, MOQTMessageType, ParamType,
                            StreamResetCode)
 
@@ -461,3 +464,53 @@ async def test_a_fill_past_its_delivery_timeout_is_reset(draft, use_quic, hop):
         v.check_live("a", ok)
         v.check_live("b")
         assert v.late("b", start) < 0.3
+
+
+@_PATHS
+async def test_a_media_join_keeps_a_head_older_than_its_timeout(
+        monkeypatch, draft, use_quic, hop):
+    """The open group began longer ago than the MPEG-TS viewer's delivery
+    timeout: it still comes whole, live follows it with nothing lost, and
+    the timeout is set once live has caught up."""
+    if draft < 20:
+        pytest.skip("a joining FETCH carries no delivery timeout")
+    here = sys.modules[__name__]
+    monkeypatch.setattr(here, "_SIZE", 940)
+    monkeypatch.setattr(here, "_stamp", lambda at: ts(
+        0x100, b"", pcr=int(at * 27_000_000)) + ts(0x100, b"x" * 184) * 4)
+    remember = PublishedTrack._remember
+    monkeypatch.setattr(
+        PublishedTrack, "_remember", lambda self, g, o, _payload, **kw:
+        remember(self, g, o, ts(0x100, b"x" * 184) * 5, **kw))
+    taken = []
+    for cls, method, name in (
+            (relay._Downstream, "take_timeout", "timeout"),
+            (_Subscription, "take_timeouts", "object_timeout")):
+        def take(self, *a, _take=getattr(cls, method), _name=name):
+            changed = _take(self, *a)
+            if getattr(self, _name):
+                taken.append((asyncio.get_running_loop().time(),
+                              getattr(self, _name)))
+            return changed
+        monkeypatch.setattr(cls, method, take)
+    async with _path(_port(10, draft, use_quic, hop), draft, use_quic,
+                     hop) as v:
+        await _half_a_group(v)
+        out, whole = [], []
+        sub = MsftsTrackSubscriber(
+            v.session, _NS, "a", fill=True,
+            on_frame=lambda f, g, o: out.append((g, o)))
+        end_fill = sub._end_fill
+        sub._end_fill = lambda: (whole.append(v.time()), end_fill())
+        await sub.subscribe(
+            parameters=delivery_timeout_params(v.session, 300))
+        g, o = sub._fill_end
+        assert o > 0.3 * _PER_S
+        await asyncio.sleep(2.5)
+        assert whole and sub.filled == o + 1 and not sub.fill_late
+        locs = [gg * _GROUP + oo for gg, oo in out]
+        assert locs == list(range(g * _GROUP, g * _GROUP + len(locs)))
+        assert len(locs) > 2 * _GROUP
+        assert [ms for _, ms in taken] == [300]
+        assert whole[0] <= taken[0][0] < whole[0] + 2
+        v.check_live("b")

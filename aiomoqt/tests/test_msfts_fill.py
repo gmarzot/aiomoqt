@@ -22,9 +22,9 @@ from aiomoqt.tests.test_msfts import ts
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_repair_correctness import _Session
 from aiomoqt.tools import sub_media
-from aiomoqt.track import PublishedTrack
+from aiomoqt.track import SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack
 from aiomoqt.types import (
-    FetchType, MOQTMessageType, MOQTRequestError, ObjectStatus, ParamType,
+    FetchType, MOQTException, MOQTMessageType, MOQTRequestError, ObjectStatus, ParamType,
 )
 
 
@@ -38,6 +38,12 @@ class _FillSession(_Session):
         self.handlers = {}
         self.joins = []
         self.replies = {}
+        self.updates, self.gone = [], False
+
+    def request_update(self, request_id, parameters=None):
+        if self.gone:
+            raise MOQTException(1, 'no request stream')
+        self.updates.append((request_id, parameters))
 
     def joining_fetch(self, request_id, joining_start=0,
                       fetch_type=FetchType.RELATIVE_JOINING, **kw):
@@ -183,6 +189,121 @@ async def test_the_first_live_object_opens_its_slice_after_held_fills():
     _settle()
 
 
+_TIMEOUTS = {ParamType.DELIVERY_TIMEOUT: 300, SUBGROUP_DELIVERY_TIMEOUT: 300}
+
+
+def _asked(draft, **kw):
+    """A subscriber that sent its SUBSCRIBE with _TIMEOUTS: the session,
+    the subscriber, the SUBSCRIBE's parameters."""
+    s = _FillSession(draft)
+    sub = _sub(s, [], **kw)
+    kwargs = {'parameters': dict(_TIMEOUTS)}
+    sub._fill_ask(kwargs)
+    if 'on_sent' in kwargs:
+        s.done[7] = asyncio.get_running_loop().create_future()
+        kwargs['on_sent'](7)
+    return s, sub, kwargs['parameters']
+
+
+@pytest.mark.parametrize('clean', [True, False], ids=['done', 'failed'])
+async def test_the_delivery_timeouts_wait_for_the_fill(clean):
+    """d22 §3.4: the fill keeps the timeouts its SUBSCRIBE carries."""
+    s, sub, params = _asked(22)
+    assert not params.keys() & _TIMEOUTS.keys()
+    sub._fill_start(_ok(4, 3, rid=7))
+    _fill(s, 4, 0, _ts_object(0))
+    await _turns()
+    assert s.updates == []
+    s.finish(7, clean=clean)
+    await _turns()
+    _watch(sub, [0.0, 0.2, 0.4])
+    assert s.updates == []
+    _watch(sub, [0.6, 0.8])
+    assert s.updates == [(7, _TIMEOUTS)]
+    _settle()
+
+
+def _watch(sub, arrivals, delay=0.0):
+    """Live objects sent and arriving at `arrivals`, s, `delay` late."""
+    for at in arrivals:
+        if sub._timeouts:
+            sub._watch_catch_up(
+                _ts_object(1, pcr=int((100 + at) * _PCR_S)), at + delay)
+
+
+async def test_live_held_up_by_the_fill_catches_up_first():
+    """It comes 2 s late and gains 100 ms a second: expiring it then would
+    lose the rest of its group."""
+    s, sub, _ = _asked(22)
+    sub._fill_start(_ok(4, 3, rid=7))
+    s.finish(7)
+    await _turns()
+    for k in range(200):
+        sub._watch_catch_up(_ts_object(1, pcr=int((100 + k / 10) * _PCR_S)),
+                            k / 10 + 2 - k / 100)
+        assert s.updates == [], k
+    _watch(sub, [20 + k / 10 for k in range(10)])
+    assert s.updates == [(7, _TIMEOUTS)]
+    _settle()
+
+
+async def test_live_that_stood_still_behind_the_fill_catches_up_first():
+    """Some live objects came before the fill took the link: the next is
+    later than they were."""
+    s, sub, _ = _asked(22)
+    sub._fill_start(_ok(4, 3, rid=7))
+    _watch(sub, [0.0, 0.1])
+    s.finish(7)
+    await _turns()
+    _watch(sub, [0.2], delay=1.5)
+    _watch(sub, [0.4], delay=1.4)
+    assert s.updates == []
+    _watch(sub, [1.9, 2.1, 2.3])
+    assert s.updates == []
+    _watch(sub, [2.5])
+    assert s.updates == [(7, _TIMEOUTS)]
+    _settle()
+
+
+async def test_the_delivery_timeouts_wait_so_long_for_live(monkeypatch):
+    monkeypatch.setattr(MsftsTrackSubscriber, 'CATCH_UP_S', 0.05)
+    s, sub, _ = _asked(22, deadline_s=0.3)
+    sub._fill_start(_ok(4, 3, rid=7))
+    sub._give_up_fill()
+    await _turns()
+    assert s.updates == []
+    await asyncio.sleep(0.1)
+    assert s.updates == [(7, _TIMEOUTS)]
+    _settle()
+
+
+async def test_with_nothing_to_fill_the_delivery_timeouts_are_set_at_once():
+    s, sub, _ = _asked(22)
+    sub._fill_start(SimpleNamespace(content_exists=0, request_id=7))
+    assert s.updates == [(7, _TIMEOUTS)]
+
+
+async def test_below_d20_the_subscribe_carries_the_delivery_timeouts():
+    s, sub, params = _asked(18)
+    assert params == _TIMEOUTS
+    sub._fill_start(_ok(4, 3))
+    _end(s)
+    await _turns()
+    assert s.updates == []
+    _settle()
+
+
+async def test_a_subscription_gone_before_the_update_is_no_error():
+    s, sub, _ = _asked(22)
+    sub._fill_start(_ok(4, 3, rid=7))
+    s.gone = True
+    s.finish(7)
+    await _turns()
+    _watch(sub, [0.0, 0.6])
+    assert sub._timeouts == {} and s.updates == []
+    _settle()
+
+
 async def test_nothing_published_yet_asks_no_fill():
     s, out = _FillSession(16), []
     sub = _sub(s, out)
@@ -195,12 +316,10 @@ async def test_nothing_published_yet_asks_no_fill():
 async def test_d20_asks_by_fill_parameters():
     s = _FillSession(22)
     sub = _sub(s, [])
-    kwargs = {'parameters': {ParamType.DELIVERY_TIMEOUT: 500}}
+    kwargs = {'parameters': {}}
     sub._fill_ask(kwargs)
-    params = kwargs['parameters']
-    assert params[ParamType.DELIVERY_TIMEOUT] == 500
-    assert params[D20ParamType.FILL_PARAMETERS] == {
-        ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
+    assert kwargs['parameters'] == {D20ParamType.FILL_PARAMETERS: {
+        ParamType.LOCATION_FILTER: LocationFilter.relative(1)}}
     kwargs['on_sent'](7)
     assert s.handlers == {7: sub._on_fill_object}
     # Below d20 the SUBSCRIBE is left as it is.

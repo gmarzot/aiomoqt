@@ -25,6 +25,7 @@ from typing import (
 )
 
 from ..messages.params import D20ParamType, LocationFilter
+from ..track import SUBGROUP_DELIVERY_TIMEOUT
 from ..types import (
     MOQT_DEFAULT_PRIORITY, FetchType, MOQTRequestError, ObjectStatus,
     ParamType, StreamResetCode,
@@ -1150,7 +1151,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     catch up to live with. With a budget or `playout` they wait for the
     first live one, and with `playout` its PCR (`live_pcr`), the clock's
     reference; live objects wait for the fill no longer than the budget
-    or `fill_limit_s`, the smaller. When the live objects start in a
+    or `fill_limit_s`, the smaller. On d20+ the fill would keep the
+    subscription's delivery timeouts (d22 §3.4) and lose a head older than
+    them: a REQUEST_UPDATE sets them once the fill is over and the live
+    objects it held up have caught up. When the live objects start in a
     later group, the order starts there if the rest of the fill's group
     will not come (the publisher was paused, and resumes at its next
     one), or if the fill's head is older than that limit. `filled` counts
@@ -1158,6 +1162,12 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     # Longest a fill may take; the order stops waiting for it sooner.
     FILL_TIMEOUT_S = 30.0
+    # Live objects have caught up once their delay stayed for SETTLE_S
+    # within FALL_S below and RISE_S above where it was; taken as such
+    # CATCH_UP_S after the fill.
+    FALL_S, RISE_S = 0.02, 0.1
+    SETTLE_S = 0.5
+    CATCH_UP_S = 10.0
 
     def __init__(self, session, namespace: str,
                  trackname: Optional[str] = None, *,
@@ -1233,6 +1243,15 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._fill_end: Optional[Tuple[int, int]] = None
         self._filling = False
         self._pending_fill = False
+        # The subscription's Request ID, and its delivery timeouts until
+        # they are set.
+        self._sub_rid: Optional[int] = None
+        self._timeouts: Dict[int, int] = {}
+        self._timeouts_timer: Optional[asyncio.TimerHandle] = None
+        # The first live PCR since the SUBSCRIBE; the live objects' arrival
+        # minus media time, s, and since when it has stayed there.
+        self._catch_up_pcr: Optional[int] = None
+        self._steady: Optional[Tuple[float, float]] = None
         self._fill_wait: List[tuple] = []
         self._fill_over = False
         self._fill_timer: Optional[asyncio.TimerHandle] = None
@@ -1267,6 +1286,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         if not self.session._profile.fetch_location_filter:
             return
         params = dict(kwargs.get('parameters') or {})
+        self._timeouts = {k: params.pop(k) for k in (
+            ParamType.DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT)
+            if k in params}
+        self._catch_up_pcr = self._steady = None
         params[D20ParamType.FILL_PARAMETERS] = {
             ParamType.LOCATION_FILTER: LocationFilter.relative(1)}
         kwargs['parameters'] = params
@@ -1286,6 +1309,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     def _fill_start(self, ok) -> None:
         """SUBSCRIBE_OK: start the order at the head of the group its
         Largest Object is in, and fetch that head below d20."""
+        self._sub_rid = getattr(ok, 'request_id', None)
         largest = (getattr(ok, 'largest_group_id', None),
                    getattr(ok, 'largest_object_id', None))
         if not getattr(ok, 'content_exists', 0) or None in largest:
@@ -1323,6 +1347,36 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         rid, self._fill_rid = self._fill_rid, None
         if rid is not None:
             self.session.unregister_fetch_object_handler(rid)
+        self._set_timeouts()
+
+    def _watch_catch_up(self, payload, now: float) -> None:
+        """A live object came: set the delivery timeouts once the fill is
+        over and the live objects' delay is steady."""
+        raw = first_pcr(payload, self.packet_size)
+        if raw is None:
+            return
+        if self._catch_up_pcr is None:
+            self._catch_up_pcr = raw
+        off = now - (raw - self._catch_up_pcr) % _PCR_WRAP / 27_000_000
+        if self._steady is None or not (
+                -self.FALL_S <= off - self._steady[0] <= self.RISE_S):
+            self._steady = (off, now)
+        elif self._fill_over and now - self._steady[1] >= self.SETTLE_S:
+            self._set_timeouts()
+
+    def _set_timeouts(self) -> None:
+        """Set the delivery timeouts held back for the fill."""
+        if self._timeouts_timer is not None:
+            self._timeouts_timer.cancel()
+            self._timeouts_timer = None
+        params, self._timeouts = self._timeouts, {}
+        if not params or self._sub_rid is None or self.end is not None:
+            return
+        try:
+            self.session.request_update(self._sub_rid, parameters=params)
+        except Exception as e:
+            logger.warning(f"msfts: {self.trackname}: delivery timeouts "
+                           f"not set: {e}")
 
     async def _await_fill(self, rid: int, reply, t0: float) -> None:
         ok = True
@@ -1359,6 +1413,9 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         if self._fill_timer is not None:
             self._fill_timer.cancel()
             self._fill_timer = None
+        if self._timeouts and self._timeouts_timer is None:
+            self._timeouts_timer = asyncio.get_running_loop().call_later(
+                self.CATCH_UP_S, self._set_timeouts)
         self._meet_live()
 
     def _limit(self) -> Optional[float]:
@@ -1712,6 +1769,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         start = self._starting
         now = _loop_time()
         media_at = self._media_time(frame.payload, now)
+        if self._timeouts and not fetched:
+            self._watch_catch_up(frame.payload, now)
         if not fetched and not self._live_ready:
             self._first_live(frame.payload, group_id, now)
             now = _loop_time()
