@@ -4,10 +4,11 @@ once all have joined.
 
 Measured by rank, not absolute latency, so a busy host does not decide
 it: per object, the spread between the first and the last viewer to get
-it, and which viewer was last. Once all have joined no viewer is last
-for most objects with fanout on, and fanout spreads them no wider than its lanes do. A host whose lanes alone
-spread the viewers past a frame interval, with fewer viewers too, skips;
-macOS reports the spread comparison without asserting it."""
+it, and how fixed the order of the viewers is. Once all have joined the
+order moves with fanout on, and fanout spreads them no wider than its
+lanes do. A host whose lanes alone spread the viewers past a frame
+interval, with fewer viewers too, skips; macOS reports the spread
+comparison without asserting it."""
 import asyncio
 import contextlib
 import statistics
@@ -44,6 +45,8 @@ _AUDIO_SIZE = 160
 _STEADY_S = 3.0
 # Objects that arrive this long after the last join count as steady.
 _SETTLE_S = 0.5
+# How fixed the viewers' order may be (_measure).
+_ORDER_MAX = 0.3
 # Between one viewer's join and the next's start.
 _JOIN_GAP_S = 0.05
 
@@ -112,15 +115,20 @@ class _Timed:
 
 def _measure(times, since, until):
     """Per track, over the objects whose first arrival falls in
-    [since, until): (p50 spread ms, p90 spread ms, largest share of the
-    objects one viewer was last for, objects counted). A viewer counts for
-    the objects after its first group, which a joiner takes by its lane."""
+    [since, until): (p50 spread ms, p90 spread ms, how fixed the viewers'
+    order is, objects counted). A viewer counts for the objects after its
+    first group, which a joiner takes by its lane.
+
+    The order: how far a viewer's mean place is from the middle, 1 being
+    always first or always last, as the median over the viewers. About 0.5
+    when they are written in one fixed order, near 0 when the order moves;
+    one slow connection does not shift it."""
     out = {}
     for name in ("video", "audio"):
         keys = {k for t in times for k in t if k[0] == name}
         start = [min((k[1] for k in t if k[0] == name), default=None)
                  for t in times]
-        spreads, last, n = [], {}, 0
+        spreads, places, n = [], {}, 0
         for k in keys:
             got = [(t[k], i) for i, t in enumerate(times)
                    if k in t and k[1] > start[i]]
@@ -133,15 +141,17 @@ def _measure(times, since, until):
                 continue
             n += 1
             spreads.append((max(got)[0] - min(got)[0]) * 1000)
-            who = max(got)[1]
-            last[who] = last.get(who, 0) + 1
+            for place, (_at, i) in enumerate(sorted(got)):
+                places.setdefault(i, []).append(
+                    2 * place / (len(got) - 1) - 1)
         if not spreads:
             out[name] = (0.0, 0.0, 0.0, 0)
             continue
         q = statistics.quantiles(spreads, n=10) if len(spreads) > 1 \
             else [spreads[0]] * 9
         out[name] = (statistics.median(spreads), q[8],
-                     max(last.values()) / n, n)
+                     statistics.median(abs(statistics.fmean(p))
+                                       for p in places.values()), n)
     return out
 
 
@@ -187,7 +197,7 @@ async def _broadcast(port, use_quic, viewers):
 
 def _report(tag, m):
     return " ".join(
-        f"{tag}.{name}: p50 {v[0]:.1f} p90 {v[1]:.1f} ms last {v[2]:.2f} "
+        f"{tag}.{name}: p50 {v[0]:.1f} p90 {v[1]:.1f} ms order {v[2]:.2f} "
         f"n {v[3]}" for name, v in m.items())
 
 
@@ -253,17 +263,15 @@ async def _spread(use_quic, monkeypatch, offset):
                         "behind")
         pytest.skip(f"host too slow to compare: with fan-out off the viewers "
                     f"spread {lanes:.0f} ms at p90, over a frame interval")
-    share = max(0.25, 4 / viewers)
     wider = []
     for window in (0, 1):
         for name in ("video", "audio"):
             on, off = res[True][window][name], res[False][window][name]
-            # With fanout on, no viewer is last for most objects once all
-            # have joined: the last turn moves. In the ramp, joiners still
-            # catching up are last for their group, so its share is only
-            # reported.
+            # With fanout on the viewers' order moves once all have joined.
+            # In the ramp, joiners still catching up come last, so it is
+            # only reported.
             if window:
-                assert on[2] <= share, (window, name, summary)
+                assert on[2] <= _ORDER_MAX, (window, name, summary)
             # Fanout spreads the viewers no wider than its lanes.
             if on[1] > 1.5 * off[1] + 5.0:
                 wider.append((window, name))
