@@ -296,6 +296,15 @@ def parse_args():
                              'every media track SUBSCRIBE (MOQT §8): the '
                              'publisher resets a subgroup MS late instead of '
                              'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--resubscribe', action='store_true',
+                        help='A media track whose subscription the relay '
+                             'ends with TOO_FAR_BEHIND is subscribed again '
+                             'at the live edge on the same session: at '
+                             'once, then while it keeps being ended 1, 2, '
+                             '4 ... up to 30 s later. What it missed counts '
+                             'as lost. One relay URL; not with --ha or '
+                             '-Q/-W, nor a track taken with --fec. Default: '
+                             'the track stops')
     parser.add_argument('--deadline', type=int, default=None, metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
                              '(and, with --ha, each LOC object behind a '
@@ -354,6 +363,9 @@ def parse_args():
     if args.fec and (args.ha or args.listen):
         parser.error('--fec takes one relay or publisher: not with --ha '
                      'or -Q/-W')
+    if args.resubscribe and (args.ha or args.listen):
+        parser.error('--resubscribe takes one relay: not with --ha or '
+                     '-Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.deadline is None:
@@ -1775,7 +1787,8 @@ async def run(args):
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline, fec=getattr(args, 'fec', False))
+            deadline_ms=deadline, fec=getattr(args, 'fec', False),
+            resubscribe=getattr(args, 'resubscribe', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1913,6 +1926,10 @@ async def run(args):
             for t in catalog_tasks:
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
+        if getattr(args, 'resubscribe', False):
+            for name, track in sorted(sub.tracks.items()):
+                _status(f"  {name}: subscribed again {track.resubscribes} "
+                        f"times after TOO_FAR_BEHIND")
         if ts_mode:
             return _ts_status(args, lane)
         for line in _feeds_lines(args, feeds):

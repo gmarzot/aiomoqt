@@ -193,6 +193,8 @@ SIGUSR1.
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
-  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB;
+  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
+  `SubscribedTrack.resubscribe`, or `sub_media --resubscribe`; `--upstream-resubscribe` for the
+  relay's own upstream subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.
