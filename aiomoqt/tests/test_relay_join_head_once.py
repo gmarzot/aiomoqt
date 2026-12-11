@@ -106,15 +106,14 @@ async def test_a_mid_group_join_gets_the_head_once(mid_group_lane, draft,
         await until(lambda: all(len(fetched.get(r.request_id, [])) >= 2
                                 for r in reqs.values()))
         tail.set()
+        want = [(g, o) for g in range(GROUPS) for o in range(GROUP)
+                if (g, o) > (0, 1)]
         assert await until(lambda: all(
-            (GROUPS - 1, GROUP - 1) in got for got in live.values()))
-        await asyncio.sleep(0.1)
+            set(want) <= set(got) for got in live.values()))
         for name in SIZES:
             assert fetched.get(reqs[name].request_id) == [(0, 0), (0, 1)], (
                 name, fetched)
-            assert sorted(live[name]) == [
-                (g, o) for g in range(GROUPS) for o in range(GROUP)
-                if (g, o) > (0, 1)], (name, sorted(live[name]))
+            assert sorted(live[name]) == want, (name, sorted(live[name]))
 
 
 async def _cold_join(connect):
@@ -149,12 +148,11 @@ async def _cold_join(connect):
     return rx, tail, live, fetched
 
 
-async def _rest(tail, live):
-    """Release the rest of the track and wait for its last object."""
+async def _rest(tail, live, want):
+    """Release the rest of the track and wait for each track's `want`."""
     tail.set()
     assert await until(lambda: all(
-        (GROUPS - 1, GROUP - 1) in got for got in live.values()))
-    await asyncio.sleep(0.1)
+        set(want) <= set(got) for got in live.values()))
 
 
 @pytest.mark.asyncio
@@ -178,12 +176,12 @@ async def test_a_fill_added_by_update_gets_the_head_once(mid_group_lane,
                              fetch_type=FetchType.RELATIVE_JOINING)
         assert await until(lambda: all(len(got) >= 2
                                        for got in fetched.values()))
-        await _rest(tail, live)
+        want = [(g, o) for g in range(GROUPS) for o in range(GROUP)
+                if (g, o) > (0, 1)]
+        await _rest(tail, live, want)
         for name in SIZES:
             assert fetched[name] == [(0, 0), (0, 1)], (name, fetched)
-            assert sorted(live[name]) == [
-                (g, o) for g in range(GROUPS) for o in range(GROUP)
-                if (g, o) > (0, 1)], (name, sorted(live[name]))
+            assert sorted(live[name]) == want, (name, sorted(live[name]))
 
 
 @pytest.mark.asyncio
@@ -199,9 +197,8 @@ async def test_next_group_start_skips_the_current_group(mid_group_lane,
                                     filter_type=FilterType.NEXT_GROUP_START,
                                     wait_response=True)
             assert (ok.largest_group_id, ok.largest_object_id) == (0, 1)
-        await _rest(tail, live)
+        want = [(g, o) for g in range(1, GROUPS) for o in range(GROUP)]
+        await _rest(tail, live, want)
         for name in SIZES:
             assert not fetched[name], (name, fetched)
-            assert sorted(live[name]) == [
-                (g, o) for g in range(1, GROUPS) for o in range(GROUP)], (
-                name, sorted(live[name]))
+            assert sorted(live[name]) == want, (name, sorted(live[name]))

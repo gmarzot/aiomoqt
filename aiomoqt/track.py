@@ -466,7 +466,7 @@ class _SubgroupSender:
             return []
         session = self.session
         out = []
-        for oid, (_, payload, exts, _) in zip(missing, recs):
+        for oid, (_, payload, exts, *_) in zip(missing, recs):
             if callable(exts):
                 exts = exts(session)
             out.append(self.header.next_object_bytes(
@@ -1698,13 +1698,16 @@ class PublishedTrack(Track):
             place = None if rng is None else self._fill_place(
                 session, sub, order, *rng, largest)
             sub.filling.keep(msg.request_id, place)
+            timeout = _min_nonzero(self.object_delivery_timeout,
+                                   sub.object_timeout)
             try:
                 await session.serve_fill(
                     msg, self._history, largest,
                     subscription_filter=sub.location_filter,
                     group_order=sub.group_order or self._default_order(),
                     stream_priority=self._stream_band(session, sub=sub),
-                    place=place)
+                    place=place,
+                    delivery_timeout=timeout / 1000 if timeout else None)
             finally:
                 if place is not None:
                     place.served()

@@ -622,6 +622,8 @@ class FetchObject(MOQTMessage):
     end_of_range: Optional[int] = None
     # Forwarding Preference Datagram: no Subgroup ID (flag 0x40).
     datagram: bool = False
+    # When it reached this endpoint (time.monotonic()); not sent.
+    arrival: Optional[float] = field(default=None, compare=False)
 
     def serialize(self, *, prof: DraftProfile,
                   prior: Optional['FetchObject'] = None,
