@@ -9478,13 +9478,14 @@ class _Fabric:
     Learned announces make `source` a publisher of what they cover, last
     in _publishers_for. Local announces and PUBLISHes become fabric
     announces; a learned subscribe to one is served from local publishers
-    only, through a FabricHop per session holding its SNS."""
+    only, through a FabricHop per session holding its SNS. The relay's
+    clients are all in scope 0; other scopes pass through the node only."""
 
     def __init__(self, node: FabricNode):
         self.node = node
         self.source = FabricSource(node)
-        # (fullname hash, source node) -> learned announce, held through
-        # its withdraw grace.
+        # AnnounceInfo.key -> learned scope 0 announce, held through its
+        # withdraw grace.
         self.announced: dict = {}
         self._expiring: dict = {}
         # Keys of announces lost with their source, kept until it returns.
@@ -9541,7 +9542,7 @@ class _Fabric:
                      and _prefix_covers(prefix, a.namespace)})
 
     def _on_announce(self, ann, present) -> None:
-        if ann.source == self.node.node_id:
+        if ann.source == self.node.node_id or ann.scope_id:
             return
         key = ann.key
         if present:
@@ -9682,7 +9683,8 @@ class _Fabric:
         subscribes to with Forward 1."""
         out: dict = {}
         for sub in self.node.remote_subscribes():
-            if sub.source == self.node.node_id or not sub.forward:
+            if (sub.source == self.node.node_id or not sub.forward
+                    or sub.scope_id):
                 continue
             key = (sub.namespace, sub.name)
             out[key] = _min_nonzero(out.get(key, 0), sub.delivery_timeout_ms)
@@ -9838,7 +9840,8 @@ class _Fabric:
         `metric` the session's configured metric (0 unset), `node_metric`
         the one this node advertises on it, `remote_metric` the peer's
         latest advertised."""
-        keys = ("host", "port", "session", "origin", "status", "identified",
+        keys = ("host", "port", "session", "origin", "alpn", "status",
+                "identified",
                 "contact", "remote_node_id", "srtt_us", "connect_time_us",
                 "subscribe_tracks", "publishes", "active_streams",
                 "tx_streams", "rx_streams", "tx_bytes", "rx_bytes",
@@ -9922,8 +9925,8 @@ class _Fabric:
         return []
 
     def _transit_rows(self) -> list:
-        """One row per ingress SNS and track hash it carried (None before
-        its first data): that hash's streams and bytes; `egress` is the
+        """One row per ingress SNS and track it carried (None before its
+        first data): that track's streams and bytes; `egress` is the
         SNS's, the same on each of its rows."""
         node = self.node
         if node.transit is None:
@@ -9940,10 +9943,11 @@ class _Fabric:
                     "sns_id": eg.sns.sns_id,
                     "nodes": [node_id_format(n) for n in eg.sns.nodes],
                     "bytes": eg.bytes})
-            for h in sorted(ing.hashes) or [None]:
-                streams, nbytes = ing.hashes.get(h, (0, 0))
+            for t in sorted(ing.hashes) or [None]:
+                streams, nbytes = ing.hashes.get(t, (0, 0))
                 rows.append({
-                    "fullname_hash": None if h is None else f"0x{h:016x}",
+                    "scope": None if t is None else t[0],
+                    "fullname_hash": None if t is None else f"0x{t[1]:016x}",
                     "ingress": s.peer if s is not None else None,
                     "ingress_session": ing.session_id,
                     "sns_id": ing.sns.sns_id, "local": ing.local,
@@ -9975,6 +9979,7 @@ class _Fabric:
         return [{"namespace": _ns_str(a.namespace), "name": _name_str(a.name),
                  "source": node_id_format(a.source),
                  "kind": "namespace" if a.is_namespace else "track",
+                 "scope": a.scope_id,
                  "encoding": a.encoding, "state": state, "grace_s": grace,
                  "learned_on": held} for a, state, grace, held in rows]
 
@@ -10019,9 +10024,9 @@ class _Fabric:
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
+                            "scope": s.scope_id,
                             "fullname_hash": f"0x{s.fullname_hash:016x}",
-                            "learned_on": self._held_on(
-                                "subscribes", (s.fullname_hash, s.source))}
+                            "learned_on": self._held_on("subscribes", s.key)}
                            for s in subs],
             "transit": self._transit_rows(),
             "tracks": self._track_rows(),

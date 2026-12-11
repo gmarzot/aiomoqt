@@ -3,6 +3,10 @@
 Bytes and stream events go in; parsed state, SessionEvents and control
 bytes to send (take_output) come out. The session records what it learns
 through this peer and forwards none of it: the node is a leaf.
+
+The negotiated ALPN picks the wire: moq-fabric-01 carries scope IDs; the
+unscoped moq-fabric carries scope 0 only, and nothing of another scope is
+sent on it.
 """
 import time
 from collections import Counter
@@ -14,16 +18,19 @@ from aiomoqt.moq_fabric.hashing import node_id_format, track_hashes
 from aiomoqt.moq_fabric.ib import subscribe_outcome
 from aiomoqt.moq_fabric.inner import SubgroupReader, decode_datagram
 from aiomoqt.moq_fabric.report import describe, hash_text
-from aiomoqt.moq_fabric.wire import (DEFAULT_ENCODING, AnnounceInfo, Connect,
-                                  ConnectCode, ConnectResponse, ControlReader,
-                                  DataHeader, Message, MsgType, NodeInfo,
-                                  NodeSet, SubscribeInfo, WireError,
-                                  encode_message, parse_data_header)
+from aiomoqt.moq_fabric.wire import (ALPN, DEFAULT_ENCODING, AnnounceInfo,
+                                     Connect, ConnectCode, ConnectResponse,
+                                     ControlReader, DataHeader, Message,
+                                     MsgType, NodeInfo, NodeSet,
+                                     SubscribeInfo, WireError, encode_message,
+                                     is_scoped, parse_data_header)
 from aiomoqt.utils.logger import TRACE, get_category_logger
 
 log = get_category_logger("moq_fabric")
 
 Stamp = Tuple[int, int]
+# A track: (scope ID, fullname hash).
+TrackKey = Tuple[int, int]
 
 
 def now_stamp() -> Stamp:
@@ -52,7 +59,7 @@ class SessionEvent:
 
 @dataclass
 class DataFlow:
-    """Fabric data received for one track hash; the inner bytes are not
+    """Fabric data received for one track; the inner bytes are not
     decoded."""
     first_mono_ns: int
     first_unix_ns: int
@@ -74,6 +81,11 @@ class Inbound(NamedTuple):
     fullname_hash: int
     stamp: Stamp
     header_stamp: Optional[Stamp]
+    scope_id: int = 0
+
+    @property
+    def track(self) -> TrackKey:
+        return self.scope_id, self.fullname_hash
 
 
 class _InStream:
@@ -99,8 +111,12 @@ class PeerSession:
                  peer: str = "", clock: Callable[[], Stamp] = now_stamp,
                  start: Optional[Stamp] = None, strict: bool = False,
                  on_event: Optional[Callable[["PeerSession", SessionEvent],
-                                             None]] = None):
+                                             None]] = None,
+                 alpn: Optional[str] = ALPN):
         self.local = local
+        # The negotiated ALPN; moq-fabric (unscoped) carries scope 0 only.
+        self.alpn = alpn or ALPN
+        self.scoped = is_scoped(self.alpn)
         self.dialer = dialer
         self.id = session_id
         self.peer = peer
@@ -108,21 +124,25 @@ class PeerSession:
         # Takes control events as they happen; unset, control_data()
         # returns them.
         self.on_event = on_event
-        # Inner objects of the hashes in `decode` go to on_object; their
+        # Inner objects of the tracks in `decode` go to on_object; their
         # streams' ends ("fin", "reset", "bad", or "closed" by close())
         # to on_stream_end.
-        self.decode: Container[int] = ()
-        # Fullname hash -> the encoding its inner objects are framed in.
-        self.encoding_of: Callable[[int], int] = lambda _h: DEFAULT_ENCODING
+        self.decode: Container[TrackKey] = ()
+        # (fullname hash, scope ID) -> the encoding its inner objects are
+        # framed in.
+        self.encoding_of: Callable[[int, int], int] = \
+            lambda _h, _s=0: DEFAULT_ENCODING
         self.on_object: Optional[Callable[[Inbound, Any], None]] = None
         self.on_stream_end: Optional[
-            Callable[["PeerSession", int, int, str], None]] = None
+            Callable[["PeerSession", TrackKey, int, str], None]] = None
         self._last_sns_id = 0
         self.start_mono_ns, self.start_unix_ns = start or clock()
         self.state = "quic-up"
         self.remote: Optional[NodeInfo] = None
         self.control_stream: Optional[int] = None
-        self.reader = ControlReader(strict=strict)
+        # CONNECT was refused: control data is ignored until the close.
+        self.refused = False
+        self.reader = ControlReader(strict=strict, scoped=self.scoped)
         self.connect_ms: Optional[float] = None
         self.srtt_us: Optional[int] = None
         self.close_reason: Optional[str] = None
@@ -131,16 +151,19 @@ class PeerSession:
         self.tx_msgs: Counter = Counter()
         self.nodes: Dict[int, Learned] = {}
         # AnnounceInfo.key -> the first advertisement of that kind.
-        self.announces: Dict[Tuple[int, int, bool], Learned] = {}
-        self.subscribes: Dict[Tuple[int, int], Learned] = {}
+        self.announces: Dict[Tuple[int, int, int, bool], Learned] = {}
+        # SubscribeInfo.key -> the accepted advertisement.
+        self.subscribes: Dict[Tuple[int, int, int], Learned] = {}
         self.sns_in: Dict[int, Learned] = {}
-        self.flows: Dict[int, DataFlow] = {}
+        self.flows: Dict[TrackKey, DataFlow] = {}
         self.hash_mismatches = 0
         self.duplicates = 0
         self.stale = 0
         self.self_echoes = 0
         self.stray = 0
         self.bad_data = 0
+        # Messages of another scope not sent on an unscoped session.
+        self.scope_skipped = 0
         self._streams: Dict[int, _InStream] = {}
         self._out: List[bytes] = []
         self._rejected_seen = 0
@@ -154,8 +177,19 @@ class PeerSession:
 
     # -- output ------------------------------------------------------
 
+    def carries(self, scope_id: int) -> bool:
+        """The session's wire can carry `scope_id`."""
+        return self.scoped or scope_id == 0
+
     def send(self, msg_type: MsgType, body: Any) -> None:
-        self._out.append(encode_message(msg_type, body))
+        """Queue a control message; one of a scope this session cannot
+        carry is skipped."""
+        if not self.carries(getattr(body, "scope_id", 0)):
+            self.scope_skipped += 1
+            log.debug(f"fabric send skipped: {msg_type.name} {self.tag} "
+                      f"{describe(body)}: {self.alpn} carries scope 0 only")
+            return
+        self._out.append(encode_message(msg_type, body, scoped=self.scoped))
         self.tx_msgs[msg_type.name] += 1
         log.info(f"fabric send: {msg_type.name} {self.tag} {describe(body)}")
 
@@ -172,6 +206,8 @@ class PeerSession:
     # -- control plane -----------------------------------------------
 
     def control_data(self, stream_id: int, data) -> List[SessionEvent]:
+        if self.refused:
+            return []
         if stream_id != self.control_stream:
             if self.dialer or not _client_bidi(stream_id):
                 self.stray += 1
@@ -203,6 +239,8 @@ class PeerSession:
             else:
                 for ev in found:
                     self.on_event(self, ev)
+            if self.refused:
+                break
         return events
 
     def _handle(self, msg: Message, stamp: Stamp,
@@ -212,6 +250,7 @@ class PeerSession:
             return self._up(body.node, stamp, events)
         if isinstance(body, ConnectResponse):
             if body.code != ConnectCode.OK or body.node is None:
+                self.refused = True
                 events.append(SessionEvent("connect_error", stamp, body))
                 return f"refused code {body.code}"
             return self._up(body.node, stamp, events)
@@ -280,7 +319,7 @@ class PeerSession:
                    withdraw) -> str:
         want = track_hashes(sub.namespace, sub.name)
         ok = want == (sub.namespace_hash, sub.name_hash, sub.fullname_hash)
-        key = (sub.fullname_hash, sub.source)
+        key = sub.key
         prev = self.subscribes.get(key)
         if withdraw:
             if prev is None:
@@ -337,9 +376,9 @@ class PeerSession:
     # -- data plane in ----------------------------------------------
 
     def _flow(self, hdr: DataHeader, stamp: Stamp, events) -> DataFlow:
-        flow = self.flows.get(hdr.fullname_hash)
+        flow = self.flows.get(hdr.track)
         if flow is None:
-            flow = self.flows[hdr.fullname_hash] = DataFlow(*stamp)
+            flow = self.flows[hdr.track] = DataFlow(*stamp)
             events.append(SessionEvent("data_first", stamp, hdr))
         flow.sns = hdr.sns_id
         return flow
@@ -356,12 +395,12 @@ class PeerSession:
         stamp = self._clock()
         inner = data
         if st.header is not None:
-            self.flows[st.header.fullname_hash].bytes += len(data)
+            self.flows[st.header.track].bytes += len(data)
         elif not st.bad:
             st.buf += data
             inner = b""
             try:
-                parsed = parse_data_header(st.buf)
+                parsed = parse_data_header(st.buf, scoped=self.scoped)
             except WireError as e:
                 st.bad, st.buf = True, bytearray()
                 self.bad_data += 1
@@ -377,9 +416,9 @@ class PeerSession:
                 inner = bytes(st.buf[offset:])
                 flow.bytes += len(inner)
                 st.buf = bytearray()
-                if self.on_object is not None and hdr.fullname_hash in self.decode:
-                    st.reader = SubgroupReader(
-                        encoding=self.encoding_of(hdr.fullname_hash))
+                if self.on_object is not None and hdr.track in self.decode:
+                    st.reader = SubgroupReader(encoding=self.encoding_of(
+                        hdr.fullname_hash, hdr.scope_id))
         if st.reader is not None and inner:
             self._decode(st, stream_id, inner, stamp)
         if fin:
@@ -405,7 +444,7 @@ class PeerSession:
             return
         if objects:
             where = Inbound(self, stream_id, hdr.sns_id, hdr.fullname_hash,
-                            stamp, st.header_stamp)
+                            stamp, st.header_stamp, hdr.scope_id)
             for obj in objects:
                 self.on_object(where, obj)
 
@@ -417,7 +456,7 @@ class PeerSession:
 
     def _stream_end(self, st: _InStream, stream_id: int, how: str) -> None:
         if self.on_stream_end is not None and st.header is not None:
-            self.on_stream_end(self, st.header.fullname_hash, stream_id, how)
+            self.on_stream_end(self, st.header.track, stream_id, how)
 
     def stream_reset(self, stream_id: int) -> None:
         st = self._streams.pop(stream_id, None)
@@ -427,7 +466,8 @@ class PeerSession:
     def datagram(self, data) -> List[SessionEvent]:
         events: List[SessionEvent] = []
         try:
-            hdr, offset = parse_data_header(data, datagram=True)
+            hdr, offset = parse_data_header(data, datagram=True,
+                                            scoped=self.scoped)
         except WireError as e:
             self.bad_data += 1
             log.debug(f"fabric: {self.tag} datagram ignored: {e}")
@@ -436,16 +476,16 @@ class PeerSession:
         flow = self._flow(hdr, stamp, events)
         flow.datagrams += 1
         flow.bytes += len(data) - offset
-        if self.on_object is not None and hdr.fullname_hash in self.decode:
+        if self.on_object is not None and hdr.track in self.decode:
             try:
-                obj = decode_datagram(data[offset:],
-                                      self.encoding_of(hdr.fullname_hash))
+                obj = decode_datagram(data[offset:], self.encoding_of(
+                    hdr.fullname_hash, hdr.scope_id))
             except WireError as e:
                 self.bad_data += 1
                 log.debug(f"fabric: {self.tag} datagram ignored: {e}")
                 return events
             self.on_object(Inbound(self, None, hdr.sns_id, hdr.fullname_hash,
-                                   stamp, None), obj)
+                                   stamp, None, hdr.scope_id), obj)
         return events
 
     # -- close -------------------------------------------------------
