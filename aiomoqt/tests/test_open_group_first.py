@@ -404,13 +404,14 @@ async def test_a_fill_cancelled_among_live_streams_leaves_live_flowing(
     async with _path(_port(case, draft, use_quic, hop), draft, use_quic, hop,
                      _TIGHT) as v:
         await _half_a_group(v)
-        if where == "open":
-            ok, rid = await v.join()
-            async with asyncio.timeout(2):
+        ok, rid = await (v.join() if where == "open"
+                         else v.join(back=4, order=_DESC))
+        # A draft 18 publisher sends live before the fill's newest group too.
+        if where == "open" or (draft < 20 and hop == "publisher"):
+            async with asyncio.timeout(8):
                 while len(v.fetched.get(rid, ())) < 20:
                     await asyncio.sleep(0.005)
         else:
-            ok, rid = await v.join(back=4, order=_DESC)
             await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
         at = v.time()
         await _cancel(v, rid, draft)

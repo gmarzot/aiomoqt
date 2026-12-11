@@ -604,17 +604,21 @@ class _FarSink:
         pass
 
 
-def _exactly_once(got):
-    """Every object from the first received to the last, once."""
+async def _exactly_once(got, inner=False):
+    """Every object from the first received to the last arrives, once. With
+    `inner`, every object of the groups between those two objects' groups."""
     assert got, "no objects"
-    dups = sorted({x for x in got if got.count(x) > 1})
-    assert not dups, f"duplicates {dups[:10]}"
     first, last = min(got), max(got)
-    have = set(got)
-    missing = sorted((g, o) for g in range(first[0], last[0] + 1)
-                     for o in range(GROUP)
-                     if first <= (g, o) <= last and (g, o) not in have)
+    if inner:
+        first, last = (first[0] + 1, 0), (last[0], -1)
+    want = {(g, o) for g in range(first[0], last[0] + 1)
+            for o in range(GROUP) if first <= (g, o) <= last}
+    with contextlib.suppress(TimeoutError):
+        await _until(lambda: want <= set(got))
+    missing = sorted(want - set(got))
     assert not missing, f"missing {missing[:10]} of {len(got)}"
+    dups = sorted({x for x in got if first <= x <= last and got.count(x) > 1})
+    assert not dups, f"duplicates {dups[:10]}"
 
 
 def _hook_group_starts(monkeypatch, at):
@@ -711,7 +715,7 @@ async def test_a_path_change_at_a_group_start_loses_no_object(
         await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
                                  for n, s in sinks.items()))
         for s in sinks.values():
-            _exactly_once(s.got)
+            await _exactly_once(s.got)
 
 
 @pytest.mark.asyncio
@@ -746,7 +750,7 @@ async def test_repeated_path_changes_near_group_starts(monkeypatch,
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
         for s in sinks.values():
-            _exactly_once(s.got)
+            await _exactly_once(s.got)
 
 
 @pytest.mark.asyncio
@@ -770,8 +774,7 @@ async def test_path_changes_inside_groups_send_every_object_once(
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
         for s in sinks.values():
-            first, last = min(s.got)[0], max(s.got)[0]
-            _exactly_once([k for k in s.got if first < k[0] < last])
+            await _exactly_once(s.got, inner=True)
 
 
 # -- behind a relay process -----------------------------------------------
@@ -881,8 +884,8 @@ async def test_a_group_the_route_change_passes_reaches_every_viewer(
         await _until(lambda: all(max(v)[0] >= mid.group + 3
                                  for v in viewer.got.values()))
         for n in NAMES:
-            _exactly_once(viewer.got[n])
-            _exactly_once(mids[n].got)
+            await _exactly_once(viewer.got[n])
+            await _exactly_once(mids[n].got)
             assert viewer.done[n] is None
 
 
@@ -912,6 +915,5 @@ async def test_far_viewers_get_each_object_once_across_path_changes(
         for n in NAMES:
             # Streams of the first and last groups can be cut by the join
             # and the end.
-            first, last = min(viewer.got[n])[0], max(viewer.got[n])[0]
-            _exactly_once([k for k in viewer.got[n] if first < k[0] < last])
+            await _exactly_once(viewer.got[n], inner=True)
             assert viewer.done[n] is None
