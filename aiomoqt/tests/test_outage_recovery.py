@@ -31,7 +31,7 @@ from aiomoqt.tests.test_delivery_timeout import _Paced, _stall_once
 from aiomoqt.tests.test_media_locmaf import clip  # noqa: F401  (fixture)
 from aiomoqt.tests.test_msfts import gop_stream
 from aiomoqt.tests.test_pub_media_mtt import _paced_fifo
-from aiomoqt.tests.test_sub_media_ha import _FakeSession, _carry, _rx
+from aiomoqt.tests.test_sub_media_ha import _FakeSession, _no_io, _rx, _Session
 from aiomoqt.tools import pub_media, sub_media
 
 _TRANSPORTS = [True, False]
@@ -314,12 +314,11 @@ async def test_listener_takes_back_a_redialing_publisher(
 _KINDS = ['msfts', 'loc', 'loc-deadline']
 
 
-def _listener(monkeypatch, kind, restarts=True):
+async def _listener(monkeypatch, kind, restarts=True):
     """MsftsFeeds as sub_media -Q/-W has it, its one publisher `p` up:
     the track an MsftsTrackSubscriber, or a LOC track's _LocRepair with
     or without a deadline. Also the (group, object) of each frame out."""
-    monkeypatch.setattr(MsftsFeeds, '_subscribe',
-                        lambda self, f: _carry(self, f.key))
+    _no_io(monkeypatch)
     feeds = MsftsFeeds(FAILOVER, ['p'], publisher_restarts=restarts)
     feeds._first.set_result(None)
     got = []
@@ -334,7 +333,8 @@ def _listener(monkeypatch, kind, restarts=True):
                                  on_frame=on_frame)
         feeds.track = _LocRepair(loc, 0.0,
                                  0.5 if kind == 'loc-deadline' else 0.0)
-    feeds.up('p', _FakeSession())
+    feeds.up('p', _Session())
+    await asyncio.sleep(0)
     return feeds, got
 
 
@@ -348,10 +348,11 @@ def _groups(feeds, groups, n=3):
         feeds._stream_ended(f, f.sub, g, 0, True, 0)
 
 
-def _back(feeds):
+async def _back(feeds):
     """`p`'s session closes and a new one comes up."""
     feeds.down('p')
-    feeds.up('p', _FakeSession())
+    feeds.up('p', _Session())
+    await asyncio.sleep(0)
 
 
 def _locs(groups, n=3):
@@ -363,9 +364,9 @@ async def test_a_returning_publisher_below_the_track_restarts_it(
         monkeypatch, caplog, kind):
     """The returning publisher's first object is in a group below the
     newest taken: the track starts over there and goes on in order."""
-    feeds, got = _listener(monkeypatch, kind)
+    feeds, got = await _listener(monkeypatch, kind)
     _groups(feeds, range(12))
-    _back(feeds)
+    await _back(feeds)
     with caplog.at_level('INFO', logger='aiomoqt.media.broadcast'):
         _groups(feeds, range(3))
         _groups(feeds, [3])
@@ -382,9 +383,9 @@ async def test_a_returning_publisher_that_goes_on_keeps_the_track(
         monkeypatch, kind):
     """Its first object goes on from the newest group: no restart, and an
     old object after it is still dropped."""
-    feeds, got = _listener(monkeypatch, kind)
+    feeds, got = await _listener(monkeypatch, kind)
     _groups(feeds, range(12))
-    _back(feeds)
+    await _back(feeds)
     _groups(feeds, [12])
     _groups(feeds, [0, 6])
     _groups(feeds, [13])
@@ -394,9 +395,9 @@ async def test_a_returning_publisher_that_goes_on_keeps_the_track(
 
 @pytest.mark.parametrize('kind', _KINDS)
 async def test_without_the_option_a_restart_is_dropped(monkeypatch, kind):
-    feeds, got = _listener(monkeypatch, kind, restarts=False)
+    feeds, got = await _listener(monkeypatch, kind, restarts=False)
     _groups(feeds, range(12))
-    _back(feeds)
+    await _back(feeds)
     _groups(feeds, range(3))
     assert feeds.restarts == 0
     assert got == _locs(range(12))
@@ -405,7 +406,7 @@ async def test_without_the_option_a_restart_is_dropped(monkeypatch, kind):
 @pytest.mark.parametrize('kind', _KINDS)
 async def test_old_objects_from_a_publisher_that_stayed_are_dropped(
         monkeypatch, kind):
-    feeds, got = _listener(monkeypatch, kind)
+    feeds, got = await _listener(monkeypatch, kind)
     _groups(feeds, range(12))
     _groups(feeds, [0, 6])
     _groups(feeds, [12])
