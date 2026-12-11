@@ -12,7 +12,7 @@ import pytest
 
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import StreamResetCode
+from aiomoqt.types import ParamType, StreamResetCode
 
 from aiomoqt.tests.test_relay_memory_bounds import _STALLED_SUB, _ring_backlog
 from aiomoqt.tests.test_relay_send_lanes import (_Fake, _Sub, _clear_relay,
@@ -79,11 +79,13 @@ async def test_a_failed_header_write_resets_its_stream():
 
 
 async def test_a_lane_parked_on_a_header_resets_shed_groups(monkeypatch):
+    # Over --cache-bytes the lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay, "_lag_limit", 0)
+    monkeypatch.setattr(relay, "_lanes_over_budget", True)
     track = relay._RelayedTrack(("ns", "t"))
     slow = _Fake()
     d = track.add_downstream(slow, 1, 1)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
     try:
         for oid in range(2):
             track.on_object(_obj(0, oid), 0, 0, 0, 0)
@@ -165,10 +167,12 @@ async def test_a_full_tx_ring_delays_headers_and_drops_none(
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP")
 async def test_a_stalled_viewer_parks_only_its_own_lane(
         monkeypatch, relay_tables):
-    # Above aiopquic's 4 MiB per-connection gate on new streams, so the
-    # stalled viewer's header writes park before its lane sheds.
+    # Over --cache-bytes the lanes are held to LANE_BYTES, above aiopquic's
+    # 4 MiB per-connection gate on new streams, so the stalled viewer's
+    # header writes park before its lane sheds.
     monkeypatch.setattr(relay, "LANE_BYTES", 6 << 20)
-    monkeypatch.setattr(relay, "_lag_limit", 0)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
+    monkeypatch.setattr(relay, "_lanes_over_budget", True)
     ns, name, rate, group = "hdrdrain/stall", "video", 200, 10
     port = _PORT + 2
     proc = None

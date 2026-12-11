@@ -16,7 +16,7 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset, profile_for
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import StreamResetCode
+from aiomoqt.types import ParamType, StreamResetCode
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -125,18 +125,18 @@ def _offer(lane, item):
 
 @pytest.fixture
 def lanes(monkeypatch):
-    """Relay tracks with one lane each to a viewer, isolated from the
-    relay's tables; `_DEADLINE` is the lag limit."""
+    """Relay tracks with one lane each to a viewer whose delivery timeout
+    is `_DEADLINE`, isolated from the relay's tables."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "_lag_limit", _DEADLINE)
     tracks = []
 
     def make(viewer, name=b"video"):
         track = relay._RelayedTrack(((b"ns",), name))
         tracks.append(track)
         d = track.add_downstream(viewer, len(tracks), len(tracks))
+        d.take_timeout({ParamType.DELIVERY_TIMEOUT: int(_DEADLINE * 1000)})
         lane = track._lane(d)
         assert lane.deadline == _DEADLINE
         return track, lane

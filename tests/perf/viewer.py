@@ -14,7 +14,7 @@ import time
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.track import SubscribedTrack
-from aiomoqt.types import FilterType
+from aiomoqt.types import FilterType, ParamType
 from aiomoqt.utils.stats import send_time_us
 from aiomoqt.utils.url import parse_relay_url
 
@@ -71,8 +71,11 @@ class Viewer:
                         on_object=self.on_object if i == 0 else _ignore)
                     if i == 0:
                         self.track = track
+                    # A viewer with no delivery timeout would be ended, not
+                    # shed, once it falls behind.
                     await track.subscribe(
-                        timeout=10, filter_type=FilterType.LATEST_OBJECT)
+                        timeout=10, filter_type=FilterType.LATEST_OBJECT,
+                        parameters={ParamType.DELIVERY_TIMEOUT: 5000})
                 while time.time() < until and session._close_err is None:
                     await asyncio.sleep(0.1)
                 if session._close_err is not None:

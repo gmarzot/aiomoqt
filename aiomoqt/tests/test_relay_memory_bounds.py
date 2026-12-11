@@ -20,7 +20,7 @@ from aiomoqt.delivery import (OBJECT_RECORD_BYTES, ObjectHistory,
                               retained_object_bytes)
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import ObjectStatus
+from aiomoqt.types import ObjectStatus, ParamType
 
 from aiomoqt.tests.test_relay_send_lanes import _Fake, _obj, _settle
 
@@ -140,10 +140,12 @@ def test_empty_objects_are_charged_to_a_subscribed_track(monkeypatch):
 
 
 async def test_empty_objects_are_charged_to_a_send_lane(monkeypatch):
-    # No deadline: the lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "_lag_limit", 0)
+    # Over --cache-bytes the lane is held to LANE_BYTES.
+    monkeypatch.setattr(relay, "_lanes_over_budget", True)
     t = _track()
-    lane = t._lane(_subscribe(t))
+    d = _subscribe(t)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
+    lane = t._lane(d)
     # No yield: a subscriber whose lane never drains.
     for oid in range(_N):
         lane.offer(relay._item(0, True, 0, oid, b"", None, 128,
@@ -315,13 +317,15 @@ _STALLED_SUB = r"""
 import asyncio, sys
 from aiomoqt.client import MOQTClient
 from aiomoqt.track import SubscribedTrack
+from aiomoqt.types import ParamType
 
 async def main(port, ns, name):
     client = MOQTClient("localhost", port, path="/", use_quic=True,
                         verify_tls=False, supported_drafts=18)
     async with client.connect() as s:
         await s.client_session_init()
-        await SubscribedTrack(s, ns, name).subscribe(timeout=5)
+        await SubscribedTrack(s, ns, name).subscribe(
+            timeout=5, parameters={ParamType.DELIVERY_TIMEOUT: 60_000})
         print("subscribed", flush=True)
         await asyncio.sleep(3600)
 
@@ -338,8 +342,10 @@ def _ring_backlog(session):
 @requires_certs
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP")
 async def test_a_stalled_raw_quic_viewer_is_bounded(monkeypatch, caplog):
+    # Over --cache-bytes: the lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 1 << 20)
-    monkeypatch.setattr(relay, "_lag_limit", 0)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
+    monkeypatch.setattr(relay, "_lanes_over_budget", True)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     for table in (relay._announced, relay._announce_requests, relay._tracks):
         table.clear()

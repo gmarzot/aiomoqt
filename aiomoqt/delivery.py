@@ -1320,7 +1320,8 @@ class SendLane:
     is queued only when the writer would wait, so order is kept.
 
     A subclass may replace the byte bound through _probe(), _over(),
-    _keeps() and _shed_reason(), and set `cut_code`, the reset code of
+    _keeps() and _shed_reason(), keep an object past the deadline with
+    _expires(), and set `cut_code`, the reset code of
     shed streams handed to reset_below() (None: the writer's). With
     `bound` 0 there is no byte bound: offer() neither probes the
     transport nor limits write-through by bytes. A subclass sets `late`
@@ -1537,6 +1538,10 @@ class SendLane:
 
     def _shed_reason(self) -> str:
         return f"over its {self.bound}-byte send lane"
+
+    def _expires(self, item) -> bool:
+        """`item` is past the deadline: True to drop it (§8)."""
+        return True
 
     def end_group(self) -> None:
         """Close the writer's open group once what is queued is out."""
@@ -1832,7 +1837,8 @@ class SendLane:
                     continue
                 deadline = self._deadline
                 if (deadline is not None and item[3] is not None
-                        and time.monotonic() - item[3] > deadline):
+                        and time.monotonic() - item[3] > deadline
+                        and self._expires(item)):
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]

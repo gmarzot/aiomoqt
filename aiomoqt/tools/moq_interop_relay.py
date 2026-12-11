@@ -16,7 +16,7 @@ Limits:
     together hold more than --cache-bytes, counting its queued live
     objects and what its streams still hold in the transport: a
     subscriber that falls further behind loses whole groups, their
-    streams reset.
+    streams reset, or with no delivery timeout its subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -47,15 +47,19 @@ Limits:
     One PUBLISHed with FORWARD 0 waits for its first forwarding subscriber.
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
-    and the subscriber's), else live objects past --lag-limit seconds,
-    resetting the subgroup with DELIVERY_TIMEOUT and skipping the rest of
-    the group. A subscriber whose oldest unsent live object, in the lane
-    or still in the transport, is past that deadline sheds whole groups,
-    also reset with DELIVERY_TIMEOUT; a catalog track keeps its newest.
-    Once the lanes together pass --cache-bytes, each is also held to
-    LANE_BYTES, shedding with CANCELLED. Past the track's
-    MAX_CACHE_DURATION an object is neither sent nor served from the
-    cache: a request for it goes upstream.
+    and the subscriber's), or with only a SUBGROUP_DELIVERY_TIMEOUT live
+    objects past --lag-limit seconds, resetting the subgroup with
+    DELIVERY_TIMEOUT and skipping the rest of the group. A subscriber
+    whose oldest unsent live object, in the lane or still in the
+    transport, is past that deadline sheds whole groups, also reset with
+    DELIVERY_TIMEOUT; a catalog track keeps its newest. Once the lanes
+    together pass --cache-bytes, each is also held to LANE_BYTES,
+    shedding with CANCELLED. A subscriber with no delivery timeout loses
+    nothing (§5.2): where it would, at --lag-limit seconds behind or past
+    LANE_BYTES, its streams are reset and its subscription ends with
+    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    object is neither sent nor served from the cache: a request for it
+    goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
@@ -379,8 +383,9 @@ _active_rules: list = []
 STARTUP_HOLD_S = 2.0
 # Loop time the startup hold ends, None when off.
 _hold_until = None
-# --lag-limit: delivery deadline in seconds for live objects on a lane
-# with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
+# --lag-limit: seconds behind at which a subscription with no delivery
+# timeout ends with TOO_FAR_BEHIND, and the deadline of live objects with
+# only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
 _lag_limit = LAG_LIMIT_S
 # A track marks each session's bytes written once per LANE_MARK_S of its
@@ -2002,8 +2007,9 @@ class _RelayLane(SendLane):
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
     offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. A failed write drops the
-    subscriber."""
+    or while the lanes are over budget. With no delivery timeout it
+    sheds nothing (§5.2): where it would, its subscription is ended with
+    TOO_FAR_BEHIND. A failed write drops the subscriber."""
 
     log = logger
     prefix = "relay: "
@@ -2024,6 +2030,12 @@ class _RelayLane(SendLane):
         self._capped = False
         self._behind = 0.0
         self._held = 0
+        # May shed: only with a delivery timeout (§5.2). May drop objects
+        # past the deadline: with one, or when it is MAX_CACHE_DURATION's.
+        self.may_drop = True
+        self.may_expire = True
+        # Its subscription is ending with TOO_FAR_BEHIND.
+        self._ending = False
         super().__init__(writer, max_bytes=LANE_BYTES)
         writer.lane = self
         self.track = track
@@ -2122,6 +2134,9 @@ class _RelayLane(SendLane):
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
             self._capped, self._held = True, held
+            if not self.may_drop:
+                self._too_far_behind()
+                return False
             self.cut_code = StreamResetCode.CANCELLED
             self._cool(time.monotonic())
             return True
@@ -2134,14 +2149,37 @@ class _RelayLane(SendLane):
             _due_lane(self, (item[3] if oldest is None else oldest)
                       + self._deadline)
             return False
-        # Once shed, what is held is newer.
-        _due_lane(self, item[3])
         self._capped, self._held = False, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
+        if not self.may_expire:
+            self._too_far_behind()
+            return False
+        # Once shed, what is held is newer.
+        _due_lane(self, item[3])
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
         self._cool(time.monotonic())
         return True
+
+    def _expires(self, item) -> bool:
+        if self.may_expire:
+            return True
+        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._behind = time.monotonic() - item[3]
+        self._too_far_behind()
+        return False
+
+    def _too_far_behind(self) -> None:
+        """§5.2: with no delivery timeout nothing is dropped; end the
+        subscription with TOO_FAR_BEHIND instead. It takes nothing more."""
+        if self._ending or self.d is None:
+            return
+        self._ending = self.final = True
+        self.log.warning(f"{self.prefix}{self._who()} {self._shed_reason()}"
+                         f", no delivery timeout: ending it with "
+                         f"TOO_FAR_BEHIND")
+        asyncio.get_running_loop().call_soon(self.track.too_far_behind,
+                                             self.d)
 
     def _cool(self, now) -> None:
         # Fell behind: joins no fanout for a deadline. Without one the byte
@@ -2162,7 +2200,8 @@ class _RelayLane(SendLane):
                    else "")
             return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
                     f"held")
-        return (f"{self._behind:.2f} s behind (deadline "
+        limit = "deadline" if self.may_expire else "limit"
+        return (f"{self._behind:.2f} s behind ({limit} "
                 f"{self._deadline:.1f} s), {self._held} bytes held")
 
     def _ended(self, task) -> None:
@@ -2989,18 +3028,29 @@ class _RelayedTrack:
 
     def time_lane(self, d) -> None:
         """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
-        capped by MAX_CACHE_DURATION; and its subgroup timer."""
-        if d.lane is not None:
-            d.lane.deadline = _tightest(self._timeout_s(d) or _lag_limit,
-                                        self._max_age_s())
-        self._time_subgroups(d)
+        capped by MAX_CACHE_DURATION; whether it may drop (§5.2: only with
+        a delivery timeout, or past MAX_CACHE_DURATION); and its subgroup
+        timer."""
+        timeout = self._timeout_s(d)
+        subgroup_ms = self._subgroup_ms(d)
+        lane = d.lane
+        if lane is not None:
+            age = self._max_age_s()
+            lane.deadline = _tightest(timeout or _lag_limit, age)
+            lane.may_drop = bool(timeout or subgroup_ms)
+            lane.may_expire = lane.may_drop or (
+                age is not None and lane.deadline == age)
+        self._time_subgroups(d, subgroup_ms)
 
-    def _time_subgroups(self, d) -> None:
-        """§8: `d`'s SUBGROUP_DELIVERY_TIMEOUT, the smaller non-zero of the
-        publisher's and its own, on its subgroup streams."""
+    def _subgroup_ms(self, d) -> int:
+        """§8: the smaller non-zero of the publisher's and `d`'s
+        SUBGROUP_DELIVERY_TIMEOUT in ms, 0 for none."""
         pub = self.properties.get(SUBGROUP_DELIVERY_TIMEOUT)
-        ms = _min_nonzero(pub if isinstance(pub, int) else 0,
-                          d.subgroup_timeout)
+        return _min_nonzero(pub if isinstance(pub, int) else 0,
+                            d.subgroup_timeout)
+
+    def _time_subgroups(self, d, ms) -> None:
+        """`d`'s SUBGROUP_DELIVERY_TIMEOUT, `ms`, on its subgroup streams."""
         timers = self._subgroup_timers
         t = timers.get(id(d.session))
         if t is not None and t.session is not d.session:
@@ -3097,6 +3147,18 @@ class _RelayedTrack:
             else:
                 self._end(d, status_code, reset_code, reason)
 
+    def too_far_behind(self, d) -> None:
+        """§5.2: end `d`, too far behind with no delivery timeout:
+        its streams reset, then PUBLISH_DONE TOO_FAR_BEHIND."""
+        if d.lane is None or d.lane.stopped:
+            return
+        if d in self.downstream:
+            self.downstream.remove(d)
+            self._ds_ver += 1
+            self._hold_priority(d, release=True)
+        self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
+                  StreamResetCode.TOO_FAR_BEHIND, "too far behind")
+
     def end_downstream(self, d) -> None:
         """A subscription whose End is behind production (§5.1.2) ends
         with PUBLISH_DONE SUBSCRIPTION_ENDED; from d20 it stays open and
@@ -3139,7 +3201,7 @@ class _RelayedTrack:
                 session.stream_write(sid, b"", end_stream=True)
                 self._fin(session, sid)
             else:
-                session.stream_reset(sid, int(reset_code))
+                session.stream_reset(sid, reset_code)
             self._streams.pop(k, None)
         if reset_code is not None:
             self._tx_streams.pop(sk, None)
@@ -7093,14 +7155,17 @@ def parse_args(argv=None):
                              "Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
                         metavar="SEC",
-                        help="Drop a subscriber's live objects older than "
-                             "SEC seconds when no OBJECT_DELIVERY_TIMEOUT "
-                             "applies, resetting the subgroup with "
-                             "DELIVERY_TIMEOUT, and shed whole groups once "
-                             "its queue and streams hold more than SEC at "
-                             "the track's input rate. Cache replays are "
-                             "exempt. "
-                             f"0 = never. Default: {LAG_LIMIT_S:g}")
+                        help="End the subscription of a subscriber with "
+                             "no delivery timeout, with TOO_FAR_BEHIND, "
+                             "once its oldest unsent live object is SEC "
+                             "seconds old; nothing of it is dropped "
+                             "(§5.2). With only a SUBGROUP_DELIVERY_TIMEOUT, "
+                             "drop its live objects older than SEC, "
+                             "resetting the subgroup with DELIVERY_TIMEOUT, "
+                             "and shed whole groups. Cache replays are "
+                             "exempt. 0 = no time limit: a subscriber with "
+                             "no delivery timeout is ended past 4 MiB "
+                             f"held. Default: {LAG_LIMIT_S:g}")
     parser.add_argument("--goaway-uri", type=str, default="", metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
                              "SIGINT. Default: empty, peers reconnect to "
