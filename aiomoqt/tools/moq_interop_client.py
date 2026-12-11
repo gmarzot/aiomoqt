@@ -2821,12 +2821,14 @@ async def test_publish_namespace_multi_publisher_retention(
                       expected="shared retained until publisher_1 withdraws",
                       received=seen())
 
+    stack = contextlib.AsyncExitStack()
     step = "observer SETUP"
     try:
-        async with asyncio.timeout(_RETENTION_S), \
-                contextlib.AsyncExitStack() as stack:
+        async with asyncio.timeout(_RETENTION_S):
 
             async def connect(role):
+                nonlocal step
+                step = f"{role} SETUP"
                 client = _make_client(host, port, path, use_quic,
                                       tls_disable_verify, debug,
                                       supported_drafts=supported_drafts)
@@ -2838,7 +2840,9 @@ async def test_publish_namespace_multi_publisher_retention(
 
             async def watch(role, withdrawn=()):
                 """A SUBSCRIBE_NAMESPACE for the run prefix."""
+                nonlocal step
                 session = await connect(role)
+                step = f"{role} SUBSCRIBE_NAMESPACE"
                 draft = session.negotiated_draft
                 log = logs[role] = _NamespaceLog(role, withdrawn)
                 session.register_handler(D16MessageType.NAMESPACE,
@@ -2852,8 +2856,8 @@ async def test_publish_namespace_multi_publisher_retention(
 
             watched = await watch("observer")
 
-            step = "publisher_1 PUBLISH_NAMESPACE"
             first = await connect("publisher_1")
+            step = "publisher_1 PUBLISH_NAMESPACE"
             first_ok = await first.publish_namespace(
                 namespace=shared, parameters=_PUB_NS_PARAMS,
                 wait_response=True)
@@ -2863,8 +2867,8 @@ async def test_publish_namespace_multi_publisher_retention(
                 return failed("observer: no NAMESPACE shared from "
                               "publisher_1")
 
-            step = "publisher_2 PUBLISH_NAMESPACE"
             second = await connect("publisher_2")
+            step = "publisher_2 PUBLISH_NAMESPACE"
             try:
                 shared_ok = await second.publish_namespace(
                     namespace=shared, parameters=_PUB_NS_PARAMS,
@@ -2894,7 +2898,6 @@ async def test_publish_namespace_multi_publisher_retention(
                 return failed("relay cancelled publisher_1's "
                               "PUBLISH_NAMESPACE", retention=True)
 
-            step = "late SUBSCRIBE_NAMESPACE"
             late = [await watch(role, withdrawn=(b"sync",))
                     for role in ("subscriber_1", "subscriber_2")]
             for log in late:
@@ -2927,6 +2930,9 @@ async def test_publish_namespace_multi_publisher_retention(
         return failed(_refused(step, e))
     except Exception as e:
         return failed(f"{step} failed: {_format_exc(e)}")
+    finally:
+        # After the verdict: closing publisher_1 withdraws shared.
+        await stack.aclose()
 
     if ended:
         return failed(f"session(s) ended early: {', '.join(ended)}")

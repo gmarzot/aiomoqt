@@ -1,5 +1,7 @@
 """moq-interop-runner data-plane scenarios: our interop client against
 aiomoqt-relay, in one process."""
+import asyncio
+import contextlib
 import io
 import os
 import subprocess
@@ -640,6 +642,34 @@ async def test_retention_fails_a_refusal_that_withdraws_the_namespace(
     assert not r.passed and not r.skipped
     assert r.message.startswith("observer: premature NAMESPACE_DONE shared; "), \
         r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+async def test_retention_names_the_session_that_stalled(monkeypatch):
+    # subscriber_2's session never sets up; closing the others at the
+    # timeout withdraws shared, which is not the relay's fault.
+    make_client = client._make_client
+    made = []
+
+    class _Stalled:
+        @contextlib.asynccontextmanager
+        async def connect(self):
+            await asyncio.Event().wait()
+            yield
+
+    def stall_fifth(*args, **kw):
+        made.append(args)
+        return _Stalled() if len(made) == 5 else make_client(*args, **kw)
+
+    monkeypatch.setattr(client, "_make_client", stall_fifth)
+    monkeypatch.setattr(client, "_RETENTION_S", 2.0)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 107, 18, False)
+    assert not r.passed and not r.skipped
+    assert r.message == "timed out at subscriber_2 SETUP (limit 2s)", \
+        r.message
+    assert "NAMESPACE_DONE shared" not in r.received, r.received
 
 
 def test_namespace_log_reports_each_deviation():
