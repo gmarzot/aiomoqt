@@ -17,8 +17,8 @@ from aiomoqt.delivery import LANE_MIN_BYTES, SendLane
 from aiomoqt.messages.data import ObjectDatagram
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import (MOQTException, SessionCloseCode, StreamResetCode,
-                           SubscribeDoneCode)
+from aiomoqt.types import (MOQTException, ParamType, SessionCloseCode,
+                           StreamResetCode, SubscribeDoneCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -27,6 +27,7 @@ _NS = ("lanes", "live")
 _OBJ = 40_000          # keyframe-sized
 _GROUP = 10
 _RATE = 30             # objects/s
+_TIMEOUT_MS = 500      # the viewers' OBJECT_DELIVERY_TIMEOUT
 _BOUND = 1024 * 1024   # LANE_BYTES for the loopback runs
 _SLOW_S = 0.2          # per write to the slow subscriber
 
@@ -84,9 +85,10 @@ class _Sub:
     def count(self):
         return sum(len(v) for v in self.objects.values())
 
-    async def subscribe(self, session, name):
+    async def subscribe(self, session, name, timeout_ms=None):
         track = SubscribedTrack(session, _NS, name, on_object=self.on_object)
-        await track.subscribe(timeout=5)
+        await track.subscribe(timeout=5, parameters=(
+            {ParamType.DELIVERY_TIMEOUT: timeout_ms} if timeout_ms else None))
         prof = session._profile
 
         def on_end(group_id, subgroup_id, clean=True, reset_code=0):
@@ -139,7 +141,6 @@ async def _until(pred, timeout=5.0):
 async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
         use_quic, draft, relay_tables, monkeypatch, caplog):
     monkeypatch.setattr(relay, "LANE_BYTES", _BOUND)
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     port = _BASE_PORT + 4 * (draft == 22) + 2 * (not use_quic)
     fast, slow, late = _Sub(), _Sub(), _Sub()
@@ -155,15 +156,15 @@ async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
         await pub.publish_namespace(namespace=_NS, wait_response=True)
 
         s_fast, s_slow = await connect(), await connect()
-        await fast.subscribe(s_fast, "video")
-        await fast_audio.subscribe(s_fast, "audio")
+        await fast.subscribe(s_fast, "video", _TIMEOUT_MS)
+        await fast_audio.subscribe(s_fast, "audio", _TIMEOUT_MS)
         key = (relay._ns_tuple(_NS), b"video")
         track = relay._tracks[key]
         before = set(map(id, (d.session for d in track.downstream)))
-        await slow.subscribe(s_slow, "video")
+        await slow.subscribe(s_slow, "video", _TIMEOUT_MS)
         (d_slow,) = [d for d in track.downstream if id(d.session) not in before]
         _slow_down(d_slow.session)
-        await slow_audio.subscribe(s_slow, "audio")
+        await slow_audio.subscribe(s_slow, "audio", _TIMEOUT_MS)
 
         peak = {"lane": 0, "queue": 0}
 
@@ -178,7 +179,7 @@ async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
         try:
             await asyncio.sleep(2.0)
             s_late = await connect()
-            await late.subscribe(s_late, "video")
+            await late.subscribe(s_late, "video", _TIMEOUT_MS)
             await asyncio.sleep(1.5)
         finally:
             sampler.cancel()
@@ -287,13 +288,14 @@ async def _settle(n=50):
 
 async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
         monkeypatch):
-    # No deadline: the lane is held to LANE_BYTES.
+    # Over --cache-bytes each lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay, "_lag_limit", 0)
+    monkeypatch.setattr(relay, "_lanes_over_budget", True)
     track = relay._RelayedTrack(((b"ns",), b"t"))
     fast, slow = _Fake(), _Fake(blocked=True)
     track.add_downstream(fast, 1, 1)
     d_slow = track.add_downstream(slow, 2, 2)
+    d_slow.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
     try:
         for gid in range(4):
             for oid in range(4):
@@ -321,24 +323,25 @@ async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
 
 
 @pytest.mark.parametrize("ending", ["subscriber_close", "track_close", "stop"])
-@pytest.mark.parametrize("deadline", [0, 0.05], ids=["bytes", "time"])
-async def test_an_ended_lane_counts_its_shed_bytes_once(monkeypatch, deadline,
+@pytest.mark.parametrize("timeout_ms", [60_000, 50], ids=["bytes", "time"])
+async def test_an_ended_lane_counts_its_shed_bytes_once(monkeypatch, timeout_ms,
                                                         ending):
     monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    # Over --cache-bytes each lane is held to LANE_BYTES.
+    monkeypatch.setattr(relay, "_lanes_over_budget", timeout_ms > 1000)
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay, "_lag_limit", deadline)
     peer = _Fake(blocked=True)
     tracks = [relay._RelayedTrack(((b"shed",), n)) for n in (b"a", b"v")]
     lanes = []
     try:
         for track in tracks:
             d = track.add_downstream(peer, len(lanes) + 1, len(lanes) + 1)
+            d.take_timeout({ParamType.DELIVERY_TIMEOUT: timeout_ms})
             for gid in range(4):
                 for oid in range(4):
                     track.on_object(_obj(gid, oid), 1000, 0, gid, 0)
                     await _settle(5)
-                await asyncio.sleep(deadline)
+                await asyncio.sleep(min(timeout_ms, 50) / 1000)
                 # The lanes' timer marks them late; the next object sheds.
                 relay._time_lanes(time.monotonic())
             lanes.append(d.lane)
@@ -645,9 +648,8 @@ async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
 @requires_certs
 @pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-async def test_a_viewer_past_the_lag_limit_sheds_every_track(
-        use_quic, draft, relay_tables, monkeypatch):
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+async def test_a_viewer_past_its_timeout_sheds_every_track(
+        use_quic, draft, relay_tables):
     port = _BASE_PORT + 8 + 4 * (draft == 22) + 2 * (not use_quic)
     fast, slow, slow_audio = _Sub(), _Sub(), _Sub()
     async with _relay(port, use_quic, draft) as connect:
@@ -659,13 +661,13 @@ async def test_a_viewer_past_the_lag_limit_sheds_every_track(
         await pub.publish_namespace(namespace=_NS, wait_response=True)
 
         s_fast, s_slow = await connect(), await connect()
-        await fast.subscribe(s_fast, "video")
+        await fast.subscribe(s_fast, "video", _TIMEOUT_MS)
         track = relay._tracks[(relay._ns_tuple(_NS), b"video")]
         before = set(map(id, (d.session for d in track.downstream)))
-        await slow.subscribe(s_slow, "video")
+        await slow.subscribe(s_slow, "video", _TIMEOUT_MS)
         (d_slow,) = [d for d in track.downstream if id(d.session) not in before]
         _slow_down(d_slow.session)
-        await slow_audio.subscribe(s_slow, "audio")
+        await slow_audio.subscribe(s_slow, "audio", _TIMEOUT_MS)
         audio = relay._tracks[(relay._ns_tuple(_NS), b"audio")]
         (d_audio,) = list(audio.downstream)
 

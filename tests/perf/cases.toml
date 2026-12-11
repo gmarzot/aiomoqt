@@ -2,6 +2,9 @@
 # kind = "relay": the build's aiomoqt-relay between one fixed publisher and fixed viewers.
 # A case runs once per entry of `cc`; `linux = true` needs netem, links also sudo.
 # `gate = false`: reported, but its verdicts don't set report.py's exit status.
+# Relay viewers: `viewer_timeout_ms` (default 5000, 0 for none) is each
+# SUBSCRIBE's delivery timeout; `resubscribe = true` subscribes a track ended
+# TOO_FAR_BEHIND again.
 
 [limits]                # worse by more than this fails; see report.py
 p50_ms = 10             # percent, and at least 1 ms

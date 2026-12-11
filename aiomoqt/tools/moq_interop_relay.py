@@ -16,7 +16,7 @@ Limits:
     together hold more than --cache-bytes, counting its queued live
     objects and what its streams still hold in the transport: a
     subscriber that falls further behind loses whole groups, their
-    streams reset.
+    streams reset, or with no delivery timeout its subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -47,15 +47,19 @@ Limits:
     One PUBLISHed with FORWARD 0 waits for its first forwarding subscriber.
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
-    and the subscriber's), else live objects past --lag-limit seconds,
-    resetting the subgroup with DELIVERY_TIMEOUT and skipping the rest of
-    the group. A subscriber whose oldest unsent live object, in the lane
-    or still in the transport, is past that deadline sheds whole groups,
-    also reset with DELIVERY_TIMEOUT; a catalog track keeps its newest.
-    Once the lanes together pass --cache-bytes, each is also held to
-    LANE_BYTES, shedding with CANCELLED. Past the track's
-    MAX_CACHE_DURATION an object is neither sent nor served from the
-    cache: a request for it goes upstream.
+    and the subscriber's), or with only a SUBGROUP_DELIVERY_TIMEOUT live
+    objects past --lag-limit seconds, resetting the subgroup with
+    DELIVERY_TIMEOUT and skipping the rest of the group. A subscriber
+    whose oldest unsent live object, in the lane or still in the
+    transport, is past that deadline sheds whole groups, also reset with
+    DELIVERY_TIMEOUT; a catalog track keeps its newest. Once the lanes
+    together pass --cache-bytes, each is also held to LANE_BYTES,
+    shedding with CANCELLED. A subscriber with no delivery timeout loses
+    nothing (§5.2): where it would, at --lag-limit seconds behind or past
+    LANE_BYTES, its streams are reset and its subscription ends with
+    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    object is neither sent nor served from the cache: a request for it
+    goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
@@ -103,6 +107,12 @@ Routing model (cross-session, single relay instance):
     track's span while the first standby shows newer objects, that
     standby is raised and serves, and the objects in between are
     fetched through it onto the same downstream subscriptions.
+  - --upstream-resubscribe: an upstream subscription ended with
+    PUBLISH_DONE TOO_FAR_BEHIND that no other publisher takes over is
+    subscribed again at the live edge on the same session: at once, then
+    while it keeps being ended 1, 2, 4 ... up to 30 s later. Subscribers
+    with a delivery timeout keep their subscriptions across the gap; those
+    without one are ended with TOO_FAR_BEHIND (§5.2).
 
 moq-fabric (--peer, --peer-port): the relay is also a fabric node, on its
 own UDP port, forwarding for other nodes. A track the fabric announces
@@ -203,8 +213,8 @@ from aiomoqt.messages.params import (RANGE_FILTERS, U64_MAX, D20ParamType,
 from aiomoqt.messages.publish import Publish
 from aiomoqt.messages.request import RequestError, RequestOk
 from aiomoqt.messages.subscribe import Subscribe, SubscribeOk
-from aiomoqt.track import (SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack,
-                           SubscribedTrack, _UNFILTERED,
+from aiomoqt.track import (RESUBSCRIBE_MAX_S, SUBGROUP_DELIVERY_TIMEOUT,
+                           PublishedTrack, SubscribedTrack, _UNFILTERED,
                            _filter_window, _largest_object_param, _min_nonzero,
                            _location_window, _subscription_window)
 from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
@@ -379,10 +389,13 @@ _active_rules: list = []
 STARTUP_HOLD_S = 2.0
 # Loop time the startup hold ends, None when off.
 _hold_until = None
-# --lag-limit: delivery deadline in seconds for live objects on a lane
-# with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
+# --lag-limit: seconds behind at which a subscription with no delivery
+# timeout ends with TOO_FAR_BEHIND, and the deadline of live objects with
+# only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
 _lag_limit = LAG_LIMIT_S
+# --upstream-resubscribe.
+_upstream_resubscribe = False
 # A track marks each session's bytes written once per LANE_MARK_S of its
 # arrivals, wider apart when LANE_MARKS have to span a longer deadline.
 LANE_MARK_S = 0.05
@@ -2037,6 +2050,7 @@ class _RelayLane(SendLane):
         self._behind = 0.0
         self._held = 0
         super().__init__(writer, max_bytes=LANE_BYTES)
+        self.on_too_far_behind = track.too_far_behind
         writer.lane = self
         self.track = track
         # None once the lane has stopped (_ended).
@@ -2155,6 +2169,10 @@ class _RelayLane(SendLane):
         self._cool(time.monotonic())
         return True
 
+    def _may_shed(self) -> bool:
+        # Past the deadline, MAX_CACHE_DURATION's drops too.
+        return self.may_drop if self._capped else self.may_expire
+
     def _cool(self, now) -> None:
         # Fell behind: joins no fanout for a deadline. Without one the byte
         # bound already keeps it out.
@@ -2174,7 +2192,8 @@ class _RelayLane(SendLane):
                    else "")
             return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
                     f"held")
-        return (f"{self._behind:.2f} s behind (deadline "
+        limit = "deadline" if self.may_expire else "limit"
+        return (f"{self._behind:.2f} s behind ({limit} "
                 f"{self._deadline:.1f} s), {self._held} bytes held")
 
     def _ended(self, task) -> None:
@@ -2559,6 +2578,10 @@ class _RelayedTrack:
         # that never received them or one that never forwarded them.
         self._objects_in = 0
         self._objects_out = 0
+        # --upstream-resubscribe: loop time of the last, and the wait
+        # before it.
+        self._resubscribed_at = None
+        self._resubscribe_wait = 0.0
         # Dashboard counters: payload bytes, most subscribers at once,
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
@@ -2879,7 +2902,7 @@ class _RelayedTrack:
         self._uncarry(feed)
         return True
 
-    def fail_over(self, key) -> bool:
+    def fail_over(self, key, how="failed over to another publisher") -> bool:
         """The serving publisher ended: a live standby, subscribed or
         PUBLISHed, takes its place. False when there is none."""
         if self._closed or self.pending_publish is not None:
@@ -2923,10 +2946,55 @@ class _RelayedTrack:
             self._done_timer = None
         self._pending_done = None
         self._uncarry(old)
-        logger.info(f"relay: upstream {key} failed over to another "
-                    f"publisher, alias={alias}, "
+        logger.info(f"relay: upstream {key} {how}, alias={alias}, "
                     f"{len(self.standby)} standby{_copies_note(self)}")
         return True
+
+    def resubscribe_upstream(self, status, reason, key) -> bool:
+        """--upstream-resubscribe: the serving upstream subscription ended
+        TOO_FAR_BEHIND and no standby took over. Subscribe again at the
+        live edge on its session; subscribers with no delivery timeout,
+        which cannot be given the gap, are ended with TOO_FAR_BEHIND.
+        False when it does not apply."""
+        session = _upstream_session(self)
+        if (not _upstream_resubscribe
+                or status != SubscribeDoneCode.TOO_FAR_BEHIND
+                or not isinstance(self.upstream, SubscribedTrack)
+                or isinstance(session, FabricSource)
+                or not _session_live(session) or self._closed
+                or self._finished or self._end_at is not None
+                or self.pending_publish is not None):
+            return False
+        now = time.monotonic()
+        last = self._resubscribed_at
+        if last is not None and now - last < RESUBSCRIBE_MAX_S:
+            wait = min(max(1.0, 2 * self._resubscribe_wait),
+                       RESUBSCRIBE_MAX_S)
+        else:
+            wait = 0.0
+        self._resubscribe_wait = wait
+        ended = self.end_untimed("upstream too far behind")
+        logger.info(f"relay: upstream {key} ended TOO_FAR_BEHIND: "
+                    f"subscribing again at the live edge in {wait:g} s; "
+                    f"{len(self.downstream)} subscriber(s) with a delivery "
+                    f"timeout kept, {ended} without one ended")
+        _spawn(_resubscribe_upstream(self, key, session, wait, reason))
+        return True
+
+    def end_untimed(self, reason) -> int:
+        """§5.2: end with TOO_FAR_BEHIND each subscriber with no delivery
+        timeout, which may not be given a gap; returns how many."""
+        n = 0
+        for d in list(self.downstream):
+            if self._timeout_s(d) or self._subgroup_ms(d):
+                continue
+            self.downstream.remove(d)
+            self._ds_ver += 1
+            self._hold_priority(d, release=True)
+            self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
+                      StreamResetCode.TOO_FAR_BEHIND, reason)
+            n += 1
+        return n
 
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""
@@ -3001,18 +3069,29 @@ class _RelayedTrack:
 
     def time_lane(self, d) -> None:
         """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
-        capped by MAX_CACHE_DURATION; and its subgroup timer."""
-        if d.lane is not None:
-            d.lane.deadline = _tightest(self._timeout_s(d) or _lag_limit,
-                                        self._max_age_s())
-        self._time_subgroups(d)
+        capped by MAX_CACHE_DURATION; whether it may drop (§5.2: only with
+        a delivery timeout, or past MAX_CACHE_DURATION); and its subgroup
+        timer."""
+        timeout = self._timeout_s(d)
+        subgroup_ms = self._subgroup_ms(d)
+        lane = d.lane
+        if lane is not None:
+            age = self._max_age_s()
+            lane.deadline = _tightest(timeout or _lag_limit, age)
+            lane.may_drop = bool(timeout or subgroup_ms)
+            lane.may_expire = lane.may_drop or (
+                age is not None and lane.deadline == age)
+        self._time_subgroups(d, subgroup_ms)
 
-    def _time_subgroups(self, d) -> None:
-        """§8: `d`'s SUBGROUP_DELIVERY_TIMEOUT, the smaller non-zero of the
-        publisher's and its own, on its subgroup streams."""
+    def _subgroup_ms(self, d) -> int:
+        """§8: the smaller non-zero of the publisher's and `d`'s
+        SUBGROUP_DELIVERY_TIMEOUT in ms, 0 for none."""
         pub = self.properties.get(SUBGROUP_DELIVERY_TIMEOUT)
-        ms = _min_nonzero(pub if isinstance(pub, int) else 0,
-                          d.subgroup_timeout)
+        return _min_nonzero(pub if isinstance(pub, int) else 0,
+                            d.subgroup_timeout)
+
+    def _time_subgroups(self, d, ms) -> None:
+        """`d`'s SUBGROUP_DELIVERY_TIMEOUT, `ms`, on its subgroup streams."""
         timers = self._subgroup_timers
         t = timers.get(id(d.session))
         if t is not None and t.session is not d.session:
@@ -3109,6 +3188,20 @@ class _RelayedTrack:
             else:
                 self._end(d, status_code, reset_code, reason)
 
+    def too_far_behind(self, lane) -> None:
+        """§5.2: end `lane`'s subscription, too far behind with no
+        delivery timeout: its streams reset, then PUBLISH_DONE
+        TOO_FAR_BEHIND."""
+        d = lane.d
+        if d is None or lane.stopped:
+            return
+        if d in self.downstream:
+            self.downstream.remove(d)
+            self._ds_ver += 1
+            self._hold_priority(d, release=True)
+        self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
+                  StreamResetCode.TOO_FAR_BEHIND, "too far behind")
+
     def end_downstream(self, d) -> None:
         """A subscription whose End is behind production (§5.1.2) ends
         with PUBLISH_DONE SUBSCRIPTION_ENDED; from d20 it stays open and
@@ -3151,7 +3244,7 @@ class _RelayedTrack:
                 session.stream_write(sid, b"", end_stream=True)
                 self._fin(session, sid)
             else:
-                session.stream_reset(sid, int(reset_code))
+                session.stream_reset(sid, reset_code)
             self._streams.pop(k, None)
         if reset_code is not None:
             self._tx_streams.pop(sk, None)
@@ -3275,6 +3368,8 @@ class _RelayedTrack:
         """The held PUBLISH_DONE: a standby takes over unless an End of
         Track came first, else the terminal."""
         if (self.standby or self.warm) and self.fail_over(key):
+            return
+        if self.resubscribe_upstream(status, reason, key):
             return
         self._enqueue_terminal(status, reason, key)
 
@@ -5718,14 +5813,88 @@ def _upstream_done(track, key, done, feed=None) -> None:
         return
     if track.fail_over(key):
         return
+    _end_upstream(track, key, status, reason,
+                  getattr(done, "stream_count", 0))
+
+
+def _end_upstream(track, key, status, reason, stream_count=0) -> None:
+    """The serving upstream ended and none takes over: subscribe again
+    (--upstream-resubscribe), else end the track for its subscribers."""
     if track.task is None and not track.attaching:
         # Nothing queued and no subscriber attached.
         track.finish(status_code=status, reason=reason)
         track.close()
         _drop_track(key, track)
         return
-    track.note_upstream_done(status, reason, key,
-                             getattr(done, "stream_count", 0))
+    if track.resubscribe_upstream(status, reason, key):
+        return
+    track.note_upstream_done(status, reason, key, stream_count)
+
+
+async def _resubscribe_upstream(track, key, session, wait, reason) -> None:
+    """Subscribe `track` again at the live edge on `session` after `wait`
+    s, as a standby that takes over at once; on failure the track ends
+    with TOO_FAR_BEHIND."""
+    if wait:
+        await asyncio.sleep(wait)
+    if track._closed or track.finished:
+        return
+    ns, track_name = key
+    name = (track_name.decode() if isinstance(track_name, bytes)
+            else track_name)
+    feed = _Feed()
+    feed.sub = SubscribedTrack(
+        session, ns, name,
+        on_object=lambda m, n, ts, g, sg, f=feed: track.on_object(
+            m, n, ts, g, sg, feed=f),
+        on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
+    why = None
+    if not _session_live(session):
+        why = "session closed"
+    else:
+        track.merge.add(feed)
+        try:
+            await feed.sub.subscribe(timeout=10.0,
+                                     forward=0 if track.paused else 1)
+        except Exception as e:
+            why = str(e) or type(e).__name__
+            track._uncarry(feed)
+    if why is None:
+        feed.bound = True
+        feed.props = _track_properties(
+            session, _subscribe_ok_for(session, feed.sub.request_id))
+        if track._closed or track.finished:
+            feed.release(cancel=True)
+            track._uncarry(feed)
+            return
+        if (feed.sub.publish_done is not None or not _session_live(session)
+                or _mandatory(session, feed.props)):
+            feed.release(cancel=True)
+            track._uncarry(feed)
+            why = "ended at once"
+        else:
+            if (track.upstream_alias == feed.sub.track_alias
+                    and _upstream_session(track) is session):
+                # The alias is reused: its handlers are the new feed's.
+                track.upstream_alias = None
+                if track.feed is not None:
+                    track.feed.bound = False
+            track.add_standby(feed)
+            if track.fail_over(key, "subscribed again at the live edge"):
+                track._resubscribed_at = time.monotonic()
+                return
+            why = "not taken over"
+    logger.info(f"relay: subscribing {key} again failed ({why}): ending "
+                f"the track")
+    if not (track._closed or track.finished):
+        if track.task is None and not track.attaching:
+            track.finish(status_code=SubscribeDoneCode.TOO_FAR_BEHIND,
+                         reason=reason)
+            track.close()
+            _drop_track(key, track)
+        else:
+            track._enqueue_terminal(SubscribeDoneCode.TOO_FAR_BEHIND,
+                                    reason, key)
 
 
 def _published_track(session, request_id):
@@ -7041,6 +7210,16 @@ def parse_args(argv=None):
                              "moqt://host:4433/ or https://host:443/moq. "
                              "Repeat for several. Without it the relay "
                              "only serves publishers that connect to it.")
+    parser.add_argument("--upstream-resubscribe", action="store_true",
+                        help="When an upstream subscription is ended with "
+                             "TOO_FAR_BEHIND and no other publisher takes "
+                             "over, subscribe again at the live edge on the "
+                             "same session: at once, then while it keeps "
+                             "being ended 1, 2, 4 ... up to 30 s later. "
+                             "Subscribers with a delivery timeout keep their "
+                             "subscriptions across the gap; those without "
+                             "one are ended with TOO_FAR_BEHIND. Default: "
+                             "off, the track ends for its subscribers")
     parser.add_argument("--watchdog", type=float, default=0, metavar="SEC",
                         help="Exit, for a supervisor to restart, when the "
                              "event loop stalls for SEC seconds or "
@@ -7114,14 +7293,17 @@ def parse_args(argv=None):
                              "Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
                         metavar="SEC",
-                        help="Drop a subscriber's live objects older than "
-                             "SEC seconds when no OBJECT_DELIVERY_TIMEOUT "
-                             "applies, resetting the subgroup with "
-                             "DELIVERY_TIMEOUT, and shed whole groups once "
-                             "its queue and streams hold more than SEC at "
-                             "the track's input rate. Cache replays are "
-                             "exempt. "
-                             f"0 = never. Default: {LAG_LIMIT_S:g}")
+                        help="End the subscription of a subscriber with "
+                             "no delivery timeout, with TOO_FAR_BEHIND, "
+                             "once its oldest unsent live object is SEC "
+                             "seconds old; nothing of it is dropped "
+                             "(§5.2). With only a SUBGROUP_DELIVERY_TIMEOUT, "
+                             "drop its live objects older than SEC, "
+                             "resetting the subgroup with DELIVERY_TIMEOUT, "
+                             "and shed whole groups. Cache replays are "
+                             "exempt. 0 = no time limit: a subscriber with "
+                             "no delivery timeout is ended past 4 MiB "
+                             f"held. Default: {LAG_LIMIT_S:g}")
     parser.add_argument("--goaway-uri", type=str, default="", metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
                              "SIGINT. Default: empty, peers reconnect to "
@@ -10347,6 +10529,7 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
+    global _upstream_resubscribe
     global _active_rules, _fanout, _session_analytics
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
@@ -10363,6 +10546,7 @@ async def main():
     if args.lag_limit < 0:
         sys.exit("error: --lag-limit must be 0 or above")
     _lag_limit = args.lag_limit
+    _upstream_resubscribe = args.upstream_resubscribe
     if args.startup_hold < 0:
         sys.exit("error: --startup-hold must be 0 or above")
     speaks = sorted(int(d) for d in MOQTDraft)

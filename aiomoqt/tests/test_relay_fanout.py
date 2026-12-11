@@ -26,7 +26,8 @@ from aiomoqt.messages.data import ObjectDatagram, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import ForwardingPreference, ObjectStatus, StreamResetCode
+from aiomoqt.types import (ForwardingPreference, ObjectStatus, ParamType,
+                           StreamResetCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -248,12 +249,14 @@ def _downstream_of(track, i):
 
 
 async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
-                     viewers=3, transport=None, during=None, complete=None):
+                     viewers=3, transport=None, during=None, complete=None,
+                     timeout_ms=None):
     """Publish video and audio through a relay to `viewers` viewers, the
     i-th at drafts[i % len(drafts)]; with workers, more until every worker
     has one. Returns (run, stats): run.caps and run.subs per viewer.
     `during(run)` runs while objects flow; the viewers in `complete`
-    (default all) must get every stream."""
+    (default all) must get every stream. `timeout_ms`: their
+    OBJECT_DELIVERY_TIMEOUT."""
     shape = shape or _shape()
     relay._announced.clear()
     relay._tracks.clear()
@@ -279,9 +282,11 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
                 rx = await _session(stack, port, use_quic,
                                     drafts[i % len(drafts)])
                 run.caps.append(_Capture(rx))
+                params = ({ParamType.DELIVERY_TIMEOUT: timeout_ms}
+                          if timeout_ms else None)
                 run.subs.append({name: await rx.subscribe(
-                    _NS, name, forward=1, wait_response=True)
-                    for name in ("video", "audio")})
+                    _NS, name, forward=1, wait_response=True,
+                    parameters=params) for name in ("video", "audio")})
                 on = {_worker_of(s) for s in server._live}
                 if len(run.caps) >= viewers and (on >= shards
                                                  or len(run.caps) >= 16):
@@ -794,13 +799,14 @@ def _msg(gid, oid, payload, status=None, first=False):
 @pytest.fixture
 def fake_relay(monkeypatch):
     """A relayed track feeding fake viewers, all with alias 0, isolated
-    from the relay's tables."""
+    from the relay's tables. Their delivery timeout is `lag`; unless
+    `timed`, they have none and --lag-limit is `lag`."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     tracks = []
 
-    def make(viewers, fanout=True, lag=5.0):
+    def make(viewers, fanout=True, lag=5.0, timed=True):
         monkeypatch.setattr(relay, "_DestSet",
                             _FakeDestSet if fanout else _NoDestSet)
         monkeypatch.setattr(relay, "_fanout", fanout)
@@ -808,7 +814,9 @@ def fake_relay(monkeypatch):
         track = relay._RelayedTrack(((b"ns",), b"video"))
         tracks.append(track)
         for i, v in enumerate(viewers):
-            track.add_downstream(v, 0, i)
+            d = track.add_downstream(v, 0, i)
+            if lag and timed:
+                d.take_timeout({ParamType.DELIVERY_TIMEOUT: int(lag * 1000)})
         return track
     yield make
     for track in tracks:
@@ -1068,13 +1076,12 @@ async def test_a_subgroup_delivery_timeout_still_resets(fake_relay):
 @pytest.mark.parametrize("fanout", [True, False], ids=["on", "off"])
 async def test_a_member_whose_transport_holds_its_bytes_sheds(
         fanout, use_quic, monkeypatch):
-    """Past --lag-limit by what its transport holds, a viewer sheds whole
-    groups with DELIVERY_TIMEOUT, fanout member or not."""
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    """Past its delivery timeout by what its transport holds, a viewer
+    sheds whole groups with DELIVERY_TIMEOUT, fanout member or not."""
     if not fanout:
         monkeypatch.setattr(relay, "_fanout", False)
         monkeypatch.setattr(relay, "_DestSet", _NoDestSet)
-    # Groups shorter than the lag limit: only what the transport holds of
+    # Groups shorter than the timeout: only what the transport holds of
     # earlier streams puts the viewer behind.
     shape = _shape(groups=12, objects=10, gap=0.03, reset=None)
     st = SimpleNamespace(member=False)
@@ -1095,7 +1102,7 @@ async def test_a_member_whose_transport_holds_its_bytes_sheds(
     try:
         run, stats = await _relay_run(
             _port(14 + (not fanout), use_quic), use_quic, [18], shape=shape,
-            during=hold, complete=[0, 1])
+            during=hold, complete=[0, 1], timeout_ms=500)
     finally:
         watch.cancel()
     assert st.member is fanout, st.member
