@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt import subgroup_fanout
 from aiomoqt.messages.params import D20ParamType, RangeFilter
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.types import ParamType, StreamResetCode
@@ -150,7 +151,7 @@ async def test_a_datagram_member_with_a_full_ring_waits_to_rejoin(
         await _dgrams(track, [0])
         await _dgrams(other, [0])
         slow.drefuse = {slow.dfanned + 1: FANOUT_RING_FULL}
-        key = (id(slow), *relay._DGRAM_FO)
+        key = (id(slow), *subgroup_fanout.DATAGRAMS)
         await _dgrams(track, range(1, 4))
         if fanout:
             lane = _of(track, slow).lane
@@ -209,7 +210,7 @@ async def test_refused_sessions_keep_to_their_lanes_on_that_track_only(
     wait ends, audio datagrams on the same sessions stay in their fanout,
     and every viewer gets the bytes it gets with fanout off."""
     monkeypatch.setattr(relay, "_fanout", True)
-    monkeypatch.setattr(relay, "_RING_FULL", FANOUT_TOO_LARGE)
+    monkeypatch.setattr(subgroup_fanout, "RING_FULL", FANOUT_TOO_LARGE)
     monkeypatch.setattr(relay, "_lag_limit", _LAG)
     joins = _watch_joins(monkeypatch)
     shape = _shape(groups=16, gap=0.01, reset=None, dgram_audio=True,
@@ -245,7 +246,7 @@ async def test_refused_sessions_keep_to_their_lanes_on_that_track_only(
     assert any(g > st.rewound for _t, _v, g in joins), joins
     with monkeypatch.context() as m:
         m.setattr(relay, "_fanout", False)
-        m.setattr(relay, "_DestSet", _NoDestSet)
+        m.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         off = await _relay_run(port + 1, use_quic, [18], shape=shape,
                                transport=ring)
     _check_on_off(on, off, [18])
@@ -288,7 +289,7 @@ async def test_a_range_filtered_viewer_keeps_to_its_lane(fake_relay,
     async def drive(track, viewers):
         await _groups(track, viewers, [0, 1])
         await _dgrams(track, [2, 3])
-        assert (id(viewers[2]), *relay._DGRAM_FO) not in track._fanout_members
+        assert (id(viewers[2]), *subgroup_fanout.DATAGRAMS) not in track._fanout_members
         track.downstream[2].set_filters({}, {})
         await _groups(track, viewers, [4])
     run = await _on_off(fake_relay, setup, drive)

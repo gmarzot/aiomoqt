@@ -21,6 +21,7 @@ from aiopquic._binding._transport import TransportContext
 from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.quic.events import StreamDataReceived, StreamReset
 
+from aiomoqt import subgroup_fanout
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages.data import ObjectDatagram, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop
@@ -39,7 +40,7 @@ except ImportError:
 
 pytestmark = requires_certs
 
-_HAS_FANOUT = relay._DestSet is not None
+_HAS_FANOUT = subgroup_fanout.available()
 _HAS_WORKERS = (sys.platform.startswith("linux")
                 and "workers" in inspect.signature(aiopquic_serve).parameters)
 needs_fanout = pytest.mark.skipif(not _HAS_FANOUT,
@@ -332,7 +333,7 @@ async def _on_and_off(port, use_quic, drafts, monkeypatch, **kw):
     on = await _relay_run(port, use_quic, drafts, **kw)
     with monkeypatch.context() as m:
         m.setattr(relay, "_fanout", False)
-        m.setattr(relay, "_DestSet", _NoDestSet)
+        m.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         off = await _relay_run(port + 1, use_quic, drafts, **kw)
     return on, off
 
@@ -801,7 +802,7 @@ def fake_relay(monkeypatch):
     tracks = []
 
     def make(viewers, fanout=True, lag=5.0):
-        monkeypatch.setattr(relay, "_DestSet",
+        monkeypatch.setattr(subgroup_fanout, "DestSet",
                             _FakeDestSet if fanout else _NoDestSet)
         monkeypatch.setattr(relay, "_fanout", fanout)
         monkeypatch.setattr(relay, "_lag_limit", lag)
@@ -1073,7 +1074,7 @@ async def test_a_member_whose_transport_holds_its_bytes_sheds(
     monkeypatch.setattr(relay, "_lag_limit", 0.5)
     if not fanout:
         monkeypatch.setattr(relay, "_fanout", False)
-        monkeypatch.setattr(relay, "_DestSet", _NoDestSet)
+        monkeypatch.setattr(subgroup_fanout, "DestSet", _NoDestSet)
     # Groups shorter than the lag limit: only what the transport holds of
     # earlier streams puts the viewer behind.
     shape = _shape(groups=12, objects=10, gap=0.03, reset=None)
@@ -1217,13 +1218,14 @@ async def test_a_viewer_joining_a_pass_later_shares_the_variant(fake_relay):
 def test_fabric_hops_keep_their_own_write_path(monkeypatch):
     """A fabric hop's stream never joins: its writes count the fabric
     session's bytes."""
-    monkeypatch.setattr(relay, "_DestSet", _FakeDestSet)
+    monkeypatch.setattr(subgroup_fanout, "DestSet", _FakeDestSet)
+    track = relay._RelayedTrack(((b"ns",), b"t"))
     viewer = _FakeViewer(_FakeTransport())
     viewer.data[3] = b""
     hop = object.__new__(FabricHop)
     hop._proto = SimpleNamespace(_quic=viewer._quic)
-    assert relay._add_dest({}, viewer, 3) is not None
-    assert relay._add_dest({}, hop, 3) is None
+    assert track._fanout_dest({}, viewer, 3) is not None
+    assert track._fanout_dest({}, hop, 3) is None
 
 
 async def test_fanout_off_creates_no_destset_and_delivers_the_same(
@@ -1253,7 +1255,7 @@ def test_fanout_flag_is_off_by_default_and_needs_aiopquic_fanout(
     cfg = tmp_path / "relay.toml"
     cfg.write_text("fanout = true\n")
     assert relay.parse_args(["--config", str(cfg)]).fanout is True
-    monkeypatch.setattr(relay, "_DestSet", None)
+    monkeypatch.setattr(subgroup_fanout, "DestSet", None)
     monkeypatch.setattr(sys, "argv", ["aiomoqt-relay", "--fanout"])
     with pytest.raises(SystemExit, match="--fanout needs aiopquic"):
         asyncio.run(relay.main())
@@ -1381,11 +1383,11 @@ async def test_the_fanout_switch_refuses_what_startup_refuses(monkeypatch):
     monkeypatch.setattr(relay, "_fanout_paused", False)
     async with _control_socket() as call:
         assert await call("GET") == (200, {"fanout": False})
-        monkeypatch.setattr(relay, "_DestSet", None)
+        monkeypatch.setattr(subgroup_fanout, "DestSet", None)
         code, body = await call("POST")
         assert code == 409 and body["fanout"] is False, body
         assert "fanout()" in body["error"], body
-        monkeypatch.setattr(relay, "_DestSet", object)
+        monkeypatch.setattr(subgroup_fanout, "DestSet", object)
         monkeypatch.setattr(relay, "_trace_subscribers", True)
         code, body = await call("POST")
         assert code == 409 and "--trace-subscribers" in body["error"], body
@@ -1434,7 +1436,7 @@ async def test_fanout_switched_off_and_on_mid_run_loses_nothing(
         on = await _relay_run(port, use_quic, [22], shape=shape, during=during)
     with monkeypatch.context() as m:
         m.setattr(relay, "_fanout", False)
-        m.setattr(relay, "_DestSet", _NoDestSet)
+        m.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         off = await _relay_run(port + 1, use_quic, [22], shape=shape)
     assert all(seen["on"]), seen
     assert seen["off"] == (200, {"fanout": False}), seen
