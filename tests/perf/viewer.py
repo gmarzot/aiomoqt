@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Viewers for run.py: one JSON line per viewer, measured on its first track.
 
-viewer.py URL FIRST COUNT JOIN_AT JOIN_PER_S FROM UNTIL TRACKS GROUP
+viewer.py URL FIRST COUNT JOIN_AT JOIN_PER_S FROM UNTIL TRACKS GROUP [TIMEOUT_MS [RESUBSCRIBE]]
 
 Viewer n joins at JOIN_AT + n / JOIN_PER_S. Objects sent between FROM and
-UNTIL count (wall clock seconds); GROUP is the objects per group.
+UNTIL count (wall clock seconds); GROUP is the objects per group. TIMEOUT_MS
+is the delivery timeout of each SUBSCRIBE (default 5000, 0 for none); with
+RESUBSCRIBE 1 a track ended TOO_FAR_BEHIND is subscribed again
+(SubscribedTrack.resubscribe).
 """
 import asyncio
+import functools
 import json
 import logging
 import sys
@@ -24,8 +28,12 @@ ON_TIME_MS = 500        # the latency target: later is as good as lost
 
 
 class Viewer:
-    def __init__(self, n, window, group):
+    def __init__(self, n, window, group, timeout_ms=5000, resubscribe=False):
         self.n = n
+        self.timeout_ms = timeout_ms
+        self.resubscribe = resubscribe
+        self.tracks = []
+        self.got = set()                # locations in the window
         self.lo, self.hi = (int(t * 1e6) for t in window)
         self.group = group
         self.track = None
@@ -52,6 +60,7 @@ class Viewer:
         if lat <= ON_TIME_MS:
             self.on_time += size
         at = group_id * self.group + msg.object_id
+        self.got.add(at)
         first, last = self.seen
         self.seen = [at if first is None else min(first, at),
                      at if last is None else max(last, at)]
@@ -65,17 +74,22 @@ class Viewer:
                     use_quic=url.use_quic, verify_tls=False,
                     supported_drafts=18).connect() as session:
                 await session.client_session_init()
+                params = ({ParamType.DELIVERY_TIMEOUT: self.timeout_ms}
+                          if self.timeout_ms else None)
                 for i, name in enumerate(tracks):
                     track = SubscribedTrack(
                         session, _NS, trackname=name,
                         on_object=self.on_object if i == 0 else _ignore)
                     if i == 0:
                         self.track = track
-                    # A viewer with no delivery timeout would be ended, not
-                    # shed, once it falls behind.
-                    await track.subscribe(
-                        timeout=10, filter_type=FilterType.LATEST_OBJECT,
-                        parameters={ParamType.DELIVERY_TIMEOUT: 5000})
+                    self.tracks.append(track)
+                    subscribe = functools.partial(
+                        track.subscribe, timeout=10,
+                        filter_type=FilterType.LATEST_OBJECT,
+                        parameters=params)
+                    if self.resubscribe:
+                        track.resubscribe = subscribe
+                    await subscribe()
                 while time.time() < until and session._close_err is None:
                     await asyncio.sleep(0.1)
                 if session._close_err is not None:
@@ -86,7 +100,10 @@ class Viewer:
     def result(self):
         lat, (first, last) = self.lat, self.seen
         out = dict(n=self.n, error=self.error, objects=len(lat), first=first,
-                   last=last, bytes=self.bytes, on_time=self.on_time)
+                   last=last, bytes=self.bytes, on_time=self.on_time,
+                   holes=_holes(self.got),
+                   resubscribes=sum(getattr(t, "resubscribes", 0)
+                                    for t in self.tracks))
         if self.first is not None:
             out["ttfb_ms"] = (self.first - self.joined) * 1000
         if len(lat) > 1:
@@ -103,8 +120,16 @@ def _ignore(*_args, **_kw):
     pass
 
 
-async def main(url, first, count, at, per_s, lo, hi, tracks, group):
-    viewers = [Viewer(n, (float(lo), float(hi)), int(group))
+def _holes(got):
+    """Runs of locations missing between the first and the last."""
+    seq = sorted(got)
+    return sum(1 for a, b in zip(seq, seq[1:]) if b - a > 1)
+
+
+async def main(url, first, count, at, per_s, lo, hi, tracks, group,
+               timeout_ms="5000", resubscribe="0"):
+    viewers = [Viewer(n, (float(lo), float(hi)), int(group), int(timeout_ms),
+                      resubscribe == "1")
                for n in range(int(first), int(first) + int(count))]
     # Late objects of the window still arrive after it.
     await asyncio.gather(*(
