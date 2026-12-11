@@ -2019,9 +2019,8 @@ class _RelayLane(SendLane):
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
     offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. With no delivery timeout it
-    sheds nothing (§5.2): where it would, its subscription is ended with
-    TOO_FAR_BEHIND. A failed write drops the subscriber."""
+    or while the lanes are over budget. A failed write drops the
+    subscriber."""
 
     log = logger
     prefix = "relay: "
@@ -2042,13 +2041,8 @@ class _RelayLane(SendLane):
         self._capped = False
         self._behind = 0.0
         self._held = 0
-        # May shed: only with a delivery timeout (§5.2). May drop objects
-        # past the deadline: with one, or when it is MAX_CACHE_DURATION's.
-        self.may_drop = True
-        self.may_expire = True
-        # Its subscription is ending with TOO_FAR_BEHIND.
-        self._ending = False
         super().__init__(writer, max_bytes=LANE_BYTES)
+        self.on_too_far_behind = track.too_far_behind
         writer.lane = self
         self.track = track
         # None once the lane has stopped (_ended).
@@ -2146,9 +2140,6 @@ class _RelayLane(SendLane):
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
             self._capped, self._held = True, held
-            if not self.may_drop:
-                self._too_far_behind()
-                return False
             self.cut_code = StreamResetCode.CANCELLED
             self._cool(time.monotonic())
             return True
@@ -2161,37 +2152,18 @@ class _RelayLane(SendLane):
             _due_lane(self, (item[3] if oldest is None else oldest)
                       + self._deadline)
             return False
-        self._capped, self._held = False, self.bytes + self.tx_bytes
-        self._behind = item[3] - self._oldest
-        if not self.may_expire:
-            self._too_far_behind()
-            return False
         # Once shed, what is held is newer.
         _due_lane(self, item[3])
+        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
         self._cool(time.monotonic())
         return True
 
-    def _expires(self, item) -> bool:
-        if self.may_expire:
-            return True
-        self._capped, self._held = False, self.bytes + self.tx_bytes
-        self._behind = time.monotonic() - item[3]
-        self._too_far_behind()
-        return False
-
-    def _too_far_behind(self) -> None:
-        """§5.2: with no delivery timeout nothing is dropped; end the
-        subscription with TOO_FAR_BEHIND instead. It takes nothing more."""
-        if self._ending or self.d is None:
-            return
-        self._ending = self.final = True
-        self.log.warning(f"{self.prefix}{self._who()} {self._shed_reason()}"
-                         f", no delivery timeout: ending it with "
-                         f"TOO_FAR_BEHIND")
-        asyncio.get_running_loop().call_soon(self.track.too_far_behind,
-                                             self.d)
+    def _may_shed(self) -> bool:
+        # Past the deadline, MAX_CACHE_DURATION's drops too.
+        return self.may_drop if self._capped else self.may_expire
 
     def _cool(self, now) -> None:
         # Fell behind: joins no fanout for a deadline. Without one the byte
@@ -3159,10 +3131,12 @@ class _RelayedTrack:
             else:
                 self._end(d, status_code, reset_code, reason)
 
-    def too_far_behind(self, d) -> None:
-        """§5.2: end `d`, too far behind with no delivery timeout:
-        its streams reset, then PUBLISH_DONE TOO_FAR_BEHIND."""
-        if d.lane is None or d.lane.stopped:
+    def too_far_behind(self, lane) -> None:
+        """§5.2: end `lane`'s subscription, too far behind with no
+        delivery timeout: its streams reset, then PUBLISH_DONE
+        TOO_FAR_BEHIND."""
+        d = lane.d
+        if d is None or lane.stopped:
             return
         if d in self.downstream:
             self.downstream.remove(d)

@@ -1324,10 +1324,15 @@ class SendLane:
     inline from offer() while the lane is empty and under its bound; it
     is queued only when the writer would wait, so order is kept.
 
+    §5.2: objects may be dropped early only where a delivery timeout
+    applies. With `may_drop` and `may_expire` False nothing is: where the
+    lane would shed or expire it calls on_too_far_behind(lane) instead,
+    once and from the loop, and takes nothing more. The owner ends the
+    subscription with TOO_FAR_BEHIND and stops the lane.
+
     A subclass may replace the byte bound through _probe(), _over(),
-    _keeps() and _shed_reason(), keep an object past the deadline with
-    _expires(), and set `cut_code`, the reset code of
-    shed streams handed to reset_below() (None: the writer's). With
+    _may_shed(), _keeps() and _shed_reason(), and set `cut_code`, the reset
+    code of shed streams handed to reset_below() (None: the writer's). With
     `bound` 0 there is no byte bound: offer() neither probes the
     transport nor limits write-through by bytes. A subclass sets `late`
     to stop write-through until its _over() decides.
@@ -1362,6 +1367,11 @@ class SendLane:
         self.gate = True
         # Object delivery timeout in seconds (§8), None for none.
         self._deadline: Optional[float] = None
+        # May shed groups, and may drop objects past the deadline.
+        self.may_drop = True
+        self.may_expire = True
+        self.on_too_far_behind: Optional[Callable] = None
+        self._too_far = False    # on_too_far_behind is due or called
         # Called when `deadline` changes.
         self.on_deadline: Optional[Callable] = None
         # Called with each object item the writer sent.
@@ -1520,7 +1530,10 @@ class SendLane:
         self.items.append(item)
         self._wake.set()
         if live and self._over(item):
-            self._shed(item)
+            if self._may_shed():
+                self._shed(item)
+            else:
+                self._too_far_behind(self._shed_reason())
         return True
 
     def _release_held(self, item) -> None:
@@ -1544,9 +1557,28 @@ class SendLane:
     def _shed_reason(self) -> str:
         return f"over its {self.bound}-byte send lane"
 
+    def _may_shed(self) -> bool:
+        """_over() held: shed, else the peer is too far behind."""
+        return self.may_drop
+
     def _expires(self, item) -> bool:
-        """`item` is past the deadline: True to drop it (§8)."""
-        return True
+        """`item` is past the deadline: drop it (§8), else the peer is too
+        far behind."""
+        if not self.may_expire:
+            self._too_far_behind(
+                f"{time.monotonic() - item[3]:.2f} s behind (limit "
+                f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "
+                f"bytes held")
+        return self.may_expire
+
+    def _too_far_behind(self, reason: str) -> None:
+        if self._too_far or self.task.done():
+            return
+        self._too_far = self.final = True
+        self.log.warning(f"{self.prefix}{self._who()} {reason}, no delivery "
+                         f"timeout: ending it with TOO_FAR_BEHIND")
+        if self.on_too_far_behind is not None:
+            asyncio.get_running_loop().call_soon(self.on_too_far_behind, self)
 
     def end_group(self) -> None:
         """Close the writer's open group once what is queued is out."""
