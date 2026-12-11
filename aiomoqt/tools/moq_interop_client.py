@@ -2854,6 +2854,11 @@ async def test_publish_namespace_multi_publisher_retention(
                     wait_response=True)
                 return log
 
+            async def until(log, kind, name):
+                nonlocal step
+                step = f"{log.role} waiting for {kind} {name.decode()}"
+                return await log.until(kind, name)
+
             watched = await watch("observer")
 
             first = await connect("publisher_1")
@@ -2863,7 +2868,7 @@ async def test_publish_namespace_multi_publisher_retention(
                 wait_response=True)
             first.register_request_cancel_handler(first_ok.request_id,
                                                   on_cancel)
-            if not await watched.until("NAMESPACE", b"shared"):
+            if not await until(watched, "NAMESPACE", b"shared"):
                 return failed("observer: no NAMESPACE shared from "
                               "publisher_1")
 
@@ -2878,7 +2883,7 @@ async def test_publish_namespace_multi_publisher_retention(
                 refused, shared_ok = e, None
             sync_ok = await second.publish_namespace(
                 namespace=sync, parameters=_PUB_NS_PARAMS, wait_response=True)
-            if not await watched.until("NAMESPACE", b"sync"):
+            if not await until(watched, "NAMESPACE", b"sync"):
                 return failed("observer: no NAMESPACE sync from "
                               "publisher_2")
 
@@ -2891,7 +2896,7 @@ async def test_publish_namespace_multi_publisher_retention(
                     second.publish_namespace_done(
                         namespace=second._make_namespace_tuple(ns),
                         request_id=ok.request_id)
-            if not await watched.until("NAMESPACE_DONE", b"sync"):
+            if not await until(watched, "NAMESPACE_DONE", b"sync"):
                 return failed("observer: no NAMESPACE_DONE sync after "
                               "publisher_2 withdrew")
             if displaced:
@@ -2901,7 +2906,7 @@ async def test_publish_namespace_multi_publisher_retention(
             late = [await watch(role, withdrawn=(b"sync",))
                     for role in ("subscriber_1", "subscriber_2")]
             for log in late:
-                if not await log.until("NAMESPACE", b"shared"):
+                if not await until(log, "NAMESPACE", b"shared"):
                     return failed(f"{log.role}: no NAMESPACE shared "
                                   f"retained from publisher_1",
                                   retention=True)
@@ -2917,7 +2922,7 @@ async def test_publish_namespace_multi_publisher_retention(
                 namespace=first._make_namespace_tuple(shared),
                 request_id=first_ok.request_id)
             for log in logs.values():
-                if not await log.until("NAMESPACE_DONE", b"shared"):
+                if not await until(log, "NAMESPACE_DONE", b"shared"):
                     return failed(f"{log.role}: no NAMESPACE_DONE shared "
                                   f"after publisher_1 withdrew")
             ended = [r for r, s in opened.items()
