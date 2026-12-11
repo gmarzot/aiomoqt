@@ -1284,6 +1284,8 @@ class _MOQTSessionMixin:
         self._pending_reply_hooks.pop(request_id, None)
         self._publish_done_handlers.pop(request_id, None)
         self._fetch_object_handlers.pop(request_id, None)
+        if self._fills_cancelled:
+            self._fills_cancelled.pop(request_id, None)
         if (self._profile.fetch_location_filter
                 and self._fill_requests.pop(request_id, None) is not None):
             self._end_fill(request_id, False)
@@ -1443,11 +1445,23 @@ class _MOQTSessionMixin:
         if (not self._profile.fetch_location_filter
                 or isinstance(msg, SubscribeDone)):
             return
-        fill = self._fill_requests.get(getattr(msg, 'request_id', None))
-        if fill is not None and fill_range(
-                fill[0], fill[1], self._reply_largest(msg)) is None:
-            # d20 §5.1.3: an empty fill range opens no stream.
-            self._end_fill(msg.request_id, True)
+        rid = getattr(msg, 'request_id', None)
+        if rid is None:
+            return
+        cancelled = (self._fills_cancelled or {}).pop(rid, None)
+        fill = cancelled or self._fill_requests.get(rid)
+        if fill is None:
+            return
+        # d20 §5.1.3: an empty fill range opens no stream.
+        opens = fill_range(fill[0], fill[1],
+                           self._reply_largest(msg)) is not None
+        if cancelled is not None:
+            if opens:
+                self._fill_ended(fill)
+        elif opens:
+            self._fill_requests[rid] = fill[:4] + (True,)
+        else:
+            self._end_fill(rid, True)
 
     def _on_request_stream_terminated(
             self, stream_id: int, *,
@@ -5899,7 +5913,7 @@ class _MOQTSessionMixin:
         order = (fill.get(ParamType.GROUP_ORDER) or group_order
                  or GroupOrder.ASCENDING)
         self._fill_requests[request_id] = (fill, subscription_filter,
-                                           int(order), subscription)
+                                           int(order), subscription, False)
         self._fetch_done_futures[request_id] = self._loop.create_future()
 
     def subscribe_ok(
@@ -6268,28 +6282,30 @@ class _MOQTSessionMixin:
         """Cancel a FETCH this end sent: FETCH_CANCEL at d16; from d18
         its request stream is terminated (§3.3.2). Its data stream is
         stopped, objects still in flight are dropped, its object handler
-        is unregistered and await_fetch_done() returns False. Returns
-        False, doing nothing, for an unknown or finished FETCH."""
+        is unregistered and await_fetch_done() returns False. From d20
+        also a fill, by the Request ID of its SUBSCRIBE or REQUEST_UPDATE:
+        only its stream is stopped, the subscription goes on (d22 §3.4.1).
+        Returns False, doing nothing, for an unknown or finished FETCH."""
         stream_id = self._fetch_stream_by_request.get(request_id)
         fut = self._fetch_done_futures.get(request_id)
         if stream_id is None and (fut is None or fut.done()):
             return False
-        if not any(isinstance(m, Fetch)
-                   for m in self._subscriptions.get(request_id) or ()):
+        fill = self._fill_requests.pop(request_id, None)
+        if fill is None and not any(
+                isinstance(m, Fetch)
+                for m in self._subscriptions.get(request_id) or ()):
             return False
         # A data stream that opens later is refused at admission.
-        self._subscriptions.pop(request_id, None)
-        if self._profile.control_uni_pair:
-            sid = self._bidi_streams.pop(request_id, None)
-            if sid is not None:
-                self._forget_fetch_stream(sid)
-                if not (self._request_stream_ends or {}).get(
-                        sid, 0) & self._LOCAL_HALF:
-                    self.stream_reset(sid, StreamResetCode.CANCELLED)
-                self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
-            self._fail_waiting_updates(request_id, "cancelled")
+        if fill is None:
+            self._cancel_fetch_request(request_id)
         else:
-            self.send_control_message(FetchCancel(request_id=request_id))
+            # One of the streams PUBLISH_DONE counts, unless none opens.
+            if stream_id is not None or fill[4]:
+                self._fill_ended(fill)
+            else:
+                if self._fills_cancelled is None:
+                    self._fills_cancelled = {}
+                self._fills_cancelled[request_id] = fill
         self._fetch_object_handlers.pop(request_id, None)
         if stream_id is not None:
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
@@ -6302,8 +6318,28 @@ class _MOQTSessionMixin:
         self._fetch_done_results[request_id] = False
         while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
             self._fetch_done_results.popitem(last=False)
-        control_log.info(f"MOQT: fetch cancelled: request_id={request_id}")
+        control_log.info(f"MOQT: {'fill' if fill else 'fetch'} cancelled: "
+                         f"request_id={request_id}")
         return True
+
+    def _fill_ended(self, fill: tuple) -> None:
+        self._count_ended(fill[3])
+        if self._receiving:
+            self._check_received()
+
+    def _cancel_fetch_request(self, request_id: int) -> None:
+        self._subscriptions.pop(request_id, None)
+        if not self._profile.control_uni_pair:
+            self.send_control_message(FetchCancel(request_id=request_id))
+            return
+        sid = self._bidi_streams.pop(request_id, None)
+        if sid is not None:
+            self._forget_fetch_stream(sid)
+            if not (self._request_stream_ends or {}).get(
+                    sid, 0) & self._LOCAL_HALF:
+                self.stream_reset(sid, StreamResetCode.CANCELLED)
+            self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+        self._fail_waiting_updates(request_id, "cancelled")
 
     @staticmethod
     def _joining_filter(fetch_type: int, joining_start: int) -> LocationFilter:
@@ -7261,6 +7297,8 @@ class _MOQTSessionMixin:
     # Our subscriptions' data streams that have ended, by request id, as
     # PUBLISH_DONE counts them; from d20 fills too.
     _ended_streams: Optional[Dict[int, int]] = None
+    # Fills cancelled before the reply that tells whether one opens.
+    _fills_cancelled: Optional[Dict[int, tuple]] = None
     # Track alias -> (request id, streams to end, callback) after a
     # PUBLISH_DONE; see _when_received.
     _receiving: Optional[Dict[int, Tuple[int, int, Callable]]] = None

@@ -10,15 +10,21 @@ A gap of `break_ms` or more in the released media is an output break.
 A model late for RESYNC_MS with no packet on time re-buffers from the
 next object, as a player re-syncs (`rebuffers`).
 
-When a join's fetched objects come first, the first live PCR sets the
-clock. Those of them already due go out at once, for a decoder to catch
-up with, and are not late.
+In a join (`live_pcr`) the first live PCR's arrival sets the clock, however
+long it waited for fetched objects. Those of them already due go out at
+once, for a decoder to catch up with, and are not late. For JOIN_MS to
+RESYNC_MS the clock then follows live (_Join): forward as live catches up
+with what the join held up, and back, a re-buffer, when all of it stays
+later than the buffer. Packets that are late in that time go out at once,
+also with 'drop'. Media missing for `break_ms` is a break even where a move
+shortens the pause.
 
 The model runs for the configured buffer and for each of BUFFERS_MS at
-once, so one run answers every buffer size. Times are monotonic ns; each
-object's arrival on the wall clock dates the arrival log, the breaks and
-the end-to-end delay against a publisher's wall clock (a wall clock can
-step against the monotonic one).
+once, so one run answers every buffer size. The latter, and the delay
+reported, count from the first live PCR's arrival throughout. Times are
+monotonic ns; each object's arrival on the wall clock dates the arrival log,
+the breaks and the end-to-end delay against a publisher's wall clock (a wall
+clock can step against the monotonic one).
 """
 from __future__ import annotations
 
@@ -34,6 +40,8 @@ TS_PACKET = 188
 BUFFERS_MS = (100, 200, 300, 500, 1000)
 BREAK_MS = 200
 RESYNC_MS = 10_000
+# The shortest time a join's clock follows live; RESYNC_MS is the longest.
+JOIN_MS = 2_000
 _NULL_PID = 0x1FFF
 _WRAP = (1 << 33) * 300
 # A PCR that goes back, or ahead by this much more than the time since
@@ -202,6 +210,75 @@ class _Model:
             self.last = at
 
 
+class _Join:
+    """A join's clock against the arrival of live PCRs, in ns. Each window
+    has a latest PCR; a window whose latest came before the clock has it
+    move forward to that one, as live catches up with what the join held
+    up. A window is the buffer, or if longer twice the longest gap between
+    PCRs, up to GAP_MS: it holds a whole burst of a source that sends in
+    bursts.
+
+    Three windows in a row that neither moved the clock, nor were falling
+    behind or catching up, end the join, JOIN_MS at the earliest. If all of
+    them came later than the buffer, the source paused or sends in longer
+    bursts, or the link has no more room: the clock moves back by the
+    soonest of them instead, a re-buffer, and the join goes on for at least
+    JOIN_MS more, as live may still catch up. It is over after RESYNC_MS in
+    any case."""
+    __slots__ = ('buffer', 'first', 'since', 'start', 'last', 'worst', 'gap',
+                 'prev', 'low', 'idle', 'over')
+
+    WINDOWS = 3
+    GAP_MS = 500
+
+    def __init__(self, buffer: int):
+        self.buffer = buffer
+        self.first: Optional[int] = None
+        self.since = self.start = self.last = self.worst = self.gap = 0
+        # How late the window before was, and the soonest since the last
+        # that fell behind; how late those were that brought nothing, in a
+        # row.
+        self.prev = self.low = 0
+        self.idle: List[int] = []
+        self.over = False
+
+    def add(self, at: int, behind: int) -> int:
+        """A live PCR arrived at `at`, `behind` the clock. Returns how far
+        the clock moves, forward below 0."""
+        if self.first is None:
+            self.first = self.since = self.start = self.last = at
+            self.worst = behind
+            return 0
+        self.gap = min(max(self.gap, at - self.last),
+                       self.GAP_MS * 1_000_000)
+        self.last = at
+        if at - self.first >= RESYNC_MS * 1_000_000:
+            self.over = True
+            return 0
+        if at - self.start < max(self.buffer, 2 * self.gap):
+            self.worst = max(self.worst, behind)
+            return 0
+        worst, half, step = self.worst, self.buffer // 2, self.buffer // 20
+        by = min(0, worst)
+        falls = worst > max(half, self.prev + self.buffer // 8)
+        if -by > step or falls or half < worst < self.low - step:
+            self.idle = []
+        else:
+            self.idle.append(worst)
+        self.low = worst if falls else min(self.low, worst)
+        if (len(self.idle) >= self.WINDOWS
+                and at - self.since >= JOIN_MS * 1_000_000
+                and behind <= self.idle[-1] + half):
+            late = min(self.idle[-self.WINDOWS:])
+            if late > self.buffer:
+                by, self.since, self.idle = late, at, []
+            else:
+                self.over = True
+        self.prev = worst - by
+        self.start, self.worst = at, behind - by
+        return by
+
+
 class _Window:
     """What one interval, or the whole run, counts."""
 
@@ -293,10 +370,20 @@ class TsPlayout:
         self._off = wall_offset_ns
         self._rx_ns: Optional[int] = None
         self._src: Optional[str] = None
-        # The first live PCR (27 MHz) and its arrival, as `avail`, or None:
-        # the clock when a join's fetched objects come first.
-        self.live_pcr: Optional[Callable[[], Optional[Tuple[int, int]]]] = (
-            None)
+        # The first live PCR (27 MHz), its arrival, as `avail`, and PID, or
+        # None: the clock while a join's fetched objects come first.
+        self.live_pcr: Optional[
+            Callable[[], Optional[Tuple[int, int, int]]]] = None
+        # The object's arrival, as `avail`; a live PCR has set the clock;
+        # the join, until its clock is settled; the arrival log's lines
+        # that it may still move.
+        self._at = 0
+        self._live_clock = False
+        self._join: Optional[_Join] = None
+        # `_anchor` for the models of BUFFERS_MS and the delay: a join does
+        # not move it once live has set it.
+        self._fixed: Optional[int] = None
+        self._unlogged: List[Dict[str, Any]] = []
         # A live object has come; the object at hand is fetched, before it.
         self._live = False
         self._catch_up = False
@@ -320,14 +407,18 @@ class TsPlayout:
     def push(self, payload, avail: int, group: Optional[int] = None,
              obj: Optional[int] = None, wall_us: Optional[int] = None,
              wall_ns: Optional[int] = None, rx_ns: Optional[int] = None,
-             src: Optional[str] = None) -> None:
+             src: Optional[str] = None, at: Optional[int] = None) -> None:
         """One object of whole TS packets, available at `avail`, at
         `wall_ns` on the wall clock; `wall_us` is the publisher's wall
         clock for it (its draft-frindell timestamp), if known. `rx_ns`
         (its network arrival, wall clock) and `src` ("live" or "fetch")
-        go to the arrival log."""
+        go to the arrival log. `at` is when it arrived, as `avail`, if it
+        was held since."""
         self._wall = avail + self.wall_offset_ns if wall_ns is None else wall_ns
         self._rx_ns, self._src = rx_ns, src
+        self._at = avail if at is None else at
+        if self._unlogged:
+            self.flush_log(avail)
         self._live = self._live or src != 'fetch'
         self._catch_up = not self._live
         self._off = self._wall - avail
@@ -508,8 +599,13 @@ class TsPlayout:
             self._last = (0, idx, avail)
             self._anchor = avail
             live = self.live_pcr() if self._catch_up and self.live_pcr else None
-            if live is not None and (live[0] - raw) % _WRAP < _WRAP // 2:
-                self._anchor = live[1] - _ns((live[0] - raw) % _WRAP)
+            if live is not None:
+                # Another PID's only if it can be of the same timebase.
+                ahead = _ns((live[0] - raw) % _WRAP)
+                if ahead < (_ns(_WRAP // 2) if live[2] == self.pcr_pid
+                            else RESYNC_MS * 1_000_000):
+                    self._anchor = live[1] - ahead
+            self._follow(avail, 0)
             self._log(raw, avail, 0)
             return 0
         prev, at, prev_avail = last
@@ -537,13 +633,67 @@ class TsPlayout:
             self._jitter += (abs(d) - self._jitter) / 16
         self._last = (adj, idx, avail)
         tau = _ns(adj)
+        self._follow(avail, tau)
         self._log(raw, avail, tau)
         return tau
 
+    @property
+    def _joining(self) -> bool:
+        """The clock may still move: no live PCR has set it, or _Join."""
+        return self._join is not None or (
+            self.live_pcr is not None and not self._live_clock)
+
+    def _follow(self, avail: int, tau: int) -> None:
+        """In a join, set the clock by the first live PCR, then have the
+        playout's follow them."""
+        if self.live_pcr is None or self._src not in (None, 'live'):
+            return
+        m = self.model
+        behind = self._at - (self._anchor or 0) - tau
+        if not self._live_clock:
+            self._live_clock = True
+            self._move(behind, avail)
+            self._fixed = self._anchor
+            behind = 0
+            if m is not None:
+                self._join = _Join(m.ns)
+        join = self._join
+        if join is None or m is None:
+            return
+        by = join.add(self._at, behind)
+        if by > 0:
+            m.rebuffers += 1
+            if m.last is not None and m.last > avail and by >= self.break_ns:
+                # The output pauses before what it has queued.
+                m.breaks += 1
+                m.break_ns += by
+                self._win.breaks.append((avail + self._off, by))
+        self._move(by, avail)
+        if join.over:
+            self._join = None
+
+    def _move(self, by: int, now: int) -> None:
+        """Move the clock by `by` ns, forward below 0, with what is queued
+        and not yet due."""
+        if not by:
+            return
+        self._anchor = (self._anchor or 0) + by
+        self.queue = collections.deque(
+            (due if due <= now else max(now, due + by), packet)
+            for due, packet in self.queue)
+        m = self.model
+        if m is not None and m.last is not None and m.last > now:
+            m.last = max(now, m.last + by)
+        wall = now + self._off
+        for rec in self._unlogged:
+            if rec["release_ns"] > wall:
+                rec["release_ns"] = max(wall, rec["release_ns"] + by)
+
     def pcr_wall_ns(self, raw: int) -> Optional[int]:
         """When the playout clock puts PCR `raw` (27 MHz), on the clock
-        `avail` is read on, ns: the first PCR's arrival plus the media
-        time since it, without the playout buffer; None before a PCR.
+        `avail` is read on, ns: the first PCR's arrival, or where a join
+        moved it, plus the media time since it, without the playout buffer;
+        None before a PCR.
         The PCRs seen so far set the timebase; nothing changes."""
         last = self._last
         if last is None:
@@ -562,12 +712,31 @@ class TsPlayout:
         m = self.model
         release = (None if m is None else
                    (self._anchor or 0) + m.ns + m.shift + tau + self._off)
-        if release is not None and self._catch_up:
+        if release is not None and (self._catch_up or self._joining):
             release = max(release, avail + self._off)
-        self.arrival_log.write(json.dumps(
-            {"pcr": raw, "arrival_ns": avail + self._off,
-             "release_ns": release, "src": self._src, "rx_ns": self._rx_ns},
-            separators=(',', ':')) + '\n')
+        rec = {"pcr": raw, "arrival_ns": avail + self._off,
+               "release_ns": release, "src": self._src, "rx_ns": self._rx_ns}
+        if release is not None and self._joining:
+            self._unlogged.append(rec)
+            return
+        self.flush_log()
+        self._write_log(rec)
+
+    def _write_log(self, rec: Dict[str, Any]) -> None:
+        if self.arrival_log is not None:
+            self.arrival_log.write(json.dumps(rec, separators=(',', ':'))
+                                   + '\n')
+
+    def flush_log(self, now: Optional[int] = None) -> None:
+        """Write the arrival log's lines held back while a join may move
+        their release: those released by `now`, or all."""
+        n = 0
+        for rec in self._unlogged:
+            if now is not None and rec["release_ns"] > now + self._off:
+                break
+            self._write_log(rec)
+            n += 1
+        del self._unlogged[:n]
 
     # -- the model --
 
@@ -577,15 +746,17 @@ class TsPlayout:
             return
         w = self._win
         due0 = self._anchor or 0
+        fixed = due0 if self._fixed is None else self._fixed
         if not catch_up:
-            w.delay.add(avail - due0 - taus[0])
+            w.delay.add(avail - fixed - taus[0])
         for m in self.models.values():
-            m.take(avail, due0, taus, self.emit_late, self.break_ns, catch_up)
+            m.take(avail, fixed, taus, self.emit_late, self.break_ns, catch_up)
         m = self.model
         if m is None:
             return
         breaks = len(m.log)
-        k = m.take(avail, due0, taus, self.emit_late, self.break_ns, catch_up)
+        emit = self.emit_late or self._joining
+        k = m.take(avail, due0, taus, emit, self.break_ns, catch_up)
         w.breaks.extend((at + self._off, d) for at, d in m.log[breaks:])
         depth = due0 + m.ns + m.shift + taus[-1] - avail
         lo, hi = w.depth_min, w.depth_max
@@ -593,7 +764,7 @@ class TsPlayout:
         w.depth_max = depth if hi is None else max(hi, depth)
         w.depth_sum += depth
         w.depth_n += 1
-        emit = self.emit_late or catch_up
+        emit = emit or catch_up
         if k and not emit:
             self.dropped += k
         if not self.release:

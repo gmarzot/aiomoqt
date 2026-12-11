@@ -83,8 +83,8 @@ class LocFrame:
     `end_of_group` makes it its group's last frame; `subgroup_start`
     opens a new subgroup with it, its ID the frame's Object ID. A
     subscriber that records them sets `rx_ns`, the object's network
-    arrival (wall-clock ns), and `src`, "live", "fetch" or
-    "fec"."""
+    arrival (wall-clock ns), `at_ns`, when the subscriber got it
+    (monotonic ns), and `src`, "live", "fetch" or "fec"."""
     payload: bytes
     key_frame: bool = False
     timestamp: Optional[int] = None
@@ -94,6 +94,7 @@ class LocFrame:
     end_of_group: bool = False
     subgroup_start: bool = False
     rx_ns: Optional[int] = None
+    at_ns: Optional[int] = None
     src: Optional[str] = None
 
 

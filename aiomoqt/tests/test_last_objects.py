@@ -259,6 +259,77 @@ async def test_a_fill_is_one_of_the_streams(draft, use_quic):
         assert took["a"] >= LATE * 0.8 > took["b"]
 
 
+@_cases(22)
+async def test_a_cancelled_fill_has_ended(draft, use_quic):
+    """Cancelled before its stream opens, or while it is sent: the track
+    ends with its last object, not after the grace time."""
+    def plan(early):
+        async def run(peer):
+            await peer.stream(1, 0)
+            if not early:
+                task = asyncio.ensure_future(peer.session.serve_fetch(
+                    peer.msg.request_id, (FetchObject(
+                        group_id=0, object_id=o, subgroup_id=0,
+                        publisher_priority=128, payload=b"fill" * 2000)
+                        for o in range(2000))))
+                task.add_done_callback(lambda t: t.cancelled()
+                                       or t.exception())
+            await asyncio.sleep(LATE)
+            peer.done(2)
+        return run
+    async with _serving(_port(6, draft, use_quic), use_quic, draft,
+                        {"a": plan(True), "b": plan(False)}) as session:
+        cancelled = {}
+
+        async def one(name):
+            track = SubscribedTrack(session, _NS, name)
+
+            def sent(rid):
+                if name == "a":
+                    cancelled[name] = session.cancel_fetch(rid)
+                else:
+                    session.register_fetch_object_handler(
+                        rid, lambda _o, _n, _t, r: cancelled.setdefault(
+                            name, session.cancel_fetch(r)))
+            t0 = time.monotonic()
+            await track.subscribe(
+                location_filter=LocationFilter.next_object(), on_sent=sent,
+                parameters={D20ParamType.FILL_PARAMETERS: {
+                    ParamType.LOCATION_FILTER: LocationFilter.relative(1)}})
+            async with asyncio.timeout(LATE + 2):
+                await track.wait_closed()
+            return time.monotonic() - t0
+        took = await asyncio.gather(one("a"), one("b"))
+        assert cancelled == {"a": True, "b": True}
+        assert max(took) < LATE + 2
+
+
+@_cases(22)
+async def test_a_cancelled_fill_of_nothing_is_not_one_of_them(
+        monkeypatch, draft, use_quic):
+    """Cancelled before SUBSCRIBE_OK says there is nothing to fill: the
+    stream PUBLISH_DONE counts is still to come."""
+    async def plan(peer):
+        await asyncio.sleep(0.1)
+        peer.done(1)
+        await asyncio.sleep(LATE)
+        await peer.stream(0, 0, 1, 2)
+    monkeypatch.setitem(globals(), "_largest_object_param", lambda *_: {})
+    async with _serving(_port(7, draft, use_quic), use_quic, draft,
+                        {"a": plan}) as session:
+        got, cancelled = _Got(), []
+        track = SubscribedTrack(session, _NS, "a", on_object=got.on_object,
+                                on_done=got.on_done)
+        await track.subscribe(
+            location_filter=LocationFilter.next_object(),
+            on_sent=lambda rid: cancelled.append(session.cancel_fetch(rid)),
+            parameters={D20ParamType.FILL_PARAMETERS: {
+                ParamType.LOCATION_FILTER: LocationFilter.relative(1)}})
+        async with asyncio.timeout(LATE + 4):
+            await track.wait_closed()
+        assert cancelled == [True] and len(got.objects) == 3
+
+
 @_cases(*_DRAFTS)
 async def test_mpeg2ts_objects_behind_the_end_are_played(draft, use_quic):
     """End of Track, on a stream of its own, and PUBLISH_DONE pass the last

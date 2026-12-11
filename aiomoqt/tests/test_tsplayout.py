@@ -323,14 +323,15 @@ def test_arrival_log_has_a_line_per_pcr():
 
 def _joined(p, age_ms, live_ms, start=0, at=BASE):
     """Push a join into `p`: `age_ms` of 1 packet/ms media fetched at
-    `at`, then `live_ms` more, live, on time; the first live PCR is known
-    beforehand. Returns each packet's release time after `at`, in ms."""
+    `at`, then `live_ms` more, live, each object with its first packet;
+    the first live PCR is known beforehand. Returns each packet's release
+    time after `at`, in ms."""
     objs = objects(cbr(age_ms + live_ms, start=start))
     raw = start + age_ms * 27_000
-    p.live_pcr = lambda: (raw % ((1 << 33) * 300), at)
+    p.live_pcr = lambda: (raw % ((1 << 33) * 300), at, PID)
     fetched = age_ms // 7
     for k, o in enumerate(objs):
-        on = at + max(0, (k + 1) * 7 - 1 - age_ms) * MS
+        on = at + max(0, k * 7 - age_ms) * MS
         p.push(o, on if k >= fetched else at, 3, k,
                src='live' if k >= fetched else 'fetch')
     return [(t - at) / MS for t, _ in p.queue]
