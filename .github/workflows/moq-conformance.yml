@@ -34,7 +34,7 @@ name: MoQ conformance
 
 on:
   push:
-    branches: ['gmarzot-*']
+    branches: ['gmarzot-*', 'dev/**']
   workflow_dispatch:
     inputs:
       ref:
