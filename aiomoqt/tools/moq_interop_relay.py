@@ -224,8 +224,8 @@ from aiomoqt import delivery as _delivery
 from aiomoqt.utils.certs import (SERVER_KEY_NAMES, find_cert, find_key,
                                  server_cert_dirs)
 from aiomoqt.utils.logger import (get_category_logger, get_log_level,
-                                  set_log_handler, set_log_level,
-                                  step_log_level)
+                                  parse_level, set_log_handler,
+                                  set_log_level, step_log_level)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
 from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
                                add_fabric_node, add_help, add_logging,
@@ -398,6 +398,10 @@ _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
 # a member still counts its fanout bytes until the marks pass them.
 _fanout_paused = False
+# --otlp: the relay's relay_events.RelayEvents; None when off.
+_events: Any = None
+# Longest a shutdown waits for the OTLP collector to take the last records.
+OTLP_FLUSH_S = 2.0
 # In-step subscribers a subgroup needs for its fanout.
 FANOUT_MIN = 2
 # _SubgroupFanout.key of a track's datagram fanout, which spans groups.
@@ -445,6 +449,8 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
     while True:
         try:
             async with client.connect() as session:
+                if _events is not None:
+                    _events.attach(session, upstream=url)
                 await session.client_session_init()
                 session.on_goaway = (
                     lambda _msg, rid, s=session:
@@ -4729,6 +4735,23 @@ _sessions: dict[int, dict] = {}
 _session_ids = itertools.count(1)
 
 
+def _caused(coro):
+    """--otlp: `coro`, to run as a task, sends its requests for the request
+    being handled now."""
+    return coro if _events is None else _events.caused(coro)
+
+
+def _uncaused():
+    """--otlp: no request being handled causes what is sent within."""
+    return contextlib.nullcontext() if _events is None else _events.uncaused()
+
+
+def _new_session_id(session) -> int:
+    """The next session id, or the one --otlp's events already use."""
+    sid = None if _events is None else _events.session_id(session)
+    return next(_session_ids) if sid is None else sid
+
+
 def _watch_session(session, ns=None) -> None:
     """Reap everything a session owns the moment it closes.
 
@@ -4741,7 +4764,7 @@ def _watch_session(session, ns=None) -> None:
     if info is None:
         info = _sessions[id(session)] = {
             "session": session, "since": time.time(), "ns": set(),
-            "addr": None, "id": next(_session_ids)}
+            "addr": None, "id": _new_session_id(session)}
         _background.add(asyncio.create_task(_log_peer(session, info)))
     if ns is not None:
         info["ns"].add(tuple(ns))
@@ -4755,7 +4778,8 @@ def _watch_session(session, ns=None) -> None:
         finally:
             _watched.discard(session)
             _sessions.pop(id(session), None)
-            _forget_session(session)
+            with _uncaused():
+                _forget_session(session)
             logger.debug("relay: session closed, state released")
             _background.discard(asyncio.current_task())
 
@@ -5104,7 +5128,7 @@ async def _establish_upstream(ns, track_name, forward=True, sub=None,
         if isinstance(value, int):
             entry.params = {ParamType.NEW_GROUP_REQUEST: value}
         _establishing[key] = entry
-        entry.task = asyncio.create_task(_subscribe_upstream(entry))
+        entry.task = asyncio.create_task(_caused(_subscribe_upstream(entry)))
     entry.forwards.append(bool(forward))
     return await asyncio.shield(entry.fut)
 
@@ -5883,8 +5907,8 @@ def _offer_to_track_subs(track) -> bool:
                 and not _own_track(sub_session, track)
                 and _track_sub_admits(sub_session, rid, track)):
             offered = True
-            asyncio.create_task(
-                _offer_track(sub_session, track, track.key, rid))
+            asyncio.create_task(_caused(
+                _offer_track(sub_session, track, track.key, rid)))
     return offered
 
 
@@ -6168,15 +6192,18 @@ def _pause_upstream(track) -> None:
         return
     session, rid, _start = req
     try:
-        reply = session.request_update(rid, forward=0, wait_response=True)
+        with _uncaused():
+            reply = session.request_update(rid, forward=0,
+                                           wait_response=True)
     except Exception:
         logger.debug("relay: lowering the upstream forward state failed",
                      exc_info=True)
         return
     track.paused = True
     track.lowered = True
-    for f in track.standby:
-        f.update(0)
+    with _uncaused():
+        for f in track.standby:
+            f.update(0)
     track.open_gap()
     track.pause_largest = None
     track.pause_reply = asyncio.ensure_future(
@@ -6384,8 +6411,8 @@ def _start_fill(track, d, msg) -> None:
             track.properties)
     if filters is None:
         filters = _REJECT_ALL
-    task = asyncio.create_task(_serve_fill(track, d, msg.request_id, fill,
-                                           rng, filters))
+    task = asyncio.create_task(_caused(
+        _serve_fill(track, d, msg.request_id, fill, rng, filters)))
     d.fills.add(task)
     task.add_done_callback(d.fills.discard)
 
@@ -6758,7 +6785,7 @@ async def _on_request_update(session, msg):
         # subscriber is attached a loop turn after its PUBLISH_OK.
         if held is None:
             held = _held_updates[(session, rid)] = []
-            _spawn(_release_held_updates(session, rid))
+            _spawn(_caused(_release_held_updates(session, rid)))
         held.append(msg)
         logger.info(f"relay: update request {msg.request_id} held until "
                     f"subscription {rid} is established")
@@ -7160,6 +7187,34 @@ def parse_args(argv=None):
                              f"{LOG_FILE_BYTES >> 20} MB x {LOG_FILE_BACKUPS}) "
                              "and send crash and stall dumps to "
                              "DIR/crash.log. Off by default.")
+    parser.add_argument("--otlp", type=str, nargs="?", const="", default=None,
+                        metavar="URL",
+                        help="Send the log, and an event for each session and "
+                             "request, to the OpenTelemetry collector at URL "
+                             "as OTLP/HTTP log records (docs/otlp.md). "
+                             "Without URL: $OTEL_EXPORTER_OTLP_ENDPOINT, else "
+                             "http://localhost:4318. The other "
+                             "OTEL_EXPORTER_OTLP_* variables apply. Off by "
+                             "default.")
+    parser.add_argument("--otlp-log-level", default="info",
+                        choices=("error", "warning", "info", "debug", "off"),
+                        help="--otlp: lowest level of the log lines sent; "
+                             "off sends events only. Default: info")
+    parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
+                        metavar="SEC",
+                        help="--otlp: send each subscription's counters "
+                             "every SEC seconds; 0 = never. Default: 5")
+    parser.add_argument("--otlp-client-address", default="prefix",
+                        choices=("full", "prefix", "none"),
+                        help="--otlp: client addresses in events and log "
+                             "lines: in full, cut to their /24 or /48, or "
+                             "left out. Default: prefix")
+    parser.add_argument("--otlp-session-uid", action="store_true",
+                        help="--otlp: put each session's session_uid on its "
+                             "events, to match clients' reports. Whoever "
+                             "reads it can send reports in the session's "
+                             "name: only for a private collector. Default: "
+                             "off")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -7672,6 +7727,7 @@ async def _fetch_one(pub, ns, name, msg, timeout):
     if not done or marked:
         late = (not done and _session_live(pub)
                 and pub.cancel_fetch(req.request_id))
+        _note_fetched(pub, req.request_id, objs, done)
         if ok is None:
             # Without its Track Properties nothing can be used.
             objs = items = []
@@ -7691,10 +7747,18 @@ async def _fetch_one(pub, ns, name, msg, timeout):
             logger.info(f"relay: upstream FETCH {ns}/{name} {lo}..{hi} "
                         f"stopped after {len(objs)} object(s): {error[1]}")
             return ok, objs, _Cut(spans, error)
+    _note_fetched(pub, req.request_id, objs, True)
     logger.info(f"relay: upstream FETCH {ns}/{name} -> "
                 f"{len(objs)} object(s) end_of_track="
                 f"{getattr(ok, 'end_of_track', 0)}")
     return ok, objs, None
+
+
+def _note_fetched(pub, request_id, objs, clean) -> None:
+    """--otlp: the data of an upstream FETCH ended."""
+    if _events is not None:
+        _events.fetched(pub, request_id, len(objs),
+                        sum(len(o.payload or b"") for o in objs), clean)
 
 
 def _publisher_end(ok):
@@ -7972,6 +8036,9 @@ async def _serve_fetch_request(session, msg):
             place.served()
     n_up = sum((o[0], o[2]) in up_keys for o in objs) if up_keys else 0
     size = sum(len(o[3] or b"") for o in objs)
+    if _events is not None:
+        _events.fetched(session, msg.request_id, sum(
+            o[6] in (None, ObjectStatus.NORMAL) for o in objs), size)
     logger.info(f"relay: FETCH ns={ns} track={track_name} served "
                 f"{len(objs)} object(s) {start}..{last}: {len(objs) - n_up} "
                 f"from cache, {n_up} upstream, {size} B{_cut_note(unknown)}")
@@ -8022,7 +8089,7 @@ async def _on_subscribe_namespace(session, msg):
     for key, track in list(_tracks.items()):
         if _prefix_covers(prefix, key[0]) and (
                 track.pending_publish or track.upstream):
-            asyncio.create_task(_offer_track(session, track, key))
+            asyncio.create_task(_caused(_offer_track(session, track, key)))
     if _fabric is not None:
         for key in _fabric.track_keys(prefix):
             _spawn(_offer_from_fabric(key, session))
@@ -8056,6 +8123,8 @@ def _offer_namespace(session, request_id, prefix, ns) -> None:
     try:
         session.namespace(ns[len(prefix):], request_id=request_id)
         _ns_offered.add(key)
+        if _events is not None:
+            _events.count(session, request_id, "namespace_msgs")
     except Exception:
         logger.debug("relay: NAMESPACE offer failed", exc_info=True)
 
@@ -8082,6 +8151,8 @@ def _retract_namespace(ns) -> None:
         if _session_live(session):
             try:
                 session.namespace_done(ns[len(prefix):], request_id=rid)
+                if _events is not None:
+                    _events.count(session, rid, "namespace_done_msgs")
             except Exception:
                 logger.debug("relay: NAMESPACE_DONE failed", exc_info=True)
 
@@ -8118,8 +8189,8 @@ async def _on_subscribe_tracks(session, msg):
                 logger.info(f"relay: {key} filtered out of subscribe-tracks "
                             f"request {msg.request_id}")
                 continue
-            asyncio.create_task(
-                _offer_track(session, track, key, msg.request_id))
+            asyncio.create_task(_caused(
+                _offer_track(session, track, key, msg.request_id)))
     if _fabric is not None:
         for key in _fabric.track_keys(prefix):
             _spawn(_offer_from_fabric(key, session, msg.request_id))
@@ -8176,7 +8247,7 @@ def _answered(handler):
             except Exception:
                 logger.debug("relay: error reply failed", exc_info=True)
     _wrapped.__name__ = getattr(handler, "__name__", "handler")
-    return _wrapped
+    return _wrapped if _events is None else _events.handling(_wrapped)
 
 
 class _RelayServer(MOQTServer):
@@ -8184,6 +8255,9 @@ class _RelayServer(MOQTServer):
 
     def _adopt(self, session):
         session.session_uid = uuid.uuid4().bytes
+        if _events is not None:
+            _events.attach(session,
+                           local=_addr_text(self.host or "::", self.port))
         return super()._adopt(session)
 
 
@@ -8462,6 +8536,7 @@ async def _watchdog(period, host, port, use_quic, draft,
         if misses >= WATCHDOG_MISSES:
             logger.error(f"relay: watchdog: {misses} self-probes failed "
                          f"in a row, exiting")
+            _stop_otlp()
             logging.shutdown()
             os._exit(WATCHDOG_EXIT)
 
@@ -9274,6 +9349,81 @@ def _start_log_dir(log_dir: str) -> None:
     _crash_file.flush()
     faulthandler.enable(file=_crash_file, all_threads=True)
     logger.info(f"relay: crash and stall dumps go to {path}")
+
+
+def _start_otlp(args) -> None:
+    """--otlp: send the log and the sessions' events to a collector."""
+    global _events
+    from aiomoqt.tools.relay_events import RelayEvents
+    from aiomoqt.utils import otlp
+    try:
+        _events = RelayEvents(
+            otlp.settings(args.otlp), port=args.port, version=AIOMOQT_VERSION,
+            ids=_session_ids, counters=_subscription_counters,
+            client_address=args.otlp_client_address,
+            session_uid=args.otlp_session_uid,
+            interval=args.otlp_stats_interval)
+    except ValueError as e:
+        sys.exit(f"error: --otlp: {e}")
+    if args.otlp_log_level != "off":
+        level = parse_level(args.otlp_log_level)
+        shown = logger.handlers[0] if logger.handlers else None
+        set_log_handler(_events.log_handler(level, then=shown))
+        logging.getLogger().addHandler(_events.log_handler(level))
+    _events.exporter.start()
+    atexit.register(_stop_otlp)
+    if args.otlp_stats_interval:
+        _background.add(asyncio.create_task(_events.run()))
+    logger.info(f"relay: otlp: sending to {_events.exporter.to.url}, log "
+                f"level {args.otlp_log_level}, client addresses "
+                f"{args.otlp_client_address}, session_uid "
+                f"{'on' if args.otlp_session_uid else 'off'}")
+
+
+def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
+    """Send what is queued, for up to `timeout` seconds."""
+    if _events is not None:
+        _events.exporter.close(timeout)
+
+
+def _subscription_counters(session, request_id, key, sending, sub) -> tuple:
+    """For --otlp: the _Downstream of a subscription the relay sends (`sub`
+    once known), else None, and the counters kept for it. Those of one it
+    receives are the track's, on the request that feeds it."""
+    track = _tracks.get(key)
+    if track is None:
+        return sub, {}
+    if not sending:
+        feed = _upstream_request(track)
+        if feed is None or feed[0] is not session or feed[1] != request_id:
+            return None, {}
+        return None, {"objects": track._objects_in, "bytes": track._bytes_in,
+                      "groups": track._groups_in}
+    if sub is None:
+        sub = next((d for d in session._prio_holders or ()
+                    if d.__class__ is _Downstream
+                    and d.request_id == request_id), None)
+    sk = id(session)
+    queued = track._tx_written.get(sk, 0)
+    streams = track._tx_streams.get(sk) or ()
+    opened = 0
+    for k in streams:
+        skey = (sk, *k)
+        opened += skey in track._streams
+        m = track._fanout_members.get(skey)
+        if m is not None:
+            queued += m.variant.bytes - m.base
+    out = {"subgroups": track._sent_streams.get(sk, 0),
+           "open_subgroups": opened, "bytes_queued": queued,
+           "bytes_written": queued - track._tx_queued(session)}
+    if sub is not None and _trace_subscribers:
+        out["objects"], out["bytes"] = sub.objects_sent, sub.bytes_sent
+    lane = None if sub is None else sub.lane
+    if lane is not None:
+        out.update(lane_bytes=lane.bytes + lane.replay_bytes,
+                   lane_objects=lane.objects, shed_objects=lane.shed,
+                   lane_expired=lane.expired, lane_stalls=lane.stalls)
+    return sub, out
 
 
 def _debug_on() -> bool:
@@ -10377,6 +10527,10 @@ async def main():
     )
     if args.log_dir:
         _start_log_dir(args.log_dir)
+    if args.otlp_stats_interval < 0:
+        sys.exit("error: --otlp-stats-interval must be 0 or above")
+    if args.otlp is not None:
+        _start_otlp(args)
     asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1,
                                                   _step_log_level)
     if args.control:
@@ -10512,7 +10666,7 @@ async def main():
             "quic_port": args.quic_port,
             "transports": (["quic", "wt"] if args.dual or args.quic_port
                            else ["quic"] if args.quic else ["wt"]),
-            "started": time.time(),
+            "started": time.time() if _events is None else _events.started,
             "watchdog_s": args.watchdog,
             "workers": args.workers,
             "cache": {"track_bytes": CACHE_BYTES, "floor_s": CACHE_FLOOR_S,
@@ -10556,6 +10710,8 @@ async def main():
     wait = 1.0
     try:
         await stop.wait()
+        if _events is not None:
+            _events.stopping = True
         if watchdog is not None:
             watchdog.cancel()
         await _stop_fabric()
@@ -10578,6 +10734,7 @@ async def main():
         for h in handles:
             h.close()
         logger.info("relay: exit")
+        _stop_otlp(OTLP_FLUSH_S if wait else 0)
 
 
 def cli():

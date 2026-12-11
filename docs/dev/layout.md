@@ -17,11 +17,11 @@ What lives where in the `aiomoqt` repository.
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |
 | `aiomoqt/media/` | MSF catalog (msf-02, reads msf-01), `broadcast.py` composer, LOC, CMAF, LOCMAF (0.4, reads 0.3) packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`, a TS file paced to its PCR in `tspacer.py`), Reed-Solomon FEC repair tracks for MSFTS (`fec.py`, experimental); ingest (PyAV, DASH, MPEG-TS, TS over UDP, TS over SRT via cymedia in `srt.py`) and synthetic sources; `abr.py` ABR ladder on cymedia |
-| `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`; `scenarios/` for `load_sim` |
-| `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers; `object_merge.py` (`ObjectMerge`: first copy of each object of a track several feeds carry, for the relay) |
+| `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`, `relay_events` (the relay's `--otlp` events); `scenarios/` for `load_sim` |
+| `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers; `otlp.py` (OTLP/HTTP log exporter); `object_merge.py` (`ObjectMerge`: first copy of each object of a track several feeds carry, for the relay) |
 | `aiomoqt/examples/` | minimal pub, sub, join, server and agent examples; ship in the wheel |
 | `aiomoqt/versions.py` | `aiomoqt-versions`: aiomoqt, aiopquic, picoquic and picotls build info |
 | `aiomoqt/tests/` | the pytest tree, **inside** the package dir, left out of the wheel |
 | `tests/` | `release_regression_test.py` (tier runner) + `relays.json`; `contrib/` = contribution-runner sweep; `moqdev-smoke/` = moq-dev's relay smoke in Docker. No pytest files |
 | `deploy/aiomoqt-relay/` | compose, nginx and runbook for the public aiomoqt-relay |
-| `docs/` | bench and demo runbooks; CAT auth flows (`cat-auth.md`); `.session` metrics (`session-metrics.md`) and analytics (`session-analytics.md`) |
+| `docs/` | bench and demo runbooks; CAT auth flows (`cat-auth.md`); `.session` metrics (`session-metrics.md`) and analytics (`session-analytics.md`); the relay's OpenTelemetry export (`otlp.md`) |
