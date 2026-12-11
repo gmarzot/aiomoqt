@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - `aiomoqt.moq_fabric` carries the moq-fabric scope ID (ALPN `moq-fabric-01`) and still peers with 0.1.3 (`moq-fabric`) in scope 0; aiomoqt-relay's clients are all in scope 0.
+- A fill keeps its subscription's OBJECT_DELIVERY_TIMEOUT (drafts 20 and 22), from aiomoqt-relay and from publishers: an object that arrived longer ago is not sent, and the fill stream is reset with DELIVERY_TIMEOUT. `serve_fetch()` and `serve_fill()` take `delivery_timeout`.
 - Fills and joining FETCHes go among their subscription's live streams by d22 §5.1.2 rules 3 and 4, from aiomoqt-relay and from publishers under `stream_scheduling="chain"` (the default): a fill's objects of a group go before live objects of that group, and an ascending fill under an ascending subscription goes before live; a draft 18 joining FETCH at the subscription's priority is ordered the same way. Fill streams move with their subscription's priority, and a fill that names no group order takes the publisher's default.
 - aiomoqt-relay starts a Largest Object subscription (drafts 16 and 18) after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; the joining FETCH's objects came on the subscription too.
 - `pub_media` reports a refused announcement at once and stops on Ctrl-C while the stdin or FIFO it publishes from is silent; both waited for the input's next bytes.

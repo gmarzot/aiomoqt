@@ -278,7 +278,8 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
             crosses_gap=lambda *_: False, cache_covers=lambda _: True,
             holds_through=lambda _: True, cached_range=lambda *_: [],
             largest=(2, 4), settle=settle,
-            default_order=lambda: GroupOrder.ASCENDING)
+            default_order=lambda: GroupOrder.ASCENDING,
+            _timeout_s=lambda _d: None)
         await relay._serve_fill(track, d, rid, fill, ((2, 0), (2, 4)))
     if timeout_ms is None:
         assert failed == [0, 1] and not served, (failed, served)

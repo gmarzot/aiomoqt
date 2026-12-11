@@ -26,6 +26,7 @@ from .utils.logger import TRACE, get_category_logger, get_logger
 
 logger = get_logger(__name__)
 data_log = get_category_logger("data")
+_monotonic = time.monotonic
 
 # Largest Object ID every draft's varint carries (RFC 9000: 2^62-1).
 MAX_OBJECT_ID = (1 << 62) - 1
@@ -130,8 +131,9 @@ def retained_object_bytes(payload, extensions=None) -> int:
 
 class _HeldGroup:
     """One group's records in publication order, each
-    (object_id, subgroup_id, payload, properties, cost). Those before
-    `head` are evicted; `evicted` is the largest Object ID among them."""
+    (object_id, subgroup_id, payload, properties, cost, arrival). Those
+    before `head` are evicted; `evicted` is the largest Object ID among
+    them."""
 
     __slots__ = ("records", "head", "bytes", "evicted", "priority",
                  "priorities")
@@ -264,7 +266,8 @@ class ObjectHistory:
             if grp.priorities is None:
                 grp.priorities = {}
             grp.priorities[len(recs)] = priority
-        recs.append((object_id, subgroup_id, payload, extensions, cost))
+        recs.append((object_id, subgroup_id, payload, extensions, cost,
+                     _monotonic()))
         grp.bytes += cost
         held = self._bytes + cost
         self._bytes = held
@@ -317,8 +320,9 @@ class ObjectHistory:
             self._oldest_id = self._oldest = None
 
     def _held(self, start: tuple, end: tuple) -> dict:
-        """Location -> (subgroup_id, payload, properties, priority) of the
-        first record of it, for Locations in [start, end]."""
+        """Location -> (subgroup_id, payload, properties, priority,
+        arrival) of the first record of it, for Locations in
+        [start, end]."""
         held = {}
         for group_id, grp in self._groups.items():
             if not start[0] <= group_id <= end[0]:
@@ -326,7 +330,8 @@ class ObjectHistory:
             for i, rec in grp.held():
                 key = (group_id, rec[0])
                 if start <= key <= end and key not in held:
-                    held[key] = (rec[1], rec[2], rec[3], grp.priority_of(i))
+                    held[key] = (rec[1], rec[2], rec[3], grp.priority_of(i),
+                                 rec[5])
         return held
 
     def first_held(self, group_id: int) -> Optional[int]:
@@ -381,14 +386,14 @@ class ObjectHistory:
             keys.sort(key=lambda k: (-k[0], k[1]))
         out = []
         for key in keys:
-            subgroup_id, payload, exts, priority = held[key]
+            subgroup_id, payload, exts, priority, arrival = held[key]
             if callable(exts):
                 exts = exts(session)
             out.append(FetchObject(
                 group_id=key[0], subgroup_id=subgroup_id or 0,
                 object_id=key[1], publisher_priority=priority,
                 extensions=exts or None, payload=payload,
-                datagram=subgroup_id is None))
+                datagram=subgroup_id is None, arrival=arrival))
         if lost is not None:
             marker = FetchObject(group_id=lost[0], object_id=lost[1],
                                  end_of_range=lost_marker)
