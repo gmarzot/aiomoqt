@@ -10,8 +10,10 @@ import struct
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.context import canonical_stream_reset
 from aiomoqt.delivery import FillPlace
 from aiomoqt.media.broadcast import delivery_timeout_params
+from aiomoqt.messages import FetchHeader
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -274,7 +276,7 @@ async def test_a_delivery_timeout_keeps_the_order(monkeypatch, draft,
     async with _path(_port(3, draft, use_quic, hop), draft, use_quic,
                      hop) as v:
         start = await _half_a_group(v)
-        ok, rid = await v.join(timeout_ms=600)
+        ok, rid = await v.join(timeout_ms=2000)
         done = await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
         await asyncio.sleep(1)
         assert len(places) == 1 and places[0].chain
@@ -421,3 +423,41 @@ async def test_a_fill_cancelled_among_live_streams_leaves_live_flowing(
         later = [b[0] - a[0] for a, b in zip(v.live["a"], v.live["a"][1:])
                  if a[0] > at + 0.3]
         assert later and max(later) < 0.5
+
+
+def _reset_codes(session):
+    """Request ID -> the reset code of its fetch stream, as they come."""
+    codes = {}
+    cleanup = session._cleanup_stream
+
+    def spy(sid, code=0, reset_code=0):
+        parser = getattr(session._data_streams.get(sid), "parser", None)
+        if isinstance(parser, FetchHeader) and code:
+            codes[parser.request_id] = canonical_stream_reset(
+                reset_code, session._profile)
+        return cleanup(sid, code, reset_code)
+    session._cleanup_stream = spy
+    return codes
+
+
+@_PATHS
+async def test_a_fill_past_its_delivery_timeout_is_reset(draft, use_quic, hop):
+    """d22 §3.4: the fill keeps its subscription's delivery timeout (§5.2).
+    The open group began longer ago, so none of it is sent: the fill stream
+    is reset with DELIVERY_TIMEOUT and live goes on."""
+    if draft < 20:
+        pytest.skip("a joining FETCH carries no delivery timeout")
+    async with _path(_port(9, draft, use_quic, hop), draft, use_quic,
+                     hop) as v:
+        codes = _reset_codes(v.session)
+        start = await _half_a_group(v)
+        ok, rid = await v.join(timeout_ms=300)
+        async with asyncio.timeout(2):
+            while rid not in codes:
+                await asyncio.sleep(0.005)
+        assert codes[rid] == StreamResetCode.DELIVERY_TIMEOUT
+        assert not v.fetched.get(rid)
+        await asyncio.sleep(1.5)
+        v.check_live("a", ok)
+        v.check_live("b")
+        assert v.late("b", start) < 0.3
