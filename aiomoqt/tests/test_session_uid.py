@@ -182,13 +182,15 @@ async def test_relay_and_client_agree_on_a_value_per_session(use_quic, draft):
 @_TRANSPORTS
 @_ALL_DRAFTS
 async def test_other_servers_send_what_is_set(use_quic, draft):
-    """One value, values of a wrong length, then none."""
+    """Values of 8 to 16 bytes, values of a wrong length, then none."""
     uid = secrets.token_bytes(16)
-    wrong = [b"", uid[:15], uid + b"x"]
+    kept = [uid, uid[:8], uid[:12]]
+    wrong = [b"", uid[:7], uid + b"x"]
     async with _serve(_plain_server, use_quic, draft,
-                      [uid, *wrong]) as connect:
-        a, at_a = await connect()
-        assert a.session_uid == at_a.session_uid == uid
+                      [*kept, *wrong]) as connect:
+        for value in kept:
+            a, at_a = await connect()
+            assert a.session_uid == at_a.session_uid == value
         for value in wrong:
             s, at_s = await connect()
             assert at_s.session_uid == value and s.session_uid is None

@@ -419,7 +419,7 @@ class _MOQTSessionMixin:
     _close_logged = False
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
-    # SESSION_UID, 16 bytes the server chose for this session: sent in a
+    # SESSION_UID, 8 to 16 bytes the server chose for this session: sent in a
     # server's SETUP unless None; on a client, the one received. Never log it.
     session_uid: Optional[bytes] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
@@ -4651,10 +4651,10 @@ class _MOQTSessionMixin:
 
     def _note_session_uid(self, options: Optional[Dict]) -> None:
         """Client: take SESSION_UID from the server's SETUP, None unless it
-        is 16 bytes. A server ignores the option."""
+        is 8 to 16 bytes. A server ignores the option."""
         if self._is_client:
             uid = (options or {}).get(SetupParamType.SESSION_UID, b"")
-            self.session_uid = uid if len(uid) == 16 else None
+            self.session_uid = uid if 8 <= len(uid) <= 16 else None
 
     def _refuse_setup_auth(self, options: Optional[Dict]) -> bool:
         """Close the session unless SETUP carries a token this server admits."""

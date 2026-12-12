@@ -92,7 +92,7 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `d
 
 aiomoqt-relay sends a random 16-byte SESSION_UID Setup Option (provisional type 0xA11C1D) in its SETUP, a new
 one per session, and keeps it in its private `sessions.json`. A client reads it as `session.session_uid`
-after `client_session_init()` (None if the server sent none, or not 16 bytes) and can put it in its
+after `client_session_init()` (None if the server sent none, or not 8 to 16 bytes) and can put it in its
 reports, to link them to the relay's record of the session. Other servers send none unless
 `session_uid` is set on the session before its SETUP goes out. Clients never send it. Never log or
 publish it.
