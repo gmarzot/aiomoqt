@@ -44,7 +44,7 @@ Report the installed stack:
 python -m aiomoqt.versions
 ```
 
-Probe a relay over raw QUIC:
+Probe a relay over raw QUIC (here the public [moqx](https://github.com/openmoq/moqx) relay):
 
 ```bash
 python -m aiomoqt.tools.relay_probe --url moqt://moqx-main.ci.openmoq.org:4433
@@ -393,7 +393,7 @@ python -m aiomoqt.tools.pub_bench moqt://relay.ex.com -s 4096 -P 4 -r 120 -t 60
 
 ## Interop
 
-Validated against live public relays — OpenMoQ moqx, Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
+Validated against live public relays — OpenMoQ [moqx](https://github.com/openmoq/moqx), Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
 
 ### Interop client
 
