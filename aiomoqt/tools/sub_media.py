@@ -14,6 +14,9 @@ publisher session to dial it; once that session announces -N
 One publisher session at a time: when it closes, the next one to
 announce -N (pub_media --reconnect) takes its place, the tracks are
 subscribed again through it and the run goes on, counting a reconnect.
+A restarted publisher whose groups start again below those seen is
+taken from its first object; a track it does not publish yet is asked
+for again, 0.5 s later and then up to every 5 s, while it is up.
 
 Reads the catalog track, subscribes every media track it describes
 (--packaging narrows to one packaging), and writes:
@@ -685,10 +688,11 @@ class _TsLane:
 
     def _use_clock(self, track) -> None:
         """Deadlines of the track's objects by the playout model's
-        PCR clock."""
+        PCR clock; the track's restart restarts the model."""
         if self.player is not None and hasattr(track, 'playout_clock'):
             track.playout_clock = self.player.pcr_wall_ns
             self.player.live_pcr = lambda: track.live_pcr
+            track.on_restart = self.player.restart
 
     def _frindell_us(self, frame, group_id, object_id) -> Optional[int]:
         """The object's draft-frindell time on the publisher's wall
@@ -1657,7 +1661,8 @@ async def run(args):
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=delivery_timeout, deadline_ms=deadline)
+                delivery_timeout=delivery_timeout, deadline_ms=deadline,
+                publisher_restarts=True, retry_refused=True)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),

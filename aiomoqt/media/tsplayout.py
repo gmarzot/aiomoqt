@@ -244,10 +244,12 @@ class TsPlayout:
     takes the first PID seen carrying a PCR. A PCR PID change is a
     discontinuity.
     `late` is 'drop' or 'emit'. switch() moves on to the next track of
-    the stream (`switches`). `arrival_log` gets a JSON line per PCR: the PCR,
-    its arrival and its release time, wall-clock ns, then its object's
-    `src` and `rx_ns` as push() was given them (null if not). Without an
-    object's wall clock, `wall_offset_ns` from monotonic stands in."""
+    the stream (`switches`); restart() takes it up again from a
+    publisher that started it over. `arrival_log` gets a JSON line per
+    PCR: the PCR, its arrival and its release time, wall-clock ns, then
+    its object's `src` and `rx_ns` as push() was given them (null if
+    not). Without an object's wall clock, `wall_offset_ns` from monotonic
+    stands in."""
 
     def __init__(self, buffer_ms: Optional[int] = None, *,
                  late: str = 'drop', break_ms: int = BREAK_MS,
@@ -362,6 +364,34 @@ class TsPlayout:
         self._groups.clear()
         self._timeline.clear()
         self._timeline_floor = 0
+
+    def restart(self) -> None:
+        """The publisher started the stream again: its groups, CCs and
+        PSI start over, and its next PCR sets the clock again at its
+        arrival, as the first did (one discontinuity). Packets still
+        waiting for a PCR to place them are dropped. Counts go on, and
+        the gap in the output is a break."""
+        self._held = []
+        self._loc = None
+        self._cc = {}
+        self._psi = Psi()
+        self._feed_init()
+        self._repcr = False
+        self._last = None
+        self._rate = None
+        self._offset = 0
+        self._tau = 0
+        self._anchor = None
+        self._hold = True
+        self._lost = False
+        self._groups.clear()
+        self._timeline.clear()
+        self._timeline_floor = 0
+        for m in [*self.models.values(), self.model]:
+            if m is not None:
+                m.shift = 0
+                m.late_since = None
+        self._win.discontinuities += 1
 
     def _feed_init(self) -> None:
         """The PAT and PMT of the initialization data into the PSI."""
