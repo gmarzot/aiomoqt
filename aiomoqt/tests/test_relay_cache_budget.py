@@ -76,11 +76,11 @@ def _session(draft=18):
     s._profile = profile_for(draft)
     s._errors, s._served = [], []
     s.fetch_error = lambda request_id, error_code, reason: s._errors.append(
-        request_error_code(error_code, s._profile, fetch=True))
+        request_error_code(error_code, s._profile))
     s.fetch_ok = lambda **kw: None
 
     async def _serve(request_id, objects, group_order=None, fin=True,
-                     stream_priority=None):
+                     stream_priority=None, place=None):
         s._served.append(list(objects))
         return 0
     s.serve_fetch = _serve
@@ -305,7 +305,7 @@ async def test_two_live_tracks_share_the_budget(use_quic, monkeypatch):
         for name in _NAMES:
             PublishedTrack(pub, namespace=_LIVE_NS, trackname=name,
                            object_size=_OBJ, group_size=_GROUP,
-                           rate=100).attach()
+                           rate=25).attach()
         await pub.publish_namespace(namespace=_LIVE_NS, wait_response=True)
         viewer = await connect()
         for name in _NAMES:

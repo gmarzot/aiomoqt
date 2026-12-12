@@ -56,77 +56,30 @@ asymmetric pair measures the smaller half.
 reboot or a resize and reverts silently, so an untuned host still
 produces a plausible-looking result.
 
-### Persistent (sysctl, survives reboot)
+The settings for relay and load hosts alike (kernel buffers, NIC queues and
+qdisc, MTU, connection tracking, CPU placement, load-host limits) are in
+moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). Its
+`bin/testbed-tune.sh` applies them, and `--check` reports them. Two matter
+most here: `fq_codel`, not `fq`, because a relay serves every subscriber from
+one UDP socket; and checking again after every reboot or resize.
 
-```
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 8388608
-net.core.wmem_default = 8388608
-net.ipv4.udp_mem = 1048576 1572864 2097152
-net.ipv4.udp_rmem_min = 262144
-net.ipv4.udp_wmem_min = 262144
-net.core.netdev_max_backlog = 250000
-net.core.netdev_budget = 1200
-net.core.netdev_budget_usecs = 12000
-net.core.optmem_max = 1048576
-```
+### Emulated RTT
 
-Plus file descriptors, since every subscriber costs some:
-`* soft nofile 1048576` and `* hard nofile 1048576`.
-
-### Not persistent (device and sysfs, reset on reboot or reshape)
-
-- **Queueing discipline — `fq_codel`, not `fq`.** This one matters more
-  than it looks. `fq` classifies by socket, and a relay serves every
-  subscriber from a single UDP socket, so all of them collapse into one
-  flow capped at a 100-packet flow limit. `fq_codel` hashes the 5-tuple
-  instead, giving each subscriber its own queue, so one backlogged peer
-  cannot head-of-line everyone else. `pfifo_fast` is the neutral
-  baseline; `fq` is the instructive bad comparison.
-
-  ```
-  tc qdisc add dev $IF root fq_codel limit 200000 flows 65536 \
-      target 20ms interval 200ms memory_limit 536870912 noecn
-  ```
-
-  Target and interval are deliberately well above default. The relay is
-  what is being measured, and codel dropping into a standing queue shows
-  up as retransmits that belong to the AQM, not the relay. Raise `flows`
-  and `limit` past the subscriber count for the same reason.
-
-- **Transmit queue**: `ip link set dev $IF txqueuelen 20000`.
-
-- **NIC queues and rings**: ask for one combined queue per CPU and take
-  what the driver grants (virtio exposes a single queue on small shapes),
-  then set the ring sizes to the hardware maximum.
-
-  ```
-  ethtool -L $IF combined <ncpu>      # may be refused; that is fine
-  ethtool -G $IF rx <max> tx <max>
-  ```
-
-- **RPS, only when the NIC has one RX queue.** With a single hardware
-  queue every packet is processed on one core's softirq, which caps
-  receive well below what the cores could do. Spread it in software with
-  an all-CPU mask in `rps_cpus`, `net.core.rps_sock_flow_entries=65536`
-  and a matching `rps_flow_cnt`. Once the NIC has real queues, RPS is
-  pure overhead — turn it off.
-
-- **Emulated RTT**, when testing a WAN-shaped path. `netem` installs as
-  the *root* qdisc and would otherwise discard the fq_codel tuning above,
-  so attach fq_codel as its child rather than replacing it. netem's own
+- **Between two hosts.** `netem` installs as the *root* qdisc and would
+  otherwise discard the tuned `fq_codel`, so attach `fq_codel` as its child
+  rather than replacing it. netem's own
   queue has to hold a full delay-bandwidth product or it drops on its
   own: at 10 Gbps and 50 ms that is around 60k packets.
 
   ```
   tc qdisc add dev $IF root handle 1: netem delay <ms>ms limit 200000
-  tc qdisc add dev $IF parent 1:1 handle 10: fq_codel <as above>
+  tc qdisc add dev $IF parent 1:1 handle 10: fq_codel limit 200000 flows 65536 \
+      target 20ms interval 200ms memory_limit 536870912 noecn
   ```
 
   Applied on both hosts, so the resulting RTT is twice the one-way value.
 
-- **Emulated RTT on one host.** `loopback_bench --rtt-ms MS` re-runs
+- **On one host.** `loopback_bench --rtt-ms MS` re-runs
   itself in a private network namespace and puts `netem delay MS/2` on
   that namespace's `lo`; the host's network is untouched. `--link-mbps`
   adds a rate cap and `--loss` random loss. One qdisc carries both
@@ -141,12 +94,40 @@ Plus file descriptors, since every subscriber costs some:
 
 ### Verify before trusting a number
 
-Re-read the settings rather than assuming they took: interface, CPU
-count, queue counts, MTU, txqueuelen, the active qdisc, ring sizes, RPS
-mask and flow entries, `net.core.wmem_max` / `rmem_max`, the hard
-`nofile` limit, and whether GSO is on. A check that changes nothing and
-only reports is the right thing to run immediately before a measured
-sweep.
+Run `testbed-tune.sh --check`, or the commands in HOST-TUNING.md §7,
+immediately before a measured sweep. It changes nothing and reports what is
+actually set.
+
+### Load-host density
+
+Every aiomoqt tool gives each subscriber its own QUIC session. They differ in
+what subscribers share:
+
+| tool | per process | per subscriber |
+|---|---|---|
+| `adaptive_bench --mode subs` | `--step-subs` subscribers on one picoquic worker | its own connection and source port |
+| `load_sim` | up to `--subs-per-proc` (100) subscriber slots | its own client: its own picoquic worker and socket |
+| `sub_bench`, `sub_media` | one session | |
+
+- **A shared worker is far cheaper** than one per subscriber. A tool of your
+  own gets it with `MOQTClient(shared_transport=SharedTransport(sockets=N))`:
+  one picoquic worker and, on Linux, N source ports taken in turn. Give it one
+  socket per session. Sessions on one port hash to one relay worker thread and
+  one queue at every hop (HOST-TUNING.md §4). On macOS they share one port.
+- **`--step-subs` is also the ramp's step** in flow D: workers start and stop
+  whole, so a larger batch packs more subscribers per process and moves the
+  ramp in coarser steps.
+- **`load_sim` runs a picoquic worker thread per subscriber,** so on a large
+  audience the thread, process and task limits in HOST-TUNING.md §4 bind
+  first.
+- **`--fc-window`** (16 MiB, per stream and per connection) bounds what each
+  subscriber can buffer. It fills only when a subscriber falls behind, but
+  size RAM and `udp_mem` for the worst case a run provokes.
+- **`--max-queued-bytes` and `--max-inflight-bytes` are publisher send
+  budgets** (aggregate, default 4 MiB; per stream, default 1 MiB), not
+  receive queues.
+- Keep each load host's busiest worker under the headroom in HOST-TUNING.md
+  §4: a ramp measures an overloaded load host as readily as the relay.
 
 ### Congestion control
 
@@ -247,6 +228,10 @@ one-second GOP is 1 I-frame, 20 B and 9 P under the `ibp` pattern:
 | 1080p | 200,000 | 25,000 | 10,000 | 20,833 | 5.00 |
 | 1440p | 350,000 | 40,000 | 18,000 | 35,666 | 8.56 |
 | 4k | 600,000 | 60,000 | 30,000 | 58,000 | 13.92 |
+| 4kuhd | 744,000 | 93,000 | 37,200 | 77,500 | 18.60 |
+
+`4kuhd` is the 1080p shape scaled to 16.0 Mbps at a two-second GOP (`-g 60`), as 1080p
+is 4.30 Mbps there.
 
 **Rate does not scale with frame rate.** `-r` sets fps; at 60 fps the
 same single I-frame amortises over twice as many frames, so the average
@@ -274,7 +259,7 @@ nothing external to blame; this is the number that says the machine and
 the build are healthy before anything else means much.
 
 ```
-python -m aiomoqt.tools.adaptive_bench
+python -m aiomoqt.tools.adaptive_bench -t 60
 ```
 
 No URL selects the loopback self-test. `-P 4 --step-mbps 20` for
@@ -298,8 +283,8 @@ python -m aiomoqt.tools.loopback_bench -Q --draft 18 --rtt-ms 50 -r 200 -t 10
 - `-Q` raw QUIC, else H3/WebTransport. `--draft` applies to both ends
   (default 14, deprecated: pass 18, 20 or 22).
 - `-s` object size, `-r` aggregate objects/s (0 = as fast as it goes),
-  `-P` parallel subgroup streams, `-g` objects per group, `-t` seconds,
-  `-i` report interval.
+  `-P` parallel subgroup streams, `-g` objects per group, `-t` seconds
+  (0 or absent: no limit), `-i` report interval.
 - `-D` sends ObjectDatagrams instead of streams (object at most ~1150 B);
   run it at the same `-s` and `-r` as a stream run to compare the two.
 - `--fanout` publishes through `produce()` and the per-subscriber send
@@ -340,7 +325,11 @@ there, and `-T v1080p` on both is what selects the track.
   `-g` stays objects per group, so it is the GOP length in frames (default
   one second of frames): `--video 1080p -r 60 -g 120` is 60 fps with 2 s
   GOPs. pub_bench, pub_server and adaptive_bench subs mode all take it.
-- `--video` refuses `-s`, `-P` and `-D`: the profile sets each frame's
+- `--audio` and `--catalog` add those tracks beside `--video` on `pub_bench` and
+  `adaptive_bench`, one object per group; `-D` then sends the audio as ObjectDatagrams.
+  In `adaptive_bench --mode subs` each viewer takes every track, with loss and worst
+  latency across them counted in its checks.
+- Otherwise `--video` refuses `-s`, `-P` and `-D`: the profile sets each frame's
   size, sends one stream, and its I-frames are far past the 1152-byte
   one-packet datagram ceiling. Flat alternative: `-s 4096 -r 120 -g 240`,
   which is 2 s groups at 120 objects per second. Stream turnover is rate
@@ -368,7 +357,7 @@ The publisher's rate is nudged up every interval until the subscriber's
 samples say stop.
 
 ```
-python -m aiomoqt.tools.adaptive_bench "$RELAY_QUIC" -k --draft 18 --start-mbps 10 --step-mbps 10 --max-mbps 500 --latency-threshold 100 --report bw-ramp.csv
+python -m aiomoqt.tools.adaptive_bench "$RELAY_QUIC" -k --draft 18 --start-mbps 10 --step-mbps 10 --max-mbps 500 --latency-threshold 100 -t 300 --report bw-ramp.csv
 ```
 
 Against a relay the publisher and subscriber always run in separate
@@ -377,10 +366,16 @@ one Python process is GIL-bound and can be what you measure.
 
 Latency is the subscriber's p90 over its last 5 s. The controller backs
 off when it stays over `--latency-threshold` (default 100 ms) for two
-intervals. A shortfall, achieved below `--shortfall-ratio` (0.85) of
+intervals. In subs mode, `--too-far-behind SEC` replaces that with the share
+of viewers more than SEC behind: over 5% for two intervals backs off, and a
+viewer past SEC for 5 s resubscribes on its session. Numbers taken this way
+don't compare with worst-viewer runs; report `Delivered` with them. A
+shortfall, achieved below `--shortfall-ratio` (0.85) of
 commanded, holds the ramp and backs off once it lasts three intervals.
 Back-off multiplies by `--backoff-factor` (0.9; closer to 1.0 for gentler
-steps). Hard caps are `--max-mbps` and `-t` seconds. A run that receives
+steps). At `--max-mbps` the run holds, still backing off, until `-t`
+seconds are up; `-t 0` or no `-t` runs until Ctrl-C. `--exit max` ends the
+run on reaching max instead, and `-t` still applies. A run that receives
 nothing exits nonzero.
 
 **Set the threshold relative to the path RTT.** Absolute latency
@@ -410,7 +405,7 @@ python -m aiomoqt.tools.adaptive_bench moqt://127.0.0.1:4433 -k --draft 18 --mod
 On the **load host**:
 
 ```
-python -m aiomoqt.tools.adaptive_bench "$RELAY_QUIC" -k --draft 18 --mode subs --role sub -N perf -T subs-ramp --sub-mbps 10 -s 4096 --start-subs 1 --step-subs 5 --max-subs 200 -j 10 -S 0.1 --sub-filter next-group-start --report subs-ramp.csv
+python -m aiomoqt.tools.adaptive_bench "$RELAY_QUIC" -k --draft 18 --mode subs --role sub -N perf -T subs-ramp --sub-mbps 10 -s 4096 --start-subs 1 --step-subs 5 --max-subs 200 -R 0.5 --spread 0.05 --sub-filter next-group-start -t 300 --report subs-ramp.csv
 ```
 
 It prints what it is waiting for:
@@ -426,8 +421,8 @@ Ramp knobs:
 | Flag | Meaning |
 |---|---|
 | `--step-subs` | subscribers per group, and the batch size: one worker process hosts a group |
-| `-j` / `--join-rate` | seconds between groups. The ramp cadence, independent of `--interval`, which is only reporting |
-| `-S` / `--stagger` | seconds between individual joins inside a group (default 0.1). Spaces the QUIC Initials so a group does not burst the relay; 0 opens the batch at once |
+| `-R` / `--ramp-rate` | new subscribers per second, added one `--step-subs` group at a time. Default: one group per `--interval` |
+| `--spread` | share of each group's slot, 0 to 1, its joins spread over. 1 (default) spaces joins evenly; 0 opens the group at once |
 | `--sub-filter` | `next-group-start` skips the current-group replay some relays do on `latest-object`, the default |
 
 A subscriber counts toward the high-water mark only while it receives at
@@ -438,8 +433,68 @@ shortfall; a lossy or starved subscriber is not counted as capacity. The
 latency threshold works as in flow C, so set it from the path RTT here
 too.
 
-The ramp ends at `--max-subs`; it cannot hold a fixed count. For a fixed
-audience use `load_sim --subs N` (flow E).
+The ramp holds at `--max-subs`, still backing off, until `-t` seconds are
+up; `-t 0` or no `-t` runs until Ctrl-C. `--exit max` ends the run on
+reaching max instead, and `-t` still applies. For a fixed audience with no
+ramp use `load_sim --subs N` (flow E).
+
+`--hold SEC` measures an equilibrium instead of a ramp. Each step is held
+SEC seconds and passes only if every tick stays under the threshold with no
+shortfall, no lossy, late or refused subscriber and no lost object, and, once
+p90 is over half the threshold, it has stopped rising. Steps add 10% while
+p90 is under a tenth of the threshold, 5% under a quarter, then one group.
+The first failure sheds back to
+the last passing level, stopping the subscriber workers furthest behind (those
+still starting up first); the rest stay on and must run clean for 10 s within
+15 s, plus 1.5 intervals for the overshoot's loss flags to clear, then hold
+for `--confirm` (30 s). A level that does not recover gets one reset: every
+subscriber dropped, `--trial-gap` (5 s), then a rejoin, for a relay that does
+not shed late work. A confirmed level is held, still checked, until `-t`, so
+subscriber hosts running side by side end together; a fault there, a failed
+confirmation or no recovery after the reset sheds one group lower and confirms
+again. `--exit sustained` ends the run at the
+confirmation instead. The summary's `Sustained` line is the level held to
+the end and for how long, or `not demonstrated`.
+
+`--join-burst B0` measures the largest burst of joins a relay serves while
+an audience stays healthy. The first `--watchers` share (0.25) of each
+group's subscribers are watchers, never cycled; the rest are joiners. It
+holds `--max-subs` (`--start-subs` is ignored) for `--base-s` (30 s) under
+the `--hold` checks on everyone. A trial of B then has B joiners close their
+session and redial at once, spread across the workers. It passes when 99% of
+them get a first object within `--join-bound` (1000 ms) of the burst and the
+watchers stay clean until every join is done or timed out. Between trials the
+watchers must run clean for `--trial-gap` (5 s), within 30 s or the search
+ends. B grows by half from B0 (by a fifth once first-object p99 passes half
+the bound), up to `--join-max` and the eligible joiners; the first failure
+starts a bisection, and the result must then pass 3 times in a row, stepping
+down 10% on a failure, 3 times at most. A failing first trial halves B down
+to 1. Keep `--interval` and `-j` near 1 s so trials are watched closely. The
+summary prints a `Join trial` line per trial and `Join burst: N subscribers
+at once (confirmed 3x)`, marked `(at --join-max)` or `(pool-limited)` when a
+cap stopped the search without a failure, or `not demonstrated`.
+
+`--join-burst 25,50,100,200`, a list of sizes, measures one burst of each in
+that order instead of searching. `--max-subs` viewers watch throughout. The
+joiners run in processes of their own, off the relay until their burst: they
+dial at once three quarters into a group, watch for 11 s and leave. Each burst
+prints, and `--report PATH` writes to `PATH.bursts.json`:
+
+- the watchers' worst and p99 delay over every track, by send time, in the
+  30 s before, the 5 s after and the 5 s after that, and the objects one
+  watcher got and another did not;
+- the joiners' time to their first whole key frame (the first object of a
+  `-T` group), how many never got one, failed joins by cause, and objects lost;
+- how late the watchers' own event loops ran. When that rises with the burst,
+  the load host is the limit, not the relay.
+
+Run the publisher on the load host, or on one with its clock in step. For the
+relay's side of it, sample `loop_lag_ms` and `send_late_ms` from the relay's
+`--status-dir`.
+
+`--join-cached`, with one size or a list, has the joiners also ask for the
+current group's cached media, as `session.join()` does: a joining FETCH on
+drafts 16 and 18, a fill from draft 20.
 
 **Latency comes from the object's LOC timestamp** (property 0x10,
 wall-clock µs): pub_bench and pub_media both stamp it, so an audience run
@@ -469,10 +524,18 @@ python -m aiomoqt.tools.load_sim "$RELAY_WT" -f rich-matrix --draft 18 -k --repo
 
 Packaged scenarios are `default`, `rich-matrix` (namespaces by tracks),
 `churn-storm` (join and leave pressure), `datagram-mix` (mixed delivery
-modes) and `viewers`. `--seed` makes the churn reproducible.
+modes), `viewers` and `av-viewers`. `--seed` makes the churn reproducible.
 `--subs-per-proc` caps subscriber slots per host process, default 100.
 The one-track case needs no scenario file at all:
 `--subs 50 -N load-$(date +%H%M%S) -r 30 -s 4096 -t 120`.
+
+`av-viewers` is the 180-viewer hold with each viewer on catalog, video
+and audio over one session, against pub_bench's standard video track:
+
+```
+python -m aiomoqt.tools.pub_bench "$RELAY_WT" --video 720p -r 30 -g 60 --audio --catalog -k --draft 18 -t 480
+python -m aiomoqt.tools.load_sim "$RELAY_WT" -f av-viewers --role sub --draft 18 -k -i 5
+```
 
 `viewers` is an audience and nothing else: `--role sub` drops the
 scenario's own publishers, so **it needs a broadcast already running or
@@ -507,7 +570,7 @@ namespace at the same time.
 | Surface | What it shows |
 |---|---|
 | relay stats | Whatever the relay under test exposes. For moqx that is a Grafana overview: sessions, ingress and egress bandwidth, fan-out ratio, subscribers, drops, loss, latency, and QUIC connections, streams, goodput and RTT. The relay's own account of the run. |
-| `--report PATH` | Per-sample CSV from adaptive_bench, per-interval per-track CSV from load_sim. The artifact to keep and diff across builds. |
+| `--report PATH` | Per-sample CSV from adaptive_bench (in subs mode, `worst_p90_ms` is the worst sub in the last reports and `tick_p90_ms` the worst across the tick, which the controller acts on), per-interval per-track CSV from load_sim. The artifact to keep and diff across builds. |
 | `AIOPQUIC_QLOG_DIR=<dir>` | Standard qlog traces of the QUIC layer: congestion control, RTT, loss. Free to the run. |
 | `--keylogfile PATH` | TLS secrets for Wireshark. Under `--mp` each worker writes `PATH.pub.<pid>` and `PATH.sub.<pid>`, combined when decrypting. |
 

@@ -12,7 +12,8 @@ keywords = [
     "moq", "moqt", "media-over-quic", "quic", "webtransport",
     "streaming", "live-streaming", "low-latency", "sub-second-latency",
     "video", "audio", "cmaf", "loc", "relay", "pubsub",
-    "asyncio", "ietf", "moq-transport",
+    "asyncio", "ietf", "moq-transport", "agents", "ai-agents", "agentic",
+    "mcp", "model-context-protocol", "agentproto", "a2a",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -34,13 +35,16 @@ classifiers = [
 ]
 dependencies = [
     "certifi",
-    "aiopquic>=0.7.1",
+    "aiopquic>=0.8.0rc4",
     "sortedcontainers>=2.4.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/gmarzot/aiomoqt"
 Repository = "https://github.com/gmarzot/aiomoqt.git"
+Documentation = "https://github.com/gmarzot/aiomoqt#readme"
+Changelog = "https://github.com/gmarzot/aiomoqt/blob/main/CHANGELOG.md"
+Issues = "https://github.com/gmarzot/aiomoqt/issues"
 
 [project.scripts]
 aiomoqt-versions = "aiomoqt.versions:main"
@@ -51,9 +55,13 @@ moq-adaptive-bench = "aiomoqt.tools.adaptive_bench:cli"
 moq-pub-server = "aiomoqt.tools.pub_server:cli"
 moq-load-sim = "aiomoqt.tools.load_sim:cli"
 moq-relay-probe = "aiomoqt.tools.relay_probe:cli"
+moq-fabric-probe = "aiomoqt.tools.moq_fabric_probe:cli"
+moq-fabric-bench = "aiomoqt.tools.moq_fabric_bench:cli"
 moq-interop-client = "aiomoqt.tools.moq_interop_client:cli"
 aiomoqt-relay = "aiomoqt.tools.moq_interop_relay:cli"
 moq-interop-relay = "aiomoqt.tools.moq_interop_relay:cli"
+aiomoqt-mcp-bridge = "aiomoqt.agent.mcp.bridge:cli"
+aiomoqt-mcp-connect = "aiomoqt.agent.mcp.connect:cli"
 
 [project.optional-dependencies]
 test = [
@@ -70,6 +78,12 @@ dev = [
 ]
 media = [
     "av>=19",
+]
+abr = [
+    "cymedia>=0.1.4,<0.2",
+]
+srt = [
+    "cymedia>=0.1.5,<0.2",
 ]
 examples = [
     "argparse",

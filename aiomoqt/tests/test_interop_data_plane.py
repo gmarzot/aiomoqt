@@ -11,7 +11,8 @@ import pytest
 
 from aiomoqt.tools import moq_interop_client as client
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.types import MOQTStreamStopped, ObjectStatus, RequestErrorCode
+from aiomoqt.types import (MOQTStreamStopped, ObjectStatus, RequestErrorCode,
+                           StreamResetCode)
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -37,7 +38,7 @@ async def _run(port, draft, use_quic):
 @requires_certs
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-@pytest.mark.parametrize("draft", [14, 16, 18, 20, 22])
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
 async def test_canonical_case_through_the_relay(draft, use_quic):
     port = _BASE_PORT + 2 * draft + (0 if use_quic else 1)
     r = await _run(port, draft, use_quic)
@@ -55,9 +56,9 @@ async def test_canonical_case_through_the_relay(draft, use_quic):
 async def test_an_object_the_relay_drops_fails_the_case(monkeypatch):
     forward = relay._RelayedTrack._forward_one
 
-    async def drop_1_3(self, session, alias, gid, sgid, oid, *args, **kw):
+    def drop_1_3(self, session, alias, gid, sgid, oid, *args, **kw):
         if (gid, oid) != (1, 3):
-            await forward(self, session, alias, gid, sgid, oid, *args, **kw)
+            return forward(self, session, alias, gid, sgid, oid, *args, **kw)
 
     monkeypatch.setattr(relay._RelayedTrack, "_forward_one", drop_1_3)
     r = await _run(_BASE_PORT + 1, 18, True)
@@ -403,23 +404,28 @@ async def _run_case(case, port, draft, use_quic):
         relay._tracks.clear()
 
 
+_HISTORY = ["fetch", "join", "fetch-descending", "fetch-error-recovery"]
+# Objects each FETCH case must return: whole groups of five.
+_FETCHED = {"fetch": 5, "fetch-descending": 10, "fetch-error-recovery": 5}
+
+
 @requires_certs
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-@pytest.mark.parametrize("draft", [14, 16, 18, 20, 22])
-@pytest.mark.parametrize("name", ["fetch", "join"])
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+@pytest.mark.parametrize("name", _HISTORY)
 async def test_history_cases_deliver_objects(name, draft, use_quic):
     port = (_BASE_PORT + 100 + 2 * draft + (0 if use_quic else 1)
-            + (0 if name == "fetch" else 50))
+            + 50 * _HISTORY.index(name))
     r = await _run_case(client.TEST_FUNCTIONS[name], port, draft, use_quic)
     assert r.passed, r.message
     n = int(r.message.split()[0])
-    assert n > 0, r.message
+    assert n == _FETCHED.get(name, n) and n > 0, r.message
 
 
 @requires_certs
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["fetch", "join"])
+@pytest.mark.parametrize("name", _HISTORY)
 async def test_history_case_without_objects_fails(monkeypatch, name):
     # A structured refusal fails: the case needs objects.
     async def refuse(session, msg):
@@ -427,6 +433,229 @@ async def test_history_case_without_objects_fails(monkeypatch, name):
                             "no history")
 
     monkeypatch.setattr(relay, "_on_fetch", refuse)
-    port = _BASE_PORT + 99 + (0 if name == "fetch" else 1)
+    port = _BASE_PORT + 96 + _HISTORY.index(name)
     r = await _run_case(client.TEST_FUNCTIONS[name], port, 18, True)
     assert not r.passed, r.message
+
+
+def _whole(*groups):
+    return [(g, o, ObjectStatus.NORMAL) for g in groups for o in range(5)]
+
+
+def test_fetch_verifier_accepts_whole_groups_and_status_objects():
+    eog = [(2, 5, ObjectStatus.END_OF_GROUP)]
+    assert client._fetch_problems(_whole(2) + eog, [2]) == []
+    descending = _whole(3) + _whole(2)
+    assert client._fetch_problems(descending, [2, 3], descending=True) == []
+
+
+def test_fetch_verifier_reports_each_deviation():
+    objs = _whole(1)
+    del objs[3]
+    objs += [objs[0], (2, 0, ObjectStatus.NORMAL)]
+    assert client._fetch_problems(objs, [1]) == [
+        "duplicate object 1.0", "unexpected object 2.0",
+        "missing 1 object(s): 1.3"]
+
+
+def test_fetch_verifier_checks_descending_order():
+    ascending = _whole(2) + _whole(3)
+    assert client._fetch_problems(ascending, [2, 3], descending=True) == [
+        "object 3.0 after 2.4 in descending order"]
+    swapped = _whole(3) + _whole(2)
+    swapped[0], swapped[1] = swapped[1], swapped[0]
+    assert client._fetch_problems(swapped, [2, 3], descending=True) == [
+        "object 3.0 after 3.1 in descending order"]
+
+
+@requires_certs
+@pytest.mark.asyncio
+async def test_fetch_error_recovery_needs_invalid_range(monkeypatch):
+    # The relay refuses the FETCH past Largest with another code.
+    on_fetch = relay._on_fetch
+
+    async def wrong_code(session, msg):
+        if (msg.start_group or 0) < client._FETCH_BEYOND:
+            return await on_fetch(session, msg)
+        session.fetch_error(msg.request_id, RequestErrorCode.DOES_NOT_EXIST,
+                            "no such range")
+
+    monkeypatch.setattr(relay, "_on_fetch", wrong_code)
+    r = await _run_case(client.test_fetch_error_recovery, _BASE_PORT + 95,
+                        18, True)
+    assert not r.passed
+    assert r.message == ("FETCH past the Largest Object answered "
+                         "REQUEST_ERROR code=0x10"), r.message
+
+
+_LIFECYCLE = ["subscribe-cancel-live", "publish-namespace-done-track",
+              "publish-namespace-multi-publisher-retention"]
+
+
+def _lifecycle_port(name, draft, use_quic):
+    return (24400 + 20 * _LIFECYCLE.index(name) + 2 * (draft - 14)
+            + (0 if use_quic else 1))
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+async def test_subscribe_cancel_live_through_the_relay(draft, use_quic):
+    name = "subscribe-cancel-live"
+    r = await _run_case(client.TEST_FUNCTIONS[name],
+                        _lifecycle_port(name, draft, use_quic), draft, use_quic)
+    assert r.passed, r.message
+    assert r.message.startswith("2 objects before the cancel, 0 after it"), \
+        r.message
+    assert set(r.sessions) == {"publisher", "subscriber"}
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [16, 18])
+async def test_a_relay_that_keeps_forwarding_after_a_cancel_fails(
+        monkeypatch, draft):
+    # UNSUBSCRIBE (d16) or the request stream's reset (d18) is ignored.
+    monkeypatch.setattr(relay._RelayedTrack, "drop_session",
+                        lambda self, session: None)
+    r = await _run_case(client.test_subscribe_cancel_live,
+                        _BASE_PORT + 93 + (draft - 16) // 2, draft, True)
+    assert not r.passed
+    assert "after the cancel; 2 objects before the cancel" in r.message, \
+        r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+async def test_publish_namespace_done_track_through_the_relay(draft,
+                                                              use_quic):
+    name = "publish-namespace-done-track"
+    r = await _run_case(client.TEST_FUNCTIONS[name],
+                        _lifecycle_port(name, draft, use_quic), draft, use_quic)
+    assert r.passed, r.message
+    assert r.message.startswith("objects 1/1, Stream Count 1/1; observer "
+                                "saw NAMESPACE"), r.message
+    assert r.message.endswith("PUBLISH_DONE, NAMESPACE_DONE"), r.message
+    assert set(r.sessions) == {"observer", "publisher"}
+
+
+@requires_certs
+@pytest.mark.asyncio
+async def test_done_track_fails_when_publish_done_trails_the_withdrawal(
+        monkeypatch):
+    # The relay holds PUBLISH_DONE until the publisher's session ends.
+    monkeypatch.setattr(relay._RelayedTrack, "_enqueue_terminal",
+                        lambda self, *args: None)
+    monkeypatch.setattr(client, "_DATA_DELIVERY_S", 1.0)
+    r = await _run_case(client.test_publish_namespace_done_track,
+                        _BASE_PORT + 92, 18, True)
+    assert not r.passed
+    assert ("NAMESPACE_DONE, PUBLISH_DONE, expected NAMESPACE, PUBLISH_DONE, "
+            "NAMESPACE_DONE in that order") in r.message, r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("draft", [16, 18, 20, 22])
+async def test_retention_through_the_relay(draft, use_quic):
+    name = "publish-namespace-multi-publisher-retention"
+    r = await _run_case(client.TEST_FUNCTIONS[name],
+                        _lifecycle_port(name, draft, use_quic), draft, use_quic)
+    assert r.passed and not r.skipped, f"{r.message} | {r.received}"
+    assert r.spec_revision == client.PUBLISH_NAMESPACE_RETENTION_REVISION
+    assert set(r.sessions) == {"observer", "publisher_1", "publisher_2",
+                               "subscriber_1", "subscriber_2"}
+
+
+
+def _one_publisher_relay(monkeypatch, cancel_first=False, retract=False):
+    """Our relay keeping one publisher per namespace (§7.3): it cancels
+    the earlier PUBLISH_NAMESPACE, or refuses the later one and, with
+    `retract`, also withdraws the namespace from its subscribers."""
+    original = relay._on_publish_namespace
+
+    async def one_publisher(session, msg):
+        ns = relay._ns_tuple(msg.namespace)
+        others = [s for s in relay._announced.get(ns, ()) if s is not session]
+        if others and not cancel_first:
+            session._refuse_peer_request(msg, RequestErrorCode.NOT_SUPPORTED,
+                                         "Namespace already published")
+            if retract:
+                relay._retract_namespace(ns)
+            return
+        for old in others:
+            for (sid, rid), held in list(relay._announce_requests.items()):
+                if sid == id(old) and held == ns:
+                    old.stream_stop_sending(old._bidi_streams[rid],
+                                            StreamResetCode.CANCELLED)
+                    relay._withdraw_namespace(old, request_id=rid)
+        await original(session, msg)
+
+    monkeypatch.setattr(relay, "_on_publish_namespace", one_publisher)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_retention_skips_a_relay_that_cancels_the_first_publisher(
+        monkeypatch, draft):
+    _one_publisher_relay(monkeypatch, cancel_first=True)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 101 + (draft == 22), draft, True)
+    assert r.skipped, f"{r.message} | {r.received}"
+    assert r.skip_reason == "relay keeps one publisher per namespace (d22 §7.3)"
+    assert r.message.startswith(
+        "relay cancelled publisher_1's PUBLISH_NAMESPACE; observer: "
+        "NAMESPACE shared, NAMESPACE_DONE shared, NAMESPACE shared"), r.message
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_retention_skips_a_relay_that_refuses_the_second_publisher(
+        monkeypatch, draft):
+    _one_publisher_relay(monkeypatch)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 103 + (draft == 22), draft, True)
+    assert r.skipped, f"{r.message} | {r.received}"
+    assert r.message.startswith(
+        "relay refused publisher_2: code=3 Namespace already published; "), \
+        r.message
+    assert set(r.sessions) == {"observer", "publisher_1", "publisher_2",
+                               "subscriber_1", "subscriber_2"}
+
+
+@requires_certs
+@pytest.mark.asyncio
+async def test_retention_fails_a_refusal_that_withdraws_the_namespace(
+        monkeypatch):
+    # publisher_1 still holds the namespace the relay withdrew.
+    _one_publisher_relay(monkeypatch, retract=True)
+    r = await _run_case(client.test_publish_namespace_multi_publisher_retention,
+                        _BASE_PORT + 105, 22, True)
+    assert not r.passed and not r.skipped
+    assert r.message.startswith("observer: premature NAMESPACE_DONE shared; "), \
+        r.message
+
+
+def test_namespace_log_reports_each_deviation():
+    log = client._NamespaceLog("subscriber_1", withdrawn=(b"sync",))
+    log.record((b"shared",), True)
+    log.record((b"shared",), True)
+    log.record((b"other",), True)
+    log.record((b"sync",), False)
+    log.record((b"shared",), False)
+    log.removable.add(b"shared")
+    log.record((b"shared",), False)
+    log.record((b"sync",), True)
+    assert log.problems == [
+        "subscriber_1: NAMESPACE for unexpected suffix (b'other',)",
+        "subscriber_1: NAMESPACE_DONE sync while absent",
+        "subscriber_1: premature NAMESPACE_DONE shared",
+        "subscriber_1: NAMESPACE_DONE shared while absent",
+        "subscriber_1: NAMESPACE sync after its withdrawal",
+    ]
