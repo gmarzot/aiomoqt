@@ -1154,7 +1154,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     later group, the order starts there if the rest of the fill's group
     will not come (the publisher was paused, and resumes at its next
     one), or if the fill's head is older than that limit. `filled` counts
-    fill objects placed, `fill_late` those the order had passed."""
+    fill objects placed, `fill_late` those the order had passed.
+
+    restart() starts the track over for a publisher that started it
+    again, then calls `on_restart()`."""
 
     # Longest a fill may take; the order stops waiting for it sooner.
     FILL_TIMEOUT_S = 30.0
@@ -1243,6 +1246,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._live_group: Optional[int] = None
         # The live objects' clock is known.
         self._live_ready = False
+        self.on_restart: Optional[Callable[[], None]] = None
 
     @property
     def repairs_late(self) -> int:
@@ -1457,6 +1461,32 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         for args in wait:
             self._fill_object(*args)
 
+    def restart(self, group: int, obj: int) -> None:
+        """The publisher started the track again at Location {group,
+        obj}: what is held goes out in order, pending repairs are
+        dropped, and the order, the groups seen and the media clock start
+        over there. Counts go on."""
+        self._repairs.clear()
+        self.flush()
+        self.order.start_at(group, obj)
+        self._clock = MediaClock()
+        self._pcr = None
+        self._media_at = {}
+        self._top = {}
+        self._top_group = None
+        self._dt_group = None
+        self.sliced = False
+        self._sg_top = {}
+        self._sg_group = -1
+        self._stalls = set()
+        self._skip_logged = set()
+        self._skip_group = None
+        self.live_pcr = None
+        self._live_group = None
+        self._live_ready = False
+        if self.on_restart is not None:
+            self.on_restart()
+
     def _stream_ended(self, group_id, subgroup_id, clean=True,
                       reset_code=0) -> None:
         self.resets += not clean
@@ -1637,11 +1667,13 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         done = await session.await_fetch_done(
             request_id, timeout=max(0.0, due - _loop_time()))
         rep = self._repairs.pop(key, None)
-        got = rep[4] if rep is not None else 0
         if not done:
             cancel = getattr(session, 'cancel_fetch', None)
             if cancel is not None:
                 cancel(request_id)
+        if rep is None:
+            return                              # dropped by restart()
+        got = rep[4]
         if not done or not got:
             # Refused, cut short or empty: another source may hold it.
             now = _loop_time()

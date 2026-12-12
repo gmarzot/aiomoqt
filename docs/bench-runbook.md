@@ -474,6 +474,28 @@ summary prints a `Join trial` line per trial and `Join burst: N subscribers
 at once (confirmed 3x)`, marked `(at --join-max)` or `(pool-limited)` when a
 cap stopped the search without a failure, or `not demonstrated`.
 
+`--join-burst 25,50,100,200`, a list of sizes, measures one burst of each in
+that order instead of searching. `--max-subs` viewers watch throughout. The
+joiners run in processes of their own, off the relay until their burst: they
+dial at once three quarters into a group, watch for 11 s and leave. Each burst
+prints, and `--report PATH` writes to `PATH.bursts.json`:
+
+- the watchers' worst and p99 delay over every track, by send time, in the
+  30 s before, the 5 s after and the 5 s after that, and the objects one
+  watcher got and another did not;
+- the joiners' time to their first whole key frame (the first object of a
+  `-T` group), how many never got one, failed joins by cause, and objects lost;
+- how late the watchers' own event loops ran. When that rises with the burst,
+  the load host is the limit, not the relay.
+
+Run the publisher on the load host, or on one with its clock in step. For the
+relay's side of it, sample `loop_lag_ms` and `send_late_ms` from the relay's
+`--status-dir`.
+
+`--join-cached`, with one size or a list, has the joiners also ask for the
+current group's cached media, as `session.join()` does: a joining FETCH on
+drafts 16 and 18, a fill from draft 20.
+
 **Latency comes from the object's LOC timestamp** (property 0x10,
 wall-clock µs): pub_bench and pub_media both stamp it, so an audience run
 against a live broadcast reports real delivery latency. pub_media

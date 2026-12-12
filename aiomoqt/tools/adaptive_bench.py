@@ -12,7 +12,8 @@ steps and holds instead, to the most subscribers it holds through a
 confirmation with no loss and p90 under the threshold, and holds them to
 the end of the run. Subs mode with --join-burst holds an audience and
 has bursts of its subscribers rejoin at once, to the largest burst served
-with that audience healthy.
+with that audience healthy; given a list of sizes it measures one burst of
+each, and what it did to the viewers already watching.
 
 Load axes are independent CLI flags: --object-size, -P streams,
 --start-mbps, --step-mbps, --max-mbps. With P > 1, each subgroup gets
@@ -27,6 +28,7 @@ Usage:
 import argparse
 import asyncio
 import csv
+import json
 import math
 import os
 import platform
@@ -43,6 +45,7 @@ from aiomoqt.server import MOQTServer
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
 from aiomoqt.utils import cli as _cli
+from aiomoqt.utils import join_burst as _burst
 from aiomoqt.utils.certs import (REPO_CERTS_DIR, ensure_self_signed,
                                  find_cert, find_key)
 from aiomoqt.utils.cli import endpoint_url
@@ -605,6 +608,8 @@ class SubsActuator:
                  slot_latency_ms: float = 0.0,
                  join_burst: bool = False,
                  watchers: float = 0.25,
+                 join_sizes: tuple = (),
+                 join_cached: bool = False,
                  sparse_tracks: tuple = (),
                  lat_min_us: Optional[int] = None):
         self.too_far_behind = too_far_behind
@@ -618,6 +623,11 @@ class SubsActuator:
         self.watchers = watchers
         self._trial_arrays: dict = {}
         self._trial: Optional[dict] = None
+        # Measured bursts: joiner processes beside an audience that only watches.
+        self.join_sizes = tuple(join_sizes)
+        self.join_cached = join_cached
+        self._joiners: dict = {}    # worker_id -> (Process, stop_event, Array)
+        self._burst: Optional[_burst.BurstResult] = None
         # A slot with p90 over this stops counting as delivering; 0 = off.
         self.slot_latency_ms = slot_latency_ms
         self.relay_url = relay_url
@@ -730,6 +740,10 @@ class SubsActuator:
                 msg = self._events_q.get_nowait()
             except Empty:
                 return
+            if msg.get('kind') in ('burst_watch', 'burst_joins'):
+                if self._burst is not None:
+                    self._burst.take(msg)
+                continue
             if msg.get('kind') != 'batch_stats':
                 continue
             wid = msg.get('worker_id')
@@ -792,6 +806,45 @@ class SubsActuator:
         elif self._drain_task.done():
             self._drain_task.result()
 
+    def _worker_cfg(self, wid: int) -> dict:
+        return dict(
+            worker_id=wid,
+            batch_size=self.batch_size,
+            stagger=self.stagger,
+            relay_url=self.relay_url,
+            namespace=self.namespace,
+            trackname=self.trackname,
+            draft=self.draft,
+            insecure=self.insecure,
+            force_quic=self.force_quic,
+            sub_filter=int(self.sub_filter),
+            per_sub_mbps=self.per_sub_mbps,
+            side_tracks=self.side_tracks,
+            keep_window=self.keep_window,
+            too_far_behind=self.too_far_behind,
+            slot_latency_ms=self.slot_latency_ms,
+            sparse_tracks=self.sparse_tracks,
+            lat_min_us=self.lat_min_us,
+            join_cached=self.join_cached,
+            **self.transport_options,
+        )
+
+    def start_joiners(self) -> None:
+        """The joiner processes, off the relay until their first burst."""
+        from aiomoqt.utils.workers import joiner_batch_worker_entry
+        for _ in range(math.ceil(max(self.join_sizes) / self.batch_size)):
+            wid = self._next_worker_id
+            self._next_worker_id += 1
+            stop_ev, trial = self._mp.Event(), self._mp.Array('d', 2)
+            p = self._mp.Process(
+                target=joiner_batch_worker_entry,
+                args=(dict(self._worker_cfg(wid), trial=trial), stop_ev,
+                      self._events_q),
+                daemon=True,
+            )
+            p.start()
+            self._joiners[wid] = (p, stop_ev, trial)
+
     async def apply(self, level: float) -> None:
         self._ensure_draining()
         self._reap_dead()
@@ -814,29 +867,13 @@ class SubsActuator:
             wid = self._next_worker_id
             self._next_worker_id += 1
             stop_ev = self._mp.Event()
-            cfg = dict(
-                worker_id=wid,
-                batch_size=self.batch_size,
-                stagger=self.stagger,
-                relay_url=self.relay_url,
-                namespace=self.namespace,
-                trackname=self.trackname,
-                draft=self.draft,
-                insecure=self.insecure,
-                force_quic=self.force_quic,
-                sub_filter=int(self.sub_filter),
-                per_sub_mbps=self.per_sub_mbps,
-                side_tracks=self.side_tracks,
-                keep_window=self.keep_window,
-                too_far_behind=self.too_far_behind,
-                slot_latency_ms=self.slot_latency_ms,
-                sparse_tracks=self.sparse_tracks,
-                lat_min_us=self.lat_min_us,
-                **self.transport_options,
-            )
+            cfg = self._worker_cfg(wid)
             if self.join_burst:
                 cfg['trial'] = self._trial_arrays[wid] = self._mp.Array('d', 2)
-                cfg['watchers'] = self.watchers
+                if self.join_sizes:
+                    cfg['watch_bursts'] = True
+                else:
+                    cfg['watchers'] = self.watchers
             from aiomoqt.utils.workers import sub_batch_worker_entry
             p = self._mp.Process(
                 target=sub_batch_worker_entry,
@@ -900,6 +937,22 @@ class SubsActuator:
                     and len(tr['joins']) + tr['failed'] >= tr['picked'])
         return dict(picked=tr['picked'], joins=list(tr['joins']), failed=tr['failed'],
                     resolved=resolved)
+
+    def start_burst(self, b: int) -> _burst.BurstResult:
+        """Have b joiners dial at once, next_start() from now; the result
+        fills as the workers report."""
+        heads = [m['head'] for m in self._latest_batch.values() if m.get('head')]
+        head = max(heads, default=None)
+        t = _burst.next_start(head, time.monotonic())
+        share = _apportion(b, {wid: self.batch_size for wid in self._joiners})
+        self._burst = _burst.BurstResult(
+            b, t, head and head[1], self.join_cached,
+            set(self._trial_arrays), set(self._joiners))
+        for wid, arr in [*self._trial_arrays.items(),
+                         *((w, j[2]) for w, j in self._joiners.items())]:
+            with arr.get_lock():
+                arr[0], arr[1] = t, share.get(wid, 0)
+        return self._burst
 
     def _kill_worker(self, wid):
         proc, stop_ev = self._workers.pop(wid, (None, None))
@@ -1122,6 +1175,8 @@ class SubsActuator:
         # at large fan-out and starve the asyncio loop.
         items = list(self._workers.items())
         self._workers.clear()
+        items += [(wid, j[:2]) for wid, j in self._joiners.items()]
+        self._joiners.clear()
         for _sid, (_p, stop_ev) in items:
             stop_ev.set()
         procs = [proc for _sid, (proc, _ev) in items] + self._reaping
@@ -2127,6 +2182,63 @@ class JoinSearchController(HoldController):
         self._give_up(f"confirmation failed after {self.MAX_STEP_DOWNS} step(s) down")
 
 
+class JoinBurstController(JoinSearchController):
+    """One burst of joins per size, in order, each measured (subs mode).
+
+    The audience is the max level and only watches. It is held base_s, then
+    runs clean for trial_gap_s between bursts, both at least BEFORE_S so that
+    every burst has its time before. A fault during a burst is noted and the
+    burst measured all the same. A burst that measured nothing, or a size
+    not reached, fails the run.
+    """
+
+    RESET_TIMEOUT_S = 90.0
+
+    def __init__(self, actuator, state: BenchState, *, sizes: tuple,
+                 trial_gap_s: float, base_s: float, **kw):
+        super().__init__(actuator, state, b0=sizes[0], join_max=None, join_bound_ms=0.0,
+                         trial_gap_s=max(trial_gap_s, _burst.BEFORE_S),
+                         base_s=max(base_s, _burst.BEFORE_S), **kw)
+        self.sizes = tuple(sizes)
+        self.bursts: list = []
+
+    async def _search(self) -> None:
+        for i, b in enumerate(self.sizes):
+            if i:
+                await self._reset(self.sizes[i - 1])
+            if self._ended or not await self._measure(b):
+                return
+        self._finish(self._sig, f"{len(self.bursts)} bursts measured")
+
+    async def _measure(self, b: int) -> bool:
+        """False once the run ends."""
+        a = self.actuator
+        lost0 = a.lost_total[0]
+        result = a.start_burst(b)
+        self.bursts.append(result)
+        self._emit(self._sig, f"burst B={b}", force=True)
+        while True:
+            sig = await self._tick()
+            if sig is None:
+                result.fault = result.fault or "run ended"
+                return False
+            if self._now() >= result.t:
+                result.fault = result.fault or self._why(sig, lost0)
+            if result.complete or self._now() >= result.t + _burst.REPORT_BY_S:
+                break
+            self._emit(sig, f"burst B={b}")
+        for line in result.lines():
+            print(line, flush=True)
+        return True
+
+    async def run(self):
+        self.actuator.start_joiners()
+        await super().run()
+        if (len(self.bursts) < len(self.sizes)
+                or any(b.invalid() for b in self.bursts)):
+            self.state.failed = True
+
+
 async def run_loopback_server(args, state: BenchState):
     """Server publishes bench.load at a rate controlled by state.rate_ops.
 
@@ -2255,6 +2367,10 @@ async def run_subscriber_client(host: str, port: int, path: str,
 # Main orchestrator
 # ---------------------------------------------------------------------------
 
+def _join_sizes(text: str) -> list:
+    return [int(b) for b in text.split(",")]
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         add_help=False,
@@ -2320,7 +2436,9 @@ def parse_args():
     p.add_argument("--cert", default=CERT)
     p.add_argument("--key", default=KEY)
     p.add_argument("--report", metavar="PATH",
-                   help="write per-sample metrics as CSV to PATH")
+                   help="write per-sample metrics as CSV to PATH; with a list "
+                        "of --join-burst sizes, also each burst's figures to "
+                        "PATH.bursts.json")
     p.add_argument("--latency-threshold", type=float, default=100.0,
                    metavar="MS", dest="latency_threshold",
                    help="p90 latency SLA in ms; back off after 2 intervals "
@@ -2399,12 +2517,20 @@ def parse_args():
     p.add_argument("--confirm", type=float, default=30, metavar="SEC",
                    help="with --hold: seconds the final level must hold "
                         "to count (default: 30)")
-    p.add_argument("--join-burst", type=int, default=None, metavar="B0",
+    p.add_argument("--join-burst", type=_join_sizes, default=None,
+                   metavar="B0[,B,...]",
                    help="subs-mode: find the largest burst of subscribers joining "
                         "at once. Hold --max-subs for --base-s, then have B "
                         "joiners redial together, from B0 up, bisecting after "
                         "the first failure and confirming 3x; --start-subs is "
-                        "ignored (default: off)")
+                        "ignored. With several sizes, measure one burst of each "
+                        "in order instead: --max-subs viewers watch throughout, "
+                        "and B new ones join three quarters into a group, stay "
+                        "11 s and leave (default: off)")
+    p.add_argument("--join-cached", action="store_true",
+                   help="with --join-burst: joiners also ask for the current "
+                        "group's cached media, with a joining FETCH, or a fill "
+                        "from draft 20 (default: off)")
     p.add_argument("--join-max", type=int, default=None, metavar="N",
                    help="with --join-burst: largest burst to try (default: the "
                         "eligible joiner pool)")
@@ -2464,9 +2590,18 @@ def parse_args():
         args.stagger = (1.0 if args.spread is None else args.spread) / args.ramp_rate
     elif args.stagger is None:
         args.stagger = 0.1
+    sizes = args.join_burst or []
+    args.join_sizes = tuple(sizes) if len(sizes) > 1 else ()
+    args.join_burst = sizes[0] if sizes else None
+    if args.join_cached and args.join_burst is None:
+        p.error("--join-cached needs --join-burst")
+    if args.join_cached and args.sub_filter != "latest-object":
+        p.error("--join-cached joins at the latest object; drop --sub-filter")
     if args.join_burst is not None:
-        if args.join_burst < 1:
+        if min(sizes) < 1:
             p.error("--join-burst: a burst of at least 1")
+        if args.join_sizes and args.join_max is not None:
+            p.error("--join-max bounds the search; drop it with a list of sizes")
         if args.join_max is not None and args.join_max < args.join_burst:
             p.error("--join-max: at least --join-burst")
         if args.mode != "subs":
@@ -2592,12 +2727,17 @@ def _print_banner(args):
     if getattr(args, "hold", 0):
         print(f"  step and hold:      {args.hold:g} s per step, "
               f"{args.confirm:g} s to confirm")
-    if getattr(args, "join_burst", None):
+    if getattr(args, "join_sizes", None):
+        print(f"  join bursts:        {', '.join(map(str, args.join_sizes))} joining "
+              f"{args.max_subs} watching, {'with' if args.join_cached else 'without'} "
+              f"cached media")
+    elif getattr(args, "join_burst", None):
         top = f"B={args.join_max}" if args.join_max else "the pool"
         print(f"  join search:        {args.max_subs} subs (--start-subs ignored) held "
               f"{args.base_s:g} s, then bursts from B={args.join_burst} to {top}, "
               f"bound {args.join_bound:g} ms, gap {args.trial_gap:g} s, "
-              f"{args.watchers:.0%} watchers")
+              f"{args.watchers:.0%} watchers"
+              + (", cached media" if args.join_cached else ""))
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals
              else ""))
@@ -2628,7 +2768,10 @@ def _print_summary(state: BenchState, controller, samples: int, args):
     if unmeasured:
         print("  Latency:     unmeasured — no object carried a usable "
               "send timestamp")
-    if isinstance(controller, JoinSearchController):
+    if isinstance(controller, JoinBurstController):
+        print(f"  Measured:    {sum(not b.invalid() for b in controller.bursts)} of "
+              f"{len(controller.sizes)} bursts")
+    elif isinstance(controller, JoinSearchController):
         for trial in controller.trials:
             print(trial.line())
         if controller.burst is not None:
@@ -2839,6 +2982,8 @@ async def main():
                              or args.latency_threshold),
             join_burst=args.join_burst is not None,
             watchers=args.watchers,
+            join_sizes=args.join_sizes,
+            join_cached=args.join_cached,
             sparse_tracks=('catalog',) if args.catalog else (),
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
         )
@@ -2966,6 +3111,9 @@ async def main():
         kind, hold = JoinSearchController, dict(
             b0=args.join_burst, join_max=args.join_max, join_bound_ms=args.join_bound,
             trial_gap_s=args.trial_gap, base_s=args.base_s)
+    if args.join_sizes:
+        kind, hold = JoinBurstController, dict(
+            sizes=args.join_sizes, trial_gap_s=args.trial_gap, base_s=args.base_s)
     controller = kind(
         actuator, state,
         **hold,
@@ -3186,6 +3334,9 @@ async def main():
             server.close()
         if csv_file:
             csv_file.close()
+        if args.report and args.join_sizes:
+            with open(f"{args.report}.bursts.json", "w") as f:
+                json.dump([b.record() for b in controller.bursts], f, indent=1)
         _print_summary(state, controller, controller.samples, args)
     if interrupted:
         return 130

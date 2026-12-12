@@ -70,12 +70,14 @@ cannot read.
 """
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import json
 import logging
 import math
 import os
+import queue
 import signal
 import sys
 import threading
@@ -962,10 +964,47 @@ class _LiveVideo:
         self.avg_bitrate = None
 
 
+def _stdin():
+    """stdin apart from sys.stdin, whose close at exit aborts Python
+    while another thread reads it."""
+    return open(sys.stdin.fileno(), 'rb', closefd=False)
+
+
+class _InputThread:
+    """Runs a live input's blocking reads, in order, in a daemon thread:
+    exit joins the default executor's threads, so a silent input would
+    hold it up. The thread ends after the last read once this is freed."""
+
+    def __init__(self):
+        self._jobs = queue.SimpleQueue()
+        threading.Thread(target=self._work, args=(self._jobs,),
+                         name='pub_media-input', daemon=True).start()
+
+    def __del__(self):
+        self._jobs.put(None)
+
+    @staticmethod
+    def _work(jobs) -> None:
+        while (job := jobs.get()) is not None:
+            fut, fn, args = job
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn(*args))
+                except BaseException as e:
+                    fut.set_exception(e)
+            del job, fut, fn, args
+
+    def run(self, fn, *args) -> asyncio.Future:
+        """fn(*args) in the thread, as loop.run_in_executor()."""
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._jobs.put((fut, fn, args))
+        return asyncio.wrap_future(fut)
+
+
 def _open_live_h264(args):
     """Read the stream until SPS+PPS arrive so the catalog can carry
     codec/config; returns (fh, assembler, frames-read-so-far, view)."""
-    fh = sys.stdin.buffer if args.h264 == '-' else open(args.h264, 'rb')
+    fh = _stdin() if args.h264 == '-' else open(args.h264, 'rb')
     asm = AnnexBAssembler()
     first = []
     while asm.config is None:
@@ -977,7 +1016,7 @@ def _open_live_h264(args):
 
 
 async def _feed_h264_live(track, fh, asm, first, args, stats):
-    loop = asyncio.get_running_loop()
+    reader = _InputThread()
     deadline = time.monotonic() + args.duration
     frames = list(first)
     eof = False
@@ -987,7 +1026,7 @@ async def _feed_h264_live(track, fh, asm, first, args, stats):
         if eof or time.monotonic() >= deadline:
             break
         # read1: return on first available bytes; read(n) waits for 64 KB.
-        chunk = await loop.run_in_executor(None, fh.read1, 65536)
+        chunk = await reader.run(fh.read1, 65536)
         if chunk:
             frames = asm.feed(chunk)
         else:
@@ -1010,7 +1049,7 @@ class _LiveAudio:
 def _ts_input(spec: str):
     """--ts as a byte stream with read1(): stdin, udp://, srt://, or a path."""
     if spec == '-':
-        return sys.stdin.buffer
+        return _stdin()
     if is_srt_url(spec):
         try:
             return SrtInput(spec)
@@ -1134,7 +1173,7 @@ async def _feed_ts_live(tracks: dict, fh, dmx: TsDemuxer, first, args,
     the epoch grid: units stamped before it are dropped and the rest
     paced to their stamps; mapped audio moves onto its frame grid from
     the start and opens its groups on its group grid."""
-    loop = asyncio.get_running_loop()
+    reader = _InputThread()
     start, wall0 = clock or (time.monotonic(), None)
     deadline = start + args.duration
     a_grid = _mapped(tracks.get('audio')) if clock else None
@@ -1178,7 +1217,7 @@ async def _feed_ts_live(tracks: dict, fh, dmx: TsDemuxer, first, args,
                         timestamp=stamp, end=end)
         if eof or time.monotonic() >= deadline:
             break
-        chunk = await loop.run_in_executor(None, fh.read1, 65536)
+        chunk = await reader.run(fh.read1, 65536)
         if chunk:
             units = dmx.feed(chunk)
         else:
@@ -1472,18 +1511,18 @@ _HOLD_POLL_S = 0.02
 async def _feed_msfts(run: _MsftsRun, fh, first, args):
     """Send each object as the packager completes it; a partial one goes
     once it has waited the packager's flush time."""
-    loop = asyncio.get_running_loop()
     packager = run.packager
     deadline = time.monotonic() + args.duration
     if isinstance(fh, UdpInput):
         read = fh.read
     else:
+        reader = _InputThread()
         pending = None
 
         async def read(timeout):
             nonlocal pending
             if pending is None:
-                pending = loop.run_in_executor(None, fh.read1, 65536)
+                pending = reader.run(fh.read1, 65536)
             done, _ = await asyncio.wait({pending}, timeout=timeout)
             if not done:
                 return None
@@ -2501,8 +2540,7 @@ async def _connect_then_read(endpoints, args):
         up = await _open_endpoints(endpoints)
         if args.msfts_track is not None or args.pub_ns:
             return up, (fh, _msfts_packager(args), [])
-        return up, await asyncio.get_running_loop().run_in_executor(
-            None, _open_msfts, args, fh)
+        return up, await _InputThread().run(_open_msfts, args, fh)
     except BaseException:
         if isinstance(fh, (UdpInput, SrtInput)):
             fh.close()
@@ -2514,8 +2552,7 @@ async def _read_psi(msfts_in) -> None:
     """Read the PSI _connect_then_read() left, off the loop; the
     objects so far join its list."""
     fh, packager, first = msfts_in
-    _, _, objs = await asyncio.get_running_loop().run_in_executor(
-        None, _open_msfts, None, fh, packager)
+    _, _, objs = await _InputThread().run(_open_msfts, None, fh, packager)
     first += objs
 
 

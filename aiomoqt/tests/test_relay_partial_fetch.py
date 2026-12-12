@@ -12,6 +12,7 @@ from aiomoqt.context import canonical_stream_reset, profile_for
 from aiomoqt.messages import FetchHeader
 from aiomoqt.messages.data import FetchObject
 from aiomoqt.messages.params import D20ParamType, LocationFilter, U64_MAX
+from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import (FetchType, FilterType, GroupOrder,
@@ -597,7 +598,7 @@ async def test_a_fill_that_brings_nothing_sends_what_is_held(
 @pytest.mark.parametrize("start, keep", [((2, 0), 2), ((1, 0), 4)],
                          ids=["head", "group-before"])
 async def test_a_subscription_is_not_told_a_cut_backfill_is_complete(
-        draft, use_quic, how, start, keep):
+        draft, use_quic, how, start, keep, monkeypatch):
     # Upstream delivery began at (2, 6). What a SUBSCRIBE from `start` is
     # owed before it is fetched, and only `keep` objects come.
     case = 18 + (how == "reset") + 2 * (start == (1, 0))
@@ -614,9 +615,17 @@ async def test_a_subscription_is_not_told_a_cut_backfill_is_complete(
             t.complete_from = t.upstream_from = (2, 6)
             t._ended.add((2, 0))
         owed = [k for k in ALL if k >= start]
-        groups = {g for g, _ in owed}
+        streams = len(SIZES) * len({g for g, _ in owed})
+        # The streams the relay reset, by ID: a server's are 3 mod 4.
+        resets, reset = set(), _MOQTSessionMixin.stream_reset
 
-        async def join():
+        def count_reset(self, sid, *a, **kw):
+            if sid & 3 == 3:
+                resets.add(sid)
+            return reset(self, sid, *a, **kw)
+        monkeypatch.setattr(_MOQTSessionMixin, "stream_reset", count_reset)
+
+        async def join(cut):
             s = await connect()
             got, ends = {n: [] for n in SIZES}, {}
             names = {size: n for n, size in SIZES.items()}
@@ -637,10 +646,17 @@ async def test_a_subscription_is_not_told_a_cut_backfill_is_complete(
                    "start_group": start[0], "start_object": start[1]})
             for name in SIZES:
                 await s.subscribe(NS, name, wait_response=True, **kw)
-            await _until(lambda: len(ends) == len(SIZES) * len(groups))
+            if cut:
+                # Over WebTransport a stream reset ahead of its first bytes
+                # never reaches the viewer.
+                await _until(lambda: len(resets) == streams)
+                await asyncio.sleep(0.1)
+                await _until(lambda: not s._data_streams)
+            else:
+                await _until(lambda: len(ends) == streams)
             return got, set(ends.values())
-        got, clean = await join()
-        assert clean == {False}
+        got, clean = await join(cut=True)
+        assert True not in clean
         for name, t in tracks.items():
             assert not set(got[name]) & set(
                 owed[keep:owed.index((2, 6))]), got
@@ -649,7 +665,7 @@ async def test_a_subscription_is_not_told_a_cut_backfill_is_complete(
             t.asked.clear()
         if how == "stall":
             await _all_cancelled(tracks)
-        got, clean = await join()
+        got, clean = await join(cut=False)
         assert clean == {True}
         for name, t in tracks.items():
             assert t.asked == [(owed[keep], (2, 5))]

@@ -16,7 +16,8 @@ from typing import Any, Callable, Dict, Optional
 
 from .messages import SubgroupHeader
 from .types import (
-    SUBGROUP_ID_FIRST_OBJ, MOQTStreamStopped, ObjectStatus, StreamResetCode,
+    SUBGROUP_ID_FIRST_OBJ, GroupOrder, MOQTStreamStopped, ObjectStatus,
+    StreamResetCode,
 )
 from .messages.data import (
     FETCH_FLAGS_END_UNKNOWN, FetchObject, ObjectDatagram,
@@ -25,6 +26,7 @@ from .utils.logger import TRACE, get_category_logger, get_logger
 
 logger = get_logger(__name__)
 data_log = get_category_logger("data")
+_monotonic = time.monotonic
 
 # Largest Object ID every draft's varint carries (RFC 9000: 2^62-1).
 MAX_OBJECT_ID = (1 << 62) - 1
@@ -129,8 +131,9 @@ def retained_object_bytes(payload, extensions=None) -> int:
 
 class _HeldGroup:
     """One group's records in publication order, each
-    (object_id, subgroup_id, payload, properties, cost). Those before
-    `head` are evicted; `evicted` is the largest Object ID among them."""
+    (object_id, subgroup_id, payload, properties, cost, arrival). Those
+    before `head` are evicted; `evicted` is the largest Object ID among
+    them."""
 
     __slots__ = ("records", "head", "bytes", "evicted", "priority",
                  "priorities")
@@ -263,7 +266,8 @@ class ObjectHistory:
             if grp.priorities is None:
                 grp.priorities = {}
             grp.priorities[len(recs)] = priority
-        recs.append((object_id, subgroup_id, payload, extensions, cost))
+        recs.append((object_id, subgroup_id, payload, extensions, cost,
+                     _monotonic()))
         grp.bytes += cost
         held = self._bytes + cost
         self._bytes = held
@@ -316,8 +320,9 @@ class ObjectHistory:
             self._oldest_id = self._oldest = None
 
     def _held(self, start: tuple, end: tuple) -> dict:
-        """Location -> (subgroup_id, payload, properties, priority) of the
-        first record of it, for Locations in [start, end]."""
+        """Location -> (subgroup_id, payload, properties, priority,
+        arrival) of the first record of it, for Locations in
+        [start, end]."""
         held = {}
         for group_id, grp in self._groups.items():
             if not start[0] <= group_id <= end[0]:
@@ -325,7 +330,8 @@ class ObjectHistory:
             for i, rec in grp.held():
                 key = (group_id, rec[0])
                 if start <= key <= end and key not in held:
-                    held[key] = (rec[1], rec[2], rec[3], grp.priority_of(i))
+                    held[key] = (rec[1], rec[2], rec[3], grp.priority_of(i),
+                                 rec[5])
         return held
 
     def first_held(self, group_id: int) -> Optional[int]:
@@ -380,14 +386,14 @@ class ObjectHistory:
             keys.sort(key=lambda k: (-k[0], k[1]))
         out = []
         for key in keys:
-            subgroup_id, payload, exts, priority = held[key]
+            subgroup_id, payload, exts, priority, arrival = held[key]
             if callable(exts):
                 exts = exts(session)
             out.append(FetchObject(
                 group_id=key[0], subgroup_id=subgroup_id or 0,
                 object_id=key[1], publisher_priority=priority,
                 extensions=exts or None, payload=payload,
-                datagram=subgroup_id is None))
+                datagram=subgroup_id is None, arrival=arrival))
         if lost is not None:
             marker = FetchObject(group_id=lost[0], object_id=lost[1],
                                  end_of_range=lost_marker)
@@ -508,6 +514,186 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
         logger.info("transport has no stream_released(): "
                     "SUBGROUP_DELIVERY_TIMEOUT is not enforced")
     return fn
+
+
+# DEFAULT_PUBLISHER_GROUP_ORDER Track Property (§10.5).
+DEFAULT_GROUP_ORDER_PROPERTY = 0x22
+
+
+def default_group_order(properties: Optional[Dict[int, Any]]) -> int:
+    """A track's default publisher group order from its Track Properties;
+    omitted is Ascending."""
+    desc = int(GroupOrder.DESCENDING)
+    return (desc if (properties or {}).get(DEFAULT_GROUP_ORDER_PROPERTY)
+            == desc else int(GroupOrder.ASCENDING))
+
+
+# Ranks in a track's stream chain: live streams of group g at 2g + 1, so a
+# fill's stream ranked 2g goes after live of group g - 1, before live of g.
+_RANK_MAX = (1 << 64) - 2
+FILL_BEHIND = _RANK_MAX + 1
+
+
+def live_rank(group: int) -> int:
+    """A live stream's rank in its track's stream chain."""
+    return min(2 * group + 1, _RANK_MAX)
+
+
+class FillPlace:
+    """Where the data stream of a fill or joining FETCH goes among its
+    subscription's live streams, by d22 §5.1.2 rules 3 and 4: its rank in
+    their stream `chain` (0: none) and its band, `band()`. Its groups are
+    no later than live's. Group orders 0 or None are `default_order`.
+
+    Ascending under an ascending subscription, it goes before live of its
+    first group on. Otherwise only its part of the subscription's open
+    group, `largest`'s, goes before live; the rest goes behind live.
+    `prio`: a joining FETCH's own subscriber priority, None for a fill;
+    `own`: it left for that priority's band, held as `holder`."""
+
+    __slots__ = ("chain", "first", "open", "prio", "own", "stream_id",
+                 "done", "session", "holder", "held", "sub_band",
+                 "own_band")
+
+    def __init__(self, chain: int, order: Optional[int],
+                 sub_order: Optional[int], start, end, largest=None,
+                 prio: Optional[int] = None, *,
+                 default_order: int = GroupOrder.ASCENDING):
+        asc = int(GroupOrder.ASCENDING)
+        self.chain = chain
+        self.first = (start[0] if int(order or default_order) == asc
+                      and int(sub_order or default_order) == asc else None)
+        self.open = (end[0] if largest is not None and end[0] == largest[0]
+                     else None)
+        self.prio = prio
+        self.own = False
+        self.stream_id: Optional[int] = None
+        # Served: its stream, if one opened, is written.
+        self.done = False
+        self.session = None
+        self.holder = None
+        self.held = False
+        # Its subscription's band now; a FETCH band at a priority.
+        self.sub_band: Optional[Callable[[], int]] = None
+        self.own_band: Optional[Callable[[int], int]] = None
+
+    def rank(self, group: int) -> int:
+        """Its rank while it sends `group`."""
+        if self.first is not None:
+            return min(2 * self.first, _RANK_MAX)
+        return min(2 * group, _RANK_MAX) if group == self.open \
+            else FILL_BEHIND
+
+    def band(self) -> int:
+        """Its stream's band now."""
+        if self.own:
+            return self.own_band(self.prio)
+        return self.sub_band()
+
+    def leave(self) -> None:
+        """Out of the chain for good, to its own band, which it holds from
+        now on: its subscriber priority no longer is its subscription's
+        (rule 1), or its subscription is gone."""
+        self.own = True
+        session = self.session
+        if self.chain:
+            self.chain = 0
+            if self.stream_id is not None:
+                session.set_stream_chain(self.stream_id, 0, 0)
+        hold = getattr(session, 'hold_subscriber_priority', None)
+        if self.holder is not None and not self.held and hold is not None:
+            self.held = True
+            hold(self.holder, self.prio, self._moved, fetch=True)
+        self._moved()
+
+    def _moved(self) -> None:
+        if self.stream_id is not None:
+            self.session.set_stream_priority(self.stream_id, self.band())
+
+    def served(self) -> None:
+        """Its serving ended: drop the hold it took on leaving."""
+        self.done = True
+        if self.held:
+            self.held = False
+            self.session.hold_subscriber_priority(self.holder, None,
+                                                  fetch=True)
+
+
+class FillStreams:
+    """A subscription's fill and joining FETCH streams on `session` that
+    move with its band (§5.1.1), by request id, while it serves them or
+    the transport holds some of them."""
+
+    __slots__ = ("session", "_places")
+
+    def __init__(self, session):
+        self.session = session
+        self._places: Dict[int, FillPlace] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._places)
+
+    def __len__(self) -> int:
+        return len(self._places)
+
+    def __contains__(self, request_id: int) -> bool:
+        return request_id in self._places
+
+    def place(self, chain: int, priority: int, order: Optional[int],
+              sub_order: Optional[int], start, end, largest,
+              sub_band: Callable[[], int], own_band: Callable[[int], int],
+              *, prio: Optional[int] = None, holder=None,
+              default_order: int = GroupOrder.ASCENDING
+              ) -> Optional[FillPlace]:
+        """The FillPlace of a fill (`prio` None) or joining FETCH at
+        subscriber priority `prio`, held as `holder` if it leaves, among
+        the live streams of `chain` of a subscription at `priority`. None
+        for a joining FETCH at another priority or without a chain."""
+        if prio is not None and (prio != priority or not chain):
+            return None
+        place = FillPlace(chain, order, sub_order, start, end, largest, prio,
+                          default_order=default_order)
+        place.session, place.holder = self.session, holder
+        place.sub_band, place.own_band = sub_band, own_band
+        return place
+
+    def keep(self, request_id: int, place: Optional[FillPlace]) -> None:
+        """Move `place` with the bands until it is sent."""
+        if place is None:
+            return
+        self._prune()
+        self._places[request_id] = place
+
+    def reband(self, priority: int) -> None:
+        """Move the streams to the subscription's bands at `priority`; a
+        joining FETCH at another priority leaves for its own (rule 1)."""
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
+            elif place.prio is not None and place.prio != priority \
+                    and not place.own:
+                place.leave()
+            else:
+                place._moved()
+
+    def part(self) -> None:
+        """The subscription is gone: its joining FETCHes leave for their
+        own bands. Its fills end with it (§3.4.1)."""
+        places, self._places = self._places, {}
+        for rid, place in places.items():
+            if (place.prio is not None and not place.own
+                    and self._sending(rid, place)):
+                place.leave()
+
+    def _sending(self, request_id: int, place: FillPlace) -> bool:
+        if place.stream_id is None:
+            return not place.done
+        return self.session._fetch_stream_sending(request_id) is not None
+
+    def _prune(self) -> None:
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
 
 
 class SubgroupTimer:
@@ -739,7 +925,7 @@ class SubgroupDelivery:
             # In the chain, so it follows the track's last group.
             sid = await self.session.open_uni_stream(
                 priority=self.stream_priority, chain=self.chain,
-                order=group_id)
+                order=live_rank(group_id))
         self.stream_count += 1
         hdr = SubgroupHeader(
             track_alias=self.track_alias, group_id=group_id, subgroup_id=0,
@@ -811,7 +997,8 @@ class SubgroupDelivery:
                 else:
                     sid = await self.session.open_uni_stream(
                         initial=first, priority=self.stream_priority,
-                        end_stream=True, chain=self.chain, order=group_id)
+                        end_stream=True, chain=self.chain,
+                        order=live_rank(group_id))
                 self.stream_count += 1
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
@@ -858,7 +1045,7 @@ class SubgroupDelivery:
                             sid = await self.session.open_uni_stream(
                                 initial=first, priority=self.stream_priority,
                                 end_stream=end_of_group, chain=self.chain,
-                                order=group_id)
+                                order=live_rank(group_id))
                     finally:
                         self._opening = None
                     self.stream_count += 1
