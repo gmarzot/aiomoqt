@@ -482,6 +482,9 @@ class TsPlayout:
             if m is not None:
                 m.shift = 0
                 m.late_since = None
+        # A join's clock does not carry over.
+        self._join = self._fixed = None
+        self.flush_log()
         self._win.discontinuities += 1
 
     def _feed_init(self) -> None:

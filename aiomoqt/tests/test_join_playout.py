@@ -534,3 +534,24 @@ async def test_the_first_object_loses_nothing():
     p.push(first, at + 303_000_000, 3, 0, src='live', at=at)
     assert p.dropped == 0
     assert b''.join(d for _, d in p.queue) == first
+
+
+async def test_a_publisher_restart_after_a_join_starts_the_clock_over():
+    """The join's clock does not carry over to a stream started again: its
+    packets are on time at every buffer, as the first stream's were."""
+    p, base = TsPlayout(300), 10 ** 12
+    p.live_pcr = lambda: (0, base, _PID)
+
+    def feed(t0, n):
+        for k in range(n):
+            at = t0 + k * 10_000_000
+            p.push(_payload(k, [(_PID, k * 270_000)]), at, k // 100, k % 100,
+                   src='live', at=at)
+            p.pop(at)
+    feed(base, 300)
+    p.restart()
+    feed(base + 60 * 10 ** 9, 300)
+    s = p.summary()
+    assert {c['late'] for c in s['buffers'].values()} == {0}
+    assert s['playout']['late'] == 0 and p.dropped == 0
+    assert s['delay_ms']['p100'] < 1
