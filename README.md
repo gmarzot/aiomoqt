@@ -44,7 +44,7 @@ Report the installed stack:
 python -m aiomoqt.versions
 ```
 
-Probe a relay over raw QUIC (here the public [moqx](https://github.com/openmoq/moqx) relay):
+Probe a relay over raw QUIC:
 
 ```bash
 python -m aiomoqt.tools.relay_probe --url moqt://moqx-main.ci.openmoq.org:4433
@@ -393,7 +393,7 @@ python -m aiomoqt.tools.pub_bench moqt://relay.ex.com -s 4096 -P 4 -r 120 -t 60
 
 ## Interop
 
-Validated against live public relays — OpenMoQ [moqx](https://github.com/openmoq/moqx), Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
+Validated against live public relays — OpenMoQ moqx, Meta moxygen, Cloudflare moq-rs, Quicr libquicr, Meetecho imquic, OzU moqtail, Nokia — across draft-16/18 and both transports, using the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) cases plus a multi-subscriber pub-sub bench. The point-in-time matrix is in [PERFORMANCE.md](PERFORMANCE.md#interop-matrix-point-in-time); the relay catalog with per-endpoint notes is [`tests/relays.json`](tests/relays.json).
 
 ### Interop client
 
@@ -528,7 +528,7 @@ Fork, branch, and open a pull request. For major changes, open an issue first.
 - [MoQT Specification](https://moq-wg.github.io/moq-transport/draft-ietf-moq-transport.html)
 - [Media Over QUIC Working Group](https://datatracker.ietf.org/wg/moq/about/)
 - [MoQ Interop Runner](https://github.com/englishm/moq-interop-runner)
-- [OpenMOQ](https://openmoq.org/) — [github.com/openmoq](https://github.com/openmoq)
+- [OpenMOQ](https://openmoq.org/) — [github.com/openmoq](https://github.com/openmoq): the [moqx](https://github.com/openmoq/moqx) relay, and org mirrors of [aiomoqt](https://github.com/openmoq/aiomoqt) and [aiopquic](https://github.com/openmoq/aiopquic)
 - [`aiomoqt` GitHub Repository](https://github.com/gmarzot/aiomoqt)
 
 ---
