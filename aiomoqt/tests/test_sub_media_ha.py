@@ -29,7 +29,7 @@ from aiomoqt.track import PublishedTrack
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 from aiomoqt.tests.test_msfts import VIDEO_PID, gop_stream
-from aiomoqt.tests.test_pub_media_mtt import h264_aac  # noqa: F401
+from aiomoqt.tests.test_pub_media_mtt import _paced_fifo, h264_aac  # noqa: F401
 from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.types import SubscribeDoneCode
 
@@ -120,6 +120,7 @@ class _Publisher:
         self.tracks = None
         self.stacks = {}
         self.sessions = {}
+        self.pubs = {}
 
     async def connect(self, i):
         port = int(self.urls[i].rsplit(':', 1)[1].strip('/'))
@@ -150,6 +151,7 @@ class _Publisher:
             pub.add_track(t)
         await pub.start(announce_namespace=True, publish_track=False)
         self.stacks[i], self.sessions[i] = stack, session
+        self.pubs[i] = pub
 
     async def lost(self, i):
         session = self.sessions.pop(i)
@@ -160,6 +162,18 @@ class _Publisher:
     async def close(self):
         for i in list(self.stacks):
             await self.stacks.pop(i).aclose()
+
+    async def going_away(self):
+        """Refuse new subscriptions, end every one with PUBLISH_DONE
+        GOING_AWAY, then close."""
+        for pub in self.pubs.values():
+            for n in self.names:
+                pub.remove_track(n)
+        for t in self.tracks:
+            for sub in list(t._subs):
+                t._end_subscription(sub, SubscribeDoneCode.GOING_AWAY)
+        await asyncio.sleep(0.2)
+        await self.close()
 
 
 class _Relays:
@@ -321,6 +335,131 @@ async def test_relay_lost_restarted_and_rejoined(monkeypatch, capsys,
         assert ha['repair']['fetches'] >= 1, (ha, err)
     assert f"{mode}: {ha['switches']} switches" in err
     assert made[0].track.sliced == sliced
+    assert made[0].restarts == 0, err
+
+
+@requires_certs
+@pytest.mark.parametrize('mode, draft, use_quic, flags', [
+    (FAILOVER, 18, True, ['--repair', '500', '--deadline', '500',
+                          '--delivery-timeout', '500']),
+    (MERGE, 22, False, ['--repair', '500']),
+], ids=['failover-d18-quic', 'merge-d22-wt'])
+async def test_publisher_restarted_behind_two_relays(monkeypatch, capsys,
+                                                     tmp_path, mode, draft,
+                                                     use_quic, flags):
+    """The publisher, at group 100 and up, goes away (PUBLISH_DONE
+    GOING_AWAY, which the relays pass on) and a new one starts from group
+    0: sub_media re-dials, and the track goes on from the new run's first
+    object, in order, to its end."""
+    old = [(g + 100, o, n, p) for g, o, n, p in _objects(24)]
+    new = _objects(40)
+    ns = f'ha/restart/{mode}'
+    relays = _Relays(tmp_path, draft)
+    made = []
+
+    class Feeds(MsftsFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MsftsFeeds', Feeds)
+    frames = []
+    on_frame = sub_media._TsLane.on_frame
+
+    def seen(self, name, frame, group_id, object_id):
+        frames.append((group_id, object_id))
+        return on_frame(self, name, frame, group_id, object_id)
+    monkeypatch.setattr(sub_media._TsLane, 'on_frame', seen)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub = _Publisher(ns, ['feed'], urls, draft, use_quic, old)
+        await pub.connect(0)
+        await pub.connect(1)
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+            '--ha', mode, '--ts-out', str(tmp_path / 'out.ts'), *flags])
+        sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
+        await _until(lambda: len(frames) > 40, 10, "objects flowing")
+        await pub.going_away()
+        await asyncio.sleep(0.5)
+        pub = _Publisher(ns, ['feed'], urls, draft, use_quic, new)
+        await pub.connect(0)
+        await pub.connect(1)
+        rc = await asyncio.wait_for(sub, 40)
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert made[0].restarts == 1, err
+    k = next(i for i, (g, _o) in enumerate(frames) if g < 100)
+    before, after = frames[:k], frames[k:]
+    assert before and all(g >= 100 for g, _o in before)
+    assert after == sorted(set(after)) and after[-1][0] == 39, after
+    assert len(after) > len(frames) // 3, (len(before), len(after))
+
+
+@requires_certs
+async def test_monitor_lane_options_fail_over_without_a_restart(
+        monkeypatch, capsys, tmp_path):
+    """pub_media --msfts --msfts-subgroup-ms 100 --fetch-history on two
+    relays, sub_media --ha failover --repair 500 --deadline 500
+    --delivery-timeout 500: the active relay is killed and the standby
+    takes over, with no publisher restart taken, and the run ends with
+    the publisher's."""
+    data, _ = gop_stream(20, frames=10, lead=False)
+    # A 2 s idle timeout lets both ends see a killed relay soon.
+    relays = _Relays(tmp_path, 18, idle_timeout=2)
+    made = []
+
+    class Feeds(MsftsFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MsftsFeeds', Feeds)
+    ns = 'ha/lane'
+    out = tmp_path / 'out.ts'
+    pub = sub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, True) for p in relays.ports]
+        monkeypatch.setattr(sys, 'argv', [
+            'pub_media', *urls, '-k', '--draft', '18', '-N', ns, '--ts',
+            _paced_fifo(tmp_path, data, 8.0), '--msfts',
+            '--msfts-subgroup-ms', '100', '--fetch-history', str(8 << 20),
+            '--reconnect', '--stats', '0'])
+        pub = asyncio.ensure_future(pub_media.run(pub_media.parse_args()))
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', *urls, '-k', '--draft', '18', '-N', ns, '--ha',
+            FAILOVER, '--repair', '500', '--deadline', '500',
+            '--delivery-timeout', '500', '--ts-out', str(out)])
+        sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
+        await _until(lambda: made and made[0].track is not None
+                     and made[0].active is not None
+                     and made[0].stats(made[0].active)['objects'] > 60,
+                     15, "objects flowing")
+        feeds = made[0]
+        a = urls.index(feeds.active)
+        relays.kill(a)
+        await _until(lambda: feeds.active == urls[1 - a], 5, "failover")
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        for task in (sub, pub):
+            if task is not None and not task.done():
+                task.cancel()
+        if pub is not None:
+            await asyncio.gather(pub, return_exceptions=True)
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert feeds.restarts == 0 and feeds.switches >= 1, err
+    assert feeds.track.sliced, err
+    got = out.read_bytes()
+    assert got and len(got) > len(data) // 3, (len(got), len(data))
 
 
 @requires_certs
@@ -400,6 +539,7 @@ async def test_three_relays_two_lost_in_turn(monkeypatch, capsys, tmp_path,
                                               for j in range(3)], ha
     assert ha['relays'][last]['objects'] > 0, ha
     assert ha['switches'] == (2 if mode == FAILOVER else 0), (ha, err)
+    assert made[0].restarts == 0, err
 
 
 # -- MsftsFeeds through two relays, two tracks on each session ---------------
@@ -750,6 +890,7 @@ async def test_loc_tracks_through_relays_lost_in_turn(
         assert feeds.switches == 2, err
         assert feeds.repairs()['fetches'] >= 1, err
     assert feeds.rejoins >= 1, err
+    assert all(tf.restarts == 0 for tf in feeds.tracks.values()), err
     assert f"{mode}: {feeds.switches} switches" in err, err
     for u in urls:
         assert f"relay {u}: " in err, err
@@ -888,6 +1029,20 @@ class _FakeSession:
 
     def unregister_stream_end_handler(self, alias):
         pass
+
+
+class _Session(_FakeSession):
+    """A session MsftsFeeds subscribes through, with _no_io()."""
+
+    def register_stream_end_handler(self, alias, handler):
+        pass
+
+
+def _no_io(monkeypatch):
+    """MsftsFeeds' subscriptions are made at once, with no I/O."""
+    async def subscribe(self, *a, **kw):
+        self.track_alias = 1
+    monkeypatch.setattr(broadcast._FeedTrack, 'subscribe', subscribe)
 
 
 class _Obj:
@@ -1204,6 +1359,165 @@ async def test_repair_falls_back_to_a_relay_that_has_the_range():
     assert got[:5] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
     for t in asyncio.all_tasks() - {asyncio.current_task()}:
         t.cancel()
+
+
+# -- a publisher restarted behind the relays, no I/O ------------------------
+
+async def _behind(monkeypatch, mode, restarts=True):
+    """MsftsFeeds over relays a and b, as sub_media --ha makes it, both
+    up (both carrying in MERGE, a in FAILOVER); the frames out and the
+    clock it reads."""
+    clock = [1000.0]
+    monkeypatch.setattr(broadcast, '_now', lambda: clock[0])
+    _no_io(monkeypatch)
+    feeds = MsftsFeeds(mode, ['a', 'b'], publisher_restarts=restarts)
+    feeds._first.set_result(None)
+    got = []
+    feeds.track = MsftsTrackSubscriber(
+        _Session(), 'ns', 't', on_frame=lambda f, g, o: got.append((g, o)))
+    feeds.up('a', _Session())
+    feeds.up('b', _Session())
+    await asyncio.sleep(0)
+    return feeds, got, clock
+
+
+def _send(feeds, clock, keys, groups, n=4):
+    """Objects 0 to n - 1 of each of `groups`, GROUP_S apart, each from
+    every relay of `keys` in turn; their streams end after them."""
+    for g in groups:
+        for o in range(n):
+            clock[0] += GROUP_S / n
+            for k in keys:
+                _rx(feeds, k, g, o)
+        for k in keys:
+            f = feeds.feeds[k]
+            feeds._stream_ended(f, f.sub, g, 0, True, 0)
+
+
+def _locs(groups, n=4):
+    return [(g, o) for g in groups for o in range(n)]
+
+
+@pytest.mark.parametrize('mode', [MERGE, FAILOVER])
+async def test_relays_forwarding_a_restart_start_the_track_over(
+        monkeypatch, mode):
+    """The relays keep their subscriptions and forward the restarted
+    publisher's groups from 0: dropped below the floor until an Object 0
+    comes a group's time (at least MIN_LOSS_SPAN_S) after the first, with
+    nothing else from any relay; the track starts over there."""
+    feeds, got, clock = await _behind(monkeypatch, mode)
+    keys = ['a', 'b'] if mode == MERGE else ['a']
+    try:
+        _send(feeds, clock, keys, range(100, 120))
+        _send(feeds, clock, keys, range(8))
+        assert feeds.restarts == 1
+        first = int(MIN_LOSS_SPAN_S / GROUP_S)
+        assert got == _locs(range(100, 120)) + _locs(range(first, 8))
+        if mode == MERGE:
+            st = feeds.stats('b')
+            assert st['copies'] >= len(_locs(range(first, 8)))
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
+
+
+@pytest.mark.parametrize('mode', [MERGE, FAILOVER])
+async def test_stray_old_objects_start_nothing(monkeypatch, mode):
+    """An old Object 0 now and then among live objects, or a run of old
+    objects shorter than a group's time: no restart."""
+    feeds, got, clock = await _behind(monkeypatch, mode)
+    keys = ['a', 'b'] if mode == MERGE else ['a']
+    try:
+        _send(feeds, clock, keys, range(100, 120))
+        for g in range(120, 130):
+            _send(feeds, clock, keys, [g])
+            _rx(feeds, 'a', 105, 0)
+        _send(feeds, clock, ['a'], [3])
+        _send(feeds, clock, keys, range(130, 132))
+        assert feeds.restarts == 0
+        assert got == _locs(range(100, 132))
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
+
+
+async def test_one_relay_below_while_the_other_delivers_starts_nothing(
+        monkeypatch):
+    """MERGE: relay a sends only old groups while relay b goes on."""
+    feeds, got, clock = await _behind(monkeypatch, MERGE)
+    try:
+        _send(feeds, clock, ['a', 'b'], range(100, 120))
+        for g in range(8):
+            _send(feeds, clock, ['a'], [g])
+            _send(feeds, clock, ['b'], [120 + g])
+        assert feeds.restarts == 0
+        assert got == _locs(range(100, 128))
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
+
+
+async def test_without_the_option_relays_forwarding_a_restart_stall(
+        monkeypatch):
+    feeds, got, clock = await _behind(monkeypatch, MERGE, restarts=False)
+    try:
+        _send(feeds, clock, ['a', 'b'], range(100, 120))
+        _send(feeds, clock, ['a', 'b'], range(8))
+        assert feeds.restarts == 0
+        assert got == _locs(range(100, 120))
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
+
+
+@pytest.mark.parametrize('mode', [MERGE, FAILOVER])
+async def test_a_new_subscription_below_the_floor_alone_restarts(
+        monkeypatch, mode):
+    """The relays end their subscriptions; the first relay to subscribe
+    again, alone, brings the new run below the floor: the track starts
+    over at its first object. Below the newest group but not the floor,
+    it does not."""
+    for start, want in ((3, 1), (115, 0)):
+        feeds, got, clock = await _behind(monkeypatch, mode)
+        keys = ['a', 'b'] if mode == MERGE else ['a']
+        try:
+            _send(feeds, clock, keys, range(100, 120))
+            for k in keys:
+                feeds._lost(feeds.feeds[k], 'PUBLISH_DONE')
+            await asyncio.sleep(0)
+            f = feeds.feeds['b']
+            if mode == MERGE:
+                feeds.down('b')
+                feeds.up('b', _Session())
+                await asyncio.sleep(0)
+            assert f.sub is not None and feeds.feeds['a'].sub is None
+            _send(feeds, clock, ['b'], range(start, start + 3))
+            assert feeds.restarts == want, start
+            if want:
+                assert got == _locs(range(100, 120)) + _locs(range(3, 6))
+        finally:
+            for t in asyncio.all_tasks() - {asyncio.current_task()}:
+                t.cancel()
+
+
+async def test_a_new_subscription_below_the_floor_waits_for_a_carrier(
+        monkeypatch):
+    """MERGE: relay a subscribes again below the floor while relay b
+    carries live objects: no restart, a's objects are dropped."""
+    feeds, got, clock = await _behind(monkeypatch, MERGE)
+    try:
+        _send(feeds, clock, ['a', 'b'], range(100, 120))
+        feeds.down('a')
+        feeds.up('a', _Session())
+        await asyncio.sleep(0)
+        for g in range(4):
+            _send(feeds, clock, ['a'], [g])
+            _send(feeds, clock, ['b'], [120 + g])
+        assert feeds.restarts == 0
+        assert got == _locs(range(100, 124))
+    finally:
+        for t in asyncio.all_tasks() - {asyncio.current_task()}:
+            t.cancel()
 
 
 def test_ha_defaults(monkeypatch):

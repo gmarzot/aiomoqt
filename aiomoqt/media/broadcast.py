@@ -1154,8 +1154,11 @@ class _Feed(ArrivalClock):
         # Counts from the merge entries it has left.
         self.won = 0
         self.copies = 0
-        # Back after a loss: its first object may show a restart.
+        # Subscribed again: its first object may show a restart.
         self.back = False
+        # Its run of objects below the floor: [the first one's arrival,
+        # its object count at the last].
+        self.below: Optional[list] = None
         # retry_refused: the last wait before subscribing again, or 0.
         self.retry_s = 0.0
 
@@ -1544,14 +1547,18 @@ class MsftsFeeds:
     `delivery_timeout`) is the budget of a LOC, CMAF or LOCMAF track's
     repair hold (_LocRepair).
 
-    With `publisher_restarts`, a feed that comes back while no other
-    carries the track, and whose first object is in a group below the
-    newest taken, carries a publisher that started the track again: the
-    track starts over from that object (`restarts`). With
-    `retry_refused`, a subscription refused through a session that stays
-    up is asked again through it RETRY_FIRST_S later, then twice as long
-    each time up to RETRY_MAX_S, until it is made or the session closes,
-    instead of on_lost(key)."""
+    With `publisher_restarts`, a publisher that started the track again
+    is taken from there (`restarts`): the track starts over at a
+    subscription's first object while no other feed carries it, when
+    that object is in a group below the newest taken (one feed) or below
+    ObjectMerge.floor (several); else at an Object 0 below the floor
+    once its feed has sent only objects below the floor for a group's
+    time, and every other feed carrying only such objects, or nothing.
+
+    With `retry_refused`, a subscription refused through a session that
+    stays up is asked again through it RETRY_FIRST_S later, then twice
+    as long each time up to RETRY_MAX_S, until it is made or the session
+    closes, instead of on_lost(key)."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -1615,7 +1622,6 @@ class MsftsFeeds:
         f.ups += 1
         if f.ups > 1:
             self.rejoins += 1
-            f.back = self.publisher_restarts
         self._upped.set()
         if self.track is None or self._closing:
             return
@@ -1750,6 +1756,8 @@ class MsftsFeeds:
         if not self._carried():
             self._gap = self._top >= 0
         self.merge.add(f.key)
+        f.back = self.publisher_restarts and self._top >= 0
+        f.below = None
         f.sub = sub
         try:
             await sub.subscribe(parameters=delivery_timeout_params(
@@ -1922,8 +1930,9 @@ class MsftsFeeds:
         oid = msg.object_id
         if f.back:
             f.back = False
-            if gid < self._top and all(g is f or g.sub is None
-                                       for g in self.feeds.values()):
+            low = self._top if len(self.feeds) == 1 else self.merge.floor
+            if gid < low and all(g is f or g.sub is None
+                                 for g in self.feeds.values()):
                 self._restart(f, gid, oid)
         merge = self.merge
         head = oid == 0 and getattr(msg, 'status', None) in (None, 0)
@@ -1945,6 +1954,13 @@ class MsftsFeeds:
                 f.copies += 1
         else:
             taken = merge.take(f.key, gid, subgroup_id, oid)
+        if (not taken and self.publisher_restarts and gid < merge.floor
+                and self._started_over(f, head, now)):
+            self._restart(f, gid, oid)
+            merge = self.merge
+            taken = (merge.take_datagram(f.key, gid, oid)
+                     if subgroup_id is None
+                     else merge.take(f.key, gid, subgroup_id, oid))
         if head:
             merge.head(f.key, gid, len(msg.payload or b''), now, taken)
         if not taken:
@@ -1965,18 +1981,56 @@ class MsftsFeeds:
             self._taken[k] = oid
         out._on_object(msg, size, recv_us, gid, subgroup_id)
 
+    def _started_over(self, f: _Feed, head: bool, now: float) -> bool:
+        """`f` sent an object below the floor: True when it is an Object
+        0 (`head`), `f` has sent only such objects for a group's time,
+        and every other feed carrying sent only such objects or nothing
+        in that time."""
+        n = self._count(f)
+        w = f.below
+        if w is None or n != w[1] + 1:
+            w = f.below = [now, n]
+        else:
+            w[1] = n
+        if not head:
+            return False
+        span = max(f.group_s or 0.0, MIN_LOSS_SPAN_S)
+        if now - w[0] < span:
+            return False
+        for g in self.feeds.values():
+            if g is f or g.sub is None:
+                continue
+            if g.below is not None and g.below[1] == self._count(g):
+                continue
+            if g.last_rx is not None and now - g.last_rx < span:
+                return False
+        return True
+
+    def _count(self, f: _Feed) -> int:
+        """Objects from `f`, taken or not."""
+        s = self.merge.feeds.get(f.key)
+        return f.won + f.copies + (0 if s is None else s.won + s.copies)
+
     def _restart(self, f: _Feed, gid: int, oid: int) -> None:
         """`f`'s publisher started the track again at {gid, oid}: the
-        merge, the holes and the track start over."""
+        merge, with every feed carrying, the holes and the track start
+        over."""
         out = self.track
         assert out is not None
+        via = f" through {f.key}" if len(self.feeds) > 1 else ""
         logger.info(f"MsftsFeeds: {out.trackname}: publisher restarted at "
-                    f"group {gid} below group {self._top}")
+                    f"group {gid} below group {self._top}{via}")
         self.restarts += 1
-        self._fold(f)
+        for g in self.feeds.values():
+            self._fold(g)
+            g.below = None
         self._ended.clear()
         self.merge = ObjectMerge(self._ended)
-        self.merge.add(f.key)
+        # Earlier groups of the new run still on their way are copies.
+        self.merge.floor = gid
+        for g in self.feeds.values():
+            if g.sub is not None:
+                self.merge.add(g.key)
         self._taken.clear()
         self._holes.clear()
         self._adopted.clear()

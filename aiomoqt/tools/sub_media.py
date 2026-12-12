@@ -67,8 +67,12 @@ keeps the rest as standbys in the order given, switching to the first
 live one when the active one is lost (its session closes, a GOAWAY, or
 no Object for a group's time) and FETCHing the Objects missed. A lost
 relay is re-dialed and rejoins; media tracks take the catalog through
-every relay up. mpeg2ts --analyze rows gain an "ha" block, one entry
-per relay; the exit lines give the same per relay.
+every relay up. A publisher that restarts and numbers its groups from 0
+again is taken from its new groups, once they are plainly its: a
+relay's new subscription starting below the groups kept while no other
+carries the track, or a group's time of nothing else from the relays.
+mpeg2ts --analyze rows gain an "ha" block, one entry per relay; the exit
+lines give the same per relay.
 
   %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha merge \
       -N contrib/feed --ts-out udp://127.0.0.1:6000 --repair 500
@@ -1668,14 +1672,16 @@ async def run(args):
                                setup_timeout=_cli.setup_timeout(args),
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline)
+                               deadline_ms=deadline,
+                               publisher_restarts=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                repair_s=args.repair / 1000,
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline)
+                               deadline_ms=deadline,
+                               publisher_restarts=True)
         lane.feeds = feeds
 
     # --ha on media tracks: the catalog through every relay up.
