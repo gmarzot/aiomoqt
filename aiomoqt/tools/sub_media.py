@@ -1673,7 +1673,7 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
@@ -1681,7 +1681,7 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
     # --ha on media tracks: the catalog through every relay up.

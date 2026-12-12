@@ -1159,8 +1159,10 @@ class _Feed(ArrivalClock):
         # Its run of objects below the floor: [the first one's arrival,
         # its object count at the last].
         self.below: Optional[list] = None
-        # retry_refused: the last wait before subscribing again, or 0.
+        # retry_refused: the last wait before subscribing again, or 0,
+        # and the timer of the next ask while it is pending.
         self.retry_s = 0.0
+        self.retry: Optional[asyncio.TimerHandle] = None
 
 
 class _FeedTrack(SubscribedTrack):
@@ -1558,7 +1560,8 @@ class MsftsFeeds:
     With `retry_refused`, a subscription refused through a session that
     stays up is asked again through it RETRY_FIRST_S later, then twice
     as long each time up to RETRY_MAX_S, until it is made or the session
-    closes, instead of on_lost(key)."""
+    closes, instead of on_lost(key). FAILOVER passes over a relay
+    waiting to ask again."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -1600,6 +1603,8 @@ class MsftsFeeds:
         loop = asyncio.get_running_loop()
         self.closed = loop.create_future()
         self._first = loop.create_future()
+        # Relays that refused before the first subscription.
+        self._refusers: set = set()
         self._top = -1
         # Set while no feed carries the track: the next to deliver may
         # join a group partway.
@@ -1619,6 +1624,9 @@ class MsftsFeeds:
             self.down(key)
         f.session = session
         f.retry_s = 0.0
+        if f.retry is not None:
+            f.retry.cancel()
+            f.retry = None
         f.ups += 1
         if f.ups > 1:
             self.rejoins += 1
@@ -1670,7 +1678,8 @@ class MsftsFeeds:
 
     async def attach(self, track: LocTrackSubscriber) -> None:
         """Carry `track`'s objects. Returns once a relay subscribes;
-        raises the refusal when none can."""
+        raises the refusal when none can (FAILOVER with several relays:
+        once every relay has refused)."""
         if self.track is not None:
             raise RuntimeError("MsftsFeeds carries one track")
         if self.mode == FAILOVER:
@@ -1798,16 +1807,19 @@ class MsftsFeeds:
             return
         if self.mode == FAILOVER and self.active == f.key:
             self._failover(f)
-        if not self._first.done() and not any(
-                g.sub is not None or g.subscribing
-                for g in self.feeds.values()):
-            self._first.set_exception(err)
+        if not self._first.done():
+            self._refusers.add(f.key)
+            if (not any(g.sub is not None or g.subscribing
+                        for g in self.feeds.values())
+                    and (self.mode == MERGE
+                         or len(self._refusers) == len(self.feeds))):
+                self._first.set_exception(err)
         if f.session is not session:
             return
         if self.retry_refused:
             f.retry_s = (min(f.retry_s * 2, RETRY_MAX_S) if f.retry_s
                          else RETRY_FIRST_S)
-            asyncio.get_running_loop().call_later(
+            f.retry = asyncio.get_running_loop().call_later(
                 f.retry_s, self._resubscribe, f, session)
         elif self.on_lost is not None:
             self.on_lost(f.key)
@@ -1815,6 +1827,7 @@ class MsftsFeeds:
     def _resubscribe(self, f: _Feed, session) -> None:
         """retry_refused: subscribe through `f` again while `session` is
         still its session."""
+        f.retry = None
         if (self._closing or f.session is not session or f.sub is not None
                 or f.subscribing):
             return
@@ -1852,12 +1865,14 @@ class MsftsFeeds:
 
     def _failover(self, lost: _Feed) -> None:
         """FAILOVER: the active relay `lost` is gone; the first standby
-        up takes over, or the next relay to come up."""
+        up and not waiting to ask again takes over, else the next relay
+        to come up or ask again."""
         self.active = None
         if self._closing:
             return
         nxt = next((g for g in self.feeds.values()
-                    if g is not lost and g.session is not None), None)
+                    if g is not lost and g.session is not None
+                    and g.retry is None), None)
         if nxt is not None:
             self._activate(nxt)
 

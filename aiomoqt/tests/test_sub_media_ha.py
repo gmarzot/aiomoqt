@@ -14,13 +14,15 @@ import jsonschema
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.media import Catalog
+from aiomoqt.media import Catalog, CatalogTrack
 from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
     FAILOVER, FIRST_OBJECT_SPAN_S, LEAD_WAIT_S, MERGE, MIN_LOSS_SPAN_S,
     MediaFeeds, MediaPublisher, MsftsFeeds, _LocRepair,
 )
-from aiomoqt.media.loc import LocTrackPublisher, LocTrackSubscriber
+from aiomoqt.media.loc import (
+    LOC_PROP_TIMESTAMP, LocTrackPublisher, LocTrackSubscriber,
+)
 from aiomoqt.media.msfts import (
     MODE_UNMODIFIED_PROGRAM, MsftsTrackSubscriber, TS_PACKET, TsPackager,
     catalog_track,
@@ -1013,6 +1015,257 @@ async def test_loc_failover_mid_group_repairs_skipped_groups(
             assert got[n] == every[first:], n
 
 
+# -- sub_media --ha failover with a relay refusing the tracks -----------------
+
+class _LocSource(_TsSource):
+    """_TsSource's objects and pacing, as LOC objects with a capture
+    timestamp."""
+
+    async def produce(self, out):
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        for g, o, n, payload in self.objects:
+            delay = t0 + (g + o / n) * GROUP_S - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await out.write(g, o, payload, group_start=o == 0,
+                            extensions={LOC_PROP_TIMESTAMP:
+                                        int(time.time() * 1e6)})
+
+
+def _loc_objects(groups, per=8):
+    return [(g, o, per, bytes([g, o]) * 50)
+            for g in range(groups) for o in range(per)]
+
+
+class _LocPublisher(_Publisher):
+    """_Publisher of LOC tracks; its sessions to the relays in `refusing`
+    refuse every SUBSCRIBE for them."""
+
+    source = _LocSource
+
+    def __init__(self, *a, refusing=(), **kw):
+        super().__init__(*a, **kw)
+        self.catalog = Catalog(tracks=[
+            CatalogTrack(name=n, packaging='loc', isLive=True)
+            for n in self.names])
+        self.refusing = set(refusing)
+
+    async def connect(self, i):
+        await super().connect(i)
+        if i in self.refusing:
+            for n in self.names:
+                self.pubs[i].remove_track(n)
+
+
+def _refusals(monkeypatch):
+    """(track, relay) of each refused subscription."""
+    seen = []
+    refused = MsftsFeeds._refused
+
+    def spy(self, f, session, err):
+        seen.append((self.track.trackname, f.key))
+        return refused(self, f, session, err)
+    monkeypatch.setattr(MsftsFeeds, '_refused', spy)
+    return seen
+
+
+def _media_feeds(monkeypatch):
+    made = []
+
+    class Feeds(MediaFeeds):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, 'MediaFeeds', Feeds)
+    return made
+
+
+def _dial_late(monkeypatch, url, delay):
+    """sub_media dials `url` `delay` s after the other relays."""
+    keep = sub_media._keep_relay
+
+    async def late(args, rel, *a, **kw):
+        if rel.url == url:
+            await asyncio.sleep(delay)
+        return await keep(args, rel, *a, **kw)
+    monkeypatch.setattr(sub_media, '_keep_relay', late)
+
+
+def _failover_argv(monkeypatch, tmp_path, urls, draft, ns):
+    monkeypatch.setattr(sys, 'argv', [
+        'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
+        '--ha', FAILOVER, '--repair', '1500', '--out', str(tmp_path),
+        '--frame-log', str(tmp_path / 'frames.jsonl')])
+    return sub_media.parse_args()
+
+
+def _each_once_to_the_end(frames, names, objects):
+    """Each track's objects from its first one received to the source's
+    last, each once."""
+    every = [(g, o) for g, o, _, _ in objects]
+    for n in names:
+        got = [(f['group'], f['object']) for f in frames if f['track'] == n]
+        assert got, n
+        first = every.index(min(got))
+        assert sorted(got) == every[first:], (n, len(got), len(every) - first)
+        assert len(every) - first > len(every) // 3, (n, first)
+
+
+@requires_certs
+@pytest.mark.parametrize('late, draft, use_quic', [
+    (False, 18, True), (False, 22, False), (True, 22, True), (True, 18, False),
+], ids=['standby-up-d18-quic', 'standby-up-d22-wt', 'standby-late-d22-quic',
+        'standby-late-d18-wt'])
+async def test_active_relay_refusing_at_start_leaves_the_tracks_to_the_standby(
+        monkeypatch, capsys, tmp_path, late, draft, use_quic):
+    """The first relay listed refuses both tracks: the standby, up with
+    it or after its first refusal, carries them to the end. The refusing
+    relay is asked again on its session while no relay carries a track,
+    never re-dialed, and stands by."""
+    objects = _loc_objects(20)
+    names = ['v', 'a']
+    ns = 'ha-refused/start'
+    relays = _Relays(tmp_path, draft)
+    made = _media_feeds(monkeypatch)
+    refused = _refusals(monkeypatch)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        if late:
+            _dial_late(monkeypatch, urls[1], 1.5)
+        pub = _LocPublisher(ns, names, urls, draft, use_quic, objects,
+                            refusing={0})
+        await pub.connect(0)
+        await pub.connect(1)
+        sub = asyncio.ensure_future(sub_media.run(
+            _failover_argv(monkeypatch, tmp_path, urls, draft, ns)))
+        await _until(lambda: made and len(made[0].tracks) == 2
+                     and all(_carrying(tf, urls[1])
+                             for tf in made[0].tracks.values()), 15,
+                     "both tracks through the standby")
+        feeds = made[0]
+        for tf in feeds.tracks.values():
+            assert tf.active == urls[1] and tf.role(urls[0]) == 'standby'
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    _each_once_to_the_end(_frames(tmp_path / 'frames.jsonl'), names, objects)
+    for n in names:
+        mine = [k for t, k in refused if t == n]
+        assert mine and set(mine) == {urls[0]}, (n, refused)
+        tf = feeds.tracks[n]
+        assert tf.stats(urls[0])['objects'] == 0, n
+        assert tf.stats(urls[1])['objects'] > 0, n
+        assert tf.switches == 0, n
+    if late:
+        assert [k for t, k in refused if t == names[0]].count(urls[0]) >= 2, \
+            refused
+    assert feeds.rejoins == 0, err
+    assert f"relay lost: {urls[0]}" not in err, err
+
+
+@requires_certs
+@pytest.mark.parametrize('draft, use_quic', [(18, True), (22, False)],
+                         ids=['d18-quic', 'd22-wt'])
+async def test_relay_refusing_mid_run_is_asked_again_and_stands_by(
+        monkeypatch, capsys, tmp_path, draft, use_quic):
+    """Both tracks through relay A; relay B refuses them. A's session
+    closes: B, made active, refuses, and is asked again on its session,
+    never re-dialed; A, re-dialed, carries both tracks on, the gap
+    repaired, to the end, and B stands by."""
+    objects = _loc_objects(28)
+    names = ['v', 'a']
+    ns = 'ha-refused/mid-run'
+    relays = _Relays(tmp_path, draft)
+    made = _media_feeds(monkeypatch)
+    refused = _refusals(monkeypatch)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub = _LocPublisher(ns, names, urls, draft, use_quic, objects,
+                            refusing={1})
+        await pub.connect(0)
+        await pub.connect(1)
+        sub = asyncio.ensure_future(sub_media.run(
+            _failover_argv(monkeypatch, tmp_path, urls, draft, ns)))
+        await _until(lambda: made and len(made[0].tracks) == 2
+                     and all(tf.stats(urls[0])['objects'] > 8
+                             for tf in made[0].tracks.values()), 15,
+                     "both tracks through relay A")
+        feeds = made[0]
+        start = len(refused)
+        feeds.feeds[urls[0]].session.close()
+        await _until(lambda: feeds.rejoins == 1
+                     and all(_carrying(tf, urls[0])
+                             for tf in feeds.tracks.values()), 10,
+                     "relay A back, carrying both tracks")
+        for tf in feeds.tracks.values():
+            assert tf.active == urls[0] and tf.role(urls[1]) == 'standby'
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    _each_once_to_the_end(_frames(tmp_path / 'frames.jsonl'), names, objects)
+    assert refused[:start] == [], refused
+    for n in names:
+        mine = [k for t, k in refused[start:] if t == n]
+        assert len(mine) >= 2 and set(mine) == {urls[1]}, (n, refused)
+        assert feeds.tracks[n].stats(urls[1])['objects'] == 0, n
+    assert feeds.feeds[urls[1]].ups == 1, err
+    assert f"relay lost: {urls[1]}" not in err, err
+
+
+@requires_certs
+@pytest.mark.parametrize('draft, use_quic', [(18, True), (22, False)],
+                         ids=['d18-quic', 'd22-wt'])
+async def test_every_relay_refusing_at_start_exits_2(monkeypatch, capsys,
+                                                     tmp_path, draft,
+                                                     use_quic):
+    """Both relays refuse the tracks: sub_media --ha failover exits 2 once
+    both have, well inside the setup timeout."""
+    objects = _loc_objects(8)
+    names = ['v', 'a']
+    ns = 'ha-refused/all'
+    relays = _Relays(tmp_path, draft)
+    refused = _refusals(monkeypatch)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub = _LocPublisher(ns, names, urls, draft, use_quic, objects,
+                            refusing={0, 1})
+        await pub.connect(0)
+        await pub.connect(1)
+        args = _failover_argv(monkeypatch, tmp_path, urls, draft, ns)
+        t0 = time.monotonic()
+        with pytest.raises(SystemExit) as ex:
+            async with asyncio.timeout(20):
+                await sub_media.run(args)
+        took = time.monotonic() - t0
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert ex.value.code == 2, err
+    assert 'error: request error' in err, err
+    assert {k for _t, k in refused} == set(urls), refused
+    assert took < 10, (took, err)
+
+
 # -- hole filling, no I/O ------------------------------------------------------
 
 class _FakeSession:
@@ -1285,6 +1538,35 @@ async def test_one_wait_for_the_first_relay_across_tracks(monkeypatch):
             assert 0.25 <= took < 0.45, took
         else:
             assert took < 0.25, took
+
+
+async def test_relays_refusing_in_turn_are_asked_at_the_retry_pace(
+        monkeypatch):
+    """FAILOVER with retry_refused, both relays refusing: a refusal fails
+    over to a relay not waiting to ask again, so each is asked again no
+    sooner than RETRY_FIRST_S after its last ask."""
+    monkeypatch.setattr(broadcast, 'RETRY_FIRST_S', 0.05)
+    monkeypatch.setattr(broadcast, 'RETRY_MAX_S', 0.1)
+    loop = asyncio.get_running_loop()
+    asked = []
+
+    def subscribe(self, f):
+        asked.append((f.key, loop.time()))
+        loop.call_soon(self._refused, f, f.session, RuntimeError('refused'))
+    monkeypatch.setattr(MsftsFeeds, '_subscribe', subscribe)
+    feeds = MsftsFeeds(FAILOVER, ['a', 'b'], retry_refused=True)
+    feeds._first.set_result(None)
+    feeds.track = MsftsTrackSubscriber(_FakeSession(), 'ns', 't')
+    feeds.up('a', _FakeSession())
+    feeds.up('b', _FakeSession())
+    await asyncio.sleep(0.5)
+    feeds.close()
+    for k in ('a', 'b'):
+        t = [at for key, at in asked if key == k]
+        assert len(t) >= 3, asked
+        gaps = [y - x for x, y in zip(t, t[1:])]
+        assert min(gaps) >= 0.045, (k, gaps)
+    assert len(asked) < 30, len(asked)
 
 
 async def test_failover_into_a_later_group_fetches_tail_and_head():
