@@ -44,6 +44,8 @@ RESYNC_MS = 10_000
 JOIN_MS = 2_000
 _NULL_PID = 0x1FFF
 _WRAP = (1 << 33) * 300
+# The first live PCR (27 MHz), its arrival and its PID.
+_LivePcr = Callable[[], Optional[Tuple[int, int, int]]]
 # A PCR that goes back, or ahead by this much more than the time since
 # the last one arrived, is a discontinuity; a jump the arrival time
 # explains is lost media. Over objects known missing, a jump that keeps
@@ -372,16 +374,14 @@ class TsPlayout:
         self._off = wall_offset_ns
         self._rx_ns: Optional[int] = None
         self._src: Optional[str] = None
-        # The first live PCR (27 MHz), its arrival, as `avail`, and PID, or
-        # None: the clock while a join's fetched objects come first.
-        self.live_pcr: Optional[
-            Callable[[], Optional[Tuple[int, int, int]]]] = None
+        self._live_pcr: Optional[_LivePcr] = None
         # The object's arrival, as `avail`; a live PCR has set the clock;
         # the join, until its clock is settled; the arrival log's lines
         # that it may still move.
         self._at = 0
         self._live_clock = False
         self._join: Optional[_Join] = None
+        self._joining = False
         # `_anchor` for the models of BUFFERS_MS and the delay: a join does
         # not move it once live has set it.
         self._fixed: Optional[int] = None
@@ -484,6 +484,7 @@ class TsPlayout:
                 m.late_since = None
         # A join's clock does not carry over.
         self._join = self._fixed = None
+        self._set_joining()
         self.flush_log()
         self._win.discontinuities += 1
 
@@ -631,14 +632,15 @@ class TsPlayout:
             self._offset = -raw
             self._last = (0, idx, avail)
             self._anchor = avail
-            live = self.live_pcr() if self._catch_up and self.live_pcr else None
+            live = self._live_pcr() if self._catch_up and self._live_pcr else None
             if live is not None:
                 # Another PID's only if it can be of the same timebase.
                 ahead = _ns((live[0] - raw) % _WRAP)
                 if ahead < (_ns(_WRAP // 2) if live[2] == self.pcr_pid
                             else RESYNC_MS * 1_000_000):
                     self._anchor = live[1] - ahead
-            self._follow(avail, 0)
+            if self._joining:
+                self._follow(avail, 0)
             self._log(raw, avail, 0)
             return 0
         prev, at, prev_avail = last
@@ -666,20 +668,32 @@ class TsPlayout:
             self._jitter += (abs(d) - self._jitter) / 16
         self._last = (adj, idx, avail)
         tau = _ns(adj)
-        self._follow(avail, tau)
+        if self._joining:
+            self._follow(avail, tau)
         self._log(raw, avail, tau)
         return tau
 
     @property
-    def _joining(self) -> bool:
-        """The clock may still move: no live PCR has set it, or _Join."""
-        return self._join is not None or (
-            self.live_pcr is not None and not self._live_clock)
+    def live_pcr(self) -> Optional[_LivePcr]:
+        """The first live PCR (27 MHz), its arrival, as `avail`, and PID,
+        or None: the clock while a join's fetched objects come first."""
+        return self._live_pcr
+
+    @live_pcr.setter
+    def live_pcr(self, fn: Optional[_LivePcr]) -> None:
+        self._live_pcr = fn
+        self._set_joining()
+
+    def _set_joining(self) -> None:
+        """Set `_joining`: the clock may still move, as no live PCR has set
+        it yet, or _Join runs."""
+        self._joining = self._join is not None or (
+            self._live_pcr is not None and not self._live_clock)
 
     def _follow(self, avail: int, tau: int) -> None:
         """In a join, set the clock by the first live PCR, then have the
         playout's follow them."""
-        if self.live_pcr is None or self._src not in (None, 'live'):
+        if self._live_pcr is None or self._src not in (None, 'live'):
             return
         m = self.model
         behind = self._at - (self._anchor or 0) - tau
@@ -690,6 +704,7 @@ class TsPlayout:
             behind = 0
             if m is not None:
                 self._join = _Join(m.ns)
+            self._set_joining()
         join = self._join
         if join is None or m is None:
             return
@@ -704,6 +719,7 @@ class TsPlayout:
         self._move(by, avail)
         if join.over:
             self._join = None
+            self._set_joining()
 
     def _move(self, by: int, now: int) -> None:
         """Move the clock by `by` ns, forward below 0, with what is queued
