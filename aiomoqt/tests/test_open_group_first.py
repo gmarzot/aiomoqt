@@ -462,3 +462,132 @@ async def test_a_fill_past_its_delivery_timeout_is_reset(draft, use_quic, hop):
         v.check_live("a", ok)
         v.check_live("b")
         assert v.late("b", start) < 0.5
+
+
+def _fill_in_order(v, rid):
+    """The objects the fill or joining FETCH brought: each once, in
+    Location order, none missing between them."""
+    locs = [g * _GROUP + o for _, g, o in v.fetched.get(rid, ())]
+    assert locs == sorted(locs) and len(set(locs)) == len(locs), locs[:10]
+    if locs:
+        assert locs == list(range(locs[0], locs[-1] + 1))
+    return locs
+
+
+_RELAY_PATHS = pytest.mark.parametrize(
+    "draft, use_quic", [(d, q) for d, q, h in _CASES if h == "relay"],
+    ids=[f"d{d}-{'quic' if q else 'wt'}" for d, q, h in _CASES
+         if h == "relay"])
+
+
+@_RELAY_PATHS
+async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, draft,
+                                                     use_quic):
+    """No delivery timeout: the relay's lag limit is the budget. Two groups
+    back take longer than it to send, so the fill gives way to live, and
+    ends at its first object older than the limit. No live object is lost
+    and the fill's objects come in order."""
+    monkeypatch.setattr(relay, "_lag_limit", 0.6)
+    async with _path(_port(16, draft, use_quic, "relay"), draft, use_quic,
+                     "relay") as v:
+        codes = _reset_codes(v.session)
+        start = await _half_a_group(v)
+        ok, rid = await v.join(back=2)
+        async with asyncio.timeout(3):
+            while rid not in codes:
+                await asyncio.sleep(0.005)
+        assert codes[rid] == StreamResetCode.DELIVERY_TIMEOUT
+        await asyncio.sleep(2)
+        got = _fill_in_order(v, rid)
+        assert got and got[0] == (ok.largest_group_id - 2) * _GROUP
+        v.check_live("a", ok)
+        v.check_live("b")
+        assert v.late("a", start) < 0.6
+        assert v.late("b", start) < 0.3
+
+
+@_RELAY_PATHS
+async def test_a_joining_fetch_gives_way_inside_a_delivery_timeout(
+        draft, use_quic):
+    """A draft 18 joining FETCH carries no delivery timeout; its
+    subscription's is its budget."""
+    if draft >= 20:
+        pytest.skip("draft 18 joining FETCH")
+    async with _path(_port(17, draft, use_quic, "relay"), draft, use_quic,
+                     "relay") as v:
+        codes = _reset_codes(v.session)
+        start = await _half_a_group(v)
+        ok, rid = await v.join(back=2, timeout_ms=600)
+        async with asyncio.timeout(3):
+            while rid not in codes:
+                await asyncio.sleep(0.005)
+        assert codes[rid] == StreamResetCode.DELIVERY_TIMEOUT
+        await asyncio.sleep(2)
+        assert _fill_in_order(v, rid)
+        v.check_live("a", ok)
+        v.check_live("b")
+        assert v.late("a", start) < 0.6
+
+
+@_PATHS
+@pytest.mark.parametrize("link", ["fast", "slow"])
+async def test_a_joiner_with_room_keeps_its_whole_fill(monkeypatch, link,
+                                                       draft, use_quic, hop):
+    """Live never nears the budget, so the fill is not moved: two groups
+    back older than the relay's lag limit on a fast link, or the open
+    group on the slow link, sent well inside the limit."""
+    lag, back, rate = ((0.6, 2, 60_000_000) if link == "fast"
+                       else (0.8, 0, _RATE))
+    monkeypatch.setattr(relay, "_lag_limit", lag)
+    places = _places(monkeypatch)
+    case = 18 if link == "fast" else 19
+    async with _path(_port(case, draft, use_quic, hop), draft, use_quic, hop,
+                     rate) as v:
+        codes = _reset_codes(v.session)
+        start = await _half_a_group(v)
+        ok, rid = await v.join(back=back)
+        done = await _whole(v, rid, ok.largest_group_id,
+                            ok.largest_object_id, 3.0)
+        await asyncio.sleep(1)
+        got = _fill_in_order(v, rid)
+        assert got[0] == (ok.largest_group_id - back) * _GROUP
+        assert got[-1] == ok.largest_group_id * _GROUP + ok.largest_object_id
+        assert rid not in codes
+        assert places and not any(p.yielded for p in places)
+        before = sum(at < done for at, *_ in v.live["a"])
+        assert before < 0.35 * _PER_S * (done - start) + 2, before
+        v.check_live("a", ok)
+        v.check_live("b")
+
+
+@_PATHS
+@pytest.mark.parametrize("prio", [20, 200])
+async def test_a_fill_s_own_subscriber_priority_ranks_it(prio, draft,
+                                                         use_quic, hop):
+    """d22 §3.4 and rule 1: SUBSCRIBER_PRIORITY in FILL_PARAMETERS. More
+    urgent than the subscriptions, the fill goes before both tracks' live;
+    less urgent, after them."""
+    if draft < 20:
+        pytest.skip("FILL_PARAMETERS is draft 20 on")
+    case = 20 if prio == 20 else 21
+    async with _path(_port(case, draft, use_quic, hop), draft, use_quic,
+                     hop) as v:
+        start = await _half_a_group(v)
+        params = {D20ParamType.FILL_PARAMETERS: {
+            ParamType.LOCATION_FILTER: LocationFilter.relative(2),
+            ParamType.SUBSCRIBER_PRIORITY: prio}}
+        ok = await v.subscribe("a", params)
+        rid = ok.request_id
+        done = await _whole(v, rid, ok.largest_group_id,
+                            ok.largest_object_id, 6.0)
+        await asyncio.sleep(1)
+        _fill_in_order(v, rid)
+        v.check_live("a", ok)
+        v.check_live("b")
+        if prio == 20:
+            # The other track waited for the fill.
+            assert v.late("b", start) > 0.5 * (done - start)
+        else:
+            assert v.late("a", start) < 0.2 and v.late("b", start) < 0.2
+            assert sum(at < done for at, *_ in v.live["a"]) > \
+                0.5 * _PER_S * (done - start)

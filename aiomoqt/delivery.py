@@ -26,6 +26,7 @@ from .utils.logger import TRACE, get_category_logger, get_logger
 
 logger = get_logger(__name__)
 data_log = get_category_logger("data")
+fetch_log = get_category_logger("fetch")
 _monotonic = time.monotonic
 
 # Largest Object ID every draft's varint carries (RFC 9000: 2^62-1).
@@ -532,6 +533,9 @@ def default_group_order(properties: Optional[Dict[int, Any]]) -> int:
 # fill's stream ranked 2g goes after live of group g - 1, before live of g.
 _RANK_MAX = (1 << 64) - 2
 FILL_BEHIND = _RANK_MAX + 1
+# Share of a subscription's budget its live objects may wait behind a fill
+# before the fill gives way; the rest covers live catching up.
+FILL_YIELD = 0.75
 
 
 def live_rank(group: int) -> int:
@@ -548,17 +552,25 @@ class FillPlace:
     Ascending under an ascending subscription, it goes before live of its
     first group on. Otherwise only its part of the subscription's open
     group, `largest`'s, goes before live; the rest goes behind live.
-    `prio`: a joining FETCH's own subscriber priority, None for a fill;
-    `own`: it left for that priority's band, held as `holder`."""
+    `prio`: its own subscriber priority, None for a fill that names none;
+    `own`: it left for that priority's band, held as `holder`; `fetch`: a
+    joining FETCH, whose own band is a FETCH's.
+
+    Once live behind it nears its subscription's budget it gives way
+    (give_way()): behind live, then ended once its next object is older
+    than the budget. `watched`: something may make it give way, so
+    serve_fetch() notes where each object ends."""
 
     __slots__ = ("chain", "first", "open", "prio", "own", "stream_id",
                  "done", "session", "holder", "held", "sub_band",
-                 "own_band")
+                 "own_band", "fetch", "watched", "yielded", "budget",
+                 "ends", "taken", "ended")
 
     def __init__(self, chain: int, order: Optional[int],
                  sub_order: Optional[int], start, end, largest=None,
                  prio: Optional[int] = None, *,
-                 default_order: int = GroupOrder.ASCENDING):
+                 default_order: int = GroupOrder.ASCENDING,
+                 fetch: bool = True):
         asc = int(GroupOrder.ASCENDING)
         self.chain = chain
         self.first = (start[0] if int(order or default_order) == asc
@@ -567,18 +579,31 @@ class FillPlace:
                      else None)
         self.prio = prio
         self.own = False
+        self.fetch = fetch
         self.stream_id: Optional[int] = None
         # Served: its stream, if one opened, is written.
         self.done = False
         self.session = None
         self.holder = None
         self.held = False
-        # Its subscription's band now; a FETCH band at a priority.
+        # Its subscription's band now; its own band at a priority.
         self.sub_band: Optional[Callable[[], int]] = None
         self.own_band: Optional[Callable[[int], int]] = None
+        self.watched = False
+        self.yielded = False
+        # Seconds; once it gave way, older objects are not sent.
+        self.budget: Optional[float] = None
+        # (stream offset after an object, its arrival) of the objects
+        # written and not yet seen taken into packets.
+        self.ends: deque = deque()
+        # Stream bytes seen taken into packets, at an object's end.
+        self.taken = 0
+        self.ended = False
 
     def rank(self, group: int) -> int:
         """Its rank while it sends `group`."""
+        if self.yielded:
+            return FILL_BEHIND
         if self.first is not None:
             return min(2 * self.first, _RANK_MAX)
         return min(2 * group, _RANK_MAX) if group == self.open \
@@ -603,7 +628,7 @@ class FillPlace:
         hold = getattr(session, 'hold_subscriber_priority', None)
         if self.holder is not None and not self.held and hold is not None:
             self.held = True
-            hold(self.holder, self.prio, self._moved, fetch=True)
+            hold(self.holder, self.prio, self._moved, fetch=self.fetch)
         self._moved()
 
     def _moved(self) -> None:
@@ -616,7 +641,74 @@ class FillPlace:
         if self.held:
             self.held = False
             self.session.hold_subscriber_priority(self.holder, None,
-                                                  fetch=True)
+                                                  fetch=self.fetch)
+
+    def give_way(self, budget: float) -> None:
+        """Live behind it nears `budget` seconds: behind live from now on,
+        what the transport holds of it too; ended once its next object is
+        older than `budget`."""
+        self.budget = budget
+        if self.yielded:
+            return
+        self.yielded = True
+        if self.chain and self.stream_id is not None:
+            self.session.set_stream_chain(self.stream_id, self.chain,
+                                          FILL_BEHIND)
+        self._wake()
+
+    def stale(self, arrival: Optional[float], now: float) -> bool:
+        """Gave way, and an object that arrived at `arrival` is past its
+        budget."""
+        return (self.yielded and arrival is not None
+                and now - arrival > self.budget)
+
+    def expire(self, now: float, request_id: int) -> Optional[float]:
+        """Gave way: end it if the next object the transport holds of it
+        is past its budget. When that object will be; None when unknown."""
+        if self.ended or self.stream_id is None or not self._sent():
+            return None
+        ends = self.ends
+        if not ends or ends[0][1] is None:
+            return None
+        if self.stale(ends[0][1], now):
+            self.end(request_id)
+            return None
+        return ends[0][1] + self.budget
+
+    def end(self, request_id: int) -> None:
+        """Reset its stream with DELIVERY_TIMEOUT, keeping the objects
+        taken into packets whole."""
+        if self.ended:
+            return
+        self.ended = True
+        self._sent()
+        self.ends.clear()
+        self.session._expire_fetch(
+            request_id, self.stream_id, self.taken,
+            f"after {self.taken} bytes, its next object past its "
+            f"{self.budget:.2f} s budget")
+        self._wake()
+
+    def _sent(self) -> bool:
+        """Drop from `ends` the objects taken into packets; False when the
+        transport cannot tell."""
+        sent = getattr(getattr(self.session, '_quic', None),
+                       'tx_sent_bytes', None)
+        if sent is None:
+            return False
+        ends = self.ends
+        if ends:
+            upto = sent(self.stream_id)
+            while ends and ends[0][0] <= upto:
+                self.taken = ends.popleft()[0]
+        return True
+
+    def _wake(self) -> None:
+        """Wake a write waiting on the stream's room."""
+        quic = getattr(self.session, '_quic', None)
+        event = getattr(quic, 'get_tx_data_drain_event', None)
+        if event is not None and self.stream_id is not None:
+            event(self.stream_id).set()
 
 
 class FillStreams:
@@ -643,16 +735,18 @@ class FillStreams:
               sub_order: Optional[int], start, end, largest,
               sub_band: Callable[[], int], own_band: Callable[[int], int],
               *, prio: Optional[int] = None, holder=None,
+              fetch: bool = True,
               default_order: int = GroupOrder.ASCENDING
               ) -> Optional[FillPlace]:
-        """The FillPlace of a fill (`prio` None) or joining FETCH at
-        subscriber priority `prio`, held as `holder` if it leaves, among
-        the live streams of `chain` of a subscription at `priority`. None
-        for a joining FETCH at another priority or without a chain."""
-        if prio is not None and (prio != priority or not chain):
+        """The FillPlace of a joining FETCH (`fetch`) or a fill at its own
+        subscriber priority `prio`, None for a fill that names none, held
+        as `holder` if it leaves, among the live streams of `chain` of a
+        subscription at `priority`. None at another priority (rule 1), or
+        for a joining FETCH without a chain."""
+        if prio is not None and (prio != priority or fetch and not chain):
             return None
         place = FillPlace(chain, order, sub_order, start, end, largest, prio,
-                          default_order=default_order)
+                          default_order=default_order, fetch=fetch)
         place.session, place.holder = self.session, holder
         place.sub_band, place.own_band = sub_band, own_band
         return place
@@ -665,8 +759,8 @@ class FillStreams:
         self._places[request_id] = place
 
     def reband(self, priority: int) -> None:
-        """Move the streams to the subscription's bands at `priority`; a
-        joining FETCH at another priority leaves for its own (rule 1)."""
+        """Move the streams to the subscription's bands at `priority`; one
+        at another priority of its own leaves for its own (rule 1)."""
         for rid, place in list(self._places.items()):
             if not self._sending(rid, place):
                 del self._places[rid]
@@ -681,9 +775,40 @@ class FillStreams:
         own bands. Its fills end with it (§3.4.1)."""
         places, self._places = self._places, {}
         for rid, place in places.items():
-            if (place.prio is not None and not place.own
+            if (place.fetch and place.prio is not None and not place.own
                     and self._sending(rid, place)):
                 place.leave()
+
+    def watch(self, now: float, oldest: Optional[float],
+              budget: float) -> Optional[float]:
+        """Keep the subscription's live objects inside `budget` seconds:
+        its streams in live's chain give way once the oldest live object
+        not yet sent, which arrived at `oldest` (None: none), has waited
+        FILL_YIELD of it, and those that gave way end once their next
+        object is past it. When to look again, None for no need."""
+        due = None
+        wait = budget * FILL_YIELD
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
+                continue
+            if place.own or not place.chain or place.ended:
+                continue
+            if not place.yielded:
+                if oldest is None or now - oldest < wait:
+                    at = (now if oldest is None else oldest) + wait
+                    due = at if due is None else min(due, at)
+                    continue
+                fetch_log.info(
+                    f"MOQT stream({place.stream_id}): fetch {rid} gives way "
+                    f"to live, which waited {now - oldest:.2f} s of its "
+                    f"{budget:.2f} s budget")
+                place.give_way(budget)
+            place.budget = budget
+            at = place.expire(now, rid)
+            if at is not None:
+                due = at if due is None else min(due, at)
+        return due
 
     def _sending(self, request_id: int, place: FillPlace) -> bool:
         if place.stream_id is None:
