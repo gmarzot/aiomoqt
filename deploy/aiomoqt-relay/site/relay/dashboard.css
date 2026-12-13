@@ -372,8 +372,8 @@ footer [data-versions]:empty { display: none; }
   .split { grid-template-columns: minmax(0, 1fr); }
   .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-/* Gauges under the facts. */
-@media (max-width: 719px) {
+/* Gauges four wide under the facts once two columns beside them would not fit. */
+@media (max-width: 899px) {
   .hero-grid { grid-template-columns: minmax(0, 1fr); }
   .gauges {
     grid-area: 5 / 1; grid-template-columns: repeat(4, minmax(0, 120px)); justify-content: start;
