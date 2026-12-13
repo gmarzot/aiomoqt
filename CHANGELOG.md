@@ -15,7 +15,7 @@
 - moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.
 - aiomoqt-relay no longer passes on or caches an upstream FETCH that stalled, was reset or was refused as complete: it asks the next source for the rest, else sends what it has and marks the rest as unknown (End of Unknown Range).
 - Experimental, d18+: `aiomoqt-relay --session-analytics` serves each session a `.session/analytics` track with JSON reports about that session only. See `docs/session-analytics.md`.
-- aiomoqt-relay sends each session a random ID in its SETUP (Setup Option SESSION_UID, provisional; `session.session_uid` on the client) and records it in a private `sessions.json` in `--status-dir`.
+- aiomoqt-relay sends each session a random 64-bit ID in its SETUP, drafts 18 and later (Setup Option SESSION_UID, provisional; `session.session_uid` on the client) and records it in a private `sessions.json` in `--status-dir`.
 - `sub_media --ts-playout` keeps its delay behind live when it joins a group in progress: the live objects set the clock, and the group's head goes out at once, for a decoder to catch up with. Live waits for the head no longer than the delay or `--deadline`, which no longer cuts it short. A `joined:` status line gives the time to the first byte and key frame.
 - `sub_media` on an mpeg2ts track that was paused starts at the group the publisher resumes at, not a deadline later (which `--ts-playout` kept for the whole run), and drops the join's fetched objects of an older group.
 - Session log lines and close reasons call the other end "client" or "server", by who connected, instead of "peer".

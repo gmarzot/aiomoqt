@@ -2211,7 +2211,7 @@ def test_session_metrics_subscribe_bytes(draft):
 from aiomoqt.messages.d18 import Setup as D18Setup  # noqa: E402
 from aiomoqt.messages.session_setup import ServerSetup  # noqa: E402
 
-_UID = 0xA11C1D
+_UID = 0xA11C1C
 
 
 def _uid_setup(draft, options):
@@ -2228,41 +2228,39 @@ def _uid_body(draft, items):
     return _ref_kvps(items, ref_vi64)
 
 
-def _uid_parse(draft, body):
+def _uid_parse(draft, body, end=None):
     cls = type(_uid_setup(draft, {}))
     msg = cls.deserialize(Buffer(data=body, vi64=draft >= 18),
-                          prof=profile_for(draft), buf_end=len(body))
+                          prof=profile_for(draft),
+                          buf_end=len(body) if end is None else end)
     return msg.parameters if draft == 16 else msg.options
 
 
 @pytest.mark.parametrize("draft", [16, 18, 20, 22])
 def test_session_uid_bytes_and_round_trip(draft):
-    items = [(0x07, b"x"), (_UID, bytes(range(16)))]
-    body = _uid_body(draft, items)
-    raw = bytes(_uid_setup(draft, dict(items))
-                .serialize(prof=profile_for(draft)).data)
-    head = b"\x21" if draft == 16 else ref_vi64(0x2F00)
-    assert raw == head + len(body).to_bytes(2, "big") + body
-    assert _uid_parse(draft, body) == dict(items)
-
-
-@pytest.mark.parametrize("draft", [16, 18, 20, 22])
-@pytest.mark.parametrize("size", [0, 15, 17])
-def test_session_uid_of_a_wrong_size_still_parses(draft, size):
-    items = [(_UID, b"\x01" * size)]
-    assert _uid_parse(draft, _uid_body(draft, items)) == dict(items)
+    """Any integer the draft's varints hold: 62 bits at d16, 64 from d18."""
+    top = (1 << (62 if draft == 16 else 64)) - 1
+    for uid in (0, 1, 0x0123456789ABCDEF, top - 1, top):
+        items = [(0x07, b"x"), (_UID, uid)]
+        body = _uid_body(draft, items)
+        raw = bytes(_uid_setup(draft, dict(items))
+                    .serialize(prof=profile_for(draft)).data)
+        head = b"\x21" if draft == 16 else ref_vi64(0x2F00)
+        assert raw == head + len(body).to_bytes(2, "big") + body
+        assert _uid_parse(draft, body) == dict(items)
 
 
 @pytest.mark.parametrize("draft", [16, 18, 20, 22])
 def test_session_uid_past_the_setup_length_is_a_protocol_violation(draft):
-    body = _uid_body(draft, [(_UID, b"\x01" * 16)])
+    body = _uid_body(draft, [(_UID, 0x0101010101010101)])
+    # The Length ends inside the value; the next message's bytes follow.
     with pytest.raises(MOQTProtocolViolation) as e:
-        _uid_parse(draft, body[:-1])
+        _uid_parse(draft, body + bytes(8), end=len(body) - 1)
     assert "01" * 4 not in str(e.value)
 
 
 @pytest.mark.parametrize("draft", [16, 18, 20, 22])
 def test_repeated_session_uid_still_parses(draft):
-    values = [b"\x01" * 16, b"\x02" * 16]
+    values = [0x0101010101010101, 0x0202020202020202]
     body = _uid_body(draft, [(_UID, v) for v in values])
     assert _uid_parse(draft, body)[_UID] in values
