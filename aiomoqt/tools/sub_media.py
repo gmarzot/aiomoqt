@@ -135,7 +135,8 @@ from aiomoqt.media import analytics, msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
-from aiomoqt.types import MOQTMessageType, MOQTRequestError, SessionCloseCode
+from aiomoqt.types import (MOQTMessageType, MOQTRequestError,
+                           RequestErrorCode, SessionCloseCode)
 from aiomoqt.media.sources import (
     IvfWriter, adts_frame, as_annexb, avcc_param_sets,
 )
@@ -1801,8 +1802,9 @@ async def run(args):
         try:
             catalog = await sub.start(timeout=_cli.setup_timeout(args))
         except MOQTRequestError as e:
-            _status(f"  error: {e} — no publisher on "
-                    f"'{args.namespace}'?")
+            hint = (f" — no publisher on '{args.namespace}'?"
+                    if e.error_code == RequestErrorCode.DOES_NOT_EXIST else "")
+            _status(f"  error: {e}{hint}")
             sys.exit(2)
         except asyncio.TimeoutError:
             _status(f"  error: no catalog received on "
