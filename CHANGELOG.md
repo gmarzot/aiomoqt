@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A FETCH cancelled (FETCH_CANCEL, or STOP_SENDING on its stream) while its stream waits for room ends `serve_fetch()` at once, with aiopquic 0.8.0 on raw QUIC; it waited for the peer to acknowledge the reset. A writer waiting on `tx_max_inflight_bytes` also stops when the peer has stopped its stream.
 - `sub_media --ha` goes on when the publisher behind the relays restarts and numbers its groups from 0 again: from a relay's new subscription that starts below the groups kept while no other relay carries the track, or once the relays have sent only such groups for a group's time. Before, everything below the old group numbers was dropped as a stale copy. A relay that ends the track (TRACK_ENDED, as aiomoqt-relay does) still ends the run.
 - `sub_media -Q/-W` goes on when the publisher process restarts and numbers its groups from 0 again; it delivered nothing until the new group numbers passed the old ones, and `--ts-playout` counted the new packets late. A track the restarted publisher does not publish yet (`pub_media --msfts` before its PSI) is asked for again while its session is up; it was refused once and never came. `MediaFeeds` and `MsftsFeeds` take `publisher_restarts` and `retry_refused`.
 - aiomoqt-relay starts Next Object (drafts 20 and 22) and Next Group Start (drafts 16 and 18) subscriptions after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; a fill added later by REQUEST_UPDATE repeated the head, and Next Group Start began at group 0.
