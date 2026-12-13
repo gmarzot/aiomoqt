@@ -642,82 +642,30 @@ async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
         lane.stop()
 
 
-class _Clock:
-    """A relay lane whose viewer takes nothing, offered live objects
-    `size` bytes long at the test's own times; `tx` is what its transport
-    holds."""
-
-    def __init__(self, monkeypatch, deadline=5.0, name=b"t"):
-        self.now = time.monotonic()
-        monkeypatch.setattr(relay.time, "monotonic", lambda: self.now)
-        self.tx = 0
-        track = relay._RelayedTrack(((b"ns",), name))
-        track._tx_queued = lambda _session, _floor=None: self.tx
-        self.lane = relay._RelayLane(
-            track, track.add_downstream(_Fake(blocked=True), 1, 1))
-        self.lane.deadline = deadline
-        self.gid = 0
-
-    def offer(self, size, n=1, dt=0.0, group=10):
-        """`n` objects `dt` apart, a new group every `group`."""
-        for i in range(n):
-            if i % group == 0:
-                self.gid += 1
-            self.lane.offer(relay._item(
-                self.gid, True, 0, i % group, b"x" * size, None, 128, None,
-                None, {}, None, self.now))
-            self.now += dt
-
-
-@pytest.fixture
-def lone_lanes(monkeypatch):
+@pytest.mark.parametrize("held", ["queued", "transport"])
+async def test_the_budget_is_checked_on_a_short_timer(monkeypatch, held):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "_lane_bytes", 0)
-    monkeypatch.setattr(relay, "_lane_grown", 0)
-    monkeypatch.setattr(relay, "_lane_room", 0)
-
-
-async def test_the_budget_is_counted_as_the_lanes_grow(monkeypatch, lone_lanes):
-    budget, size = 8 << 20, 50_000
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", budget)
-    counts = []
-    real = relay._held_by_lanes
-    monkeypatch.setattr(relay, "_held_by_lanes",
-                        lambda: counts.append(1) or real())
-    a, b = (_Clock(monkeypatch, name=n) for n in (b"a", b"b"))
-    peak = 0
-    for _ in range(400):
-        for c in (a, b):
-            c.offer(size)
-        await _settle(2)
-        peak = max(peak, a.lane.bytes + b.lane.bytes)
-        if relay._lanes_over_budget:
-            break
-    assert relay._lanes_over_budget
-    assert budget < peak <= budget + budget // 64 + 4 * (size + 1000), peak
-    assert len(counts) <= 3, len(counts)
-    assert a.lane.bound == b.lane.bound == relay.LANE_BYTES
-    for c in (a, b):
-        c.lane.stop()
-
-
-async def test_transport_held_bytes_count_toward_the_budget(monkeypatch,
-                                                            lone_lanes):
-    budget = 8 << 20
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", budget)
-    c = _Clock(monkeypatch)
-    c.offer(1000, n=2)
-    await _settle(2)
-    assert not relay._lanes_over_budget
-    # The queue stays small; the transport holds the rest.
-    c.tx = budget
-    c.offer(1000, n=10)
-    await _settle(2)
-    assert relay._lanes_over_budget and c.lane.bound == relay.LANE_BYTES
-    assert c.lane.bytes < 1 << 20
-    c.lane.stop()
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
+    track = relay._RelayedTrack(((b"ns",), b"t"))
+    lane = _lane(track)
+    lane.deadline = 5.0
+    watch = asyncio.ensure_future(relay._watch_lanes())
+    try:
+        await asyncio.sleep(2 * relay.LANE_BUDGET_S)
+        assert lane.bound == 0
+        setattr(lane, "bytes" if held == "queued" else "tx_bytes", 1001)
+        t0 = time.monotonic()
+        assert await _until(lambda: relay._lanes_over_budget, 1.0)
+        assert time.monotonic() - t0 < 3 * relay.LANE_BUDGET_S
+        assert lane.bound == relay.LANE_BYTES
+        lane.bytes = lane.tx_bytes = 0
+        assert await _until(lambda: not relay._lanes_over_budget, 1.0)
+        assert lane.bound == 0
+    finally:
+        watch.cancel()
+        lane.stop()
 
 
 @requires_certs

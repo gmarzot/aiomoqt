@@ -382,6 +382,8 @@ _hold_until = None
 # --lag-limit: delivery deadline in seconds for live objects on a lane
 # with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
+# Seconds between checks of what the send lanes hold against --cache-bytes.
+LANE_BUDGET_S = 0.1
 _lag_limit = LAG_LIMIT_S
 # A track marks each session's bytes written once per LANE_MARK_S of its
 # arrivals, wider apart when LANE_MARKS have to span a longer deadline.
@@ -748,40 +750,21 @@ def _kib(n) -> str:
 
 def _held_by_lanes() -> int:
     """Bytes the send lanes hold. A track's lanes queue the same objects, so
-    each track counts its longest queue, its `_lane_peak` from here on;
-    transport backlog is per lane."""
+    each track counts its longest queue; transport backlog is per lane."""
     queued: dict = {}
     transport = 0
     for lane in _lanes:
-        queued[lane.track] = max(queued.get(lane.track, 0), lane.bytes)
+        if lane.bytes > queued.get(lane.track, 0):
+            queued[lane.track] = lane.bytes
         transport += lane.tx_bytes
-        lane._tx_counted = lane.tx_bytes
-    for track, n in queued.items():
-        track._lane_peak = n
     return sum(queued.values()) + transport
-
-
-def _lanes_grew() -> None:
-    """The lanes have grown past `_lane_room`: count them again if that may
-    have put them over --cache-bytes, else set the room left."""
-    global _lane_grown, _lane_room
-    room = max(CACHE_BUDGET_BYTES // 64, CACHE_BUDGET_BYTES - _lane_bytes)
-    if _lanes_over_budget:
-        # _check_lanes() recounts them.
-        _lane_room = 1 << 62
-    elif _lane_grown > room:
-        _lane_grown, _lane_room = 0, 1 << 62
-        asyncio.get_running_loop().call_soon(_budget_lanes)
-    else:
-        _lane_room = room
 
 
 def _budget_lanes() -> None:
     """Hold every lane to LANE_BYTES once the lanes are over --cache-bytes,
     until they are back under 7/8 of it."""
-    global _lane_bytes, _lane_grown, _lane_room, _lanes_over_budget
+    global _lane_bytes, _lanes_over_budget
     _lane_bytes = _held_by_lanes()
-    _lane_grown = _lane_room = 0
     limit = CACHE_BUDGET_BYTES * 7 // 8 if _lanes_over_budget \
         else CACHE_BUDGET_BYTES
     over = _lane_bytes > limit
@@ -803,7 +786,6 @@ def _budget_lanes() -> None:
 
 def _check_lanes() -> None:
     now = time.monotonic()
-    _budget_lanes()
     for lane in list(_lanes):
         lane.check(now, LANE_STALL_S)
 
@@ -839,15 +821,19 @@ def _wake_lanes(fut) -> None:
 
 
 async def _watch_lanes() -> None:
-    """Run each send lane's time check when due, and every lane's stall
-    check a few times per LANE_STALL_S."""
+    """Run each send lane's time check when due, the lanes' --cache-bytes
+    check every LANE_BUDGET_S, and every lane's stall check a few times per
+    LANE_STALL_S."""
     global _lane_wake
     loop = asyncio.get_running_loop()
     every = min(STATUS_INTERVAL_S, LANE_STALL_S / 4)
     stall_at = time.monotonic() + every
+    budget_at = time.monotonic() + LANE_BUDGET_S
     while True:
         now = time.monotonic()
-        at = min(_lane_due[0][0], stall_at) if _lane_due else stall_at
+        at = min(stall_at, budget_at)
+        if _lane_due and _lane_due[0][0] < at:
+            at = _lane_due[0][0]
         if at > now:
             fut = loop.create_future()
             _lane_wake = (at, fut)
@@ -859,6 +845,12 @@ async def _watch_lanes() -> None:
                 _lane_wake = None
             now = time.monotonic()
         _time_lanes(now)
+        if now >= budget_at:
+            budget_at = now + LANE_BUDGET_S
+            try:
+                _budget_lanes()
+            except Exception:
+                logger.debug("relay: lane budget check failed", exc_info=True)
         if now < stall_at:
             continue
         stall_at = now + every
@@ -1754,10 +1746,6 @@ _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
 _lane_bytes = 0
 _lanes_over_budget = False
-# What the lanes have grown by, queued or in the transport, since
-# _lane_bytes; past _lane_room, _lanes_grew() decides (0: at once).
-_lane_grown = 0
-_lane_room = 0
 # The listeners' serve() handles, for the transport readout in lane warnings.
 _listeners: list = []
 
@@ -2055,10 +2043,6 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Until when it joins no fanout, having fallen behind; 0 for none.
         self._cold_until = 0.0
-        # Newest group offered to its queue.
-        self._group = -1
-        # Its tx_bytes as counted in _lane_bytes or _lane_grown.
-        self._tx_counted = 0
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2158,23 +2142,6 @@ class _RelayLane(SendLane):
         return at if at > now else math.nextafter(now, math.inf)
 
     def _over(self, item) -> bool:
-        global _lane_grown
-        track = self.track
-        n = self.bytes
-        if n > track._lane_peak:
-            _lane_grown += n - track._lane_peak
-            track._lane_peak = n
-        if item[0] > self._group:
-            self._group = item[0]
-            if len(self.items) > 1:
-                # Backed up: what the transport holds, once per group.
-                self._probe(self.floor)
-                n = self.tx_bytes
-                if n > self._tx_counted:
-                    _lane_grown += n - self._tx_counted
-                    self._tx_counted = n
-        if _lane_grown > _lane_room:
-            _lanes_grew()
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
             self._capped, self._held = True, held
@@ -2606,7 +2573,6 @@ class _RelayedTrack:
         # Dashboard counters: payload bytes, most subscribers at once,
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
-        self._lane_peak = 0      # longest lane queue since _held_by_lanes()
         self._bytes_in = 0
         self._bytes_out = 0
         self._peak_subs = 0
