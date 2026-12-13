@@ -50,7 +50,10 @@
   a { color: var(--red); text-decoration: none; }
   p { margin: 10px 0 0; }
   .note { color: var(--dim); font-size: 13px; }
-  footer { margin-top: 32px; }
+  footer {
+    margin-top: 32px; display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: baseline; gap: 6px 16px;
+  }
   [data-versions]:empty, [data-pages-build]:empty { display: none; }
   [data-pages-build]::before { content: " · "; }
   .warn { border-left: 3px solid var(--red); padding: 6px 10px; margin: 0 0 12px; background: #1d1513;
@@ -67,13 +70,15 @@
   .dash:hover { text-decoration: underline; text-underline-offset: 3px; }
   .dash-line span { color: var(--dim); font-size: 12px; margin-left: 8px; }
   footer a.quiet, footer a.quiet:hover { color: inherit; }
+  h1 > .dot { margin: 0; align-self: center; }
+  footer a.foot-brand, footer a.foot-brand:hover { margin-left: auto; color: var(--gold); font-size: 9.5px; white-space: nowrap; }
+  .foot-brand .dot { width: 9px; height: 9px; margin-right: 7px; vertical-align: -1px; }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <h1><span class="brand-name">aiomoqt-relay</span>
-      <span class="brand-sub"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span></h1>
+    <h1><span class="brand-name">aiomoqt-relay</span><span class="dot" aria-hidden="true"></span></h1>
   </header>
 
   <div class="grid">
@@ -104,8 +109,9 @@
     </div>
   </section>
 
-  <footer class="note">aiomoqt-relay · <a class="quiet" href="/private/">A Marz Research Project</a>
-    <span data-versions></span>
+  <footer class="note">
+    <span>aiomoqt-relay <span data-versions></span></span>
+    <a class="quiet brand-sub foot-brand" href="/private/"><span class="dot" aria-hidden="true"></span>A Marz Research Project</a>
   </footer>
 </main>
 </body>
