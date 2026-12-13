@@ -556,15 +556,17 @@ class FillPlace:
     `own`: it left for that priority's band, held as `holder`; `fetch`: a
     joining FETCH, whose own band is a FETCH's.
 
-    Once live behind it nears its subscription's budget it gives way
-    (give_way()): behind live, then ended once its next object is older
-    than the budget. `watched`: something may make it give way, so
-    serve_fetch() notes where each object ends."""
+    While ranked before live, once live behind it nears its
+    subscription's budget it gives way (give_way()): behind live, then
+    ended at its first object older than the budget. `watched`: something
+    may make it give way, so serve_fetch() notes where each object ends.
+    `timed`: the budget is a delivery timeout it inherits."""
 
-    __slots__ = ("chain", "first", "open", "prio", "own", "stream_id",
-                 "done", "session", "holder", "held", "sub_band",
-                 "own_band", "fetch", "watched", "yielded", "budget",
-                 "ends", "taken", "ended")
+    __slots__ = ("chain", "first", "open", "lead", "prio", "own",
+                 "stream_id", "done", "session", "holder", "held",
+                 "sub_band", "own_band", "fetch", "watched", "yielded",
+                 "budget", "timed", "ranked", "on_ahead", "ends", "taken",
+                 "ended")
 
     def __init__(self, chain: int, order: Optional[int],
                  sub_order: Optional[int], start, end, largest=None,
@@ -577,6 +579,9 @@ class FillPlace:
                       and int(sub_order or default_order) == asc else None)
         self.open = (end[0] if largest is not None and end[0] == largest[0]
                      else None)
+        # The group it sends first.
+        self.lead = (start[0] if int(order or default_order) == asc
+                     else end[0])
         self.prio = prio
         self.own = False
         self.fetch = fetch
@@ -593,6 +598,11 @@ class FillPlace:
         self.yielded = False
         # Seconds; once it gave way, older objects are not sent.
         self.budget: Optional[float] = None
+        self.timed = False
+        # The rank the transport last took, None before the first.
+        self.ranked: Optional[int] = None
+        # Called when it moves from behind live to before it.
+        self.on_ahead: Optional[Callable[[], Any]] = None
         # (stream offset after an object, its arrival) of the objects
         # written and not yet seen taken into packets.
         self.ends: deque = deque()
@@ -620,6 +630,8 @@ class FillPlace:
         now on: its subscriber priority no longer is its subscription's
         (rule 1), or its subscription is gone."""
         self.own = True
+        self.watched = self.yielded = False
+        self.ends.clear()
         session = self.session
         if self.chain:
             self.chain = 0
@@ -643,50 +655,77 @@ class FillPlace:
             self.session.hold_subscriber_priority(self.holder, None,
                                                   fetch=self.fetch)
 
-    def give_way(self, budget: float) -> None:
+    def took(self, rank: int) -> None:
+        """The transport took `rank` for its stream."""
+        behind = self.ranked == FILL_BEHIND
+        self.ranked = rank
+        if behind and rank != FILL_BEHIND and self.on_ahead is not None:
+            self.on_ahead()
+
+    def ahead(self) -> bool:
+        """Ranked before live, in live's chain."""
+        rank = self.rank(self.lead) if self.ranked is None else self.ranked
+        return (bool(self.chain) and not self.own and not self.yielded
+                and rank != FILL_BEHIND)
+
+    def give_way(self, budget: float, timed: bool = False) -> None:
         """Live behind it nears `budget` seconds: behind live from now on,
-        what the transport holds of it too; ended once its next object is
-        older than `budget`."""
-        self.budget = budget
+        what the transport holds of it too; ended at its first object
+        older than `budget`. `timed`: that is its delivery timeout."""
+        self.budget, self.timed = budget, timed
         if self.yielded:
             return
         self.yielded = True
         if self.chain and self.stream_id is not None:
-            self.session.set_stream_chain(self.stream_id, self.chain,
-                                          FILL_BEHIND)
+            if self.session.set_stream_chain(self.stream_id, self.chain,
+                                             FILL_BEHIND):
+                self.ranked = FILL_BEHIND
         self._wake()
 
     def stale(self, arrival: Optional[float], now: float) -> bool:
         """Gave way, and an object that arrived at `arrival` is past its
         budget."""
-        return (self.yielded and arrival is not None
+        return (self.yielded and self.watched and arrival is not None
                 and now - arrival > self.budget)
 
     def expire(self, now: float, request_id: int) -> Optional[float]:
-        """Gave way: end it if the next object the transport holds of it
-        is past its budget. When that object will be; None when unknown."""
-        if self.ended or self.stream_id is None or not self._sent():
+        """Gave way: end it once an object the transport holds of it is
+        past its budget. When the oldest of them will be; None when
+        unknown. A descending fill queues older groups behind the rest of
+        its open group, so the oldest need not be the next."""
+        if (self.ended or not self.yielded or self.stream_id is None
+                or not self._sent()):
             return None
-        ends = self.ends
-        if not ends or ends[0][1] is None:
+        oldest = min((a for _, a in self.ends if a is not None),
+                     default=None)
+        if oldest is None:
             return None
-        if self.stale(ends[0][1], now):
+        if self.stale(oldest, now):
             self.end(request_id)
             return None
-        return ends[0][1] + self.budget
+        return oldest + self.budget
 
-    def end(self, request_id: int) -> None:
-        """Reset its stream with DELIVERY_TIMEOUT, keeping the objects
-        taken into packets whole."""
+    def end(self, request_id: int, timed: Optional[bool] = None) -> None:
+        """Reset its stream, keeping the objects taken into packets whole:
+        DELIVERY_TIMEOUT when its budget is a delivery timeout it
+        inherits (`timed`, default its own), else CANCELLED."""
         if self.ended:
             return
         self.ended = True
         self._sent()
         self.ends.clear()
+        timed = self.timed if timed is None else timed
+        prof = getattr(self.session, '_profile', None)
+        # A fill inherits its subscription's timeout (d22 §3.4); a d18
+        # FETCH carries none.
+        if timed and not self.fetch and getattr(
+                prof, 'fetch_location_filter', False):
+            code, why = StreamResetCode.DELIVERY_TIMEOUT, "delivery timeout"
+        else:
+            code, why = StreamResetCode.CANCELLED, "budget"
         self.session._expire_fetch(
             request_id, self.stream_id, self.taken,
-            f"after {self.taken} bytes, its next object past its "
-            f"{self.budget:.2f} s budget")
+            f"after {self.taken} bytes, an object past its {why}", code)
         self._wake()
 
     def _sent(self) -> bool:
@@ -779,22 +818,23 @@ class FillStreams:
                     and self._sending(rid, place)):
                 place.leave()
 
-    def watch(self, now: float, oldest: Optional[float],
-              budget: float) -> Optional[float]:
-        """Keep the subscription's live objects inside `budget` seconds:
-        its streams in live's chain give way once the oldest live object
-        not yet sent, which arrived at `oldest` (None: none), has waited
-        FILL_YIELD of it, and those that gave way end once their next
-        object is past it. When to look again, None for no need."""
+    def watch(self, now: float, oldest: Optional[float], budget: float,
+              timed: bool = False) -> Optional[float]:
+        """Keep the subscription's live objects inside `budget` seconds,
+        its delivery timeout if `timed`: its streams ranked before live
+        give way once the oldest live object not yet sent, which arrived
+        at `oldest` (None: none), has waited FILL_YIELD of it, and those
+        that gave way end once an object they hold is past it. When to
+        look again, None for no need."""
         due = None
         wait = budget * FILL_YIELD
         for rid, place in list(self._places.items()):
             if not self._sending(rid, place):
                 del self._places[rid]
                 continue
-            if place.own or not place.chain or place.ended:
+            if place.ended or not place.watched:
                 continue
-            if not place.yielded:
+            if place.ahead():
                 if oldest is None or now - oldest < wait:
                     at = (now if oldest is None else oldest) + wait
                     due = at if due is None else min(due, at)
@@ -803,8 +843,10 @@ class FillStreams:
                     f"MOQT stream({place.stream_id}): fetch {rid} gives way "
                     f"to live, which waited {now - oldest:.2f} s of its "
                     f"{budget:.2f} s budget")
-                place.give_way(budget)
-            place.budget = budget
+                place.give_way(budget, timed)
+            elif not place.yielded:
+                continue
+            place.budget, place.timed = budget, timed
             at = place.expire(now, rid)
             if at is not None:
                 due = at if due is None else min(due, at)

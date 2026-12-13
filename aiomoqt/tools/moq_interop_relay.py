@@ -716,10 +716,17 @@ def _fill_place(track, d, order, start, end, largest, pub, prio=None,
 
 
 def _keep_place(d, request_id, place) -> None:
-    """Move `place` with d's bands and run d's lane check now, which sets
-    when it gives way."""
+    """Move `place` with d's bands and run d's lane check now, and again
+    when it moves before live: the check sets when it gives way."""
     d.filling.keep(request_id, place)
-    if place is not None and d.lane is not None:
+    if place is not None and place.watched:
+        place.on_ahead = partial(_check_lane_now, d)
+        _check_lane_now(d)
+
+
+def _check_lane_now(d) -> None:
+    """Run d's lane check now."""
+    if d.lane is not None:
         _due_lane(d.lane, time.monotonic())
 
 
@@ -2130,8 +2137,6 @@ class _RelayLane(SendLane):
             return None
         self._probe(self.floor)
         oldest = self._oldest
-        fills = self.d.filling
-        fill_at = fills.watch(now, oldest, deadline) if fills else None
         if oldest is None:
             at = now + deadline
         else:
@@ -2145,6 +2150,15 @@ class _RelayLane(SendLane):
                 at = now + deadline
             elif at <= now:
                 at = math.nextafter(now, math.inf)
+        fills = self.d.filling
+        if not fills:
+            return at
+        try:
+            fill_at = fills.watch(now, oldest, deadline,
+                                  deadline == self.track._timeout_s(self.d))
+        except Exception:
+            logger.debug("relay: fill check failed", exc_info=True)
+            return at
         return at if fill_at is None else max(min(at, fill_at),
                                               math.nextafter(now, math.inf))
 
@@ -6500,8 +6514,9 @@ async def _serve_fill(track, d, request_id, fill, rng,
         # §3.4: the fill inherits the subscription's delivery timeout.
         timeout = track._timeout_s(d)
         served = _counted_fetch(objs, track, source, up_keys,
-                                track.arrivals(start, end)
-                                if timeout or place is not None else None)
+                                track.arrivals(start, end) if timeout or (
+                                    place is not None and place.watched)
+                                else None)
         if unknown:
             served = _marked(served, unknown, order, session._profile,
                              None if tail is not None else (start, end),
@@ -7992,8 +8007,9 @@ async def _serve_fetch_request(session, msg):
         band = place.band
         _keep_place(joined[1], msg.request_id, place)
     served = _counted_fetch(objs, track, source, up_keys,
-                            None if place is None or track is None
-                            else track.arrivals(start, end))
+                            track.arrivals(start, end) if place is not None
+                            and place.watched and track is not None
+                            else None)
     if unknown:
         served = _marked(served, unknown, order, session._profile,
                          (start, end_loc))

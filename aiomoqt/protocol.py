@@ -6378,6 +6378,7 @@ class _MOQTSessionMixin:
         watched = place is not None and place.watched
         if watched:
             place.taken = offset = len(head)
+            used, cap = self._fill_cap()
         try:
             await self.stream_write_drain(stream_id, head)
             for obj in objects:
@@ -6391,25 +6392,32 @@ class _MOQTSessionMixin:
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
                 if watched:
-                    if place.stale(obj.arrival, time.monotonic()):
+                    if cap and used(stream_id) > cap:
+                        # stream_write_drain()'s wait, which an end ends.
+                        await self._stream_sent(stream_id, cap // 2,
+                                                lambda: place.ended)
+                    if place.yielded and place.stale(obj.arrival,
+                                                     time.monotonic()):
                         place.end(request_id)
-                    else:
-                        await self._fill_room(stream_id, place)
                     if place.ended:
                         return stream_id
                 if (delivery_timeout is not None and obj.arrival is not None
                         and time.monotonic() - obj.arrival > delivery_timeout):
-                    self._expire_fetch(
-                        request_id, stream_id, len(head),
-                        f"at {obj.group_id}.{obj.object_id}, past its "
-                        f"delivery timeout")
+                    if watched and place.watched:
+                        place.end(request_id, timed=True)
+                    else:
+                        self._expire_fetch(
+                            request_id, stream_id, len(head),
+                            f"at {obj.group_id}.{obj.object_id}, past its "
+                            f"delivery timeout")
                     return stream_id
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
                 await self.stream_write_drain(stream_id, buf.data)
                 if watched:
                     offset += len(buf.data)
-                    place.ends.append((offset, obj.arrival))
+                    if place.watched:
+                        place.ends.append((offset, obj.arrival))
                 if fetch_log.isEnabledFor(TRACE):
                     fetch_log.log(
                         TRACE, f"MOQT stream({stream_id}): fetch object "
@@ -6443,17 +6451,23 @@ class _MOQTSessionMixin:
         return stream_id
 
     def _expire_fetch(self, request_id: int, stream_id: int, kept: int,
-                      why: str) -> None:
-        """Reset a fetch stream with DELIVERY_TIMEOUT, keeping its first
-        `kept` bytes, at least its header."""
-        if (self._served_fetch_streams or {}).get(request_id) == stream_id:
-            del self._served_fetch_streams[request_id]
-        if (self._written_fetch_streams or {}).get(request_id) == stream_id:
-            del self._written_fetch_streams[request_id]
-        self.stream_reset(stream_id, StreamResetCode.DELIVERY_TIMEOUT,
-                          reliable_size=kept)
+                      why: str,
+                      code: int = StreamResetCode.DELIVERY_TIMEOUT) -> bool:
+        """Reset a fetch stream with `code`, keeping its first `kept`
+        bytes, at least its header. False when it is no longer served
+        here, e.g. a FETCH_CANCEL reset it."""
+        held = False
+        for streams in (self._served_fetch_streams,
+                        self._written_fetch_streams):
+            if streams and streams.get(request_id) == stream_id:
+                del streams[request_id]
+                held = True
+        if not held:
+            return False
+        self.stream_reset(stream_id, code, reliable_size=kept)
         fetch_log.info(f"MOQT stream({stream_id}): fetch {request_id} "
                        f"reset {why}")
+        return True
 
     # Tries of a stream chain post the transport refused, one an object.
     PLACE_TRIES = 8
@@ -6473,8 +6487,10 @@ class _MOQTSessionMixin:
                     stream_id, stop=lambda: place.yielded or place.ended)
                 want = place.rank(group)
             retry = self.PLACE_TRIES
-        if not place.chain or self.set_stream_chain(stream_id, place.chain,
-                                                    want):
+        if not place.chain:
+            return want, 0
+        if self.set_stream_chain(stream_id, place.chain, want):
+            place.took(want)
             return want, 0
         return want, retry - 1
 
@@ -6497,15 +6513,14 @@ class _MOQTSessionMixin:
                 break
             await event.wait()
 
-    async def _fill_room(self, stream_id: int, place: 'FillPlace') -> None:
-        """stream_write_drain()'s wait for room on a fill's stream, which
-        the fill's end also ends."""
+    def _fill_cap(self) -> Tuple[Optional[Callable[[int], int]],
+                                 Optional[int]]:
+        """The transport's per-stream backlog and the byte cap
+        stream_write_drain() waits at, None for none."""
+        used = getattr(self._quic, 'tx_data_ring_used', None)
         cap = getattr(getattr(self, '_session', None),
                       'tx_max_inflight_bytes', None)
-        used = getattr(self._quic, 'tx_data_ring_used', None)
-        if cap is not None and used is not None and used(stream_id) > cap:
-            await self._stream_sent(stream_id, cap // 2,
-                                    lambda: place.ended)
+        return (used, cap) if used is not None else (None, None)
 
     async def serve_fill(self, msg, history, largest, *,
                          subscription_filter: Optional[LocationFilter] = None,

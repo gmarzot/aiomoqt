@@ -9,6 +9,7 @@ import struct
 
 import pytest
 
+from aiomoqt import delivery
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import canonical_stream_reset
 from aiomoqt.delivery import FillPlace
@@ -485,8 +486,8 @@ async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, draft,
                                                      use_quic):
     """No delivery timeout: the relay's lag limit is the budget. Two groups
     back take longer than it to send, so the fill gives way to live, and
-    ends at its first object older than the limit. No live object is lost
-    and the fill's objects come in order."""
+    ends, CANCELLED, at its first object older than the limit. No live
+    object is lost and the fill's objects come in order."""
     monkeypatch.setattr(relay, "_lag_limit", 0.6)
     async with _path(_port(16, draft, use_quic, "relay"), draft, use_quic,
                      "relay") as v:
@@ -496,7 +497,7 @@ async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, draft,
         async with asyncio.timeout(3):
             while rid not in codes:
                 await asyncio.sleep(0.005)
-        assert codes[rid] == StreamResetCode.DELIVERY_TIMEOUT
+        assert codes[rid] == StreamResetCode.CANCELLED
         await asyncio.sleep(2)
         got = _fill_in_order(v, rid)
         assert got and got[0] == (ok.largest_group_id - 2) * _GROUP
@@ -510,7 +511,7 @@ async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, draft,
 async def test_a_joining_fetch_gives_way_inside_a_delivery_timeout(
         draft, use_quic):
     """A draft 18 joining FETCH carries no delivery timeout; its
-    subscription's is its budget."""
+    subscription's is its budget, and it ends CANCELLED."""
     if draft >= 20:
         pytest.skip("draft 18 joining FETCH")
     async with _path(_port(17, draft, use_quic, "relay"), draft, use_quic,
@@ -521,7 +522,7 @@ async def test_a_joining_fetch_gives_way_inside_a_delivery_timeout(
         async with asyncio.timeout(3):
             while rid not in codes:
                 await asyncio.sleep(0.005)
-        assert codes[rid] == StreamResetCode.DELIVERY_TIMEOUT
+        assert codes[rid] == StreamResetCode.CANCELLED
         await asyncio.sleep(2)
         assert _fill_in_order(v, rid)
         v.check_live("a", ok)
@@ -591,3 +592,106 @@ async def test_a_fill_s_own_subscriber_priority_ranks_it(prio, draft,
             assert v.late("a", start) < 0.2 and v.late("b", start) < 0.2
             assert sum(at < done for at, *_ in v.live["a"]) > \
                 0.5 * _PER_S * (done - start)
+
+
+async def _gave_way(places, timeout=3.0):
+    async with asyncio.timeout(timeout):
+        while not places or not places[0].yielded:
+            await asyncio.sleep(0.005)
+    return places[0]
+
+
+@_RELAY_PATHS
+async def test_a_fill_that_gives_way_inside_its_budget_comes_whole(
+        monkeypatch, draft, use_quic):
+    """It gives way at once (a test share of the budget) and its objects
+    stay inside the lag limit: the rest of it comes in the link's spare
+    room, after newer live objects, and nothing is lost or reset."""
+    monkeypatch.setattr(delivery, "FILL_YIELD", 0.02)
+    places = _places(monkeypatch)
+    async with _path(_port(22, draft, use_quic, "relay"), draft, use_quic,
+                     "relay") as v:
+        codes = _reset_codes(v.session)
+        await _half_a_group(v)
+        ok, rid = await v.join()
+        place = await _gave_way(places)
+        done = await _whole(v, rid, ok.largest_group_id,
+                            ok.largest_object_id)
+        await asyncio.sleep(1)
+        assert not place.ended and rid not in codes
+        _fill_in_order(v, rid)
+        assert any(at < done for at, *_ in v.live["a"])
+        v.check_live("a", ok)
+        v.check_live("b")
+
+
+@_RELAY_PATHS
+async def test_a_short_budget(monkeypatch, draft, use_quic):
+    """A 0.3 s lag limit: the open group's fill takes longer, so it gives
+    way and ends; live keeps inside the limit with nothing lost."""
+    monkeypatch.setattr(relay, "_lag_limit", 0.3)
+    async with _path(_port(23, draft, use_quic, "relay"), draft, use_quic,
+                     "relay") as v:
+        codes = _reset_codes(v.session)
+        start = await _half_a_group(v)
+        ok, rid = await v.join()
+        async with asyncio.timeout(3):
+            while rid not in codes:
+                await asyncio.sleep(0.005)
+        assert codes[rid] == StreamResetCode.CANCELLED
+        await asyncio.sleep(1.5)
+        _fill_in_order(v, rid)
+        v.check_live("a", ok)
+        v.check_live("b")
+        assert v.late("a", start) < 0.4
+
+
+@_RELAY_PATHS
+async def test_a_fill_cancelled_after_it_gave_way(monkeypatch, draft,
+                                                  use_quic):
+    """FETCH_CANCEL, or STOP_SENDING on a fill, once it gave way: nothing
+    more of it comes, live goes on."""
+    monkeypatch.setattr(delivery, "FILL_YIELD", 0.02)
+    places = _places(monkeypatch)
+    async with _path(_port(24, draft, use_quic, "relay"), draft, use_quic,
+                     "relay", _TIGHT) as v:
+        await _half_a_group(v)
+        ok, rid = await v.join(back=2)
+        place = await _gave_way(places)
+        async with asyncio.timeout(3):
+            while not v.fetched.get(rid):
+                await asyncio.sleep(0.005)
+        await _cancel(v, rid, draft)
+        await asyncio.sleep(1.5)
+        n = len(v.fetched.get(rid, ()))
+        await asyncio.sleep(0.5)
+        assert len(v.fetched.get(rid, ())) == n
+        assert not place.ended
+        _fill_in_order(v, rid)
+        v.check_live("a", ok)
+        v.check_live("b")
+
+
+@_RELAY_PATHS
+async def test_a_joining_fetch_outlives_its_subscription_after_giving_way(
+        monkeypatch, draft, use_quic):
+    """The subscription ends once its joining FETCH gave way: the FETCH
+    leaves live's order, is no longer held to the subscription's budget,
+    and comes whole."""
+    if draft >= 20:
+        pytest.skip("draft 18 joining FETCH")
+    monkeypatch.setattr(delivery, "FILL_YIELD", 0.02)
+    places = _places(monkeypatch)
+    async with _path(_port(25, draft, use_quic, "relay"), draft, use_quic,
+                     "relay") as v:
+        codes = _reset_codes(v.session)
+        await _half_a_group(v)
+        ok, rid = await v.join()
+        place = await _gave_way(places)
+        v.session.unsubscribe(ok.request_id)
+        await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
+        await asyncio.sleep(0.5)
+        assert place.own and not place.watched and not place.ended
+        assert rid not in codes
+        _fill_in_order(v, rid)
+        v.check_live("b")

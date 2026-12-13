@@ -528,8 +528,8 @@ class _Watched(_Session):
     """Takes `sent` bytes of stream 3 into packets; the fill on it is
     FETCH 4 while `sending`; logs ('reset', code, kept)."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, draft=22):
+        super().__init__(draft)
         self.sent, self.sending = 0, True
         self._quic.tx_sent_bytes = lambda _sid: self.sent
         self._served_fetch_streams = {}
@@ -541,13 +541,14 @@ class _Watched(_Session):
         return 3 if self.sending and request_id == 4 else None
 
 
-def _watched(s, *, first=True, opened=True):
-    place = FillPlace(9, _ASC, _ASC if first else _DESC, (5, 0), (5, 9),
-                      (5, 9), fetch=False)
+def _watched(s, order=_ASC, sub_order=_ASC, *, opened=True, fetch=False):
+    place = FillPlace(9, order, sub_order, (3, 0), (5, 9), (5, 9),
+                      fetch=fetch)
     place.session, place.watched = s, True
     place.sub_band = lambda: 50
     if opened:
         place.stream_id = 3
+        s._served_fetch_streams[4] = 3
     fills = FillStreams(s)
     fills.keep(4, place)
     return fills, place
@@ -569,14 +570,18 @@ def test_a_fill_gives_way_once_live_waited_most_of_its_budget():
     assert fills.watch(100.0, 98.4, 2.0) == 99.6 + 2.0
     assert place.yielded and place.budget == 2.0
     assert s.log == [("chain", 9, FILL_BEHIND)]
-    assert place.rank(5) == FILL_BEHIND
+    assert place.rank(5) == FILL_BEHIND and place.ranked == FILL_BEHIND
     assert s.drained.is_set()
 
 
 @pytest.mark.parametrize("sent, kept", [(5, 5), (110, 110), (125, 120)])
-def test_one_that_gave_way_ends_at_its_first_stale_object(sent, kept):
-    """Reset with DELIVERY_TIMEOUT, keeping its header and the objects
-    taken whole."""
+@pytest.mark.parametrize("timed, code", [
+    (True, StreamResetCode.DELIVERY_TIMEOUT),
+    (False, StreamResetCode.CANCELLED)])
+def test_one_that_gave_way_ends_at_its_first_stale_object(sent, kept, timed,
+                                                          code):
+    """It keeps its header and the objects taken whole. DELIVERY_TIMEOUT
+    only where the budget is the delivery timeout it inherits."""
     s = _Watched()
     fills, place = _watched(s)
     place.taken = 5
@@ -584,12 +589,22 @@ def test_one_that_gave_way_ends_at_its_first_stale_object(sent, kept):
     s.sent = sent
     place.give_way(2.0)
     s.log.clear()
-    fills.watch(100.0, 98.0, 2.0)
-    assert s.log == [("reset", StreamResetCode.DELIVERY_TIMEOUT, kept)]
-    assert place.ended and not place.ends
+    fills.watch(100.0, 98.0, 2.0, timed)
+    assert s.log == [("reset", code, kept)]
+    assert place.ended and not place.ends and 4 not in s._served_fetch_streams
     s.sending = False
-    fills.watch(100.0, 98.0, 2.0)
+    fills.watch(100.0, 98.0, 2.0, timed)
     assert not fills
+
+
+def test_a_joining_fetch_never_ends_as_a_delivery_timeout():
+    """A draft 18 FETCH carries no delivery timeout, its subscription's
+    budget aside."""
+    s = _Watched(18)
+    fills, place = _watched(s, fetch=True)
+    place.ends.append((110, 90.0))
+    fills.watch(100.0, 98.0, 2.0, True)
+    assert s.log[-1] == ("reset", StreamResetCode.CANCELLED, 0)
 
 
 def test_one_whose_transport_takes_nothing_gives_way_and_ends():
@@ -603,15 +618,60 @@ def test_one_whose_transport_takes_nothing_gives_way_and_ends():
     assert fills.watch(99.9, 99.0, 1.2) == 100.2 and place.yielded
     assert s.log == [("chain", 9, FILL_BEHIND)]
     fills.watch(100.3, 99.0, 1.2)
-    assert s.log[-1] == ("reset", StreamResetCode.DELIVERY_TIMEOUT, 5)
+    assert s.log[-1] == ("reset", StreamResetCode.CANCELLED, 5)
 
 
 def test_objects_of_unknown_arrival_never_end_it():
     s = _Watched()
     fills, place = _watched(s)
-    place.ends.extend([(110, None), (120, 1.0)])
+    place.ends.extend([(110, None), (120, None)])
     assert fills.watch(100.0, 90.0, 2.0) is None
     assert place.yielded and not place.ended
+    place.ends.append((130, 99.5))
+    assert fills.watch(100.0, 90.0, 2.0) == 101.5 and not place.ended
+
+
+def test_the_oldest_object_held_decides_not_only_the_next():
+    """A descending fill that gave way in its open group queues older
+    groups behind the rest of it."""
+    s = _Watched()
+    fills, place = _watched(s, _DESC)
+    place.ends.extend([(110, 99.5), (120, 99.6), (130, 98.1)])
+    assert fills.watch(100.0, 98.0, 2.0) == 98.1 + 2.0
+    assert place.yielded and not place.ended
+    fills.watch(100.0, 97.0, 2.0)
+    assert not place.ended
+    fills.watch(100.2, 97.0, 2.0)
+    assert place.ended
+
+
+async def test_a_fill_already_behind_live_never_gives_way_nor_ends():
+    """A descending fill in its older groups, or an ascending one under a
+    descending subscription before its open group, is behind live: it
+    never held live, so a link dip does not end it."""
+    for order, sub_order, groups in ((_DESC, _ASC, (5, 4, 3)),
+                                     (_ASC, _DESC, (3, 4))):
+        s = _Watched()
+        fills, place = _watched(s, order, sub_order)
+        await s.serve_fetch(4, s.objects(*groups), place=place,
+                            group_order=order)
+        assert place.ranked == FILL_BEHIND
+        s._served_fetch_streams[4] = 3
+        place.ends.extend([(110, 90.0), (120, 90.1)])
+        s.log.clear()
+        assert fills.watch(100.0, 90.0, 2.0) is None
+        assert not place.yielded and not place.ended and s.log == []
+
+
+async def test_moving_before_live_runs_the_check_again():
+    """Ascending under a descending subscription: its older groups wait
+    behind live, then its open group goes before it."""
+    s = _Watched()
+    _fills, place = _watched(s, _ASC, _DESC)
+    calls = []
+    place.on_ahead = lambda: calls.append(place.ranked)
+    await s.serve_fetch(4, s.objects(3, 4, 5), place=place)
+    assert calls == [10] and place.ahead()
 
 
 def test_a_fill_out_of_live_s_order_is_left_alone():
@@ -626,6 +686,22 @@ def test_a_fill_out_of_live_s_order_is_left_alone():
     fills, place = _watched(s)
     place.chain = 0
     assert fills.watch(100.0, 90.0, 2.0) is None and not place.yielded
+
+
+def test_a_joining_fetch_that_gave_way_and_outlives_its_subscription():
+    """It leaves for its own band and is no longer held to the
+    subscription's budget."""
+    s = _Watched(18)
+    fills, place = _watched(s, fetch=True)
+    place.prio, place.own_band = 128, lambda _p: 70
+    place.ends.append((110, 99.0))
+    fills.watch(100.0, 98.0, 1.0)
+    assert place.yielded and not place.ended
+    fills.part()
+    assert place.own and not place.watched and not place.yielded
+    assert not place.ends and not place.stale(1.0, 100.0)
+    fills.keep(4, place)
+    assert fills.watch(200.0, 98.0, 1.0) is None and not place.ended
 
 
 async def test_one_that_gave_way_before_its_stream_opened_starts_behind():
@@ -646,17 +722,41 @@ def _aged(s, *ages):
                           arrival=now - age)
 
 
+def _head(s):
+    return len(FetchHeader(request_id=4).serialize(prof=s._profile).data)
+
+
 async def test_serve_fetch_ends_one_that_gave_way_at_a_stale_object():
     s = _Watched()
     _fills, place = _watched(s)
     place.give_way(1.0)
     s.log.clear()
     await s.serve_fetch(4, _aged(s, 0.2, 0.3, 1.5, 0.1), place=place)
-    head = len(FetchHeader(request_id=4).serialize(prof=s._profile).data)
-    assert s.log[-1] == ("reset", StreamResetCode.DELIVERY_TIMEOUT, head)
+    assert s.log[-1] == ("reset", StreamResetCode.CANCELLED, _head(s))
     assert [x for x in s.log if x[0] == "obj"] == [("obj", k)
                                                    for k in range(3)]
     assert len(place.ends) == 0 and 4 not in s._served_fetch_streams
+
+
+async def test_a_watched_fill_s_delivery_timeout_keeps_what_was_sent():
+    """#574's expiry goes through the place's end: the objects taken into
+    packets are kept whatever reset comes first."""
+    s = _Watched()
+    _fills, place = _watched(s)
+    objs = _aged(s, 0.1, 0.1, 2.0)
+    task = asyncio.ensure_future(s.serve_fetch(4, objs, place=place,
+                                               delivery_timeout=1.0))
+    await asyncio.wait_for(task, 1)
+    first = place.taken
+    assert s.log[-1][:2] == ("reset", StreamResetCode.DELIVERY_TIMEOUT)
+    assert s.log[-1][2] == first == _head(s)
+    s2 = _Watched()
+    _fills, place2 = _watched(s2)
+    s2.sent = 10 ** 6
+    await s2.serve_fetch(4, _aged(s2, 0.1, 0.1, 2.0), place=place2,
+                         delivery_timeout=1.0)
+    assert s2.log[-1][:2] == ("reset", StreamResetCode.DELIVERY_TIMEOUT)
+    assert s2.log[-1][2] > _head(s2)
 
 
 async def test_serve_fetch_notes_where_each_object_ends_only_if_watched():
@@ -685,6 +785,65 @@ async def test_a_write_waiting_for_room_stops_when_the_fill_ends():
     place.end(4)
     await asyncio.wait_for(task, 1)
     assert s.log[-1][0] == "reset" and ("obj", 1) not in s.log
+
+
+async def test_an_object_that_ages_during_the_wait_is_not_written():
+    s = _Watched()
+    s._session = SimpleNamespace(tx_max_inflight_bytes=1000)
+    _fills, place = _watched(s)
+    place.give_way(1.0)
+    s.queued = 5000
+    task = asyncio.ensure_future(
+        s.serve_fetch(4, _aged(s, 0.5, 0.5), place=place))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()
+    place.budget = 0.2
+    s.queued = 0
+    s.drained.set()
+    await asyncio.wait_for(task, 1)
+    assert s.log[-1][:2] == ("reset", StreamResetCode.CANCELLED)
+
+
+def test_a_cancelled_stream_is_not_reset_again():
+    s = _Watched()
+    assert not s._expire_fetch(4, 3, 5, "test")
+    assert s.log == []
+    s._served_fetch_streams[4] = 3
+    assert s._expire_fetch(4, 3, 5, "test", StreamResetCode.CANCELLED)
+    assert s.log == [("reset", StreamResetCode.CANCELLED, 5)]
+
+
+async def test_the_lane_s_deadline_holds_when_the_fill_check_fails(
+        monkeypatch):
+    """The relay's lane check marks a late lane whatever its fills do."""
+    from aiomoqt.tests import test_relay_lane_time_shed as shed
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lane_due", [])
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    viewer = shed._Viewer()
+    track = relay._RelayedTrack(((b"ns",), b"video"))
+    try:
+        d = track.add_downstream(viewer, 1, 1)
+        lane = track._lane(d)
+        t = time.monotonic()
+        # The oldest live object held arrived 3 s ago.
+        lane._oldest_born = lambda: t - 3
+        place = FillPlace(9, _ASC, _ASC, (0, 0), (0, 4), (0, 4),
+                          fetch=False)
+        d.filling.keep(4, place)
+        seen = []
+
+        def boom(_self, *a):
+            seen.append(a)
+            raise RuntimeError("fill check")
+        monkeypatch.setattr(FillStreams, "watch", boom)
+        lane.check_time(t)
+        assert seen and lane.late
+        assert seen[0][1:] == (t - 3, 1.0, False)
+    finally:
+        track.close()
 
 
 @_SIDES
