@@ -2050,6 +2050,8 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Until when it joins no fanout, having fallen behind; 0 for none.
         self._cold_until = 0.0
+        # Its deadline is a delivery timeout, not --lag-limit.
+        self.timed = False
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2154,8 +2156,7 @@ class _RelayLane(SendLane):
         if not fills:
             return at
         try:
-            fill_at = fills.watch(now, oldest, deadline,
-                                  deadline == self.track._timeout_s(self.d))
+            fill_at = fills.watch(now, oldest, deadline, self.timed)
         except Exception:
             logger.debug("relay: fill check failed", exc_info=True)
             return at
@@ -3034,9 +3035,11 @@ class _RelayedTrack:
     def time_lane(self, d) -> None:
         """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
         capped by MAX_CACHE_DURATION; and its subgroup timer."""
-        if d.lane is not None:
-            d.lane.deadline = _tightest(self._timeout_s(d) or _lag_limit,
-                                        self._max_age_s())
+        lane = d.lane
+        if lane is not None:
+            timeout, age = self._timeout_s(d), self._max_age_s()
+            lane.timed = bool(timeout) and (age is None or timeout <= age)
+            lane.deadline = _tightest(timeout or _lag_limit, age)
         self._time_subgroups(d)
 
     def _time_subgroups(self, d) -> None:

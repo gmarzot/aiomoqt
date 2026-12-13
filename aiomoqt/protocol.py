@@ -6357,7 +6357,8 @@ class _MOQTSessionMixin:
         band; None leaves the session default. `place` ranks the stream
         among its subscription's live streams and gives its band; once it
         has given way to live, an object older than its budget ends the
-        stream as a delivery timeout does. `delivery_timeout`, in seconds,
+        stream the same way, CANCELLED unless that budget is a delivery
+        timeout the fill inherits. `delivery_timeout`, in seconds,
         is a fill's OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
         `arrival` is older is not sent, and the stream is reset with
         DELIVERY_TIMEOUT."""
@@ -6377,7 +6378,6 @@ class _MOQTSessionMixin:
         head = header.serialize(prof=self._profile).data
         watched = place is not None and place.watched
         if watched:
-            place.taken = offset = len(head)
             used, cap = self._fill_cap()
         try:
             await self.stream_write_drain(stream_id, head)
@@ -6391,33 +6391,27 @@ class _MOQTSessionMixin:
                     group = obj.group_id
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
-                if watched:
-                    if cap and used(stream_id) > cap:
-                        # stream_write_drain()'s wait, which an end ends.
-                        await self._stream_sent(stream_id, cap // 2,
-                                                lambda: place.ended)
-                    if place.yielded and place.stale(obj.arrival,
-                                                     time.monotonic()):
-                        place.end(request_id)
-                    if place.ended:
+                if watched and cap and used(stream_id) > cap:
+                    # stream_write_drain()'s wait, which a reset here ends.
+                    await self._stream_sent(
+                        stream_id, cap // 2, lambda: self._served_fetch_streams
+                        .get(request_id) != stream_id)
+                    if self._served_fetch_streams.get(request_id) != stream_id:
                         return stream_id
-                if (delivery_timeout is not None and obj.arrival is not None
-                        and time.monotonic() - obj.arrival > delivery_timeout):
-                    if watched and place.watched:
-                        place.end(request_id, timed=True)
-                    else:
-                        self._expire_fetch(
-                            request_id, stream_id, len(head),
-                            f"at {obj.group_id}.{obj.object_id}, past its "
-                            f"delivery timeout")
+                yielded = place is not None and place.yielded
+                limit = place.budget if yielded else delivery_timeout
+                if (limit is not None and obj.arrival is not None
+                        and time.monotonic() - obj.arrival > limit):
+                    code = (place.reset_code() if yielded
+                            else StreamResetCode.DELIVERY_TIMEOUT)
+                    self._expire_fetch(
+                        request_id, stream_id, len(head),
+                        f"at {obj.group_id}.{obj.object_id}, past its "
+                        f"{limit:.2f} s budget", code)
                     return stream_id
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
                 await self.stream_write_drain(stream_id, buf.data)
-                if watched:
-                    offset += len(buf.data)
-                    if place.watched:
-                        place.ends.append((offset, obj.arrival))
                 if fetch_log.isEnabledFor(TRACE):
                     fetch_log.log(
                         TRACE, f"MOQT stream({stream_id}): fetch object "
@@ -6483,8 +6477,8 @@ class _MOQTSessionMixin:
         if want != rank:
             if rank is not None and not place.yielded:
                 # What it holds of the groups before keeps their place.
-                await self._stream_sent(
-                    stream_id, stop=lambda: place.yielded or place.ended)
+                await self._stream_sent(stream_id,
+                                        stop=lambda: place.yielded)
                 want = place.rank(group)
             retry = self.PLACE_TRIES
         if not place.chain:

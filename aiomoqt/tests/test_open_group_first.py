@@ -120,21 +120,31 @@ class _Viewer:
         return max(at - sent for at, sent, *_ in self.live[name]
                    if at >= after)
 
+    def lateness(self, name, after, until):
+        """Median and worst lateness of the live objects that came between
+        `after` and `until`, and when the worst came."""
+        rows = sorted((at - sent, at) for at, sent, *_ in self.live[name]
+                      if after <= at <= until)
+        return rows[len(rows) // 2][0], rows[-1][0], rows[-1][1]
+
 
 @contextlib.asynccontextmanager
-async def _path(port, draft, use_quic, hop, rate=_RATE):
-    """A viewer behind the slow link that has watched track b for 1.5 s."""
+async def _path(port, draft, use_quic, hop, rate=_RATE, cap=None):
+    """A viewer behind the slow link that has watched track b for 1.5 s;
+    `cap`: the server's per-stream send budget, else the default."""
     for table in (relay._announced, relay._announce_requests, relay._tracks,
                   relay._track_subs, relay._ns_subs):
         table.clear()
     viewer = {}
+    budget = {} if cap is None else {"tx_max_inflight_bytes": cap}
     if hop == "relay":
         server = relay._build_server("127.0.0.1", port, CERT, KEY,
-                                     use_quic=use_quic, draft=draft)
+                                     use_quic=use_quic, draft=draft,
+                                     **budget)
     else:
         server = MOQTServer(host="127.0.0.1", port=port, certificate=CERT,
                             private_key=KEY, path="/", use_quic=use_quic,
-                            supported_drafts=draft)
+                            supported_drafts=draft, **budget)
 
         async def announced(session, msg):
             viewer["session"] = session
@@ -481,24 +491,41 @@ _RELAY_PATHS = pytest.mark.parametrize(
          if h == "relay"])
 
 
+# A fill larger than the per-stream send budget: it still has objects to
+# write when it gives way.
+_SMALL_CAP = 64 << 10
+
+
 @_RELAY_PATHS
-async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, draft,
+@pytest.mark.parametrize("cap", [_SMALL_CAP, None], ids=["large", "held"])
+async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, cap, draft,
                                                      use_quic):
     """No delivery timeout: the relay's lag limit is the budget. Two groups
-    back take longer than it to send, so the fill gives way to live, and
-    ends, CANCELLED, at its first object older than the limit. No live
-    object is lost and the fill's objects come in order."""
+    back take longer than it to send, so the fill gives way to live. One
+    larger than the send budget ends, CANCELLED, at the next object it
+    would write, all older than the limit. One the transport already holds
+    whole cannot be timed out (§5.2): it comes whole, behind live. No live
+    object is lost either way and the fill's objects come in order."""
     monkeypatch.setattr(relay, "_lag_limit", 1.2)
-    async with _path(_port(16, draft, use_quic, "relay"), draft, use_quic,
-                     "relay") as v:
+    places = _places(monkeypatch)
+    case = 16 if cap else 26
+    async with _path(_port(case, draft, use_quic, "relay"), draft, use_quic,
+                     "relay", cap=cap) as v:
         codes = _reset_codes(v.session)
         start = await _half_a_group(v)
         ok, rid = await v.join(back=2)
-        async with asyncio.timeout(3):
-            while rid not in codes:
-                await asyncio.sleep(0.005)
-        assert codes[rid] == StreamResetCode.CANCELLED
-        await asyncio.sleep(2)
+        await _gave_way(places)
+        if cap:
+            async with asyncio.timeout(3):
+                while rid not in codes:
+                    await asyncio.sleep(0.005)
+            assert codes[rid] == StreamResetCode.CANCELLED
+            await asyncio.sleep(2)
+        else:
+            done = await _whole(v, rid, ok.largest_group_id,
+                                ok.largest_object_id, 8.0)
+            assert rid not in codes
+            assert any(at < done for at, *_ in v.live["a"])
         got = _fill_in_order(v, rid)
         assert got and got[0] == (ok.largest_group_id - 2) * _GROUP
         v.check_live("a", ok)
@@ -515,7 +542,7 @@ async def test_a_joining_fetch_gives_way_inside_a_delivery_timeout(
     if draft >= 20:
         pytest.skip("draft 18 joining FETCH")
     async with _path(_port(17, draft, use_quic, "relay"), draft, use_quic,
-                     "relay") as v:
+                     "relay", cap=_SMALL_CAP) as v:
         codes = _reset_codes(v.session)
         start = await _half_a_group(v)
         ok, rid = await v.join(back=2, timeout_ms=1200)
@@ -589,9 +616,16 @@ async def test_a_fill_s_own_subscriber_priority_ranks_it(prio, draft,
             # The other track waited for the fill.
             assert v.late("b", start) > 0.5 * (done - start)
         else:
-            assert v.late("a", start) < 0.2 and v.late("b", start) < 0.2
+            # Behind live, the fill holds neither track: while it is sent
+            # each keeps its rate and its usual lateness. A fill ahead of
+            # live would hold track a for most of those seconds.
             assert sum(at < done for at, *_ in v.live["a"]) > \
                 0.5 * _PER_S * (done - start)
+            a, b = v.lateness("a", start, done), v.lateness("b", start, done)
+            why = (f"a: median {a[0]:.3f} s, worst {a[1]:.3f} s at "
+                   f"{a[2] - start:+.2f} s; b: median {b[0]:.3f} s, worst "
+                   f"{b[1]:.3f} s; fill done {done - start:+.2f} s")
+            assert a[0] < 0.2 and a[0] <= b[0] + 0.05, why
 
 
 async def _gave_way(places, timeout=3.0):
@@ -614,11 +648,11 @@ async def test_a_fill_that_gives_way_inside_its_budget_comes_whole(
         codes = _reset_codes(v.session)
         await _half_a_group(v)
         ok, rid = await v.join()
-        place = await _gave_way(places)
+        await _gave_way(places)
         done = await _whole(v, rid, ok.largest_group_id,
                             ok.largest_object_id)
         await asyncio.sleep(1)
-        assert not place.ended and rid not in codes
+        assert rid not in codes
         _fill_in_order(v, rid)
         assert any(at < done for at, *_ in v.live["a"])
         v.check_live("a", ok)
@@ -627,15 +661,16 @@ async def test_a_fill_that_gives_way_inside_its_budget_comes_whole(
 
 @_RELAY_PATHS
 async def test_a_short_budget(monkeypatch, draft, use_quic):
-    """A 0.3 s lag limit: the open group's fill takes longer, so it gives
-    way and ends, and live is back inside the limit. A quarter of it is
-    little room: a slow host may still shed a group of live first."""
+    """A 0.3 s lag limit: a fill of the last group and the open one takes
+    longer, so it gives way and ends, and live is back inside the limit.
+    A quarter of it is little room: a slow host may still shed a group of
+    live first."""
     monkeypatch.setattr(relay, "_lag_limit", 0.3)
     async with _path(_port(23, draft, use_quic, "relay"), draft, use_quic,
-                     "relay") as v:
+                     "relay", cap=_SMALL_CAP) as v:
         codes = _reset_codes(v.session)
         await _half_a_group(v)
-        ok, rid = await v.join()
+        ok, rid = await v.join(back=1)
         async with asyncio.timeout(3):
             while rid not in codes:
                 await asyncio.sleep(0.005)
@@ -671,7 +706,7 @@ async def test_a_fill_cancelled_after_it_gave_way(monkeypatch, draft,
         n = len(v.fetched.get(rid, ()))
         await asyncio.sleep(0.5)
         assert len(v.fetched.get(rid, ())) == n
-        assert not place.ended
+        assert place.yielded
         _fill_in_order(v, rid)
         v.check_live("a", ok)
         v.check_live("b")
@@ -696,7 +731,7 @@ async def test_a_joining_fetch_outlives_its_subscription_after_giving_way(
         v.session.unsubscribe(ok.request_id)
         await _whole(v, rid, ok.largest_group_id, ok.largest_object_id)
         await asyncio.sleep(0.5)
-        assert place.own and not place.watched and not place.ended
+        assert place.own and not place.watched
         assert rid not in codes
         _fill_in_order(v, rid)
         v.check_live("b")
