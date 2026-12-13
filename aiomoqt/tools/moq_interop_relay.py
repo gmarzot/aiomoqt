@@ -213,8 +213,8 @@ from aiomoqt.messages.params import (RANGE_FILTERS, U64_MAX, D20ParamType,
 from aiomoqt.messages.publish import Publish
 from aiomoqt.messages.request import RequestError, RequestOk
 from aiomoqt.messages.subscribe import Subscribe, SubscribeOk
-from aiomoqt.track import (RESUBSCRIBE_MAX_S, SUBGROUP_DELIVERY_TIMEOUT,
-                           PublishedTrack, SubscribedTrack, _UNFILTERED,
+from aiomoqt.track import (SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack,
+                           SubscribedTrack, _UNFILTERED, resubscribe_wait,
                            _filter_window, _largest_object_param, _min_nonzero,
                            _location_window, _subscription_window)
 from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
@@ -2965,14 +2965,8 @@ class _RelayedTrack:
                 or self._finished or self._end_at is not None
                 or self.pending_publish is not None):
             return False
-        now = time.monotonic()
-        last = self._resubscribed_at
-        if last is not None and now - last < RESUBSCRIBE_MAX_S:
-            wait = min(max(1.0, 2 * self._resubscribe_wait),
-                       RESUBSCRIBE_MAX_S)
-        else:
-            wait = 0.0
-        self._resubscribe_wait = wait
+        wait = self._resubscribe_wait = resubscribe_wait(
+            self._resubscribed_at, self._resubscribe_wait, time.monotonic())
         ended = self.end_untimed("upstream too far behind")
         logger.info(f"relay: upstream {key} ended TOO_FAR_BEHIND: "
                     f"subscribing again at the live edge in {wait:g} s; "
@@ -2986,15 +2980,20 @@ class _RelayedTrack:
         timeout, which may not be given a gap; returns how many."""
         n = 0
         for d in list(self.downstream):
-            if self._timeout_s(d) or self._subgroup_ms(d):
-                continue
+            if not (self._timeout_s(d) or self._subgroup_ms(d)):
+                self._end_too_far(d, reason)
+                n += 1
+        return n
+
+    def _end_too_far(self, d, reason) -> None:
+        """End `d` with TOO_FAR_BEHIND: its streams reset, then
+        PUBLISH_DONE."""
+        if d in self.downstream:
             self.downstream.remove(d)
             self._ds_ver += 1
             self._hold_priority(d, release=True)
-            self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
-                      StreamResetCode.TOO_FAR_BEHIND, reason)
-            n += 1
-        return n
+        self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
+                  StreamResetCode.TOO_FAR_BEHIND, reason)
 
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""
@@ -3193,14 +3192,8 @@ class _RelayedTrack:
         delivery timeout: its streams reset, then PUBLISH_DONE
         TOO_FAR_BEHIND."""
         d = lane.d
-        if d is None or lane.stopped:
-            return
-        if d in self.downstream:
-            self.downstream.remove(d)
-            self._ds_ver += 1
-            self._hold_priority(d, release=True)
-        self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
-                  StreamResetCode.TOO_FAR_BEHIND, "too far behind")
+        if d is not None and not lane.stopped:
+            self._end_too_far(d, "too far behind")
 
     def end_downstream(self, d) -> None:
         """A subscription whose End is behind production (§5.1.2) ends
@@ -5589,12 +5582,17 @@ def _join_live_tracks(ns, session) -> None:
             _spawn(_subscribe_standby(track, session))
 
 
-async def _subscribe_standby(track, pub) -> None:
+async def _subscribe_standby(track, pub, again=False) -> bool:
     """§7.6: subscribe `pub`, a further publisher of the track's
     namespace, from the live edge. Its objects join the fan-out,
-    deduplicated by Location (§7.3)."""
-    if not _standby_wanted(track, pub):
-        return
+    deduplicated by Location (§7.3). `again`: `pub` is the serving
+    session, subscribed anew. True once it is a standby."""
+    if again:
+        if not (_session_live(pub) and not track._closed
+                and not track.finished):
+            return False
+    elif not _standby_wanted(track, pub):
+        return False
     key = track.key
     ns, track_name = key
     name = (track_name.decode() if isinstance(track_name, bytes)
@@ -5614,21 +5612,29 @@ async def _subscribe_standby(track, pub) -> None:
     except Exception as e:
         logger.info(f"relay: standby subscribe {key} failed: {e}")
         track._uncarry(feed)
-        return
+        return False
     finally:
         track._joining.discard(id(pub))
     feed.bound = True
     rid = getattr(feed.sub, "request_id", None)
     feed.props = _track_properties(pub, _subscribe_ok_for(pub, rid))
     if (track._closed or track.finished or not _session_live(pub)
+            or feed.sub.publish_done is not None
             or _mandatory(pub, feed.props)):
         feed.release(cancel=True)
         track._uncarry(feed)
-        return
+        return False
+    if (track.upstream_alias == feed.sub.track_alias
+            and _upstream_session(track) is pub):
+        # The alias is reused: its handlers are the new feed's.
+        track.upstream_alias = None
+        if track.feed is not None:
+            track.feed.bound = False
     track.add_standby(feed)
     logger.info(f"relay: standby upstream established ns={ns} "
                 f"track={name} alias={feed.sub.track_alias} -> "
                 f"{1 + len(track.standby)} publisher(s)")
+    return True
 
 
 async def _subscribe_warm(track, pub) -> None:
@@ -5839,62 +5845,20 @@ async def _resubscribe_upstream(track, key, session, wait, reason) -> None:
         await asyncio.sleep(wait)
     if track._closed or track.finished:
         return
-    ns, track_name = key
-    name = (track_name.decode() if isinstance(track_name, bytes)
-            else track_name)
-    feed = _Feed()
-    feed.sub = SubscribedTrack(
-        session, ns, name,
-        on_object=lambda m, n, ts, g, sg, f=feed: track.on_object(
-            m, n, ts, g, sg, feed=f),
-        on_done=lambda done, f=feed: _upstream_done(track, key, done, f))
-    why = None
-    if not _session_live(session):
-        why = "session closed"
+    if (await _subscribe_standby(track, session, again=True)
+            and track.fail_over(key, "subscribed again at the live edge")):
+        track._resubscribed_at = time.monotonic()
+        return
+    logger.info(f"relay: subscribing {key} again failed: ending the track")
+    if track._closed or track.finished:
+        return
+    if track.task is None and not track.attaching:
+        track.finish(status_code=SubscribeDoneCode.TOO_FAR_BEHIND,
+                     reason=reason)
+        track.close()
+        _drop_track(key, track)
     else:
-        track.merge.add(feed)
-        try:
-            await feed.sub.subscribe(timeout=10.0,
-                                     forward=0 if track.paused else 1)
-        except Exception as e:
-            why = str(e) or type(e).__name__
-            track._uncarry(feed)
-    if why is None:
-        feed.bound = True
-        feed.props = _track_properties(
-            session, _subscribe_ok_for(session, feed.sub.request_id))
-        if track._closed or track.finished:
-            feed.release(cancel=True)
-            track._uncarry(feed)
-            return
-        if (feed.sub.publish_done is not None or not _session_live(session)
-                or _mandatory(session, feed.props)):
-            feed.release(cancel=True)
-            track._uncarry(feed)
-            why = "ended at once"
-        else:
-            if (track.upstream_alias == feed.sub.track_alias
-                    and _upstream_session(track) is session):
-                # The alias is reused: its handlers are the new feed's.
-                track.upstream_alias = None
-                if track.feed is not None:
-                    track.feed.bound = False
-            track.add_standby(feed)
-            if track.fail_over(key, "subscribed again at the live edge"):
-                track._resubscribed_at = time.monotonic()
-                return
-            why = "not taken over"
-    logger.info(f"relay: subscribing {key} again failed ({why}): ending "
-                f"the track")
-    if not (track._closed or track.finished):
-        if track.task is None and not track.attaching:
-            track.finish(status_code=SubscribeDoneCode.TOO_FAR_BEHIND,
-                         reason=reason)
-            track.close()
-            _drop_track(key, track)
-        else:
-            track._enqueue_terminal(SubscribeDoneCode.TOO_FAR_BEHIND,
-                                    reason, key)
+        track._enqueue_terminal(SubscribeDoneCode.TOO_FAR_BEHIND, reason, key)
 
 
 def _published_track(session, request_id):

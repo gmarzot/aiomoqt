@@ -248,6 +248,15 @@ _DONE = "done"
 RESUBSCRIBE_MAX_S = 30.0
 
 
+def resubscribe_wait(last: Optional[float], wait: float, now: float) -> float:
+    """Seconds to wait before subscribing again after TOO_FAR_BEHIND: 0,
+    then 1, 2, 4 ... RESUBSCRIBE_MAX_S while each ending comes within
+    RESUBSCRIBE_MAX_S of the last try at `last`; `wait` is the last wait."""
+    if last is None or now - last >= RESUBSCRIBE_MAX_S:
+        return 0.0
+    return min(max(1.0, 2 * wait), RESUBSCRIBE_MAX_S)
+
+
 def _filter_window(filter_type, start_group, start_object, end_group,
                    largest) -> tuple:
     """The Locations a subscription filter admits, given the Largest
@@ -2840,12 +2849,8 @@ class SubscribedTrack(Track):
     async def _subscribe_again(self, done) -> None:
         """Subscribe again after `done`, a PUBLISH_DONE TOO_FAR_BEHIND."""
         loop = asyncio.get_running_loop()
-        last = self._resubscribed_at
-        if last is not None and loop.time() - last < RESUBSCRIBE_MAX_S:
-            self._resubscribe_wait = min(
-                max(1.0, 2 * self._resubscribe_wait), RESUBSCRIBE_MAX_S)
-        else:
-            self._resubscribe_wait = 0.0
+        self._resubscribe_wait = resubscribe_wait(
+            self._resubscribed_at, self._resubscribe_wait, loop.time())
         self.session._timing_watch.pop(self.track_alias, None)
         try:
             if self._resubscribe_wait:
