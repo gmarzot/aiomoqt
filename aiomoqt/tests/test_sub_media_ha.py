@@ -1463,6 +1463,52 @@ async def test_catalog_refused_without_ha_exits_at_once(monkeypatch, capsys,
     assert took < 5, (took, err)
 
 
+@requires_certs
+async def test_refused_catalog_joins_leave_no_pending_request(monkeypatch,
+                                                              tmp_path):
+    """d18: each refused catalog join takes its joining FETCH's reply, so
+    five refusals leave nothing in the session's pending requests."""
+    monkeypatch.setattr(broadcast, 'RETRY_FIRST_S', 0.05)
+    monkeypatch.setattr(broadcast, 'RETRY_MAX_S', 0.05)
+    ns = 'refused/pending'
+    relays = _Relays(tmp_path, 18, n=1)
+    pub = None
+    refused = []
+    join = broadcast.MediaSubscriber._join_catalog
+
+    async def counted(self, session):
+        try:
+            return await join(self, session)
+        except Exception:
+            refused.append(session)
+            raise
+    monkeypatch.setattr(broadcast.MediaSubscriber, '_join_catalog', counted)
+    try:
+        relays.start(0)
+        url = _url(relays.ports[0], True)
+        pub = _LocPublisher(ns, ['v'], [url], 18, True, _loc_objects(4))
+        await pub.connect(0)
+        _refuse_catalog(pub, 0)
+        async with contextlib.AsyncExitStack() as stack:
+            client = MOQTClient('127.0.0.1', relays.ports[0], path='/',
+                                use_quic=True, verify_tls=False,
+                                supported_drafts=18)
+            session = await stack.enter_async_context(client.connect())
+            await session.client_session_init()
+            sub = broadcast.MediaSubscriber(session, ns)
+            task = asyncio.ensure_future(sub.follow_catalog(session, url))
+            await _until(lambda: len(refused) >= 5, 10, "five refusals")
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert session._pending_requests == {}, session._pending_requests
+            assert sub.catalog_refusals.keys() == {url}
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+
+
 # -- hole filling, no I/O ------------------------------------------------------
 
 class _FakeSession:

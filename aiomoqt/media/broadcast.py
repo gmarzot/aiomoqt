@@ -631,7 +631,15 @@ class MediaSubscriber:
             on_object=self._on_catalog_object)
         session.register_fetch_object_handler(
             fetch_msg.request_id, self._on_catalog_fetch_object)
-        sub_ok = await session._await_response(sub_msg.request_id)
+        try:
+            sub_ok = await session._await_response(sub_msg.request_id)
+        except MOQTRequestError:
+            # Take the FETCH's reply too, so a retried refusal leaves
+            # nothing pending.
+            if fetch_msg.request_id != sub_msg.request_id:
+                with contextlib.suppress(MOQTRequestError):
+                    await session._await_routed(fetch_msg.request_id)
+            raise
         try:
             # From d20 the fill rides the SUBSCRIBE, already answered.
             if fetch_msg.request_id != sub_msg.request_id:
