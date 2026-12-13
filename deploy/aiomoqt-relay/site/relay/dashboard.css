@@ -342,17 +342,19 @@ td.empty { color: var(--faint); text-align: center; padding: 14px; }
 
 footer {
   margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--edge); color: var(--dim);
-  font-size: 13px;
+  font-size: 13px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
 }
 .foot-id { white-space: nowrap; }
 .foot-brand { margin-left: 8px; font-size: 9.5px; }
 .foot-brand .dot { width: 9px; height: 9px; margin-right: 7px; vertical-align: -1px; }
-/* Software and build details, quieter, after a rule. */
-.foot-meta {
-  margin-left: 14px; padding-left: 14px; border-left: 1px solid var(--edge); color: var(--faint);
-  font-size: 12px;
-}
+.foot-rule { width: 1px; align-self: stretch; background: var(--edge); }
+.foot-meta { color: var(--faint); font-size: 12px; }
 footer code { color: var(--faint); }
+.ver-badge {
+  display: inline-block; border: 1px solid var(--edge); border-radius: 5px; padding: 0 7px;
+  font: 11px/1.6 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; color: var(--faint);
+}
+a.ver-badge:hover { color: var(--dim); border-color: var(--faint); text-decoration: none; }
 footer [data-versions]:empty { display: none; }
 
 /* Namespaces and tracks side by side only where each gets about 740 px. */
