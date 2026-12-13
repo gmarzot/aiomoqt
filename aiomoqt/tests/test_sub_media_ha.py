@@ -14,7 +14,7 @@ import jsonschema
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.media import Catalog, CatalogTrack
+from aiomoqt.media import CATALOG_TRACK_NAME, Catalog, CatalogTrack
 from aiomoqt.media import broadcast
 from aiomoqt.media.broadcast import (
     FAILOVER, FIRST_OBJECT_SPAN_S, LEAD_WAIT_S, MERGE, MIN_LOSS_SPAN_S,
@@ -1092,11 +1092,11 @@ def _dial_late(monkeypatch, url, delay):
     monkeypatch.setattr(sub_media, '_keep_relay', late)
 
 
-def _failover_argv(monkeypatch, tmp_path, urls, draft, ns):
+def _failover_argv(monkeypatch, tmp_path, urls, draft, ns, *extra):
     monkeypatch.setattr(sys, 'argv', [
         'sub_media', *urls, '-k', '--draft', str(draft), '-N', ns,
         '--ha', FAILOVER, '--repair', '1500', '--out', str(tmp_path),
-        '--frame-log', str(tmp_path / 'frames.jsonl')])
+        '--frame-log', str(tmp_path / 'frames.jsonl'), *extra])
     return sub_media.parse_args()
 
 
@@ -1233,8 +1233,8 @@ async def test_relay_refusing_mid_run_is_asked_again_and_stands_by(
 async def test_every_relay_refusing_at_start_exits_2(monkeypatch, capsys,
                                                      tmp_path, draft,
                                                      use_quic):
-    """Both relays refuse the tracks: sub_media --ha failover exits 2 once
-    both have, well inside the setup timeout."""
+    """Both relays refuse the tracks: sub_media --ha failover keeps asking
+    and exits 2 at the setup timeout, naming each relay's refusal."""
     objects = _loc_objects(8)
     names = ['v', 'a']
     ns = 'ha-refused/all'
@@ -1249,7 +1249,8 @@ async def test_every_relay_refusing_at_start_exits_2(monkeypatch, capsys,
                             refusing={0, 1})
         await pub.connect(0)
         await pub.connect(1)
-        args = _failover_argv(monkeypatch, tmp_path, urls, draft, ns)
+        args = _failover_argv(monkeypatch, tmp_path, urls, draft, ns,
+                              '-t', '4')
         t0 = time.monotonic()
         with pytest.raises(SystemExit) as ex:
             async with asyncio.timeout(20):
@@ -1261,9 +1262,205 @@ async def test_every_relay_refusing_at_start_exits_2(monkeypatch, capsys,
         relays.close()
     err = capsys.readouterr().err
     assert ex.value.code == 2, err
-    assert 'error: request error' in err, err
+    assert 'no relay subscribed in 4 s' in err, err
+    for u in urls:
+        assert f"{u}: request error" in err, err
     assert {k for _t, k in refused} == set(urls), refused
-    assert took < 10, (took, err)
+    assert [k for _t, k in refused].count(urls[0]) >= 3, refused
+    assert 4 <= took < 10, (took, err)
+
+
+# -- sub_media --ha with a relay refusing the catalog -------------------------
+
+def _refuse_catalog(pub, i):
+    """The publisher's session to relay `i` refuses the catalog."""
+    pub.pubs[i].remove_track(CATALOG_TRACK_NAME)
+
+
+def _serve_catalog(pub, i):
+    p = pub.pubs[i]
+    p._by_name[CATALOG_TRACK_NAME] = p.catalog_track
+
+
+def _catalog_refusals(monkeypatch):
+    """Relay key of each refused catalog SUBSCRIBE."""
+    seen = []
+    join = broadcast.MediaSubscriber._join_catalog
+
+    async def spy(self, session):
+        try:
+            return await join(self, session)
+        except Exception:
+            seen.append(next((k for k, f in self.feeds.feeds.items()
+                              if f.session is session), None))
+            raise
+    monkeypatch.setattr(broadcast.MediaSubscriber, '_join_catalog', spy)
+    return seen
+
+
+def _ha_case(kind, ns, urls, draft, use_quic, tmp_path):
+    """(publisher, extra sub_media flags, track names) of a LOC (two
+    tracks) or MPEG-TS broadcast."""
+    if kind == 'loc':
+        names = ['v', 'a']
+        return (_LocPublisher(ns, names, urls, draft, use_quic,
+                              _loc_objects(16)), (), names)
+    return (_Publisher(ns, ['feed'], urls, draft, use_quic, _objects(16)),
+            ('--ts-out', str(tmp_path / 'out.ts')), ['feed'])
+
+
+def _feeds_made(monkeypatch, kind):
+    made = []
+    base = MediaFeeds if kind == 'loc' else MsftsFeeds
+
+    class Feeds(base):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(sub_media, base.__name__, Feeds)
+    return made
+
+
+def _objects_through(feeds, kind):
+    tfs = feeds.tracks.values() if kind == 'loc' else [feeds]
+    return [sum(tf.stats(u)['objects'] for u in tf.feeds) for tf in tfs]
+
+
+@requires_certs
+@pytest.mark.parametrize('kind, draft, use_quic, retry', [
+    ('loc', 18, True, False), ('loc', 22, False, False),
+    ('ts', 22, True, False), ('ts', 18, False, False),
+    ('loc', 22, True, True), ('ts', 18, False, True),
+], ids=['loc-d18-quic', 'loc-d22-wt', 'ts-d22-quic', 'ts-d18-wt',
+        'loc-d22-quic-retry', 'ts-d18-wt-retry'])
+async def test_catalog_refused_by_the_first_relay_up(monkeypatch, capsys,
+                                                     tmp_path, kind, draft,
+                                                     use_quic, retry):
+    """The first relay up refuses the catalog: sub_media --ha failover
+    takes it from the other relay and the media flows. With `retry` the
+    other relay refuses it throughout and the first serves it on a later
+    ask."""
+    ns = f'ha-catalog/{kind}'
+    relays = _Relays(tmp_path, draft)
+    made = _feeds_made(monkeypatch, kind)
+    refused = _catalog_refusals(monkeypatch)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        _dial_late(monkeypatch, urls[1], 0.5)
+        pub, extra, names = _ha_case(kind, ns, urls, draft, use_quic,
+                                     tmp_path)
+        await pub.connect(0)
+        await pub.connect(1)
+        _refuse_catalog(pub, 0)
+        if retry:
+            _refuse_catalog(pub, 1)
+            asyncio.get_running_loop().call_later(1.5, _serve_catalog,
+                                                  pub, 0)
+        sub = asyncio.ensure_future(sub_media.run(_failover_argv(
+            monkeypatch, tmp_path, urls, draft, ns, *extra)))
+        await _until(lambda: made and all(
+            n > 8 for n in _objects_through(made[0], kind))
+            and len(_objects_through(made[0], kind)) == len(names), 15,
+            "media flowing")
+        rc = await asyncio.wait_for(sub, 30)
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert urls[0] in refused, refused
+    if retry:
+        assert refused.count(urls[0]) >= 2 and urls[1] in refused, refused
+    else:
+        assert urls[1] not in refused, refused
+    if kind == 'loc':
+        frames = _frames(tmp_path / 'frames.jsonl')
+        for n in names:
+            assert any(f['track'] == n for f in frames), n
+    else:
+        assert (tmp_path / 'out.ts').stat().st_size > 0, err
+
+
+@requires_certs
+@pytest.mark.parametrize('kind, draft, use_quic', [
+    ('loc', 18, True), ('ts', 22, False),
+], ids=['loc-d18-quic', 'ts-d22-wt'])
+async def test_catalog_refused_by_every_relay_exits_2_at_the_timeout(
+        monkeypatch, capsys, tmp_path, kind, draft, use_quic):
+    """Both relays refuse the catalog: sub_media --ha asks again until the
+    setup timeout, then exits 2 naming each relay's last refusal."""
+    ns = f'ha-catalog-all/{kind}'
+    relays = _Relays(tmp_path, draft)
+    refused = _catalog_refusals(monkeypatch)
+    pub = None
+    try:
+        relays.start(0)
+        relays.start(1)
+        urls = [_url(p, use_quic) for p in relays.ports]
+        pub, extra, _ = _ha_case(kind, ns, urls, draft, use_quic, tmp_path)
+        await pub.connect(0)
+        await pub.connect(1)
+        _refuse_catalog(pub, 0)
+        _refuse_catalog(pub, 1)
+        args = _failover_argv(monkeypatch, tmp_path, urls, draft, ns,
+                              *extra, '-t', '4')
+        t0 = time.monotonic()
+        with pytest.raises(SystemExit) as ex:
+            async with asyncio.timeout(20):
+                await sub_media.run(args)
+        took = time.monotonic() - t0
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert ex.value.code == 2, err
+    assert 'no catalog received' in err, err
+    for u in urls:
+        assert f"{u}: request error" in err, err
+        assert refused.count(u) >= 3, refused
+    assert 4 <= took < 10, (took, err)
+
+
+@requires_certs
+@pytest.mark.parametrize('draft, use_quic', [(18, True), (22, False)],
+                         ids=['d18-quic', 'd22-wt'])
+async def test_catalog_refused_without_ha_exits_at_once(monkeypatch, capsys,
+                                                        tmp_path, draft,
+                                                        use_quic):
+    """One relay, no --ha: a refused catalog exits 2 at the refusal with
+    the "no publisher?" hint."""
+    ns = 'no-ha/catalog'
+    relays = _Relays(tmp_path, draft, n=1)
+    pub = None
+    try:
+        relays.start(0)
+        urls = [_url(relays.ports[0], use_quic)]
+        pub = _LocPublisher(ns, ['v'], urls, draft, use_quic,
+                            _loc_objects(8))
+        await pub.connect(0)
+        _refuse_catalog(pub, 0)
+        monkeypatch.setattr(sys, 'argv', [
+            'sub_media', urls[0], '-k', '--draft', str(draft), '-N', ns,
+            '--out', str(tmp_path)])
+        args = sub_media.parse_args()
+        t0 = time.monotonic()
+        with pytest.raises(SystemExit) as ex:
+            async with asyncio.timeout(20):
+                await sub_media.run(args)
+        took = time.monotonic() - t0
+    finally:
+        if pub is not None:
+            await pub.close()
+        relays.close()
+    err = capsys.readouterr().err
+    assert ex.value.code == 2, err
+    assert f"no publisher on '{ns}'?" in err, err
+    assert took < 5, (took, err)
 
 
 # -- hole filling, no I/O ------------------------------------------------------

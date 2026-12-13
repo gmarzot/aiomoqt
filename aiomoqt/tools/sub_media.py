@@ -1685,18 +1685,10 @@ async def run(args):
                                publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
-    # --ha on media tracks: the catalog through every relay up.
-    catalog_via: list = []
-    catalog_tasks: list = []
-
+    # The catalog through each relay or publisher session as it comes up.
     def _catalog_via(relay_session):
-        if (not isinstance(feeds, MediaFeeds) or sub is None
-                or sub.catalog is None or relay_session is session
-                or any(s is relay_session for s in catalog_via)):
-            return
-        catalog_via.append(relay_session)
-        catalog_tasks.append(asyncio.ensure_future(
-            sub.follow_catalog(relay_session)))
+        if sub is not None:
+            sub.catalog_via(relay_session)
 
     metrics = None
 
@@ -1807,18 +1799,16 @@ async def run(args):
             _status(f"  error: {e}{hint}")
             sys.exit(2)
         except asyncio.TimeoutError:
+            refused = ''.join(f"; {k}: {e}"
+                              for k, e in sub.catalog_refusals.items())
             _status(f"  error: no catalog received on "
                     f"'{args.namespace}' within "
-                    f"{_cli.setup_timeout(args)}s")
+                    f"{_cli.setup_timeout(args)}s{refused}")
             sys.exit(2)
         except RuntimeError as e:
             _status(f"  error: {e}")
             sys.exit(2)
         _status(f"  catalog: {[t.name for t in catalog.tracks]}")
-        if feeds is not None:
-            for f in list(feeds.feeds.values()):
-                if f.session is not None:
-                    _catalog_via(f.session)
         if ts_mode and not sub.tracks:
             entry, why = _ts_out_track(args, catalog)
             flag = '--ts-out' if args.ts_out else (
@@ -1923,7 +1913,7 @@ async def run(args):
                 metrics.close()
             if frame_log is not None:
                 frame_log.close()
-            for t in catalog_tasks:
+            for t in list(sub.catalog_tasks):
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
         if ts_mode:

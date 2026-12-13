@@ -542,8 +542,9 @@ class MediaSubscriber:
     receiver deadline (MediaOrder). With
     `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
-    mpeg2ts track, MediaFeeds every media track. follow_catalog() takes
-    the catalog through another relay as well. With `fec` (experimental)
+    mpeg2ts track, MediaFeeds every media track. With feeds of several
+    relays the catalog comes through each relay up (catalog_via()), the
+    first copy of each object kept. With `fec` (experimental)
     an mpeg2ts track whose catalog entry declares reed-solomon repair is
     taken with its repair tracks (FecMsftsTrackSubscriber); not with
     `feeds`.
@@ -588,6 +589,12 @@ class MediaSubscriber:
         self._delta_warned = False
         self.tracks: Dict[str, LocTrackSubscriber] = {}
         self._have_catalog = asyncio.Event()
+        # Sessions the catalog is joined through, their follow_catalog()
+        # tasks, and each relay's last catalog refusal.
+        self._via: list = []
+        self._joining = False
+        self.catalog_tasks: set = set()
+        self.catalog_refusals: Dict[Any, Exception] = {}
 
     def properties(self, name: str) -> Dict[int, Any]:
         """Merged Track Properties (0x0B unwrapped) of media track `name`;
@@ -596,25 +603,39 @@ class MediaSubscriber:
         return sub.properties if sub is not None else {}
 
     async def start(self, timeout: float = 10.0) -> Catalog:
-        """Join the catalog track (SUBSCRIBE + joining FETCH, msf-01 §5
-        — a late joiner needs the relay-cached complete catalog), await
-        the first one, subscribe its media tracks. When the peer can't
-        serve the fetch the subscription alone carries the catalog."""
+        """Join the catalog track (_join_catalog), await the first
+        catalog, subscribe its media tracks. With feeds of several relays
+        it is joined through every relay up (catalog_via()), a refusal
+        retried; else through `session`, a refusal raised."""
         if self.discover:
             await self._resolve_namespace(timeout)
-        self.session.on_fetch_object = self._on_catalog_fetch_object
-        sub_msg, fetch_msg = await self.session.join(
+        self._joining = True
+        if self.feeds is not None and len(self.feeds.feeds) > 1:
+            for f in list(self.feeds.feeds.values()):
+                if f.session is not None:
+                    self.catalog_via(f.session)
+        else:
+            self._via.append(self.session)
+            await self._join_catalog(self.session)
+        await asyncio.wait_for(self._have_catalog.wait(), timeout)
+        await self._subscribe_media()
+        return self.catalog
+
+    async def _join_catalog(self, session) -> None:
+        """SUBSCRIBE + joining FETCH for the catalog through `session`
+        (msf-01 §5: a late joiner needs the relay-cached complete
+        catalog). Raises the SUBSCRIBE's refusal; when the peer can't
+        serve the fetch the subscription alone carries the catalog."""
+        sub_msg, fetch_msg = await session.join(
             self.namespace, CATALOG_TRACK_NAME, joining_start=0,
             on_object=self._on_catalog_object)
-        sub_ok = await self.session._await_response(sub_msg.request_id)
-        alias = getattr(sub_ok, 'track_alias', None)
-        if alias is not None:
-            self.session.register_object_handler(
-                alias, self._on_catalog_object)
+        session.register_fetch_object_handler(
+            fetch_msg.request_id, self._on_catalog_fetch_object)
+        sub_ok = await session._await_response(sub_msg.request_id)
         try:
             # From d20 the fill rides the SUBSCRIBE, already answered.
             if fetch_msg.request_id != sub_msg.request_id:
-                await self.session._await_response(fetch_msg.request_id)
+                await session._await_response(fetch_msg.request_id)
         except MOQTRequestError as e:
             # Resubscribing would be a duplicate subscription (§5.1).
             if not getattr(sub_ok, 'content_exists', 0):
@@ -627,9 +648,6 @@ class MediaSubscriber:
                     f"fetch, and without it only a catalog still being "
                     f"republished will arrive — a late joiner to a settled "
                     f"broadcast gets nothing")
-        await asyncio.wait_for(self._have_catalog.wait(), timeout)
-        await self._subscribe_media()
-        return self.catalog
 
     async def _resolve_namespace(self, timeout: float) -> None:
         """Resolve `self.namespace` from a prefix to the namespace being
@@ -656,24 +674,37 @@ class MediaSubscriber:
                         f"prefix '{self.namespace}'")
         self.namespace = full
 
-    async def follow_catalog(self, session, retry_s: float = 1.0) -> None:
-        """Take the catalog through `session` too, another relay carrying
-        the broadcast, so it keeps coming when the first one is lost. A
-        refusal, as before the publisher reaches that relay, is retried
-        every `retry_s`; any other failure ends it."""
-        while True:
-            track = SubscribedTrack(session, self.namespace,
-                                    CATALOG_TRACK_NAME,
-                                    on_object=self._on_catalog_object,
-                                    timestamp_errors='report')
+    def catalog_via(self, session) -> None:
+        """Join the catalog through `session` too (follow_catalog()), once
+        start() has begun and unless already joined through it."""
+        if not self._joining or any(s is session for s in self._via):
+            return
+        self._via.append(session)
+        key = next((k for k, f in (self.feeds.feeds.items()
+                                   if self.feeds is not None else ())
+                    if f.session is session), None)
+        task = asyncio.ensure_future(self.follow_catalog(session, key))
+        self.catalog_tasks.add(task)
+        task.add_done_callback(self.catalog_tasks.discard)
+
+    async def follow_catalog(self, session, key=None) -> None:
+        """_join_catalog() through `session`, relay `key`. A refusal, as
+        before the publisher reaches that relay, is kept in
+        catalog_refusals[key] and retried RETRY_FIRST_S later, then twice
+        as long each time up to RETRY_MAX_S, while the session lasts; any
+        other failure ends it."""
+        wait = 0.0
+        while not session._moqt_session_closed.done():
             try:
-                await track.subscribe()
+                await self._join_catalog(session)
+                self.catalog_refusals.pop(key, None)
                 return
-            except MOQTRequestError:
-                await asyncio.sleep(retry_s)
+            except MOQTRequestError as e:
+                self.catalog_refusals[key] = e
+                wait = min(wait * 2, RETRY_MAX_S) if wait else RETRY_FIRST_S
+                await asyncio.sleep(wait)
             except Exception as e:
-                logger.info(f"MediaSubscriber: catalog through another "
-                            f"relay: {e}")
+                logger.info(f"MediaSubscriber: catalog through {key}: {e}")
                 return
 
     def _on_catalog_fetch_object(self, msg, size, ts,
@@ -1163,6 +1194,8 @@ class _Feed(ArrivalClock):
         # and the timer of the next ask while it is pending.
         self.retry_s = 0.0
         self.retry: Optional[asyncio.TimerHandle] = None
+        # The last refusal of a subscription through it.
+        self.refusal: Optional[Exception] = None
 
 
 class _FeedTrack(SubscribedTrack):
@@ -1561,7 +1594,10 @@ class MsftsFeeds:
     stays up is asked again through it RETRY_FIRST_S later, then twice
     as long each time up to RETRY_MAX_S, until it is made or the session
     closes, instead of on_lost(key). FAILOVER passes over a relay
-    waiting to ask again."""
+    waiting to ask again.
+
+    With several relays a refusal does not fail attach(): it fails only
+    when no relay subscribes within `setup_timeout`."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
                  repair_s: float = 0.0,
@@ -1603,8 +1639,6 @@ class MsftsFeeds:
         loop = asyncio.get_running_loop()
         self.closed = loop.create_future()
         self._first = loop.create_future()
-        # Relays that refused before the first subscription.
-        self._refusers: set = set()
         self._top = -1
         # Set while no feed carries the track: the next to deliver may
         # join a group partway.
@@ -1678,8 +1712,8 @@ class MsftsFeeds:
 
     async def attach(self, track: LocTrackSubscriber) -> None:
         """Carry `track`'s objects. Returns once a relay subscribes;
-        raises the refusal when none can (FAILOVER with several relays:
-        once every relay has refused)."""
+        raises the refusal (one relay), or RuntimeError naming each
+        relay's last refusal when none subscribes in `setup_timeout`."""
         if self.track is not None:
             raise RuntimeError("MsftsFeeds carries one track")
         if self.mode == FAILOVER:
@@ -1706,8 +1740,10 @@ class MsftsFeeds:
             await asyncio.wait_for(asyncio.shield(self._first),
                                    self.setup_timeout)
         except asyncio.TimeoutError:
+            refused = ''.join(f"; {f.key}: {f.refusal}"
+                              for f in self.feeds.values() if f.refusal)
             raise RuntimeError(f"no relay subscribed in "
-                               f"{self.setup_timeout:g} s") from None
+                               f"{self.setup_timeout:g} s{refused}") from None
 
     async def _await_lead(self) -> None:
         """Wait until the first relay listed is up or `wait_by`."""
@@ -1807,13 +1843,10 @@ class MsftsFeeds:
             return
         if self.mode == FAILOVER and self.active == f.key:
             self._failover(f)
-        if not self._first.done():
-            self._refusers.add(f.key)
-            if (not any(g.sub is not None or g.subscribing
-                        for g in self.feeds.values())
-                    and (self.mode == MERGE
-                         or len(self._refusers) == len(self.feeds))):
-                self._first.set_exception(err)
+        f.refusal = err
+        if (not self._first.done() and len(self.feeds) == 1
+                and f.sub is None and not f.subscribing):
+            self._first.set_exception(err)
         if f.session is not session:
             return
         if self.retry_refused:
