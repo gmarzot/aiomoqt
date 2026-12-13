@@ -564,7 +564,8 @@ class FillPlace:
     __slots__ = ("chain", "first", "open", "lead", "prio", "own",
                  "stream_id", "done", "session", "holder", "held",
                  "sub_band", "own_band", "fetch", "watched", "yielded",
-                 "budget", "timed", "ranked", "on_ahead")
+                 "budget", "timed", "ranked", "on_ahead", "next_born",
+                 "ended")
 
     def __init__(self, chain: int, order: Optional[int],
                  sub_order: Optional[int], start, end, largest=None,
@@ -601,6 +602,11 @@ class FillPlace:
         self.ranked: Optional[int] = None
         # Called when it moves from behind live to before it.
         self.on_ahead: Optional[Callable[[], Any]] = None
+        # Arrival of the object being written, None while none is: once
+        # it gave way, a write waiting for room behind live is timed by it.
+        self.next_born: Optional[float] = None
+        # Ended by its subscription's lane check.
+        self.ended = False
 
     def rank(self, group: int) -> int:
         """Its rank while it sends `group`."""
@@ -754,8 +760,9 @@ class FillStreams:
         """Keep the subscription's live objects inside `budget` seconds,
         a delivery timeout if `timed`: its streams ranked before live give
         way once the oldest live object not yet sent, which arrived at
-        `oldest` (None: none), has waited FILL_YIELD of it. When to look
-        again, None for no need."""
+        `oldest` (None: none), has waited FILL_YIELD of it, and one that
+        gave way ends once the object its writer waits to write is past
+        it. When to look again, None for no need."""
         due = None
         wait = budget * FILL_YIELD
         for rid, place in list(self._places.items()):
@@ -763,6 +770,20 @@ class FillStreams:
                 del self._places[rid]
             elif place.yielded:
                 place.budget, place.timed = budget, timed
+                born = place.next_born
+                if born is None or place.ended:
+                    continue
+                if now - born > budget:
+                    # Its write waits for room behind live: end it as that
+                    # write's own check would.
+                    place.ended = True
+                    self.session._expire_fetch(
+                        rid, place.stream_id, None,
+                        f"while writing, past its {budget:.2f} s budget",
+                        place.reset_code())
+                else:
+                    due = born + budget if due is None else min(
+                        due, born + budget)
             elif place.watched and place.ahead():
                 if oldest is None or now - oldest < wait:
                     at = (now if oldest is None else oldest) + wait

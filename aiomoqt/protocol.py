@@ -6376,6 +6376,7 @@ class _MOQTSessionMixin:
         group = rank = None
         retry = 0
         head = header.serialize(prof=self._profile).data
+        watched = place is not None and place.watched
         try:
             await self.stream_write_drain(stream_id, head)
             for obj in objects:
@@ -6401,6 +6402,8 @@ class _MOQTSessionMixin:
                     return stream_id
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
+                if watched:
+                    place.next_born = obj.arrival
                 await self.stream_write_drain(stream_id, buf.data)
                 if fetch_log.isEnabledFor(TRACE):
                     fetch_log.log(
@@ -6421,24 +6424,32 @@ class _MOQTSessionMixin:
                         subgroup_id=(prior.subgroup_id if prior else -1),
                         publisher_priority=(prior.publisher_priority
                                             if prior else -1))
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as e:
+            if (place is not None and place.ended
+                    and isinstance(e, MOQTStreamStopped)):
+                return stream_id  # its lane check reset it
             if self._served_fetch_streams.get(request_id) == stream_id:
                 del self._served_fetch_streams[request_id]
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
+            if place is not None and place.ended:
+                return stream_id
             self._served_fetch_streams.pop(request_id, None)
             self.stream_reset(stream_id, StreamResetCode.INTERNAL_ERROR)
             raise
+        finally:
+            if place is not None:
+                place.next_born = None
         if fin:
             self.stream_fin(stream_id)
         return stream_id
 
-    def _expire_fetch(self, request_id: int, stream_id: int, kept: int,
-                      why: str,
+    def _expire_fetch(self, request_id: int, stream_id: int,
+                      kept: Optional[int], why: str,
                       code: int = StreamResetCode.DELIVERY_TIMEOUT) -> bool:
         """Reset a fetch stream with `code`, keeping its first `kept`
-        bytes, at least its header. False when it is no longer served
+        bytes, None for its header. False when it is no longer served
         here, e.g. a FETCH_CANCEL reset it."""
         held = False
         for streams in (self._served_fetch_streams,
@@ -6448,6 +6459,9 @@ class _MOQTSessionMixin:
                 held = True
         if not held:
             return False
+        if kept is None:
+            kept = len(FetchHeader(request_id=request_id).serialize(
+                prof=self._profile).data)
         self.stream_reset(stream_id, code, reliable_size=kept)
         fetch_log.info(f"MOQT stream({stream_id}): fetch {request_id} "
                        f"reset {why}")

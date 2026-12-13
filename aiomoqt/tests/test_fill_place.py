@@ -16,7 +16,7 @@ from aiomoqt.messages.data import FETCH_FLAGS_END_UNKNOWN, FetchObject
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import GroupOrder, StreamResetCode
+from aiomoqt.types import GroupOrder, MOQTStreamStopped, StreamResetCode
 
 _ASC, _DESC = int(GroupOrder.ASCENDING), int(GroupOrder.DESCENDING)
 
@@ -705,6 +705,72 @@ async def test_after_giving_way_an_already_stale_fill_ends_at_once():
     await asyncio.wait_for(task, 1)
     assert s.log[-1] == ("reset", StreamResetCode.CANCELLED, _head(s))
     assert ("obj", 1) not in s.log
+
+
+@pytest.mark.parametrize("timed, code", [
+    (True, StreamResetCode.DELIVERY_TIMEOUT),
+    (False, StreamResetCode.CANCELLED)])
+def test_the_lane_check_ends_a_write_waiting_behind_live(timed, code):
+    """It gave way and its writer waits for room with an object older
+    than the budget: reset as that write's check would, header kept."""
+    s = _Watched()
+    fills, place = _watched(s)
+    place.give_way(1.0)
+    s.log.clear()
+    place.next_born = 99.5
+    assert fills.watch(100.0, None, 1.0, timed) == 100.5
+    assert s.log == [] and not place.ended
+    fills.watch(100.6, None, 1.0, timed)
+    assert s.log == [("reset", code, _head(s))] and place.ended
+    assert 4 not in s._served_fetch_streams
+    s.sending = False
+    assert fills.watch(101.0, None, 1.0, timed) is None and not fills
+
+
+def test_a_fill_with_nothing_left_to_write_is_not_ended():
+    """What the transport holds of it cannot be timed out (§5.2)."""
+    s = _Watched()
+    fills, place = _watched(s)
+    place.give_way(1.0)
+    s.log.clear()
+    assert place.next_born is None
+    assert fills.watch(200.0, None, 1.0) is None and s.log == []
+
+
+class _Parked(_Watched):
+    """Object writes wait on `room` and raise MOQTStreamStopped once the
+    stream is no longer served, as a reset write does."""
+
+    def __init__(self):
+        super().__init__()
+        self.room = asyncio.Event()
+        self.borns = []
+
+    async def stream_write_drain(self, sid, data, **_kw):
+        if len(data) > _head(self):
+            self.borns.append(self._place.next_born)
+            await self.room.wait()
+            if 4 not in self._served_fetch_streams:
+                raise MOQTStreamStopped()
+
+
+async def test_serve_fetch_notes_the_object_it_writes_and_ends_quietly():
+    s = _Parked()
+    fills, place = _watched(s)
+    s._place = place
+    task = asyncio.ensure_future(
+        s.serve_fetch(4, _aged(s, 3.0, 0.1), place=place))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert s.borns and s.borns[0] < time.monotonic() - 2.9
+    place.give_way(1.0)
+    fills.watch(time.monotonic(), None, 1.0)
+    assert place.ended and s.log[-1][:2] == ("reset",
+                                             StreamResetCode.CANCELLED)
+    s.room.set()
+    assert await asyncio.wait_for(task, 1) == 3
+    assert place.next_born is None
+    assert [x for x in s.log if x[0] == "reset"] == [s.log[-1]]
 
 
 class _GoneTransport(_Watched):
