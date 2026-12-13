@@ -13,7 +13,7 @@
     }
   }
 
-  // "[aiomoqt … · aiopquic … · picoquic … · deployed: …]" from the relay's platform.json.
+  // "aiomoqt … · aiopquic … · picoquic … · deployed: …" from the relay's platform.json.
   function relayLine(body) {
     try {
       const { generated, relay } = JSON.parse(body);
@@ -23,7 +23,7 @@
       const parts = [`aiomoqt ${v.aiomoqt}`, `aiopquic ${v.aiopquic}`];
       if (pico) parts.push(`picoquic ${pico[1]}`);
       if (relay.uptime_s != null) parts.push(`deployed: ${when((generated - relay.uptime_s) * 1000)}`);
-      return `[${parts.join(' · ')}]`;
+      return parts.join(' · ');
     } catch {
       return '';
     }
