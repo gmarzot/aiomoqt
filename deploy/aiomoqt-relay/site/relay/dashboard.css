@@ -49,6 +49,8 @@ code {
   grid-template-areas: "top top gauges" "first side gauges"; gap: 10px 28px; align-items: start;
 }
 .hero-grid .hero-top { grid-area: top; margin: 0; }
+/* Top right of the facts: on the title row's right end, or on the NAME line once they stack. */
+.hero-grid > .chip { grid-area: top; justify-self: end; align-self: center; }
 .gauges { grid-area: gauges; align-self: center; }
 /* UPTIME level with the last URL line. */
 .hero-grid > .facts:not(.first) { align-self: end; padding-bottom: 5px; }
@@ -357,6 +359,9 @@ footer [data-versions]:empty { display: none; }
   .hero-grid .facts { display: contents; }
   .hero-grid .mono { grid-template-columns: 9ch minmax(0, 1fr); }
   .hero-grid .hero-top { grid-area: 1 / 1; margin-bottom: 8px; }
+  .hero-grid > .chip {
+    grid-area: 2 / 1; align-self: start; padding: 0 7px; font-size: 12px; line-height: 17px;
+  }
   .facts.first .mono:not(.urls) { grid-area: 2 / 1; }
   .facts.side .mono { grid-area: 3 / 1; }
   .facts .urls { grid-area: 4 / 1; margin: 8px 0 0 -9px; justify-self: start; }
@@ -381,6 +386,8 @@ footer [data-versions]:empty { display: none; }
   .charts { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 560px) {
+  .brand-name { font-size: 22px; }
+  .hero-top .badge-version { font-size: 13px; padding: 2px 7px; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tile .value { font-size: 22px; }
   .kv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
