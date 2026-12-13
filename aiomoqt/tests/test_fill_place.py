@@ -570,7 +570,6 @@ def test_a_fill_gives_way_once_live_waited_most_of_its_budget():
     assert place.yielded and (place.budget, place.timed) == (2.0, True)
     assert s.log == [("chain", 9, FILL_BEHIND)]
     assert place.rank(5) == FILL_BEHIND and place.ranked == FILL_BEHIND
-    assert s.drained.is_set()
     fills.watch(101.0, 99.0, 3.0)
     assert (place.budget, place.timed) == (3.0, False)
     assert s.log == [("chain", 9, FILL_BEHIND)]
@@ -708,38 +707,38 @@ async def test_after_giving_way_an_already_stale_fill_ends_at_once():
     assert ("obj", 1) not in s.log
 
 
-async def test_an_object_that_ages_during_the_wait_is_not_written():
-    s = _Watched()
-    s._session = SimpleNamespace(tx_max_inflight_bytes=1000)
-    _fills, place = _watched(s)
-    place.give_way(1.0)
-    s.queued = 5000
-    task = asyncio.ensure_future(
-        s.serve_fetch(4, _aged(s, 0.5, 0.5), place=place))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert not task.done()
-    place.budget = 0.2
-    s.queued = 0
-    s.drained.set()
-    await asyncio.wait_for(task, 1)
-    assert s.log[-1][:2] == ("reset", StreamResetCode.CANCELLED)
+class _GoneTransport(_Watched):
+    """The transport's own set_stream_chain(), which raises for a stream
+    already reset or stopped (aiopquic 0.8.0), behind the session's."""
+
+    set_stream_chain = _MOQTSessionMixin.set_stream_chain
+
+    def __init__(self):
+        super().__init__()
+        self.gone = set()
+        self.taken = []
+
+        def chain(sid, chain_id, rank):
+            if sid in self.gone:
+                raise ConnectionError(f"stream {sid} is gone")
+            self.taken.append((sid, chain_id, rank))
+            return 0
+        self._quic.set_stream_chain = chain
 
 
-async def test_a_write_waiting_for_room_stops_when_the_stream_is_reset():
-    s = _Watched()
-    s._session = SimpleNamespace(tx_max_inflight_bytes=1000)
-    _fills, place = _watched(s)
-    s.queued = 5000
-    task = asyncio.ensure_future(
-        s.serve_fetch(4, _aged(s, 0.1, 0.1, 0.1), place=place))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert not task.done() and s.armed
-    del s._served_fetch_streams[4]
-    s.drained.set()
-    await asyncio.wait_for(task, 1)
-    assert ("obj", 1) not in s.log
+async def test_a_cancelled_fill_stream_then_gives_way():
+    """Its stream is gone: moving it behind live is nothing to do."""
+    s = _GoneTransport()
+    fills, place = _watched(s)
+    await s.serve_fetch(4, s.objects(5), place=place)
+    assert s.taken == [(3, 9, 6)] and place.ranked == 6
+    s._served_fetch_streams[4] = 3
+    s.gone.add(3)
+    assert fills.watch(100.0, 98.0, 2.0) is None
+    assert place.yielded and place.ranked == 6 and s.taken == [(3, 9, 6)]
+    place.own_band = lambda _p: 70
+    place.leave()
+    assert place.own and s.taken == [(3, 9, 6)]
 
 
 def test_a_cancelled_stream_is_not_reset_again():

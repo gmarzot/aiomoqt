@@ -6376,9 +6376,6 @@ class _MOQTSessionMixin:
         group = rank = None
         retry = 0
         head = header.serialize(prof=self._profile).data
-        watched = place is not None and place.watched
-        if watched:
-            used, cap = self._fill_cap()
         try:
             await self.stream_write_drain(stream_id, head)
             for obj in objects:
@@ -6391,13 +6388,6 @@ class _MOQTSessionMixin:
                     group = obj.group_id
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
-                if watched and cap and used(stream_id) > cap:
-                    # stream_write_drain()'s wait, which a reset here ends.
-                    await self._stream_sent(
-                        stream_id, cap // 2, lambda: self._served_fetch_streams
-                        .get(request_id) != stream_id)
-                    if self._served_fetch_streams.get(request_id) != stream_id:
-                        return stream_id
                 yielded = place is not None and place.yielded
                 limit = place.budget if yielded else delivery_timeout
                 if (limit is not None and obj.arrival is not None
@@ -6488,33 +6478,25 @@ class _MOQTSessionMixin:
             return want, 0
         return want, retry - 1
 
-    async def _stream_sent(self, stream_id: int, upto: int = 0,
+    async def _stream_sent(self, stream_id: int,
                            stop: Optional[Callable[[], bool]] = None
                            ) -> None:
-        """Wait until the transport holds at most `upto` bytes of the
-        stream, the stream or session is gone, or stop() is true."""
+        """Wait until the transport has taken what was written to the
+        stream into packets, the stream or session is gone, or stop() is
+        true when it next drains."""
         quic = self._quic
         used = getattr(quic, 'tx_data_ring_used', None)
-        if used is None or used(stream_id) <= upto:
+        if used is None or not used(stream_id):
             return
         event = quic.get_tx_data_drain_event(stream_id)
-        while (used(stream_id) > upto and self._session_writable()
+        while (used(stream_id) and self._session_writable()
                and not (stop is not None and stop())):
             event.clear()
             quic.set_tx_data_drain_pending(stream_id)
-            if used(stream_id) <= upto:
+            if not used(stream_id):
                 quic.clear_tx_data_drain_pending(stream_id)
                 break
             await event.wait()
-
-    def _fill_cap(self) -> Tuple[Optional[Callable[[int], int]],
-                                 Optional[int]]:
-        """The transport's per-stream backlog and the byte cap
-        stream_write_drain() waits at, None for none."""
-        used = getattr(self._quic, 'tx_data_ring_used', None)
-        cap = getattr(getattr(self, '_session', None),
-                      'tx_max_inflight_bytes', None)
-        return (used, cap) if used is not None else (None, None)
 
     async def serve_fill(self, msg, history, largest, *,
                          subscription_filter: Optional[LocationFilter] = None,

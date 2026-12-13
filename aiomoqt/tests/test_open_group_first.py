@@ -735,3 +735,26 @@ async def test_a_joining_fetch_outlives_its_subscription_after_giving_way(
         assert rid not in codes
         _fill_in_order(v, rid)
         v.check_live("b")
+
+
+@_RELAY_PATHS
+async def test_a_cancelled_fill_then_gives_way(monkeypatch, draft, use_quic):
+    """FETCH_CANCEL, or STOP_SENDING on a fill, then the move behind live
+    on its gone stream: nothing to do, and live goes on."""
+    places = _places(monkeypatch)
+    async with _path(_port(27, draft, use_quic, "relay"), draft, use_quic,
+                     "relay", _TIGHT, cap=_SMALL_CAP) as v:
+        await _half_a_group(v)
+        ok, rid = await v.join(back=2)
+        async with asyncio.timeout(3):
+            while not v.fetched.get(rid):
+                await asyncio.sleep(0.005)
+        place = places[0]
+        await _cancel(v, rid, draft)
+        await asyncio.sleep(0.3)
+        place.give_way(5.0)
+        assert place.yielded
+        await asyncio.sleep(1.5)
+        _fill_in_order(v, rid)
+        v.check_live("a", ok)
+        v.check_live("b")

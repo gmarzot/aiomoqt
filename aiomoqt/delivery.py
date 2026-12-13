@@ -671,7 +671,6 @@ class FillPlace:
             if self.session.set_stream_chain(self.stream_id, self.chain,
                                              FILL_BEHIND):
                 self.ranked = FILL_BEHIND
-        self._wake()
 
     def reset_code(self) -> int:
         """The reset code once it gave way and an object is past its
@@ -680,13 +679,6 @@ class FillPlace:
         return (StreamResetCode.DELIVERY_TIMEOUT
                 if self.timed and not self.fetch
                 else StreamResetCode.CANCELLED)
-
-    def _wake(self) -> None:
-        """Wake a write waiting on the stream's room."""
-        quic = getattr(self.session, '_quic', None)
-        event = getattr(quic, 'get_tx_data_drain_event', None)
-        if event is not None and self.stream_id is not None:
-            event(self.stream_id).set()
 
 
 class FillStreams:
