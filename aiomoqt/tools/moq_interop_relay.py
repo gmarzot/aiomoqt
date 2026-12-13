@@ -11,12 +11,12 @@ Limits:
   * Authorization only with --auth-key: SETUP and each request are
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers, counting its queued live
-    objects and what its streams still hold in the transport; LANE_BYTES
-    without a deadline, or while the lanes together hold more than
-    --cache-bytes. A subscriber more than LANE_SKIP_S behind skips the
-    groups it has not started when a new one begins; one past its
-    deadline loses whole groups, their streams reset.
+    subscriber holding what its deadline covers at the track's input
+    rate, or LANE_BYTES with no rate or deadline yet or while the lanes
+    together hold more than --cache-bytes, counting its queued live
+    objects and what its streams still hold in the transport: a
+    subscriber that falls further behind loses whole groups, their
+    streams reset.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -382,8 +382,6 @@ _hold_until = None
 # --lag-limit: delivery deadline in seconds for live objects on a lane
 # with no OBJECT_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
-# Seconds behind past which a lane skips the groups it has not started.
-LANE_SKIP_S = 0.25
 _lag_limit = LAG_LIMIT_S
 # A track marks each session's bytes written once per LANE_MARK_S of its
 # arrivals, wider apart when LANE_MARKS have to span a longer deadline.
@@ -757,28 +755,33 @@ def _held_by_lanes() -> int:
     for lane in _lanes:
         queued[lane.track] = max(queued.get(lane.track, 0), lane.bytes)
         transport += lane.tx_bytes
+        lane._tx_counted = lane.tx_bytes
     for track, n in queued.items():
         track._lane_peak = n
     return sum(queued.values()) + transport
 
 
-def _lanes_grew(n: int) -> None:
-    """A track's longest queue is `n` bytes longer: count the lanes again
-    once that may have put them over --cache-bytes."""
-    global _lane_grown
-    _lane_grown += n
-    if (not _lanes_over_budget and _lane_grown > CACHE_BUDGET_BYTES // 64
-            and _lane_bytes + _lane_grown > CACHE_BUDGET_BYTES):
-        _lane_grown = 0
+def _lanes_grew() -> None:
+    """The lanes have grown by `_lane_room`: count them again once that may
+    have put them over --cache-bytes, else set the room left."""
+    global _lane_grown, _lane_room
+    room = max(CACHE_BUDGET_BYTES // 64, CACHE_BUDGET_BYTES - _lane_bytes)
+    if _lanes_over_budget:
+        # The lane check counts them.
+        _lane_room = 1 << 62
+    elif _lane_grown > room:
+        _lane_grown, _lane_room = 0, 1 << 62
         asyncio.get_running_loop().call_soon(_budget_lanes)
+    else:
+        _lane_room = room
 
 
 def _budget_lanes() -> None:
     """Hold every lane to LANE_BYTES once the lanes are over --cache-bytes,
     until they are back under 7/8 of it."""
-    global _lane_bytes, _lane_grown, _lanes_over_budget
+    global _lane_bytes, _lane_grown, _lane_room, _lanes_over_budget
     _lane_bytes = _held_by_lanes()
-    _lane_grown = 0
+    _lane_grown = _lane_room = 0
     limit = CACHE_BUDGET_BYTES * 7 // 8 if _lanes_over_budget \
         else CACHE_BUDGET_BYTES
     over = _lane_bytes > limit
@@ -1751,8 +1754,10 @@ _lane_wake = None
 # What the lanes hold, and whether that has put them all back on LANE_BYTES.
 _lane_bytes = 0
 _lanes_over_budget = False
-# What their tracks' longest queues have grown by since _lane_bytes.
+# What the lanes have grown by, queued or in the transport, since
+# _lane_bytes; past _lane_room, _lanes_grew() decides (0: at once).
 _lane_grown = 0
+_lane_room = 0
 # The listeners' serve() handles, for the transport readout in lane warnings.
 _listeners: list = []
 
@@ -2031,10 +2036,9 @@ class _RelayLane(SendLane):
     not been sent is more than `deadline` old, counting what the
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
-    offered confirms. More than LANE_SKIP_S behind when a new group
-    begins, it skips the queued groups not yet started. By bytes, past
-    LANE_BYTES, only without a deadline or while the lanes are over
-    budget. A failed write drops the subscriber."""
+    offered confirms. By bytes, past LANE_BYTES, only without a deadline
+    or while the lanes are over budget. A failed write drops the
+    subscriber."""
 
     log = logger
     prefix = "relay: "
@@ -2053,6 +2057,8 @@ class _RelayLane(SendLane):
         self._cold_until = 0.0
         # Newest group offered to its queue.
         self._group = -1
+        # Its tx_bytes as counted in _lane_bytes or _lane_grown.
+        self._tx_counted = 0
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2151,28 +2157,24 @@ class _RelayLane(SendLane):
             return now + deadline
         return at if at > now else math.nextafter(now, math.inf)
 
-    def _skip_behind(self, item) -> None:
-        """`item` begins a group: skip the queued groups not yet started
-        if the oldest live object held is over LANE_SKIP_S older."""
-        self._probe(self.floor)
-        oldest = self._oldest
-        if oldest is None or item[3] - oldest <= LANE_SKIP_S:
-            return
-        self._capped, self._held = False, self.bytes + self.tx_bytes
-        self._behind = item[3] - oldest
-        if self.skip_waiting(item[0]):
-            self._cool(time.monotonic())
-
     def _over(self, item) -> bool:
-        grown = self.bytes - self.track._lane_peak
-        if grown > 0:
-            self.track._lane_peak = self.bytes
-            _lanes_grew(grown)
+        global _lane_grown
+        track = self.track
+        n = self.bytes
+        if n > track._lane_peak:
+            _lane_grown += n - track._lane_peak
+            track._lane_peak = n
         if item[0] > self._group:
             self._group = item[0]
-            if (len(self.items) > 1 and self._deadline is not None
-                    and item[3] is not None and not self._catalog):
-                self._skip_behind(item)
+            if len(self.items) > 1:
+                # Backed up: what the transport holds, once per group.
+                self._probe(self.floor)
+                n = self.tx_bytes
+                if n > self._tx_counted:
+                    _lane_grown += n - self._tx_counted
+                    self._tx_counted = n
+        if _lane_grown > _lane_room:
+            _lanes_grew()
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
             self._capped, self._held = True, held

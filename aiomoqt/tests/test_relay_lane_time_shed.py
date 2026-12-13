@@ -130,6 +130,8 @@ def lanes(monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_grown", 0)
+    monkeypatch.setattr(relay, "_lane_room", 0)
     monkeypatch.setattr(relay, "_lag_limit", _DEADLINE)
     tracks = []
 
@@ -192,8 +194,7 @@ async def test_a_stalled_reader_sheds_whole_groups_and_resumes_newer(lanes):
         for oid in range(_FPS):
             _tick(t)
             _offer(lane, _obj(gid, oid, 10_000, t))
-            # Skipped waiting groups leave the floor alone.
-            if lane.floor is not None and shed_at is None:
+            if lane.sheds and shed_at is None:
                 shed_at = t - t0
             t += 1 / _FPS
             if oid == 0:
@@ -231,13 +232,12 @@ async def test_a_stalled_reader_sheds_whole_groups_and_resumes_newer(lanes):
     assert 9 in gids.values()
 
 
-async def test_on_a_stalled_session_audio_skips_and_video_waits_out_its_group(
-        lanes):
+async def test_audio_and_video_on_a_stalled_session_shed_together(lanes):
     viewer = _Viewer(take=False)
     _vt, video = lanes(viewer, b"video")
     _at, audio = lanes(viewer, b"audio")
     t0 = time.monotonic()
-    first, cut = {}, {}
+    first = {}
     events = sorted([(i / _FPS, "v", i) for i in range(_FPS * 8)]
                     + [(i / 50, "a", i) for i in range(50 * 8)])
     for at, kind, i in events:
@@ -251,17 +251,13 @@ async def test_on_a_stalled_session_audio_skips_and_video_waits_out_its_group(
             lane.offer(_end(i))
         if lane.sheds and kind not in first:
             first[kind] = at
-        if lane.floor is not None and kind not in cut:
-            cut[kind] = at
         if i == 0:
             await _settle(5)
-    # Audio, a frame per group, jumps to its newest group.
-    assert relay.LANE_SKIP_S < first["a"] <= relay.LANE_SKIP_S + 2 / 50 + 1e-6
-    assert "a" not in cut, cut
-    # Video skips its waiting groups, and its group in flight goes at the
-    # deadline.
-    assert first["v"] < _DEADLINE, first
-    assert _DEADLINE < cut["v"] <= _DEADLINE + 2 / _FPS + 1e-6, cut
+    assert set(first) == {"v", "a"}, first
+    for kind, at in first.items():
+        frame = 1 / _FPS if kind == "v" else 1 / 50
+        assert _DEADLINE < at <= _DEADLINE + 2 * frame + 1e-6, (kind, at)
+    assert abs(first["v"] - first["a"]) <= 2 / _FPS, first
 
 
 async def test_bytes_held_by_the_transport_count_toward_time_behind(lanes):
@@ -406,13 +402,12 @@ async def test_the_shed_warning_states_the_time_behind(lanes, caplog):
     viewer = _Viewer(take=False)
     _track, lane = lanes(viewer)
     t = time.monotonic()
-    # One 7 s group: nothing waits behind it to skip.
-    for oid in range(7 * _FPS):
-        _tick(t)
-        _offer(lane, _obj(0, oid, 1000, t))
-        t += 1 / _FPS
-        if oid % _FPS == 0:
-            await _settle(2)
+    for gid in range(7):
+        for oid in range(_FPS):
+            _tick(t)
+            _offer(lane, _obj(gid, oid, 1000, t))
+            t += 1 / _FPS
+        await _settle(2)
     msgs = [r.getMessage() for r in caplog.records
             if "resetting groups below" in r.getMessage()]
     assert lane.sheds >= 1 and msgs, msgs
