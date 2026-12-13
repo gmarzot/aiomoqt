@@ -1466,8 +1466,8 @@ async def test_catalog_refused_without_ha_exits_at_once(monkeypatch, capsys,
 @requires_certs
 async def test_refused_catalog_joins_leave_no_pending_request(monkeypatch,
                                                               tmp_path):
-    """d18: each refused catalog join takes its joining FETCH's reply, so
-    five refusals leave nothing in the session's pending requests."""
+    """d18: five refused catalog joins leave nothing pending: neither the
+    joining FETCH's reply nor its done-future."""
     monkeypatch.setattr(broadcast, 'RETRY_FIRST_S', 0.05)
     monkeypatch.setattr(broadcast, 'RETRY_MAX_S', 0.05)
     ns = 'refused/pending'
@@ -1502,6 +1502,8 @@ async def test_refused_catalog_joins_leave_no_pending_request(monkeypatch,
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             assert session._pending_requests == {}, session._pending_requests
+            assert session._fetch_done_futures == {}, \
+                session._fetch_done_futures
             assert sub.catalog_refusals.keys() == {url}
     finally:
         if pub is not None:
