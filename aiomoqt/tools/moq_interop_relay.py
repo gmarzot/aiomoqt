@@ -762,12 +762,12 @@ def _held_by_lanes() -> int:
 
 
 def _lanes_grew() -> None:
-    """The lanes have grown by `_lane_room`: count them again once that may
+    """The lanes have grown past `_lane_room`: count them again if that may
     have put them over --cache-bytes, else set the room left."""
     global _lane_grown, _lane_room
     room = max(CACHE_BUDGET_BYTES // 64, CACHE_BUDGET_BYTES - _lane_bytes)
     if _lanes_over_budget:
-        # The lane check counts them.
+        # _check_lanes() recounts them.
         _lane_room = 1 << 62
     elif _lane_grown > room:
         _lane_grown, _lane_room = 0, 1 << 62
