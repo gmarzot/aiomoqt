@@ -528,7 +528,7 @@ Fork, branch, and open a pull request. For major changes, open an issue first.
 - [MoQT Specification](https://moq-wg.github.io/moq-transport/draft-ietf-moq-transport.html)
 - [Media Over QUIC Working Group](https://datatracker.ietf.org/wg/moq/about/)
 - [MoQ Interop Runner](https://github.com/englishm/moq-interop-runner)
-- [OpenMOQ](https://openmoq.org/) — [github.com/openmoq](https://github.com/openmoq)
+- [OpenMOQ](https://openmoq.org/) — [github.com/openmoq](https://github.com/openmoq): the [moqx](https://github.com/openmoq/moqx) relay, and org mirrors of [aiomoqt](https://github.com/openmoq/aiomoqt) and [aiopquic](https://github.com/openmoq/aiopquic)
 - [`aiomoqt` GitHub Repository](https://github.com/gmarzot/aiomoqt)
 
 ---

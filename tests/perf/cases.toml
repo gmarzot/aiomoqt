@@ -45,6 +45,7 @@ kind = "bench"
 linux = true
 cc = ["bbr", "c4", "cubic"]
 args = "-Q -g 60 -s 4096 -r 1200 --rtt-ms 50 --link-mbps 50 --loss 1"
+seconds = 60
 
 [case.relay-paced-quic]
 kind = "relay"

@@ -11,6 +11,7 @@ import pytest
 
 from aiomoqt import protocol
 from aiomoqt.client import MOQTClient
+from aiomoqt.delivery import live_rank
 from aiomoqt.protocol import MOQTPeer, _MOQTSessionMixin
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import to_stream_priority
@@ -140,7 +141,7 @@ async def test_tracks_open_streams_in_their_chains(use_quic, monkeypatch):
     for chains in by_session.values():
         assert len(chains) == 2, chains
         for orders in chains.values():
-            assert orders == list(range(_GROUPS)), chains
+            assert orders == [live_rank(g) for g in range(_GROUPS)], chains
     for sid, c in counters.items():
         if sid in by_session and "set_chain_applied" in c:
             assert c["set_chain_applied"] >= _GROUPS * 2, c
