@@ -290,7 +290,7 @@ async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
         monkeypatch):
     # Over --cache-bytes each lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay, "_lanes_over_budget", True)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
     track = relay._RelayedTrack(((b"ns",), b"t"))
     fast, slow = _Fake(), _Fake(blocked=True)
     track.add_downstream(fast, 1, 1)
@@ -328,7 +328,7 @@ async def test_an_ended_lane_counts_its_shed_bytes_once(monkeypatch, timeout_ms,
                                                         ending):
     monkeypatch.setattr(relay, "_lanes", set())
     # Over --cache-bytes each lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "_lanes_over_budget", timeout_ms > 1000)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", timeout_ms > 1000)
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
     peer = _Fake(blocked=True)
     tracks = [relay._RelayedTrack(((b"shed",), n)) for n in (b"a", b"v")]

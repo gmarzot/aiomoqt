@@ -2,7 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
-- aiomoqt-relay drops nothing of a subscriber with no delivery timeout (MoQT §5.2): one that falls `--lag-limit` behind (5 s), or past 4 MiB with `--lag-limit 0` or while the send lanes are over `--cache-bytes`, has its streams reset and its subscription ended with PUBLISH_DONE TOO_FAR_BEHIND; it lost whole groups before. A subscriber with a delivery timeout is shed as before.
+- aiomoqt-relay drops nothing of a subscriber with no delivery timeout (MoQT §5.2): one that falls `--lag-limit` behind (5 s), or past 4 MiB with `--lag-limit 0` or as one of those furthest behind while the send lanes are over `--cache-bytes`, has its streams reset and its subscription ended with PUBLISH_DONE TOO_FAR_BEHIND; it lost whole groups before. A subscriber with a delivery timeout is shed as before.
+- aiomoqt-relay: while the send lanes are over `--cache-bytes`, only those furthest behind (oldest unsent object first) fall back to 4 MiB, as many as bring the total back under it, instead of every lane; a subscriber keeping up is not cut for a slow one.
 - `sub_media --resubscribe` (opt-in): a media track whose subscription is ended with TOO_FAR_BEHIND is subscribed again at the live edge, at once and then 1, 2, 4 ... 30 s apart while it keeps being ended; the gap counts as lost. `SubscribedTrack.resubscribe` does this for any subscription.
 - `aiomoqt-relay --upstream-resubscribe` (opt-in): an upstream subscription ended with TOO_FAR_BEHIND that no standby takes over is subscribed again at the live edge; subscribers with a delivery timeout keep their subscriptions across the gap, those without one are ended with TOO_FAR_BEHIND.
 - aiomoqt-relay starts Next Object (drafts 20 and 22) and Next Group Start (drafts 16 and 18) subscriptions after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; a fill added later by REQUEST_UPDATE repeated the head, and Next Group Start began at group 0.

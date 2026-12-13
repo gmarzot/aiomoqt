@@ -81,7 +81,7 @@ async def test_a_failed_header_write_resets_its_stream():
 async def test_a_lane_parked_on_a_header_resets_shed_groups(monkeypatch):
     # Over --cache-bytes the lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay, "_lanes_over_budget", True)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
     track = relay._RelayedTrack(("ns", "t"))
     slow = _Fake()
     d = track.add_downstream(slow, 1, 1)
@@ -172,7 +172,7 @@ async def test_a_stalled_viewer_parks_only_its_own_lane(
     # header writes park before its lane sheds.
     monkeypatch.setattr(relay, "LANE_BYTES", 6 << 20)
     monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
-    monkeypatch.setattr(relay, "_lanes_over_budget", True)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
     ns, name, rate, group = "hdrdrain/stall", "video", 200, 10
     port = _PORT + 2
     proc = None

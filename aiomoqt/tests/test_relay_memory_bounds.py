@@ -141,7 +141,7 @@ def test_empty_objects_are_charged_to_a_subscribed_track(monkeypatch):
 
 async def test_empty_objects_are_charged_to_a_send_lane(monkeypatch):
     # Over --cache-bytes the lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "_lanes_over_budget", True)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
     t = _track()
     d = _subscribe(t)
     d.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
@@ -345,7 +345,7 @@ async def test_a_stalled_raw_quic_viewer_is_bounded(monkeypatch, caplog):
     # Over --cache-bytes: the lane is held to LANE_BYTES.
     monkeypatch.setattr(relay, "LANE_BYTES", 1 << 20)
     monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
-    monkeypatch.setattr(relay, "_lanes_over_budget", True)
+    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     for table in (relay._announced, relay._announce_requests, relay._tracks):
         table.clear()

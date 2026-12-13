@@ -12,8 +12,9 @@ Limits:
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
     subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet or while the lanes
-    together hold more than --cache-bytes, counting its queued live
+    rate, or LANE_BYTES with no rate or deadline yet, or when it is among
+    those furthest behind while the lanes together hold more than
+    --cache-bytes, counting its queued live
     objects and what its streams still hold in the transport: a
     subscriber that falls further behind loses whole groups, their
     streams reset, or with no delivery timeout its subscription.
@@ -53,11 +54,12 @@ Limits:
     whose oldest unsent live object, in the lane or still in the
     transport, is past that deadline sheds whole groups, also reset with
     DELIVERY_TIMEOUT; a catalog track keeps its newest. Once the lanes
-    together pass --cache-bytes, each is also held to LANE_BYTES,
-    shedding with CANCELLED. A subscriber with no delivery timeout loses
-    nothing (§5.2): where it would, at --lag-limit seconds behind or past
-    LANE_BYTES, its streams are reset and its subscription ends with
-    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    together pass --cache-bytes, those furthest behind (oldest unsent
+    arrival first) are also held to LANE_BYTES, as many as it takes to
+    bring the lanes back under it, shedding with CANCELLED. A subscriber
+    with no delivery timeout loses nothing (§5.2): where it would, at
+    --lag-limit seconds behind or past LANE_BYTES, its streams are reset
+    and its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
     goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -73,7 +75,8 @@ Limits:
     or later and no byte bound, and it has not fallen behind (late, shed
     or its transport ring full) within its deadline. It leaves for its lane
     at once when any of that ends. A lane with no deadline (--lag-limit 0
-    and no timeout) has a byte bound, as all do over --cache-bytes.
+    and no timeout) has a byte bound, as do those held to LANE_BYTES over
+    --cache-bytes.
     A subscriber at its link limit may get slightly less video than with
     lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
@@ -771,28 +774,41 @@ def _held_by_lanes() -> int:
     return sum(queued.values()) + transport
 
 
+def _behind_first(lane) -> tuple:
+    born = lane._oldest_born()
+    return (born is None, born or 0.0)
+
+
 def _budget_lanes() -> None:
-    """Hold every lane to LANE_BYTES once the lanes are over --cache-bytes,
-    until they are back under 7/8 of it."""
+    """Once the lanes are over --cache-bytes, and until they are back under
+    7/8 of it, hold to LANE_BYTES those furthest behind, oldest unsent
+    arrival first, as many as it takes to bring them under 7/8."""
     global _lane_bytes, _lanes_over_budget
-    _lane_bytes = _held_by_lanes()
-    limit = CACHE_BUDGET_BYTES * 7 // 8 if _lanes_over_budget \
-        else CACHE_BUDGET_BYTES
-    over = _lane_bytes > limit
-    if over == _lanes_over_budget:
+    _lane_bytes = held = _held_by_lanes()
+    floor = CACHE_BUDGET_BYTES * 7 // 8
+    over = held > (floor if _lanes_over_budget else CACHE_BUDGET_BYTES)
+    if over != _lanes_over_budget:
+        _lanes_over_budget = over
+        fanout = _fanout_on()
+        if over:
+            logger.warning(f"relay: send lanes hold {held} bytes, over "
+                           f"--cache-bytes: those furthest behind are back "
+                           f"to {LANE_BYTES} bytes"
+                           f"{', none in a fanout' if fanout else ''}"
+                           f"{_stream_backlog_note()}")
+        else:
+            logger.info(f"relay: send lanes hold {held} bytes: back to "
+                        f"their deadlines{' and to fanout' if fanout else ''}")
+    elif not over:
         return
-    _lanes_over_budget = over
-    fanout = _fanout_on()
-    if over:
-        logger.warning(f"relay: send lanes hold {_lane_bytes} bytes, over "
-                       f"--cache-bytes: each is back to {LANE_BYTES} bytes"
-                       f"{', none in a fanout' if fanout else ''}"
-                       f"{_stream_backlog_note()}")
-    else:
-        logger.info(f"relay: send lanes hold {_lane_bytes} bytes: back to "
-                    f"their deadlines{' and to fanout' if fanout else ''}")
-    for lane in _lanes:
-        lane._set_bound()
+    excess = held - floor if over else 0
+    for lane in sorted(_lanes, key=_behind_first) if over else list(_lanes):
+        cut = excess > 0
+        if cut:
+            excess -= max(0, lane.bytes + lane.tx_bytes - LANE_BYTES)
+        if cut != lane._budget_cut:
+            lane._budget_cut = cut
+            lane._set_bound()
 
 
 def _check_lanes() -> None:
@@ -1745,7 +1761,7 @@ _lane_due: list = []
 _lane_seq = itertools.count()
 # (time, future) the lane timer sleeps to, None while it runs.
 _lane_wake = None
-# What the lanes hold, and whether that has put them all back on LANE_BYTES.
+# What the lanes hold, and whether that is over --cache-bytes.
 _lane_bytes = 0
 _lanes_over_budget = False
 # The listeners' serve() handles, for the transport readout in lane warnings.
@@ -2027,11 +2043,13 @@ class _RelayLane(SendLane):
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
     offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while the lanes are over budget. A failed write drops the
-    subscriber."""
+    or while it is among the furthest behind over --cache-bytes. A failed
+    write drops the subscriber."""
 
     log = logger
     prefix = "relay: "
+    # Held to LANE_BYTES, being among the furthest behind over --cache-bytes.
+    _budget_cut = False
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2068,7 +2086,7 @@ class _RelayLane(SendLane):
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
-        self.bound = (LANE_BYTES if _lanes_over_budget
+        self.bound = (LANE_BYTES if self._budget_cut
                       or self._deadline is None else 0)
         if self.bound:
             self.track._fanout_leave_session(self._sid, "bounded")
@@ -2188,7 +2206,7 @@ class _RelayLane(SendLane):
 
     def _shed_reason(self) -> str:
         if self._capped:
-            why = (" (send lanes over --cache-bytes)" if _lanes_over_budget
+            why = (" (send lanes over --cache-bytes)" if self._budget_cut
                    else "")
             return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
                     f"held")
@@ -7245,8 +7263,9 @@ def parse_args(argv=None):
                              "worker, and datagram objects with one "
                              "fanout_datagram(), the rest by their send "
                              "lanes. One that falls behind keeps to its lane "
-                             "for its deadline; all do while the lanes are "
-                             "over --cache-bytes, and with --lag-limit 0 "
+                             "for its deadline; so do those furthest behind "
+                             "while the lanes are over --cache-bytes, and "
+                             "with --lag-limit 0 "
                              "those with no OBJECT_DELIVERY_TIMEOUT or "
                              "MAX_CACHE_DURATION. A "
                              "subscriber at its link limit may get slightly "
@@ -7340,8 +7359,10 @@ def parse_args(argv=None):
                              "eighth of it per track; past it the least "
                              "recently used tracks lose their oldest groups, "
                              "each keeping its newest 10 s while others hold "
-                             "more. Send lanes holding more than this fall "
-                             "back to 4 MiB each. Default: 256 MiB")
+                             "more. While send lanes hold more than this, "
+                             "those furthest behind fall back to 4 MiB "
+                             "each, until they are under it. Default: "
+                             "256 MiB")
     parser.add_argument("--max-namespaces-per-session", type=int,
                         default=MAX_NAMESPACES_PER_SESSION, metavar="N",
                         help="PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE and "
