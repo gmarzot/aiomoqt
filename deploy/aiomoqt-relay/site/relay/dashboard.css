@@ -350,6 +350,10 @@ footer {
 footer code { color: var(--dim); }
 footer [data-versions]:empty { display: none; }
 
+/* Namespaces and tracks side by side only where each gets about 740 px. */
+@media (max-width: 1499px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+}
 /* One stacked facts column: NAME, HOSTNAME, the host facts, then the URLs; gauges 2x2 beside it. */
 @media (max-width: 1119px) {
   .hero-grid {
@@ -372,7 +376,6 @@ footer [data-versions]:empty { display: none; }
 }
 @media (max-width: 1119px) {
   .warn { white-space: normal; }
-  .split { grid-template-columns: minmax(0, 1fr); }
   .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 /* Gauges four wide under the facts once two columns beside them would not fit. */
