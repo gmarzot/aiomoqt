@@ -161,13 +161,13 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
 import random
+import secrets
 import signal
 import sys
 import time
 import tomllib
 from typing import Any, NamedTuple
 import urllib.parse
-import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -8183,7 +8183,7 @@ class _RelayServer(MOQTServer):
     """Gives each session a SESSION_UID, before its SETUP goes out."""
 
     def _adopt(self, session):
-        session.session_uid = uuid.uuid4().bytes
+        session.session_uid = secrets.randbits(64)
         return super()._adopt(session)
 
 
@@ -8592,8 +8592,8 @@ async def _session_rows() -> list[dict]:
             "since": info["since"], "watches": [], "lane_bytes": 0,
             "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
             "lane_stalls": 0, "lane_stalled_s": 0}
-        if s.session_uid:
-            row["session_uid"] = s.session_uid.hex()
+        if s.session_uid is not None:
+            row["session_uid"] = f"{s.session_uid:016x}"
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue
