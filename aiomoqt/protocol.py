@@ -1434,7 +1434,15 @@ class _MOQTSessionMixin:
                     self._fin_request_half(sid)
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
-            self._subscriptions.pop(rid, None)
+            if any(isinstance(m, Fetch)
+                   for m in self._subscriptions.pop(rid, None) or ()):
+                # A refused FETCH opens no stream.
+                fut = self._fetch_done_futures.pop(rid, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(False)
+                self._fetch_done_results[rid] = False
+                while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
+                    self._fetch_done_results.popitem(last=False)
             if rid is not None and self._tracks_requests:
                 self._tracks_requests.pop(rid, None)
             return

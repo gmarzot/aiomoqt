@@ -529,6 +529,7 @@ Fork, branch, and open a pull request. For major changes, open an issue first.
 - [Media Over QUIC Working Group](https://datatracker.ietf.org/wg/moq/about/)
 - [MoQ Interop Runner](https://github.com/englishm/moq-interop-runner)
 - [OpenMOQ](https://openmoq.org/) — [github.com/openmoq](https://github.com/openmoq): the [moqx](https://github.com/openmoq/moqx) relay, and org mirrors of [aiomoqt](https://github.com/openmoq/aiomoqt) and [aiopquic](https://github.com/openmoq/aiopquic)
+- [moq2ts](https://github.com/openmoq/moq2ts): MSFTS publisher and receiver (draft-gregoire-moq-msfts)
 - [`aiomoqt` GitHub Repository](https://github.com/gmarzot/aiomoqt)
 
 ---
@@ -542,3 +543,5 @@ A [Marz Research](https://github.com/gmarzot) project.
 ## Acknowledgements
 
 This project takes inspiration from, and has benefited from the great work done by the [OpenMOQ](https://openmoq.org/) team ([github.com/openmoq](https://github.com/openmoq)), and the continued efforts of the MOQ IETF WG.
+
+MPEG-TS carriage (MSFTS) follows [moq2ts](https://github.com/openmoq/moq2ts) (Apache-2.0), created by Paul Gregoire as the example publisher for draft-gregoire-moq-msfts. The catalog layout, the track and initData names, the media timeline track, the 348-packet objects and the two-relay publishing match its output, so the two interoperate. aiomoqt contains no moq2ts source code.
