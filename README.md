@@ -291,7 +291,7 @@ python -m aiomoqt.tools.sub_media $RELAY -N cmsf/live --packaging locmaf -t 30
 # Measure delivery instead: latency, jitter, loss, playout model; no decode, no files
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 
-# Metric Reports (draft-marzot-moq-analytics): the publisher reports and asks every
+# Metric Reports (draft-marzot-moq-client-analytics): the publisher reports and asks every
 # sub_media for reports every second; `sub_media --analytics off` declines
 python -m aiomoqt.tools.pub_media $RELAY -N demo/live --mp4 clip.mp4 --loop --analytics-interval 1000
 ```

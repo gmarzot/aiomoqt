@@ -1,5 +1,5 @@
 """pub_media --analytics: the catalog's publishTracks entry asking
-subscribers for Metric Reports (draft-marzot-moq-analytics), its round
+subscribers for Metric Reports (draft-marzot-moq-client-analytics), its round
 trip, the flags, and every catalog through the relay over raw QUIC and
 WebTransport carrying it."""
 import asyncio
@@ -24,7 +24,7 @@ _COLLECTOR = 'https://collector.example:4443/moq'
 def _entry(ns, uri=None):
     d = {
         'namespace': f'{ns}/analytics/%reporterId%',
-        'name': 'qoe',
+        'name': 'analytics',
         'packaging': 'moqanalytics',
         'isLive': True,
         'role': 'metrics',
