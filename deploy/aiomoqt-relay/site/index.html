@@ -51,7 +51,7 @@
   p { margin: 10px 0 0; }
   .note { color: var(--dim); font-size: 13px; }
   footer { margin-top: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-  [data-versions]:empty, [data-pages-build]:empty { display: none; }
+  [data-pages-build]:empty { display: none; }
   [data-pages-build]::before { content: " · "; }
   .warn { border-left: 3px solid var(--red); padding: 6px 10px; margin: 0 0 12px; background: #1d1513;
     font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -72,9 +72,7 @@
   footer a.foot-brand, footer a.foot-brand:hover { margin-left: 8px; color: var(--gold); font-size: 9.5px; }
   .foot-rule { width: 1px; align-self: stretch; background: var(--edge); }
   .foot-meta { color: var(--faint); font-size: 12px; }
-  .ver-badge { display: inline-block; border: 1px solid var(--edge); border-radius: 5px; padding: 0 7px;
-    font: 11px/1.6 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; color: var(--faint); }
-  a.ver-badge:hover { color: var(--dim); border-color: var(--faint); }
+  .foot-meta a { color: var(--dim); }
   .foot-brand .dot { width: 9px; height: 9px; margin-right: 7px; vertical-align: -1px; }
 </style>
 </head>
@@ -115,7 +113,7 @@
   <footer class="note">
     <span class="foot-id">aiomoqt-relay <a class="quiet brand-sub foot-brand" href="/private/"><span class="dot" aria-hidden="true"></span>A Marz Research Project</a></span>
     <span class="foot-rule" aria-hidden="true"></span>
-    <span class="foot-meta"><a class="ver-badge" href="https://github.com/gmarzot/aiomoqt" data-versions></a></span>
+    <span class="foot-meta"><a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a> · <a href="https://github.com/gmarzot/aiopquic">aiopquic</a> · <a href="https://openmoq.org">openmoq.org</a></span>
   </footer>
 </main>
 </body>

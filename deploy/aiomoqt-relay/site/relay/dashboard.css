@@ -351,11 +351,7 @@ footer {
 .foot-rule { width: 1px; align-self: stretch; background: var(--edge); }
 .foot-meta { color: var(--faint); font-size: 12px; }
 footer code { color: var(--faint); }
-.ver-badge {
-  display: inline-block; border: 1px solid var(--edge); border-radius: 5px; padding: 0 7px;
-  font: 11px/1.6 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; color: var(--faint);
-}
-a.ver-badge:hover { color: var(--dim); border-color: var(--faint); text-decoration: none; }
+.foot-meta a { color: var(--dim); }
 footer [data-versions]:empty { display: none; }
 
 /* Namespaces and tracks side by side only where each gets about 740 px. */
