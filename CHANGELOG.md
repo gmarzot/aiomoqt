@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `aiomoqt.moq_fabric` carries the moq-fabric scope ID (ALPN `moq-fabric-01`) and still peers with 0.1.3 (`moq-fabric`) in scope 0; aiomoqt-relay's clients are all in scope 0.
 - A refused FETCH (drafts 16 and 18) no longer leaves its completion pending: `await_fetch_done()` returns False at once instead of waiting out its timeout, and the session keeps no entry for it.
 - `sub_media --ha` goes on through another relay when one refuses the catalog or a media track, also at start, where it exited 2: the catalog is joined through every relay and the first copy kept, and a refusal exits 2 only when nothing arrives within the setup timeout, naming each relay's refusal. `--ha` asks a refusing relay again on its session (0.5 s, doubling to 5 s) instead of re-dialing it. `MediaSubscriber.follow_catalog()` takes the relay key in place of `retry_s`.
 - aiomoqt-relay dashboard: the version badge (now `v<version>`, its hover text adding fanout on or off) and a platform detail button sit on the title row beside the gauges; "A Marz Research Project" moves to the footer, on the front page too.
