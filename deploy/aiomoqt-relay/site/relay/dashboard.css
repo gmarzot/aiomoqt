@@ -55,6 +55,7 @@ code {
 /* UPTIME level with the last URL line. */
 .hero-grid > .facts:not(.first) { align-self: end; padding-bottom: 5px; }
 .facts.side { grid-area: side; justify-self: start; }
+.facts.side .mono { grid-template-columns: 7ch minmax(0, 1fr); }
 .mono {
   display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 12px; margin: 0;
   font: 13px/1.45 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -350,12 +351,9 @@ footer {
 .foot-rule { width: 1px; align-self: stretch; background: var(--edge); }
 .foot-meta { color: var(--faint); font-size: 12px; }
 footer code { color: var(--faint); }
-.ver-badge {
-  display: inline-block; border: 1px solid var(--edge); border-radius: 5px; padding: 0 7px;
-  font: 11px/1.6 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; color: var(--faint);
-}
-a.ver-badge:hover { color: var(--dim); border-color: var(--faint); text-decoration: none; }
-footer [data-versions]:empty { display: none; }
+.foot-meta a { color: var(--dim); }
+footer [data-versions]:empty, footer [data-deployed]:empty,
+footer .foot-rule:has(+ [data-deployed]:empty) { display: none; }
 
 /* Namespaces and tracks side by side only where each gets about 740 px. */
 @media (max-width: 1499px) {
@@ -365,19 +363,20 @@ footer [data-versions]:empty { display: none; }
 @media (max-width: 1119px) {
   .hero-grid {
     grid-template-areas: none; grid-template-columns: max-content minmax(0, 1fr);
-    grid-template-rows: repeat(4, auto) 1fr; row-gap: 0;
+    grid-template-rows: repeat(5, auto) 1fr; row-gap: 0;
   }
   .hero-grid .facts { display: contents; }
-  .hero-grid .mono { grid-template-columns: 9ch minmax(0, 1fr); }
+  .hero-grid .facts .mono { grid-template-columns: 9ch minmax(0, 1fr); }
   .hero-grid .hero-top { grid-area: 1 / 1; margin-bottom: 8px; }
   .hero-grid > .chip {
     grid-area: 2 / 1; align-self: start; padding: 0 7px; font-size: 12px; line-height: 17px;
   }
   .facts.first .mono:not(.urls) { grid-area: 2 / 1; }
-  .facts.side .mono { grid-area: 3 / 1; }
-  .facts .urls { grid-area: 4 / 1; margin: 8px 0 0 -9px; justify-self: start; }
+  .facts.side .mono:first-child { grid-area: 3 / 1; }
+  .facts.side .mono:last-child { grid-area: 4 / 1; }
+  .facts .urls { grid-area: 5 / 1; margin: 8px 0 0 -9px; justify-self: start; }
   .gauges {
-    grid-area: 1 / 2 / span 5; align-self: center; grid-template-columns: repeat(2, 120px);
+    grid-area: 1 / 2 / span 6; align-self: center; grid-template-columns: repeat(2, 120px);
     justify-content: space-evenly;
   }
 }
@@ -389,9 +388,18 @@ footer [data-versions]:empty { display: none; }
 @media (max-width: 899px) {
   .hero-grid { grid-template-columns: minmax(0, 1fr); }
   .gauges {
-    grid-area: 5 / 1; grid-template-columns: repeat(4, minmax(0, 120px)); justify-content: space-evenly;
+    grid-area: 6 / 1; grid-template-columns: repeat(4, minmax(0, 120px)); justify-content: space-evenly;
     margin-top: 12px;
   }
+}
+/* Facts in two columns over the gauges, the platform chip on the title row's right end. */
+@media (min-width: 680px) and (max-width: 899px) {
+  .hero-grid { grid-template-columns: repeat(2, minmax(max-content, 1fr)); }
+  .hero-grid .hero-top { grid-area: 1 / 1 / 2 / 3; }
+  .hero-grid > .chip { grid-area: 1 / 2; justify-self: end; align-self: start; margin-top: 7px; }
+  .facts.side .mono:last-child { grid-area: 2 / 2 / span 2; }
+  .facts .urls { grid-area: 4 / 1 / 5 / 3; }
+  .gauges { grid-area: 5 / 1 / 6 / 3; }
 }
 @media (max-width: 820px) {
   .platform-grid { grid-template-columns: minmax(0, 1fr); }
