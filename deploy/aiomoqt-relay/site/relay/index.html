@@ -14,21 +14,14 @@
 <body>
 <main>
   <header class="hero">
-    <div class="hero-top">
-      <a class="brand" href="/" aria-label="aiomoqt-relay home">
-        <span class="brand-text">
-          <span class="brand-name">aiomoqt-relay</span>
-          <span class="brand-sub"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span>
-        </span>
-      </a>
-      <nav class="hero-links" aria-label="Relay detail">
-        <a class="platform-link" href="platform/">platform detail ↗</a>
-      </nav>
-    </div>
-
     <div class="hero-grid">
+      <div class="hero-top">
+        <a class="brand" href="/" aria-label="aiomoqt-relay home"><span class="brand-name">aiomoqt-relay</span></a>
+        <span class="dot" aria-hidden="true"></span>
+        <span class="badge-version" id="badge-version">aiomoqt-relay</span>
+      </div>
+      <a class="platform-link chip" href="platform/">platform detail ↗</a>
       <div class="facts first">
-        <div class="badge-row"><span class="badge-version" id="badge-version">aiomoqt-relay</span></div>
         <dl class="mono">
           <dt>NAME:</dt><dd>aiomoqt-relay</dd>
           <dt>HOSTNAME:</dt><dd id="hostname">aiomoqt-relay.marzresearch.net</dd>
@@ -46,6 +39,8 @@
         <dl class="mono">
           <dt>HW:</dt><dd id="hw">—</dd>
           <dt>OS:</dt><dd id="os">—</dd>
+        </dl>
+        <dl class="mono">
           <dt>DRAFTS:</dt><dd id="drafts">22, 20, 18, 16</dd>
           <dt>DATE:</dt><dd id="date">—</dd>
           <dt>UPTIME:</dt><dd id="uptime">—</dd>
@@ -61,8 +56,7 @@
   </header>
   <div class="toast" id="toast" role="status" hidden>Copied</div>
 
-  <p class="warn">aiomoqt-relay runs on a small shared host. Please keep traffic light:
-    excessive traffic or extended load testing is discouraged.</p>
+  <p class="warn">A small shared host: please be considerate and keep traffic light.</p>
 
   <p class="unavailable" id="unavailable" hidden>Status unavailable: the relay has not reported
     in the last 30 seconds.</p>
@@ -123,9 +117,11 @@
   </section>
 
   <footer>
-    <a href="/">aiomoqt-relay</a> · relay: <a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a>
-    <code>moq_interop_relay</code> · A Marz Research Project
-    <span data-versions></span>
+    <span class="foot-id"><a href="/">aiomoqt-relay</a> <span class="brand-sub foot-brand"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta"><a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a> · <a href="https://github.com/gmarzot/aiopquic">aiopquic</a> · <a href="https://openmoq.org">openmoq.org</a></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta" data-deployed></span>
   </footer>
 </main>
 </body>

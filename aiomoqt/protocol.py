@@ -419,9 +419,8 @@ class _MOQTSessionMixin:
     _close_logged = False
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
-    # SESSION_UID, 16 bytes the server chose for this session: sent in a
-    # server's SETUP unless None; on a client, the one received. Never log it.
-    session_uid: Optional[bytes] = None
+    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
+    session_uid: Optional[int] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
@@ -1434,7 +1433,15 @@ class _MOQTSessionMixin:
                     self._fin_request_half(sid)
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
-            self._subscriptions.pop(rid, None)
+            if any(isinstance(m, Fetch)
+                   for m in self._subscriptions.pop(rid, None) or ()):
+                # A refused FETCH opens no stream.
+                fut = self._fetch_done_futures.pop(rid, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(False)
+                self._fetch_done_results[rid] = False
+                while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
+                    self._fetch_done_results.popitem(last=False)
             if rid is not None and self._tracks_requests:
                 self._tracks_requests.pop(rid, None)
             return
@@ -4654,10 +4661,12 @@ class _MOQTSessionMixin:
 
     def _note_session_uid(self, options: Optional[Dict]) -> None:
         """Client: take SESSION_UID from the server's SETUP, None unless it
-        is 16 bytes. A server ignores the option."""
+        is an integer below 2^64 on d18+. A server ignores the option."""
         if self._is_client:
-            uid = (options or {}).get(SetupParamType.SESSION_UID, b"")
-            self.session_uid = uid if len(uid) == 16 else None
+            uid = (options or {}).get(SetupParamType.SESSION_UID)
+            ok = (type(uid) is int and 0 <= uid < 1 << 64
+                  and self.negotiated_draft >= 18)
+            self.session_uid = uid if ok else None
 
     def _refuse_setup_auth(self, options: Optional[Dict]) -> bool:
         """Close the session unless SETUP carries a token this server admits."""
@@ -4857,9 +4866,10 @@ class _MOQTSessionMixin:
                        USER_AGENT)
         return {} if impl is None else {SetupParamType.IMPLEMENTATION: impl.encode()}
 
-    def _server_setup_options(self) -> Dict[int, bytes]:
+    def _server_setup_options(self) -> Dict[int, Any]:
         options = self._implementation_option()
-        if self.session_uid is not None:
+        # d16 varints hold 62 bits.
+        if self.session_uid is not None and self.negotiated_draft >= 18:
             options[SetupParamType.SESSION_UID] = self.session_uid
         return options
 
