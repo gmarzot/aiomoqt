@@ -23,8 +23,8 @@ from aiomoqt.moq_fabric.node import (FabricNode, FabricTrack, Name, _bytes,
                                   namespace_tuple)
 from aiomoqt.moq_fabric.report import track_text
 from aiomoqt.moq_fabric.session import Inbound, log
-from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
-                                  WireError)
+from aiomoqt.moq_fabric.wire import (DataHeader, DataType, WireError,
+                                     datagram_header_len)
 from aiomoqt.types import (SUBGROUP_ID_EXPLICIT, MOQTStreamStopped,
                            StreamResetCode)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
@@ -109,6 +109,12 @@ class FabricHop:
         return None if self._proto is None else self._proto._quic
 
     @property
+    def _scoped(self) -> bool:
+        """The session speaks moq-fabric-01."""
+        session = None if self._proto is None else self._proto.session
+        return session is None or session.scoped
+
+    @property
     def sns_id(self) -> Optional[int]:
         sns = self.track.origin.sns.get(self.session_id)
         return None if sns is None else sns.sns_id
@@ -169,7 +175,8 @@ class FabricHop:
             raise asyncio.CancelledError()
         origin = self.track.origin
         head = DataHeader(DataType.NEW_STREAM, sns_id, origin.fullname_hash,
-                          origin.priority, origin.ttl_ms).encode()
+                          origin.priority, origin.ttl_ms,
+                          origin.scope_id).encode(self._scoped)
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
         assert self._proto is not None
@@ -328,8 +335,8 @@ class FabricHop:
     # -- datagrams ---------------------------------------------------
 
     def datagram_max_payload(self) -> int:
-        """Largest inner datagram: the frame cap less the 14-byte header;
-        0 once closed."""
+        """Largest inner datagram: the frame cap less the session's
+        DATAGRAM header; 0 once closed."""
         if not self._writable():
             return 0
         quic = self._quic
@@ -337,7 +344,7 @@ class FabricHop:
         peer = getattr(quic, "max_datagram_payload", None)
         if peer is not None:
             frame = min(frame, peer())
-        return max(0, frame - DATAGRAM_HEADER_LEN)
+        return max(0, frame - datagram_header_len(self._scoped))
 
     def send_dgram_message(self, buf) -> int:
         """One object datagram (a Buffer or bytes). Bytes accepted; 0
@@ -349,8 +356,8 @@ class FabricHop:
         sns_id = self.sns_id
         if not limit or sns_id is None:
             return 0
-        head = DataHeader(DataType.DATAGRAM, sns_id,
-                          self.track.fullname_hash).encode()
+        head = DataHeader(DataType.DATAGRAM, sns_id, self.track.fullname_hash,
+                          scope_id=self.track.scope_id).encode(self._scoped)
         if self._quic.send_datagram_frame(head + data):
             self.datagrams += 1
             self._count(0, datagram=True)
