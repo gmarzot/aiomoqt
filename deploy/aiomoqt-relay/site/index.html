@@ -51,7 +51,7 @@
   p { margin: 10px 0 0; }
   .note { color: var(--dim); font-size: 13px; }
   footer { margin-top: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-  [data-pages-build]:empty { display: none; }
+  [data-pages-build]:empty, [data-deployed]:empty, .foot-rule:has(+ [data-deployed]:empty) { display: none; }
   [data-pages-build]::before { content: " · "; }
   .warn { border-left: 3px solid var(--red); padding: 6px 10px; margin: 0 0 12px; background: #1d1513;
     font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -114,6 +114,8 @@
     <span class="foot-id">aiomoqt-relay <a class="quiet brand-sub foot-brand" href="/private/"><span class="dot" aria-hidden="true"></span>A Marz Research Project</a></span>
     <span class="foot-rule" aria-hidden="true"></span>
     <span class="foot-meta"><a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a> · <a href="https://github.com/gmarzot/aiopquic">aiopquic</a> · <a href="https://openmoq.org">openmoq.org</a></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta" data-deployed></span>
   </footer>
 </main>
 </body>

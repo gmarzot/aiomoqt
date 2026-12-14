@@ -352,7 +352,8 @@ footer {
 .foot-meta { color: var(--faint); font-size: 12px; }
 footer code { color: var(--faint); }
 .foot-meta a { color: var(--dim); }
-footer [data-versions]:empty { display: none; }
+footer [data-versions]:empty, footer [data-deployed]:empty,
+footer .foot-rule:has(+ [data-deployed]:empty) { display: none; }
 
 /* Namespaces and tracks side by side only where each gets about 740 px. */
 @media (max-width: 1499px) {

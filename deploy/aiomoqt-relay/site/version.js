@@ -1,4 +1,5 @@
-// Fills [data-versions] with the relay's software and start time, [data-pages-build] with the G5 pages' build.
+// Fills [data-versions] with the relay's software and start time, [data-deployed] with its start time alone,
+// [data-pages-build] with the G5 pages' build.
 'use strict';
 
 (() => {
@@ -13,6 +14,16 @@
     }
   }
 
+  // "deployed: …", the relay's start time, from its platform.json.
+  function deployedLine(body) {
+    try {
+      const { generated, relay } = JSON.parse(body);
+      return relay.uptime_s == null ? '' : `deployed: ${when((generated - relay.uptime_s) * 1000)}`;
+    } catch {
+      return '';
+    }
+  }
+
   // "aiomoqt … · aiopquic … · picoquic … · deployed: …" from the relay's platform.json.
   function relayLine(body) {
     try {
@@ -22,7 +33,8 @@
       const pico = /^v?(\d{4}\.\d\d\.\d\d)/.exec(v.picoquic || '');
       const parts = [`aiomoqt ${v.aiomoqt}`, `aiopquic ${v.aiopquic}`];
       if (pico) parts.push(`picoquic ${pico[1]}`);
-      if (relay.uptime_s != null) parts.push(`deployed: ${when((generated - relay.uptime_s) * 1000)}`);
+      const deployed = deployedLine(body);
+      if (deployed) parts.push(deployed);
       return parts.join(' · ');
     } catch {
       return '';
@@ -46,6 +58,7 @@
 
   function render() {
     fill('[data-versions]', '/status/platform.json', relayLine);
+    fill('[data-deployed]', '/status/platform.json', deployedLine);
     fill('[data-pages-build]', '/VERSION', pagesLine);
   }
 
