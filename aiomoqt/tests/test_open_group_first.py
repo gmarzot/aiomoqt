@@ -5,6 +5,7 @@ no live object dropped for it. Two tracks a session, from a publisher and
 through the relay."""
 import asyncio
 import contextlib
+import gc
 import struct
 
 import pytest
@@ -25,6 +26,17 @@ from aiomoqt.types import (GroupOrder, MOQTMessageType, ParamType,
                            StreamResetCode)
 
 pytestmark = requires_certs
+
+
+@pytest.fixture(autouse=True)
+def _own_heap():
+    """Collections during a test walk only what it creates: a pause over
+    earlier tests' objects would make every object in flight late."""
+    gc.collect()
+    gc.freeze()
+    yield
+    gc.unfreeze()
+
 
 _NS = "open/first"
 _SIZE, _PER_S, _GROUP = 1000, 250, 250          # 2 Mb/s a track, 1 s groups
