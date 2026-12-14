@@ -305,7 +305,7 @@ async def test_two_live_tracks_share_the_budget(use_quic, monkeypatch):
         for name in _NAMES:
             PublishedTrack(pub, namespace=_LIVE_NS, trackname=name,
                            object_size=_OBJ, group_size=_GROUP,
-                           rate=100).attach()
+                           rate=25).attach()
         await pub.publish_namespace(namespace=_LIVE_NS, wait_response=True)
         viewer = await connect()
         for name in _NAMES:

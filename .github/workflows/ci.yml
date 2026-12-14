@@ -154,6 +154,8 @@ jobs:
       # cymedia builds from source against the system FFmpeg, which reads SRT.
       - name: FFmpeg with SRT
         run: |
+          # Microsoft's apt source is not needed, and its 403s fail the update.
+          sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
           sudo apt-get update
           sudo apt-get install -y ffmpeg pkg-config libavcodec-dev \
             libavfilter-dev libavformat-dev libavutil-dev

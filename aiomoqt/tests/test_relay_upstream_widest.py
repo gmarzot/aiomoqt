@@ -1,8 +1,8 @@
 """The relay's upstream subscription covers its subscribers' widest need
-in any arrival order (§7.4): Next Object (d22) at a relay holding
-nothing starts at {0, 0} (§3.1.4), Largest Object (d18) after the Largest
-its SUBSCRIBE_OK reports (d18 §5.1.2); unfiltered passes every Object
-(§3.3.1). Publishers write before anyone subscribes and send
+in any arrival order (§7.4): Next Object (d22) and Largest Object (d18)
+at a relay holding nothing start after the Largest its SUBSCRIBE_OK
+reports (d22 §3.1.4, §9.20.17; d18 §5.1.2); unfiltered passes every
+Object (§3.3.1). Publishers write before anyone subscribes and send
 nothing before a subscription's start. Two tracks, d22 and d18, raw QUIC
 and WebTransport."""
 import asyncio
@@ -168,13 +168,12 @@ async def _relay(port, use_quic, draft, groups):
 @pytest.mark.parametrize("order", ["next-first", "none-first"])
 async def test_first_subscriber_does_not_narrow_the_upstream(
         use_quic, draft, order):
-    # Next Object first: the relay holds nothing yet, so on d22 it is
-    # owed {0, 0} on; on d18 it starts after the reply's Largest {0, 0}.
-    # The unfiltered one behind it is owed {0, 0} on. Unfiltered first:
+    # Next Object first: it starts after the reply's Largest {0, 0}; the
+    # unfiltered one behind it is owed {0, 0} on. Unfiltered first:
     # the relay's Largest is {0, 0} when the Next Object one arrives, so
     # it starts at {0, 1}. A late unfiltered one gets all.
     case = 0 if order == "next-first" else 1
-    head = [0] if order == "none-first" or draft >= 20 else []
+    head = [0] if order == "none-first" else []
     async with _relay(_port(case, draft, use_quic), use_quic, draft,
                       groups=1) as (connect, tracks):
         first, second = await connect(), await connect()

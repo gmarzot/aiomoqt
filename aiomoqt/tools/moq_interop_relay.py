@@ -161,13 +161,13 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
 import random
+import secrets
 import signal
 import sys
 import time
 import tomllib
 from typing import Any, NamedTuple
 import urllib.parse
-import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -6261,16 +6261,16 @@ def _resolve_against(msg, seen, track):
 
 def _window_largest(msg, largest, track):
     """The Largest the subscription's window resolves against: `largest`,
-    except that Largest Object, and a Next Object with a fill, start
-    after the Largest the reply reports, where a joining FETCH (d18
-    §10.12.2.1) or the fill (d22 §3.4) ends, so no Object comes on
-    both."""
+    except that Largest Object, Next Group Start and Next Object resolve
+    against the Largest the reply reports (d18 §5.1.2, d22 §3.1.4,
+    §9.20.17), where a joining FETCH (d18 §10.12.2.1) or a fill (d22
+    §3.4) ends, so no Object comes on both."""
     lf = getattr(msg, "location_filter", None)
     if lf is None:
-        if getattr(msg, "filter_type", None) == FilterType.LATEST_OBJECT:
+        if getattr(msg, "filter_type", None) in (
+                FilterType.LATEST_OBJECT, FilterType.NEXT_GROUP_START):
             return track.largest
-    elif (lf.type == LocationFilterType.NEXT_OBJECT
-            and D20ParamType.FILL_PARAMETERS in (msg.parameters or {})):
+    elif lf.type == LocationFilterType.NEXT_OBJECT:
         return track.largest
     return largest
 
@@ -8183,7 +8183,7 @@ class _RelayServer(MOQTServer):
     """Gives each session a SESSION_UID, before its SETUP goes out."""
 
     def _adopt(self, session):
-        session.session_uid = uuid.uuid4().bytes
+        session.session_uid = secrets.randbits(64)
         return super()._adopt(session)
 
 
@@ -8592,8 +8592,8 @@ async def _session_rows() -> list[dict]:
             "since": info["since"], "watches": [], "lane_bytes": 0,
             "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
             "lane_stalls": 0, "lane_stalled_s": 0}
-        if s.session_uid:
-            row["session_uid"] = s.session_uid.hex()
+        if s.session_uid is not None:
+            row["session_uid"] = f"{s.session_uid:016x}"
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue

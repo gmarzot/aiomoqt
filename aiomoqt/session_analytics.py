@@ -81,8 +81,8 @@ class AnalyticsTrack(MetricsTrack):
         own = session_set(session, now_ms, transport_id=transport["id"])
         if session._goaway_sent:
             own["state"] = "draining"
-        if session.session_uid:
-            own["sessionUid"] = session.session_uid.hex()
+        if session.session_uid is not None:
+            own["sessionUid"] = f"{session.session_uid:016x}"
         sets: List[Dict[str, Any]] = [
             own, transport,
             *session._session.session_analytics(session, now_ms)]
