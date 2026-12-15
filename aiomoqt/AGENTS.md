@@ -60,9 +60,9 @@ draft-ramadan-moq-fec-core-01) and `sub_media --fec` rebuilds lost objects from 
 the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
-draft-marzot-moq-analytics Metric Reports on its session and asks subscribers for theirs; `sub_media`
-reports as the catalog asks (`--analytics off` declines; `--analytics-allow HOST` for a collector
-off the relay's host); `aiomoqt.media.analytics`.
+draft-marzot-moq-client-analytics Metric Reports on its session and asks subscribers for theirs;
+`sub_media` reports as the catalog asks (`--analytics off` declines; `--analytics-allow HOST` for
+a collector off the relay's host); `aiomoqt.media.analytics`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
 that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
 `pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
@@ -90,12 +90,12 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `d
 
 ## Session UID
 
-aiomoqt-relay sends a random 16-byte SESSION_UID Setup Option (provisional type 0xA11C1D) in its SETUP, a new
-one per session, and keeps it in its private `sessions.json`. A client reads it as `session.session_uid`
-after `client_session_init()` (None if the server sent none, or not 16 bytes) and can put it in its
-reports, to link them to the relay's record of the session. Other servers send none unless
-`session_uid` is set on the session before its SETUP goes out. Clients never send it. Never log or
-publish it.
+aiomoqt-relay sends a random 64-bit SESSION_UID Setup Option (provisional type 0xA11C1C, one integer) in its
+SETUP on drafts 18 and later, a new one per session, and keeps it in its private `sessions.json` as 16 hex
+digits. A client reads it as `session.session_uid`, an int, after `client_session_init()` (None if the server
+sent none, or on draft 16) and can put it in its reports, to link them to the relay's record of the session.
+Other servers send none unless `session_uid` is set on the session before its SETUP goes out. Clients never
+send it. Never log or publish it.
 
 ## MCP over MoQT (experimental)
 

@@ -174,13 +174,13 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
 import random
+import secrets
 import signal
 import sys
 import time
 import tomllib
 from typing import Any, NamedTuple
 import urllib.parse
-import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -714,18 +714,36 @@ def _stream_band(session, priority, subscriber_priority=None,
 
 
 def _fill_place(track, d, order, start, end, largest, pub, prio=None,
-                holder=None):
-    """d's FillPlace for a fill, or for a joining FETCH at subscriber
-    priority `prio` held as `holder`; its objects of publisher priority
-    `pub` (FillStreams.place)."""
+                holder=None, fetch=True):
+    """d's FillPlace for a joining FETCH (`fetch`) or a fill at subscriber
+    priority `prio`, held as `holder`; its objects of publisher priority
+    `pub` (FillStreams.place). d's lane checks make it give way."""
     session = d.session
     chain = (d.alias + 1 if d.alias is not None and getattr(
         session, 'stream_scheduling', None) == "chain" else 0)
-    return d.filling.place(
+    place = d.filling.place(
         chain, d.priority, order, d.group_order, start, end, largest,
         lambda: _stream_band(session, pub, d.priority),
-        partial(_stream_band, session, pub, fetch=True), prio=prio,
-        holder=holder, default_order=track.default_order())
+        partial(_stream_band, session, pub, fetch=fetch), prio=prio,
+        holder=holder, fetch=fetch, default_order=track.default_order())
+    if place is not None:
+        place.watched = bool(chain)
+    return place
+
+
+def _keep_place(d, request_id, place) -> None:
+    """Move `place` with d's bands and run d's lane check now, and again
+    when it moves before live: the check sets when it gives way."""
+    d.filling.keep(request_id, place)
+    if place is not None and place.watched:
+        place.on_ahead = partial(_check_lane_now, d)
+        _check_lane_now(d)
+
+
+def _check_lane_now(d) -> None:
+    """Run d's lane check now."""
+    if d.lane is not None:
+        _due_lane(d.lane, time.monotonic())
 
 
 def _reband_fetch(session, request_id, band) -> None:
@@ -2063,6 +2081,8 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Until when it joins no fanout, having fallen behind; 0 for none.
         self._cold_until = 0.0
+        # Its deadline is a delivery timeout, not --lag-limit.
+        self.timed = False
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2141,9 +2161,10 @@ class _RelayLane(SendLane):
 
     def check_time(self, now) -> float | None:
         """Mark the lane late if the oldest live object it holds arrived
-        more than `deadline` before `now`. When to check next: when that
-        object reaches the deadline, else a deadline from now; None
-        without a deadline."""
+        more than `deadline` before `now`, and let its subscription's fills
+        give way to live within it (FillStreams.watch). When to check
+        next: when that object reaches the deadline, else a deadline from
+        now, or sooner for the fills; None without a deadline."""
         deadline = self._deadline
         if deadline is None or self.stopped:
             self.late = False
@@ -2151,16 +2172,28 @@ class _RelayLane(SendLane):
         self._probe(self.floor)
         oldest = self._oldest
         if oldest is None:
-            return now + deadline
-        at = oldest + deadline
-        if now > at:
-            # The next object offered reschedules. A fanout member leaves
-            # now, so that object reaches its lane.
-            self.late = True
-            self._cool(now)
-            self.track._fanout_leave_session(self._sid, "late")
-            return now + deadline
-        return at if at > now else math.nextafter(now, math.inf)
+            at = now + deadline
+        else:
+            at = oldest + deadline
+            if now > at:
+                # The next object offered reschedules. A fanout member
+                # leaves now, so that object reaches its lane.
+                self.late = True
+                self._cool(now)
+                self.track._fanout_leave_session(self._sid, "late")
+                at = now + deadline
+            elif at <= now:
+                at = math.nextafter(now, math.inf)
+        fills = self.d.filling
+        if not fills:
+            return at
+        try:
+            fill_at = fills.watch(now, oldest, deadline, self.timed)
+        except Exception:
+            logger.debug("relay: fill check failed", exc_info=True)
+            return at
+        return at if fill_at is None else max(min(at, fill_at),
+                                              math.nextafter(now, math.inf))
 
     def _over(self, item) -> bool:
         held = self.bytes + self.tx_bytes
@@ -3086,18 +3119,21 @@ class _RelayedTrack:
 
     def time_lane(self, d) -> None:
         """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
-        capped by MAX_CACHE_DURATION; whether it may drop (§5.2: only with
-        a delivery timeout, or past MAX_CACHE_DURATION); and its subgroup
+        capped by MAX_CACHE_DURATION; whether it may drop; and its subgroup
         timer."""
-        timeout = self._timeout_s(d)
+        timeout, age = self._timeout_s(d), self._max_age_s()
         subgroup_ms = self._subgroup_ms(d)
         lane = d.lane
         if lane is not None:
-            age = self._max_age_s()
+            lane.timed = bool(timeout) and (age is None or timeout <= age)
             lane.deadline = _tightest(timeout or _lag_limit, age)
-            lane.may_drop = bool(timeout or subgroup_ms)
-            lane.may_expire = lane.may_drop or (
-                age is not None and lane.deadline == age)
+            aged = age is not None and lane.deadline == age
+            # §5.2: drops only where a delivery timeout applies; with only a
+            # SUBGROUP_DELIVERY_TIMEOUT the deadline is --lag-limit.
+            lane.may_drop = (lane.timed or bool(subgroup_ms)
+                             or (aged and bool(timeout)))
+            # Past MAX_CACHE_DURATION objects are dropped in any case.
+            lane.may_expire = lane.may_drop or aged
         self._time_subgroups(d, subgroup_ms)
 
     def _subgroup_ms(self, d) -> int:
@@ -6624,10 +6660,17 @@ async def _serve_fill(track, d, request_id, fill, rng,
         objs = _filtered(objs, filters)
         if order == int(GroupOrder.DESCENDING):
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
+        pub = objs[0][5] if objs else None
+        # §3.4: SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks it (rule 1).
+        prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+        holder = ('fill', request_id)
+        place = _fill_place(track, d, order, start, end, largest, pub, prio,
+                            holder, fetch=False)
         # §3.4: the fill inherits the subscription's delivery timeout.
         timeout = track._timeout_s(d)
         served = _counted_fetch(objs, track, source, up_keys,
-                                track.arrivals(start, end) if timeout
+                                track.arrivals(start, end) if timeout or (
+                                    place is not None and place.watched)
                                 else None)
         if unknown:
             served = _marked(served, unknown, order, session._profile,
@@ -6637,14 +6680,24 @@ async def _serve_fill(track, d, request_id, fill, rng,
         served = itertools.chain(() if gap is None else (gap,), served,
                                  () if tail is None else (tail,))
         serving = True
-        place = _fill_place(track, d, order, start, end, largest,
-                            objs[0][5] if objs else None)
-        d.filling.keep(request_id, place)
+        _keep_place(d, request_id, place)
+        hold = band = None
+        if place is None:
+            band = partial(_stream_band, session, pub, prio)
+            hold = getattr(session, 'hold_subscriber_priority', None)
+            if hold is not None:
+                hold(holder, prio,
+                     partial(_reband_fetch, session, request_id, band))
         try:
-            await session.serve_fetch(request_id, served, group_order=order,
-                                      place=place, delivery_timeout=timeout)
+            await session.serve_fetch(
+                request_id, served, group_order=order, place=place,
+                stream_priority=None if band is None else band(),
+                delivery_timeout=timeout)
         finally:
-            place.served()
+            if hold is not None:
+                hold(holder, None)
+            if place is not None:
+                place.served()
         logger.info(f"relay: fill {track.key} request {request_id} served "
                     f"{len(objs)} object(s) {start}..{end} from {source}"
                     f"{_cut_note(unknown)}")
@@ -8123,8 +8176,11 @@ async def _serve_fetch_request(session, msg):
     else:
         # §5.1.2 rules 3 and 4, as a fill's: d18 leaves this order open.
         band = place.band
-        joined[1].filling.keep(msg.request_id, place)
-    served = _counted_fetch(objs, track, source, up_keys)
+        _keep_place(joined[1], msg.request_id, place)
+    served = _counted_fetch(objs, track, source, up_keys,
+                            track.arrivals(start, end) if place is not None
+                            and place.watched and track is not None
+                            else None)
     if unknown:
         served = _marked(served, unknown, order, session._profile,
                          (start, end_loc))
@@ -8350,7 +8406,7 @@ class _RelayServer(MOQTServer):
     """Gives each session a SESSION_UID, before its SETUP goes out."""
 
     def _adopt(self, session):
-        session.session_uid = uuid.uuid4().bytes
+        session.session_uid = secrets.randbits(64)
         return super()._adopt(session)
 
 
@@ -8759,8 +8815,8 @@ async def _session_rows() -> list[dict]:
             "since": info["since"], "watches": [], "lane_bytes": 0,
             "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
             "lane_stalls": 0, "lane_stalled_s": 0}
-        if s.session_uid:
-            row["session_uid"] = s.session_uid.hex()
+        if s.session_uid is not None:
+            row["session_uid"] = f"{s.session_uid:016x}"
     for key, t in list(_tracks.items()):
         if _internal_ns(key[0]):
             continue
@@ -9645,13 +9701,14 @@ class _Fabric:
     Learned announces make `source` a publisher of what they cover, last
     in _publishers_for. Local announces and PUBLISHes become fabric
     announces; a learned subscribe to one is served from local publishers
-    only, through a FabricHop per session holding its SNS."""
+    only, through a FabricHop per session holding its SNS. The relay's
+    clients are all in scope 0; other scopes pass through the node only."""
 
     def __init__(self, node: FabricNode):
         self.node = node
         self.source = FabricSource(node)
-        # (fullname hash, source node) -> learned announce, held through
-        # its withdraw grace.
+        # AnnounceInfo.key -> learned scope 0 announce, held through its
+        # withdraw grace.
         self.announced: dict = {}
         self._expiring: dict = {}
         # Keys of announces lost with their source, kept until it returns.
@@ -9708,7 +9765,7 @@ class _Fabric:
                      and _prefix_covers(prefix, a.namespace)})
 
     def _on_announce(self, ann, present) -> None:
-        if ann.source == self.node.node_id:
+        if ann.source == self.node.node_id or ann.scope_id:
             return
         key = ann.key
         if present:
@@ -9849,7 +9906,8 @@ class _Fabric:
         subscribes to with Forward 1."""
         out: dict = {}
         for sub in self.node.remote_subscribes():
-            if sub.source == self.node.node_id or not sub.forward:
+            if (sub.source == self.node.node_id or not sub.forward
+                    or sub.scope_id):
                 continue
             key = (sub.namespace, sub.name)
             out[key] = _min_nonzero(out.get(key, 0), sub.delivery_timeout_ms)
@@ -10005,7 +10063,8 @@ class _Fabric:
         `metric` the session's configured metric (0 unset), `node_metric`
         the one this node advertises on it, `remote_metric` the peer's
         latest advertised."""
-        keys = ("host", "port", "session", "origin", "status", "identified",
+        keys = ("host", "port", "session", "origin", "alpn", "status",
+                "identified",
                 "contact", "remote_node_id", "srtt_us", "connect_time_us",
                 "subscribe_tracks", "publishes", "active_streams",
                 "tx_streams", "rx_streams", "tx_bytes", "rx_bytes",
@@ -10089,8 +10148,8 @@ class _Fabric:
         return []
 
     def _transit_rows(self) -> list:
-        """One row per ingress SNS and track hash it carried (None before
-        its first data): that hash's streams and bytes; `egress` is the
+        """One row per ingress SNS and track it carried (None before its
+        first data): that track's streams and bytes; `egress` is the
         SNS's, the same on each of its rows."""
         node = self.node
         if node.transit is None:
@@ -10107,10 +10166,11 @@ class _Fabric:
                     "sns_id": eg.sns.sns_id,
                     "nodes": [node_id_format(n) for n in eg.sns.nodes],
                     "bytes": eg.bytes})
-            for h in sorted(ing.hashes) or [None]:
-                streams, nbytes = ing.hashes.get(h, (0, 0))
+            for t in sorted(ing.hashes) or [None]:
+                streams, nbytes = ing.hashes.get(t, (0, 0))
                 rows.append({
-                    "fullname_hash": None if h is None else f"0x{h:016x}",
+                    "scope": None if t is None else t[0],
+                    "fullname_hash": None if t is None else f"0x{t[1]:016x}",
                     "ingress": s.peer if s is not None else None,
                     "ingress_session": ing.session_id,
                     "sns_id": ing.sns.sns_id, "local": ing.local,
@@ -10142,6 +10202,7 @@ class _Fabric:
         return [{"namespace": _ns_str(a.namespace), "name": _name_str(a.name),
                  "source": node_id_format(a.source),
                  "kind": "namespace" if a.is_namespace else "track",
+                 "scope": a.scope_id,
                  "encoding": a.encoding, "state": state, "grace_s": grace,
                  "learned_on": held} for a, state, grace, held in rows]
 
@@ -10186,9 +10247,9 @@ class _Fabric:
             "subscribes": [{"namespace": _ns_str(s.namespace),
                             "name": _name_str(s.name),
                             "source": node_id_format(s.source),
+                            "scope": s.scope_id,
                             "fullname_hash": f"0x{s.fullname_hash:016x}",
-                            "learned_on": self._held_on(
-                                "subscribes", (s.fullname_hash, s.source))}
+                            "learned_on": self._held_on("subscribes", s.key)}
                            for s in subs],
             "transit": self._transit_rows(),
             "tracks": self._track_rows(),

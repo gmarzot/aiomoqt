@@ -58,7 +58,7 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   each session
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
-analytics         draft-marzot-moq-analytics Metric Reports (long only).
+analytics         draft-marzot-moq-client-analytics Metric Reports (long only).
                   Catalog publishers: --analytics --analytics-collector
                   --analytics-namespace --analytics-track
                   --analytics-interval --analytics-sets
@@ -684,11 +684,11 @@ def _pct(text: str) -> str:
 
 def add_analytics_request(p):
     """Catalog publishers: ask subscribers for Metric Reports
-    (draft-marzot-moq-analytics) and report on the same layout."""
+    (draft-marzot-moq-client-analytics) and report on the same layout."""
     from aiomoqt.media import analytics as a
     p.add_argument('--analytics', action='store_true',
                    help='Ask subscribers for Metric Reports '
-                        '(draft-marzot-moq-analytics) with a catalog '
+                        '(draft-marzot-moq-client-analytics) with a catalog '
                         'publishTracks entry, and report this end\'s own '
                         'on the same layout over each relay session')
     p.add_argument('--analytics-collector', type=str, default=None,

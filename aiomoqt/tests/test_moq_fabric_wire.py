@@ -1,6 +1,7 @@
 """moq-fabric wire codec, byte-exact both ways, plus malformed input.
 
-Vectors are the output of moq-fabric f10e8bc5's own serializers (its unit-test inputs), compiled with g++ 11.4 -std=c++20; ANNOUNCE_INFO vectors are 0.1.3's (5c42bb4d).
+Unscoped vectors are the output of moq-fabric f10e8bc5's own serializers (its unit-test inputs), compiled with g++ 11.4 -std=c++20; ANNOUNCE_INFO vectors are 0.1.3's (5c42bb4d).
+moq-fabric-01 vectors are those inputs with moq-fabric 682d64a's test scope 0x1122334455667788 laid out as its docs/relay-protocol.md gives it.
 """
 import struct
 
@@ -9,10 +10,11 @@ from aiopquic.buffer import Buffer
 
 from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (
-    ENCODINGS, AnnounceInfo, Connect, ConnectCode, ConnectResponse,
-    ControlReader, DataHeader, DataType, MsgType, NodeInfo, NodeSet, NodeType,
-    PathItem, SubscribeInfo, WireError, decode_body, decode_varint,
-    encode_message, encode_varint, parse_data_header, rewrite_sns)
+    ALPN, ALPN_UNSCOPED, ALPNS, ENCODINGS, AnnounceInfo, Connect, ConnectCode,
+    ConnectResponse, ControlReader, DataHeader, DataType, MsgType, NodeInfo,
+    NodeSet, NodeType, PathItem, SubscribeInfo, WireError, decode_body,
+    decode_varint, encode_message, encode_varint, is_scoped,
+    parse_data_header, reframe, rewrite_sns)
 
 # value -> moq-fabric UintVar bytes
 VARINTS = [
@@ -99,6 +101,34 @@ SUB_WD_HEX = (
     "6e616d6573706163650005747261636b")
 
 
+# moq-fabric-01: the same messages in scope 0x1122334455667788.
+SCOPE = 0x1122334455667788
+ANNOUNCE_01 = AnnounceInfo(ANNOUNCE.source, ANNOUNCE.fullname_hash,
+                           ANNOUNCE.namespace, ANNOUNCE.name, 0, 18, SCOPE)
+ANNOUNCE_HEAD_01 = (
+    "000000ff00aabbcc1122334455667788000000987654321004000361626300053132"
+    "333435000b7468697264207475706c6500136e6f77207468652066696e616c207475"
+    "706c65000900010203040506070800")
+ANNOUNCE_BODY_01 = ANNOUNCE_HEAD_01 + "12"
+ANNOUNCE_NS_01_HEX = ("010008000000230009000900000001000000000000000"
+                      "0f7260bfde8a2eee901000464656d6f00000112")
+SUB_NG_01_HEX = (
+    "0100060000006100030001000000ff00aabbcc11223344556677880000000000aabbcc"
+    "000000000000900000000000012345670a000000000000138800000000000003e80000"
+    "00000000000101000000000000002a0100096e616d6573706163650005747261636b")
+SUB_01_HEX = (
+    "0100060000005900030001000000ff00aabbcc11223344556677880000000000aabbcc"
+    "000000000000900000000000012345670a000000000000138800000000000003e80000"
+    "000000000001000100096e616d6573706163650005747261636b")
+
+
+def _sub01(seq, new_group):
+    return SubscribeInfo(0xff00aabbcc, (b"namespace",), b"track", 0xaabbcc,
+                         0x9000, 0x1234567, epoch=3, seq=seq, priority=10,
+                         delivery_timeout_ms=5000, expires_ms=1000, forward=1,
+                         new_group_request_id=new_group, scope_id=SCOPE)
+
+
 def _h(text):
     return bytes.fromhex(text)
 
@@ -164,6 +194,28 @@ def test_node_info_messages(msg_type, head):
     (MsgType.SUBSCRIBE_INFO_WD, _sub(2, None), SUB_WD_HEX),
 ], ids=lambda v: v.name if isinstance(v, MsgType) else None)
 def test_message_both_ways(msg_type, body, hexed):
+    """Unscoped (moq-fabric 0.1.3)."""
+    wire = _h(hexed)
+    assert encode_message(msg_type, body, scoped=False) == wire
+    msgs = ControlReader(strict=True, scoped=False).feed(wire)
+    assert msgs == [(msg_type, body, 1)]
+    assert encode_message(msg_type, msgs[0].body, scoped=False) == wire
+
+
+@pytest.mark.parametrize("msg_type,body,hexed", [
+    (MsgType.CONNECT, CONNECT, CONNECT_HEX),
+    (MsgType.CONNECT_RESPONSE, CONNECT_OK, CONNECT_OK_HEX),
+    (MsgType.SNS_ADV, SNS, SNS_ADV_HEX),
+    (MsgType.SNS_WD, NodeSet(0x1234), SNS_WD_HEX),
+    (MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE_01, "01000800000054" + ANNOUNCE_BODY_01),
+    (MsgType.ANNOUNCE_INFO_WD, ANNOUNCE_01, "01000900000054" + ANNOUNCE_BODY_01),
+    (MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE_NS, ANNOUNCE_NS_01_HEX),
+    (MsgType.SUBSCRIBE_INFO_ADV, _sub01(1, 42), SUB_NG_01_HEX),
+    (MsgType.SUBSCRIBE_INFO_ADV, _sub01(1, None), SUB_01_HEX),
+], ids=lambda v: v.name if isinstance(v, MsgType) else None)
+def test_message_both_ways_01(msg_type, body, hexed):
+    """moq-fabric-01: scope_id after source_node_id in the info messages,
+    the rest as unscoped."""
     wire = _h(hexed)
     assert encode_message(msg_type, body) == wire
     msgs = ControlReader(strict=True).feed(wire)
@@ -171,19 +223,67 @@ def test_message_both_ways(msg_type, body, hexed):
     assert encode_message(msg_type, msgs[0].body) == wire
 
 
+def test_announce_01_size_matches_moq_fabric():
+    """moq-fabric's announce test: 76 bytes unscoped, 84 with the scope."""
+    assert len(ANNOUNCE.encode(False)) == 76
+    ann = AnnounceInfo(ANNOUNCE.source, ANNOUNCE.fullname_hash,
+                       ANNOUNCE.namespace, ANNOUNCE.name, 1, 23, SCOPE)
+    body = ann.encode()
+    assert len(body) == 84 and body[-1] == 23
+    assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body) == ann
+
+
+@pytest.mark.parametrize("hexed,msg_type", [
+    (ANNOUNCE_BODY_01, MsgType.ANNOUNCE_INFO_ADV),
+    (SUB_01_HEX[14:], MsgType.SUBSCRIBE_INFO_ADV),
+    (SUB_NG_01_HEX[14:], MsgType.SUBSCRIBE_INFO_ADV),
+])
+def test_info_01_every_truncation_rejected(hexed, msg_type):
+    body = _h(hexed)
+    for n in range(len(body)):
+        with pytest.raises(WireError):
+            decode_body(msg_type, body[:n])
+
+
+def test_unscoped_encode_refuses_another_scope():
+    for body in (ANNOUNCE_01, _sub01(1, None)):
+        with pytest.raises(WireError, match="unscoped"):
+            body.encode(scoped=False)
+    with pytest.raises(WireError, match="unscoped"):
+        DataHeader(DataType.DATAGRAM, 1, 2, scope_id=3).encode(False)
+    # Scope 0 encodes either way.
+    assert ANNOUNCE.encode(False) != ANNOUNCE.encode()
+
+
+def test_alpns():
+    assert ALPN == "moq-fabric-01" and ALPN_UNSCOPED == "moq-fabric"
+    assert ALPNS == (ALPN, ALPN_UNSCOPED)
+    assert is_scoped(ALPN) and not is_scoped(ALPN_UNSCOPED)
+
+
 @pytest.mark.parametrize("encoding", ENCODINGS)
 def test_announce_encoding_both_ways(encoding):
     ann = AnnounceInfo(ANNOUNCE.source, ANNOUNCE.fullname_hash,
                        ANNOUNCE.namespace, ANNOUNCE.name, 0, encoding)
-    body = ann.encode()
+    body = ann.encode(False)
     assert body.hex() == ANNOUNCE_HEAD + f"{encoding:02x}"
+    assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body, False) == ann
+    ann = AnnounceInfo(ANNOUNCE.source, ANNOUNCE.fullname_hash,
+                       ANNOUNCE.namespace, ANNOUNCE.name, 0, encoding, SCOPE)
+    body = ann.encode()
+    assert body.hex() == ANNOUNCE_HEAD_01 + f"{encoding:02x}"
     assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body) == ann
 
 
-def test_announce_key_separates_namespace_and_empty_track():
+def test_keys_carry_the_scope():
     track = AnnounceInfo(7, 0x99, (b"ns",), b"", 0)
     ns = AnnounceInfo(7, 0x99, (b"ns",), b"", 1)
-    assert track.key == (0x99, 7, False) and ns.key == (0x99, 7, True)
+    assert track.key == (0, 0x99, 7, False) and ns.key == (0, 0x99, 7, True)
+    scoped = AnnounceInfo(7, 0x99, (b"ns",), b"", 0, scope_id=5)
+    assert scoped.key == (5, 0x99, 7, False) and scoped.track == (5, 0x99)
+    sub = _sub01(1, None)
+    assert sub.key == (SCOPE, 0x1234567, 0xff00aabbcc)
+    assert sub.track == (SCOPE, 0x1234567)
 
 
 def test_sns_nodes_go_out_ascending():
@@ -193,33 +293,50 @@ def test_sns_nodes_go_out_ascending():
 
 def test_reader_splits_and_coalesces():
     wire = _h(CONNECT_OK_HEX + SNS_ADV_HEX + ANNOUNCE_NS_HEX)
-    reader = ControlReader(strict=True)
+    reader = ControlReader(strict=True, scoped=False)
     got = []
     for i in range(len(wire)):
         got += reader.feed(wire[i:i + 1])
     assert [m.type for m in got] == [MsgType.CONNECT_RESPONSE, MsgType.SNS_ADV,
                                      MsgType.ANNOUNCE_INFO_ADV]
     assert reader.buffered == 0
-    assert [m.type for m in ControlReader().feed(wire)] == [m.type for m in got]
+    assert [m.type for m in ControlReader(scoped=False).feed(wire)] == [
+        m.type for m in got]
 
 
 # -- data headers ----------------------------------------------------
 
-@pytest.mark.parametrize("hdr,hexed", [
+DG_01 = "16000000123400000000" "00abcdef1122334455667788"
+NS_01 = ("1b02000012340000000000abcdef1122334455667788" "6400001388")
+
+
+@pytest.mark.parametrize("hdr,hexed,scoped", [
     (DataHeader(DataType.DATAGRAM, 0x1234, 0xabcdef),
-     "0e00000012340000000000abcdef"),
+     "0e00000012340000000000abcdef", False),
     (DataHeader(DataType.NEW_STREAM, 0x1234, 0xabcdef, 100, 5000),
-     "1302000012340000000000abcdef6400001388"),
+     "1302000012340000000000abcdef6400001388", False),
     (DataHeader(DataType.NEW_STREAM, 1, 0xf9deacf2c69f506d, 128, 5000),
-     "130200000001f9deacf2c69f506d8000001388"),
+     "130200000001f9deacf2c69f506d8000001388", False),
+    (DataHeader(DataType.DATAGRAM, 0x1234, 0xabcdef, scope_id=SCOPE),
+     DG_01, True),
+    (DataHeader(DataType.NEW_STREAM, 0x1234, 0xabcdef, 100, 5000, SCOPE),
+     NS_01, True),
+    (DataHeader(DataType.NEW_STREAM, 1, 0xf9deacf2c69f506d, 128, 5000),
+     "1b0200000001f9deacf2c69f506d00000000000000008000001388", True),
 ])
-def test_data_header_both_ways(hdr, hexed):
-    assert hdr.encode().hex() == hexed
+def test_data_header_both_ways(hdr, hexed, scoped):
+    """moq-fabric-01: 22 and 27 bytes, scope_id after fullname_hash;
+    unscoped: 14 and 19."""
+    assert hdr.encode(scoped).hex() == hexed
+    assert len(hexed) // 2 == (22 if scoped else 14) + 5 * (
+        hdr.type == DataType.NEW_STREAM)
     datagram = hdr.type == DataType.DATAGRAM
     inner = b"\x51\xff"
-    assert parse_data_header(_h(hexed) + inner, datagram=datagram) == (
+    assert parse_data_header(_h(hexed) + inner, datagram=datagram,
+                             scoped=scoped) == (
         hdr if not datagram else DataHeader(hdr.type, hdr.sns_id,
-                                            hdr.fullname_hash),
+                                            hdr.fullname_hash,
+                                            scope_id=hdr.scope_id),
         len(hexed) // 2)
 
 
@@ -227,28 +344,54 @@ def test_existing_stream_has_no_header():
     assert DataHeader(DataType.EXISTING_STREAM, 1, 2).encode() == b""
 
 
-def test_stream_header_waits_for_its_bytes():
-    wire = _h("1302000012340000000000abcdef6400001388")
+@pytest.mark.parametrize("hexed,scoped", [
+    ("1302000012340000000000abcdef6400001388", False), (NS_01, True)])
+def test_stream_header_waits_for_its_bytes(hexed, scoped):
+    wire = _h(hexed)
     for n in range(len(wire)):
-        assert parse_data_header(wire[:n]) is None
-    assert parse_data_header(wire)[1] == 19
+        assert parse_data_header(wire[:n], scoped=scoped) is None
+    assert parse_data_header(wire, scoped=scoped)[1] == len(wire)
 
 
 def test_via_rewrites_sns():
     wire = _h("130200000001f9deacf2c69f506d8000001388")
     assert rewrite_sns(wire, 18).hex() == "130200000012f9deacf2c69f506d8000001388"
+    assert rewrite_sns(_h(NS_01), 18).hex() == (
+        "1b02000000120000000000abcdef11223344556677886400001388")
+    assert rewrite_sns(_h(DG_01) + b"x", 18).hex() == (
+        "16000000001200000000" "00abcdef1122334455667788" + "78")
 
 
-@pytest.mark.parametrize("hexed,datagram", [
-    ("0202", False),                                    # header_len 2, type 2
-    ("1300000012340000000000abcdef6400001388", False),  # stream of type 0
-    ("1301000012340000000000abcdef6400001388", False),  # stream of type 1
-    ("0e02000012340000000000abcdef", True),             # datagram of type 2
-    ("0e000000", True),                                 # datagram truncated
+def test_reframe_between_versions():
+    """A scope 0 header re-encoded for the other wire, inner bytes copied."""
+    unscoped = _h("130200000001f9deacf2c69f506d8000001388") + b"inner"
+    hdr, off = parse_data_header(unscoped, scoped=False)
+    scoped = reframe(unscoped, hdr, off, 18, True)
+    assert scoped.hex() == ("1b0200000012f9deacf2c69f506d0000000000000000"
+                            "8000001388" + b"inner".hex())
+    hdr2, off2 = parse_data_header(scoped)
+    assert reframe(scoped, hdr2, off2, 1, False) == unscoped
+    dg = _h("0e00000012340000000000abcdef") + b"d"
+    hdr, off = parse_data_header(dg, datagram=True, scoped=False)
+    assert reframe(dg, hdr, off, 0x1234, True).hex() == (
+        "16000000123400000000" "00abcdef0000000000000000" + "64")
+
+
+@pytest.mark.parametrize("hexed,datagram,scoped", [
+    ("0202", False, False),                             # header_len 2, type 2
+    ("1300000012340000000000abcdef6400001388", False, False),  # type 0
+    ("1301000012340000000000abcdef6400001388", False, False),  # type 1
+    ("0e02000012340000000000abcdef", True, False),      # datagram of type 2
+    ("0e000000", True, False),                          # datagram truncated
+    # An unscoped header on a moq-fabric-01 session: header_len too short.
+    ("0e00000012340000000000abcdef", True, True),
+    ("1302000012340000000000abcdef6400001388", False, True),
+    (DG_01[:-2], True, True),                           # datagram truncated
+    ("1b00" + NS_01[4:], False, True),                  # stream of type 0
 ])
-def test_data_header_rejects(hexed, datagram):
+def test_data_header_rejects(hexed, datagram, scoped):
     with pytest.raises(WireError):
-        parse_data_header(_h(hexed), datagram=datagram)
+        parse_data_header(_h(hexed), datagram=datagram, scoped=scoped)
 
 
 # -- malformed control input -----------------------------------------
@@ -286,17 +429,37 @@ MALFORMED = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(MALFORMED))
-def test_malformed_strict_rejects(name):
+MALFORMED_01 = {
+    "announce_01_head": _header(MsgType.ANNOUNCE_INFO_ADV,
+                                _h(ANNOUNCE_BODY_01)[:23]),
+    "announce_01_name": _header(MsgType.ANNOUNCE_INFO_ADV,
+                                _h(ANNOUNCE_BODY_01)[:-3]),
+    "announce_01_encoding": _header(MsgType.ANNOUNCE_INFO_ADV,
+                                    _h(ANNOUNCE_BODY_01)[:-1]),
+    "subscribe_01": _header(MsgType.SUBSCRIBE_INFO_ADV,
+                            _h(SUB_01_HEX)[7:-1]),
+    "subscribe_01_head": _header(MsgType.SUBSCRIBE_INFO_ADV,
+                                 _h(SUB_01_HEX)[7:50]),
+}
+_CASES = ([(n, False) for n in sorted(MALFORMED)]
+          + [(n, True) for n in sorted(MALFORMED_01)])
+
+
+def _malformed(name):
+    return MALFORMED.get(name) or MALFORMED_01[name]
+
+
+@pytest.mark.parametrize("name,scoped", _CASES)
+def test_malformed_strict_rejects(name, scoped):
     with pytest.raises(WireError):
-        ControlReader(strict=True).feed(MALFORMED[name])
+        ControlReader(strict=True, scoped=scoped).feed(_malformed(name))
 
 
-@pytest.mark.parametrize("name", sorted(MALFORMED))
-def test_malformed_lenient_skips_and_counts(name):
-    reader = ControlReader()
+@pytest.mark.parametrize("name,scoped", _CASES)
+def test_malformed_lenient_skips_and_counts(name, scoped):
+    reader = ControlReader(scoped=scoped)
     good = _h(SNS_WD_HEX)
-    msgs = reader.feed(good + MALFORMED[name] + good)
+    msgs = reader.feed(good + _malformed(name) + good)
     assert [m.type for m in msgs] == [MsgType.SNS_WD, MsgType.SNS_WD]
     assert reader.malformed == 1 and reader.last_error
 
@@ -347,13 +510,19 @@ def test_declared_length_past_the_data_waits():
 def test_announce_rejects_unknown_encoding(encoding):
     body = _h(ANNOUNCE_HEAD) + bytes([encoding])
     with pytest.raises(WireError, match="not a known MoQT draft"):
+        decode_body(MsgType.ANNOUNCE_INFO_ADV, body, scoped=False)
+    body = _h(ANNOUNCE_HEAD_01) + bytes([encoding])
+    with pytest.raises(WireError, match="not a known MoQT draft"):
         decode_body(MsgType.ANNOUNCE_INFO_ADV, body)
 
 
 @pytest.mark.parametrize("cut,what", [(1, "encoding"), (2, "flags")])
 def test_announce_rejects_missing_flags_or_encoding(cut, what):
     with pytest.raises(WireError, match=f"ANNOUNCE_INFO {what}"):
-        decode_body(MsgType.ANNOUNCE_INFO_ADV, _h(ANNOUNCE_BODY)[:-cut])
+        decode_body(MsgType.ANNOUNCE_INFO_ADV, _h(ANNOUNCE_BODY)[:-cut],
+                    scoped=False)
+    with pytest.raises(WireError, match=f"ANNOUNCE_INFO {what}"):
+        decode_body(MsgType.ANNOUNCE_INFO_ADV, _h(ANNOUNCE_BODY_01)[:-cut])
 
 
 def test_encoders_refuse_what_cannot_be_framed():
@@ -373,7 +542,7 @@ def test_trailing_bytes_after_known_fields_ignored():
     """Later library versions may append fields; the known ones still
     decode, as in the library."""
     body = _h(ANNOUNCE_BODY) + b"\x07\x07"
-    assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body) == ANNOUNCE
+    assert decode_body(MsgType.ANNOUNCE_INFO_ADV, body, False) == ANNOUNCE
 
 
 # -- session (sans-I/O) ----------------------------------------------
@@ -381,8 +550,13 @@ def test_trailing_bytes_after_known_fields_ignored():
 LOCAL = NodeInfo(LEAF_ID, NodeType.STUB, "aiomoqt-peer", metric=1 << 32)
 
 
-def _dialer():
-    s = PeerSession(LOCAL, dialer=True)
+def _enc(msg_type, body):
+    return encode_message(msg_type, body, scoped=False)
+
+
+def _dialer(alpn=ALPN_UNSCOPED):
+    """The session cases below run on the unscoped wire, the vectors'."""
+    s = PeerSession(LOCAL, dialer=True, alpn=alpn)
     s.start(0)
     s.take_output()
     return s
@@ -394,14 +568,14 @@ def test_dialer_ignores_bytes_off_its_control_stream():
 
 
 def test_dialer_opens_with_connect():
-    s = PeerSession(LOCAL, dialer=True)
+    s = PeerSession(LOCAL, dialer=True, alpn=ALPN_UNSCOPED)
     s.start(0)
     assert s.take_output() == [encode_message(MsgType.CONNECT, Connect(LOCAL))]
     assert s.state == "connecting"
 
 
 def test_acceptor_answers_connect_and_tolerates_early_sns():
-    s = PeerSession(LOCAL, dialer=False)
+    s = PeerSession(LOCAL, dialer=False, alpn=ALPN_UNSCOPED)
     events = s.control_data(0, _h(CONNECT_HEX)[:10])
     assert events == [] and s.control_stream == 0
     events = s.control_data(0, _h(CONNECT_HEX)[10:] + _h(SNS_ADV_HEX))
@@ -412,7 +586,7 @@ def test_acceptor_answers_connect_and_tolerates_early_sns():
 
 
 def test_dialer_takes_sns_before_connect_response():
-    s = PeerSession(LOCAL, dialer=True)
+    s = PeerSession(LOCAL, dialer=True, alpn=ALPN_UNSCOPED)
     s.start(0)
     events = s.control_data(0, _h(SNS_ADV_HEX + CONNECT_OK_HEX))
     assert [e.kind for e in events] == ["sns", "connected"]
@@ -420,7 +594,7 @@ def test_dialer_takes_sns_before_connect_response():
 
 
 def test_session_skips_bad_message_and_keeps_going():
-    s = PeerSession(LOCAL, dialer=True)
+    s = PeerSession(LOCAL, dialer=True, alpn=ALPN_UNSCOPED)
     s.start(0)
     events = s.control_data(0, _h(CONNECT_OK_HEX) + MALFORMED["announce_name"]
                             + _h(ANNOUNCE_NS_HEX))
@@ -430,7 +604,7 @@ def test_session_skips_bad_message_and_keeps_going():
 
 def test_session_checks_hashes():
     s = _dialer()
-    forged = encode_message(MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE)
+    forged = _enc(MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE)
     events = s.control_data(0, forged + _h(ANNOUNCE_NS_HEX))
     assert [(e.kind, e.hash_ok) for e in events] == [("announce", False),
                                                      ("announce", True)]
@@ -442,7 +616,7 @@ def test_subscribe_seq_rules():
     th = track_hashes((b"ns",), b"t")
 
     def sub(seq, epoch=0, forward=1):
-        return encode_message(MsgType.SUBSCRIBE_INFO_ADV, SubscribeInfo(
+        return _enc(MsgType.SUBSCRIBE_INFO_ADV, SubscribeInfo(
             7, (b"ns",), b"t", *th, epoch=epoch, seq=seq, forward=forward))
     s = _dialer()
     kinds = [e.kind for e in s.control_data(0, sub(5))]
@@ -478,8 +652,43 @@ def test_data_headers_counted_not_decoded():
     events += s.stream_data(3, b"world", True)
     events += s.stream_data(7, head + b"x", True)
     assert [e.kind for e in events] == ["data_first"]
-    flow = s.flows[0xf9deacf2c69f506d]
+    flow = s.flows[(0, 0xf9deacf2c69f506d)]
     assert (flow.streams, flow.bytes, flow.sns) == (2, len(inner) + 6, 1)
     assert s.stream_data(11, _h("1300"), True) == [] and s.bad_data == 1
     s.datagram(_h("0e00000000010000000000abcdef") + b"hi")
-    assert s.flows[0xabcdef].datagrams == 1
+    assert s.flows[(0, 0xabcdef)].datagrams == 1
+
+
+def test_scoped_session_keys_by_scope():
+    """moq-fabric-01: the same hash in two scopes is two tracks."""
+    s = _dialer(ALPN)
+    assert s.scoped and s.carries(SCOPE)
+    a0 = AnnounceInfo(7, 0x99, (b"ns",), b"t", 0, 18, 0)
+    a5 = AnnounceInfo(7, 0x99, (b"ns",), b"t", 0, 18, 5)
+    events = s.control_data(0, encode_message(MsgType.ANNOUNCE_INFO_ADV, a0)
+                            + encode_message(MsgType.ANNOUNCE_INFO_ADV, a5))
+    assert [e.body.scope_id for e in events] == [0, 5]
+    assert set(s.announces) == {a0.key, a5.key}
+    s.datagram(_h(DG_01))
+    s.datagram(_h("16000000123400000000" "00abcdef0000000000000000"))
+    assert set(s.flows) == {(SCOPE, 0xabcdef), (0, 0xabcdef)}
+
+
+def test_unscoped_session_sends_scope_0_only():
+    s = _dialer()
+    assert not s.carries(5) and s.carries(0)
+    s.send(MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE_01)
+    s.send(MsgType.SUBSCRIBE_INFO_ADV, _sub01(1, None))
+    assert s.take_output() == [] and s.scope_skipped == 2
+    s.send(MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE)
+    assert s.take_output() == [_enc(MsgType.ANNOUNCE_INFO_ADV, ANNOUNCE)]
+
+
+def test_connect_response_error_is_an_event():
+    s = PeerSession(LOCAL, dialer=True)
+    s.start(0)
+    events = s.control_data(0, _h("010002000000020001" + CONNECT_OK_HEX))
+    assert [(e.kind, e.body.code) for e in events] == [("connect_error", 1)]
+    # Nothing after the refusal counts, in the same chunk or a later one.
+    assert s.control_data(0, _h(CONNECT_OK_HEX)) == []
+    assert s.state == "connecting"
