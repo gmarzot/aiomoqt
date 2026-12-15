@@ -3045,6 +3045,8 @@ class _RelayedTrack:
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
                   StreamResetCode.TOO_FAR_BEHIND, reason)
+        # A new subscription on the session counts its own streams.
+        self._sent_streams.pop(id(d.session), None)
 
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""

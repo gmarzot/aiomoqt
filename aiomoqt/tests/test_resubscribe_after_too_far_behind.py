@@ -5,6 +5,7 @@ keeping its subscribers with a delivery timeout and ending those
 without. Off, the track ends as before. Raw QUIC and WebTransport."""
 import asyncio
 import re
+import time
 from functools import partial
 
 import pytest
@@ -196,6 +197,15 @@ async def test_a_refused_resubscribe_ends_the_track(relay_tables):  # noqa: F811
         v = _Viewer(await connect(), again=True)
         await v._subscribe()
         rt = _relayed()
+        refused = []
+
+        async def gated():
+            assert await _until(
+                lambda: not relay._announcers(relay._ns_tuple(_NS)), 10.0)
+            try:
+                return await v._subscribe()
+            finally:
+                refused.append(time.monotonic())
         for n in (1, 2):
             assert await _until(lambda: v.track.resubscribes == n - 1
                                 and rt.downstream
@@ -203,9 +213,13 @@ async def test_a_refused_resubscribe_ends_the_track(relay_tables):  # noqa: F811
             rt.too_far_behind(rt.downstream[0].lane)
             if n == 1:
                 assert await _until(lambda: v.track.resubscribes == 1)
-        # Waiting 1 s: the publisher leaves, so the relay refuses.
+                v.track.resubscribe = gated
+        # The publisher leaves; the relay refuses once it has seen that.
         pub.close()
-        assert await _until(lambda: v.track.end is not None, 5.0)
+        assert await _until(lambda: v.track.end is not None, 15.0)
+        # Ended at the refusal, not after waiting for the old
+        # subscription's streams.
+        assert time.monotonic() - refused[0] < 1.0
     assert v.track.resubscribes == 1 and v.track.end.code == _BEHIND
 
 
