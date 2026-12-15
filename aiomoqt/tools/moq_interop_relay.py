@@ -698,18 +698,36 @@ def _stream_band(session, priority, subscriber_priority=None,
 
 
 def _fill_place(track, d, order, start, end, largest, pub, prio=None,
-                holder=None):
-    """d's FillPlace for a fill, or for a joining FETCH at subscriber
-    priority `prio` held as `holder`; its objects of publisher priority
-    `pub` (FillStreams.place)."""
+                holder=None, fetch=True):
+    """d's FillPlace for a joining FETCH (`fetch`) or a fill at subscriber
+    priority `prio`, held as `holder`; its objects of publisher priority
+    `pub` (FillStreams.place). d's lane checks make it give way."""
     session = d.session
     chain = (d.alias + 1 if d.alias is not None and getattr(
         session, 'stream_scheduling', None) == "chain" else 0)
-    return d.filling.place(
+    place = d.filling.place(
         chain, d.priority, order, d.group_order, start, end, largest,
         lambda: _stream_band(session, pub, d.priority),
-        partial(_stream_band, session, pub, fetch=True), prio=prio,
-        holder=holder, default_order=track.default_order())
+        partial(_stream_band, session, pub, fetch=fetch), prio=prio,
+        holder=holder, fetch=fetch, default_order=track.default_order())
+    if place is not None:
+        place.watched = bool(chain)
+    return place
+
+
+def _keep_place(d, request_id, place) -> None:
+    """Move `place` with d's bands and run d's lane check now, and again
+    when it moves before live: the check sets when it gives way."""
+    d.filling.keep(request_id, place)
+    if place is not None and place.watched:
+        place.on_ahead = partial(_check_lane_now, d)
+        _check_lane_now(d)
+
+
+def _check_lane_now(d) -> None:
+    """Run d's lane check now."""
+    if d.lane is not None:
+        _due_lane(d.lane, time.monotonic())
 
 
 def _reband_fetch(session, request_id, band) -> None:
@@ -2032,6 +2050,8 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Until when it joins no fanout, having fallen behind; 0 for none.
         self._cold_until = 0.0
+        # Its deadline is a delivery timeout, not --lag-limit.
+        self.timed = False
         # The last shed's cause: byte cap, else seconds behind; bytes held.
         self._capped = False
         self._behind = 0.0
@@ -2109,9 +2129,10 @@ class _RelayLane(SendLane):
 
     def check_time(self, now) -> float | None:
         """Mark the lane late if the oldest live object it holds arrived
-        more than `deadline` before `now`. When to check next: when that
-        object reaches the deadline, else a deadline from now; None
-        without a deadline."""
+        more than `deadline` before `now`, and let its subscription's fills
+        give way to live within it (FillStreams.watch). When to check
+        next: when that object reaches the deadline, else a deadline from
+        now, or sooner for the fills; None without a deadline."""
         deadline = self._deadline
         if deadline is None or self.stopped:
             self.late = False
@@ -2119,16 +2140,28 @@ class _RelayLane(SendLane):
         self._probe(self.floor)
         oldest = self._oldest
         if oldest is None:
-            return now + deadline
-        at = oldest + deadline
-        if now > at:
-            # The next object offered reschedules. A fanout member leaves
-            # now, so that object reaches its lane.
-            self.late = True
-            self._cool(now)
-            self.track._fanout_leave_session(self._sid, "late")
-            return now + deadline
-        return at if at > now else math.nextafter(now, math.inf)
+            at = now + deadline
+        else:
+            at = oldest + deadline
+            if now > at:
+                # The next object offered reschedules. A fanout member
+                # leaves now, so that object reaches its lane.
+                self.late = True
+                self._cool(now)
+                self.track._fanout_leave_session(self._sid, "late")
+                at = now + deadline
+            elif at <= now:
+                at = math.nextafter(now, math.inf)
+        fills = self.d.filling
+        if not fills:
+            return at
+        try:
+            fill_at = fills.watch(now, oldest, deadline, self.timed)
+        except Exception:
+            logger.debug("relay: fill check failed", exc_info=True)
+            return at
+        return at if fill_at is None else max(min(at, fill_at),
+                                              math.nextafter(now, math.inf))
 
     def _over(self, item) -> bool:
         held = self.bytes + self.tx_bytes
@@ -3002,9 +3035,11 @@ class _RelayedTrack:
     def time_lane(self, d) -> None:
         """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
         capped by MAX_CACHE_DURATION; and its subgroup timer."""
-        if d.lane is not None:
-            d.lane.deadline = _tightest(self._timeout_s(d) or _lag_limit,
-                                        self._max_age_s())
+        lane = d.lane
+        if lane is not None:
+            timeout, age = self._timeout_s(d), self._max_age_s()
+            lane.timed = bool(timeout) and (age is None or timeout <= age)
+            lane.deadline = _tightest(timeout or _lag_limit, age)
         self._time_subgroups(d)
 
     def _time_subgroups(self, d) -> None:
@@ -6473,10 +6508,17 @@ async def _serve_fill(track, d, request_id, fill, rng,
         objs = _filtered(objs, filters)
         if order == int(GroupOrder.DESCENDING):
             objs = sorted(objs, key=lambda o: (-o[0], o[2]))
+        pub = objs[0][5] if objs else None
+        # §3.4: SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks it (rule 1).
+        prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+        holder = ('fill', request_id)
+        place = _fill_place(track, d, order, start, end, largest, pub, prio,
+                            holder, fetch=False)
         # §3.4: the fill inherits the subscription's delivery timeout.
         timeout = track._timeout_s(d)
         served = _counted_fetch(objs, track, source, up_keys,
-                                track.arrivals(start, end) if timeout
+                                track.arrivals(start, end) if timeout or (
+                                    place is not None and place.watched)
                                 else None)
         if unknown:
             served = _marked(served, unknown, order, session._profile,
@@ -6486,14 +6528,24 @@ async def _serve_fill(track, d, request_id, fill, rng,
         served = itertools.chain(() if gap is None else (gap,), served,
                                  () if tail is None else (tail,))
         serving = True
-        place = _fill_place(track, d, order, start, end, largest,
-                            objs[0][5] if objs else None)
-        d.filling.keep(request_id, place)
+        _keep_place(d, request_id, place)
+        hold = band = None
+        if place is None:
+            band = partial(_stream_band, session, pub, prio)
+            hold = getattr(session, 'hold_subscriber_priority', None)
+            if hold is not None:
+                hold(holder, prio,
+                     partial(_reband_fetch, session, request_id, band))
         try:
-            await session.serve_fetch(request_id, served, group_order=order,
-                                      place=place, delivery_timeout=timeout)
+            await session.serve_fetch(
+                request_id, served, group_order=order, place=place,
+                stream_priority=None if band is None else band(),
+                delivery_timeout=timeout)
         finally:
-            place.served()
+            if hold is not None:
+                hold(holder, None)
+            if place is not None:
+                place.served()
         logger.info(f"relay: fill {track.key} request {request_id} served "
                     f"{len(objs)} object(s) {start}..{end} from {source}"
                     f"{_cut_note(unknown)}")
@@ -7956,8 +8008,11 @@ async def _serve_fetch_request(session, msg):
     else:
         # §5.1.2 rules 3 and 4, as a fill's: d18 leaves this order open.
         band = place.band
-        joined[1].filling.keep(msg.request_id, place)
-    served = _counted_fetch(objs, track, source, up_keys)
+        _keep_place(joined[1], msg.request_id, place)
+    served = _counted_fetch(objs, track, source, up_keys,
+                            track.arrivals(start, end) if place is not None
+                            and place.watched and track is not None
+                            else None)
     if unknown:
         served = _marked(served, unknown, order, session._profile,
                          (start, end_loc))
