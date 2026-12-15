@@ -1,23 +1,32 @@
-"""moq-fabric wire codec, as Quicr/moq-fabric 0.1.3 sends and accepts it.
+"""moq-fabric wire codec: moq-fabric-01, which carries a scope ID, and the
+unscoped moq-fabric of releases through 0.1.3, chosen per session by ALPN.
 
 Sans-I/O. Fixed-width integers are big-endian, except NodeInfo path items:
 the library memcpy's those in host order, little-endian on every platform
 it builds for. Strings are raw bytes. The one varint (NodeInfo contact
 length) is the MoQT leading-ones varint, not the QUIC one.
 """
+import dataclasses
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import (List, Literal, NamedTuple, Optional, Sequence, Tuple,
                     Union, overload)
 
-ALPN = "moq-fabric"
+ALPN = "moq-fabric-01"
+# Releases through 0.1.3: no scope ID on the wire, scope 0 only.
+ALPN_UNSCOPED = "moq-fabric"
+# Offered when dialing and listening, in preference order.
+ALPNS = (ALPN, ALPN_UNSCOPED)
 DEFAULT_PORT = 33434
+# The control header's version byte; the ALPN carries the protocol version.
 PROTOCOL_VERSION = 1
 HEADER_SIZE = 7
 PATH_ITEM_SIZE = 24
-DATAGRAM_HEADER_LEN = 14
-NEW_STREAM_HEADER_LEN = 19
+DATAGRAM_HEADER_LEN = 22
+NEW_STREAM_HEADER_LEN = 27
+UNSCOPED_DATAGRAM_HEADER_LEN = 14
+UNSCOPED_NEW_STREAM_HEADER_LEN = 19
 DEFAULT_NODE_METRIC = 100
 # Ours; the library has none. Longer messages are skipped (strict: rejected).
 MAX_MESSAGE_SIZE = 1 << 20
@@ -75,15 +84,19 @@ _HEADER = struct.Struct(">BHI")
 _NODE_HEAD = struct.Struct(">QB")
 _NODE_TAIL = struct.Struct(">ddQ")
 _PATH = struct.Struct("<QQQ")
-_SUB_HEAD = struct.Struct(">HHQQQQBQQQB")
+_SUB_HEAD = struct.Struct(">HHQQQQQBQQQB")
+_SUB_HEAD_UNSCOPED = struct.Struct(">HHQQQQBQQQB")
 _U8 = struct.Struct(">B")
 _U16 = struct.Struct(">H")
 _U64S = struct.Struct(">Q")
-_ANN_HEAD = struct.Struct(">QQ")
+_ANN_HEAD = struct.Struct(">QQQ")
+_ANN_HEAD_UNSCOPED = struct.Struct(">QQ")
 _SNS_HEAD = struct.Struct(">IBH")
 _SNS_ID = struct.Struct(">I")
-_DGRAM_HDR = struct.Struct(">BBIQ")
-_STREAM_HDR = struct.Struct(">BBIQBI")
+_DGRAM_HDR = struct.Struct(">BBIQQ")
+_STREAM_HDR = struct.Struct(">BBIQQBI")
+_DGRAM_HDR_UNSCOPED = struct.Struct(">BBIQ")
+_STREAM_HDR_UNSCOPED = struct.Struct(">BBIQBI")
 
 Bytes = Union[bytes, bytearray, memoryview]
 
@@ -121,6 +134,16 @@ def decode_varint(buf: Bytes, offset: int = 0) -> Tuple[int, int]:
 
 
 # -- helpers ---------------------------------------------------------
+
+def is_scoped(alpn: Optional[str]) -> bool:
+    """A session on `alpn` carries the scope ID (anything but moq-fabric)."""
+    return alpn != ALPN_UNSCOPED
+
+
+def _unscoped_check(scope_id: int, what: str) -> None:
+    if scope_id:
+        raise WireError(f"{what}: scope {scope_id} on an unscoped session")
+
 
 def _need(buf: Bytes, offset: int, size: int, what: str) -> None:
     if len(buf) - offset < size:
@@ -276,24 +299,48 @@ class SubscribeInfo:
     expires_ms: int = 5000
     forward: int = 1
     new_group_request_id: Optional[int] = None
+    scope_id: int = 0
 
-    def encode(self) -> bytes:
+    @property
+    def track(self) -> Tuple[int, int]:
+        """(scope ID, fullname hash): the track."""
+        return self.scope_id, self.fullname_hash
+
+    @property
+    def key(self) -> Tuple[int, int, int]:
+        """(scope ID, fullname hash, source)."""
+        return self.scope_id, self.fullname_hash, self.source
+
+    def encode(self, scoped: bool = True) -> bytes:
         ng = self.new_group_request_id
-        out = bytearray(_SUB_HEAD.pack(
-            self.epoch, self.seq, self.source, self.namespace_hash,
-            self.name_hash, self.fullname_hash, self.priority,
-            self.delivery_timeout_ms, self.expires_ms, self.forward,
-            0 if ng is None else 1))
+        tail = (self.priority, self.delivery_timeout_ms, self.expires_ms,
+                self.forward, 0 if ng is None else 1)
+        if scoped:
+            out = bytearray(_SUB_HEAD.pack(
+                self.epoch, self.seq, self.source, self.scope_id,
+                self.namespace_hash, self.name_hash, self.fullname_hash,
+                *tail))
+        else:
+            _unscoped_check(self.scope_id, "SUBSCRIBE_INFO")
+            out = bytearray(_SUB_HEAD_UNSCOPED.pack(
+                self.epoch, self.seq, self.source, self.namespace_hash,
+                self.name_hash, self.fullname_hash, *tail))
         if ng is not None:
             out += _U64S.pack(ng)
         return bytes(out + _encode_name(self.namespace, self.name))
 
     @classmethod
-    def decode(cls, buf: Bytes) -> "SubscribeInfo":
-        _need(buf, 0, _SUB_HEAD.size, "SUBSCRIBE_INFO")
-        (epoch, seq, source, ns_hash, name_hash, full_hash, priority,
-         timeout, expires, forward, ng_present) = _SUB_HEAD.unpack_from(buf, 0)
-        off = _SUB_HEAD.size
+    def decode(cls, buf: Bytes, scoped: bool = True) -> "SubscribeInfo":
+        head = _SUB_HEAD if scoped else _SUB_HEAD_UNSCOPED
+        _need(buf, 0, head.size, "SUBSCRIBE_INFO")
+        fields = head.unpack_from(buf, 0)
+        if scoped:
+            epoch, seq, source, scope_id, *rest = fields
+        else:
+            (epoch, seq, source, *rest), scope_id = fields, 0
+        (ns_hash, name_hash, full_hash, priority, timeout, expires, forward,
+         ng_present) = rest
+        off = head.size
         ng = None
         if ng_present:
             _need(buf, off, 8, "SUBSCRIBE_INFO new group")
@@ -301,7 +348,8 @@ class SubscribeInfo:
             off += 8
         namespace, name, _ = _decode_name(buf, off, "SUBSCRIBE_INFO name")
         return cls(source, namespace, name, ns_hash, name_hash, full_hash,
-                   epoch, seq, priority, timeout, expires, forward, ng)
+                   epoch, seq, priority, timeout, expires, forward, ng,
+                   scope_id)
 
 
 @dataclass(frozen=True)
@@ -314,29 +362,44 @@ class AnnounceInfo:
     name: bytes = b""
     flags: int = 0
     encoding: int = DEFAULT_ENCODING
+    scope_id: int = 0
 
     @property
     def is_namespace(self) -> bool:
         return bool(self.flags & ANNOUNCE_NAMESPACE)
 
     @property
-    def key(self) -> Tuple[int, int, bool]:
-        """(fullname hash, source, is_namespace). A namespace and its
-        empty-named track share the hash; each kind is kept."""
-        return self.fullname_hash, self.source, self.is_namespace
+    def track(self) -> Tuple[int, int]:
+        """(scope ID, fullname hash)."""
+        return self.scope_id, self.fullname_hash
 
-    def encode(self) -> bytes:
+    @property
+    def key(self) -> Tuple[int, int, int, bool]:
+        """(scope ID, fullname hash, source, is_namespace). A namespace
+        and its empty-named track share the hash; each kind is kept."""
+        return self.scope_id, self.fullname_hash, self.source, self.is_namespace
+
+    def encode(self, scoped: bool = True) -> bytes:
         if self.encoding not in ENCODINGS:
             raise WireError(f"ANNOUNCE_INFO encoding {self.encoding}")
-        return (_ANN_HEAD.pack(self.source, self.fullname_hash)
-                + _encode_name(self.namespace, self.name)
+        if scoped:
+            head = _ANN_HEAD.pack(self.source, self.scope_id,
+                                  self.fullname_hash)
+        else:
+            _unscoped_check(self.scope_id, "ANNOUNCE_INFO")
+            head = _ANN_HEAD_UNSCOPED.pack(self.source, self.fullname_hash)
+        return (head + _encode_name(self.namespace, self.name)
                 + _U8.pack(self.flags) + _U8.pack(self.encoding))
 
     @classmethod
-    def decode(cls, buf: Bytes) -> "AnnounceInfo":
-        _need(buf, 0, _ANN_HEAD.size, "ANNOUNCE_INFO")
-        source, full_hash = _ANN_HEAD.unpack_from(buf, 0)
-        namespace, name, off = _decode_name(buf, _ANN_HEAD.size,
+    def decode(cls, buf: Bytes, scoped: bool = True) -> "AnnounceInfo":
+        head = _ANN_HEAD if scoped else _ANN_HEAD_UNSCOPED
+        _need(buf, 0, head.size, "ANNOUNCE_INFO")
+        if scoped:
+            source, scope_id, full_hash = head.unpack_from(buf, 0)
+        else:
+            (source, full_hash), scope_id = head.unpack_from(buf, 0), 0
+        namespace, name, off = _decode_name(buf, head.size,
                                             "ANNOUNCE_INFO name")
         _need(buf, off, 1, "ANNOUNCE_INFO flags")
         _need(buf, off + 1, 1, "ANNOUNCE_INFO encoding")
@@ -344,7 +407,8 @@ class AnnounceInfo:
         if encoding not in ENCODINGS:
             raise WireError(f"ANNOUNCE_INFO encoding {encoding} is not a "
                             f"known MoQT draft")
-        return cls(source, full_hash, namespace, name, buf[off], encoding)
+        return cls(source, full_hash, namespace, name, buf[off], encoding,
+                   scope_id)
 
 
 @dataclass(frozen=True)
@@ -397,28 +461,35 @@ class Message(NamedTuple):
     version: int = PROTOCOL_VERSION
 
 
-def encode_body(msg_type: MsgType, body: Body) -> bytes:
+def encode_body(msg_type: MsgType, body: Body, scoped: bool = True) -> bytes:
+    """`scoped`: moq-fabric-01, else the unscoped moq-fabric."""
     if not isinstance(body, _BODY[msg_type]):
         raise WireError(f"{msg_type.name} takes {_BODY[msg_type].__name__}, "
                         f"not {type(body).__name__}")
     if isinstance(body, NodeSet):
         return body.encode(withdraw=msg_type == MsgType.SNS_WD)
+    if isinstance(body, (SubscribeInfo, AnnounceInfo)):
+        return body.encode(scoped)
     return body.encode()
 
 
 def encode_message(msg_type: MsgType, body: Body,
-                   version: int = PROTOCOL_VERSION) -> bytes:
+                   version: int = PROTOCOL_VERSION,
+                   scoped: bool = True) -> bytes:
     """Common 7-byte header plus body."""
-    payload = encode_body(msg_type, body)
+    payload = encode_body(msg_type, body, scoped)
     return _HEADER.pack(version, msg_type, len(payload)) + payload
 
 
-def decode_body(msg_type: MsgType, payload: Bytes) -> Body:
+def decode_body(msg_type: MsgType, payload: Bytes,
+                scoped: bool = True) -> Body:
     if msg_type == MsgType.SNS_WD:
         return NodeSet.decode(payload, withdraw=True)
     cls = _BODY.get(msg_type)
     if cls is None:
         raise WireError(f"no body codec for message type {int(msg_type)}")
+    if cls is SubscribeInfo or cls is AnnounceInfo:
+        return cls.decode(payload, scoped)
     return cls.decode(payload)
 
 
@@ -429,12 +500,14 @@ class ControlReader:
     the bad message by its header length and counts it: malformed bodies,
     unknown types and oversize lengths (discarded as they arrive, never
     buffered). A version byte other than 1 is counted and still decoded,
-    as the library does.
+    as the library does. `scoped`: moq-fabric-01 bodies, else unscoped.
     """
 
     def __init__(self, strict: bool = False,
-                 max_message_size: int = MAX_MESSAGE_SIZE):
+                 max_message_size: int = MAX_MESSAGE_SIZE,
+                 scoped: bool = True):
         self.strict = strict
+        self.scoped = scoped
         self.max_message_size = max_message_size
         self.malformed = 0
         self.unknown = 0
@@ -492,7 +565,7 @@ class ControlReader:
                 self._reject("unknown", f"unknown message type {mtype}")
                 continue
             try:
-                body = decode_body(msg_type, payload)
+                body = decode_body(msg_type, payload, self.scoped)
             except WireError as e:
                 self._reject("malformed", f"{msg_type.name}: {e}")
                 continue
@@ -504,51 +577,78 @@ class ControlReader:
 
 @dataclass(frozen=True)
 class DataHeader:
-    """DATAGRAM (14 bytes) or NEW_STREAM (19 bytes) header."""
+    """DATAGRAM (22 bytes, unscoped 14) or NEW_STREAM (27, unscoped 19)
+    header."""
     type: int
     sns_id: int
     fullname_hash: int
     priority: int = 1
     ttl_ms: int = 2000
+    scope_id: int = 0
 
-    def encode(self) -> bytes:
-        if self.type == DataType.DATAGRAM:
-            return _DGRAM_HDR.pack(DATAGRAM_HEADER_LEN, self.type,
-                                   self.sns_id, self.fullname_hash)
-        if self.type == DataType.NEW_STREAM:
-            return _STREAM_HDR.pack(NEW_STREAM_HEADER_LEN, self.type,
-                                    self.sns_id, self.fullname_hash,
-                                    self.priority, self.ttl_ms)
+    @property
+    def track(self) -> Tuple[int, int]:
+        """(scope ID, fullname hash)."""
+        return self.scope_id, self.fullname_hash
+
+    def encode(self, scoped: bool = True) -> bytes:
         if self.type == DataType.EXISTING_STREAM:
             return b""
-        raise WireError(f"data type {self.type}")
+        if self.type not in (DataType.DATAGRAM, DataType.NEW_STREAM):
+            raise WireError(f"data type {self.type}")
+        if not scoped:
+            _unscoped_check(self.scope_id, "data header")
+            if self.type == DataType.DATAGRAM:
+                return _DGRAM_HDR_UNSCOPED.pack(
+                    UNSCOPED_DATAGRAM_HEADER_LEN, self.type, self.sns_id,
+                    self.fullname_hash)
+            return _STREAM_HDR_UNSCOPED.pack(
+                UNSCOPED_NEW_STREAM_HEADER_LEN, self.type, self.sns_id,
+                self.fullname_hash, self.priority, self.ttl_ms)
+        if self.type == DataType.DATAGRAM:
+            return _DGRAM_HDR.pack(DATAGRAM_HEADER_LEN, self.type,
+                                   self.sns_id, self.fullname_hash,
+                                   self.scope_id)
+        return _STREAM_HDR.pack(NEW_STREAM_HEADER_LEN, self.type,
+                                self.sns_id, self.fullname_hash,
+                                self.scope_id, self.priority, self.ttl_ms)
+
+
+def datagram_header_len(scoped: bool = True) -> int:
+    return DATAGRAM_HEADER_LEN if scoped else UNSCOPED_DATAGRAM_HEADER_LEN
 
 
 @overload
-def parse_data_header(buf: Bytes, datagram: Literal[True]
-                      ) -> Tuple[DataHeader, int]: ...
+def parse_data_header(buf: Bytes, datagram: Literal[True],
+                      scoped: bool = True) -> Tuple[DataHeader, int]: ...
 
 
 @overload
-def parse_data_header(buf: Bytes, datagram: bool = False
+def parse_data_header(buf: Bytes, datagram: bool = False,
+                      scoped: bool = True
                       ) -> Optional[Tuple[DataHeader, int]]: ...
 
 
-def parse_data_header(buf: Bytes, datagram: bool = False
+def parse_data_header(buf: Bytes, datagram: bool = False,
+                      scoped: bool = True
                       ) -> Optional[Tuple[DataHeader, int]]:
     """(header, offset of the inner bytes), or None until enough bytes.
 
     A uni stream must open with NEW_STREAM and a datagram with DATAGRAM.
     header_len may exceed the known size (later fields are skipped), never
-    fall short of it.
+    fall short of it. Unscoped headers read as scope 0.
     """
     if len(buf) < 2:
         if datagram:
             raise WireError("datagram shorter than its header")
         return None
     header_len, dtype = buf[0], buf[1]
-    want, layout = ((DataType.DATAGRAM, _DGRAM_HDR) if datagram
-                    else (DataType.NEW_STREAM, _STREAM_HDR))
+    if datagram:
+        want = DataType.DATAGRAM
+        layout = _DGRAM_HDR if scoped else _DGRAM_HDR_UNSCOPED
+    else:
+        want = DataType.NEW_STREAM
+        layout = _STREAM_HDR if scoped else _STREAM_HDR_UNSCOPED
     if dtype != want:
         raise WireError(f"data type {dtype}, expected {int(want)}")
     if header_len < layout.size:
@@ -559,9 +659,15 @@ def parse_data_header(buf: Bytes, datagram: bool = False
         return None
     fields = layout.unpack_from(buf, 0)
     if datagram:
-        return DataHeader(dtype, fields[2], fields[3]), header_len
-    return DataHeader(dtype, fields[2], fields[3], fields[4],
-                      fields[5]), header_len
+        scope_id = fields[4] if scoped else 0
+        return DataHeader(dtype, fields[2], fields[3],
+                          scope_id=scope_id), header_len
+    if scoped:
+        _, _, sns_id, full_hash, scope_id, priority, ttl = fields
+    else:
+        (_, _, sns_id, full_hash, priority, ttl), scope_id = fields, 0
+    return DataHeader(dtype, sns_id, full_hash, priority, ttl,
+                      scope_id), header_len
 
 
 def rewrite_sns(buf: Bytes, sns_id: int) -> bytes:
@@ -569,3 +675,12 @@ def rewrite_sns(buf: Bytes, sns_id: int) -> bytes:
     if len(buf) < 6:
         raise WireError("data header shorter than its SNS id")
     return bytes(buf[:2]) + _SNS_ID.pack(sns_id) + bytes(buf[6:])
+
+
+def reframe(buf: Bytes, hdr: DataHeader, offset: int, sns_id: int,
+            scoped: bool) -> bytes:
+    """Data whose header (parsed as `hdr`, inner bytes from `offset`) is
+    written again for an egress session of the other protocol version,
+    with `sns_id`."""
+    out = dataclasses.replace(hdr, sns_id=sns_id).encode(scoped)
+    return out + bytes(buf[offset:])

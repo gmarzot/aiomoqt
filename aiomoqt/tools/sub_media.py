@@ -304,6 +304,15 @@ def parse_args():
                              'every media track SUBSCRIBE (MOQT §8): the '
                              'publisher resets a subgroup MS late instead of '
                              'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--resubscribe', action='store_true',
+                        help='A media track whose subscription the relay '
+                             'ends with TOO_FAR_BEHIND is subscribed again '
+                             'at the live edge on the same session: at '
+                             'once, then while it keeps being ended 1, 2, '
+                             '4 ... up to 30 s later. What it missed counts '
+                             'as lost. One relay URL; not with --ha or '
+                             '-Q/-W, nor a track taken with --fec. Default: '
+                             'the track stops')
     parser.add_argument('--deadline', type=int, default=None, metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
                              '(and, with --ha, each LOC object behind a '
@@ -362,6 +371,9 @@ def parse_args():
     if args.fec and (args.ha or args.listen):
         parser.error('--fec takes one relay or publisher: not with --ha '
                      'or -Q/-W')
+    if args.resubscribe and (args.ha or args.listen):
+        parser.error('--resubscribe takes one relay: not with --ha or '
+                     '-Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.deadline is None:
@@ -1674,7 +1686,7 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
@@ -1682,21 +1694,13 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
-    # --ha on media tracks: the catalog through every relay up.
-    catalog_via: list = []
-    catalog_tasks: list = []
-
+    # The catalog through each relay or publisher session as it comes up.
     def _catalog_via(relay_session):
-        if (not isinstance(feeds, MediaFeeds) or sub is None
-                or sub.catalog is None or relay_session is session
-                or any(s is relay_session for s in catalog_via)):
-            return
-        catalog_via.append(relay_session)
-        catalog_tasks.append(asyncio.ensure_future(
-            sub.follow_catalog(relay_session)))
+        if sub is not None:
+            sub.catalog_via(relay_session)
 
     metrics = None
 
@@ -1787,7 +1791,8 @@ async def run(args):
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline, fec=getattr(args, 'fec', False))
+            deadline_ms=deadline, fec=getattr(args, 'fec', False),
+            resubscribe=getattr(args, 'resubscribe', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1807,18 +1812,16 @@ async def run(args):
             _status(f"  error: {e}{hint}")
             sys.exit(2)
         except asyncio.TimeoutError:
+            refused = ''.join(f"; {k}: {e}"
+                              for k, e in sub.catalog_refusals.items())
             _status(f"  error: no catalog received on "
                     f"'{args.namespace}' within "
-                    f"{_cli.setup_timeout(args)}s")
+                    f"{_cli.setup_timeout(args)}s{refused}")
             sys.exit(2)
         except RuntimeError as e:
             _status(f"  error: {e}")
             sys.exit(2)
         _status(f"  catalog: {[t.name for t in catalog.tracks]}")
-        if feeds is not None:
-            for f in list(feeds.feeds.values()):
-                if f.session is not None:
-                    _catalog_via(f.session)
         if ts_mode and not sub.tracks:
             entry, why = _ts_out_track(args, catalog)
             flag = '--ts-out' if args.ts_out else (
@@ -1923,9 +1926,13 @@ async def run(args):
                 metrics.close()
             if frame_log is not None:
                 frame_log.close()
-            for t in catalog_tasks:
+            for t in list(sub.catalog_tasks):
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
+        if getattr(args, 'resubscribe', False):
+            for name, track in sorted(sub.tracks.items()):
+                _status(f"  {name}: subscribed again {track.resubscribes} "
+                        f"times after TOO_FAR_BEHIND")
         if ts_mode:
             return _ts_status(args, lane)
         for line in _feeds_lines(args, feeds):

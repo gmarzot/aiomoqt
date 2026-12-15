@@ -1,5 +1,5 @@
-"""SESSION_UID: made by aiomoqt-relay for each session, sent in its SETUP,
-written to its sessions.json and to no log or other file."""
+"""SESSION_UID: made by aiomoqt-relay for each session, sent in its SETUP
+from draft 18, written to its sessions.json and to no log or other file."""
 import asyncio
 import contextlib
 import json
@@ -7,8 +7,8 @@ import logging
 import os
 import secrets
 import stat
+import re
 import time
-import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +18,7 @@ from aiomoqt.context import profile_for
 from aiomoqt.messages import ClientSetup, ServerSetup
 from aiomoqt.messages.d18 import Setup
 from aiomoqt.messages.d20 import Setup as D20Setup
-from aiomoqt.protocol import _head_hex
+from aiomoqt.protocol import _MOQTSessionMixin, _head_hex
 from aiomoqt.server import MOQTServer
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_status
@@ -37,13 +37,17 @@ _ALL_DRAFTS = pytest.mark.parametrize("draft", _DRAFTS)
 _OPTION = SetupParamType.SESSION_UID
 
 
+def _uid(draft=18):
+    """A random value the draft's SETUP can carry."""
+    return secrets.randbits(62 if draft == 16 else 64)
+
+
 def _shown(text, uid):
     """Whether text (str) shows uid, or a part of it, in any form."""
-    low = text.lower()
-    return (uid.hex()[:10] in low or uid.hex()[-10:] in low
-            or str(uuid.UUID(bytes=uid)) in low
-            or uid.hex()[:8].encode().hex() in low
-            or repr(uid)[2:-1] in text or str(list(uid))[1:-1] in text)
+    low, hx, raw = text.lower(), f"{uid:016x}", uid.to_bytes(8, "big")
+    return (str(uid) in text or hx[:10] in low or hx[-10:] in low
+            or hex(uid) in low or hx[:8].encode().hex() in low
+            or repr(raw)[2:-1] in text or str(list(raw))[1:-1] in text)
 
 
 @contextlib.contextmanager
@@ -74,10 +78,10 @@ def _captured():
     (16, lambda o: ServerSetup(parameters=o)),
     (18, lambda o: Setup(options=o)), (22, lambda o: D20Setup(options=o))])
 def test_setup_in_logs_leaves_the_value_out(draft, make):
-    uid = secrets.token_bytes(16)
+    uid = _uid(draft)
     msg = make({_OPTION: uid})
     for line in (str(msg), repr(msg), msg.describe()):
-        assert not _shown(line, uid) and "16 bytes" in line
+        assert not _shown(line, uid) and "<not shown>" in line
     prof = profile_for(draft)
     wire = bytes(msg.serialize(prof=prof).data)
     # A session at another draft than the peer's hides it too.
@@ -161,17 +165,21 @@ async def _goes_on(session):
 @_TRANSPORTS
 @_ALL_DRAFTS
 async def test_relay_and_client_agree_on_a_value_per_session(use_quic, draft):
+    """From draft 18; on draft 16 the client has none."""
     with _captured() as lines:
         async with _serve(_relay_server, use_quic, draft) as connect:
             a, at_a = await connect()
             b, at_b = await connect()
             # A client's own value changes nothing.
-            theirs = secrets.token_bytes(16)
+            theirs = _uid(draft)
             c, at_c = await connect(parameters={_OPTION: theirs})
-            uids = [s.session_uid for s in (a, b, c)]
-            assert uids == [s.session_uid for s in (at_a, at_b, at_c)]
+            uids = [s.session_uid for s in (at_a, at_b, at_c)]
+            got = [s.session_uid for s in (a, b, c)]
+            assert got == (uids if draft >= 18 else [None] * 3)
             for uid in uids:
-                assert type(uid) is bytes and uuid.UUID(bytes=uid).version == 4
+                assert type(uid) is int and 0 <= uid < 1 << 64
+            # Random over 64 bits: all three below 2^56 is a 2^-24 chance.
+            assert any(uid >> 56 for uid in uids)
             assert len({*uids, theirs}) == 4
     text = "\n".join(m for _, m in lines)
     assert "Setup(" in text and "handle control message" in text
@@ -181,23 +189,63 @@ async def test_relay_and_client_agree_on_a_value_per_session(use_quic, draft):
 @requires_certs
 @_TRANSPORTS
 @_ALL_DRAFTS
-async def test_other_servers_send_what_is_set(use_quic, draft):
-    """One value, values of a wrong length, then none."""
-    uid = secrets.token_bytes(16)
-    wrong = [b"", uid[:15], uid + b"x"]
-    async with _serve(_plain_server, use_quic, draft,
-                      [uid, *wrong]) as connect:
-        a, at_a = await connect()
-        assert a.session_uid == at_a.session_uid == uid
-        for value in wrong:
+async def test_other_servers_send_what_is_set(monkeypatch, use_quic, draft):
+    """A random value and both ends of the range, then none; nothing on
+    draft 16."""
+    received = []
+    note = _MOQTSessionMixin._note_session_uid
+
+    def noted(self, options):
+        if self._is_client:
+            received.append((options or {}).get(_OPTION))
+        note(self, options)
+    monkeypatch.setattr(_MOQTSessionMixin, "_note_session_uid", noted)
+    values = [_uid(), 0, (1 << 64) - 1]
+    async with _serve(_plain_server, use_quic, draft, values) as connect:
+        for value in values:
             s, at_s = await connect()
-            assert at_s.session_uid == value and s.session_uid is None
+            assert at_s.session_uid == value
+            want = value if draft >= 18 else None
+            assert received[-1] == s.session_uid == want
             await _goes_on(s)
-        s, at_s = await connect(parameters={_OPTION: uid})
-        assert s.session_uid is at_s.session_uid is None
-        s, at_s = await connect(parameters={_OPTION: b"short"})
+        s, at_s = await connect(parameters={_OPTION: _uid(draft)})
         assert s.session_uid is at_s.session_uid is None
         await _goes_on(s)
+
+
+@pytest.mark.parametrize("draft, cls", [
+    (18, Setup), (20, D20Setup), (22, D20Setup)])
+def test_values_up_to_2_64_round_trip(draft, cls):
+    prof = profile_for(draft)
+    for uid in (0, 1, (1 << 62) - 1, 1 << 62, (1 << 64) - 2, (1 << 64) - 1):
+        wire = Buffer(data=bytes(cls(options={_OPTION: uid})
+                                 .serialize(prof=prof).data), vi64=True)
+        wire.pull_vint()
+        length = wire.pull_uint16()
+        msg = cls.deserialize(wire, prof=prof, buf_end=wire.tell() + length)
+        assert msg.options == {_OPTION: uid}
+
+
+def test_draft_16_cannot_carry_64_bits():
+    with pytest.raises(ValueError):
+        ServerSetup(parameters={_OPTION: 1 << 62}).serialize(
+            prof=profile_for(16))
+
+
+@_ALL_DRAFTS
+def test_clients_keep_only_an_integer_below_2_64(draft):
+    def kept(options, is_client=True):
+        session = SimpleNamespace(_is_client=is_client,
+                                  negotiated_draft=draft, session_uid=7)
+        _MOQTSessionMixin._note_session_uid(session, options)
+        return session.session_uid
+    for value in (0, 1, (1 << 64) - 1):
+        assert kept({_OPTION: value}) == (value if draft >= 18 else None)
+    for value in (-1, 1 << 64, True, 1.0, "1", b"\x01" * 8, bytes(16)):
+        assert kept({_OPTION: value}) is None
+    assert kept({}) is kept(None) is None
+    # A server ignores the option.
+    assert kept({_OPTION: 1}, is_client=False) == 7
 
 
 @requires_certs
@@ -248,7 +296,7 @@ def _track(*subs):
 
 async def test_session_rows(tables, monkeypatch):
     monkeypatch.setattr(relay, "SESSIONS_SLICE", 2)
-    uid, other = b"\xab" * 16, b"\xcd" * 16
+    uid, other = 0xabababababababab, 0
     a = tables(1, _fake_session(uid))
     b = tables(2, _fake_session(other, wt=True))
     tables(5, _fake_session())
@@ -269,11 +317,11 @@ async def test_session_rows(tables, monkeypatch):
         {"id": 1, "transport": "quic", "draft": 22, "since": 101.0,
          "watches": ["live/a", "other"], "lane_bytes": 17, "lane_objects": 4,
          "shed_objects": 3, "lane_expired": 4, "lane_stalls": 3,
-         "lane_stalled_s": 12, "session_uid": "ab" * 16},
+         "lane_stalled_s": 12, "session_uid": "ab" * 8},
         {"id": 2, "transport": "wt", "draft": 22, "since": 102.0,
          "watches": ["live/a"], "lane_bytes": 0, "lane_objects": 0,
          "shed_objects": 0, "lane_expired": 0, "lane_stalls": 0,
-         "lane_stalled_s": 0, "session_uid": "cd" * 16},
+         "lane_stalled_s": 0, "session_uid": "0" * 16},
         {"id": 5, "transport": "quic", "draft": 22, "since": 105.0,
          "watches": [], "lane_bytes": 0, "lane_objects": 0,
          "shed_objects": 0, "lane_expired": 0, "lane_stalls": 0,
@@ -390,9 +438,9 @@ async def _publish(session, ns):
 @requires_certs
 async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
     """A publisher and a subscriber at each draft and transport, all at
-    once."""
+    once. Draft 16 sessions have a value the client is not sent."""
     port, root, proc = _spawn_relay(tmp_path, "relay")
-    want = {}
+    want, d16 = {}, []
     try:
         wait_for(root / "out", "Listening on", proc)
         with _captured() as lines:
@@ -407,8 +455,13 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
                         sub = await stack.enter_async_context(
                             _client(port, use_quic, draft))
                         await SubscribedTrack(sub, ns, "t").subscribe(timeout=5)
-                        want[pub.session_uid.hex()] = (kind, draft, [])
-                        want[sub.session_uid.hex()] = (kind, draft, [ns])
+                        for s, watches in ((pub, []), (sub, [ns])):
+                            if draft == 16:
+                                assert s.session_uid is None
+                                d16.append((kind, watches))
+                            else:
+                                want[f"{s.session_uid:016x}"] = (
+                                    kind, draft, watches)
                 rows = await _listed(root, 16)
                 got = {r["session_uid"]: (r["transport"], r["draft"],
                                           r["watches"]) for r in rows}
@@ -420,7 +473,11 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
     finally:
         stop(proc)
     assert head["started"] == snap["relay"]["started"]
-    assert len(want) == 16 and got == want
+    assert len(got) == 16 and len(want) == 12
+    assert all(re.fullmatch("[0-9a-f]{16}", uid) for uid in got)
+    assert {u: v for u, v in got.items() if v[1] != 16} == want
+    assert sorted((v[0], v[2]) for v in got.values() if v[1] == 16) == sorted(
+        d16)
     assert {r["id"]: (r["transport"], r["draft"], r["since"])
             for r in rows} == ids
     texts = _files(root)
@@ -428,7 +485,7 @@ async def test_the_relay_writes_the_value_to_sessions_json_only(tmp_path):
         p.name for p in texts}
     assert "handle control message" in texts[root / "out"]
     texts["client"] = "\n".join(m for _, m in lines)
-    for uid in map(bytes.fromhex, want):
+    for uid in (int(u, 16) for u in got):
         for where, text in texts.items():
             assert not _shown(text, uid), where
 
@@ -449,15 +506,15 @@ async def test_an_upstream_session_has_its_own_value(tmp_path):
             rows = await _listed(origin_root, 2)
             upstream = next(r for r in rows if r["watches"] == ["up/live"])
             uid = viewer.session_uid
-            assert len(upstream["session_uid"]) == 32
+            assert re.fullmatch("[0-9a-f]{16}", upstream["session_uid"])
             assert upstream["session_uid"] not in (
-                uid.hex(), pub.session_uid.hex())
-            assert uid.hex() not in json.dumps(rows)
+                f"{uid:016x}", f"{pub.session_uid:016x}")
+            assert f"{uid:016x}" not in json.dumps(rows)
     finally:
         if edge is not None:
             stop(edge)
         stop(origin)
     for root in (origin_root, edge_root):
         for where, text in _files(root).items():
-            for value in (uid, bytes.fromhex(upstream["session_uid"])):
+            for value in (uid, int(upstream["session_uid"], 16)):
                 assert not _shown(text, value), where

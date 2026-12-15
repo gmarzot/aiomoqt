@@ -8,7 +8,7 @@ re-advertised; a fabric withdraw ending the track downstream; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
-without loss; a stop that sends no transit withdraws; a peer restarted
+without loss; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
 through the control socket, dialed and accepted; GET /moq-fabric and
 POST /moq-fabric/peer. Every case counts
 objects and duplicates."""
@@ -434,6 +434,31 @@ async def test_a_fabric_withdraw_ends_the_track_downstream(monkeypatch):
             _complete(viewer.got["audio"])
 
 
+# -- scopes ----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_relay_keeps_to_scope_0():
+    """Announces and subscribes of another scope pass the relay's node
+    by: its clients are in scope 0."""
+    port, fport = _PORT + 72, _FABRIC_PORT + 72
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            pub.publish(NS, "video", scope_id=7)
+            pub.publish(NS, "audio")
+            pub.subscribe(NS, "other", scope_id=7)
+            await _until(lambda: fabric.covers(NS_T, b"audio") and any(
+                s.scope_id == 7 for s in fabric.node.remote_subscribes()))
+            assert {a.scope_id for a in fabric.node.remote_announces()} \
+                == {0, 7}
+            assert not fabric.covers(NS_T, b"video")
+            assert {k[0] for k in fabric.announced} == {0}
+            assert fabric._wanted() == {}
+            subs = fabric.report()["subscribes"]
+            assert {(s["name"], s["scope"]) for s in subs} == {("other", 7)}
+
+
 # -- peer drop and redial -----------------------------------------------
 
 @pytest.mark.asyncio
@@ -572,6 +597,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["listen"] == f"127.0.0.1:{fport}"
             (row,) = rep["peers"]
             assert row["origin"] == "dialed"
+            assert row["alpn"] == "moq-fabric-01"
             assert row["status"] == "connected" and row["identified"]
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(
@@ -586,14 +612,16 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["announces"] == [{
                 "namespace": NS, "name": "video",
                 "source": relay.node_id_format(pub.node_id),
-                "kind": "track", "encoding": 18, "state": "live",
+                "kind": "track", "scope": 0, "encoding": 18, "state": "live",
                 "grace_s": None, "learned_on": [row["session"]]}]
             (sub,) = rep["subscribes"]
             assert sub["source"] == rep["node_id"]
             assert sub["fullname_hash"].startswith("0x")
+            assert sub["scope"] == 0 and sub["learned_on"] == []
             (tr,) = rep["transit"]
             assert tr["local"] and tr["egress"] == []
             assert tr["fullname_hash"] == sub["fullname_hash"]
+            assert tr["scope"] == 0
             assert tr["streams"] > 0 and tr["bytes"] > 0
             (track,) = rep["tracks"]
             assert {k: track[k] for k in ("namespace", "name",
