@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay gives a moq-fabric peer whose subscribe sets no delivery timeout one of 5 s (`--peer-delivery-timeout MS`), so a stalled peer skips groups; it lost the track without being told.
 - aiomoqt-relay's PUBLISH_DONE counts only the streams of the subscription it ends: after an earlier one to the track on the same session it counted those too, and the subscriber waited 5 s for them before its track ended.
 - aiomoqt-relay drops nothing of a subscriber with no delivery timeout (MoQT §5.2): one that falls `--lag-limit` behind (5 s), or past 4 MiB with `--lag-limit 0` or as one of those furthest behind while the send lanes are over `--cache-bytes`, has its streams reset and its subscription ended with PUBLISH_DONE TOO_FAR_BEHIND; it lost whole groups before. A subscriber with a delivery timeout is shed as before.
 - aiomoqt-relay: while the send lanes are over `--cache-bytes`, only those furthest behind (oldest unsent object first) fall back to 4 MiB, as many as bring the total back under it, instead of every lane; a subscriber keeping up is not cut for a slow one.

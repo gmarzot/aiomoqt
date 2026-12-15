@@ -67,7 +67,7 @@ def _relay_knobs(monkeypatch):
 
 @contextlib.asynccontextmanager
 async def _relay(port, use_quic=True, draft=18, *, fabric_port=0,
-                 peers=()):
+                 peers=(), **fabric_kw):
     """An in-process relay with its fabric node; yields (fabric,
     connect), connect(draft) opening a MoQT session to the relay, by
     default on the relay's drafts."""
@@ -78,7 +78,7 @@ async def _relay(port, use_quic=True, draft=18, *, fabric_port=0,
     try:
         fabric = await relay._start_fabric(
             peers=peers, port=fabric_port, bind="127.0.0.1", cert=CERT,
-            key=KEY, redial_interval=0.2)
+            key=KEY, redial_interval=0.2, **fabric_kw)
         async with contextlib.AsyncExitStack() as stack:
             async def connect(client_draft=None):
                 client = MOQTClient("localhost", port, path="/",
@@ -538,6 +538,62 @@ async def test_a_stuck_fabric_hop_does_not_stall_local_viewers():
                 d = e.track.find(hop, None)
                 assert d is not None and d.lane is not None
                 assert d.lane.shed > 0
+    finally:
+        watch.cancel()
+
+
+def _stall(hop):
+    """Hold `hop`'s writes until the returned event is set."""
+    go = asyncio.Event()
+
+    def held(write):
+        async def wait(*a, **kw):
+            await go.wait()
+            return await write(*a, **kw)
+        return wait
+    nowait = hop.stream_write_nowait
+    hop.stream_write_nowait = lambda *a, **kw: go.is_set() and nowait(*a, **kw)
+    hop.stream_write_drain = held(hop.stream_write_drain)
+    hop.open_uni_stream = held(hop.open_uni_stream)
+    return go
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_peer_without_a_timeout_gets_its_tracks_again():
+    """It is given --peer-delivery-timeout: past it groups are skipped, and
+    the same subscription goes on."""
+    watch = asyncio.ensure_future(relay._watch_lanes())
+    port, fport = _PORT + 80, _FABRIC_PORT + 80
+    try:
+        async with _relay(port, fabric_port=fport,
+                          delivery_timeout_ms=300) as (fabric, connect):
+            pub = await connect()
+            for n in NAMES:
+                await PublishedTrack(
+                    pub, namespace=NS, trackname=n, object_size=300,
+                    group_size=5, rate=200).publish(
+                        announce_namespace=False, publish_track=True)
+            await until_published(NS, NAMES)
+            rx = _pub_node(fport)
+            async with rx:
+                sinks = {n: _Sink() for n in NAMES}
+                for n in NAMES:
+                    rx.pull(NS, n, sinks[n], delivery_timeout_ms=0)
+                await _until(lambda: all(len(s.got) > 10
+                                         for s in sinks.values()))
+                hops = {n: next(iter(fabric.egress[(NS_T, n.encode())]
+                                     .hops.values())) for n in NAMES}
+                stalls = [_stall(h) for h in hops.values()]
+                await asyncio.sleep(1.0)
+                for go in stalls:
+                    go.set()
+                for n in NAMES:
+                    track = relay._tracks[(NS_T, n.encode())]
+                    live = track.largest
+                    await _until(lambda: sinks[n].got[-1] > live)
+                    _no_dups(sinks[n].got)
+                    d = track.find(hops[n], None)
+                    assert d is not None and d.lane.shed > 0
     finally:
         watch.cancel()
 

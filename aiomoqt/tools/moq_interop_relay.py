@@ -7466,6 +7466,12 @@ def parse_args(argv=None):
                              "ends', so a peer's loss is noticed within it. "
                              "Keep-alive: the lower of 1 s and a third of it. "
                              f"Default: {FABRIC_IDLE_S:g}")
+    parser.add_argument("--peer-delivery-timeout", type=int,
+                        default=FABRIC_DELIVERY_TIMEOUT_MS, metavar="MS",
+                        help="Delivery timeout of a moq-fabric peer whose "
+                             "subscribe sets none: groups it is later than "
+                             "this for are skipped. "
+                             f"Default: {FABRIC_DELIVERY_TIMEOUT_MS}")
     add_auth(parser)
     add_logging(parser)
     add_help(parser)
@@ -9561,6 +9567,9 @@ FABRIC_LABEL = "aiomoqt-relay"
 # A learned announce outlives its last withdraw this long, so a redial or
 # a path change does not end the tracks it covers.
 FABRIC_WITHDRAW_GRACE_S = 3.0
+# Delivery timeout of a fabric peer that sets none (--peer-delivery-timeout):
+# moq-fabric can't tell a peer that its subscription ended.
+FABRIC_DELIVERY_TIMEOUT_MS = 5000
 # How often an announce lost with its source is checked: once the source
 # is reachable again without it, it was withdrawn.
 FABRIC_UNREACHABLE_CHECK_S = 1.0
@@ -9708,8 +9717,10 @@ class _Fabric:
     only, through a FabricHop per session holding its SNS. The relay's
     clients are all in scope 0; other scopes pass through the node only."""
 
-    def __init__(self, node: FabricNode):
+    def __init__(self, node: FabricNode,
+                 delivery_timeout_ms: int = FABRIC_DELIVERY_TIMEOUT_MS):
         self.node = node
+        self.delivery_timeout_ms = delivery_timeout_ms
         self.source = FabricSource(node)
         # AnnounceInfo.key -> learned scope 0 announce, held through its
         # withdraw grace.
@@ -10011,7 +10022,7 @@ class _Fabric:
         if track.find(hop, None) is not None or track.finished:
             return
         d = track.add_downstream(hop, hop.track_alias, None)
-        d.timeout = e.timeout_ms
+        d.timeout = e.timeout_ms or self.delivery_timeout_ms
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
                     f"-> fanout={len(track.downstream)}")
@@ -10278,6 +10289,7 @@ class _Fabric:
 async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
                         cert=None, key=None, node_id=None,
                         label=FABRIC_LABEL, metric=DEFAULT_NODE_METRIC,
+                        delivery_timeout_ms=FABRIC_DELIVERY_TIMEOUT_MS,
                         **node_kw) -> _Fabric:
     """Start the relay's fabric node: dial `peers`, listen on `port`
     (0: do not)."""
@@ -10289,7 +10301,7 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
                       transit=True, **node_kw)
     for host, peer_port in peers:
         node.add_peer(host, peer_port)
-    fabric = _Fabric(node)
+    fabric = _Fabric(node, delivery_timeout_ms)
     _fabric = fabric
     try:
         await fabric.start()
@@ -10663,6 +10675,8 @@ async def main():
         sys.exit("error: --peer-port must be 0 to 65535")
     if args.peer_idle_timeout is not None and args.peer_idle_timeout <= 0:
         sys.exit("error: --peer-idle-timeout must be above 0")
+    if args.peer_delivery_timeout <= 0:
+        sys.exit("error: --peer-delivery-timeout must be above 0")
     if args.node_metric < 0:
         sys.exit("error: --node-metric must be 0 or above")
     try:
@@ -10708,6 +10722,7 @@ async def main():
             port=MOQ_FABRIC_PORT if args.peer_port is None else args.peer_port,
             bind=args.bind, cert=cert, key=key, node_id=fabric_id,
             label=fabric_label, metric=args.node_metric,
+            delivery_timeout_ms=args.peer_delivery_timeout,
             **_peer_idle_kw(args.peer_idle_timeout))
 
     # Dial origins after the listeners are up: an origin may itself be
