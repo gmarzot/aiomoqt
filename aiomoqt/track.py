@@ -973,17 +973,18 @@ class PublishedTrack(Track):
         return default_group_order(self.track_properties)
 
     def _fill_place(self, session, sub, order: int, start, end, largest,
-                    prio: Optional[int] = None,
-                    holder=None) -> Optional[FillPlace]:
-        """`sub`'s FillPlace for a fill, or for a joining FETCH at
-        subscriber priority `prio` held as `holder` (FillStreams.place)."""
+                    prio: Optional[int] = None, holder=None,
+                    fetch: bool = True) -> Optional[FillPlace]:
+        """`sub`'s FillPlace for a joining FETCH (`fetch`) or a fill at
+        subscriber priority `prio`, held as `holder` (FillStreams.place)."""
         return sub.filling.place(
             self._chain(session, sub.track_alias) or 0, sub.priority, order,
             sub.group_order, start, end, largest,
             partial(self._stream_band, session, sub=sub),
             lambda p: self._stream_band(session, subscriber_priority=p,
-                                        fetch=True),
-            prio=prio, holder=holder, default_order=self._default_order())
+                                        fetch=fetch),
+            prio=prio, holder=holder, fetch=fetch,
+            default_order=self._default_order())
 
     def _add_delivery(self, sub) -> None:
         """Give a peer its delivery of the object sequence under its
@@ -1695,9 +1696,23 @@ class PublishedTrack(Track):
             rng = fill_range(fill, sub.location_filter, largest)
             order = int(fill.get(ParamType.GROUP_ORDER) or sub.group_order
                         or self._default_order())
+            # §3.4: SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks it (rule 1).
+            prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+            rid = msg.request_id
+            holder = ('fill', id(self), rid)
             place = None if rng is None else self._fill_place(
-                session, sub, order, *rng, largest)
-            sub.filling.keep(msg.request_id, place)
+                session, sub, order, *rng, largest, prio, holder,
+                fetch=False)
+            band = partial(self._stream_band, session, sub=sub)
+            hold = None
+            if place is None and rng is not None and prio is not None:
+                band = partial(self._stream_band, session,
+                               subscriber_priority=prio)
+                hold = getattr(session, 'hold_subscriber_priority', None)
+                if hold is not None:
+                    hold(holder, prio,
+                         partial(self._reband_fetch, session, rid, band))
+            sub.filling.keep(rid, place)
             timeout = _min_nonzero(self.object_delivery_timeout,
                                    sub.object_timeout)
             try:
@@ -1705,10 +1720,11 @@ class PublishedTrack(Track):
                     msg, self._history, largest,
                     subscription_filter=sub.location_filter,
                     group_order=sub.group_order or self._default_order(),
-                    stream_priority=self._stream_band(session, sub=sub),
-                    place=place,
+                    stream_priority=band(), place=place,
                     delivery_timeout=timeout / 1000 if timeout else None)
             finally:
+                if hold is not None:
+                    hold(holder, None)
                 if place is not None:
                     place.served()
         except asyncio.CancelledError:

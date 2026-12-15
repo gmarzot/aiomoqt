@@ -1,4 +1,4 @@
-"""Metric Reports (draft-marzot-moq-analytics) from pub_media and
+"""Metric Reports (draft-marzot-moq-client-analytics) from pub_media and
 sub_media: the report model, the catalog request, the flags, and both
 reporters' reports reaching a subscriber through aiomoqt-relay over raw
 QUIC and WebTransport at d20 and d22; the collector named by the
@@ -56,7 +56,7 @@ def test_report_shape_and_set_filter():
                      analytics.metric_set('relay', 'R1', now)],
         metric_sets=('session',), reporter_id='0123456789abcdef')
     assert r.namespace == 'a/analytics/0123456789abcdef'
-    assert r.trackname == 'qoe' and r.priority == 255
+    assert r.trackname == 'analytics' and r.priority == 255
     assert r.report(7) == {
         'version': 'draft-00',
         'reporter': {'id': '0123456789abcdef', 'role': 'subscriber'},
@@ -74,7 +74,7 @@ def _catalog_entry(**kw):
 def test_request_from_the_catalog():
     req = analytics.find_request(_catalog_entry())
     assert req == analytics.AnalyticsRequest(
-        'b/analytics/%reporterId%', 'qoe', 2000, analytics.VIEWER_SETS)
+        'b/analytics/%reporterId%', 'analytics', 2000, analytics.VIEWER_SETS)
     assert analytics.find_request(_catalog_entry(reportInterval=10)
                                   ).interval_ms == 500
     assert analytics.find_request(_catalog_entry(reportInterval='x')
@@ -184,7 +184,7 @@ def test_pub_media_flags(monkeypatch):
     a = _pub(monkeypatch)
     assert not a.analytics
     assert (a.analytics_namespace, a.analytics_track, a.analytics_interval,
-            a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'qoe', 2000,
+            a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'analytics', 2000,
                                   analytics.VIEWER_SETS)
     a = _pub(monkeypatch, '--analytics-namespace', 'm/{ns}/%reporterId%/x',
              '--analytics-track', 't', '--analytics-interval', '750',
