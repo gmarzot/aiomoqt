@@ -368,15 +368,19 @@ async def test_lanes_over_the_budget_are_held_to_lane_bytes(
     viewer = _Viewer(take=False)
     _track, lane = lanes(viewer)
     t = time.monotonic()
-    for oid in range(3):
-        _offer(lane, _obj(0, oid, 10_000, t))
-        t += 0.01
-    await _settle(5)
-    assert lane.bound == 0 and lane.sheds == 0
+    for gid in range(2):
+        # Over the limit, but a lane below the cap is left alone.
+        relay._budget_lanes()
+        assert relay._lanes_over_budget == bool(gid) and lane.bound == 0
+        for oid in range(3):
+            _offer(lane, _obj(gid, oid, 10_000, t))
+            t += 0.01
+        await _settle(5)
+    assert lane.sheds == 0
     relay._budget_lanes()
-    assert relay._lanes_over_budget and lane.bound == 50_000
+    assert lane.bound == 50_000
     # Well inside the deadline, but past the cap.
-    for gid in range(1, 4):
+    for gid in range(2, 4):
         for oid in range(3):
             _offer(lane, _obj(gid, oid, 10_000, t))
             t += 0.01
