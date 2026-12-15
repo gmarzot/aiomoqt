@@ -396,8 +396,6 @@ _hold_until = None
 # timeout ends with TOO_FAR_BEHIND, and the deadline of live objects with
 # only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
-# Seconds between checks of what the send lanes hold against --cache-bytes.
-LANE_BUDGET_S = 0.1
 _lag_limit = LAG_LIMIT_S
 # --upstream-resubscribe.
 _upstream_resubscribe = False
@@ -802,7 +800,9 @@ def _behind_first(lane) -> tuple:
 def _budget_lanes() -> None:
     """Once the lanes are over --cache-bytes, and until they are back under
     7/8 of it, hold to LANE_BYTES those furthest behind, oldest unsent
-    arrival first, as many as it takes to bring them under 7/8."""
+    arrival first, as many as it takes to bring them under 7/8. Only lanes
+    holding more than LANE_BYTES are candidates: no other is brought down
+    by it. A lane once held stays so until the lanes are back under."""
     global _lane_bytes, _lanes_over_budget
     _lane_bytes = held = _held_by_lanes()
     floor = CACHE_BUDGET_BYTES * 7 // 8
@@ -812,27 +812,54 @@ def _budget_lanes() -> None:
         fanout = _fanout_on()
         if over:
             logger.warning(f"relay: send lanes hold {held} bytes, over "
-                           f"--cache-bytes: those furthest behind are back "
-                           f"to {LANE_BYTES} bytes"
-                           f"{', none in a fanout' if fanout else ''}"
+                           f"--cache-bytes: those past {LANE_BYTES} bytes go "
+                           f"back to it, furthest behind first"
+                           f"{', and leave their fanouts' if fanout else ''}"
                            f"{_stream_backlog_note()}")
         else:
             logger.info(f"relay: send lanes hold {held} bytes: back to "
                         f"their deadlines{' and to fanout' if fanout else ''}")
     elif not over:
         return
-    excess = held - floor if over else 0
-    for lane in sorted(_lanes, key=_behind_first) if over else list(_lanes):
-        cut = excess > 0
-        if cut:
-            excess -= max(0, lane.bytes + lane.tx_bytes - LANE_BYTES)
-        if cut != lane._budget_cut:
-            lane._budget_cut = cut
-            lane._set_bound()
+    if not over:
+        for lane in _lanes:
+            if lane._budget_cut:
+                lane._budget_cut = False
+                lane._set_bound()
+        return
+    excess = held - floor
+    large = []
+    for lane in _lanes:
+        above = lane.bytes + lane.tx_bytes - LANE_BYTES
+        if above > 0:
+            if lane._budget_cut:
+                excess -= above
+            else:
+                large.append(lane)
+    if excess <= 0:
+        return
+    large.sort(key=_behind_first)
+    for lane in large:
+        lane._budget_cut = True
+        lane._set_bound()
+        excess -= lane.bytes + lane.tx_bytes - LANE_BYTES
+        if excess <= 0:
+            break
+
+
+def _lanes_received(n: int) -> None:
+    """Tracks with lanes took in `n` bytes: check the lanes once per 1/16
+    of --cache-bytes received, outside the caller's loop."""
+    global _lane_received
+    _lane_received += n
+    if _lane_received >= CACHE_BUDGET_BYTES // 16:
+        _lane_received = 0
+        asyncio.get_running_loop().call_soon(_budget_lanes)
 
 
 def _check_lanes() -> None:
     now = time.monotonic()
+    _budget_lanes()
     for lane in list(_lanes):
         lane.check(now, LANE_STALL_S)
 
@@ -868,19 +895,15 @@ def _wake_lanes(fut) -> None:
 
 
 async def _watch_lanes() -> None:
-    """Run each send lane's time check when due, the lanes' --cache-bytes
-    check every LANE_BUDGET_S, and every lane's stall check a few times per
-    LANE_STALL_S."""
+    """Run each send lane's time check when due, and every lane's stall
+    check a few times per LANE_STALL_S."""
     global _lane_wake
     loop = asyncio.get_running_loop()
     every = min(STATUS_INTERVAL_S, LANE_STALL_S / 4)
     stall_at = time.monotonic() + every
-    budget_at = time.monotonic() + LANE_BUDGET_S
     while True:
         now = time.monotonic()
-        at = min(stall_at, budget_at)
-        if _lane_due and _lane_due[0][0] < at:
-            at = _lane_due[0][0]
+        at = min(_lane_due[0][0], stall_at) if _lane_due else stall_at
         if at > now:
             fut = loop.create_future()
             _lane_wake = (at, fut)
@@ -892,12 +915,6 @@ async def _watch_lanes() -> None:
                 _lane_wake = None
             now = time.monotonic()
         _time_lanes(now)
-        if now >= budget_at:
-            budget_at = now + LANE_BUDGET_S
-            try:
-                _budget_lanes()
-            except Exception:
-                logger.debug("relay: lane budget check failed", exc_info=True)
         if now < stall_at:
             continue
         stall_at = now + every
@@ -1793,6 +1810,8 @@ _lane_wake = None
 # What the lanes hold, and whether that is over --cache-bytes.
 _lane_bytes = 0
 _lanes_over_budget = False
+# Bytes received on tracks with lanes since they last started a check.
+_lane_received = 0
 # The listeners' serve() handles, for the transport readout in lane warnings.
 _listeners: list = []
 
@@ -2648,6 +2667,7 @@ class _RelayedTrack:
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
         self._bytes_in = 0
+        self._marked_in = 0      # _bytes_in at the last mark
         self._bytes_out = 0
         self._peak_subs = 0
         self._fetches = 0
@@ -3896,10 +3916,14 @@ class _RelayedTrack:
 
     def mark_lanes(self, born) -> None:
         """Mark each session's bytes written and the newest arrival among
-        them, _mark_s of arrivals apart."""
+        them, _mark_s of arrivals apart, and count the bytes received
+        toward the next --cache-bytes check."""
         self._mark_at = born + self._mark_s
+        received = self._bytes_in - self._marked_in
+        self._marked_in = self._bytes_in
         if not self._lanes:
             return
+        _lanes_received(received)
         marks = self._marks
         if _fanout:
             # Fanout members' bytes are their variant's, copied here.

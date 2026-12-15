@@ -354,11 +354,11 @@ async def test_a_member_owed_earlier_objects_still_ends_in_a_reset(
         ["fin", "fin"], ["fin", "fin"], [reset, "fin"]]
 
 
-async def test_lanes_over_budget_take_every_viewer_out(
+async def test_large_lanes_over_budget_leave_the_fanout(
         fake_relay, monkeypatch, caplog):
-    """Over --cache-bytes every lane has a byte bound: all members leave
-    mid-subgroup, none joins until the lanes are back under it, and each
-    change is one log line that says so."""
+    """Over --cache-bytes each lane past LANE_BYTES has a byte bound: it
+    leaves mid-subgroup and joins no fanout until the lanes are back under,
+    and each change is one log line that says so."""
     caplog.set_level(logging.INFO, logger=relay.logger.name)
     joins = _watch_joins(monkeypatch)
     held = {"n": 0}
@@ -372,6 +372,12 @@ async def test_lanes_over_budget_take_every_viewer_out(
         assert len(track._fanout_members) == (6 if on else 0)
         held["n"] = relay.CACHE_BUDGET_BYTES + 1
         relay._budget_lanes()
+        assert len(track._fanout_members) == (6 if on else 0)
+        for d in track.downstream:
+            d.lane.tx_bytes = relay.LANE_BYTES + 1
+        relay._budget_lanes()
+        for d in track.downstream:
+            d.lane.tx_bytes = 0
         relay._budget_lanes()
         assert not track._fanout_members
         for gid in (0, 1):
@@ -390,7 +396,7 @@ async def test_lanes_over_budget_take_every_viewer_out(
         assert _joined(joins, run.track, v) == [0, 1, 5]
         assert _ids(v) == ["fin"] * 5 and len(v.dgrams) == 2
     assert [len(x) for x in lines.values()] == [2, 2], lines
-    assert "none in a fanout" in lines[True][0], lines
+    assert "leave their fanouts" in lines[True][0], lines
     assert lines[True][1].endswith("and to fanout"), lines
     assert not any("fanout" in x for x in lines[False]), lines
 

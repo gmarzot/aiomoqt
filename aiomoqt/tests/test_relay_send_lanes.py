@@ -604,6 +604,7 @@ async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
+    monkeypatch.setattr(relay, "LANE_BYTES", 950)
     track = relay._RelayedTrack(((b"ns",), b"t"))
     lane = _lane(track)
     lane.deadline = 5.0
@@ -629,6 +630,90 @@ async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
     lane.stop()
 
 
+@pytest.mark.parametrize("held", ["queued", "transport"])
+async def test_the_budget_is_checked_by_bytes_received(monkeypatch, held):
+    """No lane watcher runs: two tracks' arrivals alone start the checks."""
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lane_due", [])
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "_lane_received", 0)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 160_000)
+    monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
+    checks = []
+    real = relay._budget_lanes
+    monkeypatch.setattr(relay, "_budget_lanes",
+                        lambda: (checks.append(1), real()))
+    tracks = [relay._RelayedTrack(((b"ns",), n)) for n in (b"a", b"b")]
+    try:
+        for i, track in enumerate(tracks, 1):
+            track.add_downstream(_Fake(blocked=held == "queued"), i, i)
+        lanes = [None, None]
+        received = 0
+        for oid in range(200):
+            for i, track in enumerate(tracks):
+                track._mark_at = 0.0     # a mark per object
+                track.on_object(_obj(0, oid), 0, 0, 0, 0)
+                await _settle(5)
+                received += 1000
+                lanes[i] = track.downstream[0].lane
+                if held == "transport":
+                    lanes[i].tx_bytes = received // 2
+            if relay._lanes_over_budget:
+                break
+        assert relay._lanes_over_budget
+        # A check per 1/16 of the budget, neither per object nor per track.
+        assert received // 10_000 - 1 <= len(checks) <= received // 10_000
+        assert received <= 160_000 + 2 * 10_000, received
+        assert any(lane.bound == relay.LANE_BYTES for lane in lanes)
+    finally:
+        for track in tracks:
+            track.close()
+
+
+async def test_arrivals_with_no_lane_start_no_check(monkeypatch):
+    monkeypatch.setattr(relay, "_lane_received", 0)
+    track = relay._RelayedTrack(((b"ns",), b"t"))
+    track._bytes_in = 5000
+    track.mark_lanes(1.0)
+    assert relay._lane_received == 0
+    track._lanes.add(object())
+    track._bytes_in = 7000
+    track.mark_lanes(2.0)
+    assert relay._lane_received == 2000
+    track._lanes.clear()
+    track.close()
+
+
+async def test_a_cut_lane_stays_cut_while_over(monkeypatch):
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lanes_over_budget", False)
+    monkeypatch.setattr(relay, "LANE_BYTES", 100)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
+    now = time.monotonic()
+    tracks = [relay._RelayedTrack(((b"ns",), n)) for n in (b"a", b"b", b"c")]
+    old, new, small = lanes = [_lane(t, i) for i, t in enumerate(tracks, 1)]
+    for lane, size, born in ((old, 900, now - 5), (new, 500, now),
+                             (small, 90, now - 9)):
+        lane.deadline = 60.0
+        lane.bytes = size
+        lane._oldest_born = lambda b=born: b
+    relay._budget_lanes()
+    assert [lane.bound for lane in lanes] == [100, 0, 0]
+    # It has shed and is the newest now; the other has grown.
+    old.bytes, old._oldest_born = 50, lambda: now + 1
+    new.bytes = 1500
+    relay._budget_lanes()
+    assert [lane.bound for lane in lanes] == [100, 100, 0]
+    new.bytes = 750                    # 890 held, over 7/8 of the budget
+    relay._budget_lanes()
+    assert [lane.bound for lane in lanes] == [100, 100, 0]
+    new.bytes = 100
+    relay._budget_lanes()
+    assert [lane.bound for lane in lanes] == [0, 0, 0]
+    for lane in lanes:
+        lane.stop()
+
+
 async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
@@ -642,32 +727,6 @@ async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
     relay._budget_lanes()
     assert not relay._lanes_over_budget
     for lane in lanes:
-        lane.stop()
-
-
-@pytest.mark.parametrize("held", ["queued", "transport"])
-async def test_the_budget_is_checked_on_a_short_timer(monkeypatch, held):
-    monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
-    track = relay._RelayedTrack(((b"ns",), b"t"))
-    lane = _lane(track)
-    lane.deadline = 5.0
-    watch = asyncio.ensure_future(relay._watch_lanes())
-    try:
-        await asyncio.sleep(2 * relay.LANE_BUDGET_S)
-        assert lane.bound == 0
-        setattr(lane, "bytes" if held == "queued" else "tx_bytes", 1001)
-        t0 = time.monotonic()
-        assert await _until(lambda: relay._lanes_over_budget, 1.0)
-        assert time.monotonic() - t0 < 3 * relay.LANE_BUDGET_S
-        assert lane.bound == relay.LANE_BYTES
-        lane.bytes = lane.tx_bytes = 0
-        assert await _until(lambda: not relay._lanes_over_budget, 1.0)
-        assert lane.bound == 0
-    finally:
-        watch.cancel()
         lane.stop()
 
 
