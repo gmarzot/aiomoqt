@@ -917,7 +917,7 @@ class _Downstream:
                  "fills", "filling", "range_params", "filters", "lane",
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
-                 "reply_start", "key")
+                 "reply_start", "key", "streams_before")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -964,6 +964,8 @@ class _Downstream:
         # none.
         self.timeout = 0
         self.subgroup_timeout = 0
+        # Streams of the track its session was sent before it.
+        self.streams_before = 0
         # What its lane sent, counted with --trace-subscribers.
         self.objects_sent = self.bytes_sent = 0
         self.largest_sent = None
@@ -3045,8 +3047,6 @@ class _RelayedTrack:
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
                   StreamResetCode.TOO_FAR_BEHIND, reason)
-        # A new subscription on the session counts its own streams.
-        self._sent_streams.pop(id(d.session), None)
 
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""
@@ -3354,7 +3354,8 @@ class _RelayedTrack:
             self._close_streams(session, reset_code)
             session.subscribe_done(
                 request_id=d.request_id, status_code=status_code,
-                stream_count=self._sent_streams.get(id(session), 0),
+                stream_count=max(0, self._sent_streams.get(id(session), 0)
+                                 - d.streams_before),
                 reason=reason)
         except ConnectionError:
             logger.debug("relay: ending a subscription on a closed session")
@@ -3656,6 +3657,7 @@ class _RelayedTrack:
         d = _Downstream(session, track_alias, request_id, forward, window,
                         priority)
         d.key = self.key
+        d.streams_before = self._sent_streams.get(id(session), 0)
         self._hold_priority(d)
         d.fence = self.fence
         if forward:
