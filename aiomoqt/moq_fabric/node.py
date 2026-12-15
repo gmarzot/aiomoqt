@@ -306,8 +306,11 @@ class _PeerProtocol(QuicConnectionProtocol):
 
     async def send_drained(self, stream_id: int, data: bytes,
                            fin: bool = False) -> None:
-        await self._quic.send_stream_data_drained(stream_id, data,
-                                                  end_stream=fin)
+        try:
+            await self._quic.send_stream_data_drained(stream_id, data,
+                                                      end_stream=fin)
+        except ConnectionError:
+            return  # the stream is gone
         self.tx_bytes += len(data)
 
     def send_nowait(self, stream_id: int, data: bytes,

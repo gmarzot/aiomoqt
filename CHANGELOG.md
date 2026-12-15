@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A FETCH cancelled (FETCH_CANCEL, or STOP_SENDING on its stream) while its stream waits for room ends `serve_fetch()` at once, with aiopquic 0.8.0 on raw QUIC; it waited for the peer to acknowledge the reset. A writer waiting on `tx_max_inflight_bytes` also stops when the peer has stopped its stream.
 - aiomoqt-relay: a fill or draft 18 joining FETCH ranked before live gives way once live has waited 3/4 of the subscription's budget (delivery timeout, else `--lag-limit`), and ends at its first object older than it.
 - SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks the fill (rule 1), at aiomoqt-relay and at publishers.
 - `aiomoqt.moq_fabric` carries the moq-fabric scope ID (ALPN `moq-fabric-01`) and still peers with 0.1.3 (`moq-fabric`) in scope 0; aiomoqt-relay's clients are all in scope 0.
