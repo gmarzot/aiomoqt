@@ -4192,6 +4192,9 @@ class _MOQTSessionMixin:
                     quic.clear_tx_data_drain_pending(stream_id)
                     break
                 await sc_event.wait()
+                if stream_id in self._stopped_streams:
+                    self._stopped_streams.discard(stream_id)
+                    raise MOQTStreamStopped()
         # Delegate wire-level send + backpressure to aiopquic.
         try:
             if chain is not None:
@@ -6440,6 +6443,8 @@ class _MOQTSessionMixin:
                 return stream_id  # its lane check reset it
             if self._served_fetch_streams.get(request_id) == stream_id:
                 del self._served_fetch_streams[request_id]
+            elif isinstance(e, MOQTStreamStopped):
+                return stream_id  # reset by FETCH_CANCEL or STOP_SENDING
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
