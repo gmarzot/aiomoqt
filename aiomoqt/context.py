@@ -192,7 +192,10 @@ _STREAM_RESETS = MappingProxyType({
          _R.CANCELLED: int(_R.CANCELLED),
          _R.DELIVERY_TIMEOUT: int(_R.DELIVERY_TIMEOUT),
          _R.SESSION_CLOSED: int(_R.SESSION_CLOSED),
-         _R.UNKNOWN_OBJECT_STATUS: 0x4, _R.MALFORMED_TRACK: 0x12},
+         _R.UNKNOWN_OBJECT_STATUS: 0x4, _R.MALFORMED_TRACK: 0x12,
+         # d16 has no TOO_FAR_BEHIND reset: CANCELLED, with PUBLISH_DONE's
+         # status saying why.
+         _R.TOO_FAR_BEHIND: int(_R.CANCELLED)},
     18: {code: int(code) for code in _R},
     20: {code: int(code) for code in _R},
 })

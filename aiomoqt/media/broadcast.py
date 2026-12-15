@@ -547,7 +547,9 @@ class MediaSubscriber:
     first copy of each object kept. With `fec` (experimental)
     an mpeg2ts track whose catalog entry declares reed-solomon repair is
     taken with its repair tracks (FecMsftsTrackSubscriber); not with
-    `feeds`.
+    `feeds`. With `resubscribe` a media track ended by PUBLISH_DONE
+    TOO_FAR_BEHIND is subscribed again at the live edge on `session`
+    (SubscribedTrack.resubscribe); not through `feeds`, nor with FEC.
     """
 
     def __init__(self, session, namespace: str, *,
@@ -560,10 +562,12 @@ class MediaSubscriber:
                  repair_s: float = 0.0,
                  feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None,
                  delivery_timeout: int = 0,
-                 deadline_ms: Optional[int] = None, fec: bool = False):
+                 deadline_ms: Optional[int] = None, fec: bool = False,
+                 resubscribe: bool = False):
         self.session = session
         self.namespace = namespace
         self.fec = fec
+        self.resubscribe = resubscribe
         self.timestamp_errors = timestamp_errors
         self.repair_s = repair_s
         self.delivery_timeout = delivery_timeout
@@ -863,8 +867,13 @@ class MediaSubscriber:
             if self.feeds is not None and self.feeds.carries(sub):
                 await self.feeds.attach(sub)
             else:
-                await sub.subscribe(parameters=delivery_timeout_params(
-                    self.session, self.delivery_timeout))
+                params = delivery_timeout_params(self.session,
+                                                 self.delivery_timeout)
+                if (self.resubscribe
+                        and not isinstance(sub, FecMsftsTrackSubscriber)):
+                    sub.resubscribe = partial(sub.subscribe,
+                                              parameters=params)
+                await sub.subscribe(parameters=params)
         except BaseException:
             self.tracks.pop(name, None)
             raise

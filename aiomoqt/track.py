@@ -243,6 +243,18 @@ _DGRAM_HEADER_MARGIN = 48
 _UNFILTERED = ((0, 0), None)
 _ENDED = "ended"
 _DONE = "done"
+# SubscribedTrack.resubscribe: longest wait between tries; an ending this
+# soon after the last try counts as being ended again.
+RESUBSCRIBE_MAX_S = 30.0
+
+
+def resubscribe_wait(last: Optional[float], wait: float, now: float) -> float:
+    """Seconds to wait before subscribing again after TOO_FAR_BEHIND: 0,
+    then 1, 2, 4 ... RESUBSCRIBE_MAX_S while each ending comes within
+    RESUBSCRIBE_MAX_S of the last try at `last`; `wait` is the last wait."""
+    if last is None or now - last >= RESUBSCRIBE_MAX_S:
+        return 0.0
+    return min(max(1.0, 2 * wait), RESUBSCRIBE_MAX_S)
 
 
 def _filter_window(filter_type, start_group, start_object, end_group,
@@ -2457,6 +2469,13 @@ class SubscribedTrack(Track):
     (default) the subscription is cancelled (MOQT §12.1) and `malformed`
     says why; 'report' delivers everything and leaves the judgement to
     the consumer (`timing_error`, utils.timing).
+
+    With `resubscribe` set, an async callable making a new SUBSCRIBE at
+    the live edge (`partial(track.subscribe, parameters=...)`), a
+    PUBLISH_DONE TOO_FAR_BEHIND does not end the track: it is called at
+    once, then while the track keeps being ended 1, 2, 4 ... up to
+    RESUBSCRIBE_MAX_S s later. `resubscribes` counts them; one that
+    fails ends the track with that PUBLISH_DONE.
     """
 
     def __init__(self, session, namespace: str, trackname: str = None,
@@ -2495,6 +2514,11 @@ class SubscribedTrack(Track):
         self.timing_error: Optional[str] = None
         self._done_event = asyncio.Event()
         self._done_end: Optional[TrackEnd] = None  # by the PUBLISH_DONE
+        self.resubscribe: Optional[Callable[[], Any]] = None
+        self.resubscribes = 0
+        self._resubscribed_at: Optional[float] = None
+        self._resubscribe_wait = 0.0
+        self._resubscribing: Optional[asyncio.Task] = None
 
     def take_track_properties(self, msg) -> None:
         """Keep the Track Properties of a SUBSCRIBE_OK, PUBLISH or
@@ -2816,16 +2840,54 @@ class SubscribedTrack(Track):
         stays up for other work."""
         def _done(msg):
             self.publish_done = msg
-            code = getattr(msg, 'status_code', None)
-            reason = getattr(msg, 'reason', None)
-            if isinstance(reason, bytes):
-                reason = reason.decode('utf-8', 'replace')
-            self._done_end = TrackEnd(
-                TrackEndKind.DONE, None if code is None else int(code), reason)
-            self.session._when_received(msg, self._received)
+            if (self.resubscribe is not None and not self.cancelled
+                    and getattr(msg, 'status_code', None)
+                    == SubscribeDoneCode.TOO_FAR_BEHIND):
+                self._resubscribing = asyncio.ensure_future(
+                    self._subscribe_again(msg))
+            else:
+                self._take_done(msg)
             if self.on_done is not None:
                 self.on_done(msg)
         return _done
+
+    def _take_done(self, msg) -> None:
+        """End the track by `msg`, its PUBLISH_DONE, once the data still
+        on its way is in."""
+        code = getattr(msg, 'status_code', None)
+        reason = getattr(msg, 'reason', None)
+        if isinstance(reason, bytes):
+            reason = reason.decode('utf-8', 'replace')
+        self._done_end = TrackEnd(
+            TrackEndKind.DONE, None if code is None else int(code), reason)
+        self.session._when_received(msg, self._received)
+
+    async def _subscribe_again(self, done) -> None:
+        """Subscribe again after `done`, a PUBLISH_DONE TOO_FAR_BEHIND."""
+        loop = asyncio.get_running_loop()
+        self._resubscribe_wait = resubscribe_wait(
+            self._resubscribed_at, self._resubscribe_wait, loop.time())
+        self.session._timing_watch.pop(self.track_alias, None)
+        try:
+            if self._resubscribe_wait:
+                await asyncio.sleep(self._resubscribe_wait)
+            if self.cancelled or self.end is not None:
+                return
+            self.publish_done = None
+            await self.resubscribe()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.info(f"Track: {self.fqtn}: subscribing again after "
+                        f"TOO_FAR_BEHIND failed: {e}")
+            self.publish_done = done
+            self._take_done(done)
+            return
+        self.resubscribes += 1
+        self._resubscribed_at = loop.time()
+        logger.info(f"Track: {self.fqtn} subscribed again at the live edge "
+                    f"after TOO_FAR_BEHIND ({self.resubscribes}, waited "
+                    f"{self._resubscribe_wait:g} s)")
 
     def _received(self) -> None:
         """PUBLISH_DONE has come, and what it left on its way."""
@@ -2845,6 +2907,8 @@ class SubscribedTrack(Track):
         if self.cancelled:
             return
         self.cancelled = True
+        if self._resubscribing is not None:
+            self._resubscribing.cancel()
         if self.request_id is not None and self.publish_done is None:
             self.session._timing_watch.pop(self.track_alias, None)
             self.session.unsubscribe(self.request_id)
