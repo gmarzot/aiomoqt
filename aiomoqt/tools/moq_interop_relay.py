@@ -661,6 +661,8 @@ def _fetch_sources(ns: tuple, track_name) -> list:
     return [owner, *pubs]
 
 
+# Seconds between WARNINGs that the send lanes are over --cache-bytes.
+LANE_WARN_S = 30.0
 # Relay-wide cache budget (--cache-bytes).
 CACHE_BUDGET_BYTES = 256 * 1024 * 1024
 # Per-track cache bound: an eighth of the budget.
@@ -803,7 +805,7 @@ def _budget_lanes() -> None:
     arrival first, as many as it takes to bring them under 7/8. Only lanes
     holding more than LANE_BYTES are candidates: no other is brought down
     by it. A lane once held stays so until the lanes are back under."""
-    global _lane_bytes, _lanes_over_budget
+    global _lane_bytes, _lanes_over_budget, _lanes_warned, _lanes_quiet
     _lane_bytes = held = _held_by_lanes()
     floor = CACHE_BUDGET_BYTES * 7 // 8
     over = held > (floor if _lanes_over_budget else CACHE_BUDGET_BYTES)
@@ -811,14 +813,21 @@ def _budget_lanes() -> None:
         _lanes_over_budget = over
         fanout = _fanout_on()
         if over:
-            logger.warning(f"relay: send lanes hold {held} bytes, over "
-                           f"--cache-bytes: those past {LANE_BYTES} bytes go "
-                           f"back to it, furthest behind first"
-                           f"{', and leave their fanouts' if fanout else ''}"
-                           f"{_stream_backlog_note()}")
+            now = time.monotonic()
+            _lanes_quiet = now - _lanes_warned < LANE_WARN_S
+            if not _lanes_quiet:
+                _lanes_warned = now
+        level = (logging.DEBUG if _lanes_quiet
+                 else logging.WARNING if over else logging.INFO)
+        if over:
+            logger.log(level, f"relay: send lanes hold {held} bytes, over "
+                       f"--cache-bytes: those past {LANE_BYTES} bytes go "
+                       f"back to it, furthest behind first"
+                       f"{', and leave their fanouts' if fanout else ''}"
+                       f"{_stream_backlog_note()}")
         else:
-            logger.info(f"relay: send lanes hold {held} bytes: back to "
-                        f"their deadlines{' and to fanout' if fanout else ''}")
+            logger.log(level, f"relay: send lanes hold {held} bytes: back to "
+                       f"their deadlines{' and to fanout' if fanout else ''}")
     elif not over:
         return
     if not over:
@@ -1810,6 +1819,10 @@ _lane_wake = None
 # What the lanes hold, and whether that is over --cache-bytes.
 _lane_bytes = 0
 _lanes_over_budget = False
+# When going over it was last logged as a WARNING, and whether this time
+# was too soon after.
+_lanes_warned = float("-inf")
+_lanes_quiet = False
 # Bytes received on tracks with lanes since they last started a check.
 _lane_received = 0
 # The listeners' serve() handles, for the transport readout in lane warnings.

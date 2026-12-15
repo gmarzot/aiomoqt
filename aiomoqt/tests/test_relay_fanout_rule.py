@@ -357,8 +357,9 @@ async def test_a_member_owed_earlier_objects_still_ends_in_a_reset(
 async def test_large_lanes_over_budget_leave_the_fanout(
         fake_relay, monkeypatch, caplog):
     """Over --cache-bytes each lane past LANE_BYTES has a byte bound: it
-    leaves mid-subgroup and joins no fanout until the lanes are back under,
-    and each change is one log line that says so."""
+    leaves mid-subgroup and joins no fanout until the lanes are back under.
+    Each change is one log line that says so, but not again within
+    LANE_WARN_S."""
     caplog.set_level(logging.INFO, logger=relay.logger.name)
     joins = _watch_joins(monkeypatch)
     held = {"n": 0}
@@ -367,6 +368,7 @@ async def test_large_lanes_over_budget_leave_the_fanout(
 
     async def drive(track, viewers):
         on = relay._fanout
+        monkeypatch.setattr(relay, "_lanes_warned", float("-inf"))
         caplog.clear()
         await _groups(track, viewers, [0, 1], end=False)
         assert len(track._fanout_members) == (6 if on else 0)
@@ -389,6 +391,9 @@ async def test_large_lanes_over_budget_leave_the_fanout(
         relay._budget_lanes()
         relay._budget_lanes()
         await _groups(track, viewers, [5])
+        for n in (relay.CACHE_BUDGET_BYTES + 1, 0):
+            held["n"] = n
+            relay._budget_lanes()
         lines[on] = [r.getMessage() for r in caplog.records
                      if "send lanes hold" in r.getMessage()]
     run = await _on_off(fake_relay, lambda track: None, drive)
