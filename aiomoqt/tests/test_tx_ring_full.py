@@ -49,7 +49,7 @@ class _Quic:
             raise BufferError("TX ring full")
         self._transport.ops.append(op)
 
-    def reset_stream(self, sid, code):
+    def reset_stream(self, sid, code, reliable_size=0):
         self._push(('reset', sid, int(code)))
 
     def stop_stream(self, sid, code):

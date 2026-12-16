@@ -422,7 +422,9 @@ class _SubgroupSender:
                 try:
                     self.stream_id = await asyncio.shield(opening)
                 except asyncio.CancelledError:
-                    opening.add_done_callback(self._opened_late)
+                    opening.add_done_callback(
+                        lambda done, header=self.header:
+                        self._opened_late(done, header))
                     raise
                 except BaseException:
                     self.track._stream_closed(self.sub)
@@ -447,14 +449,13 @@ class _SubgroupSender:
             return 0
         return len(data)
 
-    def _opened_late(self, opening) -> None:
+    def _opened_late(self, opening, header) -> None:
         """An open that outlived its producer: the stream, with the data
         it carried, counts toward the subscription (§9.9) and is reset."""
         if not opening.cancelled() and opening.exception() is None:
             self.sub.stream_count += 1
             if self.session._close_err is None:
-                self.session.stream_reset(opening.result(),
-                                          StreamResetCode.CANCELLED)
+                self._reset_stream(opening.result(), header)
         self.track._stream_closed(self.sub)
 
     def _head(self, object_id: int) -> list:
@@ -501,11 +502,16 @@ class _SubgroupSender:
         if self.stream_id is None:
             return
         if self.session._close_err is None:
-            self.session.stream_reset(self.stream_id,
-                                      StreamResetCode.CANCELLED)
+            self._reset_stream(self.stream_id, self.header)
         self.stream_id = None
         self.sub.senders.discard(self)
         self.track._stream_closed(self.sub)
+
+    def _reset_stream(self, stream_id: int, header) -> None:
+        """The reset keeps the header: without it the subscriber cannot
+        count the stream (§11.3.2)."""
+        self.session.stream_reset(stream_id, StreamResetCode.CANCELLED,
+                                  reliable_size=len(header.serialize().data))
 
 
 # d18+ SUBGROUP_DELIVERY_TIMEOUT message parameter (§10.2.3).

@@ -264,7 +264,7 @@ class _Fake:
         if end_stream:
             self.log.append(("fin", sid))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.log.append(("reset", sid, int(code)))
 
     def subscribe_done(self, request_id, status_code=0, stream_count=0,
@@ -939,7 +939,8 @@ async def test_a_stream_opened_from_offer_starts_its_subgroup_timer(
     class _Timer:
         session = sub
 
-        def complete(self, sid):
+        def complete(self, sid, header_len):
+            assert header_len > 0
             fins.append(sid)
     track._subgroup_timers[id(sub)] = _Timer()
     try:
