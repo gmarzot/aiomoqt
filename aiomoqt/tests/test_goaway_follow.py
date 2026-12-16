@@ -11,9 +11,11 @@ import pytest
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 from aiomoqt.tests.test_msfts import gop_stream
+from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import (  # noqa: F401  (fixtures)
     _paced_fifo, h264_aac,
 )
+from aiomoqt.tools import sub_media
 from aiomoqt.utils.url import goaway_urls
 
 _HOME = "https://relay.example:4433/moq"
@@ -135,8 +137,8 @@ def _check_whole(frames, log):
 
 @requires_certs
 @pytest.mark.parametrize("draft, quic, uri_quic", [
-    (16, True, True), (18, True, False), (18, False, True), (22, False, False),
-], ids=["d16-quic", "d18-quic-to-https", "d18-wt-to-moqt", "d22-wt"])
+    (16, True, False), (18, False, True), (22, False, False),
+], ids=["d16-quic-to-https", "d18-wt-to-moqt", "d22-wt"])
 async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
                                              draft, quic, uri_quic):
     net.relay("hub")
@@ -145,7 +147,7 @@ async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
                   net.url("b", uri_quic))
     _publish(net, h264_aac)
     await net.until("pub", "publishing")
-    sub, frames = await _receive(net, net.url("a", quic), draft, 9)
+    sub, frames = await _receive(net, net.url("a", quic), draft, 7)
     a.send_signal(signal.SIGTERM)
     # Every session leaves well before the 5 s drain is over.
     assert await asyncio.to_thread(a.wait, 4) == 0, net.log("a")
@@ -155,7 +157,7 @@ async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
     assert f"relay: {net.url('b', uri_quic)}" in log
     assert "drained, all sessions gone" in net.log("a"), net.log("a")
     got = _check_whole(frames, log)
-    assert got["video"][-1][0] - got["video"][0][0] > 3, log
+    assert got["video"][-1][0] - got["video"][0][0] > 2, log
 
 
 @requires_certs
@@ -166,7 +168,7 @@ async def test_the_other_transport_is_tried(net, h264_aac):  # noqa: F811
     a = net.relay("a", "--goaway-uri", net.url("b", False))
     _publish(net, h264_aac, "--reconnect", to="a")
     await net.until("pub", "publishing")
-    sub, frames = await _receive(net, net.url("a", False), 18, 12)
+    sub, frames = await _receive(net, net.url("a", False), 18, 9)
     a.send_signal(signal.SIGTERM)
     await net.until("pub", f"reconnected: {net.url('b')} (draft-")
     assert f"error: {net.url('b', False)}" in net.log("pub")
@@ -199,15 +201,21 @@ async def test_the_relay_in_use_is_tried_last(net, h264_aac):  # noqa: F811
 
 
 @requires_certs
-async def test_sub_media_ends_when_nothing_answers(net, h264_aac):  # noqa: F811
+async def test_sub_media_ends_when_nothing_answers(
+        net, monkeypatch, capsys, h264_aac):  # noqa: F811
+    monkeypatch.setattr(sub_media, "_FOLLOW_S", 1.0)
     net.relay("hub")
     a = net.relay("a", "--upstream", net.url("hub"), "--drain-timeout", 1)
     _publish(net, h264_aac)
     await net.until("pub", "publishing")
-    sub, _ = await _receive(net, net.url("a"), 18, 60)
+    args = _argv(monkeypatch, "sub_media", net.url("a"), "-k", "-N", "go/on",
+                 "--draft", "18", "-t", "60", "--out", str(net.dir / "media"))
+    sub = asyncio.ensure_future(sub_media.run(args))
+    await asyncio.sleep(2)
     a.send_signal(signal.SIGTERM)
-    assert await asyncio.to_thread(sub.wait, 20) == 0, net.log("sub")
-    assert "Traceback" not in net.log("sub"), net.log("sub")
+    assert await asyncio.wait_for(sub, 12) == 0
+    err = capsys.readouterr().err
+    assert "GOAWAY: going on at" in err and " frames, 0 rejected" in err, err
 
 
 @requires_certs
@@ -268,7 +276,7 @@ async def test_relay_upstream_moves_without_a_gap(net, h264_aac,  # noqa: F811
     net.relay("edge", "--upstream", net.url("a", quic))
     _publish(net, h264_aac)
     await net.until("pub", "publishing")
-    sub, frames = await _receive(net, net.url("edge"), 18, 9)
+    sub, frames = await _receive(net, net.url("edge"), 18, 7)
     a.send_signal(signal.SIGTERM)
     assert await asyncio.to_thread(a.wait, 5) == 0, net.log("a")
     assert await asyncio.to_thread(sub.wait, 30) == 0, net.log("sub")

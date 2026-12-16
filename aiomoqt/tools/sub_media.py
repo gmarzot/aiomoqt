@@ -1302,13 +1302,19 @@ def _client(args, url, draft=None):
 
 
 @contextlib.asynccontextmanager
-async def _dial(args, follows=()):
-    """The session to the one relay; the _Follow put in `follows` is
-    stopped with it."""
+async def _dial(args):
     relay, client = _client(args, args.url)
     _status(f"  relay: {relay}  namespace: {args.namespace}")
     async with client.connect() as session:
         await session.client_session_init()
+        yield session
+
+
+@contextlib.asynccontextmanager
+async def _followed(opened, follows: list):
+    """The session of `opened`; the _Follow put in `follows` is stopped
+    before it closes."""
+    async with opened as session:
         try:
             yield session
         finally:
@@ -1848,7 +1854,7 @@ async def run(args):
     opened = (_listen(args, pub_feeds, _publisher_back)
               if pub_feeds is not None
               else _dial_relays(args, feeds, _catalog_via)
-              if feeds is not None else _dial(args, follows))
+              if feeds is not None else _followed(_dial(args), follows))
 
     def _live(s):
         if pub_feeds is not None:
