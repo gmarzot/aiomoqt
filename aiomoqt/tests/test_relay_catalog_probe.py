@@ -90,8 +90,9 @@ async def _until(cond, timeout=6.0):
 @contextlib.asynccontextmanager
 async def _relay(port, use_quic, probe, flow):
     """Yields connect(): a relay with the probe on or off, and a publisher
-    that published an MSF catalog under _MSF and a non-catalog track
-    under _BARE before announcing (or pushing) them."""
+    (connect.pub) that published an MSF catalog (connect.catalog) under
+    _MSF and a non-catalog track under _BARE before announcing (or
+    pushing) them."""
     _reset()
     relay._catalog_probe = probe
     server = relay._build_server("localhost", port, CERT, KEY,
@@ -121,6 +122,7 @@ async def _relay(port, use_quic, probe, flow):
             else:
                 for t in (catalog, video):
                     await t.publish()
+            connect.pub, connect.catalog = pub, catalog
             yield connect
     finally:
         relay._catalog_probe = False
@@ -163,6 +165,61 @@ async def test_without_the_flag_nothing_is_probed(use_quic, flow):
             assert track is None
         else:
             assert track is not None and track.paused
+
+
+async def _join_catalog(session):
+    """Join _MSF's catalog as a player does; (request id, payloads)."""
+    got = []
+
+    def keep(msg, *_a):
+        got.append(bytes(msg.payload))
+    sub, _fill = await session.join(_MSF, "catalog", on_object=keep)
+    session.register_fetch_object_handler(sub.request_id, keep)
+    await session._await_response(sub.request_id)
+    return sub.request_id, got
+
+
+@_TRANSPORTS
+@_FLOWS
+async def test_the_probe_follows_updates_until_the_broadcast_is_withdrawn(
+        use_quic, flow, monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    case = 8 if flow == "announce" else 9
+    async with _relay(_port(case, use_quic), use_quic, True,
+                      flow) as connect:
+        assert await _until(lambda: relay._catalogs.get(_ns(_MSF)) == "MSF")
+        await asyncio.sleep(1.0)
+        track = relay._tracks[(_ns(_MSF), b"catalog")]
+        assert not track.paused
+        connect.catalog.payload = _CMAF
+        connect.catalog.write(1)
+        assert await _until(lambda: relay._catalogs[_ns(_MSF)] == "CMSF")
+        session = await connect()
+        rid, got = await _join_catalog(session)
+        assert await _until(lambda: got, timeout=3.0)
+        assert got[0] == _CMAF
+        session.unsubscribe(rid)
+        if flow == "announce":
+            connect.pub.publish_namespace_done(namespace=_MSF)
+            assert await _until(lambda: track.paused)
+
+
+@_TRANSPORTS
+@_FLOWS
+async def test_without_the_flag_a_settled_catalog_outlasts_the_pause(
+        use_quic, flow, monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    case = 6 if flow == "announce" else 7
+    async with _relay(_port(case, use_quic), use_quic, False,
+                      flow) as connect:
+        for viewer in range(2):
+            session = await connect()
+            rid, got = await _join_catalog(session)
+            assert await _until(lambda: got, timeout=3.0), viewer
+            assert got[0] == _CATALOG
+            session.unsubscribe(rid)
+            track = relay._tracks[(_ns(_MSF), b"catalog")]
+            assert await _until(lambda: track.paused)
 
 
 _REPUBLISHED = ("probe/one", "probe/two")
