@@ -61,7 +61,7 @@ class _Session:
         await asyncio.sleep(0)
         self.dgrams.append(bytes(buf if isinstance(buf, bytes) else buf.data))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         pass
 
     def set_stream_priority(self, sid, prio):

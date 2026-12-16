@@ -32,7 +32,7 @@ class _Session:
         if end_stream:
             self.fins.append(sid)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         pass
 
 

@@ -16,6 +16,7 @@ from aiomoqt.delivery import (FanoutDelivery, OBJECT_RECORD_BYTES,
 from aiomoqt.fanout import FanoutPublisher
 from aiomoqt.media import Catalog, CatalogTrack, LocTrackPublisher
 from aiomoqt.media.loc import LOC02_PROP_TIMESTAMP, LOC_PROP_TIMESTAMP
+from aiomoqt.messages import SubgroupHeader
 from aiomoqt import track as track_mod
 from aiomoqt.track import PublishedTrack, TrackState
 from aiomoqt.types import ParamType
@@ -37,6 +38,7 @@ class _Session:
         self.opened = []
         self.writes = []            # (stream_id, nbytes, fin)
         self.resets = []            # stream_id
+        self.kept = {}              # stream_id -> bytes its reset keeps
         self._gate = asyncio.Event()
         if not block:
             self._gate.set()
@@ -63,8 +65,9 @@ class _Session:
     def stream_write(self, sid, data, end_stream=False):
         self.writes.append((sid, len(data), end_stream))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.resets.append(sid)
+        self.kept[sid] = reliable_size
 
     def fins(self, sid):
         return [w for w in self.writes if w[0] == sid and w[2]]
@@ -451,6 +454,9 @@ async def test_a_lane_counts_what_the_transport_still_holds():
     # reset, nothing queued is dropped, and group 1 goes out.
     assert lane.sheds == 1 and lane.shed == 0 and lane.floor == 1
     assert s.resets == [first]
+    assert s.kept[first] == len(SubgroupHeader(
+        track_alias=d.track_alias, group_id=0, subgroup_id=0,
+        prof=s._profile).serialize().data)
     assert d.largest == (1, 1)
     s.held.clear()
     assert d.tx_queued() == 0 and not d._tx_streams

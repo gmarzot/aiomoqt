@@ -807,6 +807,12 @@ class FillStreams:
                 del self._places[rid]
 
 
+def _header_len(hdr: SubgroupHeader) -> int:
+    """The bytes a reset of the header's stream keeps: without the header
+    the subscriber cannot count the stream (§11.3.2)."""
+    return len(hdr.serialize().data)
+
+
 class SubgroupTimer:
     """§8 SUBGROUP_DELIVERY_TIMEOUT for one session's subgroup streams: a
     stream not released by the transport (all data acknowledged) within
@@ -824,8 +830,9 @@ class SubgroupTimer:
         self._handle = None
         self.expired = 0         # streams reset by the timeout
 
-    def complete(self, stream_id: int) -> None:
-        """Stream `stream_id` holds its whole subgroup and is FINed."""
+    def complete(self, stream_id: int, header_len: int) -> None:
+        """Stream `stream_id` holds its whole subgroup and is FINed; a
+        reset keeps its first `header_len` bytes."""
         timeout = self.timeout
         if timeout is None:
             return
@@ -837,7 +844,7 @@ class SubgroupTimer:
             return
         loop = asyncio.get_running_loop()
         due = loop.time() + timeout
-        self._due.append((stream_id, due))
+        self._due.append((stream_id, due, header_len))
         if self._handle is None:
             self._handle = loop.call_at(due, self._sweep)
 
@@ -850,7 +857,7 @@ class SubgroupTimer:
         if not callable(released):
             return
         while due and due[0][1] <= now:
-            sid = due.popleft()[0]
+            sid, _due, header_len = due.popleft()
             try:
                 done = released(sid)
             except Exception:
@@ -860,7 +867,8 @@ class SubgroupTimer:
                 data_log.debug(f"stream {sid}: subgroup delivery timeout, "
                                f"reset")
                 self.session.stream_reset(sid,
-                                          StreamResetCode.DELIVERY_TIMEOUT)
+                                          StreamResetCode.DELIVERY_TIMEOUT,
+                                          reliable_size=header_len)
         if due:
             self._handle = loop.call_at(due[0][1], self._sweep)
 
@@ -924,7 +932,7 @@ class SubgroupDelivery:
         self.lane = None
         # The session's write that never waits, if it has one.
         self._write_nowait = getattr(session, "stream_write_nowait", None)
-        # stream_id -> group_id of FINed streams the transport may still
+        # stream_id -> header of FINed streams the transport may still
         # hold bytes of; kept only behind a lane.
         self._tx_streams: dict = {}
         # Told of each PER_GROUP stream opened at a group start.
@@ -971,14 +979,14 @@ class SubgroupDelivery:
         self.session.stream_write(self._stream_id,
                                   self._end_bytes(self._header),
                                   end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header)
 
     def _end_slice(self) -> None:
         """FIN the open stream, a subgroup that is not its group's last."""
         if self._stream_id is None:
             return
         self.session.stream_write(self._stream_id, b"", end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header)
 
     def _end_bytes(self, hdr: SubgroupHeader) -> bytes:
         """What precedes the FIN that ends hdr's stream: END_OF_GROUP,
@@ -989,12 +997,12 @@ class SubgroupDelivery:
             return b""
         return hdr.end_group(object_id=end_id).data
 
-    def _ended(self, sid: int, group_id: int) -> None:
-        """Stream `sid` of `group_id` is FINed."""
+    def _ended(self, sid: int, hdr: SubgroupHeader) -> None:
+        """Stream `sid`, opened with `hdr`, is FINed."""
         if self.lane is not None:
-            self._tx_streams[sid] = group_id
+            self._tx_streams[sid] = hdr
         if self._subgroups is not None:
-            self._subgroups.complete(sid)
+            self._subgroups.complete(sid, _header_len(hdr))
         if sid == self._stream_id:
             self._stream_id = None
             self._header = None
@@ -1016,7 +1024,7 @@ class SubgroupDelivery:
                                   status=ObjectStatus.END_OF_TRACK)
             self.session.stream_write(self._stream_id, buf.data,
                                       end_stream=True)
-            self._ended(self._stream_id, hdr.group_id)
+            self._ended(self._stream_id, hdr)
             return
         group_id = 0 if largest is None else largest[0] + 1
         if self.passes is not None and not self.passes(group_id, 0):
@@ -1045,7 +1053,7 @@ class SubgroupDelivery:
         data = hdr.serialize().data + hdr.next_object(
             payload=b"", object_id=0, status=ObjectStatus.END_OF_TRACK).data
         self.session.stream_write(sid, data, end_stream=True)
-        self._ended(sid, group_id)
+        self._ended(sid, hdr)
 
     async def write(self, group_id: int, object_id: int, payload: bytes, *,
                     extensions: Optional[Dict[int, Any]] = None,
@@ -1113,7 +1121,7 @@ class SubgroupDelivery:
                 self.stream_count += 1
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
-                self._ended(sid, group_id)
+                self._ended(sid, hdr)
             else:  # PER_GROUP
                 if group_start or subgroup_start or self._stream_id is None:
                     # A filter can admit a group part-way through: the stream
@@ -1163,13 +1171,15 @@ class SubgroupDelivery:
                     if lane is not None:
                         lane.sid = sid
                     if self._epoch != epoch:
-                        self.session.stream_reset(sid, StreamResetCode.CANCELLED)
+                        self.session.stream_reset(
+                            sid, StreamResetCode.CANCELLED,
+                            reliable_size=_header_len(hdr))
                         return False
                     if group_start and self.head_trace is not None:
                         self.head_trace.opened(self.session, group_id, sid,
                                                len(first))
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, hdr)
                     else:
                         self._stream_id, self._header = sid, hdr
                     if lane is not None:
@@ -1185,7 +1195,7 @@ class SubgroupDelivery:
                     if self._epoch != epoch:
                         return False
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, hdr)
         except MOQTStreamStopped:
             # The session has reset the stream; a group's is not reopened.
             if (self.mapping is StreamMapping.PER_GROUP
@@ -1260,7 +1270,8 @@ class SubgroupDelivery:
         self._epoch += 1
         if self._stream_id is None:
             return
-        self.session.stream_reset(self._stream_id, code)
+        self.session.stream_reset(self._stream_id, code,
+                                  reliable_size=_header_len(self._header))
         self._stream_id = None
         self._header = None
 
@@ -1331,7 +1342,7 @@ class SubgroupDelivery:
             self._header = None
             return False
         if end:
-            self._ended(sid, group_id)
+            self._ended(sid, hdr)
         self._count_sent(group_id, object_id, payload)
         return True
 
@@ -1378,11 +1389,11 @@ class SubgroupDelivery:
             total = used(self._stream_id)
         tx = self._tx_streams
         if tx:
-            for sid, gid in list(tx.items()):
+            for sid, hdr in list(tx.items()):
                 n = used(sid)
                 if not n:
                     del tx[sid]
-                elif floor is None or gid >= floor:
+                elif floor is None or hdr.group_id >= floor:
                     total += n
         return total
 
@@ -1395,12 +1406,13 @@ class SubgroupDelivery:
         tx = self._tx_streams
         if tx:
             used = _tx_used(self.session)
-            for sid, gid in list(tx.items()):
-                if gid < floor:
+            for sid, hdr in list(tx.items()):
+                if hdr.group_id < floor:
                     del tx[sid]
                     if used(sid):
                         self.session.stream_reset(
-                            sid, StreamResetCode.CANCELLED)
+                            sid, StreamResetCode.CANCELLED,
+                            reliable_size=_header_len(hdr))
 
 
 # send_nowait(): the item's stream end follows; hold the item for it.

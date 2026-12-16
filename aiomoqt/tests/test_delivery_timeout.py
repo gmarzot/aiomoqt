@@ -61,6 +61,7 @@ class _FakeSession:
 
     def __init__(self):
         self.resets, self.fins, self.writes, self.dgrams = [], [], [], []
+        self.kept = []
         self._next = 2
 
     async def open_uni_stream(self, initial=b"", priority=None,
@@ -82,8 +83,9 @@ class _FakeSession:
         if end_stream:
             self.fins.append(sid)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.resets.append((sid, code))
+        self.kept.append(reliable_size)
 
     async def dgram_write_drain(self, buf):
         self.dgrams.append(buf)
@@ -204,18 +206,19 @@ class _TimedSession(_FakeSession):
 async def test_the_sweep_resets_an_unreleased_stream():
     session = _TimedSession()
     timer = SubgroupTimer(session, 0.05)
-    timer.complete(5)
+    timer.complete(5, 4)
     await asyncio.sleep(0.02)
     assert session.resets == []
     await asyncio.sleep(0.06)
     assert session.resets == [(5, _DT)] and timer.expired == 1
+    assert session.kept == [4]
     assert timer._handle is None and not timer._due
 
 
 async def test_a_released_stream_is_not_reset():
     session = _TimedSession()
     timer = SubgroupTimer(session, 0.03)
-    timer.complete(5)
+    timer.complete(5, 4)
     session._quic.released.add(5)
     await asyncio.sleep(0.06)
     assert session._quic.asked == [5]
@@ -225,10 +228,10 @@ async def test_a_released_stream_is_not_reset():
 async def test_entries_come_due_in_order():
     session = _TimedSession()
     timer = SubgroupTimer(session, 0.06)
-    timer.complete(5)
+    timer.complete(5, 4)
     await asyncio.sleep(0.04)
-    timer.complete(9)
-    timer.complete(13)
+    timer.complete(9, 4)
+    timer.complete(13, 4)
     session._quic.released.add(9)
     await asyncio.sleep(0.04)
     # 5 is due; 9 and 13 are not, and are not asked about yet.
@@ -251,7 +254,7 @@ async def test_no_timeout_arms_nothing():
     await asyncio.sleep(0.02)
     assert session._quic.asked == [] and session.resets == []
     timer = SubgroupTimer(session, 0)
-    timer.complete(5)
+    timer.complete(5, 4)
     assert timer._handle is None and not timer._due
 
 
@@ -554,7 +557,7 @@ async def test_released_streams_are_not_reset(draft, use_quic):
                              for s in tracks[name]._subs]
                       for name in names}
             timed = timers["timed"][0]
-            queued = [sid for sid, _ in timed._due]
+            queued = [sid for sid, _, _ in timed._due]
             released = [timed._released(sid) for sid in queued]
             timed.cancel()
     finally:
