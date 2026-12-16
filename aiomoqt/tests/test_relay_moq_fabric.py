@@ -406,6 +406,89 @@ async def test_last_viewer_withdraws_at_pause_after_then_resumes(
             _no_dups(first.got["video"])
 
 
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_unwatched_fabric_catalogs_pause_with_the_catalog_probe_on(
+        use_quic, monkeypatch):
+    """Two catalogs the fabric feeds, one still watched, beside one a local
+    publisher feeds, which the probe keeps flowing."""
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", True)
+    case = 74 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    spaces = {"left": "fab/left", "watched": "fab/watched"}
+    keys = {n: (tuple(p.encode() for p in ns.split("/")), b"catalog")
+            for n, ns in spaces.items()}
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(ns, "catalog")
+                      for n, ns in spaces.items()}
+            await _until(lambda: all(fabric.covers(*k)
+                                     for k in keys.values()))
+            local = PublishedTrack(await connect(), namespace=NS,
+                                   trackname="catalog", object_size=50,
+                                   group_size=5, rate=200)
+            await local.publish(announce_namespace=False, publish_track=True)
+            await until_published(NS, ("catalog",))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect(), names=tuple(spaces))
+            subs = {}
+            for n, ns in spaces.items():
+                subs[n] = SubscribedTrack(viewer.session, ns, "catalog",
+                                          on_object=viewer._on_object)
+                subs[n]._quiet = True
+                await subs[n].subscribe(timeout=5.0)
+            await _until(lambda: all(len(v) > 10
+                                     for v in viewer.got.values()))
+            subs["left"].unsubscribe()
+            left = relay._tracks[keys["left"]]
+            await _until(lambda: left.paused)
+            await _until(lambda: not tracks["left"].subscribed)
+            kept = relay._tracks[(NS_T, b"catalog")]
+            before, seen = kept._objects_in, len(viewer.got["watched"])
+            await asyncio.sleep(0.9)
+            assert kept._objects_in > before and not kept.paused
+            assert tracks["watched"].subscribed
+            assert len(viewer.got["watched"]) > seen
+            got = len(viewer.got["left"])
+            await subs["left"].subscribe(timeout=5.0)
+            await _until(lambda: len(viewer.got["left"]) > got + 10)
+            assert tracks["left"].subscribed
+            await feeder.stop()
+
+
+async def _no_withdraw():
+    """A node's stop() then closes as a crash would."""
+
+
+@pytest.mark.asyncio
+async def test_a_vanished_publishers_catalog_is_not_kept_for_the_probe(
+        monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", True)
+    port, fport = _PORT + 76, _FABRIC_PORT + 76
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {"catalog": pub.publish(NS, "catalog")}
+            await _until(lambda: fabric.covers(NS_T, b"catalog"))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect(), names=("catalog",))
+            await viewer.subscribe("catalog")
+            await _until(lambda: len(viewer.got["catalog"]) > 10)
+            await feeder.stop()
+            monkeypatch.setattr(pub, "withdraw_originated", _no_withdraw)
+        await _until(lambda: fabric.unreachable)
+        assert fabric.node.subscribed(NS, "catalog")
+        viewer.subs["catalog"].unsubscribe()
+        await _until(lambda: not fabric.node.subscribed(NS, "catalog"),
+                     timeout=3.0)
+
+
 # -- fabric withdraw -> PUBLISH_DONE ------------------------------------
 
 @pytest.mark.asyncio
