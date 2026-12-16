@@ -62,6 +62,7 @@ class _Quic:
         self.data = {}
         self.fins = set()
         self.resets = {}
+        self.stops = []
         self.datagrams = []
         self.drained = []
         self.refuse = 0
@@ -105,6 +106,9 @@ class _Quic:
 
     def reset_stream(self, sid, code):
         self.resets[sid] = code
+
+    def stop_stream(self, sid, code):
+        self.stops.append(sid)
 
     def max_datagram_payload(self):
         return self.max_dgram
@@ -154,6 +158,8 @@ class _Wire:
         s.encoding_of = node.inner_encoding
         s.on_object = node._on_object
         s.on_stream_end = node._on_stream_end
+        if node.transit is None:
+            s.on_channel = node._refuse_channel
         self.proto.session = s
         node.sessions[sid] = s
         node._protocols[sid] = self.proto

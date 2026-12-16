@@ -4,7 +4,7 @@ Bytes and stream events go in; parsed state, SessionEvents and control
 bytes to send (take_output) come out. The session records what it learns
 through this peer and forwards none of it: the node is a leaf.
 
-The negotiated ALPN picks the wire: moq-fabric-01 carries scope IDs; the
+The negotiated ALPN picks the wire: moq-fabric-01 and -02 carry scope IDs; the
 unscoped moq-fabric carries scope 0 only, and nothing of another scope is
 sent on it.
 """
@@ -23,7 +23,8 @@ from aiomoqt.moq_fabric.wire import (ALPN, DEFAULT_ENCODING, AnnounceInfo,
                                      ControlReader, DataHeader, Message,
                                      MsgType, NodeInfo, NodeSet,
                                      SubscribeInfo, WireError, encode_message,
-                                     is_scoped, parse_data_header)
+                                     has_channels, is_channel, is_scoped,
+                                     parse_data_header)
 from aiomoqt.utils.logger import TRACE, get_category_logger
 
 log = get_category_logger("moq_fabric")
@@ -117,6 +118,7 @@ class PeerSession:
         # The negotiated ALPN; moq-fabric (unscoped) carries scope 0 only.
         self.alpn = alpn or ALPN
         self.scoped = is_scoped(self.alpn)
+        self.channels = has_channels(self.alpn)
         self.dialer = dialer
         self.id = session_id
         self.peer = peer
@@ -135,6 +137,10 @@ class PeerSession:
         self.on_object: Optional[Callable[[Inbound, Any], None]] = None
         self.on_stream_end: Optional[
             Callable[["PeerSession", TrackKey, int, str], None]] = None
+        # Takes the id of each node channel stream the peer opens, where
+        # the node does not forward.
+        self.on_channel: Optional[
+            Callable[["PeerSession", int], None]] = None
         self._last_sns_id = 0
         self.start_mono_ns, self.start_unix_ns = start or clock()
         self.state = "quic-up"
@@ -400,7 +406,13 @@ class PeerSession:
             st.buf += data
             inner = b""
             try:
-                parsed = parse_data_header(st.buf, scoped=self.scoped)
+                if self.channels and is_channel(st.buf):
+                    st.bad, st.buf = True, bytearray()
+                    if self.on_channel is not None and not fin:
+                        self.on_channel(self, stream_id)
+                    parsed = None
+                else:
+                    parsed = parse_data_header(st.buf, scoped=self.scoped)
             except WireError as e:
                 st.bad, st.buf = True, bytearray()
                 self.bad_data += 1

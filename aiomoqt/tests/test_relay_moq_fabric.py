@@ -597,7 +597,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["listen"] == f"127.0.0.1:{fport}"
             (row,) = rep["peers"]
             assert row["origin"] == "dialed"
-            assert row["alpn"] == "moq-fabric-01"
+            assert row["alpn"] == "moq-fabric-02"
             assert row["status"] == "connected" and row["identified"]
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(

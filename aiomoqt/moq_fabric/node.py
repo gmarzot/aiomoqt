@@ -14,7 +14,7 @@ a sink and subscribes; receive() pulls into an RxTrack that measures them.
 on_announce, on_subscribe and on_sns report learned state as it changes.
 
 A track is (scope ID, fullname hash); the methods taking a track name
-take scope_id, 0 by default. Sessions offer moq-fabric-01 and the
+take scope_id, 0 by default. Sessions offer moq-fabric-02, -01 and the
 unscoped moq-fabric; one on moq-fabric carries scope 0 only.
 """
 import asyncio
@@ -38,7 +38,7 @@ from aiopquic.asyncio import serve as quic_serve
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import (ConnectionTerminated, DatagramFrameReceived,
                                   HandshakeCompleted, StreamDataReceived,
-                                  StreamReset)
+                                  StopSendingReceived, StreamReset)
 
 from aiomoqt.messages import ObjectStatus
 from aiomoqt.moq_fabric.hashing import (fresh_node_id, libstdcxx_hash,
@@ -262,6 +262,8 @@ class _PeerProtocol(QuicConnectionProtocol):
             self.node._on_datagram(self, event)
         elif isinstance(event, StreamReset):
             self.node._on_stream_reset(self, event)
+        elif isinstance(event, StopSendingReceived):
+            self.node._on_stop_sending(self, event)
         elif isinstance(event, ConnectionTerminated):
             self.node._on_terminated(self, event)
             self.terminated.set()
@@ -723,7 +725,7 @@ class FabricTrack:
 
 
 def _scoped(proto: "_PeerProtocol") -> bool:
-    """The connection speaks moq-fabric-01."""
+    """The connection carries scope IDs."""
     return proto.session is None or proto.session.scoped
 
 
@@ -1040,6 +1042,8 @@ class FabricNode:
         session.encoding_of = self.inner_encoding
         session.on_object = self._on_object
         session.on_stream_end = self._on_stream_end
+        if self.transit is None:
+            session.on_channel = self._refuse_channel
         proto.session = session
         if not proto.dialer:
             addr = proto._quic.peer_address()
@@ -1079,6 +1083,27 @@ class FabricNode:
                 self.transit.stream_reset(proto.session, event.stream_id,
                                           event.error_code)
             proto.session.stream_reset(event.stream_id)
+
+    def _on_stop_sending(self, proto: _PeerProtocol,
+                         event: StopSendingReceived) -> None:
+        if proto.session is not None and self.transit is not None:
+            self.transit.stream_stopped(proto.session, event.stream_id)
+
+    def _refuse_channel(self, session: PeerSession, stream_id: int) -> None:
+        """This node serves no channels: the sender is told to stop."""
+        log.debug(f"fabric: {session.tag} node channel {stream_id} refused")
+        self.stop_stream(session.id, stream_id)
+
+    def stop_stream(self, session_id: int, stream_id: int) -> None:
+        """Ask a peer to stop a stream it sends."""
+        proto = self._protocols.get(session_id)
+        if proto is None or proto.terminated.is_set():
+            return
+        try:
+            proto._quic.stop_stream(stream_id, 0)
+        except (AssertionError, AttributeError, BufferError,
+                ConnectionError) as e:
+            log.debug(f"fabric: stream {stream_id} stop: {e!r}")
 
     def _on_datagram(self, proto: _PeerProtocol,
                      event: DatagramFrameReceived) -> None:

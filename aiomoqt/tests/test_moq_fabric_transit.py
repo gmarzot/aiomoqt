@@ -555,7 +555,7 @@ async def test_line_carries_objects_in_the_announced_encoding(encoding,
                      and len(sink.objects) == 21)
         assert b.inner_encoding(track.fullname_hash) == encoding
         (pb,) = b._protocols.values()
-        assert pb.session.alpn == "moq-fabric-01"
+        assert pb.session.alpn == "moq-fabric-02"
         assert {bytes(v)[27] for v in pb.rx.values()} == {stype}
         assert not any(s.bad_data for s in b.sessions.values())
     assert not sink.dups
