@@ -724,6 +724,11 @@ class FabricTrack:
             self._end_streams(session_id, sns_id)
 
 
+def _is_direct(session: PeerSession, node_id: int) -> bool:
+    """The session's peer is the node itself."""
+    return session.remote is not None and session.remote.node_id == node_id
+
+
 def _scoped(proto: "_PeerProtocol") -> bool:
     """The connection carries scope IDs."""
     return proto.session is None or proto.session.scoped
@@ -1157,6 +1162,7 @@ class FabricNode:
         if ev.kind in ("announce", "announce_withdrawn"):
             self._learned_announce(ev.body)
         elif ev.kind in ("subscribe", "subscribe_withdrawn"):
+            self._drop_withdrawn(session, ev)
             self._learned_subscribe(ev.body)
         if ev.kind in ("subscribe", "subscribe_withdrawn"):
             track = self._origins.get(ev.body.track)
@@ -1212,6 +1218,24 @@ class FabricNode:
             del self._remote_subscribes[key]
             if self.on_subscribe is not None:
                 self.on_subscribe(known, False)
+
+    def _drop_withdrawn(self, session: PeerSession, ev: SessionEvent) -> None:
+        """Drop the copies of a subscribe its subscriber has withdrawn: a
+        peer that had the withdraw from us sends none back. The withdraw
+        is at the next seq; one at the copy's own seq is from a peer that
+        lost the subscriber, and ends that peer's copy only."""
+        sub = ev.body
+        if ev.kind == "subscribe":
+            if self.transit is not None and self.transit.withdrew(sub) \
+                    and not _is_direct(session, sub.source):
+                del session.subscribes[sub.key]
+            return
+        for s in self.sessions.values():
+            rec = s.subscribes.get(sub.key)
+            if (rec is not None and rec.body.epoch == sub.epoch
+                    and seq_newer(sub.seq, rec.body.seq)
+                    and not _is_direct(s, sub.source)):
+                del s.subscribes[sub.key]
 
     def _sync(self, session: PeerSession) -> None:
         """A new session gets our own announces and subscribes only."""
