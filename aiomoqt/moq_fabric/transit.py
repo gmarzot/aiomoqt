@@ -432,13 +432,23 @@ class Transit:
                              sub: SubscribeInfo) -> None:
         key = sub.key
         held = self.subscribes.get(key)
-        if held is None or held.epoch != sub.epoch or not (
-                sub.seq == held.seq or seq_newer(sub.seq, held.seq)):
+        if held is None or held.epoch != sub.epoch or \
+                not seq_newer(sub.seq, held.seq):
             return
         del self.subscribes[key]
         discard = self._sub_marks.get(key, [None] * 4)[3]
         self._sub_marks[key] = [sub.epoch, sub.seq, True, discard]
         self._flood(session, MsgType.SUBSCRIBE_INFO_WD, sub)
+
+    def withdrew(self, sub: SubscribeInfo) -> bool:
+        """The subscriber has withdrawn `sub`, or a later one."""
+        mark = self._sub_marks.get(sub.key)
+        if mark is None:
+            return False
+        epoch, seq, withdrawn, discard = mark
+        return (withdrawn and epoch == sub.epoch
+                and not seq_newer(sub.seq, seq)
+                and (discard is None or time.monotonic() < discard))
 
     # -- subscribe node sets ---------------------------------------------
 
