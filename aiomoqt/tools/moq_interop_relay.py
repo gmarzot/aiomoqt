@@ -649,6 +649,8 @@ def _fetch_sources(ns: tuple, track_name) -> list:
 CACHE_BUDGET_BYTES = 256 * 1024 * 1024
 # Per-track cache bound: an eighth of the budget.
 CACHE_BYTES = CACHE_BUDGET_BYTES // 8
+# Objects a track's cache drops at most in one go, about 0.1 ms.
+CACHE_DROP_OBJECTS = 100
 # Seconds of each track's newest objects the budget takes last.
 CACHE_FLOOR_S = 10.0
 # Groups below where upstream delivery began that a join backfills.
@@ -1675,17 +1677,17 @@ class _CacheBudget:
 
 _budget = _CacheBudget()
 
-# Blocks of dropped caches, newest last, freed a slice per loop pass:
-# freeing a whole track's cache at once pauses the loop for its size.
+# Blocks of dropped caches and queues, newest last, freed a slice per loop
+# pass: freeing a whole track's cache at once pauses the loop for its size.
 _unfreed: deque = deque()
 RELEASE_SLICE_S = 0.002
 _releasing = None
 
 
 def _free_later(blocks) -> None:
-    """Free a dropped cache's blocks (detach()) a slice per loop pass,
-    newest first; at once without a running loop. Takes them as they
-    are: the caller pays nothing per block."""
+    """Free a dropped cache's blocks (detach()), or lists of one queue, a
+    slice per loop pass, newest first; at once without a running loop.
+    Takes them as they are: the caller pays nothing per block."""
     global _releasing
     try:
         loop = asyncio.get_running_loop()
@@ -1994,6 +1996,45 @@ class _RelayLane(SendLane):
             self._shed((gid,))
         else:
             self._too_far_behind(self._shed_reason())
+
+    def _drop_below(self, floor, count: bool = True) -> None:
+        """What is kept of live objects in arrival order is at the end:
+        only the newest group's arrivals are looked at, and the rest is
+        freed later."""
+        gid, born = self.track._newest
+        items = self.items
+        last = items[-1][0] if items else None
+        if (floor < gid or last.__class__ is not int or last > gid
+                or self.replay_bytes or self._closing):
+            super()._drop_below(floor, count)
+            return
+        cut = items[0] if self._cut else None
+        kept = deque()
+        objects = size = 0
+        while floor == gid and items:
+            item = items[-1]
+            if item[0].__class__ is str or (
+                    item[3] is not None and item[3] < born):
+                break
+            items.pop()
+            if item[0] >= floor:
+                kept.appendleft(item)
+                if item[1]:
+                    objects += 1
+                    size += item[1]
+        if cut is not None:
+            kept.appendleft(cut)
+        if count:
+            self.shed += self.objects - objects
+            self.shed_bytes += self.bytes - size
+        self.objects, self.bytes, self.items = objects, size, kept
+        _free_later(([items],))
+
+    def stop(self) -> bool:
+        items, self.items = self.items, deque()
+        if items:
+            _free_later(([items],))
+        return super().stop()
 
     def _late(self, item) -> bool:
         """The oldest live object held is past the deadline at `item`'s
@@ -2380,6 +2421,8 @@ class _RelayedTrack(FanoutTrack):
         # consult, and the floor of the last sweep.
         self._state_to = 0
         self._state_floor = 0
+        # The newest group, and when its first object arrived.
+        self._newest = (-1, 0.0)
         # (group, arrival): no lane has an older live object queued.
         self._waits = (-1, 0.0)
         # Bytes past CACHE_BYTES the cache may hold before the lanes are
@@ -3026,7 +3069,7 @@ class _RelayedTrack(FanoutTrack):
         _free_later(self._cache.detach())
         self._cache_bytes = self._slack = 0
         self._born_floor = float("inf")
-        self._waits = (-1, 0.0)
+        self._newest = self._waits = (-1, 0.0)
 
     def _release_publish(self) -> None:
         """Drop the PUBLISH's handlers on the publisher's session, unless a
@@ -3598,6 +3641,8 @@ class _RelayedTrack(FanoutTrack):
                     continue
                 cost = retained_object_bytes(payload, exts)
                 born = time.monotonic()
+                if gid > self._newest[0]:
+                    self._newest = (gid, born)
                 if fetched is None:
                     self._remember(gid, sgid, oid, payload, exts, prio,
                                    status, shape, cost, born)
@@ -3721,8 +3766,7 @@ class _RelayedTrack(FanoutTrack):
         if cache.bytes > CACHE_BYTES + self._slack:
             self._slack = 0
             asked = False
-            # About 1 ms at most; the next arrival goes on.
-            for _ in range(1000):
+            for _ in range(CACHE_DROP_OBJECTS):
                 if cache.bytes <= CACHE_BYTES:
                     break
                 gone = cache.popleft(self._waits)
@@ -3746,20 +3790,29 @@ class _RelayedTrack(FanoutTrack):
         return min([self._cache.edge(-1), *filter(None, (
             lane.oldest_queued() for lane in self._lanes))])
 
-    def _cut_lanes(self, gone) -> None:
+    def _cut_lanes(self, gone, lanes=None) -> None:
         """The cache dropped its objects up to `gone`, (group, arrival),
         for the relay's budget: a lane with one of them still queued is too
-        far behind."""
-        if gone < self._waits:
-            return
-        self._slack = 0
+        far behind. Past RELEASE_SLICE_S the rest of `lanes` follow on the
+        next loop pass."""
+        if lanes is None:
+            if gone < self._waits:
+                return
+            self._slack = 0
+            lanes = list(self._lanes)
         cache = self._cache
         newest = cache.edge(-1)[0] if cache else gone[0]
-        for lane in list(self._lanes):
+        end = time.perf_counter() + RELEASE_SLICE_S
+        while lanes:
+            lane = lanes.pop()
             first = lane.oldest_queued()
             if (first is not None and first <= gone
                     and _session_live(lane.d.session)):
                 lane.cut(gone, newest)
+                if lanes and time.perf_counter() > end:
+                    asyncio.get_running_loop().call_soon(
+                        self._cut_lanes, gone, lanes)
+                    return
         self._waits = self._oldest_waited()
 
     def _sync_cache(self) -> None:
@@ -3804,10 +3857,10 @@ class _RelayedTrack(FanoutTrack):
 
     def _give_back(self) -> None:
         """For the relay's budget, drop the oldest objects, 1/16 of
-        CACHE_BYTES of them, of a live group too."""
+        CACHE_BYTES at most, of a live group too."""
         cache = self._cache
         keep = cache.bytes - CACHE_BYTES // 16
-        while True:
+        for _ in range(CACHE_DROP_OBJECTS):
             gone = cache.edge(0)
             gid, oid, _ = cache.popleft()
             self._note_lost(gid, oid)

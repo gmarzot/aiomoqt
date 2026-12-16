@@ -6,9 +6,12 @@ A track's cache grows past CACHE_BYTES for such a lane while the relay is
 within its budget."""
 import asyncio
 import logging
+import random
+import time
 
 import pytest
 
+from aiomoqt.delivery import _CUT, SendLane
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import ParamType, StreamResetCode, SubscribeDoneCode
@@ -262,6 +265,93 @@ async def test_a_stalled_lane_costs_one_scan_per_sixteenth(
         await _feed(track, gid)
     # 136 objects past the share, a sixteenth of it is 4.
     assert len(scans) <= 136 / 4 + 2, len(scans)
+
+
+# -- cutting many lanes with long queues ------------------------------------
+
+async def test_a_mass_cut_is_spread_over_loop_passes(tracks, monkeypatch):
+    track = tracks()
+    peers = [_Fake(blocked=True) for _ in range(20)]
+    lanes = [track._lane(_join(track, p, n, 60_000 if n % 2 else None))
+             for n, p in enumerate(peers, 1)]
+    for gid in range(16):
+        await _feed(track, gid)
+    # Each slice of the cut takes one lane.
+    monkeypatch.setattr(relay, "RELEASE_SLICE_S", -1.0)
+    passes = 0
+    for oid in range(2):
+        track.on_object(_obj(16, oid), 0, 0, 16, 0)
+    while _not_cached(track) or not passes:
+        await asyncio.sleep(0)
+        passes += 1
+        assert passes < 100
+    assert passes >= 10, passes
+    await _settle(5)
+    for n, (lane, peer) in enumerate(zip(lanes, peers), 1):
+        if n % 2:
+            assert lane.sheds == 1 and lane.floor == 16 and lane.objects <= 2
+        else:
+            assert lane.stopped and peer.kinds("done") == [("done", _BEHIND)]
+    monkeypatch.setattr(relay, "RELEASE_SLICE_S", 0.002)
+    await _settle()
+    assert not relay._unfreed
+
+
+def _copy(lane):
+    return (list(lane.items), lane.objects, lane.bytes, lane.replay_bytes,
+            lane.shed, lane.shed_bytes)
+
+
+def _restore(lane, state):
+    (items, lane.objects, lane.bytes, lane.replay_bytes, lane.shed,
+     lane.shed_bytes) = state
+    lane.items = relay.deque(items)
+
+
+@pytest.mark.parametrize("seed", range(30))
+async def test_dropping_old_groups_at_once_keeps_what_one_by_one_does(
+        tracks, seed):
+    """Stream ends and late objects of older groups arrive among newer
+    ones; a replay may lead, a CUT or a stream's close too."""
+    rnd = random.Random(seed)
+    track = tracks()
+    lane = track._lane(_join(track, _Fake(blocked=True), 1, 60_000))
+    lane.busy = True
+    items, gid, born = [], 0, time.monotonic()
+    if seed % 5 == 1:
+        items += [relay._item(0, False, 0, o, b"r", None, 128, None, None)
+                  for o in range(3)]
+    for n in range(rnd.randrange(60)):
+        born += 1e-3
+        if rnd.random() < 0.15:
+            gid += rnd.randrange(1, 3)
+        g = max(gid - (rnd.random() < 0.2), 0)
+        if g <= track._newest[0] and rnd.random() < 0.15:
+            items.append(relay._item(g, True, 0, None, None, None, None,
+                                     "END", None))
+            continue
+        items.append(relay._item(g, True, 0, n, b"x" * rnd.randrange(50),
+                                 None, 128, None, None, born=born))
+        if g > track._newest[0]:
+            track._newest = (g, born)
+    if seed % 4 == 1:
+        lane._cut = True
+        items.insert(0, _CUT)
+    if seed % 7 == 3:
+        lane._closing = True
+        items.insert(rnd.randrange(len(items) + 1), ("CLOSE",))
+    live = [it for it in items if it[0].__class__ is not str and it[1]]
+    state = (items, len(live), sum(it[1] for it in live if it[2]),
+             sum(it[1] for it in live if not it[2]), 5, 700)
+    newest = track._newest[0]
+    for floor in (newest - 1, newest, newest + 1):
+        for count in (True, False):
+            _restore(lane, state)
+            SendLane._drop_below(lane, floor, count)
+            want = _copy(lane)
+            _restore(lane, state)
+            lane._drop_below(floor, count)
+            assert _copy(lane) == want, (floor, count)
 
 
 # -- through the relay, two tracks on one session ---------------------------
