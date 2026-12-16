@@ -12,6 +12,12 @@ session speaks the other wire version, and data of a scope the egress
 session cannot carry is dropped. Data that arrives before its SNS waits in
 a bounded stash.
 
+A node channel (moq-fabric-02) is a stream from one node to the one node
+in its SNS. It is forwarded like a track's stream, and a stop from the next
+hop is passed back to the sender. One that cannot go on is stopped: it is
+for this node, which serves none, or its target has no route or is behind
+a peer without channels.
+
 When a route moves, new streams take the new next hop and streams in
 flight finish on the old one, whose set is withdrawn SNS_HOLD_S later.
 Tracks this node receives are decoded by the session as on a leaf.
@@ -20,15 +26,17 @@ import asyncio
 import dataclasses
 import time
 from collections import defaultdict, deque
-from typing import TYPE_CHECKING, Deque, Dict, List, Optional, Set, Tuple
+from typing import (TYPE_CHECKING, Deque, Dict, List, Optional, Set, Tuple,
+                    Union)
 
 from aiomoqt.moq_fabric.hashing import node_id_format
 from aiomoqt.moq_fabric.ib import announce_order, best_route, seq_newer
 from aiomoqt.moq_fabric.session import PeerSession, SessionEvent, log
-from aiomoqt.moq_fabric.wire import (AnnounceInfo, DataHeader, MsgType,
-                                     NodeInfo, NodeSet, PathItem,
-                                     SubscribeInfo, WireError,
-                                     parse_data_header, reframe, rewrite_sns)
+from aiomoqt.moq_fabric.wire import (AnnounceInfo, ChannelHeader, DataHeader,
+                                     MsgType, NodeInfo, NodeSet, PathItem,
+                                     SubscribeInfo, WireError, is_channel,
+                                     parse_channel_header, parse_data_header,
+                                     reframe, rewrite_sns)
 
 if TYPE_CHECKING:
     from aiomoqt.moq_fabric.node import FabricNode, _PeerProtocol
@@ -144,7 +152,7 @@ class Ingress:
     def __init__(self, session_id: int, sns: NodeSet, scoped: bool = True):
         self.session_id = session_id
         self.sns = sns
-        # The ingress session speaks moq-fabric-01.
+        # The ingress session carries scope IDs.
         self.scoped = scoped
         self.egress: Dict[int, Egress] = {}
         self.withdrawn = False
@@ -158,12 +166,13 @@ class Ingress:
 
 class _In:
     """One ingress data stream."""
-    __slots__ = ("buf", "header", "offset", "ingress", "outs", "stash",
-                 "fin", "dropped", "flow")
+    __slots__ = ("stream_id", "buf", "header", "offset", "ingress", "outs",
+                 "stash", "fin", "dropped", "flow")
 
-    def __init__(self):
+    def __init__(self, stream_id: int):
+        self.stream_id = stream_id
         self.buf = bytearray()
-        self.header: Optional[DataHeader] = None
+        self.header: Union[DataHeader, ChannelHeader, None] = None
         # Where the inner bytes start, after the header.
         self.offset = 0
         self.ingress: Optional[Ingress] = None
@@ -205,6 +214,11 @@ class Transit:
         self.datagrams_dropped = 0
         # Data not forwarded to a session that cannot carry its scope.
         self.scope_dropped = 0
+        # Egress (session id, stream id) of each open node channel -> its
+        # ingress.
+        self._hops: Dict[Key, Key] = {}
+        self.channels = 0
+        self.channels_refused = 0
 
     @property
     def node_id(self) -> int:
@@ -418,13 +432,23 @@ class Transit:
                              sub: SubscribeInfo) -> None:
         key = sub.key
         held = self.subscribes.get(key)
-        if held is None or held.epoch != sub.epoch or not (
-                sub.seq == held.seq or seq_newer(sub.seq, held.seq)):
+        if held is None or held.epoch != sub.epoch or \
+                not seq_newer(sub.seq, held.seq):
             return
         del self.subscribes[key]
         discard = self._sub_marks.get(key, [None] * 4)[3]
         self._sub_marks[key] = [sub.epoch, sub.seq, True, discard]
         self._flood(session, MsgType.SUBSCRIBE_INFO_WD, sub)
+
+    def withdrew(self, sub: SubscribeInfo) -> bool:
+        """The subscriber has withdrawn `sub`, or a later one."""
+        mark = self._sub_marks.get(sub.key)
+        if mark is None:
+            return False
+        epoch, seq, withdrawn, discard = mark
+        return (withdrawn and epoch == sub.epoch
+                and not seq_newer(sub.seq, seq)
+                and (discard is None or time.monotonic() < discard))
 
     # -- subscribe node sets ---------------------------------------------
 
@@ -539,15 +563,20 @@ class Transit:
         key = (session.id, stream_id)
         st = self._in.get(key)
         if st is None:
-            st = self._in[key] = _In()
+            st = self._in[key] = _In(stream_id)
         if st.dropped:
             if fin:
                 self._in.pop(key, None)
             return
         if st.header is None:
             st.buf += data
+            parsed: Optional[
+                Tuple[Union[DataHeader, ChannelHeader], int]]
             try:
-                parsed = parse_data_header(st.buf, scoped=session.scoped)
+                if session.channels and is_channel(st.buf):
+                    parsed = parse_channel_header(st.buf)
+                else:
+                    parsed = parse_data_header(st.buf, scoped=session.scoped)
             except WireError:
                 # The session logs the malformed stream.
                 st.dropped = True
@@ -584,8 +613,10 @@ class Transit:
               fin: bool) -> None:
         hdr = st.header
         assert hdr is not None
+        channel = isinstance(hdr, ChannelHeader)
         st.ingress = ing
-        flow = st.flow = ing.hashes.setdefault(hdr.track, [0, 0])
+        flow = st.flow = ([0, 0] if isinstance(hdr, ChannelHeader)
+                          else ing.hashes.setdefault(hdr.track, [0, 0]))
         flow[0] += 1
         flow[1] += len(head)
         ing.streams += 1
@@ -603,21 +634,63 @@ class Transit:
                     continue
                 out = _Out(proto,
                            proto._quic.get_next_available_stream_id(True))
+                if channel:
+                    self._hops[(eg.session_id, out.stream_id)] = (
+                        ing.session_id, stream_id)
                 eg.streams[stream_id] = out
                 eg.stream_count += 1
                 proto.tx_streams += 1
                 eg.bytes += len(head)
                 st.outs.append((eg, out))
                 out.write(wire, fin, priority=hdr.priority)
+        if channel:
+            if st.outs:
+                self.channels += 1
+            else:
+                st.fin = fin
+                self._refuse(ing.session_id, st)
         if fin:
             self._end(st, stream_id, (ing.session_id, stream_id))
 
+    def stream_stopped(self, session: PeerSession, stream_id: int) -> None:
+        """A peer stopped a stream we send it. A node channel ends there,
+        and its sender is stopped."""
+        key = self._hops.get((session.id, stream_id))
+        if key is not None:
+            self._cut(key)
+
+    def _cut(self, key: Key) -> None:
+        """End the node channel from ingress `key` on every next hop and
+        stop its sender."""
+        st = self._in.get(key)
+        if st is None:
+            return
+        self._end(st, key[1], key, reset=0)
+        st.dropped = True
+        self._in[key] = st
+        self.node.stop_stream(*key)
+
+    def _refuse(self, sid: int, st: _In) -> None:
+        """Stop a node channel that goes no further; its later bytes are
+        ignored."""
+        if not isinstance(st.header, ChannelHeader):
+            return
+        self.channels_refused += 1
+        st.dropped = True
+        if not st.fin:
+            self._in[(sid, st.stream_id)] = st
+            self.node.stop_stream(sid, st.stream_id)
+
     def _egress_head(self, ing: Ingress, proto: "_PeerProtocol", data: bytes,
-                     hdr: DataHeader, offset: int, sns_id: int
-                     ) -> Optional[bytes]:
+                     hdr: Union[DataHeader, ChannelHeader], offset: int,
+                     sns_id: int) -> Optional[bytes]:
         """`data` (header first) as sent on `proto` under `sns_id`; None
-        when its session cannot carry the scope."""
+        when its session cannot carry the scope or the channel."""
         out = proto.session
+        if isinstance(hdr, ChannelHeader):
+            if out is None or not out.channels:
+                return None
+            return rewrite_sns(data, sns_id)
         scoped = ing.scoped if out is None else out.scoped
         if not scoped and hdr.scope_id:
             self.scope_dropped += 1
@@ -635,6 +708,7 @@ class Transit:
                 out.reset(reset)
             if eg.streams.get(stream_id) is out:
                 del eg.streams[stream_id]
+            self._hops.pop((eg.session_id, out.stream_id), None)
             eg.used = time.monotonic()
             if out.queue:
                 eg.ending = [o for o in eg.ending if o.queue] + [out]
@@ -710,6 +784,7 @@ class Transit:
                 if st.stash:
                     self._stash_bytes[sid] -= sum(len(c) for c in st.stash)
                 st.stash = None
+                self._refuse(sid, st)
             return
         self._stash_bytes[sid] += len(data)
         if st is not None:
@@ -731,6 +806,7 @@ class Transit:
             st = self._in.pop((sid, value), None)
             if st is not None and st.stash:
                 self._stash_bytes[sid] -= sum(len(c) for c in st.stash)
+                self._refuse(sid, st)
 
     def _replay(self, session: PeerSession, ing: Ingress) -> None:
         sid = session.id
@@ -757,6 +833,11 @@ class Transit:
         """Forget a closed session's sets and streams, then re-route the
         nodes it reached."""
         sid = session.id
+        for hop, key in list(self._hops.items()):
+            if key[0] == sid:
+                del self._hops[hop]
+            elif hop[0] == sid:
+                self._cut(key)
         for sent in self._sent.values():
             sent.pop(sid, None)
         for key, ing in list(self.ingress.items()):

@@ -105,7 +105,7 @@ class _StubSession:
     async def stream_write_drain(self, sid, data, end_stream=False):
         pass
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         pass
 
 

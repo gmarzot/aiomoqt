@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+from aiomoqt import subgroup_fanout
 from aiomoqt.messages.data import SubgroupHeader
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
@@ -207,7 +208,7 @@ async def _compare(port, use_quic, viewers, monkeypatch):
     runs = {True: await _broadcast(port, use_quic, viewers)}
     with monkeypatch.context() as m:
         m.setattr(relay, "_fanout", False)
-        m.setattr(relay, "_DestSet", _NoDestSet)
+        m.setattr(subgroup_fanout, "DestSet", _NoDestSet)
         runs[False] = await _broadcast(port + 2, use_quic, viewers)
     res = {}
     for fanout, (times, joined, end, fanned) in runs.items():

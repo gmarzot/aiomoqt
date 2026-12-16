@@ -3379,6 +3379,9 @@ class _MOQTSessionMixin:
             return
 
         elif isinstance(event, DatagramFrameReceived) and self._wt_session_setup.done():
+            if self._close_err is not None or (
+                    hasattr(self, '_closed') and self._closed.is_set()):
+                return
             msg_buf = Buffer(data=event.data)
             if transport_log.isEnabledFor(TRACE):
                 transport_log.log(TRACE, f"MOQT event: DatagramFrameReceived: 0x{msg_buf.data_slice(0,min(msg_buf.capacity,16)).hex()}")

@@ -14,7 +14,7 @@ a sink and subscribes; receive() pulls into an RxTrack that measures them.
 on_announce, on_subscribe and on_sns report learned state as it changes.
 
 A track is (scope ID, fullname hash); the methods taking a track name
-take scope_id, 0 by default. Sessions offer moq-fabric-01 and the
+take scope_id, 0 by default. Sessions offer moq-fabric-02, -01 and the
 unscoped moq-fabric; one on moq-fabric carries scope 0 only.
 """
 import asyncio
@@ -38,7 +38,7 @@ from aiopquic.asyncio import serve as quic_serve
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import (ConnectionTerminated, DatagramFrameReceived,
                                   HandshakeCompleted, StreamDataReceived,
-                                  StreamReset)
+                                  StopSendingReceived, StreamReset)
 
 from aiomoqt.messages import ObjectStatus
 from aiomoqt.moq_fabric.hashing import (fresh_node_id, libstdcxx_hash,
@@ -262,6 +262,8 @@ class _PeerProtocol(QuicConnectionProtocol):
             self.node._on_datagram(self, event)
         elif isinstance(event, StreamReset):
             self.node._on_stream_reset(self, event)
+        elif isinstance(event, StopSendingReceived):
+            self.node._on_stop_sending(self, event)
         elif isinstance(event, ConnectionTerminated):
             self.node._on_terminated(self, event)
             self.terminated.set()
@@ -722,8 +724,13 @@ class FabricTrack:
             self._end_streams(session_id, sns_id)
 
 
+def _is_direct(session: PeerSession, node_id: int) -> bool:
+    """The session's peer is the node itself."""
+    return session.remote is not None and session.remote.node_id == node_id
+
+
 def _scoped(proto: "_PeerProtocol") -> bool:
-    """The connection speaks moq-fabric-01."""
+    """The connection carries scope IDs."""
     return proto.session is None or proto.session.scoped
 
 
@@ -1040,6 +1047,8 @@ class FabricNode:
         session.encoding_of = self.inner_encoding
         session.on_object = self._on_object
         session.on_stream_end = self._on_stream_end
+        if self.transit is None:
+            session.on_channel = self._refuse_channel
         proto.session = session
         if not proto.dialer:
             addr = proto._quic.peer_address()
@@ -1079,6 +1088,27 @@ class FabricNode:
                 self.transit.stream_reset(proto.session, event.stream_id,
                                           event.error_code)
             proto.session.stream_reset(event.stream_id)
+
+    def _on_stop_sending(self, proto: _PeerProtocol,
+                         event: StopSendingReceived) -> None:
+        if proto.session is not None and self.transit is not None:
+            self.transit.stream_stopped(proto.session, event.stream_id)
+
+    def _refuse_channel(self, session: PeerSession, stream_id: int) -> None:
+        """This node serves no channels: the sender is told to stop."""
+        log.debug(f"fabric: {session.tag} node channel {stream_id} refused")
+        self.stop_stream(session.id, stream_id)
+
+    def stop_stream(self, session_id: int, stream_id: int) -> None:
+        """Ask a peer to stop a stream it sends."""
+        proto = self._protocols.get(session_id)
+        if proto is None or proto.terminated.is_set():
+            return
+        try:
+            proto._quic.stop_stream(stream_id, 0)
+        except (AssertionError, AttributeError, BufferError,
+                ConnectionError) as e:
+            log.debug(f"fabric: stream {stream_id} stop: {e!r}")
 
     def _on_datagram(self, proto: _PeerProtocol,
                      event: DatagramFrameReceived) -> None:
@@ -1132,6 +1162,7 @@ class FabricNode:
         if ev.kind in ("announce", "announce_withdrawn"):
             self._learned_announce(ev.body)
         elif ev.kind in ("subscribe", "subscribe_withdrawn"):
+            self._drop_withdrawn(session, ev)
             self._learned_subscribe(ev.body)
         if ev.kind in ("subscribe", "subscribe_withdrawn"):
             track = self._origins.get(ev.body.track)
@@ -1187,6 +1218,24 @@ class FabricNode:
             del self._remote_subscribes[key]
             if self.on_subscribe is not None:
                 self.on_subscribe(known, False)
+
+    def _drop_withdrawn(self, session: PeerSession, ev: SessionEvent) -> None:
+        """Drop the copies of a subscribe its subscriber has withdrawn: a
+        peer that had the withdraw from us sends none back. The withdraw
+        is at the next seq; one at the copy's own seq is from a peer that
+        lost the subscriber, and ends that peer's copy only."""
+        sub = ev.body
+        if ev.kind == "subscribe":
+            if self.transit is not None and self.transit.withdrew(sub) \
+                    and not _is_direct(session, sub.source):
+                del session.subscribes[sub.key]
+            return
+        for s in self.sessions.values():
+            rec = s.subscribes.get(sub.key)
+            if (rec is not None and rec.body.epoch == sub.epoch
+                    and seq_newer(sub.seq, rec.body.seq)
+                    and not _is_direct(s, sub.source)):
+                del s.subscribes[sub.key]
 
     def _sync(self, session: PeerSession) -> None:
         """A new session gets our own announces and subscribes only."""

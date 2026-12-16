@@ -776,8 +776,9 @@ async def test_a_cancelled_fill_then_gives_way(monkeypatch, draft, use_quic):
 async def test_a_fill_whose_write_waits_behind_live_ends(monkeypatch, draft,
                                                          use_quic):
     """5% room on the link: once the fill gives way its writer waits for
-    room behind live for seconds. The lane check times the object it waits
-    to write, and ends the fill within its budget; live is not touched."""
+    room behind live for seconds. The fill ends within its budget all the
+    same, by the lane check or, if room came first, by its next object's
+    own check; live is not touched."""
     monkeypatch.setattr(relay, "_lag_limit", 1.6)
     places = _places(monkeypatch)
     async with _path(_port(28, draft, use_quic, "relay"), draft, use_quic,
@@ -786,12 +787,10 @@ async def test_a_fill_whose_write_waits_behind_live_ends(monkeypatch, draft,
         start = await _half_a_group(v)
         ok, rid = await v.join(back=2)
         await _gave_way(places)
-        gave = v.time()
         async with asyncio.timeout(1.6 + 1.0):
             while rid not in codes:
                 await asyncio.sleep(0.005)
         assert codes[rid] == StreamResetCode.CANCELLED
-        assert places[0].ended, v.time() - gave
         await asyncio.sleep(2)
         _fill_in_order(v, rid)
         v.check_live("a", ok)

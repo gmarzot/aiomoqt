@@ -22,7 +22,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import ObjectStatus
-from aiomoqt.moq_fabric import FabricNode
+from aiomoqt.moq_fabric import FabricHop, FabricNode
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -677,6 +677,73 @@ async def test_a_stuck_fabric_hop_does_not_stall_local_viewers():
         watch.cancel()
 
 
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_hop_ended_too_far_behind_goes_on_from_the_next_group(
+        use_quic, monkeypatch):
+    """A peer that sets no delivery timeout stalls for longer than
+    --lag-limit, several times over, with two tracks."""
+    monkeypatch.setattr(relay, "_lag_limit", 0.3)
+    go = asyncio.Event()
+    go.set()
+
+    def held(write):
+        async def wait(*a, **kw):
+            await go.wait()
+            return await write(*a, **kw)
+        return wait
+    nowait = FabricHop.stream_write_nowait
+    monkeypatch.setattr(FabricHop, "stream_write_nowait",
+                        lambda *a, **kw: go.is_set() and nowait(*a, **kw))
+    for name in ("stream_write_drain", "open_uni_stream"):
+        monkeypatch.setattr(FabricHop, name, held(getattr(FabricHop, name)))
+    watch = asyncio.ensure_future(relay._watch_lanes())
+    case = 90 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    try:
+        async with _relay(port, use_quic, fabric_port=fport) as (
+                fabric, connect):
+            pub = await connect()
+            for n in NAMES:
+                await PublishedTrack(
+                    pub, namespace=NS, trackname=n, object_size=300,
+                    group_size=5, rate=200).publish(
+                        announce_namespace=False, publish_track=True)
+            await until_published(NS, NAMES)
+            rx = _pub_node(fport)
+            async with rx:
+                sinks = {n: _Sink() for n in NAMES}
+                for n in NAMES:
+                    rx.pull(NS, n, sinks[n], delivery_timeout_ms=0)
+                await _until(lambda: all(len(s.got) > 10
+                                         for s in sinks.values()))
+                egress = [fabric.egress[(NS_T, n.encode())] for n in NAMES]
+                hops = [next(iter(e.hops.values())) for e in egress]
+                first = [e.track.find(h, None)
+                         for e, h in zip(egress, hops)]
+                go.clear()
+                await _until(lambda: all(
+                    e.track.find(h, None) is not d
+                    for e, h, d in zip(egress, hops, first)))
+                await asyncio.sleep(1.0)
+                held_at = {n: len(s.got) for n, s in sinks.items()}
+                go.set()
+                await _until(lambda: all(
+                    len(s.got) > held_at[n] + 50 for n, s in sinks.items()))
+                received = sum(len(s.got) for s in sinks.values())
+                assert fabric._peer_rows()[0]["tx_objects"] >= received
+                for n, e, h in zip(NAMES, egress, hops):
+                    assert list(e.hops.values()) == [h]
+                    _no_dups(sinks[n].got)
+                    after = sinks[n].got[held_at[n]:]
+                    g0 = max(g for g, _o in sinks[n].got[:held_at[n]])
+                    after = [loc for loc in after if loc[0] > g0]
+                    assert after[0][1] == 0
+                    _complete(after[:-5])
+    finally:
+        watch.cancel()
+
+
 # -- control socket -----------------------------------------------------
 
 async def _http(path, method, target):
@@ -732,7 +799,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["listen"] == f"127.0.0.1:{fport}"
             (row,) = rep["peers"]
             assert row["origin"] == "dialed"
-            assert row["alpn"] == "moq-fabric-01"
+            assert row["alpn"] == "moq-fabric-02"
             assert row["status"] == "connected" and row["identified"]
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(

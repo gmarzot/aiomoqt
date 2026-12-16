@@ -1,5 +1,6 @@
-"""moq-fabric wire codec: moq-fabric-01, which carries a scope ID, and the
-unscoped moq-fabric of releases through 0.1.3, chosen per session by ALPN.
+"""moq-fabric wire codec, chosen per session by ALPN: moq-fabric-02, which
+has node channels; moq-fabric-01, the same messages without them; and the
+unscoped moq-fabric of releases through 0.1.3.
 
 Sans-I/O. Fixed-width integers are big-endian, except NodeInfo path items:
 the library memcpy's those in host order, little-endian on every platform
@@ -13,11 +14,13 @@ from enum import IntEnum
 from typing import (List, Literal, NamedTuple, Optional, Sequence, Tuple,
                     Union, overload)
 
-ALPN = "moq-fabric-01"
+ALPN = "moq-fabric-02"
+# The messages of moq-fabric-02, no node channels.
+ALPN_01 = "moq-fabric-01"
 # Releases through 0.1.3: no scope ID on the wire, scope 0 only.
 ALPN_UNSCOPED = "moq-fabric"
 # Offered when dialing and listening, in preference order.
-ALPNS = (ALPN, ALPN_UNSCOPED)
+ALPNS = (ALPN, ALPN_01, ALPN_UNSCOPED)
 DEFAULT_PORT = 33434
 # The control header's version byte; the ALPN carries the protocol version.
 PROTOCOL_VERSION = 1
@@ -27,6 +30,7 @@ DATAGRAM_HEADER_LEN = 22
 NEW_STREAM_HEADER_LEN = 27
 UNSCOPED_DATAGRAM_HEADER_LEN = 14
 UNSCOPED_NEW_STREAM_HEADER_LEN = 19
+CHANNEL_HEADER_LEN = 19
 DEFAULT_NODE_METRIC = 100
 # Ours; the library has none. Longer messages are skipped (strict: rejected).
 MAX_MESSAGE_SIZE = 1 << 20
@@ -73,6 +77,17 @@ class DataType(IntEnum):
     DATAGRAM = 0
     EXISTING_STREAM = 1
     NEW_STREAM = 2
+    # Node channels.
+    CONTROL_SIGNALING = 3
+    FETCH_NEW_STREAM = 4
+    FETCH_EXISTING_STREAM = 5
+    APP_DATA = 6
+
+
+CHANNEL_TYPES = frozenset((DataType.CONTROL_SIGNALING,
+                           DataType.FETCH_NEW_STREAM,
+                           DataType.FETCH_EXISTING_STREAM,
+                           DataType.APP_DATA))
 
 
 class WireError(ValueError):
@@ -97,6 +112,7 @@ _DGRAM_HDR = struct.Struct(">BBIQQ")
 _STREAM_HDR = struct.Struct(">BBIQQBI")
 _DGRAM_HDR_UNSCOPED = struct.Struct(">BBIQ")
 _STREAM_HDR_UNSCOPED = struct.Struct(">BBIQBI")
+_CHANNEL_HDR = struct.Struct(">BBIQBI")
 
 Bytes = Union[bytes, bytearray, memoryview]
 
@@ -138,6 +154,11 @@ def decode_varint(buf: Bytes, offset: int = 0) -> Tuple[int, int]:
 def is_scoped(alpn: Optional[str]) -> bool:
     """A session on `alpn` carries the scope ID (anything but moq-fabric)."""
     return alpn != ALPN_UNSCOPED
+
+
+def has_channels(alpn: Optional[str]) -> bool:
+    """A session on `alpn` can carry node channels."""
+    return alpn == ALPN
 
 
 def _unscoped_check(scope_id: int, what: str) -> None:
@@ -462,7 +483,7 @@ class Message(NamedTuple):
 
 
 def encode_body(msg_type: MsgType, body: Body, scoped: bool = True) -> bytes:
-    """`scoped`: moq-fabric-01, else the unscoped moq-fabric."""
+    """`scoped`: moq-fabric-01 and later, else the unscoped moq-fabric."""
     if not isinstance(body, _BODY[msg_type]):
         raise WireError(f"{msg_type.name} takes {_BODY[msg_type].__name__}, "
                         f"not {type(body).__name__}")
@@ -500,7 +521,7 @@ class ControlReader:
     the bad message by its header length and counts it: malformed bodies,
     unknown types and oversize lengths (discarded as they arrive, never
     buffered). A version byte other than 1 is counted and still decoded,
-    as the library does. `scoped`: moq-fabric-01 bodies, else unscoped.
+    as the library does. `scoped`: bodies from moq-fabric-01 on.
     """
 
     def __init__(self, strict: bool = False,
@@ -668,6 +689,43 @@ def parse_data_header(buf: Bytes, datagram: bool = False,
         (_, _, sns_id, full_hash, priority, ttl), scope_id = fields, 0
     return DataHeader(dtype, sns_id, full_hash, priority, ttl,
                       scope_id), header_len
+
+
+@dataclass(frozen=True)
+class ChannelHeader:
+    """Node channel header: one stream from node `source` to the one node
+    in its SNS, of no scope or track."""
+    type: int
+    sns_id: int
+    source: int
+    priority: int = 1
+    ttl_ms: int = 0
+
+    def encode(self) -> bytes:
+        if self.type not in CHANNEL_TYPES:
+            raise WireError(f"channel data type {self.type}")
+        return _CHANNEL_HDR.pack(CHANNEL_HEADER_LEN, self.type, self.sns_id,
+                                 self.source, self.priority, self.ttl_ms)
+
+
+def is_channel(buf: Bytes) -> Optional[bool]:
+    """Whether a stream opens as a node channel; None until it tells."""
+    return None if len(buf) < 2 else buf[1] in CHANNEL_TYPES
+
+
+def parse_channel_header(buf: Bytes) -> Optional[Tuple[ChannelHeader, int]]:
+    """(header, offset of the channel's bytes), or None until enough bytes."""
+    if len(buf) < 2:
+        return None
+    header_len, dtype = buf[0], buf[1]
+    if dtype not in CHANNEL_TYPES:
+        raise WireError(f"data type {dtype}, expected a channel type")
+    if header_len < CHANNEL_HEADER_LEN:
+        raise WireError(f"header_len {header_len} below {CHANNEL_HEADER_LEN}")
+    if len(buf) < header_len:
+        return None
+    _, _, sns_id, source, priority, ttl = _CHANNEL_HDR.unpack_from(buf, 0)
+    return ChannelHeader(dtype, sns_id, source, priority, ttl), header_len
 
 
 def rewrite_sns(buf: Bytes, sns_id: int) -> bytes:
