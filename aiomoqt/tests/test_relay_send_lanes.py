@@ -939,7 +939,8 @@ async def test_a_stream_opened_from_offer_starts_its_subgroup_timer(
     class _Timer:
         session = sub
 
-        def complete(self, sid):
+        def complete(self, sid, header_len):
+            assert header_len > 0
             fins.append(sid)
     track._subgroup_timers[id(sub)] = _Timer()
     try:
