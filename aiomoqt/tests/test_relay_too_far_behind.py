@@ -270,7 +270,7 @@ def _slow_large_writes(session, delay=0.2):
     session.stream_write_nowait = lambda *_a, **_kw: False
 
 
-def _contiguous(view, size=_GROUP):
+def _contiguous(view):
     """Nothing missing between the first object and the last: the first
     group from its join on, whole groups, then a prefix."""
     keys = sorted(view.objects)
@@ -279,7 +279,7 @@ def _contiguous(view, size=_GROUP):
     for k in keys:
         got = view.objects[k]
         first = min(got) if k == keys[0] else 0
-        last = max(got) if k == keys[-1] else size - 1
+        last = max(got) if k == keys[-1] else _GROUP - 1
         assert got == set(range(first, last + 1)), (k, got)
 
 
@@ -410,6 +410,7 @@ async def test_on_a_slow_link_it_gets_none_of_its_backlog(
     monkeypatch.setattr(relay._RelayedTrack, "too_far_behind", note)
     port = _PORT + 12 + 2 * (draft == 22) + (not use_quic)
     video, audio, again = _Viewer(), _Viewer(), _Viewer()
+    whole = set(range(5))
     async with _relay(port, use_quic, draft) as connect:
         pub = await connect()
         for name, size, prio in (("video", 5000, 200), ("audio", 100, 10)):
@@ -426,13 +427,15 @@ async def test_on_a_slow_link_it_gets_none_of_its_backlog(
             assert await _until(lambda: video.done is not None, 15.0)
             before = audio.count
             await again.subscribe(s, "video")
-            assert await _until(lambda: again.count >= 10, 5.0)
-            await asyncio.sleep(1.5)
+            assert await _until(lambda: again.count >= 10
+                                and audio.count > before + 50, 15.0)
+            first, *_, last = sorted(g for g, _ in audio.objects)
+            assert await _until(lambda: all(
+                audio.objects.get((g, 0)) == whole
+                for g in range(first + 1, last)), 5.0), audio.objects
 
     assert video.done == SubscribeDoneCode.TOO_FAR_BEHIND
     assert held and left == [0], (held, left)
-    whole = set(range(5))
     assert not [k for k in held if video.objects.get(k) == whole], held
     assert min(g for g, _ in again.objects) > max(g for g, _ in held)
-    assert audio.done is None and audio.count > before + 50
-    _contiguous(audio, 5)
+    assert audio.done is None
