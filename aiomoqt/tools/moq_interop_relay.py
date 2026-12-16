@@ -462,8 +462,7 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
                                return_when=asyncio.FIRST_COMPLETED)
             wait = UPSTREAM_REDIAL_S
             if goaway.done():
-                if goaway.result():
-                    at = goaway_urls(goaway.result(), url)
+                at = goaway.result() or at
                 wait = max(0.0, dialled + wait - loop.time())
             logger.info(f"relay: retrying upstream {url} in {wait:.1g}s"
                         + (f" at {at[0]}" if at[0] != url else ""))
@@ -477,8 +476,8 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
 async def _hold_upstream(url: str, at: list, draft, auth,
                          goaway: asyncio.Future) -> None:
     """Upstream `url`'s session, to the first address of `at` that
-    answers, until it closes. Its GOAWAY sets `goaway` to the New Session
-    URI."""
+    answers, until it closes. Its GOAWAY sets `goaway` to where to go on
+    (goaway_urls()), None for the same address."""
     for addr in at:
         ep = parse_relay_url(addr)
         # PING keeps a session with nothing to carry inside the idle timeout.
@@ -497,9 +496,11 @@ async def _hold_upstream(url: str, at: list, draft, auth,
                     await session.client_session_init()
                 up = True
 
-                def on_goaway(msg, rid, s=session):
+                def on_goaway(msg, rid, s=session, addr=addr):
                     if rid is None and not goaway.done():
-                        goaway.set_result(msg.new_session_uri)
+                        uri = msg.new_session_uri
+                        goaway.set_result(
+                            goaway_urls(uri, url, addr) if uri else None)
                         _upstream_goaway(s)
                 session.on_goaway = on_goaway
                 _upstream_url[id(session)] = url

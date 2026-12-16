@@ -162,7 +162,7 @@ Two options refine it:
   one timeline. Relays on different drafts need a `--draft` they all accept.
 - **Reconnects:** `--reconnect` redials a lost relay 1, 2, 4 … s apart (at most 30 s) and publishes
   to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once: the New
-  Session URI if it gives one, that host and port over the other transport, then the URL given.
+  Session URI if it gives one, over the transport in use and then over the other, then the URL given.
 - **FETCH:** `--fetch-history BYTES` keeps recent objects per track to answer FETCH (default 0
   refuses FETCH).
 - **Ending:** at the end of `-t` (default 30 s), or on SIGINT/SIGTERM, each track sends End of
@@ -332,11 +332,11 @@ Its other options:
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 ```
 
-When the relay sends GOAWAY the run goes on at the New Session URI, at that host and port over the
-other transport, or at its own URL, whichever answers first in that order; it ends if none has 10 s
-after the old session closed. The old relay delivers until the new one does, so nothing is lost or
-repeated when both carry the broadcast with the same Group and Object IDs. A run with `--fec` ends
-with its session.
+When the relay sends GOAWAY the run goes on at the New Session URI, whatever its scheme. It keeps the
+transport in use (raw QUIC or WebTransport) and tries the other only if that fails, then its own URL;
+it ends if none has answered 10 s after the old session closed. The old relay delivers until the new
+one does, so nothing is lost or repeated when both carry the broadcast with the same Group and Object
+IDs. A run with `--fec` ends with its session.
 
 ## Library
 

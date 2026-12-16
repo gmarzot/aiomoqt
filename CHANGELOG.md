@@ -2,8 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
-- `sub_media` goes on when its relay sends GOAWAY, where it stopped: at the New Session URI, that host and port over the other transport (raw QUIC or WebTransport), then its own URL. The old relay delivers until the new one does, so no object is lost or repeated when both carry the broadcast. With `--ha` the relay is re-dialed at the same addresses; not with `--fec`.
-- `pub_media --reconnect` also tries a GOAWAY's address over the other transport, then the URL it was given; it kept to the address as named.
+- `sub_media` goes on when its relay sends GOAWAY, where it stopped: at the New Session URI over the transport in use (raw QUIC or WebTransport), then over the other, then at its own URL. The old relay delivers until the new one does, so no object is lost or repeated when both carry the broadcast. With `--ha` the relay is re-dialed at the same addresses; not with `--fec`.
+- `pub_media --reconnect` keeps its transport at a GOAWAY's address, then tries the other, then the URL it was given; it kept to the address as named.
 - aiomoqt-relay dials the address an `--upstream` names in GOAWAY at once and moves its tracks there, fetching what the move skipped; it stayed until the session closed and then dialled the same URL. `aiomoqt.utils.url.goaway_urls()` gives the addresses.
 - A session drops datagrams that arrive after it has closed, as it does stream data; they were still parsed, delivered as objects, and logged as errors when malformed.
 - aiomoqt-relay's PUBLISH_DONE counts only the streams of the subscription it ends: after an earlier one to the track on the same session it counted those too, and the subscriber waited 5 s for them before its track ended.

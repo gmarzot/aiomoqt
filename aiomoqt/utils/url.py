@@ -127,19 +127,19 @@ def parse_relay_url(url: str, force_quic: bool = False,
         raise ValueError(f"unsupported scheme: {scheme}:// (use moqt:// or https://)")
 
 
-def goaway_urls(uri: Optional[str], url: str) -> List[str]:
-    """Where to go on after a GOAWAY on a session dialled at `url`, in the
-    order to try: its New Session URI, that host and port over the other
-    transport (a server tells them apart by ALPN), then `url`. A URI of
-    another scheme counts as https; one without a host, or none, leaves
-    `url` alone."""
-    scheme, sep, rest = (uri or "").strip().partition("://")
-    scheme = scheme.lower()
+def goaway_urls(uri: Optional[str], url: str,
+                used: Optional[str] = None) -> List[str]:
+    """Where to go on after a GOAWAY, in the order to try: its New Session
+    URI over the transport of `used`, the session's address (default
+    `url`); over the other transport; then `url`. The URI's scheme does not
+    matter: a server tells the two apart by ALPN. A URI without a host, or
+    none, leaves `url` alone."""
+    _, sep, rest = (uri or "").strip().partition("://")
     urls = []
     if sep:
         rest = rest.split("#", 1)[0]
-        order = ("moqt", "https") if scheme == "moqt" else ("https", "moqt")
-        for s in order:
+        quic = parse_relay_url(used or url).use_quic
+        for s in ("moqt", "https") if quic else ("https", "moqt"):
             try:
                 parse_relay_url(f"{s}://{rest}")
             except ValueError:

@@ -25,12 +25,12 @@ _HOME = "https://relay.example:4433/moq"
     ("", [_HOME]),
     (None, [_HOME]),
     ("moqt://b.example:4433/moq?x=1",
-     ["moqt://b.example:4433/moq?x=1", "https://b.example:4433/moq?x=1",
+     ["https://b.example:4433/moq?x=1", "moqt://b.example:4433/moq?x=1",
       _HOME]),
     ("https://b.example/", ["https://b.example/", "moqt://b.example/",
                             _HOME]),
     ("MOQT://[2001:db8::1]:4433/app#1:live",
-     ["moqt://[2001:db8::1]:4433/app", "https://[2001:db8::1]:4433/app",
+     ["https://[2001:db8::1]:4433/app", "moqt://[2001:db8::1]:4433/app",
       _HOME]),
     ("wt://b.example:4433", ["https://b.example:4433", "moqt://b.example:4433",
                              _HOME]),
@@ -41,6 +41,20 @@ _HOME = "https://relay.example:4433/moq"
 ])
 def test_addresses_in_order(uri, urls):
     assert goaway_urls(uri, _HOME) == urls
+
+
+@pytest.mark.parametrize("uri", ["moqt://b.example/", "https://b.example/"])
+@pytest.mark.parametrize("url, used, first", [
+    (_HOME, None, "https"),
+    ("relay.example:4433", None, "https"),
+    ("moqt://relay.example/", None, "moqt"),
+    (_HOME, "moqt://a.example/", "moqt"),
+    ("moqt://relay.example/", "https://a.example/", "https"),
+])
+def test_the_transport_in_use_is_tried_first(uri, url, used, first):
+    other = {"https": "moqt", "moqt": "https"}[first]
+    assert goaway_urls(uri, url, used) == [
+        f"{first}://b.example/", f"{other}://b.example/", url]
 
 
 class _Net:
@@ -93,8 +107,8 @@ def net(tmp_path):
     n.close()
 
 
-def _publish(net, clip, *args, to="hub"):
-    return net.run("pub", "pub_media", net.url(to), "-k", "-N", "go/on",
+def _publish(net, clip, *args, to="hub", quic=True):
+    return net.run("pub", "pub_media", net.url(to, quic), "-k", "-N", "go/on",
                    "--mp4", clip, "--loop", "-t", "60", "--stats", "0",
                    "--pub-ns", *args)
 
@@ -140,7 +154,7 @@ async def _check_whole(net, frames, ref):
 @requires_certs
 @pytest.mark.parametrize("draft, quic, uri_quic", [
     (16, True, False), (18, False, True), (22, False, False),
-], ids=["d16-quic-to-https", "d18-wt-to-moqt", "d22-wt"])
+], ids=["d16-quic-named-https", "d18-wt-named-moqt", "d22-wt"])
 async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
                                              draft, quic, uri_quic):
     net.relay("hub")
@@ -156,8 +170,8 @@ async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
     assert await asyncio.to_thread(a.wait, 4) == 0, net.log("a")
     assert await asyncio.to_thread(sub.wait, 30) == 0, net.log("sub")
     log = net.log("sub")
-    assert f"GOAWAY: going on at {net.url('b', uri_quic)}" in log
-    assert f"relay: {net.url('b', uri_quic)}" in log
+    assert f"GOAWAY: going on at {net.url('b', quic)}" in log
+    assert f"relay: {net.url('b', quic)}" in log
     assert "drained, all sessions gone" in net.log("a"), net.log("a")
     got = await _check_whole(net, frames, ref)
     assert got["video"][-1][0] - got["video"][0][0] > 2, log
@@ -165,11 +179,11 @@ async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
 
 @requires_certs
 async def test_the_other_transport_is_tried(net, h264_aac):  # noqa: F811
-    """An https URI for a relay that speaks only raw QUIC, to a receiver
-    and to a publisher."""
+    """A relay that speaks only raw QUIC, named to a receiver and a
+    publisher on WebTransport."""
     net.relay("b", listen="--quic")
-    a = net.relay("a", "--goaway-uri", net.url("b", False))
-    _publish(net, h264_aac, "--reconnect", to="a")
+    a = net.relay("a", "--goaway-uri", net.url("b"))
+    _publish(net, h264_aac, "--reconnect", to="a", quic=False)
     await net.until("pub", "publishing")
     sub, frames = await _receive(net, net.url("a", False), 18, 9)
     a.send_signal(signal.SIGTERM)
@@ -305,12 +319,12 @@ async def test_ha_relay_goes_on_at_the_named_address(net, h264_aac):  # noqa: F8
 @pytest.mark.parametrize("quic", [True, False], ids=["quic", "wt"])
 async def test_relay_upstream_moves_without_a_gap(net, h264_aac,  # noqa: F811
                                                   quic):
-    """The edge's only --upstream drains and names another: subscribers at
-    the edge keep every object."""
+    """The edge's only --upstream drains and names another, with the scheme
+    of the other transport: subscribers at the edge keep every object."""
     net.relay("hub")
     net.relay("b", "--upstream", net.url("hub"))
     a = net.relay("a", "--upstream", net.url("hub"), "--goaway-uri",
-                  net.url("b", quic))
+                  net.url("b", not quic))
     net.relay("edge", "--upstream", net.url("a", quic))
     _publish(net, h264_aac)
     await net.until("pub", "publishing")

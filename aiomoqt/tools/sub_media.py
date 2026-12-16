@@ -1362,6 +1362,8 @@ class _Follow:
         # Where to dial, in order: after a GOAWAY that names an address,
         # goaway_urls().
         self._urls = [args.url]
+        # The address of the newest session.
+        self._at = args.url
         # The feed in use, and the newest one.
         self._key = self._last = 0
         self._task = asyncio.ensure_future(
@@ -1415,7 +1417,7 @@ class _Follow:
         try:
             while True:
                 if uri:
-                    self._urls = goaway_urls(uri, self.args.url)
+                    self._urls = goaway_urls(uri, self.args.url, self._at)
                 _status(f"  GOAWAY: going on at {self._urls[0]}")
                 dial = asyncio.ensure_future(
                     self._dial(stack, old.negotiated_draft))
@@ -1448,6 +1450,7 @@ class _Follow:
                 await asyncio.sleep(_FOLLOW_RETRY_S)
                 continue
             _status(f"  relay: {url}")
+            self._at = url
             return session
 
     async def _hand_over(self, old, closed, new, gone, goaway) -> bool:
@@ -1521,10 +1524,11 @@ async def _keep_relay(args, rel: _Relay,
                 rel.draft = getattr(session, 'negotiated_draft', None)
             rel.kick.clear()
 
-            def on_goaway(msg, request_id, _rel=rel):
+            def on_goaway(msg, request_id, _rel=rel, _at=at):
                 if request_id is None:
                     if msg.new_session_uri:
-                        _rel.at = goaway_urls(msg.new_session_uri, _rel.url)
+                        _rel.at = goaway_urls(msg.new_session_uri, _rel.url,
+                                              _at)
                     _rel.kick.set()
             session.on_goaway = on_goaway
             rel.session = session

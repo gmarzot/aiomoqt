@@ -2400,7 +2400,7 @@ class _Endpoint:
 
     def migrate(self, uri: str) -> None:
         """Dial `uri`, a New Session URI, from now on (goaway_urls())."""
-        self.urls = goaway_urls(uri, self.home)
+        self.urls = goaway_urls(uri, self.home, self.url)
 
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
