@@ -207,6 +207,26 @@ async def test_groups_fetched_after_it_queued_do_not_cut_it(tracks):
     assert lane.sheds == 1
 
 
+async def test_a_replay_does_not_cut_it_the_live_objects_behind_it_do(
+        tracks):
+    track = tracks()
+    _join(track, _Fake(), 1, 60_000)
+    for gid in range(2):
+        await _feed(track, gid)
+    late = track.add_downstream(_Fake(blocked=True), 2, 2, replay=True)
+    late.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
+    await _feed(track, 2)
+    lane = late.lane
+    queued = lane.objects
+    # One object of the replay is being written.
+    assert lane.replay_bytes == 7 * _COST and queued == 11
+    while track._cache.groups()[0] < 2:
+        track._give_back()
+    assert lane.objects == queued and not lane.sheds
+    track._give_back()
+    assert lane.sheds == 1 and not lane.objects
+
+
 async def test_a_restarted_track_asks_the_lanes_again(tracks):
     track = tracks()
     track._waits = (10**6, 0.0)

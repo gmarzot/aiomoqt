@@ -35,9 +35,8 @@ Limits:
     FETCH, standalone or joining, over what it still holds; a late
     subscriber starts at the live edge. Past CACHE_BUDGET_BYTES +
     CACHE_BYTES the largest track's live group loses its oldest objects
-    too. A
-    replay owed objects the cache no longer holds resets that subgroup
-    stream rather than FIN it.
+    too. A replay owed objects the cache no longer holds resets that
+    subgroup stream rather than FIN it.
     Cache and lanes charge each object its payload, its properties and
     a per-record overhead (retained_object_bytes).
   * Upstream Forward State is raised for a forwarding subscriber and
@@ -58,9 +57,8 @@ Limits:
     way, with CANCELLED. A subscriber with no delivery timeout loses
     nothing (§5.2): where it would, its streams are reset and its
     subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's
-    MAX_CACHE_DURATION an
-    object is neither sent nor served from the cache: a request for it
-    goes upstream.
+    MAX_CACHE_DURATION an object is neither sent nor served from the
+    cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
@@ -4193,6 +4191,7 @@ class _RelayedTrack:
                 if gone is not None:
                     self._note_lost(gone[0], gone[1])
                 elif asked:
+                    # Ask again in 1/16 of CACHE_BYTES.
                     self._slack = cache.bytes - CACHE_BYTES * 15 // 16
                     break
                 else:
