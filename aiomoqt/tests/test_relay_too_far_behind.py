@@ -1,18 +1,21 @@
 """aiomoqt-relay drops nothing of a subscriber with no delivery timeout
 (§5.2): where its lane would shed, the subscription ends with PUBLISH_DONE
-TOO_FAR_BEHIND and its open streams are reset. One with a delivery timeout
-is shed as before."""
+TOO_FAR_BEHIND and its streams are reset, FINed ones still unsent too. One
+with a delivery timeout is shed as before."""
 import asyncio
 import logging
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt.client import MOQTClient
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack
 from aiomoqt.types import ParamType, StreamResetCode, SubscribeDoneCode
 
 from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests._slow_link import SlowLink
 from aiomoqt.tests.test_relay_fanout import (  # noqa: F401
     _FPS, _FakeTransport, _FakeViewer, _feed as _feed_fanout, fake_relay,
     needs_fanout)
@@ -98,6 +101,34 @@ async def test_an_object_found_late_when_sent_ends_it(track):
     await _settle()
     assert _ended(track, d, slow), slow.log
     assert d.lane.expired == 0 and _resets(slow) <= {_RESET}
+
+
+@pytest.mark.parametrize("behind", [True, False], ids=["it", "upstream"])
+async def test_finished_groups_still_unsent_go_only_if_it_is_behind(
+        track, behind):
+    peer, other = _Fake(), _Fake()
+    ring = {}
+    for p in (peer, other):
+        p._quic = SimpleNamespace(
+            tx_data_ring_used=lambda sid: ring.get(sid, 0))
+    d = track.add_downstream(peer, 1, 1)
+    track.add_downstream(other, 2, 2)
+    for gid in range(2):
+        await _feed(track, gid, 2)
+        track.on_stream_end(gid, 0)
+    await _feed(track, 2, 1)
+    sent, unsent, open_ = [e[1] for e in peer.kinds("open")]
+    assert peer.kinds("fin") == [("fin", sent), ("fin", unsent)]
+    ring[unsent] = ring[open_] = 100
+    if behind:
+        track.too_far_behind(d.lane)
+    else:
+        track._end_too_far(d, "upstream too far behind")
+    assert _ended(track, d, peer), peer.log
+    gone = [unsent, open_] if behind else [open_]
+    assert peer.kinds("reset") == [("reset", sid, _RESET) for sid in gone]
+    assert peer.log[-1][0] == "done"
+    assert not other.kinds("reset") and not other.kinds("done")
 
 
 @pytest.mark.parametrize("over_budget", [False, True],
@@ -239,7 +270,7 @@ def _slow_large_writes(session, delay=0.2):
     session.stream_write_nowait = lambda *_a, **_kw: False
 
 
-def _contiguous(view):
+def _contiguous(view, size=_GROUP):
     """Nothing missing between the first object and the last: the first
     group from its join on, whole groups, then a prefix."""
     keys = sorted(view.objects)
@@ -248,7 +279,7 @@ def _contiguous(view):
     for k in keys:
         got = view.objects[k]
         first = min(got) if k == keys[0] else 0
-        last = max(got) if k == keys[-1] else _GROUP - 1
+        last = max(got) if k == keys[-1] else size - 1
         assert got == set(range(first, last + 1)), (k, got)
 
 
@@ -355,3 +386,53 @@ async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
               if "no delivery timeout: ending it" in r.getMessage()]
     assert len(warned) == 2, warned
     assert all("send lanes over --cache-bytes" in w for w in warned), warned
+
+
+@requires_certs
+@pytest.mark.parametrize("draft", [18, 22])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_on_a_slow_link_it_gets_none_of_its_backlog(
+        use_quic, draft, relay_tables, monkeypatch):  # noqa: F811
+    """Video at twice the link's rate, and audio on the same session."""
+    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    real, held, left = relay._RelayedTrack.too_far_behind, {}, []
+
+    def note(track, lane):
+        if held:                # the second subscription, behind too
+            return real(track, lane)
+        session = lane.d.session
+        used = relay._tx_used(session)
+        held.update({k: sid for k, (sid, _n) in
+                     track._tx_streams[id(session)].items()
+                     if used(sid) and (id(session), *k) not in track._streams})
+        real(track, lane)
+        left.append(sum(used(sid) for sid in held.values()))
+    monkeypatch.setattr(relay._RelayedTrack, "too_far_behind", note)
+    port = _PORT + 12 + 2 * (draft == 22) + (not use_quic)
+    video, audio, again = _Viewer(), _Viewer(), _Viewer()
+    async with _relay(port, use_quic, draft) as connect:
+        pub = await connect()
+        for name, size, prio in (("video", 5000, 200), ("audio", 100, 10)):
+            PublishedTrack(pub, namespace=_NS, trackname=name,
+                           object_size=size, group_size=5, rate=50,
+                           priority=prio).attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        async with SlowLink(port, 1_000_000) as front, MOQTClient(
+                "localhost", front, path="/", use_quic=use_quic,
+                verify_tls=False, supported_drafts=draft).connect() as s:
+            await s.client_session_init()
+            await video.subscribe(s, "video")
+            await audio.subscribe(s, "audio")
+            assert await _until(lambda: video.done is not None, 15.0)
+            before = audio.count
+            await again.subscribe(s, "video")
+            assert await _until(lambda: again.count >= 10, 5.0)
+            await asyncio.sleep(1.5)
+
+    assert video.done == SubscribeDoneCode.TOO_FAR_BEHIND
+    assert held and left == [0], (held, left)
+    whole = set(range(5))
+    assert not [k for k in held if video.objects.get(k) == whole], held
+    assert min(g for g, _ in again.objects) > max(g for g, _ in held)
+    assert audio.done is None and audio.count > before + 50
+    _contiguous(audio, 5)

@@ -59,8 +59,9 @@ Limits:
     arrival first) are also held to LANE_BYTES, as many as it takes to
     bring the lanes back under it, shedding with CANCELLED. A subscriber
     with no delivery timeout loses nothing (§5.2): where it would, at
-    --lag-limit seconds behind or past LANE_BYTES, its streams are reset
-    and its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    --lag-limit seconds behind or past LANE_BYTES, its streams are reset,
+    FINed ones still unsent included, and its subscription ends with
+    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
     goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -3113,10 +3114,13 @@ class _RelayedTrack(FanoutTrack):
 
     def too_far_behind(self, lane) -> None:
         """§5.2: end `lane`'s subscription, too far behind with no
-        delivery timeout: its streams reset, then PUBLISH_DONE
-        TOO_FAR_BEHIND."""
+        delivery timeout: its streams reset, FINed ones still unsent
+        included, then PUBLISH_DONE TOO_FAR_BEHIND."""
         d = lane.d
         if d is not None and not lane.stopped:
+            # The backlog would delay what it subscribes to next.
+            self._reset_streams(d.session, float("inf"),
+                                StreamResetCode.TOO_FAR_BEHIND)
             self._end_too_far(d, "too far behind")
 
     def end_downstream(self, d) -> None:
