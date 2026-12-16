@@ -461,7 +461,8 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
                                return_when=asyncio.FIRST_COMPLETED)
             wait = UPSTREAM_REDIAL_S
             if goaway.done():
-                at = goaway_urls(goaway.result(), url)
+                if goaway.result():
+                    at = goaway_urls(goaway.result(), url)
                 wait = max(0.0, dialled + wait - loop.time())
             logger.info(f"relay: retrying upstream {url} in {wait:.1g}s"
                         + (f" at {at[0]}" if at[0] != url else ""))
@@ -551,11 +552,15 @@ def _upstream_goaway(session) -> None:
 
 def _leave_later(session) -> None:
     """Close `session`, whose origin sent GOAWAY, in UPSTREAM_LEAVE_S if
-    it serves no track then."""
+    it serves no track then, and once no FETCH on it is open."""
     def leave():
-        if _session_live(session) and not any(
+        if not _session_live(session) or any(
                 _upstream_session(t) is session for t in _tracks.values()):
-            session.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
+            return
+        if session._fetch_object_handlers:
+            _leave_later(session)
+            return
+        session.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
     asyncio.get_running_loop().call_later(UPSTREAM_LEAVE_S, leave)
 
 

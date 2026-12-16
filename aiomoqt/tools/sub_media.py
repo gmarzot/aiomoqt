@@ -165,10 +165,10 @@ _REDIAL_MAX_S = 30.0
 # --ha: a dial that sets up no session in this long has failed.
 _DIAL_TIMEOUT_S = 4.0
 # After a GOAWAY without --ha: how long past the old session's end the next
-# relay is looked for, how long the old one may take to hand over, and how
-# long it is kept once the new one delivers.
+# relay is looked for, the wait between tries, and how long the old relay is
+# kept once the new one delivers.
 _FOLLOW_S = 10.0
-_HAND_OVER_S = 5.0
+_FOLLOW_RETRY_S = 1.0
 _HAND_OVER_TAIL_S = 1.0
 # --ha failover without --repair: how long each FETCH of the Objects a
 # switch skipped may take (LOC tracks wait that long for them).
@@ -1349,8 +1349,8 @@ async def _open(args, stack, urls, draft):
 class _Follow:
     """A run on one relay: when that sends GOAWAY, its tracks go on at the
     address it names (goaway_urls()). The old relay is subscribed until
-    the new one delivers every track. `closed` resolves once a session
-    closes with nowhere to go on."""
+    the new one delivers every track, or the old session closes. `closed`
+    resolves once a session closes with nowhere to go on."""
 
     def __init__(self, args, session, sub: MediaSubscriber,
                  feeds: MediaFeeds, on_moved: Callable):
@@ -1359,9 +1359,13 @@ class _Follow:
         self.feeds = feeds
         self.on_moved = on_moved
         self.closed = asyncio.get_running_loop().create_future()
-        self.moves = 0
-        self._goaway = self._watch(session)
-        self._task = asyncio.ensure_future(self._run(session))
+        # Where to dial, in order: after a GOAWAY that names an address,
+        # goaway_urls().
+        self._urls = [args.url]
+        # The feed in use, and the newest one.
+        self._key = self._last = 0
+        self._task = asyncio.ensure_future(
+            self._run(session, self._watch(session)))
 
     async def stop(self) -> None:
         self._task.cancel()
@@ -1382,65 +1386,95 @@ class _Follow:
             on_goaway(session.goaway_received, None)
         return fut
 
-    async def _run(self, session) -> None:
+    async def _run(self, session, goaway: asyncio.Future) -> None:
         async with contextlib.AsyncExitStack() as stack:
             try:
+                closed = asyncio.ensure_future(session.async_closed())
                 while True:
-                    goaway = self._goaway
-                    closed = asyncio.ensure_future(session.async_closed())
                     await _either(closed, goaway)
                     if not goaway.done():
                         return
-                    urls = goaway_urls(goaway.result(), self.args.url)
-                    _status(f"  GOAWAY: going on at {urls[0]}")
-                    new = await self._dial(stack, urls, session, closed)
-                    if new is None:
+                    nxt = await self._leave(stack, session, closed,
+                                            goaway.result())
+                    if nxt is None:
                         return
-                    session = await self._move(session, new, closed)
+                    session, closed, goaway = nxt
             finally:
+                self.feeds.close()
                 if not self.closed.done():
                     self.closed.set_result(None)
 
-    async def _dial(self, stack, urls, old, closed):
-        """A session to one of `urls`, tried 1 s and then 2 s apart
-        until _FOLLOW_S after the old one closed."""
-        loop = asyncio.get_running_loop()
-        delay, end = 1.0, None
+    async def _leave(self, stack, old, closed, uri: str) -> Optional[tuple]:
+        """Move off `old`: the session that took over, its closing and its
+        GOAWAY; None when there is none _FOLLOW_S after `old` closed."""
+        async def late():
+            await asyncio.wait({closed})
+            await asyncio.sleep(_FOLLOW_S)
+        limit = asyncio.ensure_future(late())
+        try:
+            while True:
+                if uri:
+                    self._urls = goaway_urls(uri, self.args.url)
+                _status(f"  GOAWAY: going on at {self._urls[0]}")
+                dial = asyncio.ensure_future(
+                    self._dial(stack, old.negotiated_draft))
+                await asyncio.wait({dial, limit},
+                                   return_when=asyncio.FIRST_COMPLETED)
+                if not dial.done():
+                    dial.cancel()
+                    await asyncio.gather(dial, return_exceptions=True)
+                    return None
+                new = dial.result()
+                goaway = self._watch(new)
+                gone = asyncio.ensure_future(new.async_closed())
+                if await self._hand_over(old, closed, new, gone, goaway):
+                    return new, gone, goaway
+                uri = goaway.result() if goaway.done() else ''
+                await asyncio.sleep(_FOLLOW_RETRY_S)
+        finally:
+            limit.cancel()
+
+    async def _dial(self, stack, draft):
+        """A session to one of `_urls`, tried until one answers."""
         while True:
             try:
-                url, session = await _open(self.args, stack, urls,
-                                           old.negotiated_draft)
-                _status(f"  relay: {url}")
-                return session
+                url, session = await _open(self.args, stack, self._urls,
+                                           draft)
             except Exception as e:
-                _status(f"  relay {urls[0]}: {str(e) or type(e).__name__}")
-            if closed.done() and end is None:
-                end = loop.time() + _FOLLOW_S
-            if end is not None and loop.time() + delay > end:
-                return None
-            await asyncio.sleep(delay)
-            delay = 2.0
+                _status(f"  relay {self._urls[0]}: "
+                        f"{str(e) or type(e).__name__}")
+                await asyncio.sleep(_FOLLOW_RETRY_S)
+                continue
+            _status(f"  relay: {url}")
+            return session
 
-    async def _move(self, old, new, closed):
-        self.moves += 1
-        self._goaway = self._watch(new)
-        loop = asyncio.get_running_loop()
-        self.feeds.add(self.moves)
-        self.feeds.up(self.moves, new)
-        self.sub.session = new
+    async def _hand_over(self, old, closed, new, gone, goaway) -> bool:
+        """Take the tracks through `new` too, and leave `old` once `new`
+        delivers them all or `old` has closed. False when `new` was lost
+        or sent GOAWAY before that."""
+        self._last += 1
+        key = self._last
+        self.feeds.add(key)
+        self.feeds.up(key, new)
         self.sub.catalog_via(new)
-        end = loop.time() + _HAND_OVER_S
-        while (not closed.done() and loop.time() < end
-               and not self.feeds.settled(self.moves)):
+        while not (self.feeds.settled(key) or closed.done() or gone.done()
+                   or goaway.done()):
             await asyncio.sleep(0.02)
+        if not self.feeds.settled(key) and (gone.done() or goaway.done()):
+            self.feeds.down(key, "GOAWAY" if goaway.done()
+                            else "session closed")
+            new.close(SessionCloseCode.NO_ERROR, "not used")
+            return False
+        self.sub.session = new
         if not closed.done():
             await asyncio.wait({closed}, timeout=_HAND_OVER_TAIL_S)
         await self.on_moved(new)
-        self.feeds.down(self.moves - 1, "GOAWAY")
+        self.feeds.down(self._key, "GOAWAY")
+        self._key = key
         # The streams cancelled end first.
         await asyncio.wait({closed}, timeout=0.1)
         old.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
-        return new
+        return True
 
 
 class _Relay:
@@ -1486,7 +1520,8 @@ async def _keep_relay(args, rel: _Relay,
 
             def on_goaway(msg, request_id, _rel=rel):
                 if request_id is None:
-                    _rel.at = goaway_urls(msg.new_session_uri, _rel.url)
+                    if msg.new_session_uri:
+                        _rel.at = goaway_urls(msg.new_session_uri, _rel.url)
                     _rel.kick.set()
             session.on_goaway = on_goaway
             rel.session = session

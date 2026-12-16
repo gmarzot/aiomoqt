@@ -144,6 +144,10 @@ class ObjectMerge:
         self.feeds[feed] = FeedStats()
         self._joining[feed] = None
 
+    def carried_by(self, feed) -> None:
+        """`feed` has carried the track since before the first take()."""
+        self._sole = feed
+
     def joining(self, feed) -> bool:
         """`feed` was added to a carried track and has not started a
         group after its first."""
