@@ -484,10 +484,12 @@ async def test_a_reset_tail_is_repaired_only_in_time(mode, draft, use_quic):
     port = _port(41300, _MODES.index(mode), draft, use_quic)
     arrived, released, got = {}, {}, {n: [] for n in _NAMES}
     subs = {}
+    # slow: the third object is late by 0.2 s and early for the cancel by 0.5 s.
+    repair_s = 1.5 if mode == "slow" else 1.0
     last = [(_GROUPS - 1, o) for o in range(_PER_GROUP)]
     async with _loopback(port, draft, use_quic) as (pub, rx, _tracks):
         if mode == "slow":
-            _pace_fetches(pub, _GROUP_GAP_S / 2)
+            _pace_fetches(pub, 0.25)
         if mode == "rtt":
             rx._path_stats = lambda: {'rtt': int(HOLD_S * 2e6)}
 
@@ -500,7 +502,7 @@ async def test_a_reset_tail_is_repaired_only_in_time(mode, draft, use_quic):
             got[n].append((g, o, f.src))
         for n in _NAMES:
             sub = subs[n] = MsftsTrackSubscriber(
-                rx, _NS, n, repair_s=1.0,
+                rx, _NS, n, repair_s=repair_s,
                 on_frame=lambda f, g, o, n=n: on_frame(n, f, g, o),
                 on_arrival=lambda *a, n=n: on_arrival(n, *a))
             _lose_tail(sub)
@@ -508,7 +510,7 @@ async def test_a_reset_tail_is_repaired_only_in_time(mode, draft, use_quic):
         await _until(lambda: all([x[:2] for x in got[n][-_PER_GROUP:]] == last
                                  for n in _NAMES), 20,
                      lambda: {n: got[n][-3:] for n in _NAMES})
-        await asyncio.sleep(0.2 if mode != "slow" else 1.2)
+        await asyncio.sleep(0.2 if mode != "slow" else 1.7)
         counts = {n: dict(repairs=s.repairs, repaired=s.repaired,
                           late=s.repairs_late, expired=s.repairs_expired,
                           skipped=s.repairs_skipped)
