@@ -1411,6 +1411,7 @@ class _Follow:
             await asyncio.wait({closed})
             await asyncio.sleep(_FOLLOW_S)
         limit = asyncio.ensure_future(late())
+        dial: Optional[asyncio.Future] = None
         try:
             while True:
                 if uri:
@@ -1421,8 +1422,6 @@ class _Follow:
                 await asyncio.wait({dial, limit},
                                    return_when=asyncio.FIRST_COMPLETED)
                 if not dial.done():
-                    dial.cancel()
-                    await asyncio.gather(dial, return_exceptions=True)
                     return None
                 new = dial.result()
                 goaway = self._watch(new)
@@ -1432,7 +1431,10 @@ class _Follow:
                 uri = goaway.result() if goaway.done() else ''
                 await asyncio.sleep(_FOLLOW_RETRY_S)
         finally:
-            limit.cancel()
+            tasks = [t for t in (limit, dial) if t is not None]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _dial(self, stack, draft):
         """A session to one of `_urls`, tried until one answers."""
@@ -1460,14 +1462,15 @@ class _Follow:
         while not (self.feeds.settled(key) or closed.done() or gone.done()
                    or goaway.done()):
             await asyncio.sleep(0.02)
-        if not self.feeds.settled(key) and (gone.done() or goaway.done()):
+        if self.feeds.settled(key) and not closed.done():
+            await asyncio.wait({closed, gone}, timeout=_HAND_OVER_TAIL_S,
+                               return_when=asyncio.FIRST_COMPLETED)
+        if gone.done() or (goaway.done() and not self.feeds.settled(key)):
             self.feeds.down(key, "GOAWAY" if goaway.done()
                             else "session closed")
             new.close(SessionCloseCode.NO_ERROR, "not used")
             return False
         self.sub.session = new
-        if not closed.done():
-            await asyncio.wait({closed}, timeout=_HAND_OVER_TAIL_S)
         await self.on_moved(new)
         self.feeds.down(self._key, "GOAWAY")
         self._key = key

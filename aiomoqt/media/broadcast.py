@@ -2005,8 +2005,7 @@ class MsftsFeeds:
         out, sub = self.track, f.sub
         if out is None or sub is None or self._closing:
             return
-        leaving = getattr(f.session, 'goaway_received', None) is not None
-        (logger.info if leaving else logger.warning)(
+        (logger.info if self._leaving(f) else logger.warning)(
             f"MsftsFeeds: {f.key}: lost ({why})")
         f.sub = None
         if f.session is not None:
@@ -2043,9 +2042,8 @@ class MsftsFeeds:
         if f.sub is not sub:
             return
         code = getattr(msg, 'status_code', None)
-        # After GOAWAY the publisher may have left this relay for another.
-        leaving = getattr(f.session, 'goaway_received', None) is not None
-        if code != SubscribeDoneCode.TRACK_ENDED or leaving:
+        leaving = self._leaving(f)
+        if code != SubscribeDoneCode.TRACK_ENDED:
             self._lost(f, "PUBLISH_DONE")
         out = self.track
         if (self.resubscribe and not leaving and not self._closing
@@ -2055,8 +2053,17 @@ class MsftsFeeds:
             track.resubscribes += 1
             self._ask_again(f, f.session)
 
+    @staticmethod
+    def _leaving(f: _Feed) -> bool:
+        return getattr(f.session, 'goaway_received', None) is not None
+
     def _on_received(self, f: _Feed, sub) -> None:
-        if f.sub is sub and self.track is not None:
+        if f.sub is not sub or self.track is None:
+            return
+        if self._leaving(f):
+            # The publisher may have left this relay for another.
+            self._lost(f, "PUBLISH_DONE")
+        else:
             self.track._done(sub.publish_done)
 
     # -- objects --
