@@ -1,6 +1,6 @@
 # aiomoqt - Media over QUIC Transport (MoQT)
 
-`aiomoqt` is an implementation of [MoQT](https://moq-wg.github.io/moq-transport/draft-ietf-moq-transport.html) for `asyncio`, layered on [aiopquic](https://pypi.org/project/aiopquic/), the Python binding to [Christian Huitema](https://github.com/huitema)'s [picoquic](https://github.com/private-octopus/picoquic).
+`aiomoqt` is an implementation of [MoQT](https://moq-wg.github.io/moq-transport/draft-ietf-moq-transport.html) for `asyncio`, layered on [aiopquic](https://pypi.org/project/aiopquic/), a Python/Cython binding to [Christian Huitema](https://github.com/huitema)'s [picoquic](https://github.com/private-octopus/picoquic).
 
 It follows the standard `asyncio` transport/protocol pattern via subclasses of `aiopquic.asyncio.QuicConnectionProtocol` for both raw QUIC and H3/WT sessions. Message encode/decode in `aiomoqt.messages` is sans-I/O. The session exposes APIs for all MoQT control-plane operations and supports a range of publish/subscribe workflows for both client and server roles. The package includes example clients, benchmarking and track simulation tools, a relay probe, and a [moq-interop-runner](https://github.com/englishm/moq-interop-runner)-compatible test client.
 
@@ -542,7 +542,7 @@ A [Marz Research](https://github.com/gmarzot) project.
 
 ## Acknowledgements
 
-aiomoqt runs on [aiopquic](https://github.com/gmarzot/aiopquic), the Python binding to Christian Huitema's [picoquic](https://github.com/private-octopus/picoquic). Every MoQT session here rides on his QUIC stack, and we are grateful for it.
+aiomoqt runs on [aiopquic](https://github.com/gmarzot/aiopquic), a Python/Cython binding to Christian Huitema's [picoquic](https://github.com/private-octopus/picoquic). We are grateful for his work and that of all the contributors to that project.
 
 This project takes inspiration from, and has benefited from the great work done by the [OpenMOQ](https://openmoq.org/) team ([github.com/openmoq](https://github.com/openmoq)), and the continued efforts of the MOQ IETF WG.
 
