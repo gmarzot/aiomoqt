@@ -160,7 +160,7 @@ class _Wire:
     async def stream_write_drain(self, sid, data, end_stream=False):
         self.stream_write(sid, data, end_stream)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         raise AssertionError(f"stream {sid} reset ({code})")
 
     def datagram_max_payload(self):

@@ -46,7 +46,8 @@ def streams():
         completed = []
         timers.append(completed)
         track._subgroup_timers[id(peer)] = SimpleNamespace(
-            session=peer, complete=completed.append)
+            session=peer, complete=lambda sid, n, done=completed: (
+                done.append(sid) if n == _header_len(sid) else None))
         tx = track._tx_streams[id(peer)] = {}
         # Two groups, each with two open subgroup streams. Stream IDs are
         # connection-local, so both peers deliberately use the same ones.

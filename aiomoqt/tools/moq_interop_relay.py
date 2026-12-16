@@ -3010,13 +3010,15 @@ class _RelayedTrack(FanoutTrack):
             t = timers[id(d.session)] = SubgroupTimer(d.session)
         t.timeout = ms / 1000 if ms else None
 
-    def _fin(self, session, stream_id) -> None:
+    def _fin(self, session, group_key) -> None:
         """A subgroup stream to `session` is FINed: start its timer."""
         timers = self._subgroup_timers
         if timers:
             t = timers.get(id(session))
             if t is not None and t.session is session:
-                t.complete(stream_id)
+                sent = self._tx_streams.get(id(session), {}).get(group_key)
+                if sent is not None:
+                    t.complete(*sent)
 
     def _expire_cache(self) -> None:
         """Drop cached objects past MAX_CACHE_DURATION, and every object at
@@ -3150,7 +3152,7 @@ class _RelayedTrack(FanoutTrack):
             sid = entry[0]
             if reset_code is None:
                 session.stream_write(sid, b"", end_stream=True)
-                self._fin(session, sid)
+                self._fin(session, group_key)
             else:
                 self._reset(session, group_key, reset_code)
             self._streams.pop(k, None)
@@ -4164,7 +4166,7 @@ class _RelayedTrack(FanoutTrack):
             # the group end IS the FIN. Writing a marker here would be
             # inventing one the publisher never sent.
             session.stream_write(stream_id, b"", end_stream=True)
-            self._fin(session, stream_id)
+            self._fin(session, (gid, sgid))
             self._streams.pop(skey, None)
             return
         if status in (ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK):
@@ -4173,7 +4175,7 @@ class _RelayedTrack(FanoutTrack):
                 payload=b"", status=status,
                 object_id=header.next_object_id if oid is None else oid)
             session.stream_write(stream_id, buf.data, end_stream=True)
-            self._fin(session, stream_id)
+            self._fin(session, (gid, sgid))
             self._count_tx(session, len(buf.data))
             self._streams.pop(skey, None)
             return
@@ -4223,7 +4225,7 @@ class _RelayedTrack(FanoutTrack):
         if end is None:
             return
         if ended:
-            self._fin(session, entry[0])
+            self._fin(session, skey[1:])
             self._streams.pop(skey, None)
         else:
             self._reset_stream(session, skey, entry)
@@ -4303,7 +4305,7 @@ class _RelayedTrack(FanoutTrack):
         self._sent_streams[id(session)] = \
             self._sent_streams.get(id(session), 0) + 1
         if whole:
-            self._fin(session, stream_id)
+            self._fin(session, (gid, sgid))
             return True
         if first is not None:
             if end is not None:
@@ -4352,7 +4354,7 @@ class _RelayedTrack(FanoutTrack):
         def created(stream_id):
             if stream_id:
                 tx[k] = (stream_id, header_len)
-                self._fin(session, stream_id)
+                self._fin(session, k)
         if sched == "chain":
             ok = session.open_uni_stream_nowait(
                 initial=initial, priority=band, chain=alias + 1,

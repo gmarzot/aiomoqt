@@ -1,7 +1,7 @@
 """A reset subgroup stream keeps its header, exactly, so that the
 subscriber can count the stream (d22 §11.3.2): a publisher ending a track
-with streams open, and aiomoqt-relay when a subscriber leaves and when it
-passes on its publisher's reset. Two tracks on one session, over raw QUIC
+with streams open, or cutting a group from produce(), and aiomoqt-relay
+when a subscriber leaves and when it passes on its publisher's reset. Two tracks on one session, over raw QUIC
 and WebTransport."""
 import asyncio
 
@@ -81,6 +81,34 @@ async def test_a_publisher_ending_its_tracks(draft, use_quic, resets):
         for sub in subs.values():
             await asyncio.wait_for(sub.wait_closed(), 4)
         assert len(resets) == 2 == len(_aliases(resets))
+
+
+class _Producer(PublishedTrack):
+    """Groups cut after 5 objects, 10 ms apart."""
+
+    async def produce(self, out):
+        for gid in range(10_000):
+            for oid in range(5):
+                await out.write(gid, oid, b"p" * 500, group_start=oid == 0)
+                await asyncio.sleep(0.01)
+            out.reset_group()
+
+
+@_CASES
+async def test_a_producing_publisher_cutting_its_groups(
+        draft, use_quic, resets, relay_tables):  # noqa: F811
+    port = _PORT + 8 + 2 * (draft == 22) + (not use_quic)
+    async with _relay(port, use_quic, draft) as connect:
+        pub, rx = await connect(), await connect()
+        tracks = [_Producer(pub, _NS, name) for name in _NAMES]
+        for t in tracks:
+            t.attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        subs = [_Sub() for _ in _NAMES]
+        for sub, name in zip(subs, _NAMES):
+            await sub.subscribe(rx, name)
+        assert await _until(lambda: all(s.count > 20 for s in subs))
+        assert len(_aliases([r for r in resets if r[0] is pub])) == 2
 
 
 @_CASES
