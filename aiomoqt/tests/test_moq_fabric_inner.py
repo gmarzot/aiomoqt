@@ -39,8 +39,8 @@ def _h(text):
 
 
 def _obj(oid, payload=b"", status=ObjectStatus.NORMAL, sg=0, group=5,
-         ext=None):
-    return StreamObject(group, sg, oid, status, ext, payload, 128)
+         ext=None, flags=(True, False, False)):
+    return StreamObject(group, sg, oid, status, ext, payload, 128, flags)
 
 
 # -- moqx vectors ----------------------------------------------------
@@ -95,6 +95,22 @@ def test_reader_decodes_moqx_stream_byte_by_byte():
 def test_reader_decodes_subgroup_seven():
     got = SubgroupReader().feed(_h(SG7_HEADER + OBJ_HELLO))
     assert got == [_obj(0, b"hello", sg=7)]
+
+
+@pytest.mark.parametrize("first,eog", [(True, True), (True, False),
+                                       (False, True), (False, False)])
+@pytest.mark.parametrize("encoding", [16, 18, 22])
+def test_reader_gives_objects_the_headers_flags(encoding, first, eog):
+    prof = encoding_profile(encoding)
+    h = SubgroupHeader(track_alias=inner_alias(H, prof), group_id=5,
+                       subgroup_id=1, extensions_present=True,
+                       first_object=first, end_of_group=eog, prof=prof)
+    wire = bytes(h.serialize().data) + b"".join(
+        h.next_object_bytes(b"x", None, ObjectStatus.NORMAL, o)
+        for o in (3, 4))
+    flags = (first and encoding != 16, eog, False)
+    assert SubgroupReader(encoding=encoding).feed(wire) == [
+        _obj(3, b"x", sg=1, flags=flags), _obj(4, b"x", sg=1, flags=flags)]
 
 
 # -- our bytes through aiomoqt's d18 decoder --------------------------
@@ -279,10 +295,12 @@ def test_stream_round_trip_per_encoding(encoding, prof, stype):
     for i in range(len(wire)):
         got += r.feed(wire[i:i + 1])
     r.finish()
-    assert got == [_obj(0, b"a" * 10, group=9,
+    flags = (prof.vi64, False, False)
+    assert got == [_obj(0, b"a" * 10, group=9, flags=flags,
                         ext={LOC_TIMESTAMP: 1794777763064534}),
-                   _obj(4, b"b" * 300, group=9),
-                   _obj(5, status=ObjectStatus.END_OF_GROUP, group=9)]
+                   _obj(4, b"b" * 300, group=9, flags=flags),
+                   _obj(5, status=ObjectStatus.END_OF_GROUP, group=9,
+                        flags=flags)]
     buf = Buffer(data=wire, vi64=prof.vi64)
     h = SubgroupHeader.deserialize(buf, buf.pull_vint(), prof=prof)
     assert (h.track_alias, h.group_id, h.first_object) == (

@@ -812,12 +812,13 @@ def test_pull_binds_one_sink_per_track():
 
 
 def test_relay_object_fields():
+    flags = (True, True, False)
     s = relay_object(StreamObject(5, 2, 7, ObjectStatus.NORMAL, {2: 9},
-                                  b"p", 64), H)
+                                  b"p", 64, flags), H)
     assert isinstance(s, ObjectHeader)
     assert (s.object_id, s.extensions, s.status, s.payload,
             s.publisher_priority, s.stream_flags) == (
-                7, {2: 9}, ObjectStatus.NORMAL, b"p", 64, None)
+                7, {2: 9}, ObjectStatus.NORMAL, b"p", 64, flags)
     d = relay_object(DatagramObject(5, 3, ObjectStatus.NORMAL, None, b"q",
                                     32, True), H)
     assert isinstance(d, ObjectDatagram)

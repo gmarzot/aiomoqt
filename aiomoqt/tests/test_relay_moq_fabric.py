@@ -1,6 +1,6 @@
 """aiomoqt-relay as a moq-fabric node: fabric tracks to the relay's MoQT
 subscribers at d18, d20 and d22 over raw QUIC and WebTransport, two
-tracks on one session; local publishers (PUBLISH and namespace-only) to a
+tracks on one session, with their publisher's subgroup header flags; local publishers (PUBLISH and namespace-only) to a
 fabric subscriber; a fabric track in one encoding to a subscriber on
 another draft, a local publisher's draft announced and framed, a
 namespace and its empty-named track both announced; the fabric subscribe withdrawn at --pause-after and
@@ -22,7 +22,10 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.messages import ObjectStatus
+from aiomoqt.messages.data import SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop, FabricNode
+from aiomoqt.moq_fabric.inner import encoding_profile, inner_alias
+from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -219,6 +222,76 @@ async def test_moq_fabric_tracks_reach_moqt_subscribers(draft, use_quic):
                 track = relay._tracks[(NS_T, n.encode())]
                 assert relay._fabric_fed(track) and track.merge.multi
             assert relay._fabric_fed(relay._tracks[(NS_T, b"video")])
+
+
+class _Subgroup:
+    """One open subgroup of a fabric track, with the header flags given."""
+
+    def __init__(self, track, group_id, end_of_group):
+        prof = encoding_profile(track.encoding)
+        self.h = SubgroupHeader(
+            track_alias=inner_alias(track.fullname_hash, prof),
+            group_id=group_id, subgroup_id=0, extensions_present=True,
+            end_of_group=end_of_group, first_object=True, prof=prof)
+        ((_, self.proto, sns_id),) = track._sessions()
+        self.sid = self.proto._quic.get_next_available_stream_id(True)
+        self.pending = DataHeader(
+            DataType.NEW_STREAM, sns_id, track.fullname_hash, 128,
+            5000).encode() + bytes(self.h.serialize().data)
+
+    async def write(self, oid, payload, fin=False):
+        data = self.pending + self.h.next_object_bytes(
+            payload, None, ObjectStatus.NORMAL, oid)
+        self.pending = b""
+        await self.proto.send_drained(self.sid, data, fin=fin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [16, 18, 22])
+@_TRANSPORTS
+async def test_viewers_get_the_publishers_header_flags(draft, use_quic):
+    """Video's headers say end of group, audio's do not. A viewer that
+    joins inside the group gets no first-object flag."""
+    case = 90 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+
+            async def view():
+                flags = {n: [] for n in NAMES}
+                session = await connect()
+                for n in NAMES:
+                    sub = SubscribedTrack(
+                        session, NS, n, on_object=lambda m, *_a, n=n:
+                        flags[n].append((m.object_id, m.stream_flags[:2])))
+                    sub._quiet = True
+                    await sub.subscribe(timeout=5.0)
+                return flags
+
+            early = await view()
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            sgs = {n: _Subgroup(t, 5, n == "video")
+                   for n, t in tracks.items()}
+            for sg in sgs.values():
+                await sg.write(0, b"a")
+            await _until(lambda: all(early.values()))
+            late = await view()
+            for sg in sgs.values():
+                await sg.write(1, b"b", fin=True)
+            await _until(lambda: all(len(v) == 2 for v in early.values())
+                         and all(late.values()))
+            first = draft != 16
+            assert early == {
+                "video": [(0, (first, True)), (1, (first, True))],
+                "audio": [(0, (first, False)), (1, (first, False))]}
+            assert late == {"video": [(1, (False, True))],
+                            "audio": [(1, (False, False))]}
 
 
 # -- local publishers -> fabric subscriber -------------------------------
