@@ -165,6 +165,30 @@ async def test_without_the_flag_nothing_is_probed(use_quic, flow):
             assert track is not None and track.paused
 
 
+@_TRANSPORTS
+@_FLOWS
+async def test_without_the_flag_a_settled_catalog_outlasts_the_pause(
+        use_quic, flow, monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    case = 6 if flow == "announce" else 7
+    async with _relay(_port(case, use_quic), use_quic, False,
+                      flow) as connect:
+        for viewer in range(2):
+            session = await connect()
+            got = []
+
+            def keep(msg, *_a, got=got):
+                got.append(bytes(msg.payload))
+            sub, _fill = await session.join(_MSF, "catalog", on_object=keep)
+            session.register_fetch_object_handler(sub.request_id, keep)
+            await session._await_response(sub.request_id)
+            assert await _until(lambda: got, timeout=3.0), viewer
+            assert got[0] == _CATALOG
+            session.unsubscribe(sub.request_id)
+            track = relay._tracks[(_ns(_MSF), b"catalog")]
+            assert await _until(lambda: track.paused)
+
+
 _REPUBLISHED = ("probe/one", "probe/two")
 _CMAF = json.dumps({"version": 1, "tracks": [
     {"name": "video", "packaging": "cmaf"}]}).encode()

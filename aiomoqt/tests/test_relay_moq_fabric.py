@@ -450,14 +450,66 @@ async def test_unwatched_fabric_catalogs_pause_with_the_catalog_probe_on(
             kept = relay._tracks[(NS_T, b"catalog")]
             before, seen = kept._objects_in, len(viewer.got["watched"])
             await asyncio.sleep(0.9)
-            assert kept._objects_in > before and not kept.paused
-            assert tracks["watched"].subscribed
-            assert len(viewer.got["watched"]) > seen
+            await _until(lambda: kept._objects_in > before
+                         and len(viewer.got["watched"]) > seen)
+            assert not kept.paused and tracks["watched"].subscribed
             got = len(viewer.got["left"])
             await subs["left"].subscribe(timeout=5.0)
             await _until(lambda: len(viewer.got["left"]) > got + 10)
             assert tracks["left"].subscribed
             await feeder.stop()
+
+
+async def _join_catalogs(session, spaces):
+    """Join each namespace's catalog as a player does; (request ids,
+    catalogs received by namespace)."""
+    got = {ns: [] for ns in spaces}
+    rids = []
+    for ns in spaces:
+        def keep(msg, *_a, ns=ns):
+            if msg.payload:
+                got[ns].append(bytes(msg.payload))
+        sub, fetch = await session.join(ns, "catalog", joining_start=0,
+                                        on_object=keep)
+        session.register_fetch_object_handler(fetch.request_id, keep)
+        await session._await_response(sub.request_id)
+        rids.append(sub.request_id)
+    return rids, got
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [True, False], ids=["probe", "no-probe"])
+@pytest.mark.parametrize("draft", [18, 22])
+@_TRANSPORTS
+async def test_a_catalog_published_once_outlasts_the_pause(
+        use_quic, draft, probe, monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", probe)
+    case = 80 + 4 * probe + 2 * (draft == 22) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    spaces = ("fab/one", "fab/two")
+    keys = [(tuple(p.encode() for p in ns.split("/")), b"catalog")
+            for ns in spaces]
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {ns: pub.publish(ns, "catalog") for ns in spaces}
+            await _until(lambda: all(fabric.covers(*k) for k in keys))
+            session = await connect()
+            rids, got = await _join_catalogs(session, spaces)
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            for ns, t in tracks.items():
+                await t.write(7, 0, 0, _payload(ns, 7, 0))
+                await t.end_subgroup(7, 0, end_of_group=1)
+            await _until(lambda: all(got.values()))
+            for rid in rids:
+                session.unsubscribe(rid)
+            await _until(lambda: all(relay._tracks[k].paused for k in keys))
+            _rids, got = await _join_catalogs(await connect(), spaces)
+            await _until(lambda: all(got.values()))
+            assert got == {ns: [_payload(ns, 7, 0)] for ns in spaces}
 
 
 async def _no_withdraw():

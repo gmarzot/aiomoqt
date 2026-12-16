@@ -6083,7 +6083,9 @@ def _resume_paused(track, wanted=False):
     if req is None:
         return None
     session, rid, start = req
-    if track.lowered and track.largest is not None:
+    # A catalog may be published once: its cached group still holds.
+    if (track.lowered and track.largest is not None
+            and track.key[1] != CATALOG_TRACK):
         track.fence = track.largest[0]
         if track.pause_largest is not None:
             track.fence = max(track.fence, track.pause_largest[0])
