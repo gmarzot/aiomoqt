@@ -30,6 +30,9 @@ P22 = profile_for(22)
 _PROFILES = {16: P16, 18: P18, 22: P22, 23: P22}
 # Largest track alias an RFC 9000 varint carries.
 _VARINT_MAX = (1 << 62) - 1
+# A stream in this group holding one END_OF_TRACK object ends the track:
+# moq-fabric has no message for it. A track's own objects are never in it.
+TRACK_END_GROUP = _VARINT_MAX
 # Largest object payload written or accepted.
 MAX_OBJECT = 1 << 20
 # A fabric datagram frame (header + inner) stays within aiopquic's

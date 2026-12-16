@@ -5,6 +5,7 @@ callbacks, FabricSource pulls, and two tracks on one node. Sans-I/O
 against an in-memory peer, then over localhost raw QUIC on one shared
 client engine."""
 import asyncio
+import contextlib
 
 import pytest
 from aiopquic.asyncio.client import QuicClientEngine
@@ -15,7 +16,8 @@ from aiomoqt.messages.data import ObjectDatagram, ObjectHeader, SubgroupHeader
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              relay_object, track_hashes)
 from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, P16, P18, P22,
-                                   DatagramObject, StreamObject,
+                                   TRACK_END_GROUP, DatagramObject,
+                                   StreamObject,
                                    SubgroupReader, SubgroupWriter,
                                    decode_datagram, encode_datagram,
                                    inner_alias)
@@ -25,6 +27,7 @@ from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (ANNOUNCE_NAMESPACE, AnnounceInfo,
                                   DataHeader, DataType, MsgType, NodeInfo,
                                   PathItem, SubscribeInfo, WireError)
+from aiomoqt.types import MOQTStreamStopped
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -790,6 +793,135 @@ async def test_a_reset_partial_copy_leaves_the_subgroup_to_another(
     w1.session.stream_reset(11)
     assert ends[-1] == (b"video", 6, False)
     source.close()
+
+
+# -- track end ---------------------------------------------------------
+
+# A track end at draft 18: subgroup header of group 2^62-1 at priority
+# 255, then object 0, empty, with status END_OF_TRACK.
+TRACK_END = f"11ff{H:016x}ff3fffffffffffffffff00000004"
+
+
+def _track_end_bytes(sns_id, alias, status=ObjectStatus.END_OF_TRACK,
+                     encoding=18):
+    w = SubgroupWriter(alias, TRACK_END_GROUP, 0, 255, encoding)
+    return (DataHeader(DataType.NEW_STREAM, sns_id, alias, 255,
+                       5000).encode() + w.header + w.status(0, status))
+
+
+@contextlib.asynccontextmanager
+async def _pulled(monkeypatch, quiet=0.05, late=5.0, encoding=18):
+    """Video and audio pulled on one node; yields (session, {name: hash},
+    objects as (name, group, object), reported ends)."""
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", quiet)
+    monkeypatch.setattr(edge, "TRACK_END_LATE_S", late)
+    node = _node()
+    far = 0x0a0a0a0a0b0b0b0b
+    wire = _Wire(node, 1, _remote(far))
+    source = FabricSource(node)
+    got, ended, hashes = [], [], {}
+    for name in (b"video", b"audio"):
+        wire.send(MsgType.ANNOUNCE_INFO_ADV, _ann(far, NS, name, encoding))
+        h = hashes[name] = track_hashes(NS, name).fullname
+        source.register_object_handler(
+            h, lambda msg, size, ts, gid, sgid, n=name: got.append(
+                (n, gid, msg.object_id)))
+        source.register_stream_end_handler(h, lambda *a, **kw: None)
+        source.register_track_end_handler(h, lambda n=name: ended.append(n))
+        source.subscribe(NS, name)
+    try:
+        yield wire.session, hashes, got, ended
+    finally:
+        source.close()
+
+
+def test_track_end_bytes():
+    raw = bytes.fromhex(TRACK_END)
+    (obj,) = SubgroupReader().feed(raw)
+    assert (obj.group_id, obj.subgroup_id, obj.object_id, obj.status,
+            obj.payload, obj.priority) == (
+                TRACK_END_GROUP, 0, 0, ObjectStatus.END_OF_TRACK, b"", 255)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", [16, 18, 22])
+async def test_a_track_end_waits_for_the_tracks_subgroups(monkeypatch,
+                                                          encoding):
+    """One of two tracks ends with a subgroup open and another still to
+    come: both arrive whole, then the end is reported once."""
+    async with _pulled(monkeypatch, encoding=encoding) as (
+            s, hashes, got, ended):
+        hv, ha = hashes[b"video"], hashes[b"audio"]
+        data = _stream_bytes(1, hv, 5, [b"a", b"b"], encoding=encoding)
+        s.stream_data(3, data[:-8], False)
+        s.stream_data(7, _track_end_bytes(1, hv, encoding=encoding), True)
+        await asyncio.sleep(0.1)
+        assert ended == []
+        s.stream_data(3, data[-8:], True)
+        s.stream_data(11, _stream_bytes(1, hv, 6, [b"c"],
+                                        encoding=encoding), True)
+        s.stream_data(15, _stream_bytes(2, ha, 5, [b"d"],
+                                        encoding=encoding), True)
+        assert ended == []
+        await asyncio.sleep(0.2)
+        assert ended == [b"video"]
+    assert got == [(b"video", 5, 0), (b"video", 5, 1), (b"video", 5, 2),
+                   (b"video", 6, 0), (b"video", 6, 1),
+                   (b"audio", 5, 0), (b"audio", 5, 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_track_end_waits_for_late_datagrams(monkeypatch):
+    async with _pulled(monkeypatch, quiet=0.1) as (s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv), True)
+        for oid in range(4):
+            await asyncio.sleep(0.05)
+            s.datagram(DataHeader(DataType.DATAGRAM, 1, hv).encode()
+                       + encode_datagram(hv, 4, oid, b"x"))
+            assert ended == []
+        await asyncio.sleep(0.2)
+        assert ended == [b"video"] and len(got) == 4
+
+
+@pytest.mark.asyncio
+async def test_only_end_of_track_in_its_group_ends_a_track(monkeypatch):
+    """Nothing in that group reaches the handler, and no other status or
+    object there ends the track."""
+    async with _pulled(monkeypatch) as (s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv, ObjectStatus.END_OF_GROUP),
+                      True)
+        s.stream_data(7, _stream_bytes(1, hv, TRACK_END_GROUP, [b"x"]), True)
+        await asyncio.sleep(0.15)
+        assert got == [] and ended == []
+
+
+@pytest.mark.asyncio
+async def test_a_publisher_that_takes_over_keeps_the_track(monkeypatch):
+    """Subgroups that go on starting after the end are a new publisher's:
+    a later pause does not end its track."""
+    async with _pulled(monkeypatch, quiet=0.1, late=0.2) as (
+            s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv), True)
+        for gid in range(6):
+            s.stream_data(7 + 4 * gid, _stream_bytes(1, hv, gid, [b"x"]),
+                          True)
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        assert ended == [] and len(got) == 12
+
+
+@pytest.mark.asyncio
+async def test_a_hop_sends_nothing_in_the_track_end_group():
+    _, wire, _, _, hops, _ = _subscribed_edge((NS, b"video"))
+    hop = hops[(H, 1)]
+    with pytest.raises(MOQTStreamStopped):
+        await _relay_group(hop, H, TRACK_END_GROUP, [b"x"])
+    assert not wire.quic.data
+    await _relay_group(hop, H, 5, [b"x"])
+    assert len(wire.quic.data) == 1
 
 
 def test_pull_binds_one_sink_per_track():
