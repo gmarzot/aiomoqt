@@ -18,11 +18,13 @@ test_datagram_backpressure.
 import asyncio
 
 import pytest
+from aiopquic.quic.events import DatagramFrameReceived
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import ForwardingPreference, MOQTMessageType
+from aiomoqt.types import (ForwardingPreference, MOQTMessageType,
+                           SessionCloseCode)
 from aiomoqt.messages.data import ObjectDatagram
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -373,5 +375,37 @@ async def test_malformed_datagram_does_not_kill_session():
                 f"{session._close_err}")
             # ...and the parse failure was counted, not swallowed.
             assert session._dgram_parse_errors >= 0
+    finally:
+        server.close()
+
+
+@_TRANSPORTS
+async def test_datagrams_after_close_are_not_parsed(use_quic):
+    """What is still queued when a session closes is dropped, good or
+    malformed: no object, no error logged."""
+    port = _BASE_PORT + 36 + (not use_quic)
+
+    async def _on_subscribe(session, msg):
+        session.subscribe_ok(request_msg=msg, content_exists=0)
+
+    moqt = _server(port, use_quic=use_quic)
+    moqt.register_handler(MOQTMessageType.SUBSCRIBE, _on_subscribe)
+    server = await moqt.serve()
+    try:
+        async with _client(port, use_quic=use_quic).connect() as session:
+            await session.client_session_init()
+            got = []
+            session.on_object_received = lambda m, *a: got.append(m)
+            ok = await session.subscribe("late/ns", "t", wait_response=True)
+            buf = ObjectDatagram(track_alias=ok.track_alias, group_id=0,
+                                 object_id=0, payload=b"late"
+                                 ).serialize(prof=session._profile)
+            good = bytes(buf.data_slice(0, buf.tell()))
+            session.quic_event_received(DatagramFrameReceived(data=good))
+            assert len(got) == 1
+            session._close_session(SessionCloseCode.NO_ERROR, "done")
+            for data in (good, good[:2]):
+                session.quic_event_received(DatagramFrameReceived(data=data))
+            assert len(got) == 1 and session._dgram_parse_errors == 0
     finally:
         server.close()
