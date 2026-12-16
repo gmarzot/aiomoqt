@@ -74,7 +74,7 @@ class _Viewer:
     def stream_write(self, sid, data, end_stream=False):
         self._put(sid, data, end_stream)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.ring.pop(sid, None)
         self.resets[sid] = int(code)
 
@@ -216,7 +216,7 @@ async def test_a_stalled_reader_sheds_whole_groups_and_resumes_newer(lanes):
         await _settle(5)
     await _settle()
     tx = track._tx_streams[id(viewer)]
-    gids = {sid: k[0] for k, sid in tx.items()}
+    gids = {sid: k[0] for k, (sid, _) in tx.items()}
     # Shed past the deadline: reset as the expiry path would (§8).
     assert viewer.resets, viewer.resets
     assert set(viewer.resets.values()) == {

@@ -1,4 +1,5 @@
-"""Subscriber stream cleanup must leave other subscribers and FINed data alone."""
+"""Subscriber stream cleanup must leave other subscribers and FINed data alone,
+and each reset keeps its stream's header."""
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ class _Session:
         self.ring = {}
         self.fins = []
         self.resets = []
+        self.kept = {}
         self._quic = SimpleNamespace(
             tx_data_ring_used=lambda sid: self.ring.get(sid, 0))
 
@@ -19,8 +21,9 @@ class _Session:
         assert data == b"" and end_stream
         self.fins.append(sid)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.resets.append((sid, int(code)))
+        self.kept[sid] = reliable_size
         self.ring.pop(sid, None)
 
 
@@ -43,19 +46,24 @@ def streams():
         completed = []
         timers.append(completed)
         track._subgroup_timers[id(peer)] = SimpleNamespace(
-            session=peer, complete=completed.append)
+            session=peer, complete=lambda sid, n, done=completed: (
+                done.append(sid) if n == _header_len(sid) else None))
         tx = track._tx_streams[id(peer)] = {}
         # Two groups, each with two open subgroup streams. Stream IDs are
         # connection-local, so both peers deliberately use the same ones.
         for group, subgroup, sid in ((10, 0, 3), (10, 1, 7),
                                      (11, 0, 11), (11, 1, 15)):
-            tx[group, subgroup] = sid
+            tx[group, subgroup] = (sid, _header_len(sid))
             track._streams[id(peer), group, subgroup] = (sid, None)
             peer.ring[sid] = 100
         # FINed old streams: one has unsent data, the other has drained.
-        tx[9, 0], tx[9, 1] = 19, 23
+        tx[9, 0], tx[9, 1] = [(sid, _header_len(sid)) for sid in (19, 23)]
         peer.ring[19] = 50
     return track, peers, timers
+
+
+def _header_len(sid):
+    return 5 + sid
 
 
 def _peer_open(track, peer):
@@ -87,6 +95,7 @@ def test_reset_close_removes_only_target_index_and_never_refins(streams):
     assert peer.resets == [(sid, int(StreamResetCode.CANCELLED))
                            for sid in (3, 7, 11, 15)]
     assert peer.fins == timer == []
+    assert peer.kept == {sid: _header_len(sid) for sid in (3, 7, 11, 15)}
     assert id(peer) not in track._tx_streams
     assert _peer_open(track, peer) == {}
     assert _peer_open(track, other) == before
@@ -110,6 +119,7 @@ def test_shed_resets_old_open_and_undrained_finned_streams(streams):
     track._reset_streams(peer, 11)
     assert len(peer.resets) == 3
     track._reset_streams(peer, float("inf"))
+    assert peer.kept == {sid: _header_len(sid) for sid in (19, 3, 7, 11, 15)}
     assert track._tx_streams[id(peer)] == {}
     assert _peer_open(track, peer) == {}
 
@@ -120,6 +130,7 @@ def test_expiry_resets_only_the_requested_group_and_prunes_backlog(streams):
     assert track._expire(peer, 10)
     assert peer.resets == [(sid, int(StreamResetCode.DELIVERY_TIMEOUT))
                            for sid in (3, 7)]
+    assert peer.kept == {sid: _header_len(sid) for sid in (3, 7)}
     assert {k[1:] for k in _peer_open(track, peer)} == {(11, 0), (11, 1)}
     assert _peer_open(track, other) == before
     assert peer.fins == timer == other.fins == other.resets == other_timer == []
@@ -140,10 +151,10 @@ def test_failed_reset_keeps_remaining_open_streams_indexed(streams, operation):
     before = _peer_open(track, other)
     reset = peer.stream_reset
 
-    def fail_on_second_open(sid, code):
+    def fail_on_second_open(sid, code, **kw):
         if sid == 7:
             raise ConnectionError("temporary reset failure")
-        reset(sid, code)
+        reset(sid, code, **kw)
 
     def clean():
         if operation == "close":
@@ -157,7 +168,7 @@ def test_failed_reset_keeps_remaining_open_streams_indexed(streams, operation):
     with pytest.raises(ConnectionError, match="temporary reset failure"):
         clean()
     for k, (sid, _) in _peer_open(track, peer).items():
-        assert track._tx_streams[id(peer)][k[1:]] == sid
+        assert track._tx_streams[id(peer)][k[1:]][0] == sid
     peer.stream_reset = reset
     clean()
     assert (id(peer), 10, 0) not in track._streams

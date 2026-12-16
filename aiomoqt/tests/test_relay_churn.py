@@ -126,7 +126,7 @@ class _Open:
     def set_stream_priority(self, _sid, _band):
         return True
 
-    def stream_reset(self, sid, _code=0):
+    def stream_reset(self, sid, _code=0, reliable_size=0):
         self.resets.append(sid)
 
     async def open_uni_stream(self, initial=b"", priority=None,

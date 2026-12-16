@@ -51,8 +51,8 @@ def _session(draft=18):
     s._malformed_aliases = set()
     s.closed = []
     s._close_session = lambda code=0, reason="": s.closed.append(reason)
-    s.stream_stop_sending = lambda sid, code: None
-    s.stream_reset = lambda sid, code: None
+    s.stream_stop_sending = lambda sid, code, **_kw: None
+    s.stream_reset = lambda sid, code, **_kw: None
     return s
 
 
@@ -151,7 +151,7 @@ async def test_unsubscribe_leaves_a_received_track_with_the_same_alias():
     s._next_track_alias = 0
     s._send_reply = lambda rid, msg, fin=False: None
     resets = []
-    s.stream_reset = lambda sid, code: resets.append(sid)
+    s.stream_reset = lambda sid, code, **_kw: resets.append(sid)
 
     def on_object(*a, **k):
         pass

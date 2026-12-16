@@ -36,7 +36,7 @@ class _Downstream:
     async def stream_write_drain(self, sid, data, end_stream=False):
         self.writes.append((sid, len(data), end_stream))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.writes.append((sid, "reset", int(code)))
 
     def subscribe_done(self, request_id, status_code=0, stream_count=0,

@@ -763,7 +763,7 @@ class _FakeViewer:
     def stream_write(self, sid, data, end_stream=False):
         self.put(sid, data, end_stream)
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.ring.pop(sid, None)
         self.resets[sid] = int(code)
 

@@ -282,7 +282,7 @@ async def test_refused_by_the_target_across_a_transit_node():
     b = _dial([port], "B", _TapNode)
     async with t, a, b:
         await _until(lambda: len(t.connected()) == 2
-                     and all(s.remote for s in t.connected()))
+                     and len(a.connected()) == len(b.connected()) == 1)
         assert {s.alpn for s in t.connected()} == {ALPN}
         proto, sid = _open(a, b.node_id, b"hello")
         await _until(lambda: sid in proto.stopped)

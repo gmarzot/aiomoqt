@@ -4,6 +4,7 @@
 
 - A session drops datagrams that arrive after it has closed, as it does stream data; they were still parsed, delivered as objects, and logged as errors when malformed.
 - aiomoqt-relay's PUBLISH_DONE counts only the streams of the subscription it ends: after an earlier one to the track on the same session it counted those too, and the subscriber waited 5 s for them before its track ended.
+- A subgroup stream reset by a publisher or by aiomoqt-relay keeps its header (RESET_STREAM_AT, where the peer supports it): without it the subscriber could not count the stream, and learned of the track's end 5 s late.
 - aiomoqt-relay drops nothing of a subscriber with no delivery timeout (MoQT §5.2): one that falls `--lag-limit` behind (5 s), or past 4 MiB with `--lag-limit 0` or as one of those furthest behind while the send lanes are over `--cache-bytes`, has its streams reset and its subscription ended with PUBLISH_DONE TOO_FAR_BEHIND; it lost whole groups before. A subscriber with a delivery timeout is shed as before.
 - aiomoqt-relay: while the send lanes are over `--cache-bytes`, only those furthest behind (oldest unsent object first) fall back to 4 MiB, as many as bring the total back under it, instead of every lane; a subscriber keeping up is not cut for a slow one.
 - `sub_media --resubscribe` (opt-in): a media track whose subscription is ended with TOO_FAR_BEHIND is subscribed again at the live edge, at once and then 1, 2, 4 ... 30 s apart while it keeps being ended; the gap counts as lost. `SubscribedTrack.resubscribe` does this for any subscription.
