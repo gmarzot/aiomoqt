@@ -1000,28 +1000,6 @@ def test_stream_backlog_sums_transports_and_tolerates_old_aiopquic():
         "unreleased_streams": None, "rx_backlog": None}
 
 
-def test_lane_budget_warning_carries_the_stream_backlog(monkeypatch, caplog):
-    class _Lane:
-        track, bytes, tx_bytes, _budget_cut = "t", 2000, 0, False
-
-        def _oldest_born(self):
-            return None
-
-        def _set_bound(self):
-            pass
-
-    lane = _Lane()
-    monkeypatch.setattr(relay, "_lanes", {lane})
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
-    monkeypatch.setattr(relay, "_listeners", [_Handle(
-        {"sc_alive_total": 7, "rx_event_ring_count_now": 3,
-         "rx_overflow_depth_now": 2})])
-    with caplog.at_level(logging.WARNING):
-        relay._budget_lanes()
-    assert "streams unreleased 7, RX events undrained 5" in caplog.text
-
-
 # -- GC timing and --stall-trace -------------------------------------------
 
 def test_gc_timer_counts_a_forced_collection():

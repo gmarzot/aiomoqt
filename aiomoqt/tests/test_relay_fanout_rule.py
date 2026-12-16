@@ -355,50 +355,9 @@ async def test_a_member_owed_earlier_objects_still_ends_in_a_reset(
         ["fin", "fin"], ["fin", "fin"], [reset, "fin"]]
 
 
-async def test_lanes_over_budget_take_every_viewer_out(
-        fake_relay, monkeypatch, caplog):
-    """Over --cache-bytes every lane has a byte bound: all members leave
-    mid-subgroup, none joins until the lanes are back under it, and each
-    change is one log line that says so."""
-    caplog.set_level(logging.INFO, logger=relay.logger.name)
-    joins = _watch_joins(monkeypatch)
-    held = {"n": 0}
-    monkeypatch.setattr(relay, "_held_by_lanes", lambda: held["n"])
-    lines = {}
-
-    async def drive(track, viewers):
-        on = relay._fanout
-        caplog.clear()
-        await _groups(track, viewers, [0, 1], end=False)
-        assert len(track._fanout_members) == (6 if on else 0)
-        held["n"] = relay.CACHE_BUDGET_BYTES + 1
-        relay._budget_lanes()
-        relay._budget_lanes()
-        assert not track._fanout_members
-        for gid in (0, 1):
-            track.on_stream_end(gid, 0)
-        await _groups(track, viewers, [2, 3])
-        await _dgrams(track, [4])
-        assert not track._fanout_members
-        held["n"] = 0
-        relay._budget_lanes()
-        relay._budget_lanes()
-        await _groups(track, viewers, [5])
-        lines[on] = [r.getMessage() for r in caplog.records
-                     if "send lanes hold" in r.getMessage()]
-    run = await _on_off(fake_relay, lambda track: None, drive)
-    for v in run.viewers:
-        assert _joined(joins, run.track, v) == [0, 1, 5]
-        assert _ids(v) == ["fin"] * 5 and len(v.dgrams) == 2
-    assert [len(x) for x in lines.values()] == [2, 2], lines
-    assert "none in a fanout" in lines[True][0], lines
-    assert lines[True][1].endswith("and to fanout"), lines
-    assert not any("fanout" in x for x in lines[False]), lines
-
-
 async def test_without_a_deadline_only_viewers_with_a_timeout_join(
         fake_relay, monkeypatch, caplog):
-    """--lag-limit 0: a lane with no timeout has a byte bound and never
+    """--lag-limit 0: a lane with no timeout has no deadline and never
     joins, which the relay logs as fanout goes on."""
     caplog.set_level(logging.INFO, logger=relay.logger.name)
     t = _FakeTransport()

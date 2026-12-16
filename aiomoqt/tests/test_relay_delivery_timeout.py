@@ -255,7 +255,6 @@ def _new_downstream(track, before):
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_lagging_viewer_expires_while_a_healthy_one_gets_all(
         use_quic, draft, relay_tables, monkeypatch):
-    monkeypatch.setattr(relay, "LANE_BYTES", 64 << 20)
     port = _BASE_PORT + 4 * (draft == 22) + 2 * (not use_quic)
     healthy = {n: _Sub() for n in ("video", "audio")}
     lagging = {n: _Sub() for n in ("video", "audio")}
@@ -301,7 +300,6 @@ async def test_a_lagging_viewer_expires_while_a_healthy_one_gets_all(
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_subscribe_and_update_set_the_timeout(
         use_quic, draft, relay_tables, monkeypatch):
-    monkeypatch.setattr(relay, "LANE_BYTES", 64 << 20)
     port = _BASE_PORT + 50 + 4 * (draft == 22) + 2 * (not use_quic)
     subs = {n: _Sub() for n in ("video", "audio")}
     async with _relay(port, use_quic, draft) as connect:

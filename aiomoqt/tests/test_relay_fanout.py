@@ -804,7 +804,6 @@ def fake_relay(monkeypatch):
     `timed`, they have none and --lag-limit is `lag`."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
     tracks = []
 
     def make(viewers, fanout=True, lag=5.0, timed=True):
