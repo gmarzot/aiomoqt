@@ -173,6 +173,7 @@ class _LatePublisher:
     def __init__(self, insist=False):
         self.insist = insist
         self.go = asyncio.Event()
+        self.asked = 0
         self.told = []              # track names, as their FETCH is cancelled
         self.written = {}           # track name -> objects written
         self.sent_anyway = {}       # track name -> (session, stream ID)
@@ -190,6 +191,7 @@ class _LatePublisher:
 
     async def _on_fetch(self, session, msg):
         name = msg.track_name.decode()
+        self.asked += 1
         session.register_request_cancel_handler(
             msg.request_id, lambda _r: self.told.append(name))
         session.fetch_ok(request_id=msg.request_id, largest_group_id=0,
@@ -233,6 +235,7 @@ async def test_a_fetch_is_cancelled_before_its_stream_opens(draft, use_quic):
     async with _loopback(_port(18660, draft, use_quic), draft, use_quic,
                          pub) as session:
         rid = {n: _fetch(session, n, got) for n in got}
+        await _true(lambda: pub.asked == 2)
         for n in got:
             assert not await session.await_fetch_done(rid[n], timeout=0.05)
             assert not await session.await_fetch_done(rid[n], timeout=0.01)
@@ -287,16 +290,20 @@ async def test_a_repair_expired_before_its_stream_opens_is_not_sent(
     base = 18680 + 10 * (kind == "loc")
     async with _loopback(_port(base, draft, use_quic), draft, use_quic,
                          pub) as session:
-        due = asyncio.get_running_loop().time() + 0.1
+        # Long enough for the publisher to have the FETCHes before they
+        # are cancelled, also when a garbage collection falls in between.
+        repair_s = 1.0
+        due = asyncio.get_running_loop().time() + repair_s
         subs = []
         for n in ("a", "b"):
             if kind == "msfts":
-                s = MsftsTrackSubscriber(session, "ns", n, repair_s=0.1)
+                s = MsftsTrackSubscriber(session, "ns", n, repair_s=repair_s)
                 s._send_repair((0, 0, 0, 0), range(0, 1), due, session, [])
             else:
-                s = _LocRepair(LocTrackSubscriber(session, "ns", n), 0.1)
+                s = _LocRepair(LocTrackSubscriber(session, "ns", n), repair_s)
                 s._send((0, 0, 0, 0), due, session, [])
             subs.append(s)
+        await _true(lambda: pub.asked == 2)
         await _true(lambda: all(s.repairs_expired for s in subs))
         assert not session._fetch_object_handlers
         await _true(lambda: sorted(pub.told) == ["a", "b"])
