@@ -651,6 +651,9 @@ CACHE_BUDGET_BYTES = 256 * 1024 * 1024
 CACHE_BYTES = CACHE_BUDGET_BYTES // 8
 # Objects a track's cache drops at most in one go, about 0.1 ms.
 CACHE_DROP_OBJECTS = 100
+# Lanes of a track cut for the budget per loop pass: each then writes its
+# newest group.
+CUT_LANES = 4
 # Seconds of each track's newest objects the budget takes last.
 CACHE_FLOOR_S = 10.0
 # Groups below where upstream delivery began that a join backfills.
@@ -3793,8 +3796,8 @@ class _RelayedTrack(FanoutTrack):
     def _cut_lanes(self, gone, lanes=None) -> None:
         """The cache dropped its objects up to `gone`, (group, arrival),
         for the relay's budget: a lane with one of them still queued is too
-        far behind. Past RELEASE_SLICE_S the rest of `lanes` follow on the
-        next loop pass."""
+        far behind. CUT_LANES at a time; the rest of `lanes` follow on the
+        next loop passes."""
         if lanes is None:
             if gone < self._waits:
                 return
@@ -3802,17 +3805,18 @@ class _RelayedTrack(FanoutTrack):
             lanes = list(self._lanes)
         cache = self._cache
         newest = cache.edge(-1)[0] if cache else gone[0]
-        end = time.perf_counter() + RELEASE_SLICE_S
+        left = CUT_LANES
         while lanes:
+            if not left:
+                asyncio.get_running_loop().call_soon(
+                    self._cut_lanes, gone, lanes)
+                return
             lane = lanes.pop()
             first = lane.oldest_queued()
             if (first is not None and first <= gone
                     and _session_live(lane.d.session)):
                 lane.cut(gone, newest)
-                if lanes and time.perf_counter() > end:
-                    asyncio.get_running_loop().call_soon(
-                        self._cut_lanes, gone, lanes)
-                    return
+                left -= 1
         self._waits = self._oldest_waited()
 
     def _sync_cache(self) -> None:

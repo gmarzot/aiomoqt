@@ -276,8 +276,7 @@ async def test_a_mass_cut_is_spread_over_loop_passes(tracks, monkeypatch):
              for n, p in enumerate(peers, 1)]
     for gid in range(16):
         await _feed(track, gid)
-    # Each slice of the cut takes one lane.
-    monkeypatch.setattr(relay, "RELEASE_SLICE_S", -1.0)
+    monkeypatch.setattr(relay, "CUT_LANES", 1)
     passes = 0
     for oid in range(2):
         track.on_object(_obj(16, oid), 0, 0, 16, 0)
@@ -292,7 +291,6 @@ async def test_a_mass_cut_is_spread_over_loop_passes(tracks, monkeypatch):
             assert lane.sheds == 1 and lane.floor == 16 and lane.objects <= 2
         else:
             assert lane.stopped and peer.kinds("done") == [("done", _BEHIND)]
-    monkeypatch.setattr(relay, "RELEASE_SLICE_S", 0.002)
     await _settle()
     assert not relay._unfreed
 
