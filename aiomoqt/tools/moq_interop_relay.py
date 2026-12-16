@@ -30,12 +30,12 @@ Limits:
     loses its oldest group, taken first from tracks holding more than
     their newest CACHE_FLOOR_S seconds (at least --lag-limit plus one
     group), then the largest track what it holds past its eighth, oldest
-    objects first; never the live group of a subscribed track or the
-    newest group of a catalog whose publisher is live: enough to answer a
-    FETCH, standalone or joining, over what it still holds; a late
-    subscriber starts at the live edge. Past CACHE_BUDGET_BYTES +
-    CACHE_BYTES the largest track's live group loses its oldest objects
-    too. A replay owed objects the cache no longer holds resets that
+    objects first. Within its eighth a subscribed track keeps its live
+    group, and a catalog whose publisher is live its newest: enough to
+    answer a FETCH, standalone or joining, over what it still holds; a
+    late subscriber starts at the live edge. Past CACHE_BUDGET_BYTES +
+    CACHE_BYTES the largest live group loses its oldest objects too. A
+    replay owed objects the cache no longer holds resets that
     subgroup stream rather than FIN it.
     Cache and lanes charge each object its payload, its properties and
     a per-record overhead (retained_object_bytes).
@@ -1994,6 +1994,7 @@ class _RelayLane(SendLane):
         at the next; without a delivery timeout the subscription ends."""
         self._gone, self._held = gone, self.bytes + self.tx_bytes
         self.cool(time.monotonic())
+        self.track._fanout_leave_session(self._sid, "cut")
         if self.may_drop:
             self.cut_code = StreamResetCode.CANCELLED
             self._shed((gid,))
@@ -2426,6 +2427,9 @@ class _RelayedTrack(FanoutTrack):
         self._state_floor = 0
         # The newest group, and when its first object arrived.
         self._newest = (-1, 0.0)
+        # Lanes whose objects arrived before this drain from before a
+        # restart: none of them are in the cache.
+        self._since = 0.0
         # (group, arrival): no lane has an older live object queued.
         self._waits = (-1, 0.0)
         # Bytes past CACHE_BYTES the cache may hold before the lanes are
@@ -3073,6 +3077,7 @@ class _RelayedTrack(FanoutTrack):
         self._cache_bytes = self._slack = 0
         self._born_floor = float("inf")
         self._newest = self._waits = (-1, 0.0)
+        self._since = time.monotonic()
 
     def _release_publish(self) -> None:
         """Drop the PUBLISH's handlers on the publisher's session, unless a
@@ -3787,11 +3792,14 @@ class _RelayedTrack(FanoutTrack):
 
     def _oldest_waited(self) -> tuple:
         """(group, arrival) of the oldest live object a lane has queued, at
-        most the newest cached: the next to be queued is no older."""
+        most the newest cached: the next to be queued is no older. A late
+        object of an older group than its lane's first is not looked for:
+        the cache may drop it while it is queued."""
         if not self._cache:
             return (-1, 0.0)
-        return min([self._cache.edge(-1), *filter(None, (
-            lane.oldest_queued() for lane in self._lanes))])
+        waits = [lane.oldest_queued() for lane in self._lanes]
+        return min([self._cache.edge(-1), *(
+            w for w in waits if w is not None and w[1] >= self._since)])
 
     def _cut_lanes(self, gone, lanes=None) -> None:
         """The cache dropped its objects up to `gone`, (group, arrival),
@@ -3814,6 +3822,7 @@ class _RelayedTrack(FanoutTrack):
             lane = lanes.pop()
             first = lane.oldest_queued()
             if (first is not None and first <= gone
+                    and first[1] >= self._since
                     and _session_live(lane.d.session)):
                 lane.cut(gone, newest)
                 left -= 1
@@ -6893,9 +6902,7 @@ def parse_args(argv=None):
                              "worker, and datagram objects with one "
                              "fanout_datagram(), the rest by their send "
                              "lanes. One that falls behind keeps to its lane "
-                             "for its deadline; so do those furthest behind "
-                             "while the lanes are over --cache-bytes, and "
-                             "with --lag-limit 0 "
+                             "for its deadline; so do, with --lag-limit 0, "
                              "those with no OBJECT_DELIVERY_TIMEOUT or "
                              "MAX_CACHE_DURATION. A "
                              "subscriber at its link limit may get slightly "

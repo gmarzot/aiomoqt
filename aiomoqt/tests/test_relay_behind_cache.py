@@ -89,13 +89,13 @@ async def test_one_with_a_timeout_sheds_to_the_newest_group(tracks, caplog):
     fast, slow = _Fake(), _Fake(blocked=True)
     _join(track, fast, 1, 60_000)
     lane = track._lane(_join(track, slow, 2, 60_000))
-    gid = 0
-    while not lane.sheds:
-        await _feed(track, gid)
-        gid += 1
+    # It has the whole budget, 8 times a track's share.
+    gid = 64 // _GROUP + 1
+    for g in range(gid):
+        assert not lane.sheds, g
+        await _feed(track, g)
         assert relay._budget.bytes <= relay.CACHE_BUDGET_BYTES
-    # It had the whole budget, 8 times a track's share.
-    assert gid == 64 // _GROUP + 1, gid
+    assert lane.sheds == 1
     assert lane.floor == gid - 1 and not slow.kinds("done")
     assert [it[0] for it in lane.items if it[0] != "CUT"] == (
         [gid - 1] * _GROUP)
@@ -116,12 +116,12 @@ async def test_one_without_a_timeout_is_ended_and_loses_nothing(tracks):
     fast, slow = _Fake(), _Fake(blocked=True)
     _join(track, fast, 1)
     d = _join(track, slow, 2)
-    gid = 0
-    while d in track.downstream:
-        await _feed(track, gid)
-        gid += 1
+    gid = 64 // _GROUP + 1
+    for g in range(gid):
+        assert d in track.downstream, g
+        await _feed(track, g)
         assert relay._budget.bytes <= relay.CACHE_BUDGET_BYTES
-    assert gid == 64 // _GROUP + 1, gid
+    assert d not in track.downstream
     assert slow.kinds("done") == [("done", _BEHIND)]
     assert d.lane.shed == d.lane.sheds == 0
     assert len(fast.kinds("data")) == gid * _GROUP and not fast.kinds("reset")
@@ -236,6 +236,27 @@ async def test_a_restarted_track_asks_the_lanes_again(tracks):
     track._slack = 7
     track._restart(0, 0)
     assert track._waits < (0, 0.0) and not track._slack
+
+
+async def test_a_lane_draining_from_before_a_restart_is_left_alone(tracks):
+    track = tracks()
+    old = _Fake(blocked=True)
+    lane = track._lane(_join(track, old, 1))
+    await _feed(track, 5)
+    track._restart(0, 0)
+    assert lane.final and lane in track._lanes and lane.objects == 3
+    track.add_downstream(_Fake(), 2, 2)
+    # Its groups pass the old lane's, and the cache has gone on for long.
+    for gid in range(24):
+        track.on_object(_obj(gid, 0), 0, 0, gid, 0)
+        await _settle(6)
+    assert track._cache_bytes <= relay.CACHE_BYTES
+    track._give_back()
+    assert lane.objects == 3 and not old.kinds("done")
+    old.gate.set()
+    await _settle()
+    assert len(old.kinds("data")) == 4
+    assert old.kinds("done") == [("done", int(SubscribeDoneCode.TRACK_ENDED))]
 
 
 async def test_a_viewer_keeping_up_costs_no_lane_scan_per_object(
@@ -425,7 +446,7 @@ async def test_slow_viewers_are_held_to_the_cache(
             first = min(sheds.objects)
             if clean and k != first:
                 assert sheds.objects[k] == set(range(_GROUP_LIVE)), k
-        assert {c for clean, c in sheds.ends.values() if not clean} <= {
+        assert {c for clean, c in sheds.ends.values() if not clean} == {
             StreamResetCode.CANCELLED}, sheds.ends
     assert fast_sheds == [0, 0]
     ended = [r.getMessage() for r in caplog.records
