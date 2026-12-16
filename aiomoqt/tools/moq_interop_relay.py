@@ -42,7 +42,8 @@ Limits:
     a per-record overhead (retained_object_bytes).
   * Upstream Forward State is raised for a forwarding subscriber and
     lowered again once none has forwarded for --pause-after seconds;
-    a --catalog-probe catalog published to this relay keeps flowing.
+    --catalog-probe keeps following the catalog of a broadcast announced
+    or published to this relay.
   * A track matching an --active-tracks rule is never paused: it keeps
     flowing, and cached, with no subscriber until its publisher ends it.
     One PUBLISHed with FORWARD 0 waits for its first forwarding subscriber.
@@ -4935,10 +4936,12 @@ def _probe_wanted(ns) -> bool:
 
 
 def _probing(track) -> bool:
-    """--catalog-probe forwards this catalog with no subscriber; one the
-    fabric feeds is probed by the relay it was published to."""
-    return (_catalog_probe and track.key[1] == CATALOG_TRACK
-            and _probe_wanted(track.key[0]) and not _fabric_fed(track))
+    """--catalog-probe follows this catalog and its updates, subscriber or
+    not: its broadcast is announced or published to this relay."""
+    ns, name = track.key
+    return (_catalog_probe and name == CATALOG_TRACK and _probe_wanted(ns)
+            and (_local_published(track)
+                 or any(map(_session_live, _announced.get(ns, ())))))
 
 
 async def _probe_catalog_head(track) -> None:
@@ -6821,8 +6824,9 @@ def parse_args(argv=None):
                         help="Pause a track upstream (Forward State 0) once "
                              "no subscriber has forwarded it for SEC "
                              "seconds; the next subscriber resumes it. "
-                             "--catalog-probe catalogs published to this "
-                             "relay and --active-tracks matches keep flowing. "
+                             "--active-tracks matches keep flowing, and with "
+                             "--catalog-probe so does the catalog of a "
+                             "broadcast announced or published to this relay. "
                              f"0 = never. Default: {PAUSE_AFTER_S:g}")
     parser.add_argument("--active-tracks", action="append", default=[],
                         type=_active_rule, metavar="NS[,TRACK]",
