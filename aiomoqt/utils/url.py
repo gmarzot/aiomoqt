@@ -7,7 +7,7 @@ Scheme determines transport:
 Default ports: moqt:// -> 443, https:// -> 443
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 
 
@@ -125,3 +125,26 @@ def parse_relay_url(url: str, force_quic: bool = False,
         )
     else:
         raise ValueError(f"unsupported scheme: {scheme}:// (use moqt:// or https://)")
+
+
+def goaway_urls(uri: Optional[str], url: str) -> List[str]:
+    """Where to go on after a GOAWAY on a session dialled at `url`, in the
+    order to try: its New Session URI, that host and port over the other
+    transport (a server tells them apart by ALPN), then `url`. A URI of
+    another scheme counts as https; one without a host, or none, leaves
+    `url` alone."""
+    scheme, sep, rest = (uri or "").strip().partition("://")
+    scheme = scheme.lower()
+    urls = []
+    if sep:
+        rest = rest.split("#", 1)[0]
+        order = ("moqt", "https") if scheme == "moqt" else ("https", "moqt")
+        for s in order:
+            try:
+                parse_relay_url(f"{s}://{rest}")
+            except ValueError:
+                continue
+            urls.append(f"{s}://{rest}")
+    if url not in urls:
+        urls.append(url)
+    return urls
