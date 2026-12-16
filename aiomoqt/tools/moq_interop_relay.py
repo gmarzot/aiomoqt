@@ -906,7 +906,7 @@ class _Downstream:
                  "fills", "filling", "range_params", "filters", "lane",
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
-                 "reply_start", "key", "streams_before")
+                 "reply_start", "key", "streams_before", "restart")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -955,6 +955,9 @@ class _Downstream:
         self.subgroup_timeout = 0
         # Streams of the track its session was sent before it.
         self.streams_before = 0
+        # Called instead of ending it with TOO_FAR_BEHIND, for a peer that
+        # can't be told.
+        self.restart = None
         # What its lane sent, counted with --trace-subscribers.
         self.objects_sent = self.bytes_sent = 0
         self.largest_sent = None
@@ -2893,7 +2896,10 @@ class _RelayedTrack(FanoutTrack):
 
     def _end_too_far(self, d, reason) -> None:
         """End `d` with TOO_FAR_BEHIND: its streams reset, then
-        PUBLISH_DONE."""
+        PUBLISH_DONE; or restart it."""
+        if d.restart is not None and not self._finished:
+            d.restart()
+            return
         if d in self.downstream:
             self.downstream.remove(d)
             self._ds_ver += 1
@@ -6868,7 +6874,9 @@ def parse_args(argv=None):
                              "no delivery timeout, with TOO_FAR_BEHIND, "
                              "once its oldest unsent live object is SEC "
                              "seconds old; nothing of it is dropped "
-                             "(§5.2). With only a SUBGROUP_DELIVERY_TIMEOUT, "
+                             "(§5.2). A moq-fabric peer goes on from the "
+                             "next group instead. "
+                             "With only a SUBGROUP_DELIVERY_TIMEOUT, "
                              "drop its live objects older than SEC, "
                              "resetting the subgroup with DELIVERY_TIMEOUT, "
                              "and shed whole groups. Cache replays are "
@@ -9536,16 +9544,19 @@ class _Fabric:
             if e.track is not None:
                 self._add_hop(e, hop)
 
-    def _add_hop(self, e, hop) -> None:
-        """Join the fan-out live."""
+    def _add_hop(self, e, hop, start=None) -> None:
+        """Join the fan-out live, or at group `start`."""
         track = e.track
         if track.find(hop, None) is not None or track.finished:
             return
-        d = track.add_downstream(hop, hop.track_alias, None)
+        window = _UNFILTERED if start is None else ((start, 0), None)
+        d = track.add_downstream(hop, hop.track_alias, None, window=window)
         d.timeout = e.timeout_ms
+        d.restart = partial(self._restart_hop, e, hop)
         logger.info(f"relay: fabric session {hop.session_id} "
                     f"({self._peer_text(hop.session_id)}) joins {e.key} "
-                    f"-> fanout={len(track.downstream)}")
+                    + ("" if start is None else f"at group {start} ")
+                    + f"-> fanout={len(track.downstream)}")
         self._hop_event("hop_joined", e, hop.session_id)
         _resume_paused(track)
 
@@ -9555,14 +9566,26 @@ class _Fabric:
             return
         hop.close()
         if e.track is not None:
-            d = e.track.find(hop, None)
-            if d is not None:
-                self._tx_objects[sid] += d.objects_sent
-            e.track.drop_session(hop)
-        if e.track is not None:
-            logger.info(f"relay: fabric session {sid} leaves {e.key} "
-                        f"-> fanout={len(e.track.downstream)}")
-            self._hop_event("hop_left", e, sid)
+            self._leave(e, hop)
+
+    def _leave(self, e, hop) -> None:
+        """Take `hop` out of the fan-out."""
+        sid, d = hop.session_id, e.track.find(hop, None)
+        if d is not None:
+            self._tx_objects[sid] += d.objects_sent
+        e.track.drop_session(hop)
+        logger.info(f"relay: fabric session {sid} leaves {e.key} "
+                    f"-> fanout={len(e.track.downstream)}")
+        self._hop_event("hop_left", e, sid)
+
+    def _restart_hop(self, e, hop) -> None:
+        """Drop what a peer too far behind is owed and go on from the next
+        group: moq-fabric has no message to end its subscribe."""
+        live = e.track.largest
+        e.track._reset_streams(hop, float("inf"),
+                               StreamResetCode.TOO_FAR_BEHIND)
+        self._leave(e, hop)
+        self._add_hop(e, hop, None if live is None else live[0] + 1)
 
     def _hop_event(self, kind, e, sid) -> None:
         self.node.record(kind, self.node.sessions.get(sid),

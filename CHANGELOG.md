@@ -13,6 +13,7 @@
 - aiomoqt-relay: a fill or draft 18 joining FETCH ranked before live gives way once live has waited 3/4 of the subscription's budget (delivery timeout, else `--lag-limit`), and ends at its first object older than it.
 - SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks the fill (rule 1), at aiomoqt-relay and at publishers.
 - `aiomoqt.moq_fabric` also speaks `moq-fabric-02`, chosen per peer, so one fabric can mix it with `moq-fabric-01` and `moq-fabric`. A transit node forwards node channels; a channel to a node that serves none, as aiomoqt-relay, is stopped at once.
+- moq-fabric: a peer that sets no delivery timeout and falls `--lag-limit` behind goes on from the next group; aiomoqt-relay stopped sending it the track for good, with no word to it.
 - moq-fabric: where peers form a loop, a subscriber that leaves is forgotten at once; a node could keep it listed, and aiomoqt-relay kept the track running, until the peer session closed.
 - `aiomoqt.moq_fabric` carries the moq-fabric scope ID (ALPN `moq-fabric-01`) and still peers with 0.1.3 (`moq-fabric`) in scope 0; aiomoqt-relay's clients are all in scope 0.
 - A refused FETCH (drafts 16 and 18) no longer leaves its completion pending: `await_fetch_done()` returns False at once instead of waiting out its timeout, and the session keeps no entry for it.
