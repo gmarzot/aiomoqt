@@ -264,7 +264,7 @@ class _Fake:
         if end_stream:
             self.log.append(("fin", sid))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.log.append(("reset", sid, int(code)))
 
     def subscribe_done(self, request_id, status_code=0, stream_count=0,
