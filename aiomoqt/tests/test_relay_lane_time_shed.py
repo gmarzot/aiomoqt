@@ -129,7 +129,6 @@ def lanes(monkeypatch):
     is `_DEADLINE`, isolated from the relay's tables."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
     tracks = []
 
     def make(viewer, name=b"video"):
@@ -358,40 +357,6 @@ async def test_a_catalog_lane_never_sheds_its_newest_group(lanes, name, keeps):
         assert any(it[0] == 4 and it[5] is not None for it in lane.items)
     else:
         assert lane.floor == 5, lane.floor
-
-
-async def test_lanes_over_the_budget_are_held_to_lane_bytes(
-        lanes, monkeypatch, caplog):
-    caplog.set_level(logging.INFO, logger="aiomoqt.relay")
-    monkeypatch.setattr(relay, "LANE_BYTES", 50_000)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 20_000)
-    viewer = _Viewer(take=False)
-    _track, lane = lanes(viewer)
-    t = time.monotonic()
-    for oid in range(3):
-        _offer(lane, _obj(0, oid, 10_000, t))
-        t += 0.01
-    await _settle(5)
-    assert lane.bound == 0 and lane.sheds == 0
-    relay._budget_lanes()
-    assert relay._lanes_over_budget and lane.bound == 50_000
-    # Well inside the deadline, but past the cap.
-    for gid in range(1, 4):
-        for oid in range(3):
-            _offer(lane, _obj(gid, oid, 10_000, t))
-            t += 0.01
-    assert lane.sheds == 1 and lane.floor >= 2, lane.floor
-    assert lane.bytes <= 50_000
-    viewer.take = True
-    viewer.gate.set()
-    await _settle()
-    # A shed at the cap is not a deadline drop.
-    assert viewer.resets and set(viewer.resets.values()) == {
-        int(StreamResetCode.CANCELLED)}, viewer.resets
-    msgs = [r.getMessage() for r in caplog.records
-            if r.levelno == logging.WARNING and "resetting" in r.getMessage()]
-    assert len(msgs) == 1, msgs
-    assert "at its 50000-byte cap (send lanes over --cache-bytes)" in msgs[0]
 
 
 async def test_the_shed_warning_states_the_time_behind(lanes, caplog):

@@ -11,13 +11,11 @@ Limits:
   * Authorization only with --auth-key: SETUP and each request are
     checked against CAT grants. No rate limiting.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet, or when it is among
-    those furthest behind while the lanes together hold more than
-    --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
-    streams reset, or with no delivery timeout its subscription.
+    subscriber. The live objects a lane has queued are in its track's
+    cache too, so --cache-bytes bounds both: a subscriber still to be
+    sent an object the cache drops, or behind its deadline, loses whole
+    groups, their streams reset, or with no delivery timeout its
+    subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
@@ -26,16 +24,18 @@ Limits:
     way, with a randomized Retry Interval. Sessions already subscribed may
     add tracks.
   * A recent-object cache bounded by memory: --cache-bytes across all
-    tracks, an eighth of it per track (CACHE_BYTES), and the publisher's
+    tracks, an eighth of it per track (CACHE_BYTES), more while a send
+    lane waits for its oldest objects, and the publisher's
     MAX_CACHE_DURATION. Past the budget the least recently used track
     loses its oldest group, taken first from tracks holding more than
     their newest CACHE_FLOOR_S seconds (at least --lag-limit plus one
-    group), never the live group of a subscribed track or the newest
-    group of a catalog whose publisher is live: enough to answer a
+    group), then the largest track what it holds past its eighth, oldest
+    objects first; never the live group of a subscribed track or the
+    newest group of a catalog whose publisher is live: enough to answer a
     FETCH, standalone or joining, over what it still holds; a late
     subscriber starts at the live edge. Past CACHE_BUDGET_BYTES +
-    CACHE_BYTES the largest live group is dropped and the rest of it
-    goes uncached. A
+    CACHE_BYTES the largest track's live group loses its oldest objects
+    too. A
     replay owed objects the cache no longer holds resets that subgroup
     stream rather than FIN it.
     Cache and lanes charge each object its payload, its properties and
@@ -53,13 +53,12 @@ Limits:
     DELIVERY_TIMEOUT and skipping the rest of the group. A subscriber
     whose oldest unsent live object, in the lane or still in the
     transport, is past that deadline sheds whole groups, also reset with
-    DELIVERY_TIMEOUT; a catalog track keeps its newest. Once the lanes
-    together pass --cache-bytes, those furthest behind (oldest unsent
-    arrival first) are also held to LANE_BYTES, as many as it takes to
-    bring the lanes back under it, shedding with CANCELLED. A subscriber
-    with no delivery timeout loses nothing (§5.2): where it would, at
-    --lag-limit seconds behind or past LANE_BYTES, its streams are reset
-    and its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    DELIVERY_TIMEOUT; a catalog track keeps its newest. One still to be
+    sent a live object the cache drops for --cache-bytes sheds the same
+    way, with CANCELLED. A subscriber with no delivery timeout loses
+    nothing (§5.2): where it would, its streams are reset and its
+    subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's
+    MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
     goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -72,11 +71,9 @@ Limits:
     and alias per worker a track's datagrams. A subscriber joins at a
     subgroup's start, or at any datagram, if it takes every object from
     there on unchanged, its lane has nothing outstanding for that group
-    or later and no byte bound, and it has not fallen behind (late, shed
-    or its transport ring full) within its deadline. It leaves for its lane
-    at once when any of that ends. A lane with no deadline (--lag-limit 0
-    and no timeout) has a byte bound, as do those held to LANE_BYTES over
-    --cache-bytes.
+    or later, and it has a deadline (none with --lag-limit 0 and no
+    timeout) and has not fallen behind (late, shed or its transport ring
+    full) within it. It leaves for its lane at once when any of that ends.
     A subscriber at its link limit may get slightly less video than with
     lanes. Off with --trace-subscribers.
   * Namespace tables are in memory and global to the process.
@@ -194,7 +191,7 @@ from aiomoqt.types import (
     SubscribeDoneCode,
     parse_draft_spec, to_stream_priority,
 )
-from aiomoqt.delivery import (LANE_BYTES, LANE_STALL_S, MAX_OBJECT_ID,
+from aiomoqt.delivery import (LANE_STALL_S, MAX_OBJECT_ID,
                               DEFAULT_GROUP_ORDER_PROPERTY, FillStreams,
                               SendLane, SubgroupTimer, default_group_order,
                               live_rank, properties_charge,
@@ -780,58 +777,8 @@ def _kib(n) -> str:
     return f"{n >> 20} MiB" if n % (1 << 20) == 0 else f"{n >> 10} KiB"
 
 
-def _held_by_lanes() -> int:
-    """Bytes the send lanes hold. A track's lanes queue the same objects, so
-    each track counts its longest queue; transport backlog is per lane."""
-    queued: dict = {}
-    transport = 0
-    for lane in _lanes:
-        if lane.bytes > queued.get(lane.track, 0):
-            queued[lane.track] = lane.bytes
-        transport += lane.tx_bytes
-    return sum(queued.values()) + transport
-
-
-def _behind_first(lane) -> tuple:
-    born = lane._oldest_born()
-    return (born is None, born or 0.0)
-
-
-def _budget_lanes() -> None:
-    """Once the lanes are over --cache-bytes, and until they are back under
-    7/8 of it, hold to LANE_BYTES those furthest behind, oldest unsent
-    arrival first, as many as it takes to bring them under 7/8."""
-    global _lane_bytes, _lanes_over_budget
-    _lane_bytes = held = _held_by_lanes()
-    floor = CACHE_BUDGET_BYTES * 7 // 8
-    over = held > (floor if _lanes_over_budget else CACHE_BUDGET_BYTES)
-    if over != _lanes_over_budget:
-        _lanes_over_budget = over
-        fanout = _fanout_on()
-        if over:
-            logger.warning(f"relay: send lanes hold {held} bytes, over "
-                           f"--cache-bytes: those furthest behind are back "
-                           f"to {LANE_BYTES} bytes"
-                           f"{', none in a fanout' if fanout else ''}"
-                           f"{_stream_backlog_note()}")
-        else:
-            logger.info(f"relay: send lanes hold {held} bytes: back to "
-                        f"their deadlines{' and to fanout' if fanout else ''}")
-    elif not over:
-        return
-    excess = held - floor if over else 0
-    for lane in sorted(_lanes, key=_behind_first) if over else list(_lanes):
-        cut = excess > 0
-        if cut:
-            excess -= max(0, lane.bytes + lane.tx_bytes - LANE_BYTES)
-        if cut != lane._budget_cut:
-            lane._budget_cut = cut
-            lane._set_bound()
-
-
 def _check_lanes() -> None:
     now = time.monotonic()
-    _budget_lanes()
     for lane in list(_lanes):
         lane.check(now, LANE_STALL_S)
 
@@ -1321,6 +1268,10 @@ class _ObjectCache:
             k, j = self._at(self._fblk[i], self._fseq[i])
         return self._born[k][j]
 
+    def edge(self, n):
+        """(group, arrival) of the first (0) or the last (-1) object."""
+        return self._gid[-1 if n else self._h], self.born(n)
+
     def group_count(self) -> int:
         return len(self._gid) - self._h
 
@@ -1609,14 +1560,18 @@ class _ObjectCache:
                 recs.sort(key=lambda r: r[2])
                 self._readd(recs)
 
-    def popleft(self):
-        """Drop the first object; returns its (group, object, cost)."""
+    def popleft(self, before=None):
+        """Drop the first object; returns its (group, object, cost). None,
+        dropping nothing, unless it is older than `before`, a (group,
+        arrival)."""
         h = self._h
         b, s = self._fblk[h], self._fseq[h]
         k, j = self._at(b, s)
         cols = self._cols[k]
         x = j * _STRIDE
         gid = cols[x]
+        if before is not None and (gid, self._born[k][j]) >= before:
+            return None
         cost = retained_object_bytes(self._pay[k][j]) + cols[x + _CHARGE]
         out = (gid, cols[x + 2], cost)
         self._n -= 1
@@ -1682,15 +1637,16 @@ class _ObjectCache:
 
 class _CacheBudget:
     """Cache bytes across all tracks, held to CACHE_BUDGET_BYTES by
-    dropping the oldest group of the least recently used track, first
-    from tracks above their floor."""
+    dropping the oldest group of the least recently used track above its
+    floor, else what the largest track holds past CACHE_BYTES, else the
+    oldest group of any."""
 
     def __init__(self) -> None:
         # Tracks holding cached objects, least recently used first.
         self.lru: OrderedDict = OrderedDict()
         self.bytes = 0
         self.evictions = 0
-        # Live groups dropped at the hard ceiling.
+        # Times a live group lost its oldest objects at the hard ceiling.
         self.truncations = 0
         self._overrun = False
 
@@ -1704,18 +1660,22 @@ class _CacheBudget:
         self.lru.pop(track, None)
 
     def enforce(self) -> None:
-        while self.bytes > CACHE_BUDGET_BYTES:
+        while self.bytes > CACHE_BUDGET_BYTES and self.lru:
             victim = next((t for t in self.lru if t._evictable()
-                           and t._above_floor()), None) or next(
-                (t for t in self.lru if t._evictable()), None)
-            if victim is None and self.bytes > CACHE_BUDGET_BYTES + CACHE_BYTES:
-                largest = max(self.lru, key=lambda t: t._cache_bytes,
-                              default=None)
-                if largest is not None:
-                    largest._truncate_live()
-                    self.truncations += 1
-                    continue
+                           and t._above_floor()), None)
             if victim is None:
+                largest = max(self.lru, key=lambda t: t._cache_bytes)
+                if largest._cache_bytes > CACHE_BYTES:
+                    largest._give_back()
+                    continue
+                victim = next((t for t in self.lru if t._evictable()), None)
+            if victim is not None:
+                victim._drop_oldest_group()
+                self.evictions += 1
+            elif self.bytes > CACHE_BUDGET_BYTES + CACHE_BYTES:
+                largest._give_back()
+                self.truncations += 1
+            else:
                 if not self._overrun:
                     self._overrun = True
                     logger.warning(
@@ -1723,8 +1683,6 @@ class _CacheBudget:
                         f"{CACHE_BUDGET_BYTES}-byte budget: the rest is "
                         f"subscribed tracks' live groups")
                 return
-            victim._drop_oldest_group()
-            self.evictions += 1
         self._overrun = False
 
 
@@ -1781,11 +1739,6 @@ _lane_due: list = []
 _lane_seq = itertools.count()
 # (time, future) the lane timer sleeps to, None while it runs.
 _lane_wake = None
-# What the lanes hold, and whether that is over --cache-bytes.
-_lane_bytes = 0
-_lanes_over_budget = False
-# The listeners' serve() handles, for the transport readout in lane warnings.
-_listeners: list = []
 
 
 def _tightest(*limits):
@@ -1796,9 +1749,9 @@ def _tightest(*limits):
 def _item(gid, live, sgid, oid, payload, exts, prio, status, shape,
           encoded=None, cost=None, born=None) -> tuple:
     """A SendLane item for a relayed object, or for a stream marker when
-    `oid` is None. `live` objects count against LANE_BYTES, a cache
-    replay does not; `cost` is the object's retained_object_bytes, when
-    already known; `born` its arrival time, None to never expire it."""
+    `oid` is None. `live` is False for a cache replay; `cost` is the
+    object's retained_object_bytes, when already known; `born` its arrival
+    time, None to never expire it."""
     if cost is None:
         cost = 0 if oid is None else retained_object_bytes(payload, exts)
     return (gid, cost, live, born, sgid, oid, payload, exts, prio, status,
@@ -2062,14 +2015,12 @@ class _RelayLane(SendLane):
     not been sent is more than `deadline` old, counting what the
     transport still holds of the track's streams: check_time(), run when
     that object reaches the deadline, marks it late, the next object
-    offered confirms. By bytes, past LANE_BYTES, only without a deadline
-    or while it is among the furthest behind over --cache-bytes. A failed
-    write drops the subscriber."""
+    offered confirms. It also sheds once the track's cache drops a live
+    object it has queued: cut(). It has no byte bound. A failed write drops
+    the subscriber."""
 
     log = logger
     prefix = "relay: "
-    # Held to LANE_BYTES, being among the furthest behind over --cache-bytes.
-    _budget_cut = False
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2085,11 +2036,12 @@ class _RelayLane(SendLane):
         self._cold_until = 0.0
         # Its deadline is a delivery timeout, not --lag-limit.
         self.timed = False
-        # The last shed's cause: byte cap, else seconds behind; bytes held.
-        self._capped = False
+        # The last shed's cause: the (group, arrival) the cache dropped up
+        # to, else seconds behind; bytes held.
+        self._gone = None
         self._behind = 0.0
         self._held = 0
-        super().__init__(writer, max_bytes=LANE_BYTES)
+        super().__init__(writer, max_bytes=0)
         self.on_too_far_behind = track.too_far_behind
         writer.lane = self
         self.track = track
@@ -2106,18 +2058,13 @@ class _RelayLane(SendLane):
         if self.d is not None:
             self.d.objects_sent += 1
 
-    def _set_bound(self) -> None:
-        # 0: no byte bound.
-        self.bound = (LANE_BYTES if self._budget_cut
-                      or self._deadline is None else 0)
-        if self.bound:
-            self.track._fanout_leave_session(self._sid, "bounded")
-
     @SendLane.deadline.setter
     def deadline(self, value) -> None:
         SendLane.deadline.fset(self, value)
-        if self._deadline is not None:
-            track = self.track
+        track = self.track
+        if self._deadline is None:
+            track._fanout_leave_session(self._sid, "no deadline")
+        else:
             track._mark_s = max(track._mark_s, self._deadline / LANE_MARKS)
         # The crossing may come sooner.
         _due_lane(self, time.monotonic())
@@ -2149,10 +2096,28 @@ class _RelayLane(SendLane):
                         else track._tx_born).get(sid)
             if born is not None:
                 return born
+        first = self.oldest_queued()
+        return None if first is None else first[1]
+
+    def oldest_queued(self):
+        """(group, arrival) of the oldest live object queued, None for
+        none."""
         for it in self.items:
             if it[0].__class__ is not str and it[3] is not None and it[2]:
-                return it[3]
+                return it[0], it[3]
         return None
+
+    def cut(self, gone, gid) -> None:
+        """The cache has dropped up to `gone`, (group, arrival), what is
+        queued here: resume at `gid`, the newest group, if it is whole, or
+        at the next; without a delivery timeout the subscription ends."""
+        self._gone, self._held = gone, self.bytes + self.tx_bytes
+        self._cool(time.monotonic())
+        if self.may_drop:
+            self.cut_code = StreamResetCode.CANCELLED
+            self._shed((gid,))
+        else:
+            self._too_far_behind(self._shed_reason())
 
     def _late(self, item) -> bool:
         """The oldest live object held is past the deadline at `item`'s
@@ -2198,12 +2163,6 @@ class _RelayLane(SendLane):
                                               math.nextafter(now, math.inf))
 
     def _over(self, item) -> bool:
-        held = self.bytes + self.tx_bytes
-        if self.bound and held > self.bound:
-            self._capped, self._held = True, held
-            self.cut_code = StreamResetCode.CANCELLED
-            self._cool(time.monotonic())
-            return True
         if not self.late or self._deadline is None or item[3] is None:
             return False
         self._probe(self.floor)
@@ -2215,7 +2174,7 @@ class _RelayLane(SendLane):
             return False
         # Once shed, what is held is newer.
         _due_lane(self, item[3])
-        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._gone, self._held = None, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
@@ -2223,28 +2182,27 @@ class _RelayLane(SendLane):
         return True
 
     def _may_shed(self) -> bool:
-        # Past the deadline, MAX_CACHE_DURATION's drops too.
-        return self.may_drop if self._capped else self.may_expire
+        # MAX_CACHE_DURATION's drops too.
+        return self.may_expire
 
     def _cool(self, now) -> None:
-        # Fell behind: joins no fanout for a deadline. Without one the byte
-        # bound already keeps it out.
+        # Fell behind: joins no fanout for a deadline. Without one it joins
+        # none.
         if self._deadline is not None:
             self._cold_until = now + self._deadline
 
     def _keeps(self, item) -> bool:
         if self._catalog:
             return True
-        if self.bound and self.bytes + self.tx_bytes > self.bound:
-            return False
-        return self._deadline is None or not self._late(item)
+        if self._gone is not None:
+            first = self.oldest_queued()
+            return first is None or first > self._gone
+        return not self._late(item)
 
     def _shed_reason(self) -> str:
-        if self._capped:
-            why = (" (send lanes over --cache-bytes)" if self._budget_cut
-                   else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
-                    f"held")
+        if self._gone is not None:
+            return (f"behind what its track's cache holds (over "
+                    f"--cache-bytes), {self._held} bytes held")
         limit = "deadline" if self.may_expire else "limit"
         return (f"{self._behind:.2f} s behind ({limit} "
                 f"{self._deadline:.1f} s), {self._held} bytes held")
@@ -2572,9 +2530,11 @@ class _RelayedTrack:
         # consult, and the floor of the last sweep.
         self._state_to = 0
         self._state_floor = 0
-        # Live group dropped at the relay's hard ceiling: the rest of it
-        # is not cached.
-        self._uncached = None
+        # (group, arrival): no lane has an older live object queued.
+        self._waits = (-1, 0.0)
+        # Bytes past CACHE_BYTES the cache may hold before the lanes are
+        # asked again what they wait for.
+        self._slack = 0
         # Group -> largest Object ID dropped from, or never put in, the
         # cache.
         self._lost = {}
@@ -3214,8 +3174,9 @@ class _RelayedTrack:
         _budget.bytes -= self._cache_bytes
         _budget.forget(self)
         _free_later(self._cache.detach())
-        self._cache_bytes = 0
+        self._cache_bytes = self._slack = 0
         self._born_floor = float("inf")
+        self._waits = (-1, 0.0)
 
     def _release_publish(self) -> None:
         """Drop the PUBLISH's handlers on the publisher's session, unless a
@@ -3618,7 +3579,7 @@ class _RelayedTrack:
         self._fanout_short = False
         self._lost = {}
         self._gaps = []
-        self.fence = self.largest = self._end_at = self._uncached = None
+        self.fence = self.largest = self._end_at = None
         self._last_gid = self.new_group_request = None
         self._resync = False
         self._pruned_to = self._state_to = self._state_floor = 0
@@ -3914,14 +3875,15 @@ class _RelayedTrack:
     def _fanout_ready(self, d, loc, key) -> bool:
         """The rule for joining fanout `key` at Location `loc`: `d` takes
         every object of it from there on, unchanged; its lane has nothing
-        outstanding but live items of earlier groups, and no byte bound;
-        and it has not fallen behind within its deadline."""
+        outstanding but live items of earlier groups; and it has a
+        deadline and has not fallen behind within it."""
         lane, gid, end = d.lane, loc[0], d.window[1]
         return (d.filters is None and d.forward and not d.replaying
                 and d.window[0] <= loc
                 # Datagrams go on past the group.
                 and (end is None or (key is not _DGRAM_FO and gid < end))
-                and lane is not None and not lane.busy and not lane.bound
+                and lane is not None and not lane.busy
+                and lane._deadline is not None
                 and (lane.floor is None or lane.floor <= gid)
                 and not (lane.items and any(
                     it[0].__class__ is str or it[0] >= gid or not it[2]
@@ -4205,13 +4167,6 @@ class _RelayedTrack:
         """Keep one object, with its stream shape or datagram mode and
         arrival time, for a later FETCH or replay, dropping oldest past
         the bound."""
-        if self._uncached is not None:
-            if gid == self._uncached:
-                self.note_largest((gid, oid))
-                self._note_lost(gid, oid)
-                return
-            if gid > self._uncached:
-                self._uncached = None
         if born is None:
             born = time.monotonic()
         self._cache.append(gid, sgid, oid, payload, exts, prio, status,
@@ -4224,15 +4179,51 @@ class _RelayedTrack:
         self._evict()
 
     def _evict(self) -> None:
-        """Drop the oldest objects past CACHE_BYTES, then hold the relay
-        to its budget."""
+        """Drop the oldest objects past CACHE_BYTES that no lane waits
+        for, then hold the relay to its budget."""
         cache = self._cache
-        while cache and cache.bytes > CACHE_BYTES:
-            gid, oid, _ = cache.popleft()
-            self._note_lost(gid, oid)
+        if cache.bytes > CACHE_BYTES + self._slack:
+            self._slack = 0
+            asked = False
+            # About 1 ms at most; the next arrival goes on.
+            for _ in range(1000):
+                if cache.bytes <= CACHE_BYTES:
+                    break
+                gone = cache.popleft(self._waits)
+                if gone is not None:
+                    self._note_lost(gone[0], gone[1])
+                elif asked:
+                    self._slack = cache.bytes - CACHE_BYTES * 15 // 16
+                    break
+                else:
+                    self._waits, asked = self._oldest_waited(), True
         self._sync_cache()
         self._prune()
         _budget.enforce()
+
+    def _oldest_waited(self) -> tuple:
+        """(group, arrival) of the oldest live object a lane has queued, at
+        most the newest cached: the next to be queued is no older."""
+        if not self._cache:
+            return (-1, 0.0)
+        return min([self._cache.edge(-1), *filter(None, (
+            lane.oldest_queued() for lane in self._lanes))])
+
+    def _cut_lanes(self, gone) -> None:
+        """The cache dropped its objects up to `gone`, (group, arrival),
+        for the relay's budget: a lane with one of them still queued is too
+        far behind."""
+        if gone < self._waits:
+            return
+        self._slack = 0
+        cache = self._cache
+        newest = cache.edge(-1)[0] if cache else gone[0]
+        for lane in list(self._lanes):
+            first = lane.oldest_queued()
+            if (first is not None and first <= gone
+                    and _session_live(lane.d.session)):
+                lane.cut(gone, newest)
+        self._waits = self._oldest_waited()
 
     def _sync_cache(self) -> None:
         """Charge the track and the budget what the cache holds."""
@@ -4274,16 +4265,20 @@ class _RelayedTrack:
         stays a contiguous run of the newest groups."""
         self._drop_group(self._cache.groups()[0])
 
-    def _truncate_live(self) -> None:
-        """At the relay's hard ceiling: drop the newest cached group and
-        cache none of the rest of it. Live delivery is unaffected."""
-        gid = self._cache.groups()[-1]
-        logger.warning(
-            f"relay: cache {_budget.bytes} bytes over its "
-            f"{CACHE_BUDGET_BYTES + CACHE_BYTES}-byte ceiling: dropping "
-            f"live group {gid} of {self.key} ({self._cache_bytes} bytes)")
-        self._uncached = gid
-        self._drop_group(gid)
+    def _give_back(self) -> None:
+        """For the relay's budget, drop the oldest objects, 1/16 of
+        CACHE_BYTES of them, of a live group too."""
+        cache = self._cache
+        keep = cache.bytes - CACHE_BYTES // 16
+        while True:
+            gone = cache.edge(0)
+            gid, oid, _ = cache.popleft()
+            self._note_lost(gid, oid)
+            if not cache or cache.bytes <= keep:
+                break
+        self._sync_cache()
+        self._prune()
+        self._cut_lanes(gone)
 
     def _note_lost(self, gid, oid) -> None:
         if oid > self._lost.get(gid, -1):
@@ -4294,6 +4289,7 @@ class _RelayedTrack:
         self._note_lost(gid, max(c[1] for c in objs))
         self._sync_cache()
         self._prune()
+        self._cut_lanes((gid, math.inf))
 
     def _prune(self) -> None:
         """Forget per-group state below the oldest cached group (with
@@ -7342,8 +7338,9 @@ def parse_args(argv=None):
                              "resetting the subgroup with DELIVERY_TIMEOUT, "
                              "and shed whole groups. Cache replays are "
                              "exempt. 0 = no time limit: a subscriber with "
-                             "no delivery timeout is ended past 4 MiB "
-                             f"held. Default: {LAG_LIMIT_S:g}")
+                             "no delivery timeout is ended when the cache "
+                             "drops an object it is still to be sent. "
+                             f"Default: {LAG_LIMIT_S:g}")
     parser.add_argument("--goaway-uri", type=str, default="", metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
                              "SIGINT. Default: empty, peers reconnect to "
@@ -7416,10 +7413,10 @@ def parse_args(argv=None):
                              "eighth of it per track; past it the least "
                              "recently used tracks lose their oldest groups, "
                              "each keeping its newest 10 s while others hold "
-                             "more. While send lanes hold more than this, "
-                             "those furthest behind fall back to 4 MiB "
-                             "each, until they are under it. Default: "
-                             "256 MiB")
+                             "more. It bounds how far a slow subscriber "
+                             "falls behind too: no further than its track's "
+                             "cache reaches, which grows past the eighth "
+                             "for it while there is room. Default: 256 MiB")
     parser.add_argument("--max-namespaces-per-session", type=int,
                         default=MAX_NAMESPACES_PER_SESSION, metavar="N",
                         help="PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE and "
@@ -8625,14 +8622,6 @@ def stream_backlog(handles) -> dict:
     return {"unreleased_streams": unreleased, "rx_backlog": backlog}
 
 
-def _stream_backlog_note() -> str:
-    b = stream_backlog(_listeners)
-    if b["unreleased_streams"] is None and b["rx_backlog"] is None:
-        return ""
-    return (f"; aiopquic streams unreleased {b['unreleased_streams']}, "
-            f"RX events undrained {b['rx_backlog']}")
-
-
 def _kick_rx(transport) -> bool:
     """Wake asyncio's reader for the transport once, as the network thread
     does. Linux only: elsewhere the wake fd's write end is not exposed."""
@@ -9212,7 +9201,7 @@ class _Status:
             "efficiency": (max(0.0, 1 - media_in / media_out)
                            if media_out else None),
             "delivered_bytes": self._delivered, "drops": self._drops,
-            "shed_bytes": self._shed, "lane_bytes": _lane_bytes,
+            "shed_bytes": self._shed,
             "fetches": _fetch_count,
             "fetch_cache_bytes": _fetch_bytes["cache"],
             "fetch_upstream_bytes": _fetch_bytes["upstream"],
@@ -10700,7 +10689,6 @@ async def main():
 
     handles = [await (server.serve_dual() if args.dual else server.serve())
                for server, _port, _label in listeners]
-    _listeners[:] = handles
     _begin_startup_hold(args.startup_hold)
     if args.peer or args.peer_port is not None:
         await _start_fabric(

@@ -260,7 +260,8 @@ async def test_records_stay_bounded_when_no_object_fits(monkeypatch):
                 await _settle(5)
         await _settle()
         bound = 2 * relay.STATE_GROUPS
-        assert big._objects_in == groups and len(big._cache) == 0
+        # Only the newest object is held.
+        assert big._objects_in == groups and len(big._cache) == 1
         for name in ("_ended", "_heads", "_opened"):
             assert len(getattr(big, name)) <= bound, name
         assert len(big.merge._subgroups) <= bound
@@ -269,11 +270,9 @@ async def test_records_stay_bounded_when_no_object_fits(monkeypatch):
         for g in (newest, newest - relay.STATE_GROUPS + 1, 0):
             assert not big.merge.take(object(), g, 0, 0), g
         assert big.merge.take(object(), groups, 0, 0)
-        # FETCH finds nothing cached; the newest group is lost.
         assert not big.cache_covers((0, 0))
-        assert not big.cache_covers((newest, 0))
-        assert big.cached_range((0, 0), None) == []
-        assert big._lost == {newest: 0}
+        assert [o[0] for o in big.cached_range((0, 0), None)] == [newest]
+        assert not big._lost
 
         cached = ok._cache.groups()
         assert len(cached) > bound and cached[-1] == newest

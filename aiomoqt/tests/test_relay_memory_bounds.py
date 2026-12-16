@@ -1,7 +1,7 @@
 """aiomoqt-relay memory bounds: cache and send lanes charge every retained
 object its payload, properties and record overhead; the cache has a
-relay-wide hard ceiling; a lane counts the bytes its subscriber's streams
-still hold in the transport."""
+relay-wide hard ceiling, and a lane queues nothing live the cache has
+dropped."""
 import asyncio
 import contextlib
 import gc
@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import tracemalloc
 from types import SimpleNamespace
 
@@ -140,20 +141,27 @@ def test_empty_objects_are_charged_to_a_subscribed_track(monkeypatch):
 
 
 async def test_empty_objects_are_charged_to_a_send_lane(monkeypatch):
-    # Over --cache-bytes the lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    # The lane is held to what its track's cache holds.
+    budget = 4 << 20
+    monkeypatch.setattr(relay, "CACHE_BYTES", budget // 8)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", budget)
     t = _track()
     d = _subscribe(t)
     d.take_timeout({ParamType.DELIVERY_TIMEOUT: 60_000})
     lane = t._lane(d)
     # No yield: a subscriber whose lane never drains.
-    for oid in range(_N):
-        lane.offer(relay._item(0, True, 0, oid, b"", None, 128,
-                               ObjectStatus.NORMAL, None))
-        assert lane.bytes <= relay.LANE_BYTES
+    for n in range(_N):
+        gid, oid = divmod(n, 1000)
+        born = time.monotonic()
+        t._remember(gid, 0, oid, b"", None, 128, ObjectStatus.NORMAL,
+                    born=born)
+        lane.offer(relay._item(gid, True, 0, oid, b"", None, 128,
+                               ObjectStatus.NORMAL, None, born=born))
+        assert lane.bytes <= t._cache_bytes <= budget
     assert lane.shed > 0 and lane.sheds == 1
-    assert len(lane.items) <= relay.LANE_BYTES // OBJECT_RECORD_BYTES + 1
+    assert len(lane.items) <= budget // OBJECT_RECORD_BYTES + 1
     await _stop(lane)
+    t._drop_cache()
 
 
 async def test_properties_are_charged():
@@ -185,15 +193,11 @@ def test_the_hard_ceiling_holds_across_live_groups(monkeypatch):
             t._remember(0, 0, oid, obj, None, 128, ObjectStatus.NORMAL)
             assert relay._budget.bytes <= budget + per_track
     assert relay._budget.truncations >= 1
-    truncated = [t for t in tracks if t._uncached == 0]
-    assert truncated and all(not t._cache for t in truncated)
-    _accounted(*tracks)
-    # The rest of a dropped group stays uncached; the next group is cached.
-    t = truncated[0]
-    t._remember(0, 0, 999, obj, None, 128, ObjectStatus.NORMAL)
-    assert not t._cache and t.largest == (0, 999)
-    t._remember(1, 0, 0, obj, None, 128, ObjectStatus.NORMAL)
-    assert [c[0] for c in t._cache] == [1] and t._uncached is None
+    # Each lost its oldest objects and keeps the newest, in a row.
+    for t in tracks:
+        oids = [c[2] for c in t._cache]
+        assert oids and oids == list(range(oids[0], 180)) and oids[0] > 0
+        assert t._lost == {0: oids[0] - 1}
     _accounted(*tracks)
     for t in tracks:
         t._drop_cache()
@@ -233,7 +237,7 @@ async def test_a_late_joiner_into_a_truncated_group_sees_a_reset(
                 t.on_object(_obj(0, oid), 0, 0, 0, 0)
                 await _settle(5)
         assert relay._budget.truncations >= 1
-        (t,) = [t for t in tracks if t._uncached == 0]
+        t = next(t for t in tracks if t._lost)
         late = await _join_and_end(t, 0)
         assert _ends(late)[0] == set() and _ends(late)[1], late.log
         # Live delivery was whole: FINed.
@@ -342,10 +346,8 @@ def _ring_backlog(session):
 @requires_certs
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP")
 async def test_a_stalled_raw_quic_viewer_is_bounded(monkeypatch, caplog):
-    # Over --cache-bytes: the lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "LANE_BYTES", 1 << 20)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    monkeypatch.setattr(relay, "CACHE_BYTES", 1 << 18)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 2 << 20)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     for table in (relay._announced, relay._announce_requests, relay._tracks):
         table.clear()
@@ -374,14 +376,17 @@ async def test_a_stalled_raw_quic_viewer_is_bounded(monkeypatch, caplog):
             track = relay._tracks[(relay._ns_tuple(ns), name.encode())]
             (d,) = track.downstream
             os.kill(proc.pid, signal.SIGSTOP)
-            peak = 0
-            for _ in range(40):
+            peak = queued = 0
+            for _ in range(60):
                 await asyncio.sleep(0.1)
                 peak = max(peak, _ring_backlog(d.session))
-            print("peak backlog", peak, "lane", d.lane and d.lane.bytes,
+                queued = max(queued, d.lane.bytes if d.lane else 0)
+            print("peak backlog", peak, "queued", queued,
                   "sheds", d.lane and d.lane.sheds)
-            assert peak <= relay.LANE_BYTES + 2 * 200_000, peak
-            assert d.lane.sheds >= 5
+            # aiopquic's 4 MiB gate on new streams, and the cache budget.
+            assert peak <= (4 << 20) + 2 * 200_000, peak
+            assert queued <= relay.CACHE_BUDGET_BYTES, queued
+            assert d.lane.sheds >= 3
             # One WARNING, the repeats folded into a line per SHED_LOG_S.
             warned = [r for r in caplog.records
                       if "resetting groups below" in r.getMessage()]

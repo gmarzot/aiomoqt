@@ -845,7 +845,6 @@ async def test_the_lane_s_deadline_holds_when_the_fill_check_fails(
     from aiomoqt.tests import test_relay_lane_time_shed as shed
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
     monkeypatch.setattr(relay, "_lag_limit", 1.0)
     viewer = shed._Viewer()
     track = relay._RelayedTrack(((b"ns",), b"video"))

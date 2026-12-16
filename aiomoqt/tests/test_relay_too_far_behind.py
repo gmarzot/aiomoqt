@@ -17,7 +17,7 @@ from aiomoqt.tests.test_relay_fanout import (  # noqa: F401
     _FPS, _FakeTransport, _FakeViewer, _feed as _feed_fanout, fake_relay,
     needs_fanout)
 from aiomoqt.tests.test_relay_send_lanes import (  # noqa: F401
-    _NS, _Fake, _lane, _obj, _relay, _settle, _Sub, _until, relay_tables)
+    _NS, _Fake, _obj, _relay, _settle, _Sub, _until, relay_tables)
 
 _PORT = 39900
 _LAG = 0.05
@@ -29,7 +29,6 @@ _RESET = int(StreamResetCode.TOO_FAR_BEHIND)
 def track(monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
     monkeypatch.setattr(relay, "_lag_limit", _LAG)
     t = relay._RelayedTrack(((b"ns",), b"t"))
     yield t
@@ -100,12 +99,13 @@ async def test_an_object_found_late_when_sent_ends_it(track):
     assert d.lane.expired == 0 and _resets(slow) <= {_RESET}
 
 
-@pytest.mark.parametrize("over_budget", [False, True],
-                         ids=["no_lag_limit", "over_cache_bytes"])
-async def test_past_lane_bytes_it_is_ended(track, monkeypatch, over_budget):
-    monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", over_budget)
-    monkeypatch.setattr(relay, "_lag_limit", 60.0 if over_budget else 0)
+@pytest.mark.parametrize("lag", [0, 60.0],
+                         ids=["no_lag_limit", "within_it"])
+async def test_past_what_the_cache_holds_it_is_ended(track, monkeypatch, lag):
+    monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+    monkeypatch.setattr(relay, "CACHE_BYTES", 2_500)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 10_000)
+    monkeypatch.setattr(relay, "_lag_limit", lag)
     slow, d = await _stalled(track, 1, 1)
     for gid in range(4):
         await _feed(track, gid, 4, start=gid == 0)
@@ -114,7 +114,7 @@ async def test_past_lane_bytes_it_is_ended(track, monkeypatch, over_budget):
     await _settle()
     assert _ended(track, d, slow), slow.log
     assert d.lane.shed == 0 and _resets(slow) <= {_RESET}
-    # One object over the bound, not a group's worth.
+    # One object past the budget, not a group's worth.
     assert gid == 2, gid
 
 
@@ -162,33 +162,6 @@ async def test_past_max_cache_duration_objects_are_dropped(track):
     await _settle()
     assert lane.expired > 0 and d in track.downstream
     assert not slow.kinds("done")
-
-
-async def test_over_cache_bytes_only_the_lanes_furthest_behind_are_cut(
-        monkeypatch):
-    monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "LANE_BYTES", 100)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
-    now = time.monotonic()
-    lanes = {}
-    for name, held, born in (("fast", 600, now), ("slow", 500, now - 5),
-                             ("slower", 400, now - 3)):
-        lane = lanes[name] = _lane(relay._RelayedTrack(((b"ns",), name)))
-        lane.deadline = 60.0
-        lane.bytes = held
-        lane._oldest_born = lambda b=born: b
-    # 1500 held, 625 over 7/8: the two furthest behind free 700.
-    relay._budget_lanes()
-    assert relay._lanes_over_budget
-    assert {n: lane.bound for n, lane in lanes.items()} == {
-        "fast": 0, "slow": 100, "slower": 100}
-    lanes["slow"].bytes = lanes["slower"].bytes = 100
-    relay._budget_lanes()
-    assert not relay._lanes_over_budget
-    assert all(lane.bound == 0 for lane in lanes.values())
-    for lane in lanes.values():
-        lane.stop()
 
 
 @needs_fanout
@@ -306,14 +279,13 @@ async def test_a_slow_viewer_loses_its_subscription_not_objects(
 async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
         use_quic, relay_tables, monkeypatch, caplog):  # noqa: F811
     """Two video tracks, each to a fast and a slow viewer session, none
-    with a delivery timeout: the slow session's lanes push the total over
-    --cache-bytes, and only its subscriptions end."""
+    with a delivery timeout: the slow session falls behind what the cache
+    holds, and only its subscriptions end."""
     monkeypatch.setattr(relay, "_lag_limit", 60.0)
     monkeypatch.setattr(relay, "STATUS_INTERVAL_S", 0.1)
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    # Below one object: a lane cut to it ends at its next queued object.
-    monkeypatch.setattr(relay, "LANE_BYTES", _OBJ // 2)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 12 * _OBJ)
+    monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+    monkeypatch.setattr(relay, "CACHE_BYTES", 5 * _OBJ)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 40 * _OBJ)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     names = ("video", "video2")
     port = _PORT + 10 + (not use_quic)
@@ -354,4 +326,4 @@ async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
     warned = [r.getMessage() for r in caplog.records
               if "no delivery timeout: ending it" in r.getMessage()]
     assert len(warned) == 2, warned
-    assert all("send lanes over --cache-bytes" in w for w in warned), warned
+    assert all("cache holds (over --cache-bytes)" in w for w in warned), warned

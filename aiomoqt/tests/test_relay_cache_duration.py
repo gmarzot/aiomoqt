@@ -127,7 +127,6 @@ _MAX_MS = 800
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_expired_objects_are_fetched_upstream_not_replayed(
         use_quic, draft, relay_tables, lag, monkeypatch):
-    monkeypatch.setattr(relay, "LANE_BYTES", 64 << 20)
     lag(0)
     port = _BASE_PORT + 4 * (draft == 22) + 2 * (not use_quic)
     names = ("video", "audio")

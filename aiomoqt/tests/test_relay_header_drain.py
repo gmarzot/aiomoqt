@@ -79,9 +79,9 @@ async def test_a_failed_header_write_resets_its_stream():
 
 
 async def test_a_lane_parked_on_a_header_resets_shed_groups(monkeypatch):
-    # Over --cache-bytes the lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+    monkeypatch.setattr(relay, "CACHE_BYTES", 5_000)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 10_000)
     track = relay._RelayedTrack(("ns", "t"))
     slow = _Fake()
     d = track.add_downstream(slow, 1, 1)
@@ -167,12 +167,11 @@ async def test_a_full_tx_ring_delays_headers_and_drops_none(
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP")
 async def test_a_stalled_viewer_parks_only_its_own_lane(
         monkeypatch, relay_tables):
-    # Over --cache-bytes the lanes are held to LANE_BYTES, above aiopquic's
-    # 4 MiB per-connection gate on new streams, so the stalled viewer's
-    # header writes park before its lane sheds.
-    monkeypatch.setattr(relay, "LANE_BYTES", 6 << 20)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1)
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    # Its header writes park at aiopquic's 4 MiB per-connection gate on new
+    # streams; its lane then sheds each time the cache has gone on 2 MiB.
+    monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+    monkeypatch.setattr(relay, "CACHE_BYTES", 1 << 18)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 2 << 20)
     ns, name, rate, group = "hdrdrain/stall", "video", 200, 10
     port = _PORT + 2
     proc = None
@@ -217,7 +216,7 @@ async def test_a_stalled_viewer_parks_only_its_own_lane(
                   parked, "peak backlog", peak, "healthy groups", len(got))
             assert parked, "the stalled lane never parked on a header"
             assert lane.sheds - sheds0 >= 2, (sheds0, lane.sheds)
-            assert peak <= relay.LANE_BYTES + 2 * 200_000, peak
+            assert peak <= (4 << 20) + 2 * 200_000, peak
             # 5 s at rate / group groups per second.
             assert len(got) >= 0.8 * 5 * rate / group, len(got)
     finally:

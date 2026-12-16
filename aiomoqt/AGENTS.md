@@ -182,8 +182,8 @@ SIGUSR1.
 - `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a bounded
   recent-object cache (8 groups / 32 MiB per track, all tracks under one `--cache-bytes` budget,
   least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each request), no rate limiting; a per-stream TX budget
-  and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
-  behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
+  and a send lane per subscriber, shedding whole groups (streams reset) from one that falls behind
+  its deadline or further than its track's cache reaches (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
   `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link
   limit may get slightly less video, and one that went late, was shed or had its transport ring full
   joins no fanout within its deadline), and logging a `lane stalled` WARNING for one that makes no
@@ -193,7 +193,7 @@ SIGUSR1.
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
-  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
+  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past the cache (to come back, set
   `SubscribedTrack.resubscribe`, or `sub_media --resubscribe`; `--upstream-resubscribe` for the
   relay's own upstream subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring

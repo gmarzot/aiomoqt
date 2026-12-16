@@ -28,7 +28,7 @@ _OBJ = 40_000          # keyframe-sized
 _GROUP = 10
 _RATE = 30             # objects/s
 _TIMEOUT_MS = 500      # the viewers' OBJECT_DELIVERY_TIMEOUT
-_BOUND = 1024 * 1024   # LANE_BYTES for the loopback runs
+_BOUND = 1024 * 1024   # bytes a lane's deadline covers, with room
 _SLOW_S = 0.2          # per write to the slow subscriber
 
 
@@ -140,7 +140,6 @@ async def _until(pred, timeout=5.0):
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
         use_quic, draft, relay_tables, monkeypatch, caplog):
-    monkeypatch.setattr(relay, "LANE_BYTES", _BOUND)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     port = _BASE_PORT + 4 * (draft == 22) + 2 * (not use_quic)
     fast, slow, late = _Sub(), _Sub(), _Sub()
@@ -288,9 +287,10 @@ async def _settle(n=50):
 
 async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
         monkeypatch):
-    # Over --cache-bytes each lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    # A cache of 8 objects, the live group and one before it.
+    monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+    monkeypatch.setattr(relay, "CACHE_BYTES", 5_000)
+    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 10_000)
     track = relay._RelayedTrack(((b"ns",), b"t"))
     fast, slow = _Fake(), _Fake(blocked=True)
     track.add_downstream(fast, 1, 1)
@@ -306,9 +306,9 @@ async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
         assert len(fast.kinds("data")) == 16 and len(fast.kinds("fin")) == 4
         assert track.queue.empty()
         lane = d_slow.lane
-        # 16 KB queued against a 10 KB bound: the older groups were cut.
+        # 16 KB queued against a 10 KB cache: the older groups were cut.
         assert lane.shed > 0 and lane.sheds == 1
-        assert lane.bytes <= relay.LANE_BYTES
+        assert lane.bytes <= relay.CACHE_BUDGET_BYTES
         slow.gate.set()
         await _settle()
         # The stream open when the lane shed was reset, not FINed; the
@@ -323,13 +323,15 @@ async def test_a_blocked_lane_holds_up_neither_the_track_nor_its_peers(
 
 
 @pytest.mark.parametrize("ending", ["subscriber_close", "track_close", "stop"])
-@pytest.mark.parametrize("timeout_ms", [60_000, 50], ids=["bytes", "time"])
+@pytest.mark.parametrize("timeout_ms", [60_000, 50], ids=["cache", "time"])
 async def test_an_ended_lane_counts_its_shed_bytes_once(monkeypatch, timeout_ms,
                                                         ending):
     monkeypatch.setattr(relay, "_lanes", set())
-    # Over --cache-bytes each lane is held to LANE_BYTES.
-    monkeypatch.setattr(relay._RelayLane, "_budget_cut", timeout_ms > 1000)
-    monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
+    if timeout_ms > 1000:
+        # Each lane is held to its track's cache.
+        monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
+        monkeypatch.setattr(relay, "CACHE_BYTES", 2_500)
+        monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 10_000)
     peer = _Fake(blocked=True)
     tracks = [relay._RelayedTrack(((b"shed",), n)) for n in (b"a", b"v")]
     lanes = []
@@ -583,66 +585,6 @@ async def test_no_rate_leaves_the_byte_bound_alone():
 
 def _lane(track, n=1):
     return relay._RelayLane(track, track.add_downstream(_Fake(), n, n))
-
-
-@pytest.mark.parametrize("deadline,expected", [
-    (5.0, 0),                    # the time rule alone
-    (None, relay.LANE_BYTES),
-])
-async def test_a_relay_lane_has_a_byte_bound_only_without_a_deadline(
-        monkeypatch, deadline, expected):
-    monkeypatch.setattr(relay, "_lanes", set())
-    track = relay._RelayedTrack(((b"ns",), b"t"))
-    lane = _lane(track)
-    lane.deadline = deadline
-    assert lane.bound == expected
-    lane.stop()
-
-
-async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
-        monkeypatch):
-    monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
-    track = relay._RelayedTrack(((b"ns",), b"t"))
-    lane = _lane(track)
-    lane.deadline = 5.0
-
-    lane.bytes = 1000
-    relay._budget_lanes()
-    assert lane.bound == 0
-
-    lane.bytes = 1001
-    relay._budget_lanes()
-    assert relay._lanes_over_budget and lane.bound == relay.LANE_BYTES
-    lane.deadline = 2.0
-    assert lane.bound == relay.LANE_BYTES
-
-    lane.bytes = 900                   # over 7/8 of the budget
-    relay._budget_lanes()
-    assert lane.bound == relay.LANE_BYTES
-
-    lane.bytes = 875
-    relay._budget_lanes()
-    assert not relay._lanes_over_budget and lane.bound == 0
-    assert relay._lane_bytes == 875
-    lane.stop()
-
-
-async def test_lanes_on_one_track_count_its_queue_once(monkeypatch):
-    monkeypatch.setattr(relay, "_lanes", set())
-    monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "CACHE_BUDGET_BYTES", 1000)
-    hot = relay._RelayedTrack(((b"ns",), b"hot"))
-    other = relay._RelayedTrack(((b"ns",), b"other"))
-    lanes = [_lane(hot, 1), _lane(hot, 2), _lane(other, 3)]
-    for lane, queued, transport in zip(lanes, (600, 400, 100), (10, 20, 30)):
-        lane.bytes, lane.tx_bytes = queued, transport
-    assert relay._held_by_lanes() == 600 + 100 + 10 + 20 + 30
-    relay._budget_lanes()
-    assert not relay._lanes_over_budget
-    for lane in lanes:
-        lane.stop()
 
 
 @requires_certs
