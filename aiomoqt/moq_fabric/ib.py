@@ -43,12 +43,12 @@ def subscribe_outcome(prev: Optional[SubscribeInfo],
 # -- announces ------------------------------------------------------
 
 def announce_order(anns: Iterable[AnnounceInfo]) -> Iterator[AnnounceInfo]:
-    """Stored announces as sent to a peer that joins: per (hash, source)
-    the track before the namespace sharing its hash, both with the first
-    encoding stored for that name."""
-    groups: Dict[Tuple[int, int], List[AnnounceInfo]] = {}
+    """Stored announces as sent to a peer that joins: per (scope, hash,
+    source) the track before the namespace sharing its hash, both with the
+    first encoding stored for that name."""
+    groups: Dict[Tuple[int, int, int], List[AnnounceInfo]] = {}
     for ann in anns:
-        groups.setdefault((ann.fullname_hash, ann.source), []).append(ann)
+        groups.setdefault(ann.key[:3], []).append(ann)
     for group in groups.values():
         first = group[0].encoding
         for ann in sorted(group, key=lambda a: a.is_namespace):
@@ -57,13 +57,15 @@ def announce_order(anns: Iterable[AnnounceInfo]) -> Iterator[AnnounceInfo]:
 
 
 def announced_encoding(anns: Iterable[AnnounceInfo], fullname_hash: int,
-                       namespace: Optional[Sequence[bytes]] = None
-                       ) -> Optional[int]:
+                       namespace: Optional[Sequence[bytes]] = None,
+                       scope_id: int = 0) -> Optional[int]:
     """The encoding of a track's objects: its track announce, else the
-    longest namespace announce covering `namespace`; the first stored
-    wins a tie. None when none covers it."""
+    longest namespace announce covering `namespace`, in the track's scope;
+    the first stored wins a tie. None when none covers it."""
     found, depth = None, -1
     for ann in anns:
+        if ann.scope_id != scope_id:
+            continue
         if not ann.is_namespace:
             if ann.fullname_hash == fullname_hash:
                 return ann.encoding
@@ -80,13 +82,20 @@ class OriginTrack:
     each session."""
 
     def __init__(self, namespace: Tuple[bytes, ...], name: bytes,
-                 priority: int = 128, ttl_ms: int = DEFAULT_TTL_MS):
+                 priority: int = 128, ttl_ms: int = DEFAULT_TTL_MS,
+                 scope_id: int = 0):
         self.namespace = namespace
         self.name = name
+        self.scope_id = scope_id
         self.fullname_hash = track_hashes(namespace, name).fullname
         self.priority = priority
         self.ttl_ms = ttl_ms
         self.sns: Dict[int, NodeSet] = {}
+
+    @property
+    def track(self) -> Tuple[int, int]:
+        """(scope ID, fullname hash)."""
+        return self.scope_id, self.fullname_hash
 
 
 class SnsChange(NamedTuple):
@@ -139,14 +148,15 @@ def best_session(node_id: int, carriers: Sequence, sessions: Iterable,
     return min(carriers, key=lambda s: s.id) if carriers else None
 
 
-def subscribers(fullname_hash: int, sessions: Iterable, local_id: int
+def subscribers(track: Tuple[int, int], sessions: Iterable, local_id: int
                 ) -> Dict[int, Tuple[List, int]]:
     """Subscriber node -> (sessions its forwarding subscribe came on, its
-    priority), from every session's accepted subscribes."""
+    priority), from every session's accepted subscribes to `track`, a
+    (scope ID, fullname hash)."""
     out: Dict[int, Tuple[List, int]] = {}
     for s in sessions:
-        for (h, source), rec in s.subscribes.items():
-            if h != fullname_hash or source == local_id:
+        for (scope, h, source), rec in s.subscribes.items():
+            if (scope, h) != track or source == local_id:
                 continue
             if not rec.body.forward:
                 continue
@@ -160,16 +170,16 @@ def reconcile(track: OriginTrack, sessions: Sequence, local_id: int,
               next_sns_id: Callable[[Any], int], *,
               cost: Optional[SessionCost] = None) -> List[SnsChange]:
     """Bring track.sns in line with the subscribers seen on `sessions`
-    (the connected ones): an SNS_ADV for each new or changed set, an
-    SNS_WD for each session left with none. A set keeps its id while it
-    lives."""
-    sessions = list(sessions)
+    (the connected ones that carry its scope): an SNS_ADV for each new or
+    changed set, an SNS_WD for each session left with none. A set keeps
+    its id while it lives."""
+    sessions = [s for s in sessions if s.carries(track.scope_id)]
     current = {n: sid for sid, sns in track.sns.items() for n in sns.nodes}
     want: Dict[int, set] = defaultdict(set)
     priority: Dict[int, int] = {}
     by_id = {s.id: s for s in sessions}
     for node_id, (carriers, prio) in subscribers(
-            track.fullname_hash, sessions, local_id).items():
+            track.track, sessions, local_id).items():
         s = best_session(node_id, carriers, sessions, current.get(node_id),
                          cost=cost, local_id=local_id)
         if s is not None:

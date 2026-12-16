@@ -192,7 +192,7 @@ Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`,
 
 ## Analytics
 
-`pub_media --analytics` asks subscribers for Metric Reports (draft-marzot-moq-analytics, JSON
+`pub_media --analytics` asks subscribers for Metric Reports (draft-marzot-moq-client-analytics, JSON
 `draft-00`) with a catalog `publishTracks` entry, and reports its own on each relay session: one
 report per group on the analytics track, Group ID the report's `generatedAt` (kept increasing),
 object 0, publisher priority 255, held while the relay holds Forward State 0. Each reporter has a
@@ -202,7 +202,7 @@ out, never zero.
 | Flag | Effect |
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
-| `--analytics-track NAME` | Track name (default `qoe`) |
+| `--analytics-track NAME` | Track name (default `analytics`) |
 | `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
 | `--analytics-sets LIST` | The sets subscribers are asked for (default `session,transport,inbound-track,inbound-media,playback`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |

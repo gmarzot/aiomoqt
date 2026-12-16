@@ -1002,7 +1002,10 @@ def test_stream_backlog_sums_transports_and_tolerates_old_aiopquic():
 
 def test_lane_budget_warning_carries_the_stream_backlog(monkeypatch, caplog):
     class _Lane:
-        track, bytes, tx_bytes = "t", 2000, 0
+        track, bytes, tx_bytes, _budget_cut = "t", 2000, 0, False
+
+        def _oldest_born(self):
+            return None
 
         def _set_bound(self):
             pass

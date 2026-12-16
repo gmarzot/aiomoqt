@@ -269,7 +269,7 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
     monkeypatch.setattr(relay, "_fail_fill", fail_fill)
     session = SimpleNamespace(serve_fetch=serve_fetch)
     d = SimpleNamespace(session=session, group_order=None, priority=128,
-                        filling=FillStreams(session), alias=1)
+                        filling=FillStreams(session), alias=1, lane=None)
     fill = ({} if timeout_ms is None
             else {D20ParamType.FILL_TIMEOUT: timeout_ms})
     for rid, name in enumerate(_SIZES):
@@ -279,7 +279,7 @@ async def test_an_empty_cache_and_a_failed_upstream_fail_the_fill(
             holds_through=lambda _: True, cached_range=lambda *_: [],
             largest=(2, 4), settle=settle,
             default_order=lambda: GroupOrder.ASCENDING,
-            _timeout_s=lambda _d: None)
+            _timeout_s=lambda _d: None, arrivals=lambda *_: {})
         await relay._serve_fill(track, d, rid, fill, ((2, 0), (2, 4)))
     if timeout_ms is None:
         assert failed == [0, 1] and not served, (failed, served)

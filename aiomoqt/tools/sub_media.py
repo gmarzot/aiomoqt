@@ -14,6 +14,9 @@ publisher session to dial it; once that session announces -N
 One publisher session at a time: when it closes, the next one to
 announce -N (pub_media --reconnect) takes its place, the tracks are
 subscribed again through it and the run goes on, counting a reconnect.
+A restarted publisher whose groups start again below those seen is
+taken from its first object; a track it does not publish yet is asked
+for again, 0.5 s later and then up to every 5 s, while it is up.
 
 Reads the catalog track, subscribes every media track it describes
 (--packaging narrows to one packaging), and writes:
@@ -64,8 +67,12 @@ keeps the rest as standbys in the order given, switching to the first
 live one when the active one is lost (its session closes, a GOAWAY, or
 no Object for a group's time) and FETCHing the Objects missed. A lost
 relay is re-dialed and rejoins; media tracks take the catalog through
-every relay up. mpeg2ts --analyze rows gain an "ha" block, one entry
-per relay; the exit lines give the same per relay.
+every relay up. A publisher that restarts and numbers its groups from 0
+again is taken from its new groups, once they are plainly its: a
+relay's new subscription starting below the groups kept while no other
+carries the track, or a group's time of nothing else from the relays.
+mpeg2ts --analyze rows gain an "ha" block, one entry per relay; the exit
+lines give the same per relay.
 
   %(prog)s moqt://relay-a:4433/ moqt://relay-b:4433/ --ha merge \
       -N contrib/feed --ts-out udp://127.0.0.1:6000 --repair 500
@@ -128,7 +135,8 @@ from aiomoqt.media import analytics, msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
-from aiomoqt.types import MOQTMessageType, MOQTRequestError, SessionCloseCode
+from aiomoqt.types import (MOQTMessageType, MOQTRequestError,
+                           RequestErrorCode, SessionCloseCode)
 from aiomoqt.media.sources import (
     IvfWriter, adts_frame, as_annexb, avcc_param_sets,
 )
@@ -296,6 +304,15 @@ def parse_args():
                              'every media track SUBSCRIBE (MOQT §8): the '
                              'publisher resets a subgroup MS late instead of '
                              'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--resubscribe', action='store_true',
+                        help='A media track whose subscription the relay '
+                             'ends with TOO_FAR_BEHIND is subscribed again '
+                             'at the live edge on the same session: at '
+                             'once, then while it keeps being ended 1, 2, '
+                             '4 ... up to 30 s later. What it missed counts '
+                             'as lost. One relay URL; not with --ha or '
+                             '-Q/-W, nor a track taken with --fec. Default: '
+                             'the track stops')
     parser.add_argument('--deadline', type=int, default=None, metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
                              '(and, with --ha, each LOC object behind a '
@@ -354,6 +371,9 @@ def parse_args():
     if args.fec and (args.ha or args.listen):
         parser.error('--fec takes one relay or publisher: not with --ha '
                      'or -Q/-W')
+    if args.resubscribe and (args.ha or args.listen):
+        parser.error('--resubscribe takes one relay: not with --ha or '
+                     '-Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.deadline is None:
@@ -685,10 +705,11 @@ class _TsLane:
 
     def _use_clock(self, track) -> None:
         """Deadlines of the track's objects by the playout model's
-        PCR clock."""
+        PCR clock; the track's restart restarts the model."""
         if self.player is not None and hasattr(track, 'playout_clock'):
             track.playout_clock = self.player.pcr_wall_ns
             self.player.live_pcr = lambda: track.live_pcr
+            track.on_restart = self.player.restart
 
     def _frindell_us(self, frame, group_id, object_id) -> Optional[int]:
         """The object's draft-frindell time on the publisher's wall
@@ -1657,34 +1678,29 @@ async def run(args):
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=delivery_timeout, deadline_ms=deadline)
+                delivery_timeout=delivery_timeout, deadline_ms=deadline,
+                publisher_restarts=True, retry_refused=True)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline)
+                               deadline_ms=deadline,
+                               publisher_restarts=True, retry_refused=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                repair_s=args.repair / 1000,
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline)
+                               deadline_ms=deadline,
+                               publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
-    # --ha on media tracks: the catalog through every relay up.
-    catalog_via: list = []
-    catalog_tasks: list = []
-
+    # The catalog through each relay or publisher session as it comes up.
     def _catalog_via(relay_session):
-        if (not isinstance(feeds, MediaFeeds) or sub is None
-                or sub.catalog is None or relay_session is session
-                or any(s is relay_session for s in catalog_via)):
-            return
-        catalog_via.append(relay_session)
-        catalog_tasks.append(asyncio.ensure_future(
-            sub.follow_catalog(relay_session)))
+        if sub is not None:
+            sub.catalog_via(relay_session)
 
     metrics = None
 
@@ -1775,7 +1791,8 @@ async def run(args):
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline, fec=getattr(args, 'fec', False))
+            deadline_ms=deadline, fec=getattr(args, 'fec', False),
+            resubscribe=getattr(args, 'resubscribe', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1790,22 +1807,21 @@ async def run(args):
         try:
             catalog = await sub.start(timeout=_cli.setup_timeout(args))
         except MOQTRequestError as e:
-            _status(f"  error: {e} — no publisher on "
-                    f"'{args.namespace}'?")
+            hint = (f" — no publisher on '{args.namespace}'?"
+                    if e.error_code == RequestErrorCode.DOES_NOT_EXIST else "")
+            _status(f"  error: {e}{hint}")
             sys.exit(2)
         except asyncio.TimeoutError:
+            refused = ''.join(f"; {k}: {e}"
+                              for k, e in sub.catalog_refusals.items())
             _status(f"  error: no catalog received on "
                     f"'{args.namespace}' within "
-                    f"{_cli.setup_timeout(args)}s")
+                    f"{_cli.setup_timeout(args)}s{refused}")
             sys.exit(2)
         except RuntimeError as e:
             _status(f"  error: {e}")
             sys.exit(2)
         _status(f"  catalog: {[t.name for t in catalog.tracks]}")
-        if feeds is not None:
-            for f in list(feeds.feeds.values()):
-                if f.session is not None:
-                    _catalog_via(f.session)
         if ts_mode and not sub.tracks:
             entry, why = _ts_out_track(args, catalog)
             flag = '--ts-out' if args.ts_out else (
@@ -1910,9 +1926,13 @@ async def run(args):
                 metrics.close()
             if frame_log is not None:
                 frame_log.close()
-            for t in catalog_tasks:
+            for t in list(sub.catalog_tasks):
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
+        if getattr(args, 'resubscribe', False):
+            for name, track in sorted(sub.tracks.items()):
+                _status(f"  {name}: subscribed again {track.resubscribes} "
+                        f"times after TOO_FAR_BEHIND")
         if ts_mode:
             return _ts_status(args, lane)
         for line in _feeds_lines(args, feeds):
