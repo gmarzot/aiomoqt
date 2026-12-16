@@ -110,7 +110,7 @@ class FabricHop:
 
     @property
     def _scoped(self) -> bool:
-        """The session speaks moq-fabric-01."""
+        """The session carries scope IDs."""
         session = None if self._proto is None else self._proto.session
         return session is None or session.scoped
 

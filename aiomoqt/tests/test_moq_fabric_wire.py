@@ -10,11 +10,12 @@ from aiopquic.buffer import Buffer
 
 from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (
-    ALPN, ALPN_UNSCOPED, ALPNS, ENCODINGS, AnnounceInfo, Connect, ConnectCode,
-    ConnectResponse, ControlReader, DataHeader, DataType, MsgType, NodeInfo,
-    NodeSet, NodeType, PathItem, SubscribeInfo, WireError, decode_body,
-    decode_varint, encode_message, encode_varint, is_scoped,
-    parse_data_header, reframe, rewrite_sns)
+    ALPN, ALPN_01, ALPN_UNSCOPED, ALPNS, CHANNEL_TYPES, ENCODINGS,
+    AnnounceInfo, ChannelHeader, Connect, ConnectCode, ConnectResponse,
+    ControlReader, DataHeader, DataType, MsgType, NodeInfo, NodeSet, NodeType,
+    PathItem, SubscribeInfo, WireError, decode_body, decode_varint,
+    encode_message, encode_varint, has_channels, is_channel, is_scoped,
+    parse_channel_header, parse_data_header, reframe, rewrite_sns)
 
 # value -> moq-fabric UintVar bytes
 VARINTS = [
@@ -256,9 +257,10 @@ def test_unscoped_encode_refuses_another_scope():
 
 
 def test_alpns():
-    assert ALPN == "moq-fabric-01" and ALPN_UNSCOPED == "moq-fabric"
-    assert ALPNS == (ALPN, ALPN_UNSCOPED)
-    assert is_scoped(ALPN) and not is_scoped(ALPN_UNSCOPED)
+    assert ALPNS == ("moq-fabric-02", "moq-fabric-01", "moq-fabric")
+    assert ALPNS == (ALPN, ALPN_01, ALPN_UNSCOPED)
+    assert [is_scoped(a) for a in ALPNS] == [True, True, False]
+    assert [has_channels(a) for a in ALPNS] == [True, False, False]
 
 
 @pytest.mark.parametrize("encoding", ENCODINGS)
@@ -338,6 +340,47 @@ def test_data_header_both_ways(hdr, hexed, scoped):
                                             hdr.fullname_hash,
                                             scope_id=hdr.scope_id),
         len(hexed) // 2)
+
+
+# moq-fabric 7f2882e's "Serialize Data Header node channel" inputs, laid out
+# as its docs/relay-protocol.md gives DATA_NODE_CHANNEL.
+CHANNEL = "13%02x00001234" "0102030405060708" "07000000fa"
+
+
+@pytest.mark.parametrize("dtype", sorted(CHANNEL_TYPES))
+def test_channel_header_both_ways(dtype):
+    hdr = ChannelHeader(dtype, 0x1234, 0x0102030405060708, 7, 250)
+    wire = _h(CHANNEL % dtype)
+    assert hdr.encode() == wire and len(wire) == 19
+    assert is_channel(wire) and is_channel(wire[:1]) is None
+    for n in range(len(wire)):
+        assert parse_channel_header(wire[:n]) is None
+    assert parse_channel_header(wire + b"x") == (hdr, 19)
+    # A longer header's later fields are skipped.
+    longer = b"\x15" + wire[1:] + b"??"
+    assert parse_channel_header(longer + b"x") == (hdr, 21)
+    assert rewrite_sns(wire + b"x", 18) == (
+        wire[:2] + b"\0\0\0\x12" + wire[6:] + b"x")
+
+
+@pytest.mark.parametrize("dtype", [0, 1, 2, 7])
+def test_channel_header_rejects_other_types(dtype):
+    assert not is_channel(_h(CHANNEL % dtype))
+    with pytest.raises(WireError):
+        parse_channel_header(_h(CHANNEL % dtype))
+    with pytest.raises(WireError):
+        ChannelHeader(dtype, 1, 2).encode()
+
+
+def test_channel_header_rejects_a_short_length():
+    with pytest.raises(WireError, match="header_len 18"):
+        parse_channel_header(b"\x12" + _h(CHANNEL % 6)[1:])
+
+
+@pytest.mark.parametrize("datagram", [False, True])
+def test_channel_types_are_no_data_header(datagram):
+    with pytest.raises(WireError, match="data type 6"):
+        parse_data_header(_h(CHANNEL % 6) + bytes(20), datagram=datagram)
 
 
 def test_existing_stream_has_no_header():
