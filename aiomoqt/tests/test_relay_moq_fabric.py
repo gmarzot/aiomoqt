@@ -252,7 +252,7 @@ class _Subgroup:
 async def test_viewers_get_the_publishers_header_flags(draft, use_quic):
     """Video's headers say end of group, audio's do not. A viewer that
     joins inside the group gets no first-object flag."""
-    case = 90 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    case = 104 + 2 * [16, 18, 22].index(draft) + (not use_quic)
     port, fport = _PORT + case, _FABRIC_PORT + case
     async with _relay(port, use_quic, draft, fabric_port=fport) as (
             fabric, connect):
