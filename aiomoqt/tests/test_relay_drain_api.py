@@ -137,9 +137,9 @@ async def _drained(net, name, socks, to):  # noqa: F811
 
 @requires_certs
 @pytest.mark.parametrize("draft, quic, to_quic", [
-    (16, True, True), (18, False, True), (22, True, False),
-    (22, False, False)], ids=["d16-quic", "d18-wt-named-moqt",
-                              "d22-quic-named-https", "d22-wt"])
+    (16, True, True), (18, False, True), (22, True, True),
+    (22, False, False)], ids=["d16-quic", "d18-wt-named-moqt", "d22-quic",
+                              "d22-wt"])
 async def test_sub_media_starts_on_a_draining_relay(
         net, h264_aac, draft, quic, to_quic, socks):  # noqa: F811
     """It starts at the relay named, and later leaves that one the same way."""
