@@ -801,6 +801,10 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     print(f"Logs: {log_dir}")
 
+    if not os.path.exists("certs/cert.pem"):
+        from aiomoqt.utils.certs import generate_self_signed
+        generate_self_signed("certs/cert.pem", "certs/key.pem")
+
     if args.only is not None:
         # --only bypasses the disabled flag so you can still probe
         # a disabled relay without editing the catalog.
