@@ -220,6 +220,20 @@ Fanout: the switch beside it turns `--fanout` on or off in the running relay thr
 ended`. Off moves every subscriber back to its own send lane at once; on applies from each subgroup
 that starts afterwards. A restart goes back to `fanout` in `relay.toml` (default off).
 
+Drain: the control beside them moves every client off the relay without a restart, through
+`/private/drain`, the same way. Give the relay to go to and a time limit; clients that connect
+meanwhile are sent there too. Without a destination clients are told to leave and refused until the
+drain ends. "Cancel drain" takes clients again; those that left do not come back by themselves.
+The moq-fabric links and the upstream sessions stay up. Everything that is an ordinary client
+leaves: publishers, viewers, the analytics sidecar, and another relay's `--upstream`.
+On the host:
+
+```sh
+curl --unix-socket status/control.sock -X POST http://relay/drain -d '{"destination": "moqt://relay-b.example:4433", "timeout_ms": 30000}'
+curl --unix-socket status/control.sock http://relay/drain
+curl --unix-socket status/control.sock -X DELETE http://relay/drain
+```
+
 ## Core dumps
 
 The relay runs with no core size limit and `./cores` mounted at `/cores`. Ubuntu pipes cores to
