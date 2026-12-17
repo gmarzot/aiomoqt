@@ -348,8 +348,8 @@ class _Observer:
         """Add to the session's attributes what is known of it by now."""
         found["version"] = session.negotiated_draft
         found["transport"] = "webtransport" if session._is_wt else "quic"
-        if self.events.session_uid and session.session_uid:
-            found["session_uid"] = session.session_uid.hex()
+        if self.events.session_uid and session.session_uid is not None:
+            found["session_uid"] = f"{session.session_uid:016x}"
         session._note_peer_address()
         addr = session._peer_addr
         if addr and self.events.client_address != "none":

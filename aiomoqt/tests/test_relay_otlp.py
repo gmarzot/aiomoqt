@@ -419,7 +419,7 @@ async def test_addresses_and_session_uid_are_sent_as_configured(address,
         async with _serving(c, monkeypatch, client_address=address,
                             session_uid=address == "full") as (_, connect):
             async with connect() as s:
-                uid = s.session_uid.hex()
+                uid = f"{s.session_uid:016x}"
         setup, = [a for _, a in c.events("SETUP")]
     assert ("peer" in setup) == (address == "full")
     assert ("peer_trunc" in setup) == (address != "none")
@@ -583,7 +583,7 @@ async def _visit(port):
         with pytest.raises(MOQTRequestError):
             await _sub(s, "missing")
         await asyncio.sleep(0.1)
-        return s.session_uid.hex()
+        return f"{s.session_uid:016x}"
 
 
 @requires_certs
