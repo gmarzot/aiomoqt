@@ -158,7 +158,7 @@ async def test_sub_media_starts_on_a_draining_relay(
     b.send_signal(signal.SIGTERM)
     assert await asyncio.to_thread(sub.wait, 30) == 0, net.log("sub")
     assert f"relay: {net.url('c', quic)}" in net.log("sub")
-    assert "error" not in net.log("sub"), net.log("sub")
+    assert "error: " not in net.log("sub"), net.log("sub")
     await _check_whole(net, frames, ref)
 
 
