@@ -161,8 +161,8 @@ Two options refine it:
 - **Several relays:** list several URLs to send the same broadcast to each, from one process on
   one timeline. Relays on different drafts need a `--draft` they all accept.
 - **Reconnects:** `--reconnect` redials a lost relay 1, 2, 4 … s apart (at most 30 s) and publishes
-  to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once, to its New
-  Session URI if it gives one.
+  to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once: the New
+  Session URI if it gives one, over the transport in use and then over the other, then the URL given.
 - **FETCH:** `--fetch-history BYTES` keeps recent objects per track to answer FETCH (default 0
   refuses FETCH).
 - **Ending:** at the end of `-t` (default 30 s), or on SIGINT/SIGTERM, each track sends End of
@@ -331,6 +331,12 @@ Its other options:
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 ```
+
+When the relay sends GOAWAY the run goes on at the New Session URI, whatever its scheme. It keeps the
+transport in use (raw QUIC or WebTransport) and tries the other only if that fails, then its own URL;
+it ends if none has answered 10 s after the old session closed. The old relay delivers until the new
+one does, so nothing is lost or repeated when both carry the broadcast with the same Group and Object
+IDs. A run with `--fec` ends with its session.
 
 ## Library
 

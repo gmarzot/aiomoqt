@@ -247,7 +247,7 @@ from aiomoqt.utils.buffer import Buffer, BufferReadError
 from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
                                add_fabric_node, add_help, add_logging,
                                apply_logging, auth_from_args)
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import goaway_urls, parse_relay_url
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
 # PR #95) — or older MOQT_DRAFT — to pin the relay to one draft; the client
@@ -309,6 +309,11 @@ _silence_watch = None
 # matters more than the reconnect cost.
 FETCH_RELATIVE_JOINING = 0x2
 UPSTREAM_REDIAL_S = 0.5
+# Longest each address is tried when a GOAWAY leaves several.
+UPSTREAM_DIAL_S = 4.0
+# A dialled origin that sent GOAWAY is left once it has served no track
+# for this long.
+UPSTREAM_LEAVE_S = 1.0
 # Longest a terminal waits for upstream streams the PUBLISH_DONE counts.
 TERMINAL_GRACE_S = 3.0
 # How long a SUBSCRIBE waits for an upstream to (re)appear before the
@@ -439,27 +444,72 @@ async def _await_upstream(timeout: float = None) -> bool:
 
 async def _dial_upstream(url: str, draft, auth=None) -> None:
     """Hold a session open to an upstream origin for the process's life,
-    presenting `auth` in SETUP."""
+    presenting `auth` in SETUP. When it sends GOAWAY the next one is
+    dialled at once (goaway_urls()); it serves until that takes over."""
     _upstream_urls.append(url)
     _watch_silence()
-    ep = parse_relay_url(url)
-    # PING keeps a session with nothing to carry inside the idle timeout.
-    client = MOQTClient(ep.host, ep.port, path=ep.path,
-                        use_quic=ep.use_quic, verify_tls=False,
-                        supported_drafts=draft,
-                        keep_alive_interval=UPSTREAM_KEEPALIVE_S,
-                        idle_timeout=UPSTREAM_IDLE_S, auth=auth)
-    while True:
+    loop = asyncio.get_running_loop()
+    at = [url]
+    held: set = set()
+    try:
+        while True:
+            dialled = loop.time()
+            goaway = loop.create_future()
+            hold = asyncio.ensure_future(
+                _hold_upstream(url, at, draft, auth, goaway))
+            held.add(hold)
+            hold.add_done_callback(held.discard)
+            await asyncio.wait({hold, goaway},
+                               return_when=asyncio.FIRST_COMPLETED)
+            wait = UPSTREAM_REDIAL_S
+            if goaway.done():
+                at = goaway.result() or at
+                wait = max(0.0, dialled + wait - loop.time())
+            logger.info(f"relay: retrying upstream {url} in {wait:.1g}s"
+                        + (f" at {at[0]}" if at[0] != url else ""))
+            await asyncio.sleep(wait)
+    finally:
+        for hold in held:
+            hold.cancel()
+        await asyncio.gather(*held, return_exceptions=True)
+
+
+async def _hold_upstream(url: str, at: list, draft, auth,
+                         goaway: asyncio.Future) -> None:
+    """Upstream `url`'s session, to the first address of `at` that
+    answers, until it closes. Its GOAWAY sets `goaway` to where to go on
+    (goaway_urls()), None for the same address."""
+    for addr in at:
+        ep = parse_relay_url(addr)
+        # PING keeps a session with nothing to carry inside the idle timeout.
+        client = MOQTClient(ep.host, ep.port, path=ep.path,
+                            use_quic=ep.use_quic, verify_tls=False,
+                            supported_drafts=draft,
+                            keep_alive_interval=UPSTREAM_KEEPALIVE_S,
+                            idle_timeout=UPSTREAM_IDLE_S, auth=auth)
+        up = False
         try:
-            async with client.connect() as session:
-                await session.client_session_init()
-                session.on_goaway = (
-                    lambda _msg, rid, s=session:
-                    _upstream_goaway(s) if rid is None else None)
+            async with contextlib.AsyncExitStack() as stack:
+                async with asyncio.timeout(
+                        UPSTREAM_DIAL_S if len(at) > 1 else None):
+                    session = await stack.enter_async_context(
+                        client.connect())
+                    await session.client_session_init()
+                up = True
+
+                def on_goaway(msg, rid, s=session, addr=addr):
+                    if rid is None and not goaway.done():
+                        uri = msg.new_session_uri
+                        goaway.set_result(
+                            goaway_urls(uri, url, addr) if uri else None)
+                        _upstream_goaway(s)
+                session.on_goaway = on_goaway
                 _upstream_url[id(session)] = url
                 _upstreams.append(session)
-                logger.info(f"relay: upstream connected {url} "
+                logger.info(f"relay: upstream connected {addr} "
                             f"draft={session.negotiated_draft}")
+                if session.goaway_received is not None:
+                    on_goaway(session.goaway_received, None)
                 _arm_dialled(session)
                 try:
                     await session.async_closed()
@@ -469,10 +519,10 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
                     _forget_session(session)
                     _upstream_url.pop(id(session), None)
         except Exception as e:
-            logger.info(f"relay: upstream {url} unavailable: {e}")
-        logger.info(f"relay: retrying upstream {url} in "
-                    f"{UPSTREAM_REDIAL_S}s")
-        await asyncio.sleep(UPSTREAM_REDIAL_S)
+            logger.info(f"relay: upstream {addr} unavailable: "
+                        f"{str(e) or type(e).__name__}")
+        if up:
+            return
 
 
 def _rank(session) -> int:
@@ -490,7 +540,7 @@ def _dialled() -> list:
 def _upstream_goaway(session) -> None:
     """A dialled origin sent GOAWAY: it takes no new requests, and each
     track it serves fails over now. With no standby a track stays on it
-    until the session closes."""
+    until one is armed (_subscribe_warm()) or the session closes."""
     if session in _upstreams:
         _upstreams.remove(session)
     logger.info(f"relay: upstream {_upstream_url.get(id(session))} sent "
@@ -500,6 +550,21 @@ def _upstream_goaway(session) -> None:
             track.drop_feed(f)
         if _upstream_session(track) is session:
             track.fail_over(key)
+    _leave_later(session)
+
+
+def _leave_later(session) -> None:
+    """Close `session`, whose origin sent GOAWAY, in UPSTREAM_LEAVE_S if
+    it serves no track then, and once no FETCH on it is open."""
+    def leave():
+        if not _session_live(session) or any(
+                _upstream_session(t) is session for t in _tracks.values()):
+            return
+        if session._fetch_object_handlers:
+            _leave_later(session)
+            return
+        session.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
+    asyncio.get_running_loop().call_later(UPSTREAM_LEAVE_S, leave)
 
 
 def _warm_wanted(track, session) -> bool:
@@ -5280,6 +5345,10 @@ async def _subscribe_warm(track, pub) -> None:
     track.add_warm(feed)
     logger.info(f"relay: standby {key} armed on {feed.url} (paused), "
                 f"alias={feed.sub.track_alias}, {len(track.warm)} standby")
+    serving = _upstream_session(track)
+    if getattr(serving, "goaway_received", None) is not None:
+        track.fail_over(key)
+        _leave_later(serving)
 
 
 async def _gap_fetch(track, rep) -> None:
