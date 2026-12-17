@@ -161,8 +161,8 @@ Two options refine it:
 - **Several relays:** list several URLs to send the same broadcast to each, from one process on
   one timeline. Relays on different drafts need a `--draft` they all accept.
 - **Reconnects:** `--reconnect` redials a lost relay 1, 2, 4 … s apart (at most 30 s) and publishes
-  to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once, to its New
-  Session URI if it gives one.
+  to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once: the New
+  Session URI if it gives one, over the transport in use and then over the other, then the URL given.
 - **FETCH:** `--fetch-history BYTES` keeps recent objects per track to answer FETCH (default 0
   refuses FETCH).
 - **Ending:** at the end of `-t` (default 30 s), or on SIGINT/SIGTERM, each track sends End of
@@ -192,7 +192,7 @@ Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`,
 
 ## Analytics
 
-`pub_media --analytics` asks subscribers for Metric Reports (draft-marzot-moq-analytics, JSON
+`pub_media --analytics` asks subscribers for Metric Reports (draft-marzot-moq-client-analytics, JSON
 `draft-00`) with a catalog `publishTracks` entry, and reports its own on each relay session: one
 report per group on the analytics track, Group ID the report's `generatedAt` (kept increasing),
 object 0, publisher priority 255, held while the relay holds Forward State 0. Each reporter has a
@@ -202,7 +202,7 @@ out, never zero.
 | Flag | Effect |
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
-| `--analytics-track NAME` | Track name (default `qoe`) |
+| `--analytics-track NAME` | Track name (default `analytics`) |
 | `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
 | `--analytics-sets LIST` | The sets subscribers are asked for (default `session,transport,inbound-track,inbound-media,playback`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
@@ -331,6 +331,12 @@ Its other options:
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 ```
+
+When the relay sends GOAWAY the run goes on at the New Session URI, whatever its scheme. It keeps the
+transport in use (raw QUIC or WebTransport) and tries the other only if that fails, then its own URL;
+it ends if none has answered 10 s after the old session closed. The old relay delivers until the new
+one does, so nothing is lost or repeated when both carry the broadcast with the same Group and Object
+IDs. A run with `--fec` ends with its session.
 
 ## Library
 

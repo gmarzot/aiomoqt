@@ -419,9 +419,8 @@ class _MOQTSessionMixin:
     _close_logged = False
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
-    # SESSION_UID, 16 bytes the server chose for this session: sent in a
-    # server's SETUP unless None; on a client, the one received. Never log it.
-    session_uid: Optional[bytes] = None
+    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
+    session_uid: Optional[int] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
@@ -1436,7 +1435,15 @@ class _MOQTSessionMixin:
                     self._fin_request_half(sid)
             self._drop_request_routes(rid)
             self._announced.pop(rid, None)
-            self._subscriptions.pop(rid, None)
+            if any(isinstance(m, Fetch)
+                   for m in self._subscriptions.pop(rid, None) or ()):
+                # A refused FETCH opens no stream.
+                fut = self._fetch_done_futures.pop(rid, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(False)
+                self._fetch_done_results[rid] = False
+                while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
+                    self._fetch_done_results.popitem(last=False)
             if rid is not None and self._tracks_requests:
                 self._tracks_requests.pop(rid, None)
             return
@@ -3386,6 +3393,9 @@ class _MOQTSessionMixin:
             return
 
         elif isinstance(event, DatagramFrameReceived) and self._wt_session_setup.done():
+            if self._close_err is not None or (
+                    hasattr(self, '_closed') and self._closed.is_set()):
+                return
             msg_buf = Buffer(data=event.data)
             if transport_log.isEnabledFor(TRACE):
                 transport_log.log(TRACE, f"MOQT event: DatagramFrameReceived: 0x{msg_buf.data_slice(0,min(msg_buf.capacity,16)).hex()}")
@@ -4199,6 +4209,9 @@ class _MOQTSessionMixin:
                     quic.clear_tx_data_drain_pending(stream_id)
                     break
                 await sc_event.wait()
+                if stream_id in self._stopped_streams:
+                    self._stopped_streams.discard(stream_id)
+                    raise MOQTStreamStopped()
         # Delegate wire-level send + backpressure to aiopquic.
         try:
             if chain is not None:
@@ -4665,10 +4678,12 @@ class _MOQTSessionMixin:
 
     def _note_session_uid(self, options: Optional[Dict]) -> None:
         """Client: take SESSION_UID from the server's SETUP, None unless it
-        is 16 bytes. A server ignores the option."""
+        is an integer below 2^64 on d18+. A server ignores the option."""
         if self._is_client:
-            uid = (options or {}).get(SetupParamType.SESSION_UID, b"")
-            self.session_uid = uid if len(uid) == 16 else None
+            uid = (options or {}).get(SetupParamType.SESSION_UID)
+            ok = (type(uid) is int and 0 <= uid < 1 << 64
+                  and self.negotiated_draft >= 18)
+            self.session_uid = uid if ok else None
 
     def _refuse_setup_auth(self, options: Optional[Dict]) -> bool:
         """Close the session unless SETUP carries a token this server admits."""
@@ -4868,9 +4883,10 @@ class _MOQTSessionMixin:
                        USER_AGENT)
         return {} if impl is None else {SetupParamType.IMPLEMENTATION: impl.encode()}
 
-    def _server_setup_options(self) -> Dict[int, bytes]:
+    def _server_setup_options(self) -> Dict[int, Any]:
         options = self._implementation_option()
-        if self.session_uid is not None:
+        # d16 varints hold 62 bits.
+        if self.session_uid is not None and self.negotiated_draft >= 18:
             options[SetupParamType.SESSION_UID] = self.session_uid
         return options
 
@@ -6391,10 +6407,13 @@ class _MOQTSessionMixin:
         stream id. Cancelled mid-way, it resets the stream (§5.2); a
         failure resets it too. `stream_priority` is the stream's transport
         band; None leaves the session default. `place` ranks the stream
-        among its subscription's live streams and gives its band.
-        `delivery_timeout`, in seconds, is a fill's OBJECT_DELIVERY_TIMEOUT
-        (§5.2): an object whose `arrival` is older is not sent, and the
-        stream is reset with DELIVERY_TIMEOUT."""
+        among its subscription's live streams and gives its band; once it
+        has given way to live, an object older than its budget ends the
+        stream the same way, CANCELLED unless that budget is a delivery
+        timeout the fill inherits. `delivery_timeout`, in seconds,
+        is a fill's OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
+        `arrival` is older is not sent, and the stream is reset with
+        DELIVERY_TIMEOUT."""
         stream_id = await self.open_uni_stream()
         if place is not None:
             place.stream_id = stream_id
@@ -6409,6 +6428,7 @@ class _MOQTSessionMixin:
         group = rank = None
         retry = 0
         head = header.serialize(prof=self._profile).data
+        watched = place is not None and place.watched
         try:
             await self.stream_write_drain(stream_id, head)
             for obj in objects:
@@ -6416,16 +6436,26 @@ class _MOQTSessionMixin:
                         and obj.status not in (None, ObjectStatus.NORMAL)):
                     continue
                 if (place is not None and obj.end_of_range is None
-                        and (obj.group_id != group or retry)):
+                        and (obj.group_id != group or retry
+                             or place.yielded and rank != place.rank(group))):
                     group = obj.group_id
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
-                if (delivery_timeout is not None and obj.arrival is not None
-                        and time.monotonic() - obj.arrival > delivery_timeout):
-                    self._expire_fetch(request_id, stream_id, len(head), obj)
+                yielded = place is not None and place.yielded
+                limit = place.budget if yielded else delivery_timeout
+                if (limit is not None and obj.arrival is not None
+                        and time.monotonic() - obj.arrival > limit):
+                    code = (place.reset_code() if yielded
+                            else StreamResetCode.DELIVERY_TIMEOUT)
+                    self._expire_fetch(
+                        request_id, stream_id, len(head),
+                        f"at {obj.group_id}.{obj.object_id}, past its "
+                        f"{limit:.2f} s budget", code)
                     return stream_id
                 buf = obj.serialize(prof=self._profile, prior=prior,
                                     group_order=int(group_order))
+                if watched:
+                    place.next_born = obj.arrival
                 await self.stream_write_drain(stream_id, buf.data)
                 if fetch_log.isEnabledFor(TRACE):
                     fetch_log.log(
@@ -6446,30 +6476,50 @@ class _MOQTSessionMixin:
                         subgroup_id=(prior.subgroup_id if prior else -1),
                         publisher_priority=(prior.publisher_priority
                                             if prior else -1))
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as e:
+            if (place is not None and place.ended
+                    and isinstance(e, MOQTStreamStopped)):
+                return stream_id  # its lane check reset it
             if self._served_fetch_streams.get(request_id) == stream_id:
                 del self._served_fetch_streams[request_id]
+            elif isinstance(e, MOQTStreamStopped):
+                return stream_id  # reset by FETCH_CANCEL or STOP_SENDING
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             raise
         except BaseException:
+            if place is not None and place.ended:
+                return stream_id
             self._served_fetch_streams.pop(request_id, None)
             self.stream_reset(stream_id, StreamResetCode.INTERNAL_ERROR)
             raise
+        finally:
+            if place is not None:
+                place.next_born = None
         if fin:
             self.stream_fin(stream_id)
         return stream_id
 
-    def _expire_fetch(self, request_id: int, stream_id: int, kept: int,
-                      obj: 'FetchObject') -> None:
-        """Reset a fetch stream with DELIVERY_TIMEOUT at `obj`, keeping
-        its `kept` header bytes."""
-        if self._served_fetch_streams.get(request_id) == stream_id:
-            del self._served_fetch_streams[request_id]
-        self.stream_reset(stream_id, StreamResetCode.DELIVERY_TIMEOUT,
-                          reliable_size=kept)
+    def _expire_fetch(self, request_id: int, stream_id: int,
+                      kept: Optional[int], why: str,
+                      code: int = StreamResetCode.DELIVERY_TIMEOUT) -> bool:
+        """Reset a fetch stream with `code`, keeping its first `kept`
+        bytes, None for its header. False when it is no longer served
+        here, e.g. a FETCH_CANCEL reset it."""
+        held = False
+        for streams in (self._served_fetch_streams,
+                        self._written_fetch_streams):
+            if streams and streams.get(request_id) == stream_id:
+                del streams[request_id]
+                held = True
+        if not held:
+            return False
+        if kept is None:
+            kept = len(FetchHeader(request_id=request_id).serialize(
+                prof=self._profile).data)
+        self.stream_reset(stream_id, code, reliable_size=kept)
         fetch_log.info(f"MOQT stream({stream_id}): fetch {request_id} "
-                       f"reset at {obj.group_id}.{obj.object_id}, past its "
-                       f"delivery timeout")
+                       f"reset {why}")
+        return True
 
     # Tries of a stream chain post the transport refused, one an object.
     PLACE_TRIES = 8
@@ -6483,24 +6533,32 @@ class _MOQTSessionMixin:
         if not place.chain or want == rank and not retry:
             return rank, 0
         if want != rank:
-            if rank is not None:
+            if rank is not None and not place.yielded:
                 # What it holds of the groups before keeps their place.
-                await self._stream_sent(stream_id)
+                await self._stream_sent(stream_id,
+                                        stop=lambda: place.yielded)
+                want = place.rank(group)
             retry = self.PLACE_TRIES
-        if not place.chain or self.set_stream_chain(stream_id, place.chain,
-                                                    want):
+        if not place.chain:
+            return want, 0
+        if self.set_stream_chain(stream_id, place.chain, want):
+            place.took(want)
             return want, 0
         return want, retry - 1
 
-    async def _stream_sent(self, stream_id: int) -> None:
+    async def _stream_sent(self, stream_id: int,
+                           stop: Optional[Callable[[], bool]] = None
+                           ) -> None:
         """Wait until the transport has taken what was written to the
-        stream into packets, or the stream or session is gone."""
+        stream into packets, the stream or session is gone, or stop() is
+        true when it next drains."""
         quic = self._quic
         used = getattr(quic, 'tx_data_ring_used', None)
         if used is None or not used(stream_id):
             return
         event = quic.get_tx_data_drain_event(stream_id)
-        while used(stream_id) and self._session_writable():
+        while (used(stream_id) and self._session_writable()
+               and not (stop is not None and stop())):
             event.clear()
             quic.set_tx_data_drain_pending(stream_id)
             if not used(stream_id):

@@ -235,7 +235,9 @@ def _run_relay(case, cc, python, args, log, links):
                 viewers.append((name, out, Process(
                     [args.meter, HERE / "viewer.py", url, n,
                      min(PER_PROCESS, first + count - n), join, JOIN_PER_S,
-                     start, end, tracks, group], out, cpus[2])))
+                     start, end, tracks, group,
+                     case.get("viewer_timeout_ms", 5000),
+                     int(case.get("resubscribe", False))], out, cpus[2])))
             first += count
         processes += [p for *_, p in viewers]
         if links:

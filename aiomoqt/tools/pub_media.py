@@ -120,7 +120,7 @@ from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.timing import MediaTimestamps, round_us
 from aiomoqt.utils.workers import apply_compat
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import goaway_urls, parse_relay_url
 
 log = logging.getLogger(__name__)
 
@@ -390,8 +390,10 @@ def parse_args():
                              'most 30 s) at the draft it negotiated, until '
                              'the duration ends, and publish to it again; '
                              'the media timeline runs on meanwhile. A relay '
-                             'GOAWAY redials at once, to its New Session URI '
-                             'if it gives one. '
+                             'GOAWAY redials at once: its New Session URI '
+                             'if it gives one, that address over the other '
+                             'transport (raw QUIC or WebTransport), then '
+                             'the URL given here. '
                              'Default: a lost relay is dropped')
     parser.add_argument('--initial-group-id', type=_group_id, default=0,
                         metavar='N',
@@ -2302,6 +2304,9 @@ class _Endpoint:
     def __init__(self, url: str, relay, args, libquicr: bool):
         self.url = url
         self.relay = relay
+        # Where open() dials, in order: after a GOAWAY, goaway_urls().
+        self.home = url
+        self.urls = [url]
         self.args = args
         self.libquicr = libquicr
         self.session = None
@@ -2317,9 +2322,17 @@ class _Endpoint:
         self.analytics: Optional[analytics.AnalyticsReporter] = None
 
     async def open(self):
-        """Dial and set up a session within _DIAL_TIMEOUT_S; None, with
-        the error printed, when the relay does not answer."""
-        args, relay = self.args, self.relay
+        """The first session set up by dialling `urls` in turn, within
+        _DIAL_TIMEOUT_S each; None, with the errors printed, when none
+        answers."""
+        for url in self.urls:
+            session = await self._dial(url, parse_relay_url(url))
+            if session is not None:
+                return session
+        return None
+
+    async def _dial(self, url: str, relay):
+        args = self.args
         client = MOQTClient(
             relay.host, relay.port, path=relay.path,
             use_quic=relay.use_quic, verify_tls=not args.insecure,
@@ -2342,8 +2355,9 @@ class _Endpoint:
             await stack.aclose()
             if not isinstance(e, Exception):
                 raise
-            print(f"  error: {self.url}: {str(e) or type(e).__name__}")
+            print(f"  error: {url}: {str(e) or type(e).__name__}")
             return None
+        self.url, self.relay = url, relay
         self._stack, self.session = stack, session
         self.setup_s = time.monotonic() - t0
         self.peer_metrics = None
@@ -2385,13 +2399,8 @@ class _Endpoint:
         return None
 
     def migrate(self, uri: str) -> None:
-        """Dial `uri` from now on; kept as is when it does not parse."""
-        try:
-            relay = parse_relay_url(uri)
-        except ValueError as e:
-            print(f"  error: {self.url}: GOAWAY URI {uri!r}: {e}")
-            return
-        self.url, self.relay = uri, relay
+        """Dial `uri`, a New Session URI, from now on (goaway_urls())."""
+        self.urls = goaway_urls(uri, self.home, self.url)
 
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""

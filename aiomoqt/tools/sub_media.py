@@ -124,7 +124,7 @@ from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
 from aiomoqt.media.broadcast import (
-    FAILOVER, HA_MODES, MediaFeeds, MsftsFeeds,
+    FAILOVER, HA_MODES, MERGE, MediaFeeds, MsftsFeeds,
 )
 from aiomoqt.media.catalog import (
     MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
@@ -152,7 +152,7 @@ from aiomoqt.utils.logger import get_logger
 from aiomoqt.utils.timing import (
     SOURCE_FRINDELL, TimestampMalformed, capture_time_us,
 )
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import goaway_urls, parse_relay_url
 
 logger = get_logger(__name__)
 
@@ -164,6 +164,12 @@ _END_QUIET_S = 0.3
 _REDIAL_MAX_S = 30.0
 # --ha: a dial that sets up no session in this long has failed.
 _DIAL_TIMEOUT_S = 4.0
+# After a GOAWAY without --ha: how long past the old session's end the next
+# relay is looked for, the wait between tries, and how long the old relay is
+# kept once the new one delivers.
+_FOLLOW_S = 10.0
+_FOLLOW_RETRY_S = 1.0
+_HAND_OVER_TAIL_S = 1.0
 # --ha failover without --repair: how long each FETCH of the Objects a
 # switch skipped may take (LOC tracks wait that long for them).
 FAILOVER_REPAIR_MS = 2000
@@ -237,7 +243,8 @@ def parse_args():
         help='Experimental. Take the Reed-Solomon repair tracks the '
              'catalog lists for the mpeg2ts track (pub_media --fec-repair; '
              'draft-ramadan-moq-fec-core-01) and rebuild lost objects from '
-             'them before the output passes them. Not with --ha or -Q/-W')
+             'them before the output passes them. Not with --ha or -Q/-W; '
+             'the run ends with its session, also after a relay GOAWAY')
     ts_group.add_argument(
         '--ha', choices=HA_MODES, default=None,
         help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
@@ -308,6 +315,15 @@ def parse_args():
                              'every media track SUBSCRIBE (MOQT §8): the '
                              'publisher resets a subgroup MS late instead of '
                              'delivering it. 0 sends none. Default: 0')
+    parser.add_argument('--resubscribe', action='store_true',
+                        help='A media track whose subscription the relay '
+                             'ends with TOO_FAR_BEHIND is subscribed again '
+                             'at the live edge on the same session: at '
+                             'once, then while it keeps being ended 1, 2, '
+                             '4 ... up to 30 s later. What it missed counts '
+                             'as lost. One relay URL; not with --ha or '
+                             '-Q/-W, nor a track taken with --fec. Default: '
+                             'the track stops')
     parser.add_argument('--deadline', type=int, default=None, metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
                              '(and, with --ha, each LOC object behind a '
@@ -366,6 +382,9 @@ def parse_args():
     if args.fec and (args.ha or args.listen):
         parser.error('--fec takes one relay or publisher: not with --ha '
                      'or -Q/-W')
+    if args.resubscribe and (args.ha or args.listen):
+        parser.error('--resubscribe takes one relay: not with --ha or '
+                     '-Q/-W')
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
     if args.deadline is None:
@@ -1297,11 +1316,186 @@ async def _dial(args):
         yield session
 
 
+@contextlib.asynccontextmanager
+async def _followed(opened, follows: list):
+    """The session of `opened`; the _Follow put in `follows` is stopped
+    before it closes."""
+    async with opened as session:
+        try:
+            yield session
+        finally:
+            for f in follows:
+                await f.stop()
+
+
+async def _open(args, stack, urls, draft):
+    """(url, session) of the first of `urls` that sets one up in
+    _DIAL_TIMEOUT_S, its connection on `stack`; raises the first one's
+    error when none does."""
+    first: Optional[Exception] = None
+    for url in urls:
+        _, client = _client(args, url, draft)
+        own = contextlib.AsyncExitStack()
+        try:
+            async with asyncio.timeout(_DIAL_TIMEOUT_S):
+                session = await own.enter_async_context(client.connect())
+                await session.client_session_init()
+        except BaseException as e:
+            await own.aclose()
+            if not isinstance(e, Exception):
+                raise
+            first = first or e
+            continue
+        stack.push_async_exit(own)
+        return url, session
+    assert first is not None
+    raise first
+
+
+class _Follow:
+    """A run on one relay: when that sends GOAWAY, its tracks go on at the
+    address it names (goaway_urls()). The old relay is subscribed until
+    the new one delivers every track, or the old session closes. `closed`
+    resolves once a session closes with nowhere to go on."""
+
+    def __init__(self, args, session, sub: MediaSubscriber,
+                 feeds: MediaFeeds, on_moved: Callable):
+        self.args = args
+        self.sub = sub
+        self.feeds = feeds
+        self.on_moved = on_moved
+        self.closed = asyncio.get_running_loop().create_future()
+        # Where to dial, in order: after a GOAWAY that names an address,
+        # goaway_urls().
+        self._urls = [args.url]
+        # The address of the newest session.
+        self._at = args.url
+        # The feed in use, and the newest one.
+        self._key = self._last = 0
+        self._task = asyncio.ensure_future(
+            self._run(session, self._watch(session)))
+
+    async def stop(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+    def _watch(self, session) -> asyncio.Future:
+        """The New Session URI of `session`'s GOAWAY, once it comes."""
+        fut = asyncio.get_running_loop().create_future()
+
+        def on_goaway(msg, request_id):
+            if request_id is not None or fut.done():
+                return
+            fut.set_result(msg.new_session_uri or '')
+            if self.sub.feeds is None:
+                self.sub.through(self.feeds, 0)
+        session.on_goaway = on_goaway
+        if session.goaway_received is not None:
+            on_goaway(session.goaway_received, None)
+        return fut
+
+    async def _run(self, session, goaway: asyncio.Future) -> None:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                closed = asyncio.ensure_future(session.async_closed())
+                while True:
+                    await _either(closed, goaway)
+                    if not goaway.done():
+                        return
+                    nxt = await self._leave(stack, session, closed,
+                                            goaway.result())
+                    if nxt is None:
+                        return
+                    session, closed, goaway = nxt
+            finally:
+                self.feeds.close()
+                if not self.closed.done():
+                    self.closed.set_result(None)
+
+    async def _leave(self, stack, old, closed, uri: str) -> Optional[tuple]:
+        """Move off `old`: the session that took over, its closing and its
+        GOAWAY; None when there is none _FOLLOW_S after `old` closed."""
+        async def late():
+            await asyncio.wait({closed})
+            await asyncio.sleep(_FOLLOW_S)
+        limit = asyncio.ensure_future(late())
+        dial: Optional[asyncio.Future] = None
+        try:
+            while True:
+                if uri:
+                    self._urls = goaway_urls(uri, self.args.url, self._at)
+                _status(f"  GOAWAY: going on at {self._urls[0]}")
+                dial = asyncio.ensure_future(
+                    self._dial(stack, old.negotiated_draft))
+                await asyncio.wait({dial, limit},
+                                   return_when=asyncio.FIRST_COMPLETED)
+                if not dial.done():
+                    return None
+                new = dial.result()
+                goaway = self._watch(new)
+                gone = asyncio.ensure_future(new.async_closed())
+                if await self._hand_over(old, closed, new, gone, goaway):
+                    return new, gone, goaway
+                uri = goaway.result() if goaway.done() else ''
+                await asyncio.sleep(_FOLLOW_RETRY_S)
+        finally:
+            tasks = [t for t in (limit, dial) if t is not None]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _dial(self, stack, draft):
+        """A session to one of `_urls`, tried until one answers."""
+        while True:
+            try:
+                url, session = await _open(self.args, stack, self._urls,
+                                           draft)
+            except Exception as e:
+                _status(f"  relay {self._urls[0]}: "
+                        f"{str(e) or type(e).__name__}")
+                await asyncio.sleep(_FOLLOW_RETRY_S)
+                continue
+            _status(f"  relay: {url}")
+            self._at = url
+            return session
+
+    async def _hand_over(self, old, closed, new, gone, goaway) -> bool:
+        """Take the tracks through `new` too, and leave `old` once `new`
+        delivers them all or `old` has closed. False when `new` was lost
+        or sent GOAWAY before that."""
+        self._last += 1
+        key = self._last
+        self.feeds.add(key)
+        self.feeds.up(key, new)
+        self.sub.catalog_via(new)
+        while not (self.feeds.settled(key) or closed.done() or gone.done()
+                   or goaway.done()):
+            await asyncio.sleep(0.02)
+        if self.feeds.settled(key) and not closed.done():
+            await asyncio.wait({closed, gone}, timeout=_HAND_OVER_TAIL_S,
+                               return_when=asyncio.FIRST_COMPLETED)
+        if gone.done() or (goaway.done() and not self.feeds.settled(key)):
+            self.feeds.down(key, "GOAWAY" if goaway.done()
+                            else "session closed")
+            new.close(SessionCloseCode.NO_ERROR, "not used")
+            return False
+        self.sub.session = new
+        await self.on_moved(new)
+        self.feeds.down(self._key, "GOAWAY")
+        self._key = key
+        # The streams cancelled end first.
+        await asyncio.wait({closed}, timeout=0.1)
+        old.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
+        return True
+
+
 class _Relay:
     """One --ha relay URL: its session while up."""
 
     def __init__(self, url: str):
         self.url = url
+        # Where it is dialed, in order: after a GOAWAY, goaway_urls().
+        self.at = [url]
         self.session = None
         self.draft: Optional[int] = None
         self.kick = asyncio.Event()
@@ -1321,14 +1515,9 @@ async def _keep_relay(args, rel: _Relay,
         if delay:
             await asyncio.sleep(delay)
         delay = min(max(delay * 2, 1.0), _REDIAL_MAX_S)
-        _, client = _client(args, rel.url, rel.draft)
         async with contextlib.AsyncExitStack() as stack:
-            async def dial():
-                s = await stack.enter_async_context(client.connect())
-                await s.client_session_init()
-                return s
             try:
-                session = await asyncio.wait_for(dial(), _DIAL_TIMEOUT_S)
+                at, session = await _open(args, stack, rel.at, rel.draft)
             except Exception as e:
                 if not rel.failing:
                     _status(f"  relay {rel.url}: "
@@ -1341,13 +1530,17 @@ async def _keep_relay(args, rel: _Relay,
                 rel.draft = getattr(session, 'negotiated_draft', None)
             rel.kick.clear()
 
-            def on_goaway(msg, request_id, _kick=rel.kick):
+            def on_goaway(msg, request_id, _rel=rel, _at=at):
                 if request_id is None:
-                    _kick.set()
+                    if msg.new_session_uri:
+                        _rel.at = goaway_urls(msg.new_session_uri, _rel.url,
+                                              _at)
+                    _rel.kick.set()
             session.on_goaway = on_goaway
             rel.session = session
             _status(f"  relay up: {rel.url} (draft-"
-                    f"{session.negotiated_draft})")
+                    f"{session.negotiated_draft})"
+                    + (f" at {at}" if at != rel.url else ''))
             if not first.done():
                 first.set_result(session)
             feeds.up(rel.url, session)
@@ -1364,7 +1557,8 @@ async def _keep_relay(args, rel: _Relay,
                 rel.session = None
                 feeds.down(rel.url)
             _status(f"  relay lost: {rel.url}; re-dialing")
-            if loop.time() - up_at > _REDIAL_MAX_S:
+            lasted = loop.time() - up_at
+            if lasted > _REDIAL_MAX_S or (lasted > 1 and rel.at[0] != at):
                 delay = 0.0
 
 
@@ -1661,12 +1855,13 @@ async def run(args):
     pub_feeds: Optional[MediaFeeds] = None
     delivery_timeout = getattr(args, 'delivery_timeout', 0)
     deadline = getattr(args, 'deadline', delivery_timeout)
+
+    def _on_feed(feed_session):
+        if lane.player is not None and sub is not None and lane.name:
+            asyncio.ensure_future(_follow_timeline(
+                feed_session, args.namespace, sub.catalog, lane, lane.name))
+    follows: list = []
     if getattr(args, 'ha', None) or listen:
-        def _on_feed(feed_session):
-            if lane.player is not None and sub is not None and lane.name:
-                asyncio.ensure_future(_follow_timeline(
-                    feed_session, args.namespace, sub.catalog, lane,
-                    lane.name))
         if listen:
             # The tracks follow the publisher session across reconnects.
             feeds = pub_feeds = MediaFeeds(
@@ -1680,7 +1875,7 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
@@ -1688,21 +1883,13 @@ async def run(args):
                                on_subscribed=_on_feed,
                                delivery_timeout=delivery_timeout,
                                deadline_ms=deadline,
-                               publisher_restarts=True)
+                               publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
-    # --ha on media tracks: the catalog through every relay up.
-    catalog_via: list = []
-    catalog_tasks: list = []
-
+    # The catalog through each relay or publisher session as it comes up.
     def _catalog_via(relay_session):
-        if (not isinstance(feeds, MediaFeeds) or sub is None
-                or sub.catalog is None or relay_session is session
-                or any(s is relay_session for s in catalog_via)):
-            return
-        catalog_via.append(relay_session)
-        catalog_tasks.append(asyncio.ensure_future(
-            sub.follow_catalog(relay_session)))
+        if sub is not None:
+            sub.catalog_via(relay_session)
 
     metrics = None
 
@@ -1715,7 +1902,7 @@ async def run(args):
     opened = (_listen(args, pub_feeds, _publisher_back)
               if pub_feeds is not None
               else _dial_relays(args, feeds, _catalog_via)
-              if feeds is not None else _dial(args))
+              if feeds is not None else _followed(_dial(args), follows))
 
     def _live(s):
         if pub_feeds is not None:
@@ -1793,7 +1980,8 @@ async def run(args):
             timestamp_errors=_timestamp_policy(args),
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline, fec=getattr(args, 'fec', False))
+            deadline_ms=deadline, fec=getattr(args, 'fec', False),
+            resubscribe=getattr(args, 'resubscribe', False))
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -1813,18 +2001,16 @@ async def run(args):
             _status(f"  error: {e}{hint}")
             sys.exit(2)
         except asyncio.TimeoutError:
+            refused = ''.join(f"; {k}: {e}"
+                              for k, e in sub.catalog_refusals.items())
             _status(f"  error: no catalog received on "
                     f"'{args.namespace}' within "
-                    f"{_cli.setup_timeout(args)}s")
+                    f"{_cli.setup_timeout(args)}s{refused}")
             sys.exit(2)
         except RuntimeError as e:
             _status(f"  error: {e}")
             sys.exit(2)
         _status(f"  catalog: {[t.name for t in catalog.tracks]}")
-        if feeds is not None:
-            for f in list(feeds.feeds.values()):
-                if f.session is not None:
-                    _catalog_via(f.session)
         if ts_mode and not sub.tracks:
             entry, why = _ts_out_track(args, catalog)
             flag = '--ts-out' if args.ts_out else (
@@ -1875,14 +2061,34 @@ async def run(args):
         elif args.pipe == 'video':
             _status("  piping h264 — play with: ffplay -fflags nobuffer "
                     "-flags low_delay -probesize 32 -f h264 -i -")
+
+        async def _moved(now_on):
+            nonlocal reporting
+            if metrics is not None:
+                metrics.rebind(now_on)
+            if reporting is not None:
+                with contextlib.suppress(Exception):
+                    await _stop_analytics(reporting)
+                reporting = await _start_analytics(
+                    args, now_on, sub.catalog,
+                    _SubMetrics(now_on, setup_s, sub, inbound, lane))
+        # A track with --fec repair stays with its session.
+        if feeds is None and not getattr(args, 'fec', False):
+            follows.append(_Follow(args, session, sub, MediaFeeds(
+                MERGE, [0], setup_timeout=_cli.setup_timeout(args),
+                repair_s=args.repair / 1000, on_subscribed=_on_feed,
+                delivery_timeout=delivery_timeout, deadline_ms=deadline,
+                publisher_restarts=True, retry_refused=True,
+                resubscribe=getattr(args, 'resubscribe', False)), _moved))
         # -Q/-W: the run waits out a lost publisher session.
         closed = (asyncio.get_running_loop().create_future() if listen
                   else feeds.closed if feeds is not None
+                  else follows[0].closed if follows
                   else asyncio.ensure_future(session.async_closed()))
 
         def _ended():
-            if feeds is not None:
-                return feeds.closed.done()
+            if sub.feeds is not None:
+                return sub.feeds.closed.done()
             return all(getattr(t, 'end', None) is not None
                        for t in sub.tracks.values())
         ending = asyncio.ensure_future(
@@ -1929,9 +2135,13 @@ async def run(args):
                 metrics.close()
             if frame_log is not None:
                 frame_log.close()
-            for t in catalog_tasks:
+            for t in list(sub.catalog_tasks):
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
+        if getattr(args, 'resubscribe', False):
+            for name, track in sorted(sub.tracks.items()):
+                _status(f"  {name}: subscribed again {track.resubscribes} "
+                        f"times after TOO_FAR_BEHIND")
         if ts_mode:
             return _ts_status(args, lane)
         for line in _feeds_lines(args, feeds):

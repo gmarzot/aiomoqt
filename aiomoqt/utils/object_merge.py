@@ -5,6 +5,8 @@ through one relay. Every copy of a Location is the same bytes (§2.1), so
 the merge takes the first to arrive and drops the rest. It does no I/O:
 the caller forwards what take() accepts and mirrors the ends that end()
 and drop() report.
+
+Built for a track published to two relays, as moq2ts publishes it.
 """
 from __future__ import annotations
 
@@ -141,6 +143,15 @@ class ObjectMerge:
                 self.feeds.setdefault(self._sole, FeedStats())
         self.feeds[feed] = FeedStats()
         self._joining[feed] = None
+
+    def carried_by(self, feed) -> None:
+        """`feed` has carried the track since before the first take()."""
+        self._sole = feed
+
+    def joining(self, feed) -> bool:
+        """`feed` was added to a carried track and has not started a
+        group after its first."""
+        return feed in self._joining
 
     def _stats(self, feed) -> FeedStats:
         s = self.feeds.get(feed)

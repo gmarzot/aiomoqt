@@ -26,6 +26,7 @@ from .utils.logger import TRACE, get_category_logger, get_logger
 
 logger = get_logger(__name__)
 data_log = get_category_logger("data")
+fetch_log = get_category_logger("fetch")
 _monotonic = time.monotonic
 
 # Largest Object ID every draft's varint carries (RFC 9000: 2^62-1).
@@ -532,6 +533,9 @@ def default_group_order(properties: Optional[Dict[int, Any]]) -> int:
 # fill's stream ranked 2g goes after live of group g - 1, before live of g.
 _RANK_MAX = (1 << 64) - 2
 FILL_BEHIND = _RANK_MAX + 1
+# Share of a subscription's budget its live objects may wait behind a fill
+# before the fill gives way; the rest covers live catching up.
+FILL_YIELD = 0.75
 
 
 def live_rank(group: int) -> int:
@@ -548,37 +552,66 @@ class FillPlace:
     Ascending under an ascending subscription, it goes before live of its
     first group on. Otherwise only its part of the subscription's open
     group, `largest`'s, goes before live; the rest goes behind live.
-    `prio`: a joining FETCH's own subscriber priority, None for a fill;
-    `own`: it left for that priority's band, held as `holder`."""
+    `prio`: its own subscriber priority, None for a fill that names none;
+    `own`: it left for that priority's band, held as `holder`; `fetch`: a
+    joining FETCH, whose own band is a FETCH's.
 
-    __slots__ = ("chain", "first", "open", "prio", "own", "stream_id",
-                 "done", "session", "holder", "held", "sub_band",
-                 "own_band")
+    While ranked before live, once live behind it nears its
+    subscription's budget it gives way (give_way()): behind live, and its
+    objects older than the budget are not sent. `watched`: something may
+    make it give way. `timed`: the budget is a delivery timeout."""
+
+    __slots__ = ("chain", "first", "open", "lead", "prio", "own",
+                 "stream_id", "done", "session", "holder", "held",
+                 "sub_band", "own_band", "fetch", "watched", "yielded",
+                 "budget", "timed", "ranked", "on_ahead", "next_born",
+                 "ended")
 
     def __init__(self, chain: int, order: Optional[int],
                  sub_order: Optional[int], start, end, largest=None,
                  prio: Optional[int] = None, *,
-                 default_order: int = GroupOrder.ASCENDING):
+                 default_order: int = GroupOrder.ASCENDING,
+                 fetch: bool = True):
         asc = int(GroupOrder.ASCENDING)
         self.chain = chain
         self.first = (start[0] if int(order or default_order) == asc
                       and int(sub_order or default_order) == asc else None)
         self.open = (end[0] if largest is not None and end[0] == largest[0]
                      else None)
+        # The group it sends first.
+        self.lead = (start[0] if int(order or default_order) == asc
+                     else end[0])
         self.prio = prio
         self.own = False
+        self.fetch = fetch
         self.stream_id: Optional[int] = None
         # Served: its stream, if one opened, is written.
         self.done = False
         self.session = None
         self.holder = None
         self.held = False
-        # Its subscription's band now; a FETCH band at a priority.
+        # Its subscription's band now; its own band at a priority.
         self.sub_band: Optional[Callable[[], int]] = None
         self.own_band: Optional[Callable[[int], int]] = None
+        self.watched = False
+        self.yielded = False
+        # Seconds; once it gave way, older objects are not sent.
+        self.budget: Optional[float] = None
+        self.timed = False
+        # The rank the transport last took, None before the first.
+        self.ranked: Optional[int] = None
+        # Called when it moves from behind live to before it.
+        self.on_ahead: Optional[Callable[[], Any]] = None
+        # Arrival of the object being written, None while none is: once
+        # it gave way, a write waiting for room behind live is timed by it.
+        self.next_born: Optional[float] = None
+        # Ended by its subscription's lane check.
+        self.ended = False
 
     def rank(self, group: int) -> int:
         """Its rank while it sends `group`."""
+        if self.yielded:
+            return FILL_BEHIND
         if self.first is not None:
             return min(2 * self.first, _RANK_MAX)
         return min(2 * group, _RANK_MAX) if group == self.open \
@@ -595,6 +628,7 @@ class FillPlace:
         now on: its subscriber priority no longer is its subscription's
         (rule 1), or its subscription is gone."""
         self.own = True
+        self.watched = self.yielded = False
         session = self.session
         if self.chain:
             self.chain = 0
@@ -603,7 +637,7 @@ class FillPlace:
         hold = getattr(session, 'hold_subscriber_priority', None)
         if self.holder is not None and not self.held and hold is not None:
             self.held = True
-            hold(self.holder, self.prio, self._moved, fetch=True)
+            hold(self.holder, self.prio, self._moved, fetch=self.fetch)
         self._moved()
 
     def _moved(self) -> None:
@@ -616,7 +650,41 @@ class FillPlace:
         if self.held:
             self.held = False
             self.session.hold_subscriber_priority(self.holder, None,
-                                                  fetch=True)
+                                                  fetch=self.fetch)
+
+    def took(self, rank: int) -> None:
+        """The transport took `rank` for its stream."""
+        behind = self.ranked == FILL_BEHIND
+        self.ranked = rank
+        if behind and rank != FILL_BEHIND and self.on_ahead is not None:
+            self.on_ahead()
+
+    def ahead(self) -> bool:
+        """Ranked before live, in live's chain."""
+        rank = self.rank(self.lead) if self.ranked is None else self.ranked
+        return (bool(self.chain) and not self.own and not self.yielded
+                and rank != FILL_BEHIND)
+
+    def give_way(self, budget: float, timed: bool = False) -> None:
+        """Live behind it nears `budget` seconds: behind live from now on,
+        what the transport holds of it too; its objects older than
+        `budget` are not sent. `timed`: that is a delivery timeout."""
+        self.budget, self.timed = budget, timed
+        if self.yielded:
+            return
+        self.yielded = True
+        if self.chain and self.stream_id is not None:
+            if self.session.set_stream_chain(self.stream_id, self.chain,
+                                             FILL_BEHIND):
+                self.ranked = FILL_BEHIND
+
+    def reset_code(self) -> int:
+        """The reset code once it gave way and an object is past its
+        budget: DELIVERY_TIMEOUT for a delivery timeout a fill inherits
+        (§3.4), else CANCELLED; a d18 FETCH carries none."""
+        return (StreamResetCode.DELIVERY_TIMEOUT
+                if self.timed and not self.fetch
+                else StreamResetCode.CANCELLED)
 
 
 class FillStreams:
@@ -643,16 +711,18 @@ class FillStreams:
               sub_order: Optional[int], start, end, largest,
               sub_band: Callable[[], int], own_band: Callable[[int], int],
               *, prio: Optional[int] = None, holder=None,
+              fetch: bool = True,
               default_order: int = GroupOrder.ASCENDING
               ) -> Optional[FillPlace]:
-        """The FillPlace of a fill (`prio` None) or joining FETCH at
-        subscriber priority `prio`, held as `holder` if it leaves, among
-        the live streams of `chain` of a subscription at `priority`. None
-        for a joining FETCH at another priority or without a chain."""
-        if prio is not None and (prio != priority or not chain):
+        """The FillPlace of a joining FETCH (`fetch`) or a fill at its own
+        subscriber priority `prio`, None for a fill that names none, held
+        as `holder` if it leaves, among the live streams of `chain` of a
+        subscription at `priority`. None at another priority (rule 1), or
+        for a joining FETCH without a chain."""
+        if prio is not None and (prio != priority or fetch and not chain):
             return None
         place = FillPlace(chain, order, sub_order, start, end, largest, prio,
-                          default_order=default_order)
+                          default_order=default_order, fetch=fetch)
         place.session, place.holder = self.session, holder
         place.sub_band, place.own_band = sub_band, own_band
         return place
@@ -665,8 +735,8 @@ class FillStreams:
         self._places[request_id] = place
 
     def reband(self, priority: int) -> None:
-        """Move the streams to the subscription's bands at `priority`; a
-        joining FETCH at another priority leaves for its own (rule 1)."""
+        """Move the streams to the subscription's bands at `priority`; one
+        at another priority of its own leaves for its own (rule 1)."""
         for rid, place in list(self._places.items()):
             if not self._sending(rid, place):
                 del self._places[rid]
@@ -681,9 +751,50 @@ class FillStreams:
         own bands. Its fills end with it (§3.4.1)."""
         places, self._places = self._places, {}
         for rid, place in places.items():
-            if (place.prio is not None and not place.own
+            if (place.fetch and place.prio is not None and not place.own
                     and self._sending(rid, place)):
                 place.leave()
+
+    def watch(self, now: float, oldest: Optional[float], budget: float,
+              timed: bool = False) -> Optional[float]:
+        """Keep the subscription's live objects inside `budget` seconds,
+        a delivery timeout if `timed`: its streams ranked before live give
+        way once the oldest live object not yet sent, which arrived at
+        `oldest` (None: none), has waited FILL_YIELD of it, and one that
+        gave way ends once the object its writer waits to write is past
+        it. When to look again, None for no need."""
+        due = None
+        wait = budget * FILL_YIELD
+        for rid, place in list(self._places.items()):
+            if not self._sending(rid, place):
+                del self._places[rid]
+            elif place.yielded:
+                place.budget, place.timed = budget, timed
+                born = place.next_born
+                if born is None or place.ended:
+                    continue
+                if now - born > budget:
+                    # Its write waits for room behind live: end it as that
+                    # write's own check would.
+                    place.ended = True
+                    self.session._expire_fetch(
+                        rid, place.stream_id, None,
+                        f"while writing, past its {budget:.2f} s budget",
+                        place.reset_code())
+                else:
+                    due = born + budget if due is None else min(
+                        due, born + budget)
+            elif place.watched and place.ahead():
+                if oldest is None or now - oldest < wait:
+                    at = (now if oldest is None else oldest) + wait
+                    due = at if due is None else min(due, at)
+                    continue
+                fetch_log.info(
+                    f"MOQT stream({place.stream_id}): fetch {rid} gives way "
+                    f"to live, which waited {now - oldest:.2f} s of its "
+                    f"{budget:.2f} s budget")
+                place.give_way(budget, timed)
+        return due
 
     def _sending(self, request_id: int, place: FillPlace) -> bool:
         if place.stream_id is None:
@@ -694,6 +805,12 @@ class FillStreams:
         for rid, place in list(self._places.items()):
             if not self._sending(rid, place):
                 del self._places[rid]
+
+
+def _header_len(hdr: SubgroupHeader) -> int:
+    """The bytes a reset of the header's stream keeps: without the header
+    the subscriber cannot count the stream (§11.3.2)."""
+    return len(hdr.serialize().data)
 
 
 class SubgroupTimer:
@@ -713,8 +830,9 @@ class SubgroupTimer:
         self._handle = None
         self.expired = 0         # streams reset by the timeout
 
-    def complete(self, stream_id: int) -> None:
-        """Stream `stream_id` holds its whole subgroup and is FINed."""
+    def complete(self, stream_id: int, header_len: int) -> None:
+        """Stream `stream_id` holds its whole subgroup and is FINed; a
+        reset keeps its first `header_len` bytes."""
         timeout = self.timeout
         if timeout is None:
             return
@@ -726,7 +844,7 @@ class SubgroupTimer:
             return
         loop = asyncio.get_running_loop()
         due = loop.time() + timeout
-        self._due.append((stream_id, due))
+        self._due.append((stream_id, due, header_len))
         if self._handle is None:
             self._handle = loop.call_at(due, self._sweep)
 
@@ -739,7 +857,7 @@ class SubgroupTimer:
         if not callable(released):
             return
         while due and due[0][1] <= now:
-            sid = due.popleft()[0]
+            sid, _due, header_len = due.popleft()
             try:
                 done = released(sid)
             except Exception:
@@ -749,7 +867,8 @@ class SubgroupTimer:
                 data_log.debug(f"stream {sid}: subgroup delivery timeout, "
                                f"reset")
                 self.session.stream_reset(sid,
-                                          StreamResetCode.DELIVERY_TIMEOUT)
+                                          StreamResetCode.DELIVERY_TIMEOUT,
+                                          reliable_size=header_len)
         if due:
             self._handle = loop.call_at(due[0][1], self._sweep)
 
@@ -813,7 +932,7 @@ class SubgroupDelivery:
         self.lane = None
         # The session's write that never waits, if it has one.
         self._write_nowait = getattr(session, "stream_write_nowait", None)
-        # stream_id -> group_id of FINed streams the transport may still
+        # stream_id -> header of FINed streams the transport may still
         # hold bytes of; kept only behind a lane.
         self._tx_streams: dict = {}
         # Told of each PER_GROUP stream opened at a group start.
@@ -860,14 +979,14 @@ class SubgroupDelivery:
         self.session.stream_write(self._stream_id,
                                   self._end_bytes(self._header),
                                   end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header)
 
     def _end_slice(self) -> None:
         """FIN the open stream, a subgroup that is not its group's last."""
         if self._stream_id is None:
             return
         self.session.stream_write(self._stream_id, b"", end_stream=True)
-        self._ended(self._stream_id, self._header.group_id)
+        self._ended(self._stream_id, self._header)
 
     def _end_bytes(self, hdr: SubgroupHeader) -> bytes:
         """What precedes the FIN that ends hdr's stream: END_OF_GROUP,
@@ -878,12 +997,12 @@ class SubgroupDelivery:
             return b""
         return hdr.end_group(object_id=end_id).data
 
-    def _ended(self, sid: int, group_id: int) -> None:
-        """Stream `sid` of `group_id` is FINed."""
+    def _ended(self, sid: int, hdr: SubgroupHeader) -> None:
+        """Stream `sid`, opened with `hdr`, is FINed."""
         if self.lane is not None:
-            self._tx_streams[sid] = group_id
+            self._tx_streams[sid] = hdr
         if self._subgroups is not None:
-            self._subgroups.complete(sid)
+            self._subgroups.complete(sid, _header_len(hdr))
         if sid == self._stream_id:
             self._stream_id = None
             self._header = None
@@ -905,7 +1024,7 @@ class SubgroupDelivery:
                                   status=ObjectStatus.END_OF_TRACK)
             self.session.stream_write(self._stream_id, buf.data,
                                       end_stream=True)
-            self._ended(self._stream_id, hdr.group_id)
+            self._ended(self._stream_id, hdr)
             return
         group_id = 0 if largest is None else largest[0] + 1
         if self.passes is not None and not self.passes(group_id, 0):
@@ -934,7 +1053,7 @@ class SubgroupDelivery:
         data = hdr.serialize().data + hdr.next_object(
             payload=b"", object_id=0, status=ObjectStatus.END_OF_TRACK).data
         self.session.stream_write(sid, data, end_stream=True)
-        self._ended(sid, group_id)
+        self._ended(sid, hdr)
 
     async def write(self, group_id: int, object_id: int, payload: bytes, *,
                     extensions: Optional[Dict[int, Any]] = None,
@@ -1002,7 +1121,7 @@ class SubgroupDelivery:
                 self.stream_count += 1
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
-                self._ended(sid, group_id)
+                self._ended(sid, hdr)
             else:  # PER_GROUP
                 if group_start or subgroup_start or self._stream_id is None:
                     # A filter can admit a group part-way through: the stream
@@ -1052,13 +1171,15 @@ class SubgroupDelivery:
                     if lane is not None:
                         lane.sid = sid
                     if self._epoch != epoch:
-                        self.session.stream_reset(sid, StreamResetCode.CANCELLED)
+                        self.session.stream_reset(
+                            sid, StreamResetCode.CANCELLED,
+                            reliable_size=_header_len(hdr))
                         return False
                     if group_start and self.head_trace is not None:
                         self.head_trace.opened(self.session, group_id, sid,
                                                len(first))
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, hdr)
                     else:
                         self._stream_id, self._header = sid, hdr
                     if lane is not None:
@@ -1074,7 +1195,7 @@ class SubgroupDelivery:
                     if self._epoch != epoch:
                         return False
                     if end_of_group:
-                        self._ended(sid, group_id)
+                        self._ended(sid, hdr)
         except MOQTStreamStopped:
             # The session has reset the stream; a group's is not reopened.
             if (self.mapping is StreamMapping.PER_GROUP
@@ -1149,7 +1270,8 @@ class SubgroupDelivery:
         self._epoch += 1
         if self._stream_id is None:
             return
-        self.session.stream_reset(self._stream_id, code)
+        self.session.stream_reset(self._stream_id, code,
+                                  reliable_size=_header_len(self._header))
         self._stream_id = None
         self._header = None
 
@@ -1220,7 +1342,7 @@ class SubgroupDelivery:
             self._header = None
             return False
         if end:
-            self._ended(sid, group_id)
+            self._ended(sid, hdr)
         self._count_sent(group_id, object_id, payload)
         return True
 
@@ -1267,11 +1389,11 @@ class SubgroupDelivery:
             total = used(self._stream_id)
         tx = self._tx_streams
         if tx:
-            for sid, gid in list(tx.items()):
+            for sid, hdr in list(tx.items()):
                 n = used(sid)
                 if not n:
                     del tx[sid]
-                elif floor is None or gid >= floor:
+                elif floor is None or hdr.group_id >= floor:
                     total += n
         return total
 
@@ -1284,12 +1406,13 @@ class SubgroupDelivery:
         tx = self._tx_streams
         if tx:
             used = _tx_used(self.session)
-            for sid, gid in list(tx.items()):
-                if gid < floor:
+            for sid, hdr in list(tx.items()):
+                if hdr.group_id < floor:
                     del tx[sid]
                     if used(sid):
                         self.session.stream_reset(
-                            sid, StreamResetCode.CANCELLED)
+                            sid, StreamResetCode.CANCELLED,
+                            reliable_size=_header_len(hdr))
 
 
 # send_nowait(): the item's stream end follows; hold the item for it.
@@ -1324,9 +1447,15 @@ class SendLane:
     inline from offer() while the lane is empty and under its bound; it
     is queued only when the writer would wait, so order is kept.
 
+    §5.2: objects may be dropped early only where a delivery timeout
+    applies. With `may_drop` and `may_expire` False nothing is: where the
+    lane would shed or expire it calls on_too_far_behind(lane) instead,
+    once and from the loop, and takes nothing more. The owner ends the
+    subscription with TOO_FAR_BEHIND and stops the lane.
+
     A subclass may replace the byte bound through _probe(), _over(),
-    _keeps() and _shed_reason(), and set `cut_code`, the reset code of
-    shed streams handed to reset_below() (None: the writer's). With
+    _may_shed(), _keeps() and _shed_reason(), and set `cut_code`, the reset
+    code of shed streams handed to reset_below() (None: the writer's). With
     `bound` 0 there is no byte bound: offer() neither probes the
     transport nor limits write-through by bytes. A subclass sets `late`
     to stop write-through until its _over() decides.
@@ -1361,6 +1490,11 @@ class SendLane:
         self.gate = True
         # Object delivery timeout in seconds (§8), None for none.
         self._deadline: Optional[float] = None
+        # May shed groups, and may drop objects past the deadline.
+        self.may_drop = True
+        self.may_expire = True
+        self.on_too_far_behind: Optional[Callable] = None
+        self._too_far = False    # on_too_far_behind is due or called
         # Called when `deadline` changes.
         self.on_deadline: Optional[Callable] = None
         # Called with each object item the writer sent.
@@ -1390,6 +1524,8 @@ class SendLane:
         self._whole = (getattr(writer, "send_whole_nowait", None)
                        if self.write_through else None)
         self._held = None
+        # Until when it joins no fanout, having fallen behind; 0 for none.
+        self._cold_until = 0.0
         self.task = asyncio.ensure_future(self._run())
         self.task.add_done_callback(self._ended)
 
@@ -1437,6 +1573,25 @@ class SendLane:
     @property
     def idle(self) -> bool:
         return not self.items and not self.busy
+
+    def in_step(self, group_id: int) -> bool:
+        """The peer can take an object of `group_id` ahead of the lane:
+        nothing is outstanding but live items of earlier groups, there is
+        no byte bound, and it has not fallen behind within its deadline."""
+        floor = self.floor
+        return (not self.busy and not self.bound
+                and (floor is None or floor <= group_id)
+                and not (self.items and any(
+                    it[0].__class__ is str or it[0] >= group_id or not it[2]
+                    for it in self.items))
+                and not (self._cold_until
+                         and self._cold_until > time.monotonic()))
+
+    def cool(self, now: float) -> None:
+        """Fell behind: not in step for a deadline. Without one the byte
+        bound already keeps it out."""
+        if self._deadline is not None:
+            self._cold_until = now + self._deadline
 
     @property
     def opening(self) -> bool:
@@ -1519,7 +1674,10 @@ class SendLane:
         self.items.append(item)
         self._wake.set()
         if live and self._over(item):
-            self._shed(item)
+            if self._may_shed():
+                self._shed(item)
+            else:
+                self._too_far_behind(self._shed_reason())
         return True
 
     def _release_held(self, item) -> None:
@@ -1542,6 +1700,29 @@ class SendLane:
 
     def _shed_reason(self) -> str:
         return f"over its {self.bound}-byte send lane"
+
+    def _may_shed(self) -> bool:
+        """_over() held: shed, else the peer is too far behind."""
+        return self.may_drop
+
+    def _expires(self, item) -> bool:
+        """`item` is past the deadline: drop it (§8), else the peer is too
+        far behind."""
+        if not self.may_expire:
+            self._too_far_behind(
+                f"{time.monotonic() - item[3]:.2f} s behind (limit "
+                f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "
+                f"bytes held")
+        return self.may_expire
+
+    def _too_far_behind(self, reason: str) -> None:
+        if self._too_far or self.task.done():
+            return
+        self._too_far = self.final = True
+        self.log.warning(f"{self.prefix}{self._who()} {reason}, no delivery "
+                         f"timeout: ending it with TOO_FAR_BEHIND")
+        if self.on_too_far_behind is not None:
+            asyncio.get_running_loop().call_soon(self.on_too_far_behind, self)
 
     def end_group(self) -> None:
         """Close the writer's open group once what is queued is out."""
@@ -1837,7 +2018,8 @@ class SendLane:
                     continue
                 deadline = self._deadline
                 if (deadline is not None and item[3] is not None
-                        and time.monotonic() - item[3] > deadline):
+                        and time.monotonic() - item[3] > deadline
+                        and self._expires(item)):
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]
