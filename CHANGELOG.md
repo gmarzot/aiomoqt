@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media` started on a relay that is draining goes on at the relay it names, at most three in a row; it stopped with "the peer sent GOAWAY". Not with `--ha`.
+- aiomoqt-relay: `connect_time_us` of a moq-fabric peer, in `GET /moq-fabric` and `status.json`, is the Unix time the session connected, as moq-fabric reports it; it was how long connecting took.
 - aiomoqt-relay can be drained while it runs: `POST /drain` on its `--control` socket sends its clients to another relay within a time limit, `DELETE /drain` takes clients again without a restart, and `GET /drain` reports it. `resume()` on a session undoes `drain()`, `MOQTServer.accept_sessions()` undoes `refuse_sessions()`.
 - moq_interop_client's publish-namespace-multi-publisher-retention, on a timeout, names the session that stalled, and no longer blames the relay for the NAMESPACE_DONE that closing its own sessions causes.
 - `sub_media` goes on when its relay sends GOAWAY, where it stopped: at the New Session URI over the transport in use (raw QUIC or WebTransport), then over the other, then at its own URL. The old relay delivers until the new one does, so no object is lost or repeated when both carry the broadcast. With `--ha` the relay is re-dialed at the same addresses; not with `--fec`.

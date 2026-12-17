@@ -150,6 +150,8 @@ class PeerSession:
         self.refused = False
         self.reader = ControlReader(strict=strict, scoped=self.scoped)
         self.connect_ms: Optional[float] = None
+        # Unix time the session connected, microseconds.
+        self.connect_time_us: Optional[int] = None
         self.srtt_us: Optional[int] = None
         self.close_reason: Optional[str] = None
         self.closed_stamp: Optional[Stamp] = None
@@ -279,6 +281,7 @@ class PeerSession:
             return "repeat"
         self.state = "connected"
         self.connect_ms = round((stamp[0] - self.start_mono_ns) / 1e6, 3)
+        self.connect_time_us = stamp[1] // 1000
         events.append(SessionEvent("connected", stamp, node))
         return "connected"
 

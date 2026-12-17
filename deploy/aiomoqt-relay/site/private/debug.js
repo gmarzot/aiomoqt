@@ -69,6 +69,7 @@
       placeholder: 'moqt://other-relay:4433/'});
     const secs = el('input', {type: 'number', min: 1, max: 86400, value: 30, required: true});
     const note = el('p', {className: 'drain-note'});
+    const warn = el('p', {className: 'drain-note drain-warn'});
     const go = el('button', {type: 'submit', className: 'drain-go'});
     const back = el('button', {type: 'button', textContent: 'Back'});
     const named = (text, input) => {
@@ -76,7 +77,7 @@
       l.append(input);
       return l;
     };
-    form.append(named('Drain: send clients to', uri), named('within (s)', secs), go, back, note);
+    form.append(named('Drain: send clients to', uri), named('within (s)', secs), go, back, note, warn);
     root.replaceChildren(label, button, form);
 
     let state = null;
@@ -96,6 +97,9 @@
       note.textContent = to
         ? `Every publisher and viewer is told to go to ${to}. New clients are sent there too, until you cancel.`
         : 'No relay to go to: every publisher and viewer is told to leave and cannot come back until you cancel. Streams stop.';
+      warn.textContent = to
+        ? 'Must be a relay that carries the same streams.'
+        : 'Publishers on this relay leave too. Viewers may have to reload the page, even if you cancel.';
     };
     const open = (yes) => {
       form.hidden = !yes;
