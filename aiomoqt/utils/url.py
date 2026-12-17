@@ -8,11 +8,16 @@ Default ports: moqt:// -> 443, https:// -> 443
 """
 from dataclasses import dataclass
 from typing import List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
+from aiomoqt.utils.logger import get_category_logger
+
+logger = get_category_logger("control")
 
 MOQT_DEFAULT_PORT = 443
 HTTPS_DEFAULT_PORT = 443
+# New Session URI (§10.4).
+GOAWAY_URI_MAX = 8192
 
 
 def normalize_wt_path(path: Optional[str]) -> Optional[str]:
@@ -127,24 +132,46 @@ def parse_relay_url(url: str, force_quic: bool = False,
         raise ValueError(f"unsupported scheme: {scheme}:// (use moqt:// or https://)")
 
 
+def goaway_uri_fault(uri) -> Optional[str]:
+    """What a New Session URI must be and `uri` is not; None when it is fine,
+    or empty."""
+    if not isinstance(uri, str):
+        return "a string"
+    if not uri:
+        return None
+    if len(uri) > GOAWAY_URI_MAX or not uri.isascii() or not uri.isprintable() \
+            or " " in uri:
+        return f"at most {GOAWAY_URI_MAX} printable ASCII characters"
+    try:
+        u = urlsplit(uri)
+        host, _port = u.hostname, u.port
+    except ValueError as e:
+        return f"a valid URI ({e})"
+    if u.scheme not in ("moqt", "https") or not host:
+        return "a moqt:// or https:// URI with a host"
+    if "@" in u.netloc or "#" in uri:
+        return "a URI without credentials or a fragment"
+    return None
+
+
 def goaway_urls(uri: Optional[str], url: str,
                 used: Optional[str] = None) -> List[str]:
     """Where to go on after a GOAWAY, in the order to try: its New Session
-    URI over the transport of `used`, the session's address (default
-    `url`); over the other transport; then `url`. The URI's scheme does not
-    matter: a server tells the two apart by ALPN. A URI without a host, or
-    none, leaves `url` alone."""
-    _, sep, rest = (uri or "").strip().partition("://")
+    URI, then `url`. A moqt:// URI is tried over the transport of `used`, the
+    session's address (default `url`), then over the other; an https:// one
+    over WebTransport. Any other is logged and left out."""
     urls = []
-    if sep:
-        rest = rest.split("#", 1)[0]
-        quic = parse_relay_url(used or url).use_quic
-        for s in ("moqt", "https") if quic else ("https", "moqt"):
-            try:
-                parse_relay_url(f"{s}://{rest}")
-            except ValueError:
-                continue
-            urls.append(f"{s}://{rest}")
+    fault = goaway_uri_fault(uri or "")
+    if fault:
+        logger.warning(f"GOAWAY: New Session URI {uri!r} not used: "
+                       f"it must be {fault}")
+    elif uri:
+        scheme, _, rest = uri.partition("://")
+        schemes = ["https"]
+        if scheme.lower() == "moqt":
+            schemes.insert(0 if parse_relay_url(used or url).use_quic else 1,
+                           "moqt")
+        urls = [f"{s}://{rest}" for s in schemes]
     if url not in urls:
         urls.append(url)
     return urls
