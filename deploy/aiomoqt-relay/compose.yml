@@ -35,7 +35,8 @@ services:
       MALLOC_MMAP_THRESHOLD_: "1048576"
       # Keep freed heap in the process: dropping a large cache skips the heap trims.
       GLIBC_TUNABLES: "glibc.malloc.trim_threshold=4294967296"
-      # Python objects on CPython's mimalloc: glibc stalls the loop sorting freed chunks.
+      # Python objects on CPython's mimalloc (3.13 or later; 3.12 won't start with it): glibc stalls
+      # the loop sorting freed chunks.
       PYTHONMALLOC: "mimalloc"
       MOQT_ROLE: relay
       MOQT_DUAL: "1"

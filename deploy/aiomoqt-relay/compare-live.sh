@@ -10,10 +10,11 @@ mkdir "$T/repo" "$T/live"
 FILES=(compose.yml nginx.conf relay.toml peers.py relay-swap.sh relay-rollback.sh)
 mapfile -t SITE < <(find site -type f | sort)
 tar -cf - "${FILES[@]}" "${SITE[@]}" | tar -C "$T/repo" -xf -
-# A file missing on the host shows up in the diff.
+# A file missing on one side shows up in the diff.
 printf '%s\n' "${FILES[@]}" "${SITE[@]}" |
-    ssh "$HOST" 'cd ~/aiomoqt-relay && while read -r f; do [ ! -f "$f" ] || echo "$f"; done | tar -cf - -T -' |
+    ssh "$HOST" 'cd ~/aiomoqt-relay && { cat; find site/relay site/private -type f; } | sort -u |
+        while read -r f; do [ ! -f "$f" ] || echo "$f"; done | tar -cf - -T -' |
     tar -C "$T/live" -xf - || exit 2
-sed -i '/^peer = /d' "$T/live/relay.toml"
+[ ! -f "$T/live/relay.toml" ] || sed -i '/^peer = /d' "$T/live/relay.toml"
 cd "$T"
 diff -ruN repo live && echo "the host matches this directory"

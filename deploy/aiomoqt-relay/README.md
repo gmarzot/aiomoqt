@@ -106,7 +106,8 @@ fabric node that reaches `peer-port`, so never open 4442 to everyone.
 `compose.yml` and `relay.toml` here are the live settings, except the fabric addresses: `peer` is only
 in the host's `relay.toml`. A settings change goes into this directory in the same change as on the
 host. Edit the host's file in place and run `docker compose restart relay` (`relay.toml`) or
-`docker compose up -d` (`compose.yml`); don't copy `relay.toml` over, which would drop `peer`.
+`docker compose up -d` (`compose.yml`); don't copy `relay.toml` over, which would drop `peer`. A host
+without the `fabric/` folder needs it first, with its links, as in the first-time setup.
 
 Pages, `nginx.conf` and scripts are copied. `compare-live.sh` shows how the host differs from this
 directory:
@@ -173,7 +174,8 @@ RUN pip install --no-cache-dir --no-deps --force-reinstall /tmp/aiopquic-*.whl &
 ```
 
 To run on our own Python build, make it once, then pass it as the base image and layer the wheel
-for that Python. `Dockerfile.python` builds CPython with clang 19 (tail-call interpreter, PGO, thin
+for that Python. `compose.yml` needs 3.13 or later: with the default 3.12 image, remove `PYTHONMALLOC`.
+`Dockerfile.python` builds CPython with clang 19 (tail-call interpreter, PGO, thin
 LTO, no shared libpython), tuned for this host's Neoverse N1 cores. It takes all cores for
 about 12 minutes, so build it with the relay idle.
 
