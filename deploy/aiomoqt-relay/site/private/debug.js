@@ -81,6 +81,15 @@
 
     let state = null;
     let timer = 0;
+    let asked = 0;
+    // Only the newest request's answer counts: a slow poll may come last.
+    const ask = (method, body, bad) => {
+      const mine = asked += 1;
+      clearTimeout(timer);
+      return drain(method, body).then(
+        (got) => { if (mine === asked) show(got); },
+        (err) => { if (mine === asked) bad(err); });
+    };
     const explain = () => {
       const to = uri.value.trim();
       go.textContent = to ? 'Move all clients now' : 'Disconnect all clients now';
@@ -117,19 +126,19 @@
       root.classList.remove('on');
       open(false);
     };
-    const read = () => drain('GET').then(show, failed);
+    const read = () => ask('GET', undefined, failed);
     button.addEventListener('click', () => {
       if (state === 'accepting') { open(true); return; }
       button.disabled = true;
-      (state === null ? read() : drain('DELETE').then(show, failed));
+      if (state === null) read(); else ask('DELETE', undefined, failed);
     });
     back.addEventListener('click', () => open(false));
     uri.addEventListener('input', explain);
     form.addEventListener('submit', (ev) => {
       ev.preventDefault();
       go.disabled = true;
-      drain('POST', {destination: uri.value.trim(), timeout_ms: Math.round(secs.value * 1000)})
-        .then(show, (err) => { note.textContent = `Not started: ${err.message}`; })
+      ask('POST', {destination: uri.value.trim(), timeout_ms: Math.round(secs.value * 1000)},
+        (err) => { note.textContent = `Not started: ${err.message}`; })
         .finally(() => { go.disabled = false; });
     });
     read();
