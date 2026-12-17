@@ -597,7 +597,7 @@ async def test_a_track_its_node_ended_ends_for_viewers(monkeypatch, draft,
     TRACK_ENDED. The other goes on. The ended one starts over from group 0
     for a viewer that subscribes again."""
     monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.3)
-    case = 80 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    case = 96 + 2 * [16, 18, 22].index(draft) + (not use_quic)
     port, fport = _PORT + case, _FABRIC_PORT + case
     async with _relay(port, use_quic, draft, fabric_port=fport) as (
             fabric, connect):
@@ -645,7 +645,7 @@ async def test_a_track_its_node_ended_ends_for_viewers(monkeypatch, draft,
 async def test_a_track_two_nodes_publish_ends_with_the_last(monkeypatch):
     monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
     monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 0.2)
-    port, fport = _PORT + 86, _FABRIC_PORT + 86
+    port, fport = _PORT + 102, _FABRIC_PORT + 102
     async with _relay(port, fabric_port=fport) as (fabric, connect):
         a, b = _pub_node(fport), _pub_node(fport)
         async with a, b:
@@ -674,7 +674,7 @@ async def test_a_track_two_nodes_publish_ends_with_the_last(monkeypatch):
 async def test_a_local_publisher_takes_over_an_ended_fabric_track(
         monkeypatch):
     monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
-    port, fport = _PORT + 87, _FABRIC_PORT + 87
+    port, fport = _PORT + 103, _FABRIC_PORT + 103
     async with _relay(port, fabric_port=fport) as (fabric, connect):
         pub = _pub_node(fport)
         async with pub:
