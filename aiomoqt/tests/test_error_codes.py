@@ -59,6 +59,7 @@ def test_an_unknown_wire_code_stays_as_received():
 @pytest.mark.parametrize("draft, code, wire", [
     (16, StreamResetCode.UNKNOWN_OBJECT_STATUS, 0x4),
     (16, StreamResetCode.GOING_AWAY, 0x0),
+    (16, StreamResetCode.TOO_FAR_BEHIND, 0x1),
     (18, StreamResetCode.UNKNOWN_OBJECT_STATUS, 0x6),
     (18, StreamResetCode.GOING_AWAY, 0x4),
     (22, StreamResetCode.EXCESSIVE_LOAD, 0x9),
@@ -68,6 +69,7 @@ def test_stream_reset_code_per_draft(draft, code, wire):
 
 
 @pytest.mark.parametrize("draft, wire, code", [
+    (16, 0x1, StreamResetCode.CANCELLED),
     (16, 0x4, StreamResetCode.UNKNOWN_OBJECT_STATUS),
     (16, 0x12, StreamResetCode.MALFORMED_TRACK),
     (18, 0x4, StreamResetCode.GOING_AWAY),

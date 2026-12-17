@@ -22,7 +22,9 @@ from aiomoqt.utils.buffer import Buffer
 
 H = 0xf9deacf2c69f506d   # (moq-test, live) / video
 
+# Unscoped (moq-fabric 0.1.3) NEW_STREAM; moq-fabric-01 adds scope 0.
 NEW_STREAM = "130200000001f9deacf2c69f506d8000001388"
+NEW_STREAM_01 = "1b0200000001f9deacf2c69f506d00000000000000008000001388"
 SG0_HEADER = "51fff9deacf2c69f506d0580"
 SG7_HEADER = "55fff9deacf2c69f506d050780"
 OBJ_HELLO = "00000568656c6c6f"
@@ -37,8 +39,8 @@ def _h(text):
 
 
 def _obj(oid, payload=b"", status=ObjectStatus.NORMAL, sg=0, group=5,
-         ext=None):
-    return StreamObject(group, sg, oid, status, ext, payload, 128)
+         ext=None, flags=(True, False, False)):
+    return StreamObject(group, sg, oid, status, ext, payload, 128, flags)
 
 
 # -- moqx vectors ----------------------------------------------------
@@ -54,12 +56,14 @@ def test_subgroup_writer_matches_moqx():
 
 def test_new_stream_chunks_match_moqx():
     """chunk 1 = NEW_STREAM header + subgroup header + object 0."""
-    hdr = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode()
+    hdr = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode(False)
     w = SubgroupWriter(H, 5, 0)
     assert (hdr + w.header + w.object(0, b"hello")).hex() == (
         NEW_STREAM + SG0_HEADER + OBJ_HELLO)
     assert rewrite_sns(hdr, 18).hex() == (
         "130200000012f9deacf2c69f506d8000001388")
+    hdr01 = DataHeader(DataType.NEW_STREAM, 1, H, 128, 5000).encode()
+    assert (hdr01 + w.header).hex() == NEW_STREAM_01 + SG0_HEADER
 
 
 @pytest.mark.parametrize("oid,hexed", [(0, DGRAM_OBJ0), (3, DGRAM_OBJ3)])
@@ -68,8 +72,12 @@ def test_datagram_matches_moqx(oid, hexed):
     assert decode_datagram(_h(hexed)) == DatagramObject(
         7, oid, ObjectStatus.NORMAL, None, b"hi", 128, False)
     frame = _h("0e0000000001f9deacf2c69f506d" + hexed)
+    hdr, off = parse_data_header(frame, datagram=True, scoped=False)
+    assert (hdr.sns_id, hdr.fullname_hash, hdr.scope_id) == (1, H, 0)
+    assert decode_datagram(frame[off:]).object_id == oid
+    frame = _h("160000000001f9deacf2c69f506d0000000000000007" + hexed)
     hdr, off = parse_data_header(frame, datagram=True)
-    assert (hdr.sns_id, hdr.fullname_hash) == (1, H)
+    assert (hdr.sns_id, hdr.fullname_hash, hdr.scope_id) == (1, H, 7)
     assert decode_datagram(frame[off:]).object_id == oid
 
 
@@ -87,6 +95,22 @@ def test_reader_decodes_moqx_stream_byte_by_byte():
 def test_reader_decodes_subgroup_seven():
     got = SubgroupReader().feed(_h(SG7_HEADER + OBJ_HELLO))
     assert got == [_obj(0, b"hello", sg=7)]
+
+
+@pytest.mark.parametrize("first,eog", [(True, True), (True, False),
+                                       (False, True), (False, False)])
+@pytest.mark.parametrize("encoding", [16, 18, 22])
+def test_reader_gives_objects_the_headers_flags(encoding, first, eog):
+    prof = encoding_profile(encoding)
+    h = SubgroupHeader(track_alias=inner_alias(H, prof), group_id=5,
+                       subgroup_id=1, extensions_present=True,
+                       first_object=first, end_of_group=eog, prof=prof)
+    wire = bytes(h.serialize().data) + b"".join(
+        h.next_object_bytes(b"x", None, ObjectStatus.NORMAL, o)
+        for o in (3, 4))
+    flags = (first and encoding != 16, eog, False)
+    assert SubgroupReader(encoding=encoding).feed(wire) == [
+        _obj(3, b"x", sg=1, flags=flags), _obj(4, b"x", sg=1, flags=flags)]
 
 
 # -- our bytes through aiomoqt's d18 decoder --------------------------
@@ -271,10 +295,12 @@ def test_stream_round_trip_per_encoding(encoding, prof, stype):
     for i in range(len(wire)):
         got += r.feed(wire[i:i + 1])
     r.finish()
-    assert got == [_obj(0, b"a" * 10, group=9,
+    flags = (prof.vi64, False, False)
+    assert got == [_obj(0, b"a" * 10, group=9, flags=flags,
                         ext={LOC_TIMESTAMP: 1794777763064534}),
-                   _obj(4, b"b" * 300, group=9),
-                   _obj(5, status=ObjectStatus.END_OF_GROUP, group=9)]
+                   _obj(4, b"b" * 300, group=9, flags=flags),
+                   _obj(5, status=ObjectStatus.END_OF_GROUP, group=9,
+                        flags=flags)]
     buf = Buffer(data=wire, vi64=prof.vi64)
     h = SubgroupHeader.deserialize(buf, buf.pull_vint(), prof=prof)
     assert (h.track_alias, h.group_id, h.first_object) == (

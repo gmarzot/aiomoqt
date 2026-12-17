@@ -5,6 +5,7 @@ callbacks, FabricSource pulls, and two tracks on one node. Sans-I/O
 against an in-memory peer, then over localhost raw QUIC on one shared
 client engine."""
 import asyncio
+import contextlib
 
 import pytest
 from aiopquic.asyncio.client import QuicClientEngine
@@ -15,7 +16,8 @@ from aiomoqt.messages.data import ObjectDatagram, ObjectHeader, SubgroupHeader
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              relay_object, track_hashes)
 from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_INNER, P16, P18, P22,
-                                   DatagramObject, StreamObject,
+                                   TRACK_END_GROUP, DatagramObject,
+                                   StreamObject,
                                    SubgroupReader, SubgroupWriter,
                                    decode_datagram, encode_datagram,
                                    inner_alias)
@@ -25,6 +27,7 @@ from aiomoqt.moq_fabric.session import PeerSession
 from aiomoqt.moq_fabric.wire import (ANNOUNCE_NAMESPACE, AnnounceInfo,
                                   DataHeader, DataType, MsgType, NodeInfo,
                                   PathItem, SubscribeInfo, WireError)
+from aiomoqt.types import MOQTStreamStopped
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -39,6 +42,11 @@ OBJ_HELLO = "00000568656c6c6f"
 OBJ_WORLD = "000005776f726c64"
 OBJ_EOG = "00000003"
 DGRAM_OBJ0 = "0e0000000001f9deacf2c69f506d04fff9deacf2c69f506d07806869"
+# The same on moq-fabric-01: scope 0 after the hash.
+NEW_STREAM_01 = "1b0200000001f9deacf2c69f506d00000000000000008000001388"
+DGRAM_OBJ0_01 = ("160000000001f9deacf2c69f506d0000000000000000"
+                 "04fff9deacf2c69f506d07806869")
+UNSCOPED = "moq-fabric"
 
 
 def _vec(hexed: str) -> str:
@@ -57,6 +65,7 @@ class _Quic:
         self.data = {}
         self.fins = set()
         self.resets = {}
+        self.stops = []
         self.datagrams = []
         self.drained = []
         self.refuse = 0
@@ -101,6 +110,9 @@ class _Quic:
     def reset_stream(self, sid, code):
         self.resets[sid] = code
 
+    def stop_stream(self, sid, code):
+        self.stops.append(sid)
+
     def max_datagram_payload(self):
         return self.max_dgram
 
@@ -136,7 +148,7 @@ class _Proto:
 class _Wire:
     """A node session dialed to a remote PeerSession, in memory."""
 
-    def __init__(self, node, sid, remote, dial_key=None):
+    def __init__(self, node, sid, remote, dial_key=None, alpn=None):
         self.node = node
         self.sent = []
         self.quic = _Quic()
@@ -144,15 +156,18 @@ class _Wire:
         self.proto.dial_key = dial_key
         self.session = s = PeerSession(node.local, dialer=True,
                                        session_id=sid, peer=f"peer{sid}",
-                                       on_event=node._event)
+                                       on_event=node._event, alpn=alpn)
         s.decode = node._sinks
         s.encoding_of = node.inner_encoding
         s.on_object = node._on_object
         s.on_stream_end = node._on_stream_end
+        if node.transit is None:
+            s.on_channel = node._refuse_channel
         self.proto.session = s
         node.sessions[sid] = s
         node._protocols[sid] = self.proto
-        self.remote = PeerSession(remote, dialer=False, session_id=1)
+        self.remote = PeerSession(remote, dialer=False, session_id=1,
+                                  alpn=alpn)
         s.start(0)
         node._flush(self.proto)
 
@@ -180,18 +195,19 @@ def _remote(node_id, label="far"):
     return NodeInfo(node_id, contact=label)
 
 
-def _sub(source, ns, name, seq=1, forward=1):
+def _sub(source, ns, name, seq=1, forward=1, scope_id=0):
     th = track_hashes(ns, name)
     return SubscribeInfo(source, ns, name, th.namespace, th.name,
                          th.fullname, epoch=0, seq=seq, priority=128,
                          delivery_timeout_ms=5000, expires_ms=5000,
-                         forward=forward)
+                         forward=forward, scope_id=scope_id)
 
 
-def _ann(source, ns, name=b"", encoding=18, track=None):
+def _ann(source, ns, name=b"", encoding=18, track=None, scope_id=0):
     is_track = bool(name) if track is None else track
     return AnnounceInfo(source, track_hashes(ns, name).fullname, ns, name,
-                        0 if is_track else ANNOUNCE_NAMESPACE, encoding)
+                        0 if is_track else ANNOUNCE_NAMESPACE, encoding,
+                        scope_id)
 
 
 def _relay_header(alias, gid, sgid=0, first_object=True, prof=P18):
@@ -223,12 +239,12 @@ async def _relay_group(hop, alias, gid, payloads, sgid=0):
     return sid
 
 
-def _subscribed_edge(*tracks):
+def _subscribed_edge(*tracks, alpn=None):
     """A node publishing `tracks`, each subscribed by the far node on one
     session; FabricHops kept by on_sns."""
     node = _node()
     far = 0x0a0a0a0a0b0b0b0b
-    wire = _Wire(node, 1, _remote(far))
+    wire = _Wire(node, 1, _remote(far), alpn=alpn)
     hops, calls = {}, []
 
     def on_sns(track, sid, sns):
@@ -252,8 +268,13 @@ def _subscribed_edge(*tracks):
 # -- FabricHop bytes ---------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
-    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"))
+@pytest.mark.parametrize("alpn,stream,dgram_vec", [
+    (None, NEW_STREAM_01, DGRAM_OBJ0_01), (UNSCOPED, NEW_STREAM, DGRAM_OBJ0)],
+    ids=["01", "unscoped"])
+async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors(
+        alpn, stream, dgram_vec):
+    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"),
+                                                        alpn=alpn)
     assert track.fullname_hash == H
     await track.write(5, 0, 0, b"hello")
     await track.write(5, 0, 1, b"world")
@@ -263,7 +284,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     assert hop.sns_id == 1 and hop._profile is P18
     hsid = await _relay_group(hop, H, 5, [b"hello", b"world"])
     assert H >> 56     # a 9-byte varint alias, as in the vectors
-    want = _vec(NEW_STREAM + SG0_HEADER + OBJ_HELLO + OBJ_WORLD + OBJ_EOG)
+    want = _vec(stream + SG0_HEADER + OBJ_HELLO + OBJ_WORLD + OBJ_EOG)
     assert wire.quic.data[tsid].hex() == want
     assert wire.quic.data[hsid].hex() == want
     assert {tsid, hsid} <= wire.quic.fins
@@ -273,7 +294,7 @@ async def test_hop_bytes_equal_fabric_track_bytes_and_moqx_vectors():
     dgram = ObjectDatagram(track_alias=H, group_id=7, object_id=0,
                            publisher_priority=128, payload=b"hi")
     assert hop.send_dgram_message(dgram.serialize(prof=P18)) == 14
-    assert [d.hex() for d in wire.quic.datagrams] == [_vec(DGRAM_OBJ0)] * 2
+    assert [d.hex() for d in wire.quic.datagrams] == [_vec(dgram_vec)] * 2
 
 
 @pytest.mark.asyncio
@@ -291,14 +312,14 @@ async def test_hop_frames_in_the_track_encoding(encoding, prof):
     hsid = await _relay_group(hop, hop.track_alias, 6, [b"hello", b"world"])
     tsid = min(wire.quic.data)
     for sid, gid, n in ((tsid, 5, 1), (hsid, 6, 2)):
-        data = bytes(wire.quic.data[sid])[19:]
+        data = bytes(wire.quic.data[sid])[27:]
         reader = SubgroupReader(encoding=encoding)
         objs = reader.feed(data)
         reader.finish()
         assert [(o.group_id, o.object_id) for o in objs] == [
             (gid, i) for i in range(n + 1)]
     assert track.datagram(7, 0, b"hi") == 1
-    assert decode_datagram(wire.quic.datagrams[0][14:],
+    assert decode_datagram(wire.quic.datagrams[0][22:],
                            encoding).payload == b"hi"
 
 
@@ -319,16 +340,19 @@ async def test_hop_follows_the_encoding_the_node_announced():
 
 
 @pytest.mark.asyncio
-async def test_hop_datagram_cap():
-    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"))
+@pytest.mark.parametrize("alpn,cap", [(None, 1178), (UNSCOPED, 1186)])
+async def test_hop_datagram_cap(alpn, cap):
+    node, wire, _, (track,), hops, _ = _subscribed_edge((NS, b"video"),
+                                                        alpn=alpn)
     hop = hops[(H, 1)]
-    assert hop.datagram_max_payload() == DATAGRAM_MAX_INNER == 1186
-    assert hop.send_dgram_message(b"\x00" * 1186) == 1186
+    assert hop.datagram_max_payload() == cap
+    assert DATAGRAM_MAX_INNER == 1178
+    assert hop.send_dgram_message(b"\x00" * cap) == cap
     with pytest.raises(WireError):
-        hop.send_dgram_message(b"\x00" * 1187)
+        hop.send_dgram_message(b"\x00" * (cap + 1))
     assert isinstance(WireError("x"), ValueError)
     wire.quic.max_dgram = 1000
-    assert hop.datagram_max_payload() == 986
+    assert hop.datagram_max_payload() == cap - 200
     wire.quic.dgram_full = True
     assert hop.send_dgram_message(b"\x00" * 10) == 0
     assert (hop.datagrams, hop.datagrams_dropped) == (1, 1)
@@ -688,7 +712,7 @@ async def test_moq_fabric_source_pulls_two_tracks_on_one_node():
     assert seqs == [3]                  # ADV 1, WD 2, ADV 3
     source.unsubscribe(video.request_id)
     assert not node.subscribed(NS, b"video")
-    assert hv not in node._sinks and ha in node._sinks
+    assert (0, hv) not in node._sinks and (0, ha) in node._sinks
     with pytest.raises(KeyError):
         source.request_update(video.request_id, forward=1)
     source.close()
@@ -771,6 +795,135 @@ async def test_a_reset_partial_copy_leaves_the_subgroup_to_another(
     source.close()
 
 
+# -- track end ---------------------------------------------------------
+
+# A track end at draft 18: subgroup header of group 2^62-1 at priority
+# 255, then object 0, empty, with status END_OF_TRACK.
+TRACK_END = f"11ff{H:016x}ff3fffffffffffffffff00000004"
+
+
+def _track_end_bytes(sns_id, alias, status=ObjectStatus.END_OF_TRACK,
+                     encoding=18):
+    w = SubgroupWriter(alias, TRACK_END_GROUP, 0, 255, encoding)
+    return (DataHeader(DataType.NEW_STREAM, sns_id, alias, 255,
+                       5000).encode() + w.header + w.status(0, status))
+
+
+@contextlib.asynccontextmanager
+async def _pulled(monkeypatch, quiet=0.05, late=5.0, encoding=18):
+    """Video and audio pulled on one node; yields (session, {name: hash},
+    objects as (name, group, object), reported ends)."""
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", quiet)
+    monkeypatch.setattr(edge, "TRACK_END_LATE_S", late)
+    node = _node()
+    far = 0x0a0a0a0a0b0b0b0b
+    wire = _Wire(node, 1, _remote(far))
+    source = FabricSource(node)
+    got, ended, hashes = [], [], {}
+    for name in (b"video", b"audio"):
+        wire.send(MsgType.ANNOUNCE_INFO_ADV, _ann(far, NS, name, encoding))
+        h = hashes[name] = track_hashes(NS, name).fullname
+        source.register_object_handler(
+            h, lambda msg, size, ts, gid, sgid, n=name: got.append(
+                (n, gid, msg.object_id)))
+        source.register_stream_end_handler(h, lambda *a, **kw: None)
+        source.register_track_end_handler(h, lambda n=name: ended.append(n))
+        source.subscribe(NS, name)
+    try:
+        yield wire.session, hashes, got, ended
+    finally:
+        source.close()
+
+
+def test_track_end_bytes():
+    raw = bytes.fromhex(TRACK_END)
+    (obj,) = SubgroupReader().feed(raw)
+    assert (obj.group_id, obj.subgroup_id, obj.object_id, obj.status,
+            obj.payload, obj.priority) == (
+                TRACK_END_GROUP, 0, 0, ObjectStatus.END_OF_TRACK, b"", 255)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", [16, 18, 22])
+async def test_a_track_end_waits_for_the_tracks_subgroups(monkeypatch,
+                                                          encoding):
+    """One of two tracks ends with a subgroup open and another still to
+    come: both arrive whole, then the end is reported once."""
+    async with _pulled(monkeypatch, encoding=encoding) as (
+            s, hashes, got, ended):
+        hv, ha = hashes[b"video"], hashes[b"audio"]
+        data = _stream_bytes(1, hv, 5, [b"a", b"b"], encoding=encoding)
+        s.stream_data(3, data[:-8], False)
+        s.stream_data(7, _track_end_bytes(1, hv, encoding=encoding), True)
+        await asyncio.sleep(0.1)
+        assert ended == []
+        s.stream_data(3, data[-8:], True)
+        s.stream_data(11, _stream_bytes(1, hv, 6, [b"c"],
+                                        encoding=encoding), True)
+        s.stream_data(15, _stream_bytes(2, ha, 5, [b"d"],
+                                        encoding=encoding), True)
+        assert ended == []
+        await asyncio.sleep(0.2)
+        assert ended == [b"video"]
+    assert got == [(b"video", 5, 0), (b"video", 5, 1), (b"video", 5, 2),
+                   (b"video", 6, 0), (b"video", 6, 1),
+                   (b"audio", 5, 0), (b"audio", 5, 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_track_end_waits_for_late_datagrams(monkeypatch):
+    async with _pulled(monkeypatch, quiet=0.1) as (s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv), True)
+        for oid in range(4):
+            await asyncio.sleep(0.05)
+            s.datagram(DataHeader(DataType.DATAGRAM, 1, hv).encode()
+                       + encode_datagram(hv, 4, oid, b"x"))
+            assert ended == []
+        await asyncio.sleep(0.2)
+        assert ended == [b"video"] and len(got) == 4
+
+
+@pytest.mark.asyncio
+async def test_only_end_of_track_in_its_group_ends_a_track(monkeypatch):
+    """Nothing in that group reaches the handler, and no other status or
+    object there ends the track."""
+    async with _pulled(monkeypatch) as (s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv, ObjectStatus.END_OF_GROUP),
+                      True)
+        s.stream_data(7, _stream_bytes(1, hv, TRACK_END_GROUP, [b"x"]), True)
+        await asyncio.sleep(0.15)
+        assert got == [] and ended == []
+
+
+@pytest.mark.asyncio
+async def test_a_publisher_that_takes_over_keeps_the_track(monkeypatch):
+    """Subgroups that go on starting after the end are a new publisher's:
+    a later pause does not end its track."""
+    async with _pulled(monkeypatch, quiet=0.1, late=0.2) as (
+            s, hashes, got, ended):
+        hv = hashes[b"video"]
+        s.stream_data(3, _track_end_bytes(1, hv), True)
+        for gid in range(6):
+            s.stream_data(7 + 4 * gid, _stream_bytes(1, hv, gid, [b"x"]),
+                          True)
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        assert ended == [] and len(got) == 12
+
+
+@pytest.mark.asyncio
+async def test_a_hop_sends_nothing_in_the_track_end_group():
+    _, wire, _, _, hops, _ = _subscribed_edge((NS, b"video"))
+    hop = hops[(H, 1)]
+    with pytest.raises(MOQTStreamStopped):
+        await _relay_group(hop, H, TRACK_END_GROUP, [b"x"])
+    assert not wire.quic.data
+    await _relay_group(hop, H, 5, [b"x"])
+    assert len(wire.quic.data) == 1
+
+
 def test_pull_binds_one_sink_per_track():
     node = _node()
     a, b = object(), object()
@@ -791,12 +944,13 @@ def test_pull_binds_one_sink_per_track():
 
 
 def test_relay_object_fields():
+    flags = (True, True, False)
     s = relay_object(StreamObject(5, 2, 7, ObjectStatus.NORMAL, {2: 9},
-                                  b"p", 64), H)
+                                  b"p", 64, flags), H)
     assert isinstance(s, ObjectHeader)
     assert (s.object_id, s.extensions, s.status, s.payload,
             s.publisher_priority, s.stream_flags) == (
-                7, {2: 9}, ObjectStatus.NORMAL, b"p", 64, None)
+                7, {2: 9}, ObjectStatus.NORMAL, b"p", 64, flags)
     d = relay_object(DatagramObject(5, 3, ObjectStatus.NORMAL, None, b"q",
                                     32, True), H)
     assert isinstance(d, ObjectDatagram)

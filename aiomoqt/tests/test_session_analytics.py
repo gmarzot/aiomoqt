@@ -70,7 +70,7 @@ _SETS = {
         "binding": _one_of("quic", "webtransport"),
         "state": _one_of("connecting", "established", "draining", "closed"),
         "setupTime": _number, "goawaysReceived": _uint,
-        "peerReporterId": _text, "sessionUid": _matches("[0-9a-f]{32}")},
+        "peerReporterId": _text, "sessionUid": _matches("[0-9a-f]{16}")},
     "transport": {
         "sessionId": _text,
         **dict.fromkeys(("latestRtt", "minRtt", "smoothedRtt", "rttVar",
@@ -136,7 +136,8 @@ def _own(report):
 
 @pytest.mark.parametrize("change", [
     lambda r: r["sets"][0].update(extra=1),
-    lambda r: r["sets"][0].update(sessionUid="AB" * 16),
+    lambda r: r["sets"][0].update(sessionUid="AB" * 8),
+    lambda r: r["sets"][0].update(sessionUid="ab" * 16),
     lambda r: r["sets"][1].update(bytesSent=-1),
     lambda r: r["sets"][1].update(cwnd=1.5),
     lambda r: r["sets"][1].pop("id"),
@@ -248,9 +249,11 @@ async def test_what_is_not_measured_is_left_out():
 
 
 async def test_the_session_set():
-    track = AnalyticsTrack(_fake_session(session_uid=b"\xab" * 16))
+    track = AnalyticsTrack(_fake_session(session_uid=0xabababababababab))
     own = _own(track.report(1))
-    assert own["sessionUid"] == "ab" * 16 and own["state"] == "established"
+    assert own["sessionUid"] == "ab" * 8 and own["state"] == "established"
+    zero = _own(AnalyticsTrack(_fake_session(session_uid=0)).report(1))
+    assert zero["sessionUid"] == "0" * 16
     leaving = _own(AnalyticsTrack(_fake_session(_goaway_sent=True)).report(1))
     assert leaving["state"] == "draining"
 
@@ -426,7 +429,7 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
                 [(ns, "t"), ("an/shared", "t")])
             own = _own(v.reports[-1])
             assert {_own(r)["sessionUid"] for r in v.reports} == {
-                v.session.session_uid.hex()}
+                f"{v.session.session_uid:016x}"}
             assert own["version"] == f"draft-{draft}"
             assert own["binding"] == ("quic" if use_quic else "webtransport")
             transport = check_report(v.reports[-1])["transport"][0]
@@ -439,7 +442,8 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         a, b = one.reports[-1], two.reports[-1]
         assert a["reporter"]["id"] != b["reporter"]["id"]
         for v, other in ((one, two), (two, one)):
-            assert other.session.session_uid.hex() not in json.dumps(v.reports)
+            assert f"{other.session.session_uid:016x}" not in json.dumps(
+                v.reports)
         assert "an/two" not in {n for r in one.reports for n, _ in _watched(r)}
         assert "an/one" not in {n for r in two.reports for n, _ in _watched(r)}
         # The session that does not subscribe has no track, timer or task.
@@ -455,7 +459,7 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         assert all(ns[:1] != _NS for i in relay._sessions.values()
                    for ns in i["ns"])
         assert {r["session_uid"] for r in await relay._session_rows()} == {
-            s.session_uid.hex() for s in (pub, s1, s2)}
+            f"{s.session_uid:016x}" for s in (pub, s1, s2)}
 
 
 @requires_certs
@@ -475,7 +479,7 @@ async def test_a_refused_session_goes_on(monkeypatch, draft, on, name,
         await viewer.watch("an/live")
         await _until(lambda: viewer.media > 20)
         assert session._close_err is None
-        assert _server_side(connect, viewer)._analytics_track is None
+        assert all(s._analytics_track is None for s in connect.server._live)
 
 
 @requires_certs
@@ -510,7 +514,7 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
         assert served.sent == sent
         again = await _Viewer(session).follow()
         assert _own(await again.next())["sessionUid"] == (
-            session.session_uid.hex())
+            f"{session.session_uid:016x}")
         groups = v.groups + again.groups
         assert all(b - a >= 990 for a, b in zip(groups, groups[1:]))
 
@@ -621,7 +625,7 @@ async def test_the_session_uid_is_in_sessions_json_only(tmp_path):
                     await v.watch("an/live")
                 await asyncio.gather(*(v.next(2) for v in viewers))
                 want = {_own(v.reports[-1])["sessionUid"] for v in viewers}
-                assert want == {s.session_uid.hex() for s in (s1, s2)}
+                assert want == {f"{s.session_uid:016x}" for s in (s1, s2)}
                 rows = await _listed(edge_root, 2)
                 assert {r["session_uid"] for r in rows} == want
                 status = json.loads(
@@ -638,7 +642,7 @@ async def test_the_session_uid_is_in_sessions_json_only(tmp_path):
              "clients": "\n".join(m for _, m in lines)}
     assert {"status.json", "relay.log", "out"} <= {
         p.name for p in texts if p != "clients"}
-    for uid in map(bytes.fromhex, want):
+    for uid in (int(u, 16) for u in want):
         for where, text in texts.items():
             assert not _shown(text, uid), where
     origin_text = "".join(_files(origin_root).values())
