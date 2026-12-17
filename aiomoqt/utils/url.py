@@ -6,6 +6,7 @@ Scheme determines transport:
 
 Default ports: moqt:// -> 443, https:// -> 443
 """
+import re
 from dataclasses import dataclass
 from typing import List, Optional
 from urllib.parse import urlparse, urlsplit
@@ -18,6 +19,8 @@ MOQT_DEFAULT_PORT = 443
 HTTPS_DEFAULT_PORT = 443
 # New Session URI (§10.4).
 GOAWAY_URI_MAX = 8192
+# Of a moqt URI (§6.1.1): not sent to the server.
+_FRAGMENT = re.compile(r"[a-z0-9-]+:.*")
 
 
 def normalize_wt_path(path: Optional[str]) -> Optional[str]:
@@ -149,8 +152,11 @@ def goaway_uri_fault(uri) -> Optional[str]:
         return f"a valid URI ({e})"
     if u.scheme not in ("moqt", "https") or not host:
         return "a moqt:// or https:// URI with a host"
-    if "@" in u.netloc or "#" in uri:
-        return "a URI without credentials or a fragment"
+    if "@" in u.netloc:
+        return "a URI without credentials"
+    if "#" in uri and not (u.scheme == "moqt"
+                           and _FRAGMENT.fullmatch(u.fragment)):
+        return "a URI without a fragment, or moqt:// with #type:value"
     return None
 
 
@@ -159,14 +165,15 @@ def goaway_urls(uri: Optional[str], url: str,
     """Where to go on after a GOAWAY, in the order to try: its New Session
     URI, then `url`. A moqt:// URI is tried over the transport of `used`, the
     session's address (default `url`), then over the other; an https:// one
-    over WebTransport. Any other is logged and left out."""
+    over WebTransport. A fragment is dropped, any other URI logged and left
+    out."""
     urls = []
     fault = goaway_uri_fault(uri or "")
     if fault:
         logger.warning(f"GOAWAY: New Session URI {uri!r} not used: "
                        f"it must be {fault}")
     elif uri:
-        scheme, _, rest = uri.partition("://")
+        scheme, _, rest = uri.partition("#")[0].partition("://")
         schemes = ["https"]
         if scheme.lower() == "moqt":
             schemes.insert(0 if parse_relay_url(used or url).use_quic else 1,

@@ -27,7 +27,7 @@ _HOME = "https://relay.example:4433/moq"
     ("moqt://b.example:4433/moq?x=1",
      ["https://b.example:4433/moq?x=1", "moqt://b.example:4433/moq?x=1",
       _HOME]),
-    ("MOQT://[2001:db8::1]:4433/app",
+    ("MOQT://[2001:db8::1]:4433/app#1:live",
      ["https://[2001:db8::1]:4433/app", "moqt://[2001:db8::1]:4433/app",
       _HOME]),
     ("https://b.example/", ["https://b.example/", _HOME]),
@@ -41,7 +41,8 @@ def test_addresses_in_order(uri, urls, caplog):
 @pytest.mark.parametrize("uri", [
     "relay is going away", "b.example:4433", "http://b.example/",
     "wt://b.example:4433", "moqt://", "moqt://b.example:port/",
-    "moqt://b.example/#live", " moqt://b.example/", "moqt://u:p@b.example/",
+    "moqt://b.example/#live", "https://b.example/#1:live",
+    " moqt://b.example/", "moqt://u:p@b.example/",
 ])
 def test_any_other_address_is_refused(uri, caplog, capsys):
     with caplog.at_level("WARNING", "aiomoqt.control"):

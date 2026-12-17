@@ -285,7 +285,7 @@ async def test_a_second_request_changes_nothing(relay_tables):  # noqa: F811
     (b'{"destination": "moqt://"}', "with a host"),
     (b'{"destination": "moqt://b.example:port/"}', "a valid URI"),
     (b'{"destination": "moqt://u:p@b.example/"}', "without credentials"),
-    (b'{"destination": "moqt://b.example/#x"}', "or a fragment"),
+    (b'{"destination": "moqt://b.example/#x"}', "without a fragment"),
     (b'{"destination": "moqt://b.example/a b"}', "printable ASCII"),
     (b'{"destination": "moqt://b.example/%s"}' % (b"x" * 8192), "8192"),
 ])
