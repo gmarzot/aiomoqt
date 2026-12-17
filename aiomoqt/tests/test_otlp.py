@@ -144,7 +144,7 @@ def test_batches_share_one_connection(collector):
     e = _exporter(collector.url, batch_records=10, flush_s=30)
     for i in range(25):
         e.put(_event(i))
-    collector.wait(lambda c: len(c.requests) == 2)
+    collector.wait(lambda c: len(c.requests) >= 2)
     e.close(5)
     assert [len(b["resourceLogs"][0]["scopeLogs"][0]["logRecords"])
             for _, _, b in collector.requests] == [10, 10, 5]
