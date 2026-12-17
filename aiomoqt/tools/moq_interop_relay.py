@@ -59,8 +59,9 @@ Limits:
     arrival first) are also held to LANE_BYTES, as many as it takes to
     bring the lanes back under it, shedding with CANCELLED. A subscriber
     with no delivery timeout loses nothing (§5.2): where it would, at
-    --lag-limit seconds behind or past LANE_BYTES, its streams are reset
-    and its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
+    --lag-limit seconds behind or past LANE_BYTES, its streams are reset,
+    FINed ones still unsent included, and its subscription ends with
+    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
     goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -2523,6 +2524,7 @@ class _RelayedTrack(FanoutTrack):
             session.unsubscribe(getattr(self.upstream, "request_id", None))
             session.unregister_object_handler(self.upstream_alias)
             session.unregister_stream_end_handler(self.upstream_alias)
+            session.unregister_track_end_handler(self.upstream_alias)
             self.upstream_alias = None
             return
         try:
@@ -3113,10 +3115,13 @@ class _RelayedTrack(FanoutTrack):
 
     def too_far_behind(self, lane) -> None:
         """§5.2: end `lane`'s subscription, too far behind with no
-        delivery timeout: its streams reset, then PUBLISH_DONE
-        TOO_FAR_BEHIND."""
+        delivery timeout: its streams reset, FINed ones still unsent
+        included, then PUBLISH_DONE TOO_FAR_BEHIND."""
         d = lane.d
         if d is not None and not lane.stopped:
+            # The backlog would delay what it subscribes to next.
+            self._reset_streams(d.session, float("inf"),
+                                StreamResetCode.TOO_FAR_BEHIND)
             self._end_too_far(d, "too far behind")
 
     def end_downstream(self, d) -> None:
@@ -9164,6 +9169,8 @@ def _subscribe_fabric(key, source):
     source.register_object_handler(pull.track_alias, track.on_object)
     source.register_stream_end_handler(pull.track_alias,
                                        track.on_stream_end)
+    source.register_track_end_handler(
+        pull.track_alias, lambda: _fabric_track_end(track, key))
     old = _tracks.get(key)
     if old is not None and old is not track:
         old.close()
@@ -9171,6 +9178,17 @@ def _subscribe_fabric(key, source):
     logger.info(f"relay: upstream established ns={ns} track={name} "
                 f"from the fabric, hash=0x{pull.track_alias:016x}")
     return track
+
+
+def _fabric_track_end(track, key) -> None:
+    """A node ended `key`: so does the track here, unless another node
+    announces it too and may still publish it."""
+    sources = 0 if _fabric is None else _fabric.sources(*key)
+    if sources > 1:
+        logger.info(f"relay: one of {sources} fabric nodes ended {key}; "
+                    f"keeping the track")
+        return
+    _upstream_done(track, key, None)
 
 
 def _track_text(key) -> str:
@@ -9294,16 +9312,24 @@ class _Fabric:
 
     # -- learned announces --------------------------------------------
 
-    def covers(self, ns: tuple, name=None) -> bool:
+    def _covering(self, ns: tuple, name=None):
+        """The learned announces of `ns` (with `name`, that track)."""
         if name is not None and not isinstance(name, bytes):
             name = str(name).encode()
         for ann in self.announced.values():
             if ann.is_namespace:
                 if ns[:len(ann.namespace)] == ann.namespace:
-                    return True
+                    yield ann
             elif ann.namespace == ns and (name is None or ann.name == name):
-                return True
-        return False
+                yield ann
+
+    def covers(self, ns: tuple, name=None) -> bool:
+        return next(self._covering(ns, name), None) is not None
+
+    def sources(self, ns: tuple, name) -> int:
+        """Nodes in reach that announce the track or its namespace."""
+        return len({ann.source for ann in self._covering(ns, name)
+                    if ann.key not in self.unreachable})
 
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})

@@ -4,7 +4,8 @@ tracks on one session, with their publisher's subgroup header flags; local publi
 fabric subscriber; a fabric track in one encoding to a subscriber on
 another draft, a local publisher's draft announced and framed, a
 namespace and its empty-named track both announced; the fabric subscribe withdrawn at --pause-after and
-re-advertised; a fabric withdraw ending the track downstream; a dropped
+re-advertised; a fabric withdraw ending the track downstream; a track its
+node ended, alone or beside another publisher of it; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
@@ -21,10 +22,11 @@ import tempfile
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.messages import ObjectStatus
+from aiomoqt.messages import ObjectStatus, SubscribeDoneCode
 from aiomoqt.messages.data import SubgroupHeader
-from aiomoqt.moq_fabric import FabricHop, FabricNode
-from aiomoqt.moq_fabric.inner import encoding_profile, inner_alias
+from aiomoqt.moq_fabric import FabricHop, FabricNode, edge
+from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
+                                   encoding_profile, inner_alias)
 from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
@@ -109,6 +111,7 @@ class _Feeder:
     def __init__(self, tracks, per=5, period=0.004):
         self.tracks = tracks
         self.groups = 0
+        self.at = None    # (group, object) written last
         self.task = asyncio.create_task(self._run(per, period))
 
     async def _run(self, per, period):
@@ -117,6 +120,7 @@ class _Feeder:
             for o in range(per):
                 for name, t in self.tracks.items():
                     await t.write(g, 0, o, _payload(name, g, o))
+                self.at = (g, o)
                 await asyncio.sleep(period)
             for t in self.tracks.values():
                 await t.end_subgroup(g, 0, end_of_group=per)
@@ -640,6 +644,137 @@ async def test_a_fabric_withdraw_ends_the_track_downstream(monkeypatch):
             for n in NAMES:
                 _no_dups(viewer.got[n])
             _complete(viewer.got["audio"])
+
+
+async def _end_track(track):
+    """End a fabric track as its node does: END_OF_TRACK in
+    TRACK_END_GROUP, to each subscribed session."""
+    w = SubgroupWriter(track.fullname_hash, TRACK_END_GROUP, 0, 255,
+                       track.encoding)
+    data = w.header + w.status(0, ObjectStatus.END_OF_TRACK)
+    for _, proto, sns_id in track._sessions():
+        head = DataHeader(DataType.NEW_STREAM, sns_id, track.fullname_hash,
+                          255, 5000).encode()
+        await proto.send_drained(
+            proto._quic.get_next_available_stream_id(True), head + data,
+            fin=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [16, 18, 22])
+@_TRANSPORTS
+async def test_a_track_its_node_ended_ends_for_viewers(monkeypatch, draft,
+                                                       use_quic):
+    """One of two tracks on a session ends: whole, with PUBLISH_DONE
+    TRACK_ENDED. The other goes on. The ended one starts over from group 0
+    for a viewer that subscribes again."""
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.3)
+    case = 96 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            video = _Feeder({"video": tracks["video"]})
+            audio = _Feeder({"audio": tracks["audio"]})
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(len(v) > 40 for v in viewer.got.values()))
+            await video.stop()
+            last = video.at
+            await tracks["video"].end_subgroup(last[0], 0)
+            await _end_track(tracks["video"])
+            await _until(lambda: viewer.done["video"] is not None)
+            assert (viewer.done["video"].status_code
+                    == SubscribeDoneCode.TRACK_ENDED)
+            _complete(viewer.got["video"])
+            assert max(viewer.got["video"]) == last
+            assert (NS_T, b"video") not in relay._tracks
+            assert viewer.done["audio"] is None
+            await _until(lambda: not tracks["video"].subscribed)
+
+            viewer.got["video"], viewer.done["video"] = [], None
+            await viewer.subscribe("video")
+            await _until(lambda: tracks["video"].subscribed)
+            video = _Feeder({"video": tracks["video"]})
+            await _until(lambda: len(viewer.got["video"]) > 40)
+            await video.stop()
+            await audio.stop()
+            await asyncio.sleep(0.2)
+            assert min(viewer.got["video"]) == (0, 0)
+            for n in NAMES:
+                _complete(viewer.got[n])
+                assert viewer.done[n] is None
+                assert relay._tracks[(NS_T, n.encode())].largest[0] < 1000
+
+
+@pytest.mark.asyncio
+async def test_a_track_two_nodes_publish_ends_with_the_last(monkeypatch):
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
+    monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 0.2)
+    port, fport = _PORT + 102, _FABRIC_PORT + 102
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        a, b = _pub_node(fport), _pub_node(fport)
+        async with a, b:
+            await _until(lambda: len(fabric.node.connected()) == 2)
+            ta, tb = a.publish(NS, "video"), b.publish(NS, "video")
+            await _until(lambda: fabric.sources(NS_T, b"video") == 2)
+            viewer = _Viewer(await connect(), names=("video",))
+            await viewer.subscribe("video")
+            await _until(lambda: ta.subscribed and tb.subscribed)
+            await tb.write(0, 0, 0, _payload("video", 0, 0))
+            await tb.end_subgroup(0, 0)
+            await _until(lambda: viewer.got["video"])
+            await _end_track(ta)
+            await asyncio.sleep(0.4)
+            assert viewer.done["video"] is None
+            a.unpublish(ta)
+            await _until(lambda: fabric.sources(NS_T, b"video") == 1)
+            await tb.write(1, 0, 0, _payload("video", 1, 0))
+            await tb.end_subgroup(1, 0)
+            await _end_track(tb)
+            await _until(lambda: viewer.done["video"] is not None)
+            assert viewer.got["video"] == [(0, 0), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_local_publisher_takes_over_an_ended_fabric_track(
+        monkeypatch):
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
+    port, fport = _PORT + 103, _FABRIC_PORT + 103
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            t = pub.publish(NS, "video")
+            await _until(lambda: fabric.covers(NS_T, b"video"))
+            got, done = [], []
+            sub = SubscribedTrack(
+                await connect(), NS, "video",
+                on_object=lambda msg, *_a: got.append(msg.object_id),
+                on_done=done.append)
+            sub._quiet = True
+            await sub.subscribe(timeout=5.0)
+            await _until(lambda: t.subscribed)
+            await t.write(0, 0, 0, b"x")
+            await t.end_subgroup(0, 0)
+            await _until(lambda: got)
+            local = PublishedTrack(await connect(), namespace=NS,
+                                   trackname="video", object_size=300,
+                                   group_size=5, rate=200)
+            await local.publish(announce_namespace=False, publish_track=True)
+            track = relay._tracks[(NS_T, b"video")]
+            await _until(lambda: track.standby)
+            await _end_track(t)
+            await _until(lambda: not relay._fabric_fed(track))
+            n = len(got)
+            await _until(lambda: len(got) > n + 20)
+            assert not done and not track.finished
 
 
 # -- scopes ----------------------------------------------------------------
