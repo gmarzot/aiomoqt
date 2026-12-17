@@ -9,7 +9,7 @@ byte present and every object carrying an extension block, empty or not. A fabri
 carries one object datagram. Encoding and decoding use aiomoqt's codecs
 for the draft's profile.
 """
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from aiopquic.streamchain import StreamChain
 
@@ -78,6 +78,8 @@ class StreamObject(NamedTuple):
     extensions: Extensions
     payload: bytes
     priority: int
+    # As ObjectHeader.stream_flags.
+    stream_flags: Optional[Tuple[bool, bool, bool]] = None
 
 
 class DatagramObject(NamedTuple):
@@ -175,6 +177,7 @@ class SubgroupReader:
         self.max_object = max_object
         self.prof = encoding_profile(encoding)
         self.header: Optional[SubgroupHeader] = None
+        self._flags: Optional[Tuple[bool, bool, bool]] = None
         self._chain = StreamChain(vi64=self.prof.vi64)
         self._need = 1
 
@@ -219,8 +222,9 @@ class SubgroupReader:
         if not is_subgroup_type(stream_type, prof):
             raise WireError(f"inner stream type 0x{stream_type:x} is not "
                             f"a d{int(prof.draft)} subgroup")
-        self.header = SubgroupHeader.deserialize(chain, stream_type,
-                                                 prof=prof)
+        h = SubgroupHeader.deserialize(chain, stream_type, prof=prof)
+        self._flags = (h.first_object, h.end_of_group, h.default_priority)
+        self.header = h
 
     def _read_object(self, chain, h: SubgroupHeader) -> StreamObject:
         obj = ObjectHeader(object_id=0)
@@ -232,7 +236,8 @@ class SubgroupReader:
             h.subgroup_id = obj.object_id
         return StreamObject(h.group_id, h.subgroup_id or 0, obj.object_id,
                             obj.status or ObjectStatus.NORMAL, obj.extensions,
-                            bytes(obj.payload), h.publisher_priority)
+                            bytes(obj.payload), h.publisher_priority,
+                            self._flags)
 
     def finish(self) -> None:
         """At FIN: WireError if the stream ended inside its header or an

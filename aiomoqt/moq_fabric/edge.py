@@ -57,7 +57,7 @@ TRACK_END_LATE_S = 5.0
 def relay_object(obj: Union[StreamObject, DatagramObject],
                  fullname_hash: int) -> Union[ObjectHeader, ObjectDatagram]:
     """A fabric object as the message a session's object handler gets:
-    ObjectDatagram for a datagram, else ObjectHeader (no stream flags)."""
+    ObjectDatagram for a datagram, else ObjectHeader."""
     if isinstance(obj, DatagramObject):
         return ObjectDatagram(
             track_alias=fullname_hash, group_id=obj.group_id,
@@ -66,7 +66,8 @@ def relay_object(obj: Union[StreamObject, DatagramObject],
             end_of_group=obj.end_of_group, status=obj.status)
     return ObjectHeader(object_id=obj.object_id, extensions=obj.extensions,
                         status=obj.status, payload=obj.payload,
-                        publisher_priority=obj.priority)
+                        publisher_priority=obj.priority,
+                        stream_flags=obj.stream_flags)
 
 
 class FabricHop:
