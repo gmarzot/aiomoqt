@@ -9,7 +9,8 @@ node ended, alone or beside another publisher of it; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
-without loss; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
+without loss; a track's streams to a peer ended when its subscriber there
+leaves; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
 through the control socket, dialed and accepted; GET /moq-fabric and
 POST /moq-fabric/peer. Every case counts
 objects and duplicates."""
@@ -1212,6 +1213,60 @@ async def test_a_relay_track_moves_between_next_hops_without_loss():
             await _until(lambda: len(e.hops) == 1)
             assert e.ftrack.drain_cut == 0
             _complete(sink.got, per=40)
+            assert _open_rx(a) == 0
+            far.unpull(NS, "video")
+            await _until(lambda: _open_rx(b) == 0 and _open_rx(far) == 0)
+
+
+# -- a peer's last subscriber leaves --------------------------------------
+
+def _open_rx(node) -> int:
+    """Data streams a node's peers have open to it."""
+    return sum(len(s._streams) for s in node.connected())
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_peer_keeps_no_stream_of_a_track_it_left(use_quic):
+    """Two tracks go to a peer in groups that never end. The subscriber to
+    one leaves, comes back and leaves with the other's: the streams end
+    each time, and the track left running loses nothing."""
+    case = 110 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (fabric, connect):
+        pub = await connect()
+        for n in NAMES:
+            await PublishedTrack(
+                pub, namespace=NS, trackname=n, object_size=300,
+                group_size=100_000, rate=200).publish(
+                    announce_namespace=False, publish_track=True)
+        await until_published(NS, NAMES)
+        far = _pub_node(fport)
+        async with far:
+            await _until(lambda: {a.name for a in far.remote_announces()}
+                         >= {n.encode() for n in NAMES})
+
+            async def pull(name):
+                sink = _Sink()
+                far.pull(NS, name, sink)
+                await _until(lambda: len(sink.got) > 20)
+                return sink
+
+            video, audio = await pull("video"), await pull("audio")
+            assert _open_rx(far) == 2
+            for again in (True, False):
+                far.unpull(NS, "video")
+                await _until(lambda: _open_rx(far) == 1)
+                if again:
+                    _complete(video.got, per=100_000)
+                    video = await pull("video")
+                    assert _open_rx(far) == 2
+            n = len(audio.got)
+            await _until(lambda: len(audio.got) > n + 20)
+            far.unpull(NS, "audio")
+            await _until(lambda: _open_rx(far) == 0)
+            _complete(audio.got, per=100_000)
+            _complete(video.got, per=100_000)
 
 
 # -- a stop sends no transit withdraws ------------------------------------
