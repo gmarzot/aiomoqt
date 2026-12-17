@@ -387,6 +387,10 @@ class MOQTServer(MOQTPeer):
         its setup completes."""
         self._refusal = reason
 
+    def accept_sessions(self) -> None:
+        """Take sessions again after refuse_sessions()."""
+        self._refusal = None
+
     def refuse(self, session: Any) -> None:
         """Close `session` (NO_ERROR) unless already closed; a SETUP it
         has in flight no longer completes."""

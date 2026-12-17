@@ -412,10 +412,13 @@ class _MOQTSessionMixin:
     # the rest of the event whose SETUP marked it.
     _log_quiet = False
     _quiet_token = None
-    # We sent a GOAWAY: every later peer request is refused (§10.4).
+    # We sent a GOAWAY; a second one is a protocol violation (§10.4).
     _goaway_sent = False
     # drain(): every later peer SUBSCRIBE and FETCH is refused.
     _draining = False
+    # Every later peer request is refused: GOAWAY sent (d18+), or
+    # drain(everything=True). resume() ends both.
+    _turned_away = False
     _close_logged = False
     # Told of each control message received() and sent(), each request the
     # peer cancelled() or this end withdrew(), and the session closed().
@@ -5056,9 +5059,12 @@ class _MOQTSessionMixin:
         rid = int(msg.request_id)
         if d20:
             self._note_request_kind(rid, type(msg), ours=False)
-        if self._goaway_sent and self.negotiated_draft >= 18:
-            return self._refusal(msg, rid, RequestErrorCode.GOING_AWAY,
-                                 "the session is going away")
+        if self._turned_away:
+            return self._refusal(
+                msg, rid, RequestErrorCode.GOING_AWAY
+                if self._profile.error_table >= 18
+                else RequestErrorCode.INTERNAL_ERROR,
+                "the session is going away")
         ns = tuple(getattr(msg, 'track_namespace', None)
                    or getattr(msg, 'namespace', None)
                    or getattr(msg, 'namespace_prefix', None) or ())
@@ -7089,11 +7095,19 @@ class _MOQTSessionMixin:
                     f"'{name}' (waiting for '{trackname}')")
         return await asyncio.wait_for(_next_matching(), timeout=timeout)
 
-    def drain(self) -> None:
+    def drain(self, everything: bool = False) -> None:
         """Refuse every SUBSCRIBE and FETCH the peer sends from now on, as
-        a publisher winding down does: error code GOING_AWAY from d18,
-        INTERNAL_ERROR before. Sends nothing itself."""
+        a publisher winding down does, or with `everything` every request:
+        error code GOING_AWAY from d18, INTERNAL_ERROR before. Sends
+        nothing itself."""
         self._draining = True
+        if everything:
+            self._turned_away = True
+
+    def resume(self) -> None:
+        """Take the peer's requests again after drain() and goaway(). The
+        peer may still leave: a GOAWAY cannot be taken back."""
+        self._draining = self._turned_away = False
 
     def goaway(self, new_session_uri: str = "", timeout: int = 0,
                request_id: Optional[int] = None) -> GoAway:
@@ -7121,6 +7135,8 @@ class _MOQTSessionMixin:
                 msg.request_id = self._peer_request_max + 2
         self.send_control_message(msg)
         self._goaway_sent = True
+        if self._profile.error_table >= 18:
+            self._turned_away = True
         return msg
 
     def unsubscribe_namespace(
