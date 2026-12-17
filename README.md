@@ -425,6 +425,8 @@ aiomoqt-relay --port 4443 \
 
 `--session-analytics` (experimental, off by default, d18 and later) serves each session that subscribes to it a `.session/analytics` track: a JSON report about that session only, about once a second, with the transport as the relay measures it and the queue of each of its subscriptions. See [docs/session-analytics.md](docs/session-analytics.md).
 
+`--otlp [URL]` (off by default) sends the relay's log, an event for each session and request with its result and latency, and each subscription's counters every 5 s to an OpenTelemetry collector, as OTLP log records over HTTP. A collector that is down or slow costs records, not media. See [docs/otlp.md](docs/otlp.md).
+
 ### Relay probe
 
 Reads a relay list, performs a real CLIENT_SETUP / SERVER_SETUP handshake per (endpoint × draft), and writes a JSON status report. Accepts CLI flags, environment variables, or both (CLI overrides env).
