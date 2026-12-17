@@ -15,9 +15,9 @@ services:
     stop_grace_period: 15s
     # The 2 GiB cache (relay.toml) plus the heap it keeps.
     mem_limit: 6g
-    # All three CPUs for its three workers, at the top CPU weight (cgroup cpu.weight 10000),
+    # All four CPUs for the loop and its three workers, at the top CPU weight (cgroup cpu.weight 10000),
     # so the relay wins any contention with the other services and admin work.
-    cpuset: "0,1,2"
+    cpuset: "0,1,2,3"
     cpu_shares: 262144
     # Core files land in ./cores; see README.md for the host's core_pattern.
     ulimits: {core: -1}
@@ -35,11 +35,14 @@ services:
       MALLOC_MMAP_THRESHOLD_: "1048576"
       # Keep freed heap in the process: dropping a large cache skips the heap trims.
       GLIBC_TUNABLES: "glibc.malloc.trim_threshold=4294967296"
+      # Python objects on CPython's mimalloc: glibc stalls the loop sorting freed chunks.
+      PYTHONMALLOC: "mimalloc"
       MOQT_ROLE: relay
       MOQT_DUAL: "1"
       MOQT_PORT: "4443"
-      MOQT_CERT: /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net/fullchain.pem
-      MOQT_KEY: /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net/privkey.pem
+      # Links to the certificate, in a folder the fabric node can write its sequence numbers to.
+      MOQT_CERT: /fabric/fullchain.pem
+      MOQT_KEY: /fabric/privkey.pem
     # Relay flags live in relay.toml; flags added here override it.
     command: ["--config", "/etc/aiomoqt-relay/relay.toml"]
     volumes:
@@ -50,6 +53,7 @@ services:
       - ./status:/status
       - ./relay-logs:/logs
       - ./cores:/cores
+      - ./fabric:/fabric
       # Host OS name for the dashboard; the container's is the image's.
       - /etc/os-release:/host/etc/os-release:ro
     logging:
