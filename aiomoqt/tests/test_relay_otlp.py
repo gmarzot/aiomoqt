@@ -181,14 +181,15 @@ async def test_sessions_and_requests(use_quic, draft, monkeypatch):
     left = _one(c.events("UNSUBSCRIBE"), track="video")
     assert left["end_reason"] == "unsubscribed" and "status" not in left
     assert left["req"] == video.request_id
-    assert left["subgroups"] >= 2 and left["bytes_queued"] > 1200
+    # Of 12 objects at least 10 have a payload; the rest end a group.
+    assert left["subgroups"] >= 2 and left["bytes_queued"] > 1000
     assert left["age_ms"] > 0
     # Over WebTransport the request's stream can end before the session.
     assert _one(c.events("UNSUBSCRIBE"), track="au.2fdio")["end_reason"] in (
         ("session_closed",) if use_quic else ("session_closed",
                                               "unsubscribed"))
     ended = _one(c.events("PUBLISH_DONE"), track="video")
-    assert ended["objects"] >= 12 and ended["bytes"] >= 1200
+    assert ended["objects"] >= 12 and ended["bytes"] >= 1000
 
     ends = {a["session"]: a for _, a in c.events("SESSION_END")}
     assert ends[2]["requests"] == 3 and ends[1]["requests"] == 2
