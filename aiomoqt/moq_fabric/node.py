@@ -715,11 +715,9 @@ class FabricTrack:
         return sent
 
     def _drop_session(self, session_id: int) -> None:
-        """FIN this track's streams on a session that lost its SNS. A hop
-        ends its own when it closes."""
+        """End this track's streams on a session that lost its SNS: its own
+        with a FIN, a hop's with a reset."""
         self._session_lost(session_id)
-        for key in [k for k in self._hop_streams if k[0] == session_id]:
-            del self._hop_streams[key]
         for sns_id in self._open_on(session_id):
             self._end_streams(session_id, sns_id)
 
