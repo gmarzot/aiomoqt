@@ -409,11 +409,11 @@ async def test_with_playout_the_fill_waits_for_a_live_pcr():
     now = asyncio.get_running_loop().time()
     _live(sub, 3, 3, _ts_object(3, pcr=base + 3))
     assert [(g, o) for g, o, _ in out] == [(3, k) for k in range(4)]
-    raw, at = sub.live_pcr
-    assert raw == base + 3 and at / 1e9 == pytest.approx(now, abs=0.05)
+    raw, at, pid = sub.live_pcr
+    assert (raw, pid) == (base + 3, 0x100) and at / 1e9 == pytest.approx(now, abs=0.05)
     # The clock is the first one's.
     _live(sub, 3, 4, _ts_object(4, pcr=base + 4))
-    assert sub.live_pcr == (raw, at)
+    assert sub.live_pcr == (raw, at, pid)
     _settle()
 
 
