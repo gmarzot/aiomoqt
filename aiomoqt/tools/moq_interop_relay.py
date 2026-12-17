@@ -10264,14 +10264,19 @@ async def _on_control(reader, writer) -> None:
             else:
                 status, body = "400 Bad Request", {"error": "top: a count"}
         elif path == "/drain" and method in ("GET", "POST", "DELETE"):
-            size = next((int(v) for k, _, v in (f.partition(":")
-                                                for f in fields)
-                         if k.lower() == "content-length"), 0)
-            data = (await asyncio.wait_for(reader.readexactly(size), 5.0)
-                    if 0 < size <= CONTROL_BODY_MAX else b"")
-            status, body = (
-                ("413 Content Too Large", {"error": "the body is too long"})
-                if size > CONTROL_BODY_MAX else _drain_op(method, data))
+            named = {k.strip().lower(): v.strip() for k, _, v in
+                     (f.partition(":") for f in fields)}
+            size = named.get("content-length", "0")
+            if "transfer-encoding" in named or not size.isdecimal():
+                status, body = "400 Bad Request", {
+                    "error": "a body needs a Content-Length"}
+            elif int(size) > CONTROL_BODY_MAX:
+                status, body = "413 Content Too Large", {
+                    "error": "the body is too long"}
+            else:
+                data = await asyncio.wait_for(
+                    reader.readexactly(int(size)), 5.0)
+                status, body = _drain_op(method, data)
         elif path == "/fanout" and method in ("GET", "POST"):
             if method == "POST":
                 status, body = _set_fanout(not _fanout_on())
@@ -10386,6 +10391,9 @@ class _Drain:
         self.forced = self.redirected = 0
         # The sessions open when it started and still here.
         self.held: set = set()
+        # Those that connected since: the timer that closes each, None
+        # while its SETUP is outstanding.
+        self.sent_on: dict = {}
         # Set once they have all left or been closed.
         self.gone = asyncio.Event()
         self._loop = asyncio.get_running_loop()
@@ -10431,18 +10439,20 @@ class _Drain:
         """Send on a client that connects during the drain: its SETUP
         completes, for the GOAWAY, and no request of it is served."""
         session.drain(everything=True)
+        self.sent_on[session] = None
         session._moqt_session_setup.add_done_callback(
             partial(self._send_on, session))
+        session._moqt_session_closed.add_done_callback(
+            lambda _closed: self.sent_on.pop(session, None))
 
     def _send_on(self, session, _setup) -> None:
-        if not _setup_done(session) or not _session_live(session):
-            return
-        if not self.active:
-            session.resume()
+        if (session not in self.sent_on or not _setup_done(session)
+                or not _session_live(session)):
             return
         self.redirected += 1
         self._send_away(session, REDIRECT_S)
-        self._loop.call_later(REDIRECT_S, self._close, session)
+        self.sent_on[session] = self._loop.call_later(
+            REDIRECT_S, self._close, session)
 
     def _close(self, session) -> None:
         try:
@@ -10473,21 +10483,26 @@ class _Drain:
         self.held.clear()
         self._all_gone()
 
-    def stop(self) -> None:
-        """No further GOAWAY, deadline or redirect."""
+    def stop(self) -> list:
+        """No further GOAWAY, deadline or redirect. Returns the sessions
+        still here."""
         self.active = False
-        if self._timer is not None:
-            self._timer.cancel()
+        here = [*self.held, *self.sent_on]
+        for timer in (self._timer, *self.sent_on.values()):
+            if timer is not None:
+                timer.cancel()
+        self.sent_on.clear()
+        return here
 
     def cancel(self) -> None:
         """Take clients again, and the requests of those still here."""
-        self.stop()
+        here = self.stop()
         for srv in self.servers:
             srv.accept_sessions()
-        for s in self.held:
+        for s in here:
             s.resume()
-        logger.info(f"relay: drain cancelled, {len(self.held)} sessions "
-                    f"still here")
+        logger.info(f"relay: drain cancelled, {len(here)} sessions still "
+                    f"here")
 
     def report(self) -> dict:
         left = max(0.0, self.deadline - self._loop.time())
@@ -10509,8 +10524,9 @@ async def _drain(servers, uri: str, timeout: float, why: str) -> None:
         await _wait_closed(held, 1.0)
 
 
-# The drain POST /drain started, and what it uses: the servers, and the
-# default destination and timeout (s).
+# The drain POST /drain started, and what it uses: the servers, none
+# before they listen and while the relay stops, and the default destination
+# and timeout (s).
 _draining: "_Drain | None" = None
 _drain_args: tuple = ((), "", DRAIN_TIMEOUT_S)
 
@@ -10565,9 +10581,9 @@ def _bad_destination(uri) -> str | None:
 def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
     """GET, POST or DELETE /drain. A repeated POST changes nothing."""
     global _draining
+    if not _drain_args[0]:
+        return "409 Conflict", {"error": "the relay is starting or stopping"}
     if method == "POST" and _draining is None:
-        if not _drain_args[0]:
-            return "409 Conflict", {"error": "not serving yet"}
         try:
             uri, timeout = _drain_request(body)
         except ValueError as e:
@@ -10807,6 +10823,7 @@ async def main():
             watchdog.cancel()
         await _stop_fabric()
         await _refuse_connections(handles)
+        _drain_args = ((), "", 0.0)
         if _draining is not None:
             _draining.stop()
             _draining = None

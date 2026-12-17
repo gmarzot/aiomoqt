@@ -5062,7 +5062,7 @@ class _MOQTSessionMixin:
         if self._turned_away:
             return self._refusal(
                 msg, rid, RequestErrorCode.GOING_AWAY
-                if self.negotiated_draft >= 18
+                if self._profile.error_table >= 18
                 else RequestErrorCode.INTERNAL_ERROR,
                 "the session is going away")
         ns = tuple(getattr(msg, 'track_namespace', None)
@@ -7135,7 +7135,7 @@ class _MOQTSessionMixin:
                 msg.request_id = self._peer_request_max + 2
         self.send_control_message(msg)
         self._goaway_sent = True
-        if self.negotiated_draft >= 18:
+        if self._profile.error_table >= 18:
             self._turned_away = True
         return msg
 

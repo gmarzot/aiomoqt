@@ -198,9 +198,11 @@ async def test_a_client_still_here_goes_on_after_a_cancel(
         with pytest.raises(MOQTRequestError):
             await _subscribe(sub, "other")
         assert _op("DELETE") == {"state": "accepting"}
-        n = len(got)
+        # Past the cancelled deadline.
         await asyncio.sleep(1.0)
-        assert len(got) > n + 20 and not sub._close_err
+        n = len(got)
+        await _until(lambda: len(got) > n + 20, 10)
+        assert not sub._close_err
         # The relay answers its requests again: no such track.
         with pytest.raises(MOQTRequestError) as e:
             await _subscribe(sub, "other")
@@ -213,6 +215,49 @@ async def test_a_client_still_here_goes_on_after_a_cancel(
                 report["remaining_ms"]) == ("drained", 0, 2, 0)
     assert len(seen) == 1
     assert sub._close_err[0] == SessionCloseCode.GOAWAY_TIMEOUT
+
+
+@requires_certs
+@_PATHS
+async def test_a_client_sent_on_stays_after_a_cancel(
+        draft, use_quic, monkeypatch, relay_tables):  # noqa: F811
+    monkeypatch.setattr(relay, "REDIRECT_S", 0.5)
+    async with _draining_relay(use_quic, draft) as (port, stack):
+        await _publish_and_subscribe(stack, port, use_quic, draft)
+        _op("POST", destination=_URI, timeout_ms=60_000)
+        late = await _connect(stack, port, use_quic, draft)
+        await _until(lambda: late.goaway_received, 5)
+        _op("DELETE")
+        await asyncio.sleep(0.8)
+        assert not late._close_err
+        got = await _subscribe(late)
+        await _until(lambda: got, 5)
+
+
+@requires_certs
+@pytest.mark.parametrize("draft", [16, 22])
+async def test_a_cancelled_drain_leaves_the_next_one_alone(
+        draft, relay_tables):  # noqa: F811
+    """A client whose SETUP spans both: it is refused everything."""
+    async with _draining_relay(True, draft) as (port, stack):
+        srv, drains = relay._drain_args[0][0], []
+        adopt = srv._adopt
+
+        def drain_anew(session):
+            adopt(session)
+            if not drains:
+                drains.append(relay._draining)
+                _op("DELETE")
+                _op("POST", destination=_URI, timeout_ms=60_000)
+                drains.append(relay._draining)
+            return session
+        srv._adopt = drain_anew
+        _op("POST", destination=_URI, timeout_ms=60_000)
+        late = await _connect(stack, port, True, draft)
+        await _until(lambda: late.goaway_received, 5)
+        assert [d.redirected for d in drains] == [0, 1]
+        with pytest.raises(MOQTRequestError):
+            await _announce(late)
 
 
 @requires_certs
@@ -256,6 +301,28 @@ async def test_the_defaults_are_the_shutdown_options(monkeypatch):
     assert relay._drain_request(b"") == (_URI, 7.0)
     assert relay._drain_request(b'{"destination": ""}') == ("", 7.0)
     assert relay._drain_request(b'{"timeout_ms": 30000}') == (_URI, 30.0)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+async def test_no_drain_while_starting_or_stopping(method):
+    assert not relay._drain_args[0]
+    status, report = relay._drain_op(method, b"")
+    assert status == "409 Conflict" and "stopping" in report["error"]
+
+
+@pytest.mark.parametrize("header, status", [
+    ("Transfer-Encoding: chunked", 400), ("Content-Length: -1", 400),
+    ("Content-Length: x", 400), ("Content-Length: 99999", 413)])
+async def test_a_body_that_is_not_read_starts_no_drain(
+        header, status, socks, monkeypatch):
+    monkeypatch.setattr(relay, "_drain_args", ((object(),), "", 5.0))
+    server = await asyncio.start_unix_server(relay._on_control, socks("r"))
+    async with server:
+        r, w = await asyncio.open_unix_connection(socks("r"))
+        w.write(f"POST /drain HTTP/1.1\r\n{header}\r\n\r\n".encode())
+        assert int((await r.read()).split()[1]) == status
+        w.close()
+    assert relay._draining is None
 
 
 # -- the relay process ---------------------------------------------------
