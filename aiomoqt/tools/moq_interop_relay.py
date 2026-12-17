@@ -150,6 +150,16 @@ sends GOAWAY to every session (New Session URI from
 else accepts at this address) for them to leave, closes the rest with
 GOAWAY_TIMEOUT and exits once the closes have left. A second signal
 exits at once.
+
+Draining without stopping: POST /drain on the --control socket, with
+{"destination": URI, "timeout_ms": N} (defaults: --goaway-uri,
+--drain-timeout), sends every session GOAWAY and closes those still here
+at the deadline with GOAWAY_TIMEOUT. Until DELETE /drain the relay sends
+clients that connect on to the destination, or refuses them without one.
+DELETE /drain takes clients again, and the requests of those that have
+not left; a session told to leave cannot be told to stay, nor get a second
+GOAWAY. moq-fabric peers and --upstream sessions stay connected; the
+watchdog does not probe. GET /drain reports the state.
 """
 
 from array import array
@@ -7008,6 +7018,10 @@ def parse_args(argv=None):
                              "reports DEBUG logging, POST /debug toggles it, "
                              "GET /fanout reports --fanout, POST /fanout "
                              "toggles it, "
+                             "POST /drain moves the clients off "
+                             "(JSON body: destination, timeout_ms), "
+                             "DELETE /drain takes clients again, GET /drain "
+                             "reports it, "
                              "GET /sessions reports each session's transport "
                              "state (and, with --trace-subscribers, what each "
                              "subscription was sent); with the fabric on, "
@@ -8105,6 +8119,8 @@ class _RelayServer(MOQTServer):
         if _events is not None:
             _events.attach(session,
                            local=_addr_text(self.host or "::", self.port))
+        if _draining is not None and _draining.redirect:
+            _draining.arrived(session)
         return super()._adopt(session)
 
 
@@ -8364,6 +8380,10 @@ async def _watchdog(period, host, port, use_quic, draft,
     report_at = time.monotonic() + WATCHDOG_REPORT_S
     while True:
         await asyncio.sleep(period)
+        if _draining is not None:
+            # A probe would be sent on or refused.
+            misses = 0
+            continue
         full = ticks % WATCHDOG_FULL_EVERY == 0
         ticks += 1
         passed = await _probe_in_child(host, port, use_quic, newest,
@@ -8375,7 +8395,7 @@ async def _watchdog(period, host, port, use_quic, draft,
                         f"last {WATCHDOG_REPORT_S / 3600:g} h")
             ticks = ok = 0
             report_at = time.monotonic() + WATCHDOG_REPORT_S
-        if passed:
+        if passed or _draining is not None:
             misses = 0
             continue
         misses += 1
@@ -10214,12 +10234,16 @@ def _sessions_report() -> dict:
             "sessions": rows}
 
 
+# Longest request body the control socket reads.
+CONTROL_BODY_MAX = 16384
+
+
 async def _on_control(reader, writer) -> None:
     """One HTTP/1.1 request on the control socket."""
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5.0)
-        method, path = (head.split(b"\r\n", 1)[0].decode("latin-1")
-                        .split(" ")[:2])
+        line, *fields = head.decode("latin-1").split("\r\n")
+        method, path = line.split(" ")[:2]
         target = urllib.parse.urlsplit(path)
         fabric = _fabric
         if path == "/sessions" and method == "GET":
@@ -10239,6 +10263,15 @@ async def _on_control(reader, writer) -> None:
                 status, body = "200 OK", relay_status.gc_census(int(top))
             else:
                 status, body = "400 Bad Request", {"error": "top: a count"}
+        elif path == "/drain" and method in ("GET", "POST", "DELETE"):
+            size = next((int(v) for k, _, v in (f.partition(":")
+                                                for f in fields)
+                         if k.lower() == "content-length"), 0)
+            data = (await asyncio.wait_for(reader.readexactly(size), 5.0)
+                    if 0 < size <= CONTROL_BODY_MAX else b"")
+            status, body = (
+                ("413 Content Too Large", {"error": "the body is too long"})
+                if size > CONTROL_BODY_MAX else _drain_op(method, data))
         elif path == "/fanout" and method in ("GET", "POST"):
             if method == "POST":
                 status, body = _set_fanout(not _fanout_on())
@@ -10274,11 +10307,14 @@ async def _serve_control(path: str) -> None:
     logger.info(f"relay: control socket {path}")
 
 
-# Seconds between drain passes.
-DRAIN_POLL_S = 0.05
 # Default drain wait with a --goaway-uri successor, and without one.
 DRAIN_TIMEOUT_S = 5.0
 DRAIN_TIMEOUT_NO_URI_S = 2.0
+# How long a client sent on to a drain's destination may stay.
+REDIRECT_S = 2.0
+# Longest POST /drain timeout, and New Session URI (§10.4).
+DRAIN_MAX_MS = 86_400_000
+GOAWAY_URI_MAX = 8192
 
 
 def _shutdown_reason(uri: str) -> str:
@@ -10336,57 +10372,221 @@ async def _refuse_connections(handles) -> None:
         logger.info("relay: refusing new connections")
 
 
-async def _drain(servers, uri: str, timeout: float, why: str) -> None:
-    """GOAWAY to every set-up session, refusing any other from now on,
-    then wait up to `timeout` seconds for them to leave; close the rest
-    with GOAWAY_TIMEOUT."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    reason = _shutdown_reason(uri)
-    for srv in servers:
-        srv.refuse_sessions(reason)
+class _Drain:
+    """Moves the clients off this relay. Each session gets a GOAWAY, to
+    `uri` if given, and is closed with GOAWAY_TIMEOUT if it is still here
+    after `timeout` seconds. Clients that connect meanwhile are refused, or
+    with `redirect` sent on to `uri`, until cancel()."""
 
-    def live():
-        return [(srv, s) for srv in servers for s in list(srv._live)
-                if _session_live(s)]
-    held = {s for _srv, s in live() if _setup_done(s)}
-    logger.info(f"relay: {why}: draining {len(held)} sessions, GOAWAY "
-                f"{'to ' + uri if uri else 'to this address'}, up to "
-                f"{timeout:g}s")
-    for s in held:
+    def __init__(self, servers, uri: str, timeout: float, reason: str,
+                 redirect: bool = False):
+        self.servers, self.uri, self.reason = servers, uri, reason
+        self.redirect = redirect and bool(uri)
+        self.active = True
+        self.forced = self.redirected = 0
+        # The sessions open when it started and still here.
+        self.held: set = set()
+        # Set once they have all left or been closed.
+        self.gone = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
+        self.timeout = timeout
+        self.deadline = self._loop.time() + timeout
+        self._timer = None
+
+    def start(self, why: str) -> None:
+        if not self.redirect:
+            for srv in self.servers:
+                srv.refuse_sessions(self.reason)
+        for srv in self.servers:
+            for s in list(srv._live):
+                if not _session_live(s):
+                    continue
+                if _setup_done(s):
+                    self.held.add(s)
+                elif self.redirect:
+                    self.arrived(s)
+                else:
+                    srv.refuse(s)
+        logger.info(f"relay: {why}: draining {len(self.held)} sessions, "
+                    f"GOAWAY {'to ' + self.uri if self.uri else 'to this address'}"
+                    f", up to {self.timeout:g}s")
+        for s in list(self.held):
+            s._moqt_session_closed.add_done_callback(partial(self._left, s))
+            self._send_away(s, self.timeout)
+        if self.held:
+            self._timer = self._loop.call_at(self.deadline, self._expire)
+        else:
+            self._all_gone()
+
+    def _send_away(self, session, timeout: float) -> None:
+        """GOAWAY, unless it had one already: a session takes only one."""
         try:
-            s.drain()
-            s.goaway(uri, timeout=int(timeout * 1000))
+            session.drain()
+            if not session._goaway_sent:
+                session.goaway(self.uri, timeout=int(timeout * 1000))
         except Exception:
             logger.debug("relay: GOAWAY failed", exc_info=True)
-    while True:
-        left = []
-        for srv, s in live():
-            if s in held:
-                left.append(s)
-            else:
-                try:
-                    srv.refuse(s)
-                except Exception:
-                    logger.debug("relay: refusing a session failed",
-                                 exc_info=True)
-        if not left:
+
+    def arrived(self, session) -> None:
+        """Send on a client that connects during the drain: its SETUP
+        completes, for the GOAWAY, and no request of it is served."""
+        session.drain(everything=True)
+        session._moqt_session_setup.add_done_callback(
+            partial(self._send_on, session))
+
+    def _send_on(self, session, _setup) -> None:
+        if not _setup_done(session) or not _session_live(session):
+            return
+        if not self.active:
+            session.resume()
+            return
+        self.redirected += 1
+        self._send_away(session, REDIRECT_S)
+        self._loop.call_later(REDIRECT_S, self._close, session)
+
+    def _close(self, session) -> None:
+        try:
+            if _session_live(session):
+                session.close(SessionCloseCode.GOAWAY_TIMEOUT, self.reason)
+        except Exception:
+            logger.debug("relay: closing a session failed", exc_info=True)
+
+    def _left(self, session, _closed) -> None:
+        self.held.discard(session)
+        if not self.held and self.active:
+            self._all_gone()
+
+    def _all_gone(self) -> None:
+        if self.gone.is_set():
+            return
+        if self._timer is not None:
+            self._timer.cancel()
+        if not self.forced:
             logger.info("relay: drained, all sessions gone")
-            return
-        if loop.time() >= deadline:
-            logger.info(f"relay: drain timed out, {len(left)} sessions "
-                        f"left")
-            for s in left:
-                s.close(SessionCloseCode.GOAWAY_TIMEOUT, reason)
-            await _wait_closed(left, 1.0)
-            return
-        await asyncio.sleep(DRAIN_POLL_S)
+        self.gone.set()
+
+    def _expire(self) -> None:
+        self.forced = len(self.held)
+        logger.info(f"relay: drain timed out, {self.forced} sessions left")
+        for s in list(self.held):
+            self._close(s)
+        self.held.clear()
+        self._all_gone()
+
+    def stop(self) -> None:
+        """No further GOAWAY, deadline or redirect."""
+        self.active = False
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def cancel(self) -> None:
+        """Take clients again, and the requests of those still here."""
+        self.stop()
+        for srv in self.servers:
+            srv.accept_sessions()
+        for s in self.held:
+            s.resume()
+        logger.info(f"relay: drain cancelled, {len(self.held)} sessions "
+                    f"still here")
+
+    def report(self) -> dict:
+        left = max(0.0, self.deadline - self._loop.time())
+        return {"state": "drained" if self.gone.is_set() else "draining",
+                "sessions": len(self.held),
+                "remaining_ms": 0 if self.gone.is_set() else int(left * 1000),
+                "forced": self.forced, "redirected": self.redirected,
+                "destination": self.uri}
+
+
+async def _drain(servers, uri: str, timeout: float, why: str) -> None:
+    """Drain for a shutdown, refusing new sessions; returns once every
+    session has left or been closed at the deadline."""
+    drain = _Drain(servers, uri, timeout, _shutdown_reason(uri))
+    drain.start(why)
+    held = set(drain.held)
+    await drain.gone.wait()
+    if drain.forced:
+        await _wait_closed(held, 1.0)
+
+
+# The drain POST /drain started, and what it uses: the servers, and the
+# default destination and timeout (s).
+_draining: "_Drain | None" = None
+_drain_args: tuple = ((), "", DRAIN_TIMEOUT_S)
+
+
+def _drain_request(body: bytes) -> tuple[str, float]:
+    """(destination, timeout in seconds) of a POST /drain body; ValueError
+    says what is wrong with it."""
+    _servers, uri, timeout = _drain_args
+    try:
+        req = json.loads(body) if body.strip() else {}
+    except ValueError:
+        raise ValueError("the body is not JSON") from None
+    if not isinstance(req, dict):
+        raise ValueError("the body is not a JSON object")
+    unknown = sorted(set(req) - {"destination", "timeout_ms"})
+    if unknown:
+        raise ValueError(f"unknown field {unknown[0]!r}")
+    if "timeout_ms" in req:
+        ms = req["timeout_ms"]
+        if type(ms) is not int or not 1 <= ms <= DRAIN_MAX_MS:
+            raise ValueError(f"timeout_ms: 1 to {DRAIN_MAX_MS}")
+        timeout = ms / 1000
+    if "destination" in req:
+        uri = req["destination"]
+        why = _bad_destination(uri)
+        if why:
+            raise ValueError(f"destination: {why}")
+    return uri, timeout
+
+
+def _bad_destination(uri) -> str | None:
+    """Why `uri` is no New Session URI; None when it is, or is empty."""
+    if not isinstance(uri, str):
+        return "a string"
+    if not uri:
+        return None
+    if len(uri) > GOAWAY_URI_MAX or not uri.isascii() or not uri.isprintable() \
+            or " " in uri:
+        return f"at most {GOAWAY_URI_MAX} printable ASCII characters"
+    try:
+        u = urllib.parse.urlsplit(uri)
+        host, _port = u.hostname, u.port
+    except ValueError as e:
+        return str(e)
+    if u.scheme not in ("moqt", "https") or not host:
+        return "a moqt:// or https:// URI with a host"
+    if "@" in u.netloc or "#" in uri:
+        return "no credentials and no fragment"
+    return None
+
+
+def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
+    """GET, POST or DELETE /drain. A repeated POST changes nothing."""
+    global _draining
+    if method == "POST" and _draining is None:
+        if not _drain_args[0]:
+            return "409 Conflict", {"error": "not serving yet"}
+        try:
+            uri, timeout = _drain_request(body)
+        except ValueError as e:
+            return "400 Bad Request", {"error": str(e)}
+        _draining = _Drain(_drain_args[0], uri, timeout, "relay draining",
+                           redirect=True)
+        _draining.start("POST /drain")
+    elif method == "DELETE" and _draining is not None:
+        _draining.cancel()
+        _draining = None
+    return "200 OK", ({"state": "accepting"} if _draining is None
+                      else _draining.report())
 
 
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
     global _upstream_resubscribe
     global _active_rules, _fanout, _session_analytics
+    global _draining, _drain_args
     args = parse_args()
     _trace_subscribers = args.trace_subscribers
     _session_analytics = args.session_analytics
@@ -10597,6 +10797,7 @@ async def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, _on_stop, sig)
     servers = [server for server, _port, _label in listeners]
+    _drain_args = (servers, args.goaway_uri, args.drain_timeout)
     wait = 1.0
     try:
         await stop.wait()
@@ -10606,6 +10807,9 @@ async def main():
             watchdog.cancel()
         await _stop_fabric()
         await _refuse_connections(handles)
+        if _draining is not None:
+            _draining.stop()
+            _draining = None
         await _drain(servers, args.goaway_uri, args.drain_timeout,
                      stopped_by[0])
     except asyncio.CancelledError:
