@@ -102,12 +102,12 @@ async def test_no_subgroup_timeout_arms_no_relay_timer(lag):
         track.close()
 
 
-async def test_a_lagging_lane_expires_live_objects_its_peer_gets_all(lag):
-    lag(0.05)
+async def test_a_lagging_lane_expires_live_objects_its_peer_gets_all():
     track = relay._RelayedTrack(("ns", "t"))
     fast, slow = _Fake(), _Fake(blocked=True)
     track.add_downstream(fast, 1, 1)
     d = track.add_downstream(slow, 2, 2)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: 50})
     try:
         await _feed(track, 0, 4)
         await asyncio.sleep(0.1)
@@ -254,9 +254,8 @@ def _new_downstream(track, before):
 @pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_lagging_viewer_expires_while_a_healthy_one_gets_all(
-        use_quic, draft, relay_tables, lag, monkeypatch):
+        use_quic, draft, relay_tables, monkeypatch):
     monkeypatch.setattr(relay, "LANE_BYTES", 64 << 20)
-    lag(0.5)
     port = _BASE_PORT + 4 * (draft == 22) + 2 * (not use_quic)
     healthy = {n: _Sub() for n in ("video", "audio")}
     lagging = {n: _Sub() for n in ("video", "audio")}
@@ -273,7 +272,7 @@ async def test_a_lagging_viewer_expires_while_a_healthy_one_gets_all(
         before = {n: set(map(id, (d.session for d in t.downstream)))
                   for n, t in tracks.items()}
         for name in ("video", "audio"):
-            await lagging[name].subscribe(s_lag, name)
+            await lagging[name].subscribe(s_lag, name, timeout_ms=500)
             lanes[name] = _new_downstream(tracks[name], before[name])
         _slow_down(lanes["video"].session)
         await asyncio.sleep(2.5)
@@ -301,9 +300,8 @@ async def test_a_lagging_viewer_expires_while_a_healthy_one_gets_all(
 @pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_subscribe_and_update_set_the_timeout(
-        use_quic, draft, relay_tables, lag, monkeypatch):
+        use_quic, draft, relay_tables, monkeypatch):
     monkeypatch.setattr(relay, "LANE_BYTES", 64 << 20)
-    lag(0.5)
     port = _BASE_PORT + 50 + 4 * (draft == 22) + 2 * (not use_quic)
     subs = {n: _Sub() for n in ("video", "audio")}
     async with _relay(port, use_quic, draft) as connect:
@@ -311,9 +309,8 @@ async def test_subscribe_and_update_set_the_timeout(
         _publish(pub)
         await pub.publish_namespace(namespace=_NS, wait_response=True)
         viewer = await connect()
-        # The subscriber's 60 s overrides the 0.5 s default on video.
         rid = await subs["video"].subscribe(viewer, "video", timeout_ms=60_000)
-        await subs["audio"].subscribe(viewer, "audio")
+        await subs["audio"].subscribe(viewer, "audio", timeout_ms=500)
         ds = {n: relay._tracks[(relay._ns_tuple(_NS), n.encode())]
               .downstream[0] for n in ("video", "audio")}
         _slow_down(ds["video"].session)

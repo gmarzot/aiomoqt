@@ -1,0 +1,31 @@
+name: Cancel CI on close
+
+# Cancels queued and running workflow runs on a PR's branch once the PR is
+# merged or closed. PRs into main (release tracking) are left alone.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    if: >-
+      github.event.pull_request.base.ref != 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cancel runs on the PR's branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          for status in requested queued pending waiting in_progress; do
+            gh run list --branch "$BRANCH" --status "$status" --limit 100 \
+              --json databaseId,workflowName \
+              --jq ".[] | select(.workflowName != \"$GITHUB_WORKFLOW\") | .databaseId"
+          done | sort -u | while read -r id; do
+            gh run cancel "$id" && echo "cancelled run $id" || echo "run $id: cancel failed"
+          done

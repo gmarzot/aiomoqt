@@ -75,7 +75,8 @@ def _session(draft, is_client=True):
         ("request", bytes(m.serialize(prof=s._profile).data)))
     s._send_request = lambda rid, m: s.frames.append(
         ("request", bytes(m.serialize(prof=s._profile).data)))
-    s.stream_reset = lambda sid, code: s.resets.append(("reset", sid, code))
+    s.stream_reset = lambda sid, code, **_kw: s.resets.append(
+        ("reset", sid, code))
     s.stream_stop_sending = lambda sid, code: s.resets.append(
         ("stop", sid, code))
     s.fins = []

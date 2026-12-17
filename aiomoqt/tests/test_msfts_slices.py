@@ -61,7 +61,7 @@ class _Peer:
     def stream_write(self, sid, data, end_stream=False):
         self.streams[sid].append((bytes(data), end_stream))
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.resets[sid] = code
 
     def _unbind_request(self, *_a):

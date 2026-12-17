@@ -1,4 +1,4 @@
-"""Metric Reports (draft-marzot-moq-analytics): the report model, the
+"""Metric Reports (draft-marzot-moq-client-analytics): the report model, the
 catalog's request for them, and the analytics track that carries them.
 
 A reporter publishes one analytics track per session: one report per
@@ -34,7 +34,7 @@ REPORT_VERSION = 'draft-00'
 REPORTER_ID_PLACEHOLDER = '%reporterId%'
 # `{ns}` stands for the broadcast namespace.
 DEFAULT_NAMESPACE = '{ns}/analytics/' + REPORTER_ID_PLACEHOLDER
-DEFAULT_TRACK = 'qoe'
+DEFAULT_TRACK = 'analytics'
 DEFAULT_INTERVAL_MS = 2000
 MIN_INTERVAL_MS = 500
 PRIORITY = 255

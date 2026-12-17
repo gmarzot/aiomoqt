@@ -283,8 +283,9 @@ async def test_a_stream_count_never_met_fails_inside_the_phase(monkeypatch):
 async def test_a_slow_publisher_setup_does_not_spend_the_rendezvous(
         monkeypatch, use_quic):
     # The publisher's session takes longer to come up than the relay holds
-    # the SUBSCRIBE for a publisher.
-    monkeypatch.setattr(client, "_MOQ_TEST_RENDEZVOUS_MS", 300)
+    # the SUBSCRIBE for a publisher. The hold outlasts the PUBLISH's head
+    # start by enough for a collector pause in this process.
+    monkeypatch.setattr(client, "_MOQ_TEST_RENDEZVOUS_MS", 1000)
     make = client._make_client
     made = []
 
@@ -296,7 +297,7 @@ async def test_a_slow_publisher_setup_does_not_spend_the_rendezvous(
 
             @contextlib.asynccontextmanager
             async def late():
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(1.2)
                 async with connect() as session:
                     yield session
 

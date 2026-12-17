@@ -56,8 +56,9 @@ the relay cannot measure as defined are absent.
   `bytesForwarded` and `lastForwardAge`, which need a count per object
   sent, and `bytesDropped`, as the relay's count includes overhead.
 
-`sessionUid` is the random UUID the relay makes for each session and sends
-in its SETUP (`session.session_uid` on the client), as 32 lowercase
+`sessionUid` is the random 64-bit integer the relay makes for each session
+and sends in its SETUP (an even-type Setup Option, SESSION_UID, provisional
+type 0xA11C1C; `session.session_uid` on the client), as 16 lowercase
 hexadecimal digits. `--status-dir`'s private `sessions.json` has it too, as
 `session_uid`, so that a collector can join a client's reports with the
 relay's record of the session. Keep it out of logs and public files.

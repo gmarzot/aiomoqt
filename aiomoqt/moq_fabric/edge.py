@@ -16,17 +16,18 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 from aiomoqt.context import stream_reset_code
 from aiomoqt.messages.data import ObjectDatagram, ObjectHeader
 from aiomoqt.moq_fabric.hashing import track_hashes
-from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_FRAME, P18, DatagramObject,
+from aiomoqt.moq_fabric.inner import (DATAGRAM_MAX_FRAME, P18,
+                                   TRACK_END_GROUP, DatagramObject,
                                    StreamObject, encoding_profile,
                                    inner_alias)
 from aiomoqt.moq_fabric.node import (FabricNode, FabricTrack, Name, _bytes,
                                   namespace_tuple)
 from aiomoqt.moq_fabric.report import track_text
 from aiomoqt.moq_fabric.session import Inbound, log
-from aiomoqt.moq_fabric.wire import (DATAGRAM_HEADER_LEN, DataHeader, DataType,
-                                  WireError)
+from aiomoqt.moq_fabric.wire import (DataHeader, DataType, WireError,
+                                     datagram_header_len)
 from aiomoqt.types import (SUBGROUP_ID_EXPLICIT, MOQTStreamStopped,
-                           StreamResetCode)
+                           ObjectStatus, StreamResetCode)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
 
 class HopRetiring(MOQTStreamStopped):
@@ -45,12 +46,18 @@ RETRY_POLL_S = 0.01
 # reset while other sessions are up) waits to continue on another session
 # before it ends as reset.
 CLOSED_HOLD_S = 1.0
+# A track end is reported once nothing of the track has been open or has
+# arrived for this long: it can overtake the track's last subgroups.
+TRACK_END_QUIET_S = 1.0
+# A subgroup that starts later than this after a track end is a new
+# publisher's: the track goes on.
+TRACK_END_LATE_S = 5.0
 
 
 def relay_object(obj: Union[StreamObject, DatagramObject],
                  fullname_hash: int) -> Union[ObjectHeader, ObjectDatagram]:
     """A fabric object as the message a session's object handler gets:
-    ObjectDatagram for a datagram, else ObjectHeader (no stream flags)."""
+    ObjectDatagram for a datagram, else ObjectHeader."""
     if isinstance(obj, DatagramObject):
         return ObjectDatagram(
             track_alias=fullname_hash, group_id=obj.group_id,
@@ -59,7 +66,8 @@ def relay_object(obj: Union[StreamObject, DatagramObject],
             end_of_group=obj.end_of_group, status=obj.status)
     return ObjectHeader(object_id=obj.object_id, extensions=obj.extensions,
                         status=obj.status, payload=obj.payload,
-                        publisher_priority=obj.priority)
+                        publisher_priority=obj.priority,
+                        stream_flags=obj.stream_flags)
 
 
 class FabricHop:
@@ -107,6 +115,12 @@ class FabricHop:
     @property
     def _quic(self):
         return None if self._proto is None else self._proto._quic
+
+    @property
+    def _scoped(self) -> bool:
+        """The session carries scope IDs."""
+        session = None if self._proto is None else self._proto.session
+        return session is None or session.scoped
 
     @property
     def sns_id(self) -> Optional[int]:
@@ -158,8 +172,11 @@ class FabricHop:
         """Open a data stream: NEW_STREAM, then `initial` (a subgroup
         header and its first objects). Returns the stream id.
         HopRetiring when another session sends the subgroup;
-        CancelledError once closed or without an SNS."""
+        MOQTStreamStopped for one in TRACK_END_GROUP; CancelledError once
+        closed or without an SNS."""
         key = self._subgroup_of(initial)
+        if key is not None and key[0] == TRACK_END_GROUP:
+            raise MOQTStreamStopped()
         sns_id = self.track.sns_for(self.session_id, key)
         if sns_id is None and self._writable() and (
                 self.retiring or self.sns_id is not None):
@@ -169,7 +186,8 @@ class FabricHop:
             raise asyncio.CancelledError()
         origin = self.track.origin
         head = DataHeader(DataType.NEW_STREAM, sns_id, origin.fullname_hash,
-                          origin.priority, origin.ttl_ms).encode()
+                          origin.priority, origin.ttl_ms,
+                          origin.scope_id).encode(self._scoped)
         sid = self._quic.get_next_available_stream_id(True)
         self.streams += 1
         assert self._proto is not None
@@ -328,8 +346,8 @@ class FabricHop:
     # -- datagrams ---------------------------------------------------
 
     def datagram_max_payload(self) -> int:
-        """Largest inner datagram: the frame cap less the 14-byte header;
-        0 once closed."""
+        """Largest inner datagram: the frame cap less the session's
+        DATAGRAM header; 0 once closed."""
         if not self._writable():
             return 0
         quic = self._quic
@@ -337,7 +355,7 @@ class FabricHop:
         peer = getattr(quic, "max_datagram_payload", None)
         if peer is not None:
             frame = min(frame, peer())
-        return max(0, frame - DATAGRAM_HEADER_LEN)
+        return max(0, frame - datagram_header_len(self._scoped))
 
     def send_dgram_message(self, buf) -> int:
         """One object datagram (a Buffer or bytes). Bytes accepted; 0
@@ -349,8 +367,8 @@ class FabricHop:
         sns_id = self.sns_id
         if not limit or sns_id is None:
             return 0
-        head = DataHeader(DataType.DATAGRAM, sns_id,
-                          self.track.fullname_hash).encode()
+        head = DataHeader(DataType.DATAGRAM, sns_id, self.track.fullname_hash,
+                          scope_id=self.track.scope_id).encode(self._scoped)
         if self._quic.send_datagram_frame(head + data):
             self.datagrams += 1
             self._count(0, datagram=True)
@@ -393,9 +411,17 @@ class FabricPull:
         self.per_session: Counter = Counter()
         # The session of the newest stream (or datagram): the feed.
         self.feed_session: Optional[int] = None
+        # Loop time the track's end arrived, and the timer that reports it.
+        self._ended_at: Optional[float] = None
+        self._end_timer: Optional[asyncio.TimerHandle] = None
 
     def on_object(self, where: Inbound,
                   obj: Union[StreamObject, DatagramObject]) -> None:
+        if obj.group_id == TRACK_END_GROUP:
+            if obj.status == ObjectStatus.END_OF_TRACK:
+                self._ended_at = asyncio.get_running_loop().time()
+                self._await_quiet()
+            return
         self.objects += 1
         sid = where.session.id
         self.per_session[sid] += 1
@@ -410,6 +436,7 @@ class FabricPull:
         ts_us = where.stamp[1] // 1000
         if isinstance(obj, DatagramObject):
             cb(msg, len(obj.payload), ts_us, obj.group_id, None)
+            self._await_quiet(started=True)
             return
         key = (where.session.id, where.stream_id)
         if key not in self._streams:
@@ -418,6 +445,7 @@ class FabricPull:
             held = self._held.pop(sub, None)
             if held is not None:
                 held.cancel()
+            self._await_quiet(started=True)
         cb(msg, len(obj.payload), ts_us, obj.group_id, obj.subgroup_id)
 
     def _feed_moved(self, session) -> None:
@@ -437,7 +465,7 @@ class FabricPull:
         if how == "fin":
             self._end(where, True)
         elif where in self._streams.values() or where in self._held:
-            return
+            self._await_quiet()
         elif how == "closed" or len(self.session.node.connected()) > 1:
             self._held[where] = asyncio.get_running_loop().call_later(
                 CLOSED_HOLD_S, self._end, where, False)
@@ -451,11 +479,37 @@ class FabricPull:
         cb = self.session._stream_end_handlers.get(self.track_alias)
         if cb is not None:
             cb(where[0], where[1], clean=clean, reset_code=0)
+        self._await_quiet()
+
+    def _await_quiet(self, started: bool = False) -> None:
+        """After a track end: report it TRACK_END_QUIET_S from now unless a
+        subgroup is open. `started`: a subgroup or datagram just arrived."""
+        if self._ended_at is None:
+            return
+        if self._end_timer is not None:
+            self._end_timer.cancel()
+            self._end_timer = None
+        loop = asyncio.get_running_loop()
+        if started and loop.time() - self._ended_at > TRACK_END_LATE_S:
+            self._ended_at = None
+        elif not self._streams and not self._held:
+            self._end_timer = loop.call_later(TRACK_END_QUIET_S,
+                                              self._report_end)
+
+    def _report_end(self) -> None:
+        self._ended_at = self._end_timer = None
+        cb = self.session._track_end_handlers.get(self.track_alias)
+        if cb is not None:
+            cb()
 
     def close(self) -> None:
         for held in self._held.values():
             held.cancel()
         self._held.clear()
+        if self._end_timer is not None:
+            self._end_timer.cancel()
+            self._end_timer = None
+        self._ended_at = None
 
 
 class FabricSource:
@@ -466,7 +520,9 @@ class FabricSource:
     objects go to the handler registered under the track's fullname hash
     as callback(msg, size, t_us, group_id, subgroup_id), and subgroup
     stream ends to the stream-end handler as callback(group_id,
-    subgroup_id, clean=, reset_code=). request_update(forward=0)
+    subgroup_id, clean=, reset_code=). The track-end handler is called
+    without arguments once a publishing node has ended the track and its
+    subgroups are done. request_update(forward=0)
     withdraws the subscribe and forward=1 advertises it again at the next
     seq; unsubscribe() unpulls."""
 
@@ -480,6 +536,7 @@ class FabricSource:
             asyncio.get_running_loop().create_future()
         self._object_handlers: Dict[int, Callable] = {}
         self._stream_end_handlers: Dict[int, Callable] = {}
+        self._track_end_handlers: Dict[int, Callable[[], None]] = {}
         # A relay looks up SUBSCRIBE_OKs here; the fabric sends none.
         self._subscriptions: Dict[int, Any] = {}
         self._pulls: Dict[int, FabricPull] = {}
@@ -505,6 +562,13 @@ class FabricSource:
 
     def unregister_stream_end_handler(self, track_alias: int) -> None:
         self._stream_end_handlers.pop(track_alias, None)
+
+    def register_track_end_handler(self, track_alias: int,
+                                   callback: Callable[[], None]) -> None:
+        self._track_end_handlers[track_alias] = callback
+
+    def unregister_track_end_handler(self, track_alias: int) -> None:
+        self._track_end_handlers.pop(track_alias, None)
 
     def pull_for(self, track_alias: int) -> Optional[FabricPull]:
         return next((p for p in self._pulls.values()

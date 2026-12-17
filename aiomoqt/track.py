@@ -38,8 +38,9 @@ from .types import (
     SCHEDULING, STREAM_BAND_PADDING, to_stream_priority,
 )
 from .delivery import (
-    PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, HeadTrace,
-    ObjectHistory, StreamMapping, SubgroupDelivery, properties_charge,
+    PUBLISHER_LANE_BYTES, DatagramTooLarge, FanoutDelivery, FillPlace,
+    FillStreams, HeadTrace, ObjectHistory, StreamMapping, SubgroupDelivery,
+    default_group_order, live_rank, properties_charge,
 )
 from .messages import (
     FetchHeader, LocationFilter, MOQTMessage, ObjectDatagram, PublishOk,
@@ -242,6 +243,18 @@ _DGRAM_HEADER_MARGIN = 48
 _UNFILTERED = ((0, 0), None)
 _ENDED = "ended"
 _DONE = "done"
+# SubscribedTrack.resubscribe: longest wait between tries; an ending this
+# soon after the last try counts as being ended again.
+RESUBSCRIBE_MAX_S = 30.0
+
+
+def resubscribe_wait(last: Optional[float], wait: float, now: float) -> float:
+    """Seconds to wait before subscribing again after TOO_FAR_BEHIND: 0,
+    then 1, 2, 4 ... RESUBSCRIBE_MAX_S while each ending comes within
+    RESUBSCRIBE_MAX_S of the last try at `last`; `wait` is the last wait."""
+    if last is None or now - last >= RESUBSCRIBE_MAX_S:
+        return 0.0
+    return min(max(1.0, 2 * wait), RESUBSCRIBE_MAX_S)
 
 
 def _filter_window(filter_type, start_group, start_object, end_group,
@@ -404,12 +417,14 @@ class _SubgroupSender:
                     opening = session.open_uni_stream(
                         initial=initial, priority=self.band,
                         end_stream=end is not None, chain=self.chain,
-                        order=self.group_id)
+                        order=live_rank(self.group_id))
                 opening = asyncio.ensure_future(opening)
                 try:
                     self.stream_id = await asyncio.shield(opening)
                 except asyncio.CancelledError:
-                    opening.add_done_callback(self._opened_late)
+                    opening.add_done_callback(
+                        lambda done, header=self.header:
+                        self._opened_late(done, header))
                     raise
                 except BaseException:
                     self.track._stream_closed(self.sub)
@@ -434,14 +449,13 @@ class _SubgroupSender:
             return 0
         return len(data)
 
-    def _opened_late(self, opening) -> None:
+    def _opened_late(self, opening, header) -> None:
         """An open that outlived its producer: the stream, with the data
         it carried, counts toward the subscription (§9.9) and is reset."""
         if not opening.cancelled() and opening.exception() is None:
             self.sub.stream_count += 1
             if self.session._close_err is None:
-                self.session.stream_reset(opening.result(),
-                                          StreamResetCode.CANCELLED)
+                self._reset_stream(opening.result(), header)
         self.track._stream_closed(self.sub)
 
     def _head(self, object_id: int) -> list:
@@ -465,7 +479,7 @@ class _SubgroupSender:
             return []
         session = self.session
         out = []
-        for oid, (_, payload, exts, _) in zip(missing, recs):
+        for oid, (_, payload, exts, *_) in zip(missing, recs):
             if callable(exts):
                 exts = exts(session)
             out.append(self.header.next_object_bytes(
@@ -488,11 +502,16 @@ class _SubgroupSender:
         if self.stream_id is None:
             return
         if self.session._close_err is None:
-            self.session.stream_reset(self.stream_id,
-                                      StreamResetCode.CANCELLED)
+            self._reset_stream(self.stream_id, self.header)
         self.stream_id = None
         self.sub.senders.discard(self)
         self.track._stream_closed(self.sub)
+
+    def _reset_stream(self, stream_id: int, header) -> None:
+        """The reset keeps the header: without it the subscriber cannot
+        count the stream (§11.3.2)."""
+        self.session.stream_reset(stream_id, StreamResetCode.CANCELLED,
+                                  reliable_size=len(header.serialize().data))
 
 
 # d18+ SUBGROUP_DELIVERY_TIMEOUT message parameter (§10.2.3).
@@ -522,8 +541,8 @@ class _Subscription:
                  'subscribe_request_id', 'subscribers', 'state', '_forward',
                  'done', 'stream_count', '_generating', 'delivery', 'joining',
                  '_window', 'open_streams', 'end_status', 'senders',
-                 'fill_streams', 'fills', 'location_filter', 'group_order',
-                 'object_timeout', 'subgroup_timeout', 'updated_request',
+                 'fill_streams', 'fills', 'filling', 'location_filter',
+                 'group_order', 'object_timeout', 'subgroup_timeout', 'updated_request',
                  'priorities', 'tasks')
 
     def __init__(self, session):
@@ -558,6 +577,8 @@ class _Subscription:
         # tasks serving them.
         self.fill_streams = 0
         self.fills: set = set()
+        # Its fill and joining FETCH streams that move with its band.
+        self.filling = FillStreams(session)
         # The subscription's Location Filter and group order, for fills.
         self.location_filter = None
         self.group_order = None
@@ -927,10 +948,14 @@ class PublishedTrack(Track):
             priority = sub.priorities.get(request_id, 128)
         sub.priorities[request_id] = priority
         self._hold_priority(sub)
+        if sub.filling:
+            sub.filling.reband(sub.priority)
 
     def _hold_priority(self, sub, release: bool = False) -> None:
         """Tell the peer's session the subscriber priority it sends
         under, or that it sends nothing (`release`)."""
+        if release:
+            sub.filling.part()
         hold = getattr(sub.session, 'hold_subscriber_priority', None)
         if hold is not None:
             hold(sub, None if release else sub.priority,
@@ -938,7 +963,8 @@ class PublishedTrack(Track):
 
     def _reband(self, sub) -> None:
         """Move the peer's streams to the bands its subscriber priority
-        maps to now; a stream already open moves too (§5.1.1)."""
+        maps to now; a stream already open moves too (§5.1.1), a fill's
+        too."""
         if self.stream_priority is not None:
             return
         session = sub.session
@@ -949,6 +975,8 @@ class PublishedTrack(Track):
             sender.band = self._stream_band(session, sender.priority, sub)
             if sender.stream_id is not None:
                 session.set_stream_priority(sender.stream_id, sender.band)
+        if sub.filling:
+            sub.filling.reband(sub.priority)
 
     def _chain(self, session, track_alias: int) -> Optional[int]:
         """Transport stream chain of this track's streams to `session`
@@ -957,6 +985,24 @@ class PublishedTrack(Track):
                 and self._scheduling(session) == "chain"):
             return track_alias + 1
         return None
+
+    def _default_order(self) -> int:
+        """Its default group order, from its Track Properties (§10.5)."""
+        return default_group_order(self.track_properties)
+
+    def _fill_place(self, session, sub, order: int, start, end, largest,
+                    prio: Optional[int] = None, holder=None,
+                    fetch: bool = True) -> Optional[FillPlace]:
+        """`sub`'s FillPlace for a joining FETCH (`fetch`) or a fill at
+        subscriber priority `prio`, held as `holder` (FillStreams.place)."""
+        return sub.filling.place(
+            self._chain(session, sub.track_alias) or 0, sub.priority, order,
+            sub.group_order, start, end, largest,
+            partial(self._stream_band, session, sub=sub),
+            lambda p: self._stream_band(session, subscriber_priority=p,
+                                        fetch=fetch),
+            prio=prio, holder=holder, fetch=fetch,
+            default_order=self._default_order())
 
     def _add_delivery(self, sub) -> None:
         """Give a peer its delivery of the object sequence under its
@@ -1664,11 +1710,41 @@ class PublishedTrack(Track):
                 logger.info(f"Track: fill for request {msg.request_id} "
                             f"failed: no object history")
                 return
-            await session.serve_fill(
-                msg, self._history, largest,
-                subscription_filter=sub.location_filter,
-                group_order=sub.group_order,
-                stream_priority=self._stream_band(session, sub=sub))
+            fill = msg.parameters[D20ParamType.FILL_PARAMETERS]
+            rng = fill_range(fill, sub.location_filter, largest)
+            order = int(fill.get(ParamType.GROUP_ORDER) or sub.group_order
+                        or self._default_order())
+            # §3.4: SUBSCRIBER_PRIORITY in FILL_PARAMETERS ranks it (rule 1).
+            prio = fill.get(ParamType.SUBSCRIBER_PRIORITY)
+            rid = msg.request_id
+            holder = ('fill', id(self), rid)
+            place = None if rng is None else self._fill_place(
+                session, sub, order, *rng, largest, prio, holder,
+                fetch=False)
+            band = partial(self._stream_band, session, sub=sub)
+            hold = None
+            if place is None and rng is not None and prio is not None:
+                band = partial(self._stream_band, session,
+                               subscriber_priority=prio)
+                hold = getattr(session, 'hold_subscriber_priority', None)
+                if hold is not None:
+                    hold(holder, prio,
+                         partial(self._reband_fetch, session, rid, band))
+            sub.filling.keep(rid, place)
+            timeout = _min_nonzero(self.object_delivery_timeout,
+                                   sub.object_timeout)
+            try:
+                await session.serve_fill(
+                    msg, self._history, largest,
+                    subscription_filter=sub.location_filter,
+                    group_order=sub.group_order or self._default_order(),
+                    stream_priority=band(), place=place,
+                    delivery_timeout=timeout / 1000 if timeout else None)
+            finally:
+                if hold is not None:
+                    hold(holder, None)
+                if place is not None:
+                    place.served()
         except asyncio.CancelledError:
             pass  # serve_fetch reset the stream
         except Exception:
@@ -1803,18 +1879,32 @@ class PublishedTrack(Track):
         prio = getattr(msg, 'subscriber_priority', None)
         prio = 128 if prio is None else prio
         holder = ('fetch', id(self), rid)
-        band = partial(self._stream_band, session, subscriber_priority=prio,
-                       fetch=True)
-        hold = getattr(session, 'hold_subscriber_priority', None)
-        if hold is not None:
-            hold(holder, prio, partial(self._reband_fetch, session, rid, band),
-                 fetch=True)
+        sub = place = None
+        if _is_joining(msg.fetch_type):
+            sub = self._sub_of(session, msg.joining_request_id)
+            place = self._fill_place(session, sub, int(order), start, last,
+                                     self._largest, prio, holder)
+        hold = None
+        if place is None:
+            band = partial(self._stream_band, session,
+                           subscriber_priority=prio, fetch=True)
+            hold = getattr(session, 'hold_subscriber_priority', None)
+            if hold is not None:
+                hold(holder, prio,
+                     partial(self._reband_fetch, session, rid, band),
+                     fetch=True)
+        else:
+            # §5.1.2 rules 3 and 4, as a fill's: d18 leaves this order open.
+            band = place.band
+            sub.filling.keep(rid, place)
         try:
             await session.serve_fetch(rid, objects, group_order=int(order),
-                                      stream_priority=band())
+                                      stream_priority=band(), place=place)
         finally:
             if hold is not None:
                 hold(holder, None)
+            if place is not None:
+                place.served()
             session._request_cancel_handlers.pop(rid, None)
             session._unbind_request(rid)
         logger.info(f"Track: FETCH {rid} served {len(objects)} object(s) "
@@ -2385,6 +2475,13 @@ class SubscribedTrack(Track):
     (default) the subscription is cancelled (MOQT §12.1) and `malformed`
     says why; 'report' delivers everything and leaves the judgement to
     the consumer (`timing_error`, utils.timing).
+
+    With `resubscribe` set, an async callable making a new SUBSCRIBE at
+    the live edge (`partial(track.subscribe, parameters=...)`), a
+    PUBLISH_DONE TOO_FAR_BEHIND does not end the track: it is called at
+    once, then while the track keeps being ended 1, 2, 4 ... up to
+    RESUBSCRIBE_MAX_S s later. `resubscribes` counts them; one that
+    fails ends the track with that PUBLISH_DONE.
     """
 
     def __init__(self, session, namespace: str, trackname: str = None,
@@ -2423,6 +2520,11 @@ class SubscribedTrack(Track):
         self.timing_error: Optional[str] = None
         self._done_event = asyncio.Event()
         self._done_end: Optional[TrackEnd] = None  # by the PUBLISH_DONE
+        self.resubscribe: Optional[Callable[[], Any]] = None
+        self.resubscribes = 0
+        self._resubscribed_at: Optional[float] = None
+        self._resubscribe_wait = 0.0
+        self._resubscribing: Optional[asyncio.Task] = None
 
     def take_track_properties(self, msg) -> None:
         """Keep the Track Properties of a SUBSCRIBE_OK, PUBLISH or
@@ -2744,16 +2846,54 @@ class SubscribedTrack(Track):
         stays up for other work."""
         def _done(msg):
             self.publish_done = msg
-            code = getattr(msg, 'status_code', None)
-            reason = getattr(msg, 'reason', None)
-            if isinstance(reason, bytes):
-                reason = reason.decode('utf-8', 'replace')
-            self._done_end = TrackEnd(
-                TrackEndKind.DONE, None if code is None else int(code), reason)
-            self.session._when_received(msg, self._received)
+            if (self.resubscribe is not None and not self.cancelled
+                    and getattr(msg, 'status_code', None)
+                    == SubscribeDoneCode.TOO_FAR_BEHIND):
+                self._resubscribing = asyncio.ensure_future(
+                    self._subscribe_again(msg))
+            else:
+                self._take_done(msg)
             if self.on_done is not None:
                 self.on_done(msg)
         return _done
+
+    def _take_done(self, msg) -> None:
+        """End the track by `msg`, its PUBLISH_DONE, once the data still
+        on its way is in."""
+        code = getattr(msg, 'status_code', None)
+        reason = getattr(msg, 'reason', None)
+        if isinstance(reason, bytes):
+            reason = reason.decode('utf-8', 'replace')
+        self._done_end = TrackEnd(
+            TrackEndKind.DONE, None if code is None else int(code), reason)
+        self.session._when_received(msg, self._received)
+
+    async def _subscribe_again(self, done) -> None:
+        """Subscribe again after `done`, a PUBLISH_DONE TOO_FAR_BEHIND."""
+        loop = asyncio.get_running_loop()
+        self._resubscribe_wait = resubscribe_wait(
+            self._resubscribed_at, self._resubscribe_wait, loop.time())
+        self.session._timing_watch.pop(self.track_alias, None)
+        try:
+            if self._resubscribe_wait:
+                await asyncio.sleep(self._resubscribe_wait)
+            if self.cancelled or self.end is not None:
+                return
+            self.publish_done = None
+            await self.resubscribe()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.info(f"Track: {self.fqtn}: subscribing again after "
+                        f"TOO_FAR_BEHIND failed: {e}")
+            self.publish_done = done
+            self._take_done(done)
+            return
+        self.resubscribes += 1
+        self._resubscribed_at = loop.time()
+        logger.info(f"Track: {self.fqtn} subscribed again at the live edge "
+                    f"after TOO_FAR_BEHIND ({self.resubscribes}, waited "
+                    f"{self._resubscribe_wait:g} s)")
 
     def _received(self) -> None:
         """PUBLISH_DONE has come, and what it left on its way."""
@@ -2773,6 +2913,8 @@ class SubscribedTrack(Track):
         if self.cancelled:
             return
         self.cancelled = True
+        if self._resubscribing is not None:
+            self._resubscribing.cancel()
         if self.request_id is not None and self.publish_done is None:
             self.session._timing_watch.pop(self.track_alias, None)
             self.session.unsubscribe(self.request_id)

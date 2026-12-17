@@ -10,8 +10,9 @@ subscribers, and each announce's sessions and grace state; GET
 the relay hands a group's first object to the old hop, whether the old
 next hop keeps the track or not, and repeated changes near group starts,
 lose and duplicate nothing; nor, for a far relay's viewers, does a group
-in flight sent on both sessions. Two tracks on one
-session, over raw QUIC and WebTransport; every case counts objects and
+in flight sent on both sessions. A track stops
+once its only fabric subscriber leaves a triangle of peers. Two tracks on
+one session, over raw QUIC and WebTransport; every case counts objects and
 duplicates."""
 import asyncio
 import contextlib
@@ -604,17 +605,21 @@ class _FarSink:
         pass
 
 
-def _exactly_once(got):
-    """Every object from the first received to the last, once."""
+async def _exactly_once(got, inner=False):
+    """Every object from the first received to the last arrives, once. With
+    `inner`, every object of the groups between those two objects' groups."""
     assert got, "no objects"
-    dups = sorted({x for x in got if got.count(x) > 1})
-    assert not dups, f"duplicates {dups[:10]}"
     first, last = min(got), max(got)
-    have = set(got)
-    missing = sorted((g, o) for g in range(first[0], last[0] + 1)
-                     for o in range(GROUP)
-                     if first <= (g, o) <= last and (g, o) not in have)
+    if inner:
+        first, last = (first[0] + 1, 0), (last[0], -1)
+    want = {(g, o) for g in range(first[0], last[0] + 1)
+            for o in range(GROUP) if first <= (g, o) <= last}
+    with contextlib.suppress(TimeoutError):
+        await _until(lambda: want <= set(got))
+    missing = sorted(want - set(got))
     assert not missing, f"missing {missing[:10]} of {len(got)}"
+    dups = sorted({x for x in got if first <= x <= last and got.count(x) > 1})
+    assert not dups, f"duplicates {dups[:10]}"
 
 
 def _hook_group_starts(monkeypatch, at):
@@ -711,7 +716,7 @@ async def test_a_path_change_at_a_group_start_loses_no_object(
         await _until(lambda: all(len(s.got) > n0[n] + 2 * GROUP
                                  for n, s in sinks.items()))
         for s in sinks.values():
-            _exactly_once(s.got)
+            await _exactly_once(s.got)
 
 
 @pytest.mark.asyncio
@@ -746,7 +751,7 @@ async def test_repeated_path_changes_near_group_starts(monkeypatch,
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
         for s in sinks.values():
-            _exactly_once(s.got)
+            await _exactly_once(s.got)
 
 
 @pytest.mark.asyncio
@@ -770,8 +775,7 @@ async def test_path_changes_inside_groups_send_every_object_once(
         assert _via(far, sinks, "mid") > 0
         assert _via(far, sinks, fabric.node.local.contact) > 0
         for s in sinks.values():
-            first, last = min(s.got)[0], max(s.got)[0]
-            _exactly_once([k for k in s.got if first < k[0] < last])
+            await _exactly_once(s.got, inner=True)
 
 
 # -- behind a relay process -----------------------------------------------
@@ -881,8 +885,8 @@ async def test_a_group_the_route_change_passes_reaches_every_viewer(
         await _until(lambda: all(max(v)[0] >= mid.group + 3
                                  for v in viewer.got.values()))
         for n in NAMES:
-            _exactly_once(viewer.got[n])
-            _exactly_once(mids[n].got)
+            await _exactly_once(viewer.got[n])
+            await _exactly_once(mids[n].got)
             assert viewer.done[n] is None
 
 
@@ -912,6 +916,76 @@ async def test_far_viewers_get_each_object_once_across_path_changes(
         for n in NAMES:
             # Streams of the first and last groups can be cut by the join
             # and the end.
-            first, last = min(viewer.got[n])[0], max(viewer.got[n])[0]
-            _exactly_once([k for k in viewer.got[n] if first < k[0] < last])
+            await _exactly_once(viewer.got[n], inner=True)
             assert viewer.done[n] is None
+
+
+# -- a subscriber leaving a triangle ------------------------------------
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_track_stops_when_its_subscriber_leaves_a_triangle(
+        monkeypatch, use_quic):
+    """The withdraw reaches the far peer through the relay before it does
+    from the subscriber, so that peer sends the relay none."""
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    rport, vport = free_udp_port(), free_udp_port()
+    via = FabricNode(label="via", bind="127.0.0.1", port=vport, cert=CERT,
+                     key=KEY, transit=True)
+    rx = FabricNode(label="rx", peers=[("127.0.0.1", rport),
+                                       ("127.0.0.1", vport)],
+                    redial_interval=0.2)
+    async with via, _relay(free_udp_port(), use_quic,
+                           peers=[("127.0.0.1", vport)],
+                           fabric_port=rport) as (fabric, connect), rx:
+        node = fabric.node
+        await _until(lambda: all(len(n.connected()) == 2
+                                 for n in (via, node, rx)))
+        pub = await connect()
+        for n in NAMES:
+            t = PublishedTrack(pub, namespace=NS, trackname=n,
+                               object_size=200, group_size=PER, rate=RATE)
+            await t.publish(announce_namespace=False, publish_track=True)
+        await until_published(NS, NAMES)
+        await _until(lambda: len(rx.remote_announces()) == 2)
+
+        def copies(name):
+            return sum(r.body.name == name.encode()
+                       for _s, r in node.learned_subscribes())
+
+        async def pull(name):
+            sinks[name] = _Sink()
+            rx.pull(NS, name, sinks[name])
+            await _until(lambda: len(sinks[name].got) > 20)
+            await _until(lambda: copies(name) == 2)
+
+        sinks = {}
+        for n in NAMES:
+            await pull(n)
+
+        (to_via,) = [s for s in rx.connected()
+                     if s.remote.node_id == via.node_id]
+        send = to_via.send
+        loop = asyncio.get_running_loop()
+
+        def late(msg_type, body):
+            def deliver():
+                send(msg_type, body)
+                rx._flush(rx._protocols[to_via.id])
+            loop.call_later(0.2, deliver)
+
+        for _ in range(2):
+            monkeypatch.setattr(to_via, "send", late)
+            rx.unpull(NS, "video")
+            await _until(lambda: (NS_T, b"video") not in fabric.egress,
+                         timeout=3.0)
+            monkeypatch.setattr(to_via, "send", send)
+            await _until(lambda: relay._tracks[(NS_T, b"video")].paused,
+                         timeout=3.0)
+            await asyncio.sleep(0.3)
+            assert copies("video") == 0 and copies("audio") == 2
+            assert fabric.egress[(NS_T, b"audio")].hops
+            n = len(sinks["audio"].got)
+            await _until(lambda: len(sinks["audio"].got) > n + 20)
+            await pull("video")
+        _no_dups(sinks["audio"].got)

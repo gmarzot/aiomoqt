@@ -40,7 +40,7 @@ PACKAGING_MEDIA_TIMELINE = "mediatimeline"
 PACKAGING_EVENT_TIMELINE = "eventtimeline"
 PACKAGING_MOQLOG = "moqlog"
 PACKAGING_MOQMETRICS = "moqmetrics"
-PACKAGING_MOQANALYTICS = "moqanalytics"  # draft-marzot-moq-analytics
+PACKAGING_MOQANALYTICS = "moqanalytics"  # draft-marzot-moq-client-analytics
 PACKAGING_MPEG2TS = "mpeg2ts"  # draft-gregoire-moq-msfts
 PACKAGING_FEC_REPAIR = "fec-repair"  # draft-ramadan-moq-fec-catalog
 # Packagings aiomoqt publishes and subscribes as media tracks.

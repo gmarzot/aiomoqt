@@ -123,8 +123,10 @@ function renderRelay(s, urls) {
   $('url-quic').textContent = urls.quic;
   $('drafts').textContent = (r.drafts || []).join(', ');
   const badge = $('badge-version');
-  badge.textContent = v.aiomoqt ? `aiomoqt ${v.aiomoqt}` : 'aiomoqt-relay';
-  badge.title = [none(r.workers) ? null : fmt.plural(r.workers, 'picoquic worker'),
+  badge.textContent = v.aiomoqt ? `v${v.aiomoqt}` : 'aiomoqt-relay';
+  badge.title = [v.aiomoqt ? `aiomoqt ${v.aiomoqt}` : null,
+                 none(r.workers) ? null : fmt.plural(r.workers, 'picoquic worker'),
+                 none(r.fanout) ? null : `fanout ${r.fanout ? 'on' : 'off'}`,
                  none((r.cache || {}).budget) ? null : `${cacheSize(r.cache.budget)} cache`,
                  ...[['aiopquic', v.aiopquic], ['picoquic', v.picoquic], ['Python', v.python]]
                    .filter(([, x]) => x).map(([k, x]) => `${k} ${x}`)]

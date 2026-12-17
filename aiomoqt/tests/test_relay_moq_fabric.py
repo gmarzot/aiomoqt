@@ -1,14 +1,15 @@
 """aiomoqt-relay as a moq-fabric node: fabric tracks to the relay's MoQT
 subscribers at d18, d20 and d22 over raw QUIC and WebTransport, two
-tracks on one session; local publishers (PUBLISH and namespace-only) to a
+tracks on one session, with their publisher's subgroup header flags; local publishers (PUBLISH and namespace-only) to a
 fabric subscriber; a fabric track in one encoding to a subscriber on
 another draft, a local publisher's draft announced and framed, a
 namespace and its empty-named track both announced; the fabric subscribe withdrawn at --pause-after and
-re-advertised; a fabric withdraw ending the track downstream; a dropped
+re-advertised; a fabric withdraw ending the track downstream; a track its
+node ended, alone or beside another publisher of it; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
-without loss; a stop that sends no transit withdraws; a peer restarted
+without loss; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
 through the control socket, dialed and accepted; GET /moq-fabric and
 POST /moq-fabric/peer. Every case counts
 objects and duplicates."""
@@ -21,8 +22,12 @@ import tempfile
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.messages import ObjectStatus
-from aiomoqt.moq_fabric import FabricNode
+from aiomoqt.messages import ObjectStatus, SubscribeDoneCode
+from aiomoqt.messages.data import SubgroupHeader
+from aiomoqt.moq_fabric import FabricHop, FabricNode, edge
+from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
+                                   encoding_profile, inner_alias)
+from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 
@@ -106,6 +111,7 @@ class _Feeder:
     def __init__(self, tracks, per=5, period=0.004):
         self.tracks = tracks
         self.groups = 0
+        self.at = None    # (group, object) written last
         self.task = asyncio.create_task(self._run(per, period))
 
     async def _run(self, per, period):
@@ -114,6 +120,7 @@ class _Feeder:
             for o in range(per):
                 for name, t in self.tracks.items():
                     await t.write(g, 0, o, _payload(name, g, o))
+                self.at = (g, o)
                 await asyncio.sleep(period)
             for t in self.tracks.values():
                 await t.end_subgroup(g, 0, end_of_group=per)
@@ -219,6 +226,76 @@ async def test_moq_fabric_tracks_reach_moqt_subscribers(draft, use_quic):
                 track = relay._tracks[(NS_T, n.encode())]
                 assert relay._fabric_fed(track) and track.merge.multi
             assert relay._fabric_fed(relay._tracks[(NS_T, b"video")])
+
+
+class _Subgroup:
+    """One open subgroup of a fabric track, with the header flags given."""
+
+    def __init__(self, track, group_id, end_of_group):
+        prof = encoding_profile(track.encoding)
+        self.h = SubgroupHeader(
+            track_alias=inner_alias(track.fullname_hash, prof),
+            group_id=group_id, subgroup_id=0, extensions_present=True,
+            end_of_group=end_of_group, first_object=True, prof=prof)
+        ((_, self.proto, sns_id),) = track._sessions()
+        self.sid = self.proto._quic.get_next_available_stream_id(True)
+        self.pending = DataHeader(
+            DataType.NEW_STREAM, sns_id, track.fullname_hash, 128,
+            5000).encode() + bytes(self.h.serialize().data)
+
+    async def write(self, oid, payload, fin=False):
+        data = self.pending + self.h.next_object_bytes(
+            payload, None, ObjectStatus.NORMAL, oid)
+        self.pending = b""
+        await self.proto.send_drained(self.sid, data, fin=fin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [16, 18, 22])
+@_TRANSPORTS
+async def test_viewers_get_the_publishers_header_flags(draft, use_quic):
+    """Video's headers say end of group, audio's do not. A viewer that
+    joins inside the group gets no first-object flag."""
+    case = 104 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+
+            async def view():
+                flags = {n: [] for n in NAMES}
+                session = await connect()
+                for n in NAMES:
+                    sub = SubscribedTrack(
+                        session, NS, n, on_object=lambda m, *_a, n=n:
+                        flags[n].append((m.object_id, m.stream_flags[:2])))
+                    sub._quiet = True
+                    await sub.subscribe(timeout=5.0)
+                return flags
+
+            early = await view()
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            sgs = {n: _Subgroup(t, 5, n == "video")
+                   for n, t in tracks.items()}
+            for sg in sgs.values():
+                await sg.write(0, b"a")
+            await _until(lambda: all(early.values()))
+            late = await view()
+            for sg in sgs.values():
+                await sg.write(1, b"b", fin=True)
+            await _until(lambda: all(len(v) == 2 for v in early.values())
+                         and all(late.values()))
+            first = draft != 16
+            assert early == {
+                "video": [(0, (first, True)), (1, (first, True))],
+                "audio": [(0, (first, False)), (1, (first, False))]}
+            assert late == {"video": [(1, (False, True))],
+                            "audio": [(1, (False, False))]}
 
 
 # -- local publishers -> fabric subscriber -------------------------------
@@ -406,6 +483,141 @@ async def test_last_viewer_withdraws_at_pause_after_then_resumes(
             _no_dups(first.got["video"])
 
 
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_unwatched_fabric_catalogs_pause_with_the_catalog_probe_on(
+        use_quic, monkeypatch):
+    """Two catalogs the fabric feeds, one still watched, beside one a local
+    publisher feeds, which the probe keeps flowing."""
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", True)
+    case = 74 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    spaces = {"left": "fab/left", "watched": "fab/watched"}
+    keys = {n: (tuple(p.encode() for p in ns.split("/")), b"catalog")
+            for n, ns in spaces.items()}
+    async with _relay(port, use_quic, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(ns, "catalog")
+                      for n, ns in spaces.items()}
+            await _until(lambda: all(fabric.covers(*k)
+                                     for k in keys.values()))
+            local = PublishedTrack(await connect(), namespace=NS,
+                                   trackname="catalog", object_size=50,
+                                   group_size=5, rate=200)
+            await local.publish(announce_namespace=False, publish_track=True)
+            await until_published(NS, ("catalog",))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect(), names=tuple(spaces))
+            subs = {}
+            for n, ns in spaces.items():
+                subs[n] = SubscribedTrack(viewer.session, ns, "catalog",
+                                          on_object=viewer._on_object)
+                subs[n]._quiet = True
+                await subs[n].subscribe(timeout=5.0)
+            await _until(lambda: all(len(v) > 10
+                                     for v in viewer.got.values()))
+            subs["left"].unsubscribe()
+            left = relay._tracks[keys["left"]]
+            await _until(lambda: left.paused)
+            await _until(lambda: not tracks["left"].subscribed)
+            kept = relay._tracks[(NS_T, b"catalog")]
+            before, seen = kept._objects_in, len(viewer.got["watched"])
+            await asyncio.sleep(0.9)
+            await _until(lambda: kept._objects_in > before
+                         and len(viewer.got["watched"]) > seen)
+            assert not kept.paused and tracks["watched"].subscribed
+            got = len(viewer.got["left"])
+            await subs["left"].subscribe(timeout=5.0)
+            await _until(lambda: len(viewer.got["left"]) > got + 10)
+            assert tracks["left"].subscribed
+            await feeder.stop()
+
+
+async def _join_catalogs(session, spaces):
+    """Join each namespace's catalog as a player does; (request ids,
+    catalogs received by namespace)."""
+    got = {ns: [] for ns in spaces}
+    rids = []
+    for ns in spaces:
+        def keep(msg, *_a, ns=ns):
+            if msg.payload:
+                got[ns].append(bytes(msg.payload))
+        sub, fetch = await session.join(ns, "catalog", joining_start=0,
+                                        on_object=keep)
+        session.register_fetch_object_handler(fetch.request_id, keep)
+        await session._await_response(sub.request_id)
+        rids.append(sub.request_id)
+    return rids, got
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [True, False], ids=["probe", "no-probe"])
+@pytest.mark.parametrize("draft", [18, 22])
+@_TRANSPORTS
+async def test_a_catalog_published_once_outlasts_the_pause(
+        use_quic, draft, probe, monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", probe)
+    case = 80 + 4 * probe + 2 * (draft == 22) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    spaces = ("fab/one", "fab/two")
+    keys = [(tuple(p.encode() for p in ns.split("/")), b"catalog")
+            for ns in spaces]
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {ns: pub.publish(ns, "catalog") for ns in spaces}
+            await _until(lambda: all(fabric.covers(*k) for k in keys))
+            session = await connect()
+            rids, got = await _join_catalogs(session, spaces)
+            await _until(lambda: all(t.subscribed for t in tracks.values()))
+            for ns, t in tracks.items():
+                await t.write(7, 0, 0, _payload(ns, 7, 0))
+                await t.end_subgroup(7, 0, end_of_group=1)
+            await _until(lambda: all(got.values()))
+            for rid in rids:
+                session.unsubscribe(rid)
+            await _until(lambda: all(relay._tracks[k].paused for k in keys))
+            _rids, got = await _join_catalogs(await connect(), spaces)
+            await _until(lambda: all(got.values()))
+            assert got == {ns: [_payload(ns, 7, 0)] for ns in spaces}
+
+
+async def _no_withdraw():
+    """A node's stop() then closes as a crash would."""
+
+
+@pytest.mark.asyncio
+async def test_a_vanished_publishers_catalog_is_not_kept_for_the_probe(
+        monkeypatch):
+    monkeypatch.setattr(relay, "_pause_after", 0.3)
+    monkeypatch.setattr(relay, "_catalog_probe", True)
+    port, fport = _PORT + 76, _FABRIC_PORT + 76
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {"catalog": pub.publish(NS, "catalog")}
+            await _until(lambda: fabric.covers(NS_T, b"catalog"))
+            feeder = _Feeder(tracks)
+            viewer = _Viewer(await connect(), names=("catalog",))
+            await viewer.subscribe("catalog")
+            await _until(lambda: len(viewer.got["catalog"]) > 10)
+            await feeder.stop()
+            monkeypatch.setattr(pub, "withdraw_originated", _no_withdraw)
+        await _until(lambda: fabric.unreachable)
+        assert fabric.node.subscribed(NS, "catalog")
+        viewer.subs["catalog"].unsubscribe()
+        await _until(lambda: not fabric.node.subscribed(NS, "catalog"),
+                     timeout=3.0)
+
+
 # -- fabric withdraw -> PUBLISH_DONE ------------------------------------
 
 @pytest.mark.asyncio
@@ -432,6 +644,162 @@ async def test_a_fabric_withdraw_ends_the_track_downstream(monkeypatch):
             for n in NAMES:
                 _no_dups(viewer.got[n])
             _complete(viewer.got["audio"])
+
+
+async def _end_track(track):
+    """End a fabric track as its node does: END_OF_TRACK in
+    TRACK_END_GROUP, to each subscribed session."""
+    w = SubgroupWriter(track.fullname_hash, TRACK_END_GROUP, 0, 255,
+                       track.encoding)
+    data = w.header + w.status(0, ObjectStatus.END_OF_TRACK)
+    for _, proto, sns_id in track._sessions():
+        head = DataHeader(DataType.NEW_STREAM, sns_id, track.fullname_hash,
+                          255, 5000).encode()
+        await proto.send_drained(
+            proto._quic.get_next_available_stream_id(True), head + data,
+            fin=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [16, 18, 22])
+@_TRANSPORTS
+async def test_a_track_its_node_ended_ends_for_viewers(monkeypatch, draft,
+                                                       use_quic):
+    """One of two tracks on a session ends: whole, with PUBLISH_DONE
+    TRACK_ENDED. The other goes on. The ended one starts over from group 0
+    for a viewer that subscribes again."""
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.3)
+    case = 96 + 2 * [16, 18, 22].index(draft) + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            video = _Feeder({"video": tracks["video"]})
+            audio = _Feeder({"audio": tracks["audio"]})
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(len(v) > 40 for v in viewer.got.values()))
+            await video.stop()
+            last = video.at
+            await tracks["video"].end_subgroup(last[0], 0)
+            await _end_track(tracks["video"])
+            await _until(lambda: viewer.done["video"] is not None)
+            assert (viewer.done["video"].status_code
+                    == SubscribeDoneCode.TRACK_ENDED)
+            _complete(viewer.got["video"])
+            assert max(viewer.got["video"]) == last
+            assert (NS_T, b"video") not in relay._tracks
+            assert viewer.done["audio"] is None
+            await _until(lambda: not tracks["video"].subscribed)
+
+            viewer.got["video"], viewer.done["video"] = [], None
+            await viewer.subscribe("video")
+            await _until(lambda: tracks["video"].subscribed)
+            video = _Feeder({"video": tracks["video"]})
+            await _until(lambda: len(viewer.got["video"]) > 40)
+            await video.stop()
+            await audio.stop()
+            await asyncio.sleep(0.2)
+            assert min(viewer.got["video"]) == (0, 0)
+            for n in NAMES:
+                _complete(viewer.got[n])
+                assert viewer.done[n] is None
+                assert relay._tracks[(NS_T, n.encode())].largest[0] < 1000
+
+
+@pytest.mark.asyncio
+async def test_a_track_two_nodes_publish_ends_with_the_last(monkeypatch):
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
+    monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 0.2)
+    port, fport = _PORT + 102, _FABRIC_PORT + 102
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        a, b = _pub_node(fport), _pub_node(fport)
+        async with a, b:
+            await _until(lambda: len(fabric.node.connected()) == 2)
+            ta, tb = a.publish(NS, "video"), b.publish(NS, "video")
+            await _until(lambda: fabric.sources(NS_T, b"video") == 2)
+            viewer = _Viewer(await connect(), names=("video",))
+            await viewer.subscribe("video")
+            await _until(lambda: ta.subscribed and tb.subscribed)
+            await tb.write(0, 0, 0, _payload("video", 0, 0))
+            await tb.end_subgroup(0, 0)
+            await _until(lambda: viewer.got["video"])
+            await _end_track(ta)
+            await asyncio.sleep(0.4)
+            assert viewer.done["video"] is None
+            a.unpublish(ta)
+            await _until(lambda: fabric.sources(NS_T, b"video") == 1)
+            await tb.write(1, 0, 0, _payload("video", 1, 0))
+            await tb.end_subgroup(1, 0)
+            await _end_track(tb)
+            await _until(lambda: viewer.done["video"] is not None)
+            assert viewer.got["video"] == [(0, 0), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_local_publisher_takes_over_an_ended_fabric_track(
+        monkeypatch):
+    monkeypatch.setattr(edge, "TRACK_END_QUIET_S", 0.1)
+    port, fport = _PORT + 103, _FABRIC_PORT + 103
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            t = pub.publish(NS, "video")
+            await _until(lambda: fabric.covers(NS_T, b"video"))
+            got, done = [], []
+            sub = SubscribedTrack(
+                await connect(), NS, "video",
+                on_object=lambda msg, *_a: got.append(msg.object_id),
+                on_done=done.append)
+            sub._quiet = True
+            await sub.subscribe(timeout=5.0)
+            await _until(lambda: t.subscribed)
+            await t.write(0, 0, 0, b"x")
+            await t.end_subgroup(0, 0)
+            await _until(lambda: got)
+            local = PublishedTrack(await connect(), namespace=NS,
+                                   trackname="video", object_size=300,
+                                   group_size=5, rate=200)
+            await local.publish(announce_namespace=False, publish_track=True)
+            track = relay._tracks[(NS_T, b"video")]
+            await _until(lambda: track.standby)
+            await _end_track(t)
+            await _until(lambda: not relay._fabric_fed(track))
+            n = len(got)
+            await _until(lambda: len(got) > n + 20)
+            assert not done and not track.finished
+
+
+# -- scopes ----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_relay_keeps_to_scope_0():
+    """Announces and subscribes of another scope pass the relay's node
+    by: its clients are in scope 0."""
+    port, fport = _PORT + 72, _FABRIC_PORT + 72
+    async with _relay(port, fabric_port=fport) as (fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            pub.publish(NS, "video", scope_id=7)
+            pub.publish(NS, "audio")
+            pub.subscribe(NS, "other", scope_id=7)
+            await _until(lambda: fabric.covers(NS_T, b"audio") and any(
+                s.scope_id == 7 for s in fabric.node.remote_subscribes()))
+            assert {a.scope_id for a in fabric.node.remote_announces()} \
+                == {0, 7}
+            assert not fabric.covers(NS_T, b"video")
+            assert {k[0] for k in fabric.announced} == {0}
+            assert fabric._wanted() == {}
+            subs = fabric.report()["subscribes"]
+            assert {(s["name"], s["scope"]) for s in subs} == {("other", 7)}
 
 
 # -- peer drop and redial -----------------------------------------------
@@ -517,6 +885,73 @@ async def test_a_stuck_fabric_hop_does_not_stall_local_viewers():
         watch.cancel()
 
 
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_hop_ended_too_far_behind_goes_on_from_the_next_group(
+        use_quic, monkeypatch):
+    """A peer that sets no delivery timeout stalls for longer than
+    --lag-limit, several times over, with two tracks."""
+    monkeypatch.setattr(relay, "_lag_limit", 0.3)
+    go = asyncio.Event()
+    go.set()
+
+    def held(write):
+        async def wait(*a, **kw):
+            await go.wait()
+            return await write(*a, **kw)
+        return wait
+    nowait = FabricHop.stream_write_nowait
+    monkeypatch.setattr(FabricHop, "stream_write_nowait",
+                        lambda *a, **kw: go.is_set() and nowait(*a, **kw))
+    for name in ("stream_write_drain", "open_uni_stream"):
+        monkeypatch.setattr(FabricHop, name, held(getattr(FabricHop, name)))
+    watch = asyncio.ensure_future(relay._watch_lanes())
+    case = 90 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    try:
+        async with _relay(port, use_quic, fabric_port=fport) as (
+                fabric, connect):
+            pub = await connect()
+            for n in NAMES:
+                await PublishedTrack(
+                    pub, namespace=NS, trackname=n, object_size=300,
+                    group_size=5, rate=200).publish(
+                        announce_namespace=False, publish_track=True)
+            await until_published(NS, NAMES)
+            rx = _pub_node(fport)
+            async with rx:
+                sinks = {n: _Sink() for n in NAMES}
+                for n in NAMES:
+                    rx.pull(NS, n, sinks[n], delivery_timeout_ms=0)
+                await _until(lambda: all(len(s.got) > 10
+                                         for s in sinks.values()))
+                egress = [fabric.egress[(NS_T, n.encode())] for n in NAMES]
+                hops = [next(iter(e.hops.values())) for e in egress]
+                first = [e.track.find(h, None)
+                         for e, h in zip(egress, hops)]
+                go.clear()
+                await _until(lambda: all(
+                    e.track.find(h, None) is not d
+                    for e, h, d in zip(egress, hops, first)))
+                await asyncio.sleep(1.0)
+                held_at = {n: len(s.got) for n, s in sinks.items()}
+                go.set()
+                await _until(lambda: all(
+                    len(s.got) > held_at[n] + 50 for n, s in sinks.items()))
+                received = sum(len(s.got) for s in sinks.values())
+                assert fabric._peer_rows()[0]["tx_objects"] >= received
+                for n, e, h in zip(NAMES, egress, hops):
+                    assert list(e.hops.values()) == [h]
+                    _no_dups(sinks[n].got)
+                    after = sinks[n].got[held_at[n]:]
+                    g0 = max(g for g, _o in sinks[n].got[:held_at[n]])
+                    after = [loc for loc in after if loc[0] > g0]
+                    assert after[0][1] == 0
+                    _complete(after[:-5])
+    finally:
+        watch.cancel()
+
+
 # -- control socket -----------------------------------------------------
 
 async def _http(path, method, target):
@@ -572,6 +1007,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["listen"] == f"127.0.0.1:{fport}"
             (row,) = rep["peers"]
             assert row["origin"] == "dialed"
+            assert row["alpn"] == "moq-fabric-02"
             assert row["status"] == "connected" and row["identified"]
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(
@@ -586,14 +1022,16 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert rep["announces"] == [{
                 "namespace": NS, "name": "video",
                 "source": relay.node_id_format(pub.node_id),
-                "kind": "track", "encoding": 18, "state": "live",
+                "kind": "track", "scope": 0, "encoding": 18, "state": "live",
                 "grace_s": None, "learned_on": [row["session"]]}]
             (sub,) = rep["subscribes"]
             assert sub["source"] == rep["node_id"]
             assert sub["fullname_hash"].startswith("0x")
+            assert sub["scope"] == 0 and sub["learned_on"] == []
             (tr,) = rep["transit"]
             assert tr["local"] and tr["egress"] == []
             assert tr["fullname_hash"] == sub["fullname_hash"]
+            assert tr["scope"] == 0
             assert tr["streams"] > 0 and tr["bytes"] > 0
             (track,) = rep["tracks"]
             assert {k: track[k] for k in ("namespace", "name",

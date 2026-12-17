@@ -63,7 +63,7 @@ class _Peer:
         self.streams[sid].append((bytes(data), end_stream))
         return True
 
-    def stream_reset(self, sid, code):
+    def stream_reset(self, sid, code, reliable_size=0):
         self.resets.append(sid)
 
     def subscribe_done(self, *_a, **_kw):
