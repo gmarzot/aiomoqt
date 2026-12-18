@@ -638,6 +638,14 @@ class MediaSubscriber:
         await self._subscribe_media()
         return self.catalog
 
+    def restart(self, session) -> None:
+        """For another start(), on `session`, after one that failed."""
+        self.session = session
+        self._via.clear()
+        self.tracks.clear()
+        self.catalog = self._catalog_at = None
+        self._have_catalog.clear()
+
     async def _join_catalog(self, session) -> None:
         """SUBSCRIBE + joining FETCH for the catalog through `session`
         (msf-01 §5: a late joiner needs the relay-cached complete

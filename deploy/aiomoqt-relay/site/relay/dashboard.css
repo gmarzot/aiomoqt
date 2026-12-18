@@ -304,6 +304,7 @@ td.empty { color: var(--faint); text-align: center; padding: 14px; }
 .drain-form input[type=number] { width: 5.5em; }
 .drain-form .drain-go { border-color: var(--amber); color: var(--amber); }
 .drain-note { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--dim); }
+.drain-warn { color: var(--amber); }
 
 /* moq-fabric page */
 .state-warn { color: var(--amber); font-weight: 600; }

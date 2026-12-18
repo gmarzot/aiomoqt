@@ -1615,9 +1615,7 @@ class FabricNode:
                 "srtt_us": session.srtt_us,
                 "metric": self.advertised_metric(sid),
                 "node_metric": remote.metric if remote else None,
-                "connect_time_us": (int(session.connect_ms * 1000)
-                                    if session.connect_ms is not None
-                                    else None),
+                "connect_time_us": session.connect_time_us,
                 "subscribe_tracks": len(session.subscribes),
                 "publishes": len(session.announces),
                 "active_streams": len(session._streams)
