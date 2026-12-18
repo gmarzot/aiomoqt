@@ -707,6 +707,8 @@ async def test_a_dead_collector_does_not_stop_the_relay(tmp_path):
     (["--otlp", "ftp://x"], {}, "endpoint"),
     (["--otlp"], {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}, "grpc"),
     (["--otlp", "--otlp-stats-interval", "-1"], {}, "--otlp-stats-interval"),
+    (["--otlp", "https://c"], {"OTEL_EXPORTER_OTLP_CLIENT_KEY": "/k.pem"},
+     "needs OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"),
 ])
 def test_bad_settings_stop_the_start(args, env, error):
     p = subprocess.run(
