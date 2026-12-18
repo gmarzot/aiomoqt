@@ -599,8 +599,13 @@ class LogExporter:
         import ssl
         context = ssl.create_default_context(cafile=self.to.ca_file)
         if self.to.client_cert:
-            context.load_cert_chain(self.to.client_cert, self.to.client_key,
-                                    password=_encrypted)
+            try:
+                context.load_cert_chain(self.to.client_cert,
+                                        self.to.client_key,
+                                        password=_encrypted)
+            except ValueError as e:
+                # A failed connection, retried like a missing file.
+                raise OSError(f"client key: {e}") from None
         return http.client.HTTPSConnection(host, url.port, timeout=timeout,
                                            context=context)
 

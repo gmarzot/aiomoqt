@@ -1,6 +1,7 @@
 """OTLP export: the settings from the environment, the JSON sent, and a
 collector that is down, hangs, refuses or comes back."""
 import logging
+import os
 import shutil
 import socket
 import subprocess
@@ -235,6 +236,29 @@ def test_https_presents_the_client_certificate(client_files):
             e.put(_event())
             e.close(0.5 if not env else 5)
             assert (len(c.events()), e.sent) == (sent, sent)
+
+
+@requires_certs
+def test_a_key_made_unusable_later_fails_the_connection(client_files,
+                                                        tmp_path):
+    """The batch is retried and goes once the key is good again."""
+    if not shutil.which("openssl"):
+        pytest.skip("needs the openssl CLI")
+    cert, key = client_files
+    good = open(key, "rb").read()
+    with Collector(tls=(CERT, KEY), client_ca=cert) as c:
+        e = _exporter(c.url, _client_env(cert, key), ca_file=CERT)
+        locked = str(tmp_path / "locked.key")
+        subprocess.run(["openssl", "pkey", "-in", key, "-aes256", "-passout",
+                        "pass:pw", "-out", locked], check=True,
+                       capture_output=True)
+        os.replace(locked, key)
+        e.put(_event())
+        time.sleep(0.5)
+        assert (e.sent, e.dropped) == (0, 0)
+        open(key, "wb").write(good)
+        e.close(5)
+        assert (len(c.events()), e.sent, e.dropped) == (1, 1, 0)
 
 
 # -- a collector in trouble ---------------------------------------------
