@@ -3,7 +3,8 @@
 Each is an OpenTelemetry log record named by its event: SETUP, GOAWAY and
 SESSION_END; a request with its result and latency once answered (SUBSCRIBE,
 PUBLISH, FETCH, ...), and how it ended (UNSUBSCRIBE, PUBLISH_DONE, ...); and
-SUB_STATS, each subscription's counters every few seconds. docs/otlp.md lists
+each subscription's counters every few seconds, SUB_STATS where the relay
+sends its objects and PUB_STATS where it receives them. docs/otlp.md lists
 the attributes.
 
 A session's `_observer` feeds them from its control messages. Nothing runs
@@ -42,10 +43,10 @@ from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings, cut,
 logger = get_category_logger("relay")
 
 # Version of the attributes' names and meanings.
-SCHEMA = "aiomoqt.v1"
+SCHEMA = "aiomoqt.v2"
 SERVICE_NAME = "aiomoqt-relay"
 STATS_INTERVAL_S = 5.0
-# Longest the SUB_STATS sweep holds the event loop at a time.
+# Longest the stats sweep holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
 # Longest text from a peer, how much is read for it, and longest name.
 MAX_TEXT = 256
@@ -87,7 +88,7 @@ _FETCH_TYPES = {FetchType.STANDALONE: "standalone",
                 FetchType.ABSOLUTE_JOINING: "absolute"}
 _GROUP_ORDERS = {1: "oldest", 2: "newest"}
 _MESSAGE_COUNTS = ("namespace_msgs", "namespace_done_msgs")
-# Counters SUB_STATS also gives the growth of, as d_*.
+# Counters the stats records also give the growth of, as d_*.
 _DELTAS = ("objects", "bytes", "groups", "subgroups", "bytes_queued",
            "bytes_written", "shed_objects", "lane_expired")
 # Close code of a WebTransport client that just leaves.
@@ -202,7 +203,7 @@ class _Request:
         self.req = req
         # (namespace, track name) of a subscription.
         self.key: Any = None
-        # On all its records, and on all but SUB_STATS.
+        # On all its records, and on all but the stats records.
         self.attributes: Dict[str, Any] = {"dir": "rx" if rx else "tx",
                                            "req": req}
         self.params: Dict[str, Any] = {}
@@ -214,7 +215,7 @@ class _Request:
         self.messages: Dict[str, int] = {}
         # The relay's record of the subscription, once found.
         self.sub: Any = None
-        # Counters at the last SUB_STATS, and when (monotonic, wall clock).
+        # Counters at the last stats record, and when (monotonic, wall clock).
         self.last: Optional[Dict[str, int]] = None
         self.last_at = (0.0, 0.0)
 
@@ -569,7 +570,8 @@ class _Observer:
 
     @_guarded
     def stats(self, session: Any, r: _Request) -> None:
-        """Write a subscription's SUB_STATS."""
+        """Write a subscription's SUB_STATS, or PUB_STATS where the relay
+        receives its objects."""
         counts = self._counters(session, r)
         now = time.monotonic()
         out: Dict[str, Any] = {
@@ -584,7 +586,8 @@ class _Observer:
         out.update(counts)
         out["age_ms"] = _ms(r.established or now)
         out.update(self.path)
-        self._write_request(r, out, "SUB_STATS", "periodic")
+        self._write_request(r, out, "SUB_STATS" if r.sending else "PUB_STATS",
+                            "periodic")
 
     # -- records
 
@@ -628,7 +631,7 @@ class _Observer:
 
 class RelayEvents:
     """The relay's OTLP export: an exporter, the observers of its sessions
-    and the SUB_STATS sweep.
+    and the stats sweep.
 
     `ids` numbers the sessions. `counters(session, request_id, key, sending,
     sub)` returns the relay's record of a subscription, `sub` on later calls,
@@ -765,7 +768,7 @@ class RelayEvents:
                    "relay: otlp: an event failed", exc_info=True)
 
     async def run(self) -> None:
-        """Write SUB_STATS at each wall-clock multiple of the interval."""
+        """Sweep at each wall-clock multiple of the interval."""
         while True:
             wait = self.interval - time.time() % self.interval
             if wait < self.interval / 10:
@@ -778,7 +781,7 @@ class RelayEvents:
                 self.failed()
 
     async def sweep(self) -> None:
-        """Write every subscription's SUB_STATS, a few per loop turn."""
+        """Write every subscription's stats record, a few per loop turn."""
         until = time.monotonic() + SWEEP_SLICE_S
         for o in list(self.sessions.values()):
             for r in (None, *o.requests.values()):
