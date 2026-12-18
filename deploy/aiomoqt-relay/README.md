@@ -43,6 +43,7 @@ relay-logs/               relay.log (10 MB, 4 rotations) and crash.log, written 
                           read-only to nginx
 cores/                    relay core files
 fabric/                   links to the certificate, and the fabric node's sequence numbers
+otlp/                     env (0600) and ca.pem for the OTLP events, mode 0711, not in the repo
 logs/                     nginx access log, rotated daily with 14 kept, read by GoAccess
 goaccess-db/              GoAccess databases (14 days) and each report's read position
 relay-swap.sh, relay-rollback.sh
@@ -261,6 +262,18 @@ curl --unix-socket status/control.sock -X POST http://relay/drain -d '{"destinat
 curl --unix-socket status/control.sock http://relay/drain
 curl --unix-socket status/control.sock -X DELETE http://relay/drain
 ```
+
+## OTLP events
+
+The relay sends an event for each session and request, and each subscription's counters every 5 s,
+to the analytics stack as OTLP (`otlp` keys in `relay.toml`, [docs/otlp.md](../../docs/otlp.md)): no
+log lines, full client addresses and session UIDs, so only to a private collector. `otlp/env`, mode
+0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key) and
+`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`; `otlp/ca.pem` is the stack's CA, which needs a
+`keyUsage` extension (Python 3.13 and later check strictly). `otlp` is mode 0711, so the relay, which
+runs without capabilities, reads `ca.pem` but not `env`. Without `otlp/env` the records go to
+`http://localhost:4318` and are dropped. The landing page's "Data we record" says
+what is recorded; keep it in step.
 
 ## Core dumps
 

@@ -20,3 +20,8 @@ peer-port = 4442
 node-id = "aiomoqt-relay"
 # Seconds of silence before a fabric session counts as lost, on both ends (default 20).
 peer-idle-timeout = 5
+# OTLP events (no log lines) to the analytics stack; the endpoint, key and CA come from otlp/env.
+otlp = ""
+otlp-log-level = "off"
+otlp-client-address = "full"
+otlp-session-uid = true
