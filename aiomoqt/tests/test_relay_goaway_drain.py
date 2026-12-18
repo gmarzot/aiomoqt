@@ -509,17 +509,21 @@ async def test_client_setup_cancellation_still_propagates():
 
 
 @pytest.mark.parametrize("exc, closed, error", [
-    (WebTransportError("WT session closed"), True, False),
-    (ConnectionError("WT session closed"), False, True),
-    (ValueError("boom"), True, True),
+    (WebTransportError("WT session closed"), "session", False),
+    (ConnectionError("WT session closed"), "wt", False),
+    (ConnectionError("connection closed"), "quic", False),
+    (ConnectionError("WT session closed"), None, True),
+    (ValueError("boom"), "session", True),
 ])
 async def test_control_task_ended_by_close_logs_no_error(exc, closed, error,
                                                          caplog):
     caplog.set_level(logging.DEBUG)
     loop = asyncio.get_running_loop()
-    session = types.SimpleNamespace(_tasks=set(),
-                                    _moqt_session_closed=loop.create_future())
-    if closed:
+    session = types.SimpleNamespace(
+        _tasks=set(), _moqt_session_closed=loop.create_future(),
+        session_closed=closed == "wt",
+        _quic=types.SimpleNamespace(closed=closed == "quic"))
+    if closed == "session":
         session._moqt_session_closed.set_result((0, "refused"))
 
     async def fail():
