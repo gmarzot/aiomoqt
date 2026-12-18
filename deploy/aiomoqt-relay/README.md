@@ -33,7 +33,8 @@ compose.yml, nginx.conf, relay.toml
                           this directory
 site/index.html           landing page (site/ here)
 site/relay/, site/private/
-                          dashboard, platform, log viewer and private index (site/ here)
+                          dashboard, platform, log viewer, private index, peers and
+                          moq-fabric pages (site/ here)
 site/assets, site/g5-broadcast, site/g5-player, site/VERSION
                           moq-playa examples/dist
 status/                   status.json and platform.json, written by the relay, read-only to nginx;
@@ -263,6 +264,16 @@ curl --unix-socket status/control.sock http://relay/drain
 curl --unix-socket status/control.sock -X DELETE http://relay/drain
 ```
 
+## moq-fabric page
+
+`/private/fabric/` shows the relay's fabric node: its links with round-trip time, uptime and traffic
+both ways, the relays it knows, the tracks it takes from or serves to the fabric, announcements
+(published here, live, withdrawing, unreachable), subscriptions, the last 100 closed links and the
+event log. It polls `GET /moq-fabric` and `GET /moq-fabric/events` on the control socket every 5 s
+through `/private/moq-fabric`, behind the same password and read-only: nginx passes GET only, and
+`/moq-fabric/peer` is not reachable. The public dashboard folds namespaces that only the fabric feeds
+into one "via moq-fabric" line.
+
 ## OTLP events
 
 The relay sends an event for each session and request, and each subscription's counters every 5 s,
@@ -296,6 +307,7 @@ curl -s https://aiomoqt-relay.marzresearch.net/status/status.json | python3 -c '
 docker run --rm --network host --entrypoint python aiomoqt:dev -c 'import asyncio; from aiomoqt.tools import moq_interop_relay as r; print(asyncio.run(r._self_probe("127.0.0.1", 4443, True, 18, 8.0)))'
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/stats/    # 401 without the password
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/peers/    # 401 without the password
+curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/moq-fabric    # 401 too
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/relay/logs/files/relay.log    # 401 too
 ```
 

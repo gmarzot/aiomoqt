@@ -240,15 +240,17 @@ function sessionMix(list) {
   };
 }
 
-function renderTiles(s) {
+function renderTiles(s, fabric) {
   const T = s.totals;
   const sessions = s.sessions || [];
   const pubList = sessions.filter((x) => (x.role || '').includes('pub'));
   const subList = sessions.filter((x) => (x.role || '').includes('sub'));
   const pubs = sessionMix(pubList), subs = sessionMix(subList);
   const drops = dropsPerMinute(s.history);
-  const playable = s.namespaces.filter((r) => r.format).length;
+  const playable = s.namespaces.filter((r) => r.format && !fabric.has(r.namespace)).length;
   const live = s.tracks.filter((r) => r.state === 'live').length;
+  const viaFabric = (n) => n ? `${fmt.num(n)} via moq-fabric` : '';
+  const fabricTracks = s.tracks.filter((r) => fabric.has(r.namespace)).length;
   const groups = s.tracks.reduce((n, r) => n + (r.groups_per_s || 0), 0);
   // Delivered rates: each track's input rate times its subscribers.
   const fanout = (k) => s.tracks.reduce((n, r) => n + (r[k] || 0) * (r.subscribers || 0), 0);
@@ -260,8 +262,10 @@ function renderTiles(s) {
   setTile('subscribers', fmt.num(viewers),
           `${fmt.plural(subscriptions, 'subscription')} · peak ${fmt.num(T.subscribers_peak)}`,
           subList.length ? `${subs.transports}; by draft: ${subs.drafts}` : 'No subscribing sessions');
-  setTile('namespaces', fmt.num(T.namespaces), playable ? `${playable} playable` : '');
-  setTile('tracks', fmt.num(T.tracks), `${fmt.num(live)} live`);
+  setTile('namespaces', fmt.num(T.namespaces),
+          [playable ? `${playable} playable` : '', viaFabric(fabric.size)].filter(Boolean).join(' · '),
+          'Published here, and taken from other relays over moq-fabric');
+  setTile('tracks', fmt.num(T.tracks), [`${fmt.num(live)} live`, viaFabric(fabricTracks)].filter(Boolean).join(' · '));
   setTile('rtt', fmt.ms(T.rtt_p50_ms), `p99 ${fmt.ms(T.rtt_p99_ms)}`);
   const lag = T.loop_lag_ms || {};
   setTile('lag', fmt.ms(lag.p99), `p50 ${fmt.ms(lag.p50)} · send late ${fmt.ms(T.send_late_ms)}`,
@@ -331,7 +335,25 @@ function nsCode(ns) {
     i < parts.length - 1 ? [`${p}/`, el('wbr', {})] : [p]));
 }
 
-function renderNamespaces(rows, wtUrl) {
+// Namespaces with no publisher here whose every track comes over moq-fabric.
+function fabricOnly(s) {
+  const fed = new Set(((s.moq_fabric || {}).tracks || []).filter((t) => t.fabric && t.fabric !== 'none')
+    .map((t) => `${t.namespace}\x1f${t.name}`));
+  const all = new Map();
+  for (const r of s.tracks) all.set(r.namespace, (all.get(r.namespace) ?? true) && fed.has(r.id));
+  return new Set(s.namespaces.filter((r) => !r.announced && all.get(r.namespace)).map((r) => r.namespace));
+}
+
+// The fabric's namespaces as one line of totals; `more` after namespaces listed above it.
+function fabricRow(rows, more) {
+  const sum = (k) => rows.reduce((n, r) => n + (r[k] || 0), 0);
+  return el('tr', {class: 'fold', title: 'Namespaces this relay takes from other relays over moq-fabric'},
+    el('td', {}, `${fmt.num(rows.length)}${more ? ' more' : ''} via moq-fabric`), el('td', {}),
+    num(fmt.num(sum('tracks'))), num(fmt.num(sum('subscribers'))), el('td', {}),
+    inOut(sum('in_bps'), sum('out_bps')), el('td', {}));
+}
+
+function renderNamespaces(rows, fabricRows, wtUrl) {
   fill($('t-namespaces'), rows.map((r) => {
     const tr = el('tr', {class: `pick${r.namespace === scope ? ' selected' : ''}`, tabindex: '0',
                          title: `${fmt.bytes(r.bytes_out)} delivered`},
@@ -342,7 +364,7 @@ function renderNamespaces(rows, wtUrl) {
       el('td', {class: 'n'}, r.format ? playLink(r.namespace, wtUrl) : ''));
     tr.dataset.ns = r.namespace;
     return tr;
-  }), 7, 'No namespaces.');
+  }).concat(fabricRows.length ? [fabricRow(fabricRows, rows.length > 0)] : []), 7, 'No namespaces.');
 }
 
 // -- tracks: charts and table ---------------------------------------------------
@@ -427,10 +449,11 @@ function trackRow(r, format) {
     el('td', {}, el('span', {class: `state state-${state}`}, state)));
 }
 
-function renderTracks(tracks, format) {
+function renderTracks(tracks, format, folded) {
   $('tracks-scope').textContent = scope || '';
   fill($('t-tracks'), tracks.map((r) => trackRow(r, format)), TRACK_COLS,
-       scope === null ? 'No namespaces.' : 'No tracks in this namespace.');
+       scope !== null ? 'No tracks in this namespace.'
+         : folded ? 'No namespaces published here.' : 'No namespaces.');
 }
 
 // -- page -----------------------------------------------------------------------
@@ -440,15 +463,17 @@ function render(s) {
   const urls = relayUrls(s.relay);
   renderRelay(s, urls);
   renderGauges(s);
-  renderTiles(s);
-  if (!s.namespaces.some((r) => r.namespace === scope)) {
-    scope = s.namespaces.length ? s.namespaces[0].namespace : null;
+  const fabric = fabricOnly(s);
+  renderTiles(s, fabric);
+  const here = s.namespaces.filter((r) => !fabric.has(r.namespace));
+  if (!here.some((r) => r.namespace === scope)) {
+    scope = here.length ? here[0].namespace : null;
   }
-  renderNamespaces(s.namespaces, urls.wt);
+  renderNamespaces(here, s.namespaces.filter((r) => fabric.has(r.namespace)), urls.wt);
   for (const r of s.tracks) colorOf(r.id);
   const tracks = scoped(s.tracks);
   renderTrackCharts(s, tracks);
-  renderTracks(tracks, (s.namespaces.find((r) => r.namespace === scope) || {}).format);
+  renderTracks(tracks, (here.find((r) => r.namespace === scope) || {}).format, fabric.size > 0);
 }
 
 function toast(target, text) {
