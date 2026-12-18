@@ -44,6 +44,12 @@ services:
       # Links to the certificate, in a folder the fabric node can write its sequence numbers to.
       MOQT_CERT: /fabric/fullchain.pem
       MOQT_KEY: /fabric/privkey.pem
+      # Relay name on OTLP records, as the analytics sidecar reports it.
+      OTEL_RESOURCE_ATTRIBUTES: host.name=aiomoqt-relay.marzresearch.net
+    # OTEL_EXPORTER_OTLP_ENDPOINT, _HEADERS and _CERTIFICATE for relay.toml's otlp (README.md).
+    env_file:
+      - path: ./otlp/env
+        required: false
     # Relay flags live in relay.toml; flags added here override it.
     command: ["--config", "/etc/aiomoqt-relay/relay.toml"]
     volumes:
@@ -55,6 +61,7 @@ services:
       - ./relay-logs:/logs
       - ./cores:/cores
       - ./fabric:/fabric
+      - ./otlp:/otlp:ro
       # Host OS name for the dashboard; the container's is the image's.
       - /etc/os-release:/host/etc/os-release:ro
     logging:
