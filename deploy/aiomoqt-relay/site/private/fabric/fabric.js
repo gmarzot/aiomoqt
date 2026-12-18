@@ -14,9 +14,10 @@ const STATE_ORDER = ['unreachable', 'withdrawing', 'live', 'local'];
 const LINK_EVENTS = new Set(['start', 'stop', 'quic_up', 'connected', 'connect_error', 'closed',
                              'dial_failed', 'metric', 'peer_op', 'node', 'node_withdrawn']);
 
-let report = null, failure = null, updated = null, timer = null, busy = false;
-// Event log state for the node that started at `start`.
-let start = null, next = 0, events = [], firstSeq = null, oldestNs = null, dropped = 0;
+let report = null, failure = null, eventsFailure = null, updated = null, timer = null, busy = false;
+// Event log state for the node that started at `start`; `coverNs`: the first event after the
+// latest gap in what was read, before which a link's 'connected' may be missing.
+let start = null, next = 0, events = [], lastSeq = 0, coverNs = null, dropped = 0;
 // From events: session id -> wall clock (ns) of its 'connected', -> peer name; node id -> name.
 const linkUp = new Map(), seen = new Map(), seenNodes = new Map();
 
@@ -24,7 +25,8 @@ function reset(startNs) {
   start = startNs;
   next = 0;
   events = [];
-  firstSeq = oldestNs = null;
+  lastSeq = 0;
+  coverNs = null;
   dropped = 0;
   linkUp.clear();
   seen.clear();
@@ -72,7 +74,7 @@ function upFor(p) {
   if (p.status !== 'connected') return '—';
   const up = linkUp.get(p.session);
   if (!none(up)) return fmt.duration(ago(up));
-  return firstSeq > 1 && !none(oldestNs) ? `> ${fmt.duration(ago(oldestNs))}` : '—';
+  return none(coverNs) ? '—' : `> ${fmt.duration(ago(coverNs))}`;
 }
 
 // -- tables -------------------------------------------------------------------
@@ -199,13 +201,16 @@ function eventDetail(ev, names) {
   return parts.join(' · ');
 }
 
+// Rows of the events held that pass the kind and text filters, newest first, at most SHOWN.
 function eventRows(names) {
   const kind = $('kind').value;
+  const q = $('q').value.trim().toLowerCase();
   const list = kind ? events.filter((ev) => groupOf(ev.kind) === kind) : events;
-  const rows = list.slice(-SHOWN).reverse().map((ev) => el('tr', {title: JSON.stringify(ev)},
+  const rows = list.slice().reverse().map((ev) => el('tr', {title: JSON.stringify(ev)},
     num(ev.event_seq), cell(utc(ev.t_unix_ns)), cell(ev.kind),
     cell(!none(ev.session) ? names.link(ev.session) : (ev.peer || '—')),
-    cell(eventDetail(ev, names), {class: 'detail'})));
+    cell(eventDetail(ev, names), {class: 'detail'})))
+    .filter((tr) => !q || tr.textContent.toLowerCase().includes(q)).slice(0, SHOWN);
   $('events-scope').textContent = `${fmt.num(rows.length)} shown, newest first`
     + (dropped ? ` · the relay no longer holds its first ${fmt.num(dropped)}` : '');
   return rows;
@@ -213,10 +218,8 @@ function eventRows(names) {
 
 function addEvents(list) {
   for (const ev of list) {
-    if (firstSeq === null) {
-      firstSeq = ev.event_seq;
-      oldestNs = ev.t_unix_ns;
-    }
+    if (ev.event_seq !== lastSeq + 1) coverNs = ev.t_unix_ns;
+    lastSeq = ev.event_seq;
     if (!none(ev.session)) {
       if (ev.kind === 'connected') linkUp.set(ev.session, ev.t_unix_ns);
       if (ev.remote_contact || ev.peer) seen.set(ev.session, ev.remote_contact || ev.peer);
@@ -275,8 +278,9 @@ function renderTiles(r, names) {
 
 function render() {
   const banner = $('unavailable');
-  banner.hidden = failure === null;
-  banner.textContent = failure === null ? '' : `No fabric report: ${failure}.`;
+  banner.hidden = failure === null && eventsFailure === null;
+  banner.textContent = failure !== null ? `No fabric report: ${failure}.`
+    : eventsFailure !== null ? `No fabric events: ${eventsFailure}.` : '';
   document.body.classList.toggle('stale', failure !== null && report !== null);
   if (!report) return;
   const r = report, names = namesOf(r);
@@ -291,7 +295,7 @@ function render() {
   fill('t-announces', announceRows(r, names), 5, 'No announcements.');
   fill('t-subscribes', subscribeRows(r, names), 3, 'No subscriptions.');
   fill('t-closed', closedRows(r), 9, 'No closed links.');
-  fill('t-events', eventRows(names), 5, 'No events.');
+  fill('t-events', eventRows(names), 5, $('q').value.trim() && events.length ? 'No match.' : 'No events.');
 }
 
 async function getJSON(url) {
@@ -318,8 +322,14 @@ async function tick() {
     if (r.start_unix_ns !== start) reset(r.start_unix_ns);
     report = r;
     updated = Date.now();
-    await loadEvents(r.latest_event);
     failure = null;
+    try {
+      await loadEvents(r.latest_event);
+      eventsFailure = null;
+    } catch (e) {
+      console.debug('fabric events failed', e);
+      eventsFailure = e.message || String(e);
+    }
   } catch (e) {
     console.debug('fabric report failed', e);
     failure = e.message || String(e);
