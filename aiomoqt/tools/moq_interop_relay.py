@@ -4354,7 +4354,8 @@ class _RelayedTrack(FanoutTrack):
                 end_of_group=eog, first_object=first_obj, prof=prof)
             initial = header.serialize().data
             header_len = len(initial)
-            if status not in _STREAM_ENDS:
+            if status not in _STREAM_ENDS and (
+                    whole or len(payload or b"") <= _OPEN_WITH_MAX):
                 # The header and the first object open the stream together.
                 first = object_data(header, payload, exts, oid, encoded)
                 if whole:
@@ -4404,7 +4405,7 @@ class _RelayedTrack(FanoutTrack):
             if end is not None:
                 self._reset_stream(session, skey, entry)
             return True
-        # A status object on the stream just opened.
+        # A large first object or a status object, on the stream just opened.
         rest = self._forward_one(session, alias, gid, sgid, oid, payload,
                                  exts, prio, status, shape, encoded, start,
                                  lost, lane, end)
@@ -4485,6 +4486,9 @@ class _RelayedTrack(FanoutTrack):
 
 # Statuses that end a subgroup stream instead of carrying an object.
 _STREAM_ENDS = ("END", ObjectStatus.END_OF_GROUP, ObjectStatus.END_OF_TRACK)
+# Largest first object joined to its stream header, a copy per subscriber;
+# a larger one is written after it, from the bytes all subscribers share.
+_OPEN_WITH_MAX = 64 * 1024
 # _forward_one(nowait=True): the transport refused the write.
 _NOT_SENT = object()
 # TX event ring fill past which a write takes the drained path, which yields.
