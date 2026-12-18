@@ -1651,9 +1651,13 @@ class _MOQTSessionMixin:
             e = task.exception()
             if e is None:
                 return
-            if (isinstance(e, ConnectionError)
-                    and self._moqt_session_closed.done()):
-                # The session's close ended it, e.g. a refused session.
+            if isinstance(e, ConnectionError) and (
+                    self._moqt_session_closed.done()
+                    or getattr(self, 'session_closed', False) is True
+                    or getattr(getattr(self, '_quic', None), 'closed',
+                               False) is True):
+                # The session's close ended it, e.g. a refused session, or
+                # the transport's before the session saw it.
                 control_log.debug(f"MOQT: control task ended by close: {e}")
             else:
                 logger.error(f"MOQT error: control task failed with exception: {e}")
@@ -2815,7 +2819,6 @@ class _MOQTSessionMixin:
         valid_form = (dgram_type & ~0x2F) == 0 and (dgram_type & 0x10) == 0
         if (not valid_form) or dgram_type in self._D18_DGRAM_INVALID:
             error = f"invalid d18 datagram type: 0x{dgram_type:x}"
-            logger.error("MOQT error: " + error)
             self._close_session(SessionCloseCode.PROTOCOL_VIOLATION, error)
             return
         try:
@@ -2833,7 +2836,6 @@ class _MOQTSessionMixin:
         if error is None and msg.status:
             error = self._status_object_fault(msg.status, msg.extensions)
         if error is not None:
-            logger.error("MOQT error: " + error)
             self._close_session(SessionCloseCode.PROTOCOL_VIOLATION, error)
             return None
         if dgram_type & 0x08:
