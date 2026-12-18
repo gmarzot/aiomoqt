@@ -13,7 +13,7 @@ from urllib.parse import urlparse, urlsplit
 
 from aiomoqt.utils.logger import get_category_logger
 
-logger = get_category_logger("control")
+_logger = get_category_logger("control")
 
 MOQT_DEFAULT_PORT = 443
 HTTPS_DEFAULT_PORT = 443
@@ -170,7 +170,7 @@ def goaway_urls(uri: Optional[str], url: str,
     urls = []
     fault = goaway_uri_fault(uri or "")
     if fault:
-        logger.warning(f"GOAWAY: New Session URI {uri!r} not used: "
+        _logger.warning(f"GOAWAY: New Session URI {uri!r} not used: "
                        f"it must be {fault}")
     elif uri:
         scheme, _, rest = uri.partition("#")[0].partition("://")
