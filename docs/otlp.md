@@ -24,6 +24,7 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | milliseconds for each step of a POST, default 10000 |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` (default here) or `none` |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA file for an `https` collector |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` | certificate and key files (PEM, the key unencrypted) presented to an `https` collector, for mutual TLS; both or neither, read at each new connection |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` is refused |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | set or add resource attributes, such as `host.name=edge-1,region=us-east-1` |
 

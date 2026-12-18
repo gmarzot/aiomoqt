@@ -73,6 +73,9 @@ class Settings(NamedTuple):
     timeout: float
     gzip: bool
     ca_file: Optional[str]
+    # Files of the certificate presented to an https collector, and its key.
+    client_cert: Optional[str] = None
+    client_key: Optional[str] = None
 
 
 def _pairs(text: str, name: str) -> Dict[str, str]:
@@ -85,6 +88,27 @@ def _pairs(text: str, name: str) -> Dict[str, str]:
             raise ValueError(f"{name}: expected key=value entries")
         out[key.strip()] = urllib.parse.unquote(value.strip())
     return out
+
+
+def _encrypted() -> bytes:
+    """Password callback: without one OpenSSL prompts on the terminal."""
+    raise ValueError("the key is encrypted")
+
+
+def _check_client_files(cert: Tuple[str, str], key: Tuple[str, str]) -> None:
+    """Raise ValueError unless both (variable, file) are set and load."""
+    import ssl
+    if not (cert[1] and key[1]):
+        given, missing = (cert, key) if cert[1] else (key, cert)
+        raise ValueError(f"{given[0]} needs {missing[0]}")
+    try:
+        for _, path in (cert, key):
+            # Names the file that is missing or unreadable.
+            open(path, "rb").close()
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(
+            cert[1], key[1], password=_encrypted)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{cert[0]}, {key[0]}: cannot load: {e}") from None
 
 
 def settings(endpoint: str = "",
@@ -125,9 +149,14 @@ def settings(endpoint: str = "",
     name, compression = var("COMPRESSION")
     if compression not in ("", "none", "gzip"):
         raise ValueError(f"{name}={compression}: expected gzip or none")
+    cert, key = var("CLIENT_CERTIFICATE"), var("CLIENT_KEY")
+    files: Tuple[Optional[str], Optional[str]] = (None, None)
+    if parts.scheme == "https" and (cert[1] or key[1]):
+        _check_client_files(cert, key)
+        files = (cert[1], key[1])
     name, text = var("HEADERS")
     return Settings(url, _pairs(text, name), timeout, compression != "none",
-                    var("CERTIFICATE")[1] or None)
+                    var("CERTIFICATE")[1] or None, *files)
 
 
 def resource_attributes(defaults: Mapping[str, Any],
@@ -568,9 +597,12 @@ class LogExporter:
         if url.scheme == "http":
             return http.client.HTTPConnection(host, url.port, timeout=timeout)
         import ssl
-        return http.client.HTTPSConnection(
-            host, url.port, timeout=timeout,
-            context=ssl.create_default_context(cafile=self.to.ca_file))
+        context = ssl.create_default_context(cafile=self.to.ca_file)
+        if self.to.client_cert:
+            context.load_cert_chain(self.to.client_cert, self.to.client_key,
+                                    password=_encrypted)
+        return http.client.HTTPSConnection(host, url.port, timeout=timeout,
+                                           context=context)
 
     def _disconnect(self) -> None:
         conn, self._conn = self._conn, None

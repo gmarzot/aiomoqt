@@ -50,9 +50,9 @@ class Collector:
     """`script` holds replies for the next requests, each (status, headers,
     body), "hang", or "leave": 200, then it closes the connection unasked.
     After that every request gets 200. `tls` is (certificate, key) for
-    https."""
+    https; `client_ca` makes it require a client certificate it signed."""
 
-    def __init__(self, port=0, tls=None):
+    def __init__(self, port=0, tls=None, client_ca=None):
         self.script = deque()
         self.requests = []
         self.connections = 0
@@ -96,6 +96,9 @@ class Collector:
         if tls:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(*tls)
+            if client_ca:
+                context.verify_mode = ssl.CERT_REQUIRED
+                context.load_verify_locations(client_ca)
             self.server.socket = context.wrap_socket(self.server.socket,
                                                      server_side=True)
             self.url = f"https://localhost:{self.server.server_port}"

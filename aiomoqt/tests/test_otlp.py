@@ -1,7 +1,9 @@
 """OTLP export: the settings from the environment, the JSON sent, and a
 collector that is down, hangs, refuses or comes back."""
 import logging
+import shutil
 import socket
+import subprocess
 import sys
 import time
 
@@ -10,6 +12,7 @@ import pytest
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import HOSTILE, Collector, best_of_three, plain
 from aiomoqt.utils import otlp
+from aiomoqt.utils.certs import generate_self_signed
 from aiomoqt.utils.logger import TRACE
 
 _LOG = logging.getLogger("test.otlp")
@@ -27,9 +30,10 @@ def collector():
         yield c
 
 
-def _exporter(url, **kw):
+def _exporter(url, env=None, **kw):
     """Started; closed by the caller or left to its daemon thread."""
-    to = otlp.settings(url, {})._replace(timeout=kw.pop("timeout", 5.0))
+    to = otlp.settings(url, env or {})._replace(
+        timeout=kw.pop("timeout", 5.0))
     to = to._replace(gzip=kw.pop("gzip", False),
                      ca_file=kw.pop("ca_file", None))
     kw.setdefault("flush_s", 0.05)
@@ -76,7 +80,57 @@ def test_the_environment_sets_headers_timeout_and_compression():
         "OTEL_EXPORTER_OTLP_CERTIFICATE": "/ca.pem"})
     assert to.headers == {"authorization": "Bearer k", "x-a": "1"}
     assert (to.timeout, to.gzip, to.ca_file) == (1.5, False, "/ca.pem")
-    assert otlp.settings("http://c", {})[1:] == ({}, 10.0, True, None)
+    assert otlp.settings("http://c", {})[1:] == (
+        {}, 10.0, True, None, None, None)
+
+
+@pytest.fixture
+def client_files(tmp_path):
+    """A self-signed client certificate and its key."""
+    cert, key = str(tmp_path / "client.pem"), str(tmp_path / "client.key")
+    generate_self_signed(cert, key)
+    return cert, key
+
+
+def _client_env(cert, key, logs=""):
+    return {f"OTEL_EXPORTER_OTLP_{logs}CLIENT_CERTIFICATE": cert,
+            f"OTEL_EXPORTER_OTLP_{logs}CLIENT_KEY": key}
+
+
+def test_the_environment_sets_a_client_certificate(client_files):
+    cert, key = client_files
+    to = otlp.settings("https://c", {**_client_env("/other.pem", "/other.key"),
+                                     **_client_env(cert, key, "LOGS_")})
+    assert (to.client_cert, to.client_key) == (cert, key)
+    # Not used without TLS.
+    to = otlp.settings("http://c", _client_env("/none.pem", "/none.key"))
+    assert (to.client_cert, to.client_key) == (None, None)
+
+
+@pytest.mark.parametrize("files, error", [
+    (("client.pem", ""), "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE needs "
+                         "OTEL_EXPORTER_OTLP_CLIENT_KEY"),
+    (("", "client.key"), "OTEL_EXPORTER_OTLP_CLIENT_KEY needs "
+                         "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"),
+    (("missing.pem", "client.key"), "No such file or directory"),
+    (("client.pem", "client.pem"), "cannot load"),
+    (("client.pem", "other.key"), "KEY_VALUES_MISMATCH"),
+    (("client.pem", "encrypted.key"), "the key is encrypted"),
+])
+def test_a_bad_client_certificate_is_refused(files, error, client_files,
+                                             tmp_path):
+    generate_self_signed(str(tmp_path / "other.pem"),
+                         str(tmp_path / "other.key"))
+    if "encrypted.key" in files:
+        if not shutil.which("openssl"):
+            pytest.skip("needs the openssl CLI")
+        subprocess.run(["openssl", "pkey", "-in", client_files[1], "-aes256",
+                        "-passout", "pass:pw", "-out",
+                        str(tmp_path / "encrypted.key")],
+                       check=True, capture_output=True)
+    env = _client_env(*(str(tmp_path / f) if f else "" for f in files))
+    with pytest.raises(ValueError, match=error):
+        otlp.settings("https://c", env)
 
 
 @pytest.mark.parametrize("endpoint, env", [
@@ -170,6 +224,17 @@ def test_https_checks_the_certificate(caplog):
             e.close(0.5 if ca_file is None else 5)
             assert len(c.events()) == sent
     assert "SSLCertVerificationError" in caplog.text
+
+
+@requires_certs
+def test_https_presents_the_client_certificate(client_files):
+    """A collector that requires one takes the batch only with it."""
+    with Collector(tls=(CERT, KEY), client_ca=client_files[0]) as c:
+        for env, sent in (({}, 0), (_client_env(*client_files), 1)):
+            e = _exporter(c.url, env, ca_file=CERT)
+            e.put(_event())
+            e.close(0.5 if not env else 5)
+            assert (len(c.events()), e.sent) == (sent, sent)
 
 
 # -- a collector in trouble ---------------------------------------------
