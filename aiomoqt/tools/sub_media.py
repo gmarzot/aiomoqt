@@ -367,7 +367,9 @@ def parse_args():
     if not (args.url or args.listen):
         parser.error('give a URL to dial, or -Q/-W to listen for the '
                      'publisher')
-    for flag, on in (('--cert', args.cert), ('--key', args.key)):
+    for flag, on in (('--cert', args.cert), ('--key', args.key),
+                     ('--client-ca', args.client_ca),
+                     ('--client-auth', args.client_auth)):
         if on and not args.listen:
             parser.error(f'{flag} applies to -Q/-W only')
     if args.listen and args.discover:

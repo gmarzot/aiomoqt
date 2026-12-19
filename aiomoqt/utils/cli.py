@@ -31,6 +31,9 @@ addressing
                      both transports: WT CONNECT path / raw-QUIC PATH
                      setup parameter.
   --cert --key       listener TLS (add_tls; also in peering)
+  --client-ca --client-auth   listener mutual TLS (add_tls, long only):
+                     require client certificates signed by the CA;
+                     --client-auth optional admits clients without one
   udp://[@][HOST]:PORT  MPEG-TS in or out (pub_media --ts, sub_media
                      --ts-out), not a MoQT address: no grid flag takes it.
 
@@ -49,6 +52,8 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --cc-options --pacing-trains --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
                   --auth-key --auth-token-file --auth-token-type
+                  --client-cert --client-key (long only): the certificate
+                  this end presents when it dials (mutual TLS)
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
@@ -74,7 +79,8 @@ fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   moq-fabric; no -k, moq-fabric never verifies certificates.
                   aiomoqt-relay adds --peer-port and reuses its own --bind
                   --cert --key
-fabric listener   --bind -p/--port --cert --key, on the fabric tools
+fabric listener   --bind -p/--port --cert --key, on the fabric tools (no
+                  --client-ca: moq-fabric asks for no client certificate)
 fabric            fabric node + fabric listener
 help              -h/-?/--help on every tool (-? is a shell glob: quote it)
 entry point       run(main) in place of asyncio.run: Ctrl-C reaches the
@@ -506,6 +512,48 @@ def add_session(p):
     p.add_argument('--quic-debug', action='store_true',
                    help='Verbose QUIC-layer logging')
     add_auth(p)
+    add_client_cert(p)
+
+
+def add_client_cert(p):
+    """The certificate a dialer presents (mutual TLS)."""
+    p.add_argument('--client-cert', type=str, default=None, metavar='FILE',
+                   help='Client TLS certificate chain (PEM) to present to a '
+                        'server that asks for one. With --client-key')
+    p.add_argument('--client-key', type=str, default=None, metavar='FILE',
+                   help='Key (PEM, unencrypted) of --client-cert')
+
+
+def add_client_auth(p):
+    """A listener's client-certificate check (mutual TLS)."""
+    p.add_argument('--client-ca', type=str, default=None, metavar='FILE',
+                   help='Require client TLS certificates signed by this CA '
+                        '(PEM). Default: ask for none')
+    p.add_argument('--client-auth', choices=('required', 'optional'),
+                   default=None,
+                   help='With --client-ca: optional also admits clients '
+                        'that send no certificate. Default: required')
+
+
+def client_cert_kwargs(args) -> dict:
+    """MOQTClient client_cert/client_key from --client-cert/--client-key."""
+    cert = getattr(args, 'client_cert', None)
+    key = getattr(args, 'client_key', None)
+    if (cert is None) != (key is None):
+        raise SystemExit("--client-cert and --client-key: give both")
+    return {} if cert is None else {'client_cert': cert, 'client_key': key}
+
+
+def client_auth_kwargs(args) -> dict:
+    """MOQTServer client_ca/client_cert_required from --client-ca and
+    --client-auth."""
+    ca = getattr(args, 'client_ca', None)
+    mode = getattr(args, 'client_auth', None)
+    if ca is None:
+        if mode is not None:
+            raise SystemExit("--client-auth: needs --client-ca")
+        return {}
+    return {'client_ca': ca, 'client_cert_required': mode != 'optional'}
 
 
 def add_auth(p):
@@ -560,8 +608,8 @@ def auth_from_args(args, listen=False, dials=False):
 def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
     --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive, --idle-timeout and auth flags. An
-    unset flag is left out so the library default applies;
+    --max-inflight-bytes, --keepalive, --idle-timeout, auth and mutual TLS
+    flags. An unset flag is left out so the library default applies;
     --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
     as for auth_from_args."""
     kw = {}
@@ -581,6 +629,8 @@ def transport_kwargs(args, listen=False, dials=False) -> dict:
     auth = auth_from_args(args, listen, dials)
     if auth is not None:
         kw['auth'] = auth
+    kw.update(client_auth_kwargs(args) if listen
+              else client_cert_kwargs(args))
     return kw
 
 
@@ -836,11 +886,16 @@ def add_moq_fabric_listener(p, port=MOQ_FABRIC_PORT):
                    help='Bind address (default: all interfaces, IPv4 and IPv6)')
     p.add_argument('-p', '--port', type=int, default=port,
                    help=f'Listen port; 0: do not listen (default: {port})')
-    add_tls(p)
+    _add_cert_key(p)
 
 
 def add_tls(p):
-    """Listener certificate and key."""
+    """Listener certificate and key, and its client-certificate check."""
+    _add_cert_key(p)
+    add_client_auth(p)
+
+
+def _add_cert_key(p):
     p.add_argument('--cert', type=str, default=None,
                    help='Listener TLS certificate (default: certs/cert.pem '
                         'in the source tree, else a generated self-signed '

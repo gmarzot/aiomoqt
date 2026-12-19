@@ -220,7 +220,7 @@ def _transport_options(config: Dict[str, Any]) -> Dict[str, Any]:
         'congestion_control_algorithm', 'congestion_control_options',
         'packet_train_mode', 'flow_control_window', 'tx_max_queued_bytes',
         'tx_max_inflight_bytes', 'keep_alive_interval', 'idle_timeout',
-        'auth',
+        'auth', 'client_cert', 'client_key',
     ) if key in config}
 
 
