@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import ssl
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, List, Optional, Union
@@ -189,6 +190,9 @@ class MOQTClient(MOQTPeer):
         if self.use_quic:
             if self.configuration is not None:
                 cfg = self.configuration
+                # A client config, so verification follows verify_mode.
+                if not cfg.is_client:
+                    cfg = dataclasses.replace(cfg, is_client=True)
                 if cfg.server_name is None:
                     cfg.server_name = self.host
                 # Merge, don't trust blindly: a caller config that only
@@ -324,7 +328,8 @@ class MOQTClient(MOQTPeer):
                 transport = TransportContext()
             transport.start(
                 is_client=True, alpn="h3",
-                verify_peer=bool(self.verify_tls) and wt_cfg.verify_peer,
+                verify_peer=(bool(self.verify_tls)
+                             and wt_cfg.verify_mode != ssl.CERT_NONE),
                 ca_file=self.ca_file or wt_cfg.cafile,
                 **({"cert_file": cert_file, "key_file": key_file}
                    if cert_file else {}),

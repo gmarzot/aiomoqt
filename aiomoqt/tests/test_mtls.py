@@ -264,6 +264,33 @@ async def test_a_shared_webtransport_keeps_its_first_identity(pki):
         shared.close()
 
 
+@_TRANSPORTS
+async def test_a_server_role_configuration_still_verifies_the_server(
+        use_quic):
+    from aiopquic.quic.configuration import QuicConfiguration
+    port = _port(12, use_quic)
+    server = MOQTServer(host="localhost", port=port, certificate=CERT,
+                        private_key=KEY, path="/", use_quic=use_quic,
+                        supported_drafts=_DRAFT)
+    handle = await server.serve()
+
+    def client(verify):
+        return MOQTClient(_HOST, port, path="/", use_quic=use_quic,
+                          verify_tls=verify, supported_drafts=_DRAFT,
+                          configuration=QuicConfiguration(is_client=False))
+    try:
+        # The test certificate is self-signed: verifying must refuse it.
+        with pytest.raises(Exception) as err:
+            async with asyncio.timeout(15):
+                async with client(True).connect() as s:
+                    await s.client_session_init()
+        assert not isinstance(err.value, TimeoutError), err.value
+        async with client(False).connect() as s:
+            await s.client_session_init()
+    finally:
+        handle.close()
+
+
 def test_client_cert_needs_its_key(pki):
     with pytest.raises(ValueError):
         MOQTClient(_HOST, 1, client_cert=pki["alice"][0])
