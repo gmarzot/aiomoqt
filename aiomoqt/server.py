@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import socket
+import ssl
 import weakref
 from asyncio.futures import Future
 from typing import (Any, Callable, Coroutine, Iterable, List, Optional,
@@ -9,6 +10,7 @@ from typing import (Any, Callable, Coroutine, Iterable, List, Optional,
 from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.asyncio.dispatch import serve_dispatch
 from aiopquic.asyncio.webtransport import serve_webtransport
+from aiopquic._binding._transport import TransportContext
 from aiopquic.quic.configuration import QuicConfiguration
 
 from .cat import CatAuth
@@ -106,7 +108,13 @@ class MOQTServer(MOQTPeer):
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         auth: Optional[CatAuth] = None,
         session_metrics: Optional[bool] = False,
+        client_ca: Optional[str] = None,
+        client_cert_required: bool = True,
     ):
+        if client_ca is not None and not hasattr(TransportContext,
+                                                 "peer_certificate"):
+            raise RuntimeError("client_ca: this aiopquic cannot verify "
+                               "client certificates")
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
@@ -172,6 +180,10 @@ class MOQTServer(MOQTPeer):
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.
         self.max_filter_ranges = int(max_filter_ranges)
+        # Client certificates must chain to this CA (PEM); None asks for
+        # none. With client_cert_required False a client may send none.
+        self.client_ca = client_ca
+        self.client_cert_required = bool(client_cert_required)
         self._loop = asyncio.get_running_loop()
         self._server_closed: Future[Tuple[int, str]] = self._loop.create_future()
         self._next_subscribe_id = 1
@@ -222,6 +234,7 @@ class MOQTServer(MOQTPeer):
             if self.max_connections is not None:
                 cfg.max_connections = self.max_connections
             cfg.load_cert_chain(self.certificate, self.private_key)
+            self._client_auth(cfg)
             def protocol(*a, **kw):
                 return self._adopt(MOQTSessionQuic(*a, **kw, session=self))
             return aiopquic_serve(
@@ -275,6 +288,7 @@ class MOQTServer(MOQTPeer):
             wt_cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             wt_cfg.max_connections = self.max_connections
+        self._client_auth(wt_cfg)
 
         # WT-Protocol allowlist in supported_drafts order, as for raw-QUIC
         # ALPN: aiopquic selects the first one the client offered and
@@ -330,6 +344,7 @@ class MOQTServer(MOQTPeer):
             cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             cfg.max_connections = self.max_connections
+        self._client_auth(cfg)
 
         def wt_factory(transport, state):
             return self._adopt(
@@ -352,6 +367,14 @@ class MOQTServer(MOQTPeer):
             wt_supported_protocols=wt_supported,
             **self._worker_args(),
         )
+
+    def _client_auth(self, cfg: QuicConfiguration) -> None:
+        """Ask for client certificates signed by client_ca, when set."""
+        if self.client_ca is None:
+            return
+        cfg.verify_mode = (ssl.CERT_REQUIRED if self.client_cert_required
+                           else ssl.CERT_OPTIONAL)
+        cfg.cafile = self.client_ca
 
     def _worker_args(self) -> dict:
         # Omitted at 1, so an aiopquic without workers= still serves.

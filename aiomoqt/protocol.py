@@ -4858,9 +4858,11 @@ class _MOQTSessionMixin:
             cb()
 
     def _on_setup_complete(self) -> None:
+        cn = self._peer_cn()
         logger.info(f"MOQT session: setup complete: "
                     f"draft-{self.negotiated_draft} "
-                    f"({'WT' if self._is_wt else 'raw QUIC'})")
+                    f"({'WT' if self._is_wt else 'raw QUIC'})"
+                    f"{f' peer CN={cn}' if cn else ''}")
         self._sched = self.stream_scheduling
         band = self.data_stream_band(128)
         self.set_default_stream_priority(band)
@@ -5484,6 +5486,30 @@ class _MOQTSessionMixin:
             return fn(ptr) if fn is not None and ptr else None
         fn = getattr(self._quic, 'peer_address', None)
         return fn() if fn is not None else None
+
+    def peer_certificate(self, binary_form: bool = False
+                         ) -> Union[Dict[str, Any], bytes, None]:
+        """The peer's verified TLS certificate, as ssl getpeercert() gives
+        it: a dict, or the DER with `binary_form`. None when the peer sent
+        none or this aiopquic cannot report it."""
+        if self._is_wt:
+            tr = getattr(self, '_transport', None)
+            ptr = getattr(self, 'cnx_ptr', 0)
+            fn = getattr(tr, 'peer_certificate', None)
+            return fn(ptr, binary_form) if fn is not None and ptr else None
+        fn = getattr(self._quic, 'peer_certificate', None)
+        return fn(binary_form) if fn is not None else None
+
+    def _peer_cn(self) -> Optional[str]:
+        try:
+            cert = self.peer_certificate()
+        except Exception:
+            return None
+        for rdn in (cert or {}).get('subject', ()):
+            for name, value in rdn:
+                if name == 'commonName':
+                    return value
+        return None
 
     @property
     def qlog_paths(self) -> List[str]:
