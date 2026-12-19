@@ -397,7 +397,7 @@ def test_a_collector_that_comes_back_gets_what_was_queued(caplog):
 
 
 def test_retries_end(collector, monkeypatch):
-    monkeypatch.setattr(otlp, "RETRY_TOTAL_S", 0.3)
+    monkeypatch.setattr(otlp, "RETRY_TOTAL_S", 0.6)
     collector.script.extend([(503, {}, b"")] * 100)
     e = _exporter(collector.url)
     e.put(_event())
