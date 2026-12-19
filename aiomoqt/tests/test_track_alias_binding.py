@@ -87,7 +87,7 @@ def _client(port, draft=18):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("draft", [14, 16, 18])
+@pytest.mark.parametrize("draft", [16, 18])
 async def test_registry_keyed_from_subscribe_ok(draft):
     # The peer's alias (>= 1000) must be the registry key; a guessed
     # low alias must not survive the OK.
@@ -213,6 +213,7 @@ def _session_stub(draft=18):
     """Bare mixin instance with only the alias state these paths use."""
     from aiomoqt.protocol import _MOQTSessionMixin
     s = object.__new__(_MOQTSessionMixin)
+    s.is_client = False
     s._track_aliases = {}
     s._malformed_aliases = set()
     s._unbound_aliases = {}
@@ -255,6 +256,7 @@ def test_never_bound_alias_escalates_once(plog):
              if r.levelname == "WARNING" and "still unbound" in r.message]
     assert len(warns) == 1, f"expected exactly one escalation, got {len(warns)}"
     assert "track_alias=9" in warns[0].message
+    assert "the client is sending" in warns[0].message
 
 
 def test_streams_alone_do_not_escalate(plog):

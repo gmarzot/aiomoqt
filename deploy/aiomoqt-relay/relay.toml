@@ -1,11 +1,27 @@
 # aiomoqt-relay settings, read with --config. Keys are the relay's long flag
 # names (moq-interop-relay -h); flags on the command line override them.
 # Port, certificate and transports come from MOQT_* in compose.yml.
-draft = "22,20,18,16,14"
+draft = "22,20,18,16"
 watchdog = 30
 status-dir = "/status"
 log-dir = "/logs"
 control = "/status/control.sock"
 catalog-probe = true
-cache-bytes = 268435456
+cache-bytes = 2147483648
 cc-algo = "bbr"
+cc-options = "Q0.02"
+workers = 3
+stall-trace = 100
+idle-timeout = 60
+# Tracks kept flowing upstream, and cached, with no subscriber until their publisher ends them.
+active-tracks = ["openmoq/moq2ts/**", "openmoq/aiomoqt/mtt_00/*/msfts/**"]
+# moq-fabric. The host's copy also lists the nodes to dial: peer = ["HOST:PORT", ...]
+peer-port = 4442
+node-id = "aiomoqt-relay"
+# Seconds of silence before a fabric session counts as lost, on both ends (default 20).
+peer-idle-timeout = 5
+# OTLP events (no log lines) to the analytics stack; the endpoint, key and CA come from otlp/env.
+otlp = ""
+otlp-log-level = "off"
+otlp-client-address = "full"
+otlp-session-uid = true

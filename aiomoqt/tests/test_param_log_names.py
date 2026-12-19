@@ -1,13 +1,17 @@
 """Logged messages name their parameters from the negotiated draft's table:
-0x04 is MAX_CACHE_DURATION at d14/d16 and RENDEZVOUS_TIMEOUT from d18."""
+0x04 is MAX_CACHE_DURATION at d16 and RENDEZVOUS_TIMEOUT from d18."""
 from types import SimpleNamespace
 
 import pytest
 
 from aiomoqt.context import profile_for
-from aiomoqt.messages import PublishNamespace, Subscribe
+from aiomoqt.messages import ClientSetup, PublishNamespace, Subscribe
+from aiomoqt.messages.base import without_query
+from aiomoqt.messages.d18 import Setup
+from aiomoqt.messages.d20 import Setup as D20Setup
 from aiomoqt.messages.params import param_name
 from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.types import SetupParamType
 
 
 def _msg():
@@ -15,7 +19,7 @@ def _msg():
                             parameters={0x02: 100, 0x04: 5000})
 
 
-@pytest.mark.parametrize("draft", [14, 16])
+@pytest.mark.parametrize("draft", [16])
 def test_pre_d18_names(draft):
     text = _msg().describe(profile_for(draft))
     assert "MAX_CACHE_DURATION=5000" in text
@@ -49,3 +53,21 @@ def test_session_renders_at_its_draft():
     text = _MOQTSessionMixin._msgstr(fake, msg)
     assert "RENDEZVOUS_TIMEOUT=7" in text
     assert _MOQTSessionMixin._msgstr(fake, None) == "None"
+
+
+@pytest.mark.parametrize("path", ["/live?token=secret", b"/live?token=secret"])
+@pytest.mark.parametrize("make", [
+    lambda o: ClientSetup(parameters=o), lambda o: Setup(options=o),
+    lambda o: D20Setup(options=o)], ids=["d16", "d18", "d20"])
+def test_a_setup_line_leaves_out_the_path_query(make, path):
+    options = {SetupParamType.PATH: path}
+    msg = make(options)
+    for line in (str(msg), repr(msg), msg.describe()):
+        assert "secret" not in line and "token" not in line
+        assert "/live" in line
+    assert options == {SetupParamType.PATH: path}
+
+
+def test_without_query():
+    assert without_query("/a/b") == "/a/b" and without_query(b"/") == b"/"
+    assert without_query("/a?b=c?d") == "/a?..."

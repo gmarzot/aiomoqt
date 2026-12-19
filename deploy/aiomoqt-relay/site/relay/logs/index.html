@@ -16,12 +16,8 @@
 <main>
   <header class="hero">
     <div class="hero-top">
-      <a class="brand" href="/" aria-label="aiomoqt-relay home">
-        <span class="brand-text">
-          <span class="brand-name">aiomoqt-relay</span>
-          <span class="brand-sub"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span>
-        </span>
-      </a>
+      <a class="brand" href="/" aria-label="aiomoqt-relay home"><span class="brand-name">aiomoqt-relay</span></a>
+      <span class="dot" aria-hidden="true"></span>
       <span class="crumb"><a href="/private/">private</a> / relay logs</span>
     </div>
   </header>
@@ -33,15 +29,17 @@
     <label>Level <select id="level">
       <option value="0">all</option>
       <option value="20">INFO and up</option>
-      <option value="30">WARNING and up</option>
-      <option value="40">ERROR and up</option>
+      <option value="30">warnings and errors</option>
+      <option value="40">errors</option>
     </select></label>
     <label class="grow">Filter <input id="filter" type="search" placeholder="text in the line"
       autocomplete="off" spellcheck="false"></label>
     <label class="check"><input id="follow" type="checkbox" checked> Follow</label>
     <label class="check"><input id="wrap" type="checkbox"> Wrap</label>
     <button id="earlier" type="button">Load earlier</button>
-    <span class="debug-toggle" data-debug-toggle></span>
+    <span class="debug-toggle" data-relay-switch="debug"></span>
+    <span class="debug-toggle" data-relay-switch="fanout"></span>
+    <span class="debug-toggle" data-relay-drain></span>
     <a id="download" class="platform-link" href="files/relay.log" download>raw ↓</a>
   </section>
 
@@ -50,6 +48,7 @@
     <span class="jumps">
       <button type="button" class="jump" id="jump-restart" disabled>restarts <b>0</b></button>
       <button type="button" class="jump jump-error" id="jump-error" disabled>errors <b>0</b></button>
+      <button type="button" class="jump jump-warning" id="jump-warning" disabled>warnings <b>0</b></button>
       <button type="button" class="jump jump-crash" id="jump-crash" disabled>crash dumps <b>0</b></button>
     </span>
   </p>
@@ -57,9 +56,13 @@
   <div class="log-pane" id="pane" tabindex="0" role="log" aria-label="Relay log"></div>
 
   <footer>
-    <a href="/">aiomoqt-relay</a> · <a href="/private/">private</a> · <a href="../">dashboard</a> · the relay's --log-dir, times UTC ·
-    private · A Marz Research Project
-    <span data-versions></span>
+    <span class="foot-id"><a href="/">aiomoqt-relay</a> <span class="brand-sub foot-brand"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta"><a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a> · <a href="https://github.com/gmarzot/aiopquic">aiopquic</a> · <a href="https://openmoq.org">openmoq.org</a></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta" data-deployed></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta">the relay's --log-dir, times UTC</span>
   </footer>
 </main>
 </body>

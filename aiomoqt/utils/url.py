@@ -1,13 +1,13 @@
 """MoQT URL parsing utility.
 
 Scheme determines transport:
-  moqt://host:port           -> raw QUIC (ALPN: moq-00)
+  moqt://host:port           -> raw QUIC (ALPN: moqt-NN)
   https://host:port/path     -> H3/WebTransport
 
 Default ports: moqt:// -> 443, https:// -> 443
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 
 
@@ -125,3 +125,26 @@ def parse_relay_url(url: str, force_quic: bool = False,
         )
     else:
         raise ValueError(f"unsupported scheme: {scheme}:// (use moqt:// or https://)")
+
+
+def goaway_urls(uri: Optional[str], url: str,
+                used: Optional[str] = None) -> List[str]:
+    """Where to go on after a GOAWAY, in the order to try: its New Session
+    URI over the transport of `used`, the session's address (default
+    `url`); over the other transport; then `url`. The URI's scheme does not
+    matter: a server tells the two apart by ALPN. A URI without a host, or
+    none, leaves `url` alone."""
+    _, sep, rest = (uri or "").strip().partition("://")
+    urls = []
+    if sep:
+        rest = rest.split("#", 1)[0]
+        quic = parse_relay_url(used or url).use_quic
+        for s in ("moqt", "https") if quic else ("https", "moqt"):
+            try:
+                parse_relay_url(f"{s}://{rest}")
+            except ValueError:
+                continue
+            urls.append(f"{s}://{rest}")
+    if url not in urls:
+        urls.append(url)
+    return urls

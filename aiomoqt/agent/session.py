@@ -81,6 +81,15 @@ def fetch_range_to_wire(spec_start) -> Tuple[int, int, int, int]:
             spec_start.end_group, 0)
 
 
+def _request_failed(what: str, exc: BaseException) -> AgentError:
+    """AgentError for a failed request, carrying a MOQTRequestError's
+    code and reason."""
+    if isinstance(exc, MOQTRequestError):
+        return AgentError(f"{what} failed: {exc}", code=exc.error_code,
+                          reason=exc.reason)
+    return AgentError(f"{what} failed: {exc}")
+
+
 class AgentSession:
     """One connection, its readers, and its writers."""
 
@@ -114,7 +123,8 @@ class AgentSession:
 
         The reader is done once PUBLISH_DONE has arrived and every stream
         it counts has ended, or the session's PUBLISH_DONE_GRACE_S has
-        run out; `Reader.ended` says which.
+        run out; `Reader.ended` says which. A refused SUBSCRIBE raises
+        AgentError.
         """
         self._guard()
         check_supported(spec)
@@ -130,21 +140,24 @@ class AgentSession:
             self._session, "PUBLISH_DONE_GRACE_S", 5.0))
         filter_type, start_group, start_object, end_group = start_at_to_wire(
             spec.start_at)
-        ok = await self._session.subscribe(
-            namespace=spec.track.namespace,
-            track_name=spec.track.name,
-            forward=1 if spec.forward else 0,
-            filter_type=filter_type,
-            start_group=start_group,
-            start_object=start_object,
-            end_group=end_group,
-            priority=spec.priority.subscriber,
-            group_order=_GROUP_ORDERS.get(spec.priority.group_order),
-            on_object=rdr.on_object,
-            on_done=rdr.on_publish_done,
-            on_reply=lambda m: rdr.on_reply(m, self._session._profile.vi64),
-            wait_response=True,
-        )
+        try:
+            ok = await self._session.subscribe(
+                namespace=spec.track.namespace,
+                track_name=spec.track.name,
+                forward=1 if spec.forward else 0,
+                filter_type=filter_type,
+                start_group=start_group,
+                start_object=start_object,
+                end_group=end_group,
+                priority=spec.priority.subscriber,
+                group_order=_GROUP_ORDERS.get(spec.priority.group_order),
+                on_object=rdr.on_object,
+                on_done=rdr.on_publish_done,
+                on_reply=lambda m: rdr.on_reply(m, self._session._profile.vi64),
+                wait_response=True,
+            )
+        except MOQTRequestError as exc:
+            raise _request_failed(f"subscribe {name}", exc) from exc
         alias = getattr(ok, "track_alias", None)
         if alias is None:
             raise AgentError(f"reader: no track alias in the reply for {name}")
@@ -183,7 +196,7 @@ class AgentSession:
                 wait_response=True,
             )
         except MOQTRequestError as exc:
-            raise AgentError(f"fetch {name} failed: {exc}") from exc
+            raise _request_failed(f"fetch {name}", exc) from exc
         rid = ok.request_id
         rdr.request_id = rid
         self._fetches[rid] = rdr
@@ -233,7 +246,7 @@ class AgentSession:
         except Exception as exc:
             if self._announces.get(namespace) is fut:
                 del self._announces[namespace]
-            raise AgentError(f"announce {namespace} failed: {exc}") from exc
+            raise _request_failed(f"announce {namespace}", exc) from exc
 
     @property
     def writers(self) -> Dict[str, Writer]:
@@ -290,7 +303,7 @@ class AgentSession:
     async def close(self) -> None:
         """Close every reader and fetch, end each writer's track (its
         peers get PUBLISH_DONE), then withdraw the namespaces announced
-        for them: at d14/d16 an aiomoqt peer ends the whole session on
+        for them: at d16 an aiomoqt peer ends the whole session on
         PUBLISH_NAMESPACE_DONE."""
         if self._closed:
             return
