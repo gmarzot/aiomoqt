@@ -322,10 +322,23 @@ _H3_ERROR_NAMES = {
 }
 
 
+# Certificate TLS alerts (RFC 8446 §6.2), named in CRYPTO_ERROR closes.
+_TLS_CERT_ALERTS = {
+    0x2a: "bad_certificate",
+    0x2b: "unsupported_certificate",
+    0x2c: "certificate_revoked",
+    0x2d: "certificate_expired",
+    0x2e: "certificate_unknown",
+    0x30: "unknown_ca",
+    0x74: "certificate_required",
+}
+
+
 def _transport_error_name(code: int) -> Optional[str]:
     """QUIC transport error name (RFC 9000 §20.1)."""
     if 0x100 <= code <= 0x1ff:
-        return "CRYPTO_ERROR"
+        alert = _TLS_CERT_ALERTS.get(code - 0x100)
+        return f"CRYPTO_ERROR {alert}" if alert else "CRYPTO_ERROR"
     try:
         return QuicErrorCode(code).name
     except ValueError:
