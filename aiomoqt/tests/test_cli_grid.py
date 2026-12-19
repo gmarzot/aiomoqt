@@ -460,6 +460,13 @@ def test_listening_tools_take_the_mutual_tls_flags(tool):
         assert CLIENT_CERT_FLAGS <= flags
 
 
+@pytest.fixture
+def pem_files(tmp_path, monkeypatch):
+    for name in ("c.pem", "k.pem", "ca.pem"):
+        (tmp_path / name).write_text("x")
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.mark.parametrize("argv, listen, expected", [
     (["--client-cert", "c.pem", "--client-key", "k.pem"], False,
      {"client_cert": "c.pem", "client_key": "k.pem"}),
@@ -470,7 +477,7 @@ def test_listening_tools_take_the_mutual_tls_flags(tool):
      {"client_ca": "ca.pem", "client_cert_required": False}),
     (["--client-ca", "ca.pem"], False, {}),
 ])
-def test_transport_kwargs_mutual_tls(argv, listen, expected):
+def test_transport_kwargs_mutual_tls(argv, listen, expected, pem_files):
     p = argparse.ArgumentParser()
     cli.add_session(p)
     cli.add_tls(p)
@@ -479,14 +486,20 @@ def test_transport_kwargs_mutual_tls(argv, listen, expected):
     assert kw == expected
 
 
-@pytest.mark.parametrize("argv", [
-    ["--client-cert", "c.pem"], ["--client-key", "k.pem"],
-    ["--client-auth", "optional"],
+@pytest.mark.parametrize("argv, listen, message", [
+    (["--client-cert", "c.pem"], False, "give both"),
+    (["--client-key", "k.pem"], False, "give both"),
+    (["--client-auth", "optional"], True, "needs --client-ca"),
+    (["--client-cert", "c.pem", "--client-key", "gone.pem"], False,
+     "--client-key: no such file"),
+    (["--client-cert", "gone.pem", "--client-key", "k.pem"], False,
+     "--client-cert: no such file"),
+    (["--client-ca", "gone.pem"], True, "--client-ca: no such file"),
 ])
-def test_transport_kwargs_mutual_tls_refuses_half_a_setting(argv):
+def test_transport_kwargs_mutual_tls_refuses_misuse(argv, listen, message,
+                                                    pem_files):
     p = argparse.ArgumentParser()
     cli.add_session(p)
     cli.add_tls(p)
-    listen = argv[0] == "--client-auth"
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match=message):
         cli.transport_kwargs(p.parse_args(argv), listen=listen)

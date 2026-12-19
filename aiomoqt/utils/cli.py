@@ -535,13 +535,22 @@ def add_client_auth(p):
                         'that send no certificate. Default: required')
 
 
+def _pem_file(flag, path):
+    if not os.path.isfile(path):
+        raise SystemExit(f"{flag}: no such file: {path}")
+    return path
+
+
 def client_cert_kwargs(args) -> dict:
     """MOQTClient client_cert/client_key from --client-cert/--client-key."""
     cert = getattr(args, 'client_cert', None)
     key = getattr(args, 'client_key', None)
     if (cert is None) != (key is None):
         raise SystemExit("--client-cert and --client-key: give both")
-    return {} if cert is None else {'client_cert': cert, 'client_key': key}
+    if cert is None:
+        return {}
+    return {'client_cert': _pem_file('--client-cert', cert),
+            'client_key': _pem_file('--client-key', key)}
 
 
 def client_auth_kwargs(args) -> dict:
@@ -553,7 +562,8 @@ def client_auth_kwargs(args) -> dict:
         if mode is not None:
             raise SystemExit("--client-auth: needs --client-ca")
         return {}
-    return {'client_ca': ca, 'client_cert_required': mode != 'optional'}
+    return {'client_ca': _pem_file('--client-ca', ca),
+            'client_cert_required': mode != 'optional'}
 
 
 def add_auth(p):
