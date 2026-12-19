@@ -6,8 +6,9 @@ Scheme determines transport:
 
 Default ports: moqt:// -> 443, https:// -> 443
 """
+import ipaddress
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 
@@ -148,3 +149,80 @@ def goaway_urls(uri: Optional[str], url: str,
     if url not in urls:
         urls.append(url)
     return urls
+
+
+def goaway_targets(uri: Optional[str], used: str) -> List[str]:
+    """The addresses a GOAWAY's New Session URI names, in goaway_urls()
+    order for a session at `used`; none when it names no host."""
+    return [u for u in goaway_urls(uri, "", used) if u]
+
+
+def _host(host: str) -> str:
+    return host.strip("[]").rstrip(".").lower()
+
+
+def _ip(host: str):
+    try:
+        return ipaddress.ip_address(_host(host).split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def parse_goaway_follow(value: str) -> Optional[Tuple[str, ...]]:
+    """--goaway-follow: None for `any` host, () for `none`, else the hosts
+    a GOAWAY may name, each exact or `*.domain` for any name under it."""
+    word = value.strip().lower()
+    if word == "any":
+        return None
+    if word == "none":
+        return ()
+    hosts = []
+    for item in value.split(","):
+        host = _host(item.strip())
+        wild = host.startswith("*.")
+        rest = host[2:] if wild else host
+        if (not rest or "*" in rest or any(c.isspace() for c in rest)
+                or "/" in rest or rest in ("any", "none")
+                or (wild and _ip(rest) is not None)):
+            raise ValueError(f"not a host or *.domain: {item.strip()!r}")
+        hosts.append(host)
+    return tuple(hosts)
+
+
+def goaway_host_allowed(host: str,
+                        follow: Optional[Tuple[str, ...]]) -> bool:
+    """True when --goaway-follow `follow` lets a GOAWAY send us to `host`:
+    any host for None; case and a final dot aside, an exact match, or a
+    name under a `*.domain` entry. An IP address matches only itself."""
+    if follow is None:
+        return True
+    name, ip = _host(host), _ip(host)
+    for entry in follow:
+        if ip is not None:
+            if _ip(entry) == ip:
+                return True
+        elif entry.startswith("*."):
+            if name.endswith(entry[1:]):
+                return True
+        elif name == entry:
+            return True
+    return False
+
+
+def local_address(host: str) -> Optional[bool]:
+    """For an IP address, True when it is loopback, private, link-local or
+    unspecified; None for a name."""
+    ip = _ip(host)
+    if ip is None:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return (ip.is_loopback or ip.is_private or ip.is_link_local
+            or ip.is_unspecified)
+
+
+def url_origin(url: str) -> str:
+    """scheme://host:port of a relay URL, without path or query."""
+    relay = parse_relay_url(url)
+    host = f"[{relay.host}]" if ":" in relay.host else relay.host
+    scheme = "moqt" if relay.use_quic else "https"
+    return f"{scheme}://{host}:{relay.port}"
