@@ -255,8 +255,10 @@ from aiomoqt.utils.logger import (get_category_logger, get_log_level,
                                   set_log_level, step_log_level)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
 from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
+                               add_client_auth, add_client_cert,
                                add_fabric_node, add_help, add_logging,
-                               apply_logging, auth_from_args)
+                               apply_logging, auth_from_args,
+                               client_auth_kwargs, client_cert_kwargs)
 from aiomoqt.utils.url import goaway_urls, parse_relay_url
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
@@ -298,6 +300,8 @@ _upstreams: list = []
 # Upstream URLs the relay was asked to dial; an empty list means there is
 # nothing to wait for.
 _upstream_urls: list = []
+# client_cert/client_key the relay presents upstream and in its watchdog probe.
+_client_tls: dict = {}
 # id(session) -> the --upstream URL it was dialled for.
 _upstream_url: dict = {}
 # Dialled origins' QUIC idle timeout and keep-alive: the smaller idle
@@ -500,7 +504,8 @@ async def _hold_upstream(url: str, at: list, draft, auth,
                             use_quic=ep.use_quic, verify_tls=False,
                             supported_drafts=draft,
                             keep_alive_interval=UPSTREAM_KEEPALIVE_S,
-                            idle_timeout=UPSTREAM_IDLE_S, auth=auth)
+                            idle_timeout=UPSTREAM_IDLE_S, auth=auth,
+                            **_client_tls)
         up = False
         try:
             async with contextlib.AsyncExitStack() as stack:
@@ -6857,7 +6862,8 @@ def transport_settings(args) -> dict:
             "tx_max_inflight_bytes": args.max_inflight_bytes,
             "idle_timeout": args.idle_timeout,
             "auth": auth_from_args(args, listen=True,
-                                   dials=bool(args.upstream))}
+                                   dials=bool(args.upstream)),
+            **client_auth_kwargs(args)}
 
 
 def parse_args(argv=None):
@@ -6922,8 +6928,9 @@ def parse_args(argv=None):
                              "event loop stalls for SEC seconds or "
                              f"{WATCHDOG_MISSES} self-probes in a row fail "
                              "(a child process relays one object over "
-                             "loopback every SEC seconds). 0 = off "
-                             "(default).")
+                             "loopback every SEC seconds; it presents "
+                             "--client-cert, which --client-ca must accept). "
+                             "0 = off (default).")
     parser.add_argument("--stall-trace", type=float, default=0, metavar="MS",
                         help="Log the event loop thread's Python stack when "
                              "the loop has not run for MS milliseconds, and "
@@ -7160,9 +7167,15 @@ def parse_args(argv=None):
                              "Keep-alive: the lower of 1 s and a third of it. "
                              f"Default: {FABRIC_IDLE_S:g}")
     add_auth(parser)
+    add_client_auth(parser)
+    add_client_cert(parser)
     add_logging(parser)
     add_help(parser)
     args = _parse_with_config(parser, argv)
+    if (args.watchdog > 0 and args.client_ca and args.client_auth != "optional"
+            and not args.client_cert):
+        parser.error("--watchdog with --client-ca: give --client-cert and "
+                     "--client-key for its probe, or --client-auth optional")
     if args.drain_timeout is None:
         args.drain_timeout = (DRAIN_TIMEOUT_S if args.goaway_uri
                               else DRAIN_TIMEOUT_NO_URI_S)
@@ -8194,10 +8207,10 @@ class _ProbeTrack(PublishedTrack):
 
 
 async def _self_probe(host, port, use_quic, draft, timeout,
-                      full=True) -> bool:
+                      full=True, client_cert=None, client_key=None) -> bool:
     """Complete SETUP on one loopback session or, `full`, relay one object
     from a publisher session to a subscriber session under a namespace of
-    the probe's own."""
+    the probe's own. Sessions present `client_cert` when given."""
     ns = f"aiomoqt-watchdog/{os.getpid()}-{next(_probe_seq)}"
     impl = f"{WATCHDOG_IMPL}{AIOMOQT_VERSION}"
     got = asyncio.get_running_loop().create_future()
@@ -8213,7 +8226,9 @@ async def _self_probe(host, port, use_quic, draft, timeout,
                 client = MOQTClient(host, port, path="/", use_quic=use_quic,
                                     verify_tls=False, supported_drafts=draft,
                                     implementation=impl,
-                                    auth=auth_from_args(argparse.Namespace()))
+                                    auth=auth_from_args(argparse.Namespace()),
+                                    client_cert=client_cert,
+                                    client_key=client_key)
                 s = await stack.enter_async_context(client.connect())
                 await s.client_session_init()
                 sessions.append(s)
@@ -8235,14 +8250,15 @@ async def _self_probe(host, port, use_quic, draft, timeout,
         return False
 
 
-# One self-probe; argv: host, port, use_quic (1/0), draft, timeout.
+# One self-probe; argv: host, port, use_quic (1/0), draft, timeout, full
+# (1/0), client cert and key ("" for none).
 _PROBE_CHILD = (
     "import asyncio, logging, sys\n"
     "from aiomoqt.tools import moq_interop_relay as r\n"
     "logging.disable(logging.INFO)\n"
-    "h, p, q, d, t, f = sys.argv[1:]\n"
+    "h, p, q, d, t, f, c, k = sys.argv[1:]\n"
     "ok = asyncio.run(r._self_probe(h, int(p), q == '1', int(d), float(t),\n"
-    "                               f == '1'))\n"
+    "                               f == '1', c or None, k or None))\n"
     "sys.exit(0 if ok else 1)\n"
 )
 
@@ -8251,14 +8267,16 @@ async def _probe_in_child(host, port, use_quic, draft, timeout,
                           full=True, auth=None) -> bool:
     """Run one self-probe in a child process, so a crash in the probe's
     client transport cannot take the relay down. `auth` reaches it in the
-    environment, off the command line."""
+    environment, off the command line; it presents the relay's client
+    certificate."""
     env = None if auth is None else {
         **os.environ, AUTH_KEY_ENV: auth.spec,
         AUTH_TYPE_ENV: str(auth.token_type)}
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-c", _PROBE_CHILD, host, str(port),
         "1" if use_quic else "0", str(draft), str(timeout),
-        "1" if full else "0", env=env,
+        "1" if full else "0", _client_tls.get("client_cert") or "",
+        _client_tls.get("client_key") or "", env=env,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     try:
         _, err = await asyncio.wait_for(proc.communicate(), timeout + 15)
@@ -10705,6 +10723,8 @@ async def main():
     MAX_NAMESPACES_PER_SESSION = args.max_namespaces_per_session
     MAX_SUBSCRIPTIONS_PER_SESSION = args.max_subscriptions_per_session
     STREAM_SCHEDULING = args.stream_scheduling
+    _client_tls.clear()
+    _client_tls.update(client_cert_kwargs(args))
     transport = transport_settings(args)
 
     # Primary listener: WebTransport unless --quic; both with --dual.
