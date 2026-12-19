@@ -5514,14 +5514,20 @@ class _MOQTSessionMixin:
         return fn(binary_form) if fn is not None else None
 
     def _peer_cn(self) -> Optional[str]:
+        """The peer certificate's subject CN, printable, for log lines;
+        None when there is none or it cannot be read."""
         try:
             cert = self.peer_certificate()
+            for rdn in (cert or {}).get('subject', ()):
+                for name, value in rdn:
+                    if name != 'commonName':
+                        continue
+                    if isinstance(value, (bytes, bytearray)):
+                        value = bytes(value).decode('utf-8', 'replace')
+                    return ''.join(c if c.isprintable() else '?'
+                                   for c in str(value))
         except Exception:
-            return None
-        for rdn in (cert or {}).get('subject', ()):
-            for name, value in rdn:
-                if name == 'commonName':
-                    return value
+            logger.debug("MOQT: peer certificate unreadable", exc_info=True)
         return None
 
     @property

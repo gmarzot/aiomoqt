@@ -291,6 +291,32 @@ async def test_a_server_role_configuration_still_verifies_the_server(
         handle.close()
 
 
+class _Cert:
+    """A session stand-in whose peer_certificate() returns or raises."""
+
+    def __init__(self, cert):
+        self._cert = cert
+
+    def peer_certificate(self, binary_form=False):
+        if isinstance(self._cert, Exception):
+            raise self._cert
+        return self._cert
+
+
+@pytest.mark.parametrize("cert, cn", [
+    (None, None),
+    ({"subject": ((("commonName", "alice"),),)}, "alice"),
+    ({"subject": ((("commonName", b"al\xffice"),),)}, "al\ufffdice"),
+    ({"subject": ((("commonName", "a\nINFO forged"),),)}, "a?INFO forged"),
+    ({"subject": ((("organizationName", "x"),),)}, None),
+    ({"subject": "not a sequence of RDNs"}, None),
+    (ValueError("undecodable entry"), None),
+])
+def test_the_log_cn_survives_any_certificate(cert, cn):
+    from aiomoqt.protocol import _MOQTSessionMixin
+    assert _MOQTSessionMixin._peer_cn(_Cert(cert)) == cn
+
+
 def test_client_cert_needs_its_key(pki):
     with pytest.raises(ValueError):
         MOQTClient(_HOST, 1, client_cert=pki["alice"][0])
