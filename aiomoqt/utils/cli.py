@@ -76,6 +76,9 @@ fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --cert --key
 fabric listener   --bind -p/--port --cert --key, on the fabric tools
 fabric            fabric node + fabric listener
+GOAWAY follow     --goaway-follow any|none|HOST[,HOST...] (long only), on
+                  tools that follow a relay's GOAWAY: the hosts its New
+                  Session URI may send them to, each exact or *.domain
 help              -h/-?/--help on every tool (-? is a shell glob: quote it)
 entry point       run(main) in place of asyncio.run: Ctrl-C reaches the
                   main task through the event loop, between callbacks;
@@ -98,7 +101,7 @@ from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
 from aiomoqt.utils.logger import (CATEGORIES, LEVELS, configure_logging,
                                   parse_log_spec)
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import parse_goaway_follow, parse_relay_url
 
 # Defaults, one place. Powers of two, same on every tool.
 DEFAULT_OBJECT_SIZE = 4096
@@ -656,6 +659,27 @@ def add_session_metrics(p):
                         'second on the provisional .session/metrics track, '
                         'and subscribe to the peer\'s. Direct sessions only: '
                         'a relay refuses it.')
+
+
+def _goaway_follow(value):
+    try:
+        return parse_goaway_follow(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def add_goaway_follow(p):
+    """--goaway-follow: None for any host, () for none, else a tuple of
+    hosts (aiomoqt.utils.url.goaway_host_allowed())."""
+    p.add_argument('--goaway-follow', type=_goaway_follow, default=None,
+                   action=StoreGiven, metavar='any|none|HOST[,HOST...]',
+                   help='Where a relay\'s GOAWAY may send this tool: any '
+                        'host, none, or the hosts listed, each exact or '
+                        '*.domain for the names under it. A host not '
+                        'allowed is declined: the tool leaves that relay '
+                        'and redials its own URL. With a list, a loopback, '
+                        'private or link-local address is declined unless '
+                        'the own URL is one too. Default: any')
 
 
 def add_compat(p):
