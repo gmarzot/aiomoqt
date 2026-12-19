@@ -1021,7 +1021,17 @@ async def test_control_get_fabric_and_post_peer(short_dir):
                     "connect_time_us", "publishes", "active_streams",
                     "tx_streams", "tx_bytes", "tx_datagrams",
                     "rx_datagrams", "host", "port"} <= set(row)
+            assert row["tx_msgs"]["CONNECT"] == 1
+            assert row["rx_msgs"]["CONNECT_RESPONSE"] == 1
+            assert row["tx_ctrl_bytes"] > 0 and row["rx_ctrl_bytes"] > 0
+            ctl = rep["control"]
+            assert ctl["tx_msgs"]["CONNECT"] == 1
+            assert ctl["rx_bytes"] >= row["rx_ctrl_bytes"]
             assert [n["contact"] for n in rep["nodes"]] == ["pub"]
+            (best,) = rep["nodes"]
+            assert best["candidates"] == [{
+                "session": row["session"], "peer": best["best_peer"],
+                "path_metric": best["path_metric"], "hops": best["hops"]}]
             assert rep["announces"] == [{
                 "namespace": NS, "name": "video",
                 "source": relay.node_id_format(pub.node_id),

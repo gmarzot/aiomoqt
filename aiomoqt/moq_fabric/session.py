@@ -157,6 +157,9 @@ class PeerSession:
         self.closed_stamp: Optional[Stamp] = None
         self.rx_msgs: Counter = Counter()
         self.tx_msgs: Counter = Counter()
+        # Control-stream bytes, headers included.
+        self.rx_ctrl_bytes = 0
+        self.tx_ctrl_bytes = 0
         self.nodes: Dict[int, Learned] = {}
         # AnnounceInfo.key -> the first advertisement of that kind.
         self.announces: Dict[Tuple[int, int, int, bool], Learned] = {}
@@ -197,8 +200,10 @@ class PeerSession:
             log.debug(f"fabric send skipped: {msg_type.name} {self.tag} "
                       f"{describe(body)}: {self.alpn} carries scope 0 only")
             return
-        self._out.append(encode_message(msg_type, body, scoped=self.scoped))
+        data = encode_message(msg_type, body, scoped=self.scoped)
+        self._out.append(data)
         self.tx_msgs[msg_type.name] += 1
+        self.tx_ctrl_bytes += len(data)
         log.info(f"fabric send: {msg_type.name} {self.tag} {describe(body)}")
 
     def take_output(self) -> List[bytes]:
@@ -227,6 +232,7 @@ class PeerSession:
         if log.isEnabledFor(TRACE):
             log.log(TRACE, f"fabric control chunk: {self.tag} "
                     f"stream={stream_id} len={len(data)} {bytes(data).hex()}")
+        self.rx_ctrl_bytes += len(data)
         msgs = self.reader.feed(data)
         if self.reader.rejected != self._rejected_seen:
             self._rejected_seen = self.reader.rejected

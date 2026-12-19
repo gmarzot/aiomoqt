@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay's `GET /moq-fabric` counts each peer's moq-fabric control messages by type and control-stream bytes, both ways (`tx_msgs`, `rx_msgs`, `tx_ctrl_bytes`, `rx_ctrl_bytes`, on live and closed sessions), gives the totals since start (`control`), and lists every connected session's route to each node beside the best (`nodes[].candidates`).
 - `pub_media --reconnect` at a relay's GOAWAY dials the address named while the old relay publishes on, and leaves the old one once the new one has answered every track, or just before the GOAWAY Timeout; it left at once. Tracks the new relay refused are offered again 1, 2, 4 ... 30 s apart. `--goaway-follow any|none|HOST[,HOST...]` limits the hosts it follows; a host not allowed, or a relay the run already publishes to, is declined: the old relay is left by the deadline and the URL given redialled, with a GOAWAY at setup counted as a failed attempt. `--stats-json` reports each GOAWAY as a `goaway` event.
 - `PublishedTrack.answered(session)` returns once the peer on `session` has accepted the track's PUBLISH, and raises `MOQTRequestError` when it was refused or not answered.
 - A WebTransport or QUIC connection that closes under a running control task is logged at DEBUG; it showed as ERROR "control task failed". A datagram that closes the session is logged once, by the close line.
