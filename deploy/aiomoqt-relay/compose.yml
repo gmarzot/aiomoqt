@@ -44,8 +44,8 @@ services:
       # Links to the certificate, in a folder the fabric node can write its sequence numbers to.
       MOQT_CERT: /fabric/fullchain.pem
       MOQT_KEY: /fabric/privkey.pem
-      # Relay name on OTLP records, as the analytics sidecar reports it.
-      OTEL_RESOURCE_ATTRIBUTES: host.name=aiomoqt-relay.marzresearch.net
+      # Relay name and region on OTLP records, as the analytics sidecar reports them.
+      OTEL_RESOURCE_ATTRIBUTES: host.name=aiomoqt-relay.marzresearch.net,cloud.region=us-phoenix-1
     # OTEL_EXPORTER_OTLP_ENDPOINT, _HEADERS and _CERTIFICATE for relay.toml's otlp (README.md).
     env_file:
       - path: ./otlp/env
