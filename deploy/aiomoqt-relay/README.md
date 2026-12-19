@@ -279,12 +279,15 @@ into one "via moq-fabric" line.
 The relay sends an event for each session and request, and each subscription's counters every 5 s,
 to the analytics stack as OTLP (`otlp` keys in `relay.toml`, [docs/otlp.md](../../docs/otlp.md)): no
 log lines, full client addresses and session UIDs, so only to a private collector. `otlp/env`, mode
-0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key) and
-`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`; `otlp/ca.pem` is the stack's CA, which needs a
+0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key),
+`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`, and the relay's client certificate, which the collector
+requires: `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE=/otlp/client.pem` and
+`OTEL_EXPORTER_OTLP_CLIENT_KEY=/otlp/client.key`. `otlp/ca.pem` is the stack's CA, which needs a
 `keyUsage` extension (Python 3.13 and later check strictly). `otlp` is mode 0711, so the relay, which
-runs without capabilities, reads `ca.pem` but not `env`. Without `otlp/env` the records go to
-`http://localhost:4318` and are dropped. The landing page's "Data we record" says
-what is recorded; keep it in step.
+runs as root without capabilities, reads `ca.pem` and `client.pem` (mode 0644) but not `env`;
+`client.key` is owned by root, mode 0400. The relay does not start if only one of the pair is set or
+either fails to load. Without `otlp/env` the records go to `http://localhost:4318` and are dropped.
+The landing page's "Data we record" says what is recorded; keep it in step.
 
 ## Core dumps
 
