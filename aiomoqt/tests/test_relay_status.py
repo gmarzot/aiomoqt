@@ -663,6 +663,62 @@ async def test_publishing_subscriber_reports_no_loss(relay_tables, tmp_path,
     assert snap["totals"]["loss_pct"] == 0.0
 
 
+@requires_certs
+@pytest.mark.parametrize("stamped", [True, False], ids=["time_us", "none"])
+async def test_rates_hold_when_another_reader_refreshes_the_snapshot(
+        relay_tables, tmp_path, monkeypatch, stamped):
+    # aiopquic's path_quality() serves the last snapshot taken and takes a
+    # new one; a reader every 5 s (OTLP) moves what the 2 s status sees.
+    rates = (1_000_000, 250_000)
+    clock = [0.0]
+    snaps = {}
+
+    async with _relay(_PORT + 20 + stamped, True, 18) as connect:
+        for i in range(len(rates)):
+            s = await connect()
+            # The relay lists a session from its first request.
+            await s.publish_namespace(namespace=("bw", str(i)),
+                                      wait_response=True)
+        live = [i["session"] for i in relay._sessions.values()]
+        assert len(live) == len(rates)
+        rate = {id(s): r for s, r in zip(live, rates)}
+
+        def path_quality(session):
+            t = clock[0]
+            sent = int(rate[id(session)] * t)
+            snap = {"bytes_sent": sent, "bytes_received": sent // 10}
+            if stamped:
+                snap["time_us"] = int(t * 1e6)
+            got, snaps[id(session)] = snaps.get(id(session), {}), snap
+            return got
+        monkeypatch.setattr(relay, "_path_quality", path_quality)
+        status = relay._Status(str(tmp_path / "status.json"),
+                               {"started": time.time()}, [connect.handle])
+        seen = []
+        for step in range(1, 61):
+            clock[0] = step / 2
+            if step % 10 == 0:
+                for s in live:
+                    path_quality(s)
+            if step % 4 == 0:
+                seen.append(status.snapshot(clock[0], time.time()))
+        again = status.snapshot(clock[0], time.time())
+    egress = [snap["totals"]["egress_bps"] for snap in seen[2:]]
+    want = 8 * sum(rates)
+    if not stamped:
+        # Over the status interval alone, each sample is off.
+        assert max(egress) > 1.4 * want and min(egress) < 0.7 * want, egress
+        return
+    for snap in seen[2:]:
+        by_rate = sorted(s["tx_bps"] for s in snap["sessions"])
+        assert by_rate == [8 * rates[1], 8 * rates[0]], by_rate
+        assert snap["totals"]["ingress_bps"] == want // 10
+    assert egress == [want] * len(egress)
+    # A snapshot that has not moved keeps the session's last rate.
+    assert sorted(s["tx_bps"] for s in again["sessions"]) == [
+        8 * rates[1], 8 * rates[0]]
+
+
 _KINDS = ((dict, "object"), (list, "array"), (str, "string"), (bool, "bool"),
           (int, "int"), (float, "float"))
 

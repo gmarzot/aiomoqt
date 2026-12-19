@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay measures BW in/out and each session's rates in `status.json` over the time between that session's snapshots (`time_us` from aiopquic's `path_quality()`); while another reader such as `--otlp` also refreshed them, each sample was between a hundredth and twice the real rate. Without `time_us` the status interval is used, as before.
 - A WebTransport or QUIC connection that closes under a running control task is logged at DEBUG; it showed as ERROR "control task failed". A datagram that closes the session is logged once, by the close line.
 - aiomoqt-relay sends a group's first object, when it is over 64 KiB, to all subscribers from one buffer; it made a copy for each, which delayed the first frame of a 4K group with many viewers.
 - `sub_media` started on a relay that is draining goes on at the relay it names, at most three in a row; it stopped with "the peer sent GOAWAY". Not with `--ha`.
