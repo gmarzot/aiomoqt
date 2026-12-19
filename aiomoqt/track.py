@@ -523,6 +523,12 @@ def _min_nonzero(a: int, b: int) -> int:
     return min(a, b) if a and b else (a or b)
 
 
+def _answered(sub, error=None) -> None:
+    """Settle the answer to the subscription's PUBLISH (see answered())."""
+    if sub.answer is not None and not sub.answer.done():
+        sub.answer.set_result(error)
+
+
 class _FetchRefused(Exception):
     """A FETCH this track answers with REQUEST_ERROR."""
 
@@ -543,7 +549,7 @@ class _Subscription:
                  '_window', 'open_streams', 'end_status', 'senders',
                  'fill_streams', 'fills', 'filling', 'location_filter',
                  'group_order', 'object_timeout', 'subgroup_timeout', 'updated_request',
-                 'priorities', 'tasks')
+                 'priorities', 'tasks', 'answer')
 
     def __init__(self, session):
         self.session = session
@@ -592,6 +598,9 @@ class _Subscription:
         self.priorities: Dict[int, int] = {}
         # generate() producer tasks serving this subscription.
         self.tasks: set = set()
+        # The peer's answer to our latest PUBLISH: None once accepted, else
+        # the MOQTRequestError refusing it; see answered().
+        self.answer: Optional[asyncio.Future] = None
 
     @property
     def priority(self) -> int:
@@ -1413,6 +1422,7 @@ class PublishedTrack(Track):
                                alias=sub.track_alias)
             sub.forward = bool(forward)
             sub.state = TrackState.PUBLISHED
+            sub.answer = sess._loop.create_future()
             logger.info(f"Track: published {self.fqtn} "
                          f"alias={sub.track_alias} forward={forward}")
             if getattr(sess, 'negotiated_draft', 0) >= 18:
@@ -1529,6 +1539,7 @@ class PublishedTrack(Track):
         off the generator); forward=0 pauses object emission."""
         sub = self._sub_of(session, msg.request_id)
         logger.info(f"Track: PUBLISH_OK: forward={msg.forward}")
+        _answered(sub)
         if self._held_by_subscribe(sub, msg.request_id):
             return
         self._take_timeouts(sub, getattr(msg, 'parameters', None),
@@ -1538,6 +1549,26 @@ class PublishedTrack(Track):
         self._set_forward(sub, 1 if msg.forward is None else msg.forward)
         if sub.forward:
             await self._start_generating(session, "PUBLISH_OK", sub=sub)
+
+    async def answered(self, session, timeout: float = 5.0) -> None:
+        """Return once the peer on `session` has accepted this track's
+        PUBLISH, or at once when none was sent there (a SUBSCRIBE serves
+        the track, or it was not offered). Raise MOQTRequestError when the
+        peer refused it, with `response` set, or gave no answer within
+        `timeout`. A draft-16 refusal does not reach the track: it shows
+        as no answer."""
+        sub = next((s for s in self._subs if s.session is session), None)
+        if sub is None or sub.answer is None:
+            return
+        try:
+            error = await asyncio.wait_for(asyncio.shield(sub.answer),
+                                           timeout)
+        except asyncio.TimeoutError:
+            raise MOQTRequestError(
+                error_code=int(RequestErrorCode.TIMEOUT),
+                reason="no answer to PUBLISH", retry_interval=0) from None
+        if error is not None:
+            raise error
 
     async def _await_publish_reply(self, request_id: int, sub=None):
         """d18: the PUBLISH acceptance arrives as a REQUEST_OK carrying
@@ -1549,7 +1580,9 @@ class PublishedTrack(Track):
             logger.info(f"Track: PUBLISH rejected: {e}")
             if e.response is not None:
                 sub.session._unbind_request(request_id)
+            _answered(sub, e)
             return
+        _answered(sub)
         if self._held_by_subscribe(sub, request_id):
             return
         forward = getattr(reply, 'forward', None)
