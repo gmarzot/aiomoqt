@@ -11,7 +11,7 @@ package beyond aiomoqt's own.
 |---|---|---|
 | `--otlp [URL]` | off | the collector's base URL; without URL, `OTEL_EXPORTER_OTLP_ENDPOINT`, else `http://localhost:4318` |
 | `--otlp-log-level` | `info` | lowest level of the log lines sent; `off` sends events only |
-| `--otlp-stats-interval SEC` | 5 | time between a subscription's `SUB_STATS`; 0 sends none |
+| `--otlp-stats-interval SEC` | 5 | time between a subscription's stats records; 0 sends none |
 | `--otlp-client-address` | `prefix` | `full`, `prefix` (the /24 or /48) or `none` |
 | `--otlp-session-uid` | off | adds `session_uid` to every event |
 
@@ -24,6 +24,7 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | milliseconds for each step of a POST, default 10000 |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` (default here) or `none` |
 | `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA file for an `https` collector |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` | certificate and key files (PEM, the key unencrypted) presented to an `https` collector, for mutual TLS; both or neither, read at each new connection |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` is refused |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | set or add resource attributes, such as `host.name=edge-1,region=us-east-1` |
 
@@ -71,7 +72,7 @@ nothing more: `--log-dir` has the log, and the dump in `crash.log`.
 Resource: `service.name` (`aiomoqt-relay`), `service.version`, `host.name`,
 `service.instance.id` (host name and port), `relay.boot_id` (random at each
 start), `relay.started` (ms, as `relay.started` in `status.json`) and
-`relay.schema` (`aiomoqt.v1`).
+`relay.schema` (`aiomoqt.v2`).
 
 **Log lines**, scope `aiomoqt.relay.log`: the message as body, `logger.name`,
 and for an exception `exception.type`, `exception.message` and
@@ -86,13 +87,15 @@ record's `eventName` and the attribute `event.name`.
 | `session` | `SETUP`, `GOAWAY`, `SESSION_END` |
 | `request`, once answered | `SUBSCRIBE`, `PUBLISH`, `PUBLISH_NAMESPACE`, `SUBSCRIBE_NAMESPACE`, `SUBSCRIBE_TRACKS`, `TRACK_STATUS`, `REQUEST_UPDATE`; `FETCH` once its objects are through |
 | `request`, at its end | `UNSUBSCRIBE`, `PUBLISH_DONE`, `PUBLISH_NAMESPACE_DONE`, `PUBLISH_NAMESPACE_CANCEL`, `UNSUBSCRIBE_NAMESPACE`, `SUBSCRIBE_NAMESPACE_DONE`, `UNSUBSCRIBE_TRACKS`, `SUBSCRIBE_TRACKS_DONE` |
-| `periodic` | `SUB_STATS`, for each subscription, at wall-clock multiples of the interval |
+| `periodic` | `SUB_STATS`, for each subscription whose objects the relay sends (a peer's SUBSCRIBE, the relay's PUBLISH), at wall-clock multiples of the interval |
+| `periodic` | `PUB_STATS`, the same for each whose objects it receives (the relay's SUBSCRIBE, a peer's PUBLISH) |
 | `internal` | `LOG_DROPPED` |
 
 An end event is named for the side that ended the request, the subscriber's or
-the publisher's. Severity is `INFO` for status `ok` or none, `WARN` for
-`rejected` and `LOG_DROPPED`, `ERROR` for `error` and `aborted`. The
-watchdog's sessions have no events.
+the publisher's; a stats record for the direction of its objects, whatever its
+`dir`. Severity is `INFO` for status `ok` or none, `WARN` for `rejected` and
+`LOG_DROPPED`, `ERROR` for `error` and `aborted`. The watchdog's sessions have
+no events.
 
 Every record of a request has one span ID. A request that the relay sends
 while it handles a peer's, or from a task that works for it (the SUBSCRIBE to
@@ -122,13 +125,13 @@ failover or the end of a session has none.
 | `priority`, `group_order`, `forward`, `largest` | request | as requested; `oldest` or `newest` |
 | `fetch_type`, `start`, `end`, `fetch_ms` | `FETCH` | `end` is the last Object plus one, Object 0 the whole group |
 | `end_reason` | ends, `FETCH` | `unsubscribed`, `cancelled`, `done`, `fin`, `reset`, `request_error`, `session_closed`, `shutdown`, or the PUBLISH_DONE status |
-| `age_ms` | ends, `SUB_STATS` | since the answer |
+| `age_ms` | ends, periodic | since the answer |
 | `namespace_msgs`, `namespace_done_msgs` | end of a namespace request | NAMESPACE and NAMESPACE_DONE sent |
-| `objects`, `bytes`, `groups` | `FETCH`, publisher's ends and `SUB_STATS` | payload received; with `--trace-subscribers`, `objects` and `bytes` sent to a subscriber too |
+| `objects`, `bytes`, `groups` | `FETCH`, publisher's ends and `PUB_STATS` | payload received; with `--trace-subscribers`, `objects` and `bytes` sent on subscriber's ends and `SUB_STATS` too |
 | `subgroups`, `open_subgroups`, `bytes_queued`, `bytes_written` | subscriber's ends and `SUB_STATS` | streams opened and open; stream bytes given to the transport, and those it has taken from its buffer |
 | `lane_bytes`, `lane_objects`, `lane_stalls`, `lane_expired`, `shed_objects` | the same | the send lane, as in `sessions.json` |
-| `interval_start`, `interval_ms`, `d_*` | `SUB_STATS` | the interval, and the growth of each counter in it |
-| `srtt_us`, `min_rtt_us`, `cwnd`, `inflight`, `pkts_sent`, `pkts_lost` | `SUB_STATS`, `SESSION_END` | the session's transport; at a close by the peer, as last read |
+| `interval_start`, `interval_ms`, `d_*` | periodic | the interval, and the growth of each counter in it |
+| `srtt_us`, `min_rtt_us`, `cwnd`, `inflight`, `pkts_sent`, `pkts_lost` | periodic, `SESSION_END` | the session's transport; at a close by the peer, as last read |
 | `dropped` | `LOG_DROPPED` | records lost since the last one |
 
 - Counters of received data are the track's, on the request that feeds it: with

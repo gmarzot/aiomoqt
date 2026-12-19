@@ -2,6 +2,10 @@
 
 ## v0.15.0 (unreleased)
 
+- A WebTransport or QUIC connection that closes under a running control task is logged at DEBUG; it showed as ERROR "control task failed". A datagram that closes the session is logged once, by the close line.
+- aiomoqt-relay sends a group's first object, when it is over 64 KiB, to all subscribers from one buffer; it made a copy for each, which delayed the first frame of a 4K group with many viewers.
+- `sub_media` started on a relay that is draining goes on at the relay it names, at most three in a row; it stopped with "the peer sent GOAWAY". Not with `--ha`.
+- aiomoqt-relay: `connect_time_us` of a moq-fabric peer, in `GET /moq-fabric` and `status.json`, is the Unix time the session connected, as moq-fabric reports it; it was how long connecting took.
 - aiomoqt-relay can be drained while it runs: `POST /drain` on its `--control` socket sends its clients to another relay within a time limit, `DELETE /drain` takes clients again without a restart, and `GET /drain` reports it. `resume()` on a session undoes `drain()`, `MOQTServer.accept_sessions()` undoes `refuse_sessions()`.
 - moq_interop_client's publish-namespace-multi-publisher-retention, on a timeout, names the session that stalled, and no longer blames the relay for the NAMESPACE_DONE that closing its own sessions causes.
 - `sub_media` goes on when its relay sends GOAWAY, where it stopped: at the New Session URI over the transport in use (raw QUIC or WebTransport), then over the other, then at its own URL. An `https://` address is WebTransport only, and any scheme but that and `moqt://` is refused, in a relay's `--goaway-uri` too. The old relay delivers until the new one does, so no object is lost or repeated when both carry the broadcast. With `--ha` the relay is re-dialed at the same addresses; not with `--fec`.
@@ -35,7 +39,9 @@
 - aiomoqt-relay starts a Largest Object subscription (drafts 16 and 18) after the Largest its SUBSCRIBE_OK reports, also on a track it held nothing of; the joining FETCH's objects came on the subscription too.
 - `pub_media` reports a refused announcement at once and stops on Ctrl-C while the stdin or FIFO it publishes from is silent; both waited for the input's next bytes.
 - adaptive_bench `--join-burst 25,50,100` measures one burst of each size: the delay it adds for the viewers already watching, and the joiners' time to a key frame. `--join-cached`: joiners also ask for the current group's cached media.
+- `aiomoqt-relay --otlp` presents a client certificate to an `https` collector that requires one (mutual TLS), from `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY`.
 - `aiomoqt-relay --otlp [URL]` sends its log, and an event for each session and request with result and latency, to an OpenTelemetry collector (OTLP/HTTP JSON, no new dependency). Off by default; client addresses are cut to their network and `session_uid` left out unless asked for. See `docs/otlp.md`.
+- `aiomoqt-relay --otlp`: a subscription whose objects the relay receives (its SUBSCRIBE to a publisher, a peer's PUBLISH) has `PUB_STATS` records, one whose objects it sends `SUB_STATS`; all were `SUB_STATS`. `relay.schema` is `aiomoqt.v2`.
 - `SubscribedTrack.wait_closed()` and `sub_media` wait for the objects still on their way when PUBLISH_DONE or End of Track arrives, at most 5 s; a track's last objects could be lost after packet loss. `on_done` is still called at once, before `end` is set if data is outstanding. A fill whose stream opens after PUBLISH_DONE is no longer refused.
 - aiomoqt-relay no longer loses objects where a joining FETCH and the subscription meet (drafts 16 and 18), and answers a FETCH or fill with objects that arrived just after it asked for a pause from its cache.
 - moq-fabric: aiomoqt-relay in the middle of a path withdraws a set 2 s after its last use, so that the next relay keeps the last object of a group when the path moves.

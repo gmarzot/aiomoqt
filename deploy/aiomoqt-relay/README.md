@@ -12,14 +12,15 @@ dashboard, and the G5 Broadcast and G5 Player test pages. The relay is open, wit
 
 Host: `ssh ubuntu@aiomoqt-relay.marzresearch.net` (OCI, Ubuntu 24.04 aarch64,
 Docker with Compose v2). The subnet's security list opens UDP 4433-4443 and TCP 80/443; the host's
-own iptables (`/etc/iptables/rules.v4`) must also accept TCP 443 and UDP 4443. The certificate
+own iptables (`/etc/iptables/rules.v4`) must also accept TCP 443, UDP 4443 and, from each moq-fabric
+node that dials this relay, UDP 4442. The certificate
 comes from apt certbot with dns-cloudflare (`/etc/cloudflare/credentials.ini`, 0600). Its deploy
 hooks in `/etc/letsencrypt/renewal-hooks/deploy/` restart `aiomoqt-relay` and reload `relay-web` by
 name.
 
 The host is also the perf and release-gate box. UDP 4443 belongs to the public relay. A test relay
 on 5443 or up is reachable only from the host. One that takes load from another host needs a port
-in the security list's range, such as 4442, plus its own INPUT ACCEPT and the NOTRACK rules under
+in the security list's range, such as 4441, plus its own INPUT ACCEPT and the NOTRACK rules under
 "Host tuning". Before a bench that needs a quiet box, `docker stop aiomoqt-relay`, and start it
 again after.
 
@@ -32,7 +33,8 @@ compose.yml, nginx.conf, relay.toml
                           this directory
 site/index.html           landing page (site/ here)
 site/relay/, site/private/
-                          dashboard, platform, log viewer and private index (site/ here)
+                          dashboard, platform, log viewer, private index, peers and
+                          moq-fabric pages (site/ here)
 site/assets, site/g5-broadcast, site/g5-player, site/VERSION
                           moq-playa examples/dist
 status/                   status.json and platform.json, written by the relay, read-only to nginx;
@@ -41,6 +43,8 @@ status/                   status.json and platform.json, written by the relay, r
 relay-logs/               relay.log (10 MB, 4 rotations) and crash.log, written by the relay,
                           read-only to nginx
 cores/                    relay core files
+fabric/                   links to the certificate, and the fabric node's sequence numbers
+otlp/                     env (0600) and ca.pem for the OTLP events, mode 0711, not in the repo
 logs/                     nginx access log, rotated daily with 14 kept, read by GoAccess
 goaccess-db/              GoAccess databases (14 days) and each report's read position
 relay-swap.sh, relay-rollback.sh
@@ -55,15 +59,20 @@ build/                    relay image build context
 
 ## First-time setup
 
+For a new host only: the first command replaces `compose.yml` and `relay.toml`. A running relay is
+updated as under "Updating the host".
+
 Create `stats.htpasswd` before the first `up`. If it is missing, Docker creates a directory in its
 place and `/stats/` fails.
 
 ```sh
-tar -C deploy/aiomoqt-relay -cf - compose.yml nginx.conf relay.toml relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'mkdir -p ~/aiomoqt-relay && tar -C ~/aiomoqt-relay -xf -'
+tar -C deploy/aiomoqt-relay -cf - compose.yml nginx.conf relay.toml peers.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'mkdir -p ~/aiomoqt-relay && tar -C ~/aiomoqt-relay -xf -'
 ssh -t ubuntu@aiomoqt-relay.marzresearch.net
-cd ~/aiomoqt-relay && mkdir -p status relay-logs cores logs stats peers goaccess-db
+cd ~/aiomoqt-relay && mkdir -p status relay-logs cores logs stats peers goaccess-db fabric
 # The relay, GoAccess and the peer log run with no capabilities, so root must own what they write.
-sudo chown root:ubuntu status relay-logs cores stats peers goaccess-db && sudo chmod 2775 status relay-logs cores stats peers goaccess-db
+sudo chown root:ubuntu status relay-logs cores stats peers goaccess-db fabric && sudo chmod 2775 status relay-logs cores stats peers goaccess-db fabric
+# The fabric node keeps its sequence numbers beside the certificate, whose own folder is read-only.
+ln -s /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net/{fullchain,privkey}.pem fabric/
 printf 'moqadmin:%s\n' "$(openssl passwd -6)" > stats.htpasswd    # prompts for the password
 sudo apt-get install -y logrotate    # minimal images lack it
 sudo tee /etc/logrotate.d/aiomoqt-relay >/dev/null <<'ROT'
@@ -88,7 +97,27 @@ sudo apt-get install -y certbot python3-certbot-dns-cloudflare
 sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /etc/cloudflare/credentials.ini -d aiomoqt-relay.marzresearch.net
 sudo iptables -I INPUT 5 -p tcp --dport 443 -j ACCEPT
 sudo iptables -I INPUT 5 -p udp --dport 4443 -j ACCEPT
-sudo netfilter-persistent save
+sudo iptables -I INPUT 5 -p udp -s <node address> --dport 4442 -j ACCEPT    # per fabric node that dials in
+```
+
+Add the same rules to `/etc/iptables/rules.v4` by hand, as under "Host tuning". The relay takes any
+fabric node that reaches `peer-port`, so never open 4442 to everyone.
+
+## Updating the host
+
+`compose.yml` and `relay.toml` here are the live settings, except the fabric addresses: `peer` is only
+in the host's `relay.toml`. A settings change goes into this directory in the same change as on the
+host. Edit the host's file in place and run `docker compose restart relay` (`relay.toml`) or
+`docker compose up -d` (`compose.yml`); don't copy `relay.toml` over, which would drop `peer`. A host
+without the `fabric/` folder needs it first, with its links, as in the first-time setup.
+
+Pages, `nginx.conf` and scripts are copied. `compare-live.sh` shows how the host differs from this
+directory:
+
+```sh
+deploy/aiomoqt-relay/compare-live.sh    # run before and after
+tar -C deploy/aiomoqt-relay -cf - nginx.conf peers.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'tar -C ~/aiomoqt-relay -xf -'
+ssh ubuntu@aiomoqt-relay.marzresearch.net 'cd ~/aiomoqt-relay && docker compose restart web peers'
 ```
 
 ## Host tuning
@@ -110,8 +139,8 @@ so the host keeps other work from competing with them:
   sudo sh -c 'iptables-restore --test < /etc/iptables/rules.v4'    # after editing the file
   ```
 
-- **The relay outranks everything else for CPU.** It runs three workers on all three CPUs
-  (`cpuset: "0,1,2"`) at the top CPU weight (`cpu_shares: 262144`, cgroup `cpu.weight` 10000).
+- **The relay outranks everything else for CPU.** It runs its loop and three workers on all four CPUs
+  (`cpuset: "0,1,2,3"`) at the top CPU weight (`cpu_shares: 262144`, cgroup `cpu.weight` 10000).
   GoAccess and the peer log stay on CPU 0 at low weights, and SSH sessions (samplers, analysis,
   apt) run in `user.slice` at weight 10, so admin work gets only what the relay leaves.
   `host/relay-irq-affinity.sh` pins the NIC's queue interrupts to CPU 0, and
@@ -147,8 +176,9 @@ RUN pip install --no-cache-dir --no-deps --force-reinstall /tmp/aiopquic-*.whl &
 ```
 
 To run on our own Python build, make it once, then pass it as the base image and layer the wheel
-for that Python. `Dockerfile.python` builds CPython with clang 19 (tail-call interpreter, PGO, thin
-LTO, no shared libpython), tuned for this host's Neoverse N1 cores. It takes all three cores for
+for that Python. `compose.yml` needs 3.13 or later: with the default 3.12 image, remove `PYTHONMALLOC`.
+`Dockerfile.python` builds CPython with clang 19 (tail-call interpreter, PGO, thin
+LTO, no shared libpython), tuned for this host's Neoverse N1 cores. It takes all cores for
 about 12 minutes, so build it with the relay idle.
 
 ```sh
@@ -181,7 +211,7 @@ tar -C examples/dist -cf - assets g5-broadcast g5-player | ssh ubuntu@aiomoqt-re
 long flag names (`cache-bytes = 2147483648`, `catalog-probe = true`, lists for repeatable flags);
 an unknown key or a wrong type stops the relay with an error naming it. Flags added to the
 compose `command:` override the file. Port, certificate and transports stay in the `MOQT_*`
-environment. After copying an edited file over, run `docker compose restart relay`.
+environment. After editing the host's file, run `docker compose restart relay`.
 
 New subscribers are not refused for load; past saturation the relay sheds instead. `lag-limit`
 (below) keeps each viewer near live by skipping groups, and per-session caps bound its requests.
@@ -234,6 +264,28 @@ curl --unix-socket status/control.sock http://relay/drain
 curl --unix-socket status/control.sock -X DELETE http://relay/drain
 ```
 
+## moq-fabric page
+
+`/private/fabric/` shows the relay's fabric node: its links with round-trip time, uptime and traffic
+both ways, the relays it knows, the tracks it takes from or serves to the fabric, announcements
+(published here, live, withdrawing, unreachable), subscriptions, the last 100 closed links and the
+event log. It polls `GET /moq-fabric` and `GET /moq-fabric/events` on the control socket every 5 s
+through `/private/moq-fabric`, behind the same password and read-only: nginx passes GET only, and
+`/moq-fabric/peer` is not reachable. The public dashboard folds namespaces that only the fabric feeds
+into one "via moq-fabric" line.
+
+## OTLP events
+
+The relay sends an event for each session and request, and each subscription's counters every 5 s,
+to the analytics stack as OTLP (`otlp` keys in `relay.toml`, [docs/otlp.md](../../docs/otlp.md)): no
+log lines, full client addresses and session UIDs, so only to a private collector. `otlp/env`, mode
+0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key) and
+`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`; `otlp/ca.pem` is the stack's CA, which needs a
+`keyUsage` extension (Python 3.13 and later check strictly). `otlp` is mode 0711, so the relay, which
+runs without capabilities, reads `ca.pem` but not `env`. Without `otlp/env` the records go to
+`http://localhost:4318` and are dropped. The landing page's "Data we record" says
+what is recorded; keep it in step.
+
 ## Core dumps
 
 The relay runs with no core size limit and `./cores` mounted at `/cores`. Ubuntu pipes cores to
@@ -255,6 +307,7 @@ curl -s https://aiomoqt-relay.marzresearch.net/status/status.json | python3 -c '
 docker run --rm --network host --entrypoint python aiomoqt:dev -c 'import asyncio; from aiomoqt.tools import moq_interop_relay as r; print(asyncio.run(r._self_probe("127.0.0.1", 4443, True, 18, 8.0)))'
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/stats/    # 401 without the password
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/peers/    # 401 without the password
+curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/moq-fabric    # 401 too
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/relay/logs/files/relay.log    # 401 too
 ```
 

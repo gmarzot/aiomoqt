@@ -13,3 +13,15 @@ cc-options = "Q0.02"
 workers = 3
 stall-trace = 100
 idle-timeout = 60
+# Tracks kept flowing upstream, and cached, with no subscriber until their publisher ends them.
+active-tracks = ["openmoq/moq2ts/**", "openmoq/aiomoqt/mtt_00/*/msfts/**"]
+# moq-fabric. The host's copy also lists the nodes to dial: peer = ["HOST:PORT", ...]
+peer-port = 4442
+node-id = "aiomoqt-relay"
+# Seconds of silence before a fabric session counts as lost, on both ends (default 20).
+peer-idle-timeout = 5
+# OTLP events (no log lines) to the analytics stack; the endpoint, key and CA come from otlp/env.
+otlp = ""
+otlp-log-level = "off"
+otlp-client-address = "full"
+otlp-session-uid = true

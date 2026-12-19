@@ -226,6 +226,7 @@ tr.selected td { background: #24242d; }
 tr.selected td.ns code { color: var(--text); font-weight: 700; }
 .format { color: var(--dim); }
 .via { color: var(--dim); white-space: nowrap; }
+tr.fold td { color: var(--dim); }
 td .key-line { margin: 0 8px 2px 2px; vertical-align: middle; }
 .note { color: var(--faint); font-size: 12px; margin: 4px 0 0; }
 .platform-link { font-family: Inter, system-ui, sans-serif; font-size: 13px; color: var(--gold); }
@@ -303,6 +304,17 @@ td.empty { color: var(--faint); text-align: center; padding: 14px; }
 .drain-form input[type=number] { width: 5.5em; }
 .drain-form .drain-go { border-color: var(--amber); color: var(--amber); }
 .drain-note { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--dim); }
+.drain-warn { color: var(--amber); }
+
+/* moq-fabric page */
+.state-warn { color: var(--amber); font-weight: 600; }
+.fabric-page .tile[data-key="node"] .value { font-size: 20px; line-height: 1.6; }
+.fabric-page :is(#t-fabric-tracks, #t-announces, #t-subscribes) td:first-child,
+.fabric-page #t-events td.detail { white-space: normal; min-width: 28ch; }
+.fabric-page table td code { overflow-wrap: anywhere; }
+.fabric-page :is(#t-fabric-tracks, #t-events) td { vertical-align: top; }
+.fabric-page .table-wrap.scroll { max-height: 560px; overflow: auto; }
+.fabric-page .table-wrap.scroll thead th { position: sticky; top: 0; z-index: 1; background: var(--panel); }
 
 /* log viewer */
 .log-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 8px; }

@@ -1,5 +1,6 @@
 """aiomoqt-relay --otlp: an event per session and request with its result and
-latency, SUB_STATS, the log lines, and what none of them may carry."""
+latency, SUB_STATS and PUB_STATS, the log lines, and what none of them may
+carry."""
 import asyncio
 import contextlib
 import gc
@@ -119,6 +120,11 @@ async def _until(ready, timeout=10.0):
             await asyncio.sleep(0.02)
 
 
+def _stats(c):
+    """SUB_STATS and PUB_STATS, in order."""
+    return [(e, a) for e, a in c.events() if e in ("SUB_STATS", "PUB_STATS")]
+
+
 def _one(rows, **want):
     found = [a for _, a in rows
              if all(a.get(k) == v for k, v in want.items())]
@@ -231,8 +237,9 @@ async def test_fetch(use_quic, draft, monkeypatch):
 
 
 @requires_certs
-async def test_sub_stats(monkeypatch):
-    """Deltas add up to the totals, for the publisher and each viewer."""
+async def test_stats(monkeypatch):
+    """A peer's PUBLISH has PUB_STATS with the counters received, a viewer's
+    SUBSCRIBE SUB_STATS with those sent. Deltas add up to the totals."""
     with Collector() as c:
         async with _serving(c, monkeypatch) as (events, connect), \
                 connect() as pub, connect() as sub:
@@ -242,11 +249,16 @@ async def test_sub_stats(monkeypatch):
             for _ in range(3):
                 await events.sweep()
                 await asyncio.sleep(0.2)
-            await _until(lambda: len(c.events("SUB_STATS")) == 6)
-            rows = [a for _, a in c.events("SUB_STATS")]
-    sent = [a for a in rows if a["session"] == 2]
-    received = [a for a in rows if a["session"] == 1]
+            await _until(lambda: len(_stats(c)) == 6)
+            sent = [a for _, a in c.events("SUB_STATS")]
+            received = [a for _, a in c.events("PUB_STATS")]
+            rows = sent + received
+        published = _one(c.events("PUBLISH"), session=1)
+        assert c.resource()["relay.schema"] == "aiomoqt.v2"
     assert len(sent) == len(received) == 3
+    assert {(a["session"], a["dir"]) for a in sent} == {(2, "rx")}
+    assert {(a["session"], a["dir"], a["req"]) for a in received} == {
+        (1, "rx", published["req"])}
     for series, names in ((received, ("objects", "bytes", "groups")),
                           (sent, ("subgroups", "bytes_queued",
                                   "bytes_written", "shed_objects"))):
@@ -258,6 +270,51 @@ async def test_sub_stats(monkeypatch):
         assert a["srtt_us"] > 0 and a["cwnd"] > 0 and a["pkts_sent"] > 0
         assert a["interval_start"].endswith("Z") and a["interval_ms"] >= 0
     assert "objects" not in sent[0] and sent[0]["lane_bytes"] == 0
+    assert "subgroups" not in received[0]
+
+
+@requires_certs
+async def test_the_relays_subscribe_has_pub_stats(monkeypatch):
+    """The relay receives the objects of its SUBSCRIBE to a publisher."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect() as pub, connect() as sub:
+            track = _Prod(pub, _NS, "video")
+            track.attach(pub)
+            await pub.publish_namespace(_NS, wait_response=True)
+            await _sub(sub, "video", 3)
+            await events.sweep()
+            await _until(lambda: len(_stats(c)) == 2)
+    upstream = _one(c.events("SUBSCRIBE"), dir="tx")
+    received = _one(c.events("PUB_STATS"))
+    assert (received["session"], received["dir"], received["req"]) == (
+        1, "tx", upstream["req"])
+    assert received["objects"] >= 3 and "subgroups" not in received
+    sent = _one(c.events("SUB_STATS"))
+    assert (sent["session"], sent["dir"]) == (2, "rx")
+    assert sent["bytes_queued"] > 0 and "objects" not in sent
+
+
+@requires_certs
+async def test_the_relays_publish_has_sub_stats(monkeypatch):
+    """The relay sends the objects of the PUBLISH that offers a track."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect() as sub, connect() as pub:
+            await sub.subscribe_tracks("otlp", wait_response=True)
+            await _Prod(pub, _NS, "video").publish()
+            sub.publish_ok(await sub.await_publish(timeout=5))
+            await _until(lambda: len(c.events("PUBLISH")) == 2)
+            await events.sweep()
+            await _until(lambda: len(_stats(c)) == 2)
+    offered = _one(c.events("PUBLISH"), dir="tx")
+    sent = _one(c.events("SUB_STATS"))
+    assert (sent["session"], sent["dir"], sent["req"]) == (
+        1, "tx", offered["req"])
+    assert "subgroups" in sent and "objects" not in sent
+    received = _one(c.events("PUB_STATS"))
+    assert (received["session"], received["dir"]) == (2, "rx")
+    assert "objects" in received and "subgroups" not in received
 
 
 @requires_certs
@@ -452,7 +509,7 @@ async def test_a_failing_event_costs_only_itself(broken, monkeypatch, caplog):
 
 
 @requires_certs
-async def test_sub_stats_go_on_after_a_failure(monkeypatch):
+async def test_stats_go_on_after_a_failure(monkeypatch):
     """One session's, and a whole sweep's."""
     with Collector() as c:
         async with _serving(c, monkeypatch, interval=0.1) as (events, connect), \
@@ -467,8 +524,8 @@ async def test_sub_stats_go_on_after_a_failure(monkeypatch):
             monkeypatch.setattr(relayed, "_path_stats", fail)
             await events.sweep()
             assert events._failures == 1
-            await _until(lambda: {a["session"] for _, a in c.events(
-                "SUB_STATS")} == {1, 2})
+            await _until(lambda: {a["session"] for _, a in _stats(c)} == {
+                1, 2})
             sweep, left = events.sweep, [fail]
 
             async def once():
@@ -650,6 +707,8 @@ async def test_a_dead_collector_does_not_stop_the_relay(tmp_path):
     (["--otlp", "ftp://x"], {}, "endpoint"),
     (["--otlp"], {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}, "grpc"),
     (["--otlp", "--otlp-stats-interval", "-1"], {}, "--otlp-stats-interval"),
+    (["--otlp", "https://c"], {"OTEL_EXPORTER_OTLP_CLIENT_KEY": "/k.pem"},
+     "needs OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"),
 ])
 def test_bad_settings_stop_the_start(args, env, error):
     p = subprocess.run(

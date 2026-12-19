@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import signal
+import time
 
 import pytest
 
@@ -60,6 +61,8 @@ async def test_connect_and_node_learning():
         assert sb.rx_msgs[MsgType.CONNECT_RESPONSE.name] == 1
         assert sa.rx_msgs[MsgType.CONNECT.name] == 1
         assert sb.connect_ms > 0 and sa.connect_ms is not None
+        for s in (sa, sb):
+            assert 0 <= time.time_ns() // 1000 - s.connect_time_us < 30e6
         assert [rec.body.node_id for _, rec in b.learned_nodes()] == [a.node_id]
         assert [rec.body.node_id for _, rec in a.learned_nodes()] == [b.node_id]
 

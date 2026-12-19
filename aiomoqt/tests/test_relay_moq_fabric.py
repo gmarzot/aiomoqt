@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import tempfile
+import time
 
 import pytest
 
@@ -1010,6 +1011,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert row["origin"] == "dialed"
             assert row["alpn"] == "moq-fabric-02"
             assert row["status"] == "connected" and row["identified"]
+            assert 0 <= time.time() - row["connect_time_us"] / 1e6 < 30
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(
                 pub.node_id)

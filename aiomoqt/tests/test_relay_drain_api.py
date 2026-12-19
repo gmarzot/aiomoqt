@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,7 @@ from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until
 from aiomoqt.tests.test_relay_goaway_drain import (  # noqa: F401  (fixture)
     _NS, _connect, _publish_and_subscribe, relay_tables)
 from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.tools import sub_media
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import (MOQTRequestError, RequestErrorCode,
                            SessionCloseCode)
@@ -124,6 +126,84 @@ async def test_clients_move_there_and_back_without_a_restart(
     await _check_whole(net, frames, ref)
     for name in "ab":
         assert "Traceback" not in net.log(name), net.log(name)
+
+
+async def _drained(net, name, socks, to):  # noqa: F811
+    """Relay `name`, carrying the hub's tracks, drained towards `to`."""
+    net.relay(name, "--upstream", net.url("hub"), "--control", socks(name))
+    assert (await _http(socks(name), "POST", {
+        "destination": to, "timeout_ms": 5000}))[0] == 200
+
+
+@requires_certs
+@pytest.mark.parametrize("draft, quic, to_quic", [
+    (16, True, True), (18, False, True), (22, True, True),
+    (22, False, False)], ids=["d16-quic", "d18-wt-named-moqt", "d22-quic",
+                              "d22-wt"])
+async def test_sub_media_starts_on_a_draining_relay(
+        net, h264_aac, draft, quic, to_quic, socks):  # noqa: F811
+    """It starts at the relay named, and later leaves that one the same way."""
+    net.relay("hub")
+    net.relay("c", "--upstream", net.url("hub"))
+    b = net.relay("b", "--upstream", net.url("hub"), "--goaway-uri",
+                  net.url("c", to_quic))
+    await _drained(net, "a", socks, net.url("b", to_quic))
+    _publish(net, h264_aac)
+    await net.until("pub", "publishing")
+    ref = await _receive(net, net.url("hub"), draft, 60, name="ref")
+    sub, frames = await _receive(net, net.url("a", quic), draft, 7)
+    log = net.log("sub")
+    assert f"GOAWAY: going on at {net.url('b', quic)}" in log
+    assert f"relay: {net.url('b', quic)}" in log
+    b.send_signal(signal.SIGTERM)
+    assert await asyncio.to_thread(sub.wait, 30) == 0, net.log("sub")
+    assert f"relay: {net.url('c', quic)}" in net.log("sub")
+    assert "error: " not in net.log("sub"), net.log("sub")
+    await _check_whole(net, frames, ref)
+
+
+@requires_certs
+async def test_sub_media_gives_up_between_draining_relays(
+        net, h264_aac, socks):  # noqa: F811
+    net.relay("hub")
+    for here, there in ("ab", "ba"):
+        await _drained(net, here, socks, net.url(there))
+    _publish(net, h264_aac)
+    await net.until("pub", "publishing")
+    sub = net.run("sub", "sub_media", net.url("a"), "-k", "-N", "go/on",
+                  "--draft", 18, "-t", 5, "--out", net.dir / "media")
+    assert await asyncio.to_thread(sub.wait, 20) == 2, net.log("sub")
+    assert net.log("sub").count("GOAWAY: going on at") == 3, net.log("sub")
+    assert "Traceback" not in net.log("sub"), net.log("sub")
+
+
+@requires_certs
+async def test_sub_media_names_the_relay_that_does_not_answer(
+        net, socks):  # noqa: F811
+    net.relay("hub")
+    gone = f"moqt://127.0.0.1:{free_udp_port()}/"
+    await _drained(net, "a", socks, gone)
+    sub = net.run("sub", "sub_media", net.url("a"), "-k", "-N", "go/on",
+                  "--draft", 18, "-t", 5, "--out", net.dir / "media")
+    assert await asyncio.to_thread(sub.wait, 30) == 2, net.log("sub")
+    assert f"error: relay {gone}: " in net.log("sub"), net.log("sub")
+    assert "Traceback" not in net.log("sub"), net.log("sub")
+
+
+@pytest.mark.parametrize("code, comes, sent_away", [
+    (RequestErrorCode.GOING_AWAY, True, True),
+    (RequestErrorCode.INTERNAL_ERROR, True, True),
+    (RequestErrorCode.GOING_AWAY, False, False),
+    (RequestErrorCode.DOES_NOT_EXIST, True, False)])
+async def test_a_refusal_can_come_before_its_goaway(
+        code, comes, sent_away, monkeypatch):
+    monkeypatch.setattr(sub_media, "_GOAWAY_WAIT_S", 0.2)
+    session = SimpleNamespace(goaway_received=None)
+    if comes:
+        asyncio.get_running_loop().call_later(
+            0.05, setattr, session, "goaway_received", object())
+    e = MOQTRequestError(error_code=int(code), reason="", retry_interval=0)
+    assert await sub_media._sent_away(session, e) is sent_away
 
 
 # -- one relay -----------------------------------------------------------
