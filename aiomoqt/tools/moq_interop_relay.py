@@ -8455,6 +8455,23 @@ def _path_quality(session) -> dict:
         return {}
 
 
+def _session_rates(d, at, last, dt):
+    """(tx, rx) bit/s of a session from its byte deltas `d`, over the time
+    between its two snapshots (time_us), else over the status interval
+    `dt`; the last rates when its snapshot has not moved, None on the
+    first."""
+    if last is None:
+        return None
+    if at is not None and last[1] is not None:
+        span = (at - last[1]) / 1e6
+        if span <= 0:
+            return last[2]
+        return round(d[0] * 8 / span), round(d[1] * 8 / span)
+    if not dt:
+        return None
+    return round(d[0] * 8 / dt), round(d[1] * 8 / dt)
+
+
 def _ns_str(ns) -> str:
     return "/".join(p.decode(errors="replace") for p in ns)
 
@@ -8642,7 +8659,8 @@ class _Status:
         self._ns_peak: dict[tuple, int] = {}
         # id(track) -> (bytes in, bytes out, drops) at the last sample.
         self._track_prev: dict[int, tuple] = {}
-        # id(session) -> (bytes sent, bytes received, packets sent, lost).
+        # id(session) -> ((bytes sent, bytes received, packets sent, lost,
+        # spurious losses), its snapshot's time_us, (tx, rx) bit/s).
         self._quic_prev: dict[int, tuple] = {}
         self._delivered = 0
         self._drops = 0
@@ -8849,11 +8867,14 @@ class _Status:
             cur = (pq.get("bytes_sent", 0), pq.get("bytes_received", 0),
                    pq.get("sent", 0), pq.get("lost", 0),
                    pq.get("spurious_losses", 0))
+            at = pq.get("time_us")
             last = self._quic_prev.get(id(s))
-            quic[id(s)] = cur
-            d = ([max(0, c - p) for c, p in zip(cur, last)]
+            d = ([max(0, c - p) for c, p in zip(cur, last[0])]
                  if last is not None else [0, 0, 0, 0, 0])
-            tx, rx = tx + d[0], rx + d[1]
+            rates = _session_rates(d, at, last, dt)
+            quic[id(s)] = (cur, at, rates)
+            if rates is not None:
+                tx, rx = tx + rates[0], rx + rates[1]
             # Loss counts on delivery only: toward a publisher the relay sends
             # mostly ACK-only packets, which picoquic counts lost unacked, and
             # a session that also publishes can't split its count by direction.
@@ -8874,8 +8895,8 @@ class _Status:
                 "rtt_ms": round(rtt, 1) if rtt is not None else None,
                 "rtt_min_ms": (round(pq["rtt_min"] / 1000, 1)
                                if pq.get("rtt_min") else None),
-                "tx_bps": bps(d[0]) if last is not None else None,
-                "rx_bps": bps(d[1]) if last is not None else None,
+                "tx_bps": rates[0] if rates is not None else None,
+                "rx_bps": rates[1] if rates is not None else None,
                 "loss_pct": (round(100 * real / d[2], 2)
                              if delivery and d[2] else None),
                 "spurious_pct": (round(100 * d[4] / d[2], 2)
@@ -8916,7 +8937,8 @@ class _Status:
             "subscribers": len(subs),
             "subscriptions": sum(r["subscribers"] for _, r in tracks),
             "subscribers_peak": None,
-            "ingress_bps": bps(rx), "egress_bps": bps(tx),
+            "ingress_bps": rx if dt else None,
+            "egress_bps": tx if dt else None,
             "media_in_bps": media_in, "media_out_bps": media_out,
             "objects_in_per_s": (None if dt is None else round(
                 sum(r["objects_per_s"] or 0 for _, r in tracks), 1)),
