@@ -909,7 +909,12 @@ class PublishedTrack(Track):
     async def produce(self, out) -> None:
         """Override to write the track's objects to `out` with
         `out.write(group_id, object_id, payload, extensions=…,
-        group_start=…)`. Called once however many peers there are.
+        group_start=…, end_of_group=…, subgroup_start=…)`. Called once
+        however many peers there are. `group_start` opens a group;
+        `end_of_group` makes the object its group's last: a PER_GROUP
+        track ends the group's stream with it, a DATAGRAM track sets its
+        END_OF_GROUP bit. On a PER_GROUP track `subgroup_start` opens a
+        new subgroup on its own stream, its Subgroup ID the object's.
         `extensions` may be a callable taking the peer's session, for
         properties whose encoding depends on the peer."""
         raise NotImplementedError
