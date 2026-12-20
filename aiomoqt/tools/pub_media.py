@@ -2258,26 +2258,34 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
 
 
 class _PubMetrics:
-    """--analytics: the publisher metric sets of one relay session:
-    session, transport, and per media track outbound-track (what this
-    session was sent) and media-source (what the source gave)."""
+    """--analytics: the publisher metric sets of the endpoint's session
+    `n`, counted from when this is made: session, transport, and per
+    media track outbound-track (what this session was sent) and
+    media-source (what the source gave). With `simulate`, the values
+    modelled from object counts and the catalog too: frames, key frames,
+    frame rate and frame size."""
 
-    def __init__(self, ep, pub: FanoutPublisher, stats: dict):
-        self.session, self.setup_s = ep.session, ep.setup_s
-        self.pub, self.stats = pub, stats
+    def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
+                 simulate: bool = False):
+        self.session, self.n = ep.session, n
+        self.sessions = analytics.SessionSets(ep.session, n, ep.setup_s)
+        self.pub, self.stats, self.simulate = pub, stats, simulate
         self.sent = _RelaySent([ep])
         self._rates: Dict[str, analytics.Rate] = {}
         self._frames: Dict[str, tuple] = {}
+        # name -> (objects, groups) the source gave before this was made.
+        self._base = {name: (st.objects, st.groups)
+                      for name, st in stats.items()}
 
     def __call__(self, now_ms: int) -> list:
-        s = self.session
-        sets = [analytics.session_set(s, now_ms, self.setup_s),
-                analytics.transport_set(s, now_ms)]
-        ns = self.pub.namespace.split('/')
+        sets = self.sessions(now_ms)
+        sid, n = self.sessions.id, self.n
         for name, row in self.sent.take(self.pub.tracks).items():
+            track = self.pub.tracks[name]
             sets.append(analytics.metric_set(
-                'outbound-track', f'OT:{name}', now_ms, namespace=ns,
-                trackName=name, sessionId='S1', objectsSent=row[0][0],
+                'outbound-track', analytics.label('outbound-track', n, name),
+                now_ms, namespace=track.namespace.split('/'),
+                trackName=name, sessionId=sid, objectsSent=row[0][0],
                 bytesSent=row[0][1]))
         catalog = self.pub.catalog_track.catalog
         for name, st in list(self.stats.items()):
@@ -2285,34 +2293,42 @@ class _PubMetrics:
             if entry is None or name not in self.pub.tracks:
                 continue
             rate = self._rates.setdefault(name, analytics.Rate())
+            media = dict(
+                trackId=analytics.label('outbound-track', n, name),
+                kind=entry.role, codec=entry.codec,
+                bitrate=rate.take(st.bytes, now_ms))
             video = (entry.role == 'video'
                      and entry.packaging != PACKAGING_MPEG2TS)
-            fps = None
-            if video:
+            if self.simulate and video:
+                objects, groups = self._base.setdefault(name, (0, 0))
+                fps = None
                 last = self._frames.get(name)
                 if last is not None and now_ms > last[1]:
                     fps = (st.objects - last[0]) * 1000 / (now_ms - last[1])
                 self._frames[name] = (st.objects, now_ms)
+                media.update(framesEncoded=st.objects - objects,
+                             keyFramesEncoded=st.groups - groups,
+                             framesPerSecond=fps, frameWidth=entry.width,
+                             frameHeight=entry.height)
             sets.append(analytics.metric_set(
-                'media-source', f'MS:{name}', now_ms, trackId=f'OT:{name}',
-                kind=entry.role, codec=entry.codec,
-                bitrate=rate.take(st.bytes, now_ms),
-                framesEncoded=st.objects if video else None,
-                keyFramesEncoded=st.groups if video else None,
-                framesPerSecond=fps, width=entry.width,
-                height=entry.height))
+                'media-source', analytics.label('media-source', n, name),
+                now_ms, **media))
         return sets
 
 
 async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
                            args) -> None:
-    """--analytics: report on the endpoint's session."""
+    """--analytics: report on the endpoint's session, as the same
+    reporter as on its sessions before."""
     if not args.analytics or ep.session is None:
         return
+    ep.sessions += 1
     r = analytics.AnalyticsReporter(
         ep.session, _analytics_namespace(args), 'publisher',
-        _PubMetrics(ep, pub, stats), track=args.analytics_track,
-        interval_ms=args.analytics_interval)
+        _PubMetrics(ep, ep.sessions, pub, stats, args.simulate_player),
+        track=args.analytics_track, interval_ms=args.analytics_interval,
+        reporter_id=ep.reporter_id, sequence=ep.sequence,
+        simulated=args.simulate_player)
     try:
         await r.start()
     except Exception as e:
@@ -2356,6 +2372,11 @@ class _Endpoint:
         # Seconds from dial to MoQT setup complete.
         self.setup_s: Optional[float] = None
         self.analytics: Optional[analytics.AnalyticsReporter] = None
+        # --analytics: one reporter for the run, its sessions counted and
+        # its reports numbered across them.
+        self.reporter_id = analytics.new_reporter_id()
+        self.sessions = 0
+        self.sequence = 0
         # --reconnect: the next redial's delay, and when the session was
         # set up.
         self.retry_s = 1.0
@@ -2482,6 +2503,7 @@ class _Endpoint:
                 task.cancel()
         self._metrics = self._offer = None
         if self.analytics is not None:
+            self.sequence = self.analytics.sequence
             self.analytics.close()
             self.analytics = None
         if stack is not None:

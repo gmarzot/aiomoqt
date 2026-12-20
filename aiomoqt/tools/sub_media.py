@@ -1738,70 +1738,137 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
 
 
 class _SubMetrics:
-    """The subscriber metric sets of the media session: session,
-    transport, per track received inbound-track and inbound-media, and
-    playback for an mpeg2ts track played out on its PCR."""
+    """The subscriber metric sets of the reporter's session `n`, counted
+    from when this is made: session, transport, and per track subscribed
+    inbound-track, subscription and inbound-media. With `simulate`, the
+    values modelled from object counts, the catalog and the PCR playout
+    model too: frames, frame size and jitter, and playback for an
+    mpeg2ts track played out on its PCR."""
 
-    def __init__(self, session, setup_s: Optional[float],
-                 sub: MediaSubscriber, inbound: analytics.InboundCounters,
-                 lane: _TsLane):
-        self.session, self.setup_s = session, setup_s
-        self.sub, self.inbound, self.lane = sub, inbound, lane
+    def __init__(self, session, n: int, setup_s: Optional[float],
+                 sub: MediaSubscriber, lane: _TsLane,
+                 simulate: bool = False):
+        self.session, self.n = session, n
+        self.sessions = analytics.SessionSets(session, n, setup_s)
+        self.sub, self.lane, self.simulate = sub, lane, simulate
+        self.inbound = analytics.InboundCounters()
         self._rates: Dict[str, analytics.Rate] = {}
+        # name -> (track, its own counts when this was made).
+        self._base = {name: (t, _track_counts(t))
+                      for name, t in sub.tracks.items()}
+
+    def _since(self, name: str, track) -> Dict[str, int]:
+        """`track`'s own counts since this was made."""
+        now = _track_counts(track)
+        base = self._base.get(name)
+        if base is None or base[0] is not track:
+            base = self._base[name] = (track, dict.fromkeys(now, 0))
+        return {k: v - base[1][k] for k, v in now.items()}
+
+    def _subscription(self, name: str, track):
+        """The subscription that carries `track` on this session: the
+        track's own, or a feed's."""
+        feeds = self.sub.feeds
+        if feeds is None:
+            return track if track.session is self.session else None
+        tf = feeds.tracks.get(name) if isinstance(feeds, MediaFeeds) else feeds
+        if tf is None:
+            return None
+        return next((f.sub for f in tf.feeds.values()
+                     if f.session is self.session and f.sub is not None),
+                    None)
 
     def __call__(self, now_ms: int) -> list:
-        s, catalog = self.session, self.sub.catalog
-        sets = [analytics.session_set(s, now_ms, self.setup_s),
-                analytics.transport_set(s, now_ms)]
+        sets = self.sessions(now_ms)
+        sid, n, sub = self.sessions.id, self.n, self.sub
+        catalog = sub.catalog
         lane, p = self.lane, self.lane.player
-        for name in self.inbound.names():
-            snap = self.inbound.snapshot(name) or {}
+        sim = self.simulate
+        ext = analytics.ext
+        for name in dict.fromkeys([*sub.tracks, *self.inbound.names()]):
+            track = sub.tracks.get(name)
             entry = catalog.find(name) if catalog is not None else None
-            track = self.sub.tracks.get(name)
-            order = getattr(track, 'order', None)
-            if order is not None:
-                snap.update(objectsLost=order.skipped,
-                            objectsLate=order.late)
-                if getattr(track, 'repair_s', 0):
-                    snap.update(repairRequests=track.repairs,
-                                objectsRepaired=track.repaired,
-                                objectsRepairedLate=order.late_fetched)
-            ns = entry.namespace if entry is not None else None
+            ns = (track.namespace if track is not None
+                  else entry.namespace if entry is not None
+                  and entry.namespace else sub.namespace)
+            ref = dict(namespace=ns.split('/'), trackName=name,
+                       sessionId=sid)
+            it = analytics.label('inbound-track', n, name)
+            snap = self.inbound.snapshot(name)
+            if sub.feeds is not None:
+                # The relays' merge drops repeats unseen.
+                del snap['duplicateCount']
+            own = self._since(name, track) if track is not None else {}
+            if 'lost' in own:
+                snap.update(objectsLost=own['lost'],
+                            objectsLate=own['late'])
+            if 'repairs' in own:
+                snap[ext('objectsRepaired')] = own['repaired']
+                snap[ext('objectsRepairedLate')] = own['repaired_late']
             sets.append(analytics.metric_set(
-                'inbound-track', f'IT:{name}', now_ms,
-                namespace=ns.split('/') if ns else None, trackName=name,
-                sessionId='S1', **snap))
+                'inbound-track', it, now_ms, **ref, **snap))
+            req = (self._subscription(name, track) if track is not None
+                   else None)
+            if req is not None and req.request_id is not None:
+                sets.append(analytics.metric_set(
+                    'subscription',
+                    analytics.label('subscription', n, req.request_id),
+                    now_ms, **ref, trackId=it, requestId=req.request_id,
+                    state=analytics.subscription_state(req),
+                    repairRequestCount=own.get('repairs')))
             if entry is None:
                 continue
             rate = self._rates.setdefault(name, analytics.Rate())
-            video = (entry.role == 'video'
-                     and entry.packaging != PACKAGING_MPEG2TS)
-            # The MPEG-TS playout model's PCR jitter.
-            jitter = (p._jitter / 1e9 if p is not None and name == lane.name
-                      else None)
+            media = dict(trackId=it, kind=entry.role, codec=entry.codec,
+                         bitrate=rate.take(snap['bytesReceived'], now_ms))
+            if sim:
+                video = (entry.role == 'video'
+                         and entry.packaging != PACKAGING_MPEG2TS)
+                # The MPEG-TS playout model's PCR jitter.
+                jitter = (p._jitter / 1e9
+                          if p is not None and name == lane.name else None)
+                media.update(
+                    framesReceived=snap['objectsReceived'] if video else None,
+                    jitter=jitter,
+                    frameWidth=entry.width if video else None,
+                    frameHeight=entry.height if video else None)
             sets.append(analytics.metric_set(
-                'inbound-media', f'IM:{name}', now_ms, trackId=f'IT:{name}',
-                kind=entry.role, codec=entry.codec,
-                bitrate=rate.take(snap.get('bytesReceived', 0), now_ms),
-                framesReceived=snap.get('objectsReceived') if video else None,
-                jitter=jitter, width=entry.width if video else None,
-                height=entry.height if video else None))
+                'inbound-media', analytics.label('inbound-media', n, name),
+                now_ms, **media))
         m = p.model if p is not None else None
-        if m is not None and lane.name:
+        if sim and m is not None and lane.name:
             sets.append(analytics.metric_set(
-                'playback', 'P1', now_ms, trackIds=[f'IT:{lane.name}'],
+                'playback', analytics.label('playback', 1), now_ms,
+                trackIds=[analytics.label('inbound-track', n, lane.name)],
                 state='playing' if m.last is not None else 'startup',
                 targetLatency=p.buffer_ms / 1000, stallCount=m.breaks,
-                totalStallTime=m.break_ns / 1e9, rebuffers=m.rebuffers,
-                packetsLate=m.late))
+                totalStallTime=m.break_ns / 1e9,
+                **{ext('rebuffers'): m.rebuffers,
+                   ext('packetsLate'): m.late}))
         return sets
 
 
-async def _start_analytics(args, session, catalog, collect):
+def _track_counts(track) -> Dict[str, int]:
+    """A subscribed track's own counts: an mpeg2ts track's objects passed
+    over (lost) and arriving after that (late), and with repair its
+    FETCHes, the objects they placed and those that came too late."""
+    out: Dict[str, int] = {}
+    order = getattr(track, 'order', None)
+    if order is not None:
+        out.update(lost=order.skipped_objects, late=order.lost_late)
+        if getattr(track, 'repair_s', 0):
+            out.update(repairs=track.repairs, repaired=track.repaired,
+                       repaired_late=order.late_fetched)
+    return out
+
+
+async def _start_analytics(args, session, catalog, collect,
+                           reporter_id: str, sequence: int = 0):
     """--analytics auto: (reporter, collector stack) reporting as the
     catalog's analytics entry asks, on `session` or, with a
-    connectionURI the policy allows, on a session of its own; None
-    when it asks for nothing or cannot be served."""
+    connectionURI the policy allows, on a session of its own, from
+    report `sequence` on; None when it asks for nothing or cannot be
+    served."""
     request = analytics.find_request(catalog.publishTracks, args.namespace)
     if request is None:
         return None
@@ -1839,7 +1906,9 @@ async def _start_analytics(args, session, catalog, collect):
             return None
     r = analytics.AnalyticsReporter(
         on, request.namespace, 'subscriber', collect, track=request.track,
-        interval_ms=request.interval_ms, metric_sets=request.metric_sets)
+        interval_ms=request.interval_ms, metric_sets=request.metric_sets,
+        reporter_id=reporter_id, sequence=sequence,
+        simulated=args.simulate_player)
     await r.start()
     _status(f"  analytics: {r.fqtn} every {request.interval_ms} ms"
             + (f" to {uri}" if uri else ""))
@@ -1872,16 +1941,19 @@ async def run(args):
     frame_log = None
     lane = _TsLane(args)
     sub = None
-    inbound = analytics.InboundCounters()
+    # The counters of the session reported on, while reporting.
+    counting: Optional[analytics.InboundCounters] = None
+    reporter_id = analytics.new_reporter_id()
+    sessions = 1
     reporting = None
     complete = asyncio.Event()
     last_rx = [0.0]
 
     def _rx(name, msg, _recv_us, group_id, _subgroup_id, frame):
         last_rx[0] = time.monotonic()
-        if frame is not None:
-            inbound.record(name, group_id, msg.object_id,
-                           len(frame.payload))
+        if frame is not None and counting is not None:
+            counting.record(name, group_id, msg.object_id,
+                            len(frame.payload))
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -1989,6 +2061,8 @@ async def run(args):
             old = sub.tracks.get(entry.name)
             if old is not None and getattr(old, 'ended', False):
                 sub.tracks.pop(entry.name)
+                if counting is not None:
+                    counting.restart(entry.name)
             try:
                 track = await sub.subscribe_track(entry)
             except Exception as e:
@@ -2080,9 +2154,13 @@ async def run(args):
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
             metrics.start()
         if args.analytics == 'auto':
-            reporting = await _start_analytics(
-                args, session, catalog,
-                _SubMetrics(session, setup_s, sub, inbound, lane))
+            collect = _SubMetrics(session, sessions, setup_s, sub, lane,
+                                  args.simulate_player)
+            counting = collect.inbound
+            reporting = await _start_analytics(args, session, catalog,
+                                               collect, reporter_id)
+            if reporting is None:
+                counting = None
         report = _open_report(
             args.report, csv_header=not ts_mode,
             extra=_SessionMetrics.columns() if metrics is not None else ())
@@ -2111,15 +2189,22 @@ async def run(args):
                     "-flags low_delay -probesize 32 -f h264 -i -")
 
         async def _moved(now_on):
-            nonlocal reporting
+            nonlocal reporting, counting, sessions
             if metrics is not None:
                 metrics.rebind(now_on)
             if reporting is not None:
+                sequence = reporting[0].sequence
                 with contextlib.suppress(Exception):
                     await _stop_analytics(reporting)
+                sessions += 1
+                collect = _SubMetrics(now_on, sessions, None, sub, lane,
+                                      args.simulate_player)
+                counting = collect.inbound
                 reporting = await _start_analytics(
-                    args, now_on, sub.catalog,
-                    _SubMetrics(now_on, setup_s, sub, inbound, lane))
+                    args, now_on, sub.catalog, collect, reporter_id,
+                    sequence)
+                if reporting is None:
+                    counting = None
         # A track with --fec repair stays with its session.
         if feeds is None and not getattr(args, 'fec', False):
             follows.append(_Follow(args, session, sub, MediaFeeds(

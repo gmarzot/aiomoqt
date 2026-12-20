@@ -11,12 +11,15 @@ media time is due its arrival plus the budget.
 from __future__ import annotations
 
 import heapq
-from typing import Any, Dict, List, Optional, Set, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 # Longest a later group waits on the open one without a budget: long
 # enough for a group tail retransmitted at a few hundred ms RTT. Its
 # stream end releases it.
 HOLD_S = 0.5
+# Runs of objects passed over remembered, for `lost_late`.
+LOST_KEPT = 256
 
 
 class MediaOrder:
@@ -39,9 +42,10 @@ class MediaOrder:
     dropped (`late`; `late_fetched` for a repaired one). Items are
     opaque; None stands for a rejected object.
 
-    `skipped_objects` counts the objects timeout() and cut() pass over.
-    The tail of a group left before its end is of unknown length:
-    `short_groups` counts those groups.
+    `skipped_objects` counts the objects timeout() and cut() pass over;
+    `lost_late` those of them that arrive later, once each. The tail of
+    a group left before its end is of unknown length: `short_groups`
+    counts those groups.
 
     A group may hold several subgroups, each starting at an object
     pushed with `start`. cut() marks the rest of one as lost. With a
@@ -79,7 +83,10 @@ class MediaOrder:
         self.early = 0
         self.skipped = 0
         self.skipped_objects = 0
+        self.lost_late = 0
         self.short_groups = 0
+        # (group, first, end) of the objects first to end - 1 passed over.
+        self._lost: Deque[Tuple[int, int, int]] = deque(maxlen=LOST_KEPT)
 
     @property
     def span(self) -> float:
@@ -138,6 +145,7 @@ class MediaOrder:
         self.drain()
         self._ended.clear()
         self._waiting.clear()
+        self._lost.clear()
         self._begin(group, obj)
 
     def _begin(self, group: int, obj: int) -> None:
@@ -176,6 +184,7 @@ class MediaOrder:
                 self._last_due = due
         cur = self._group
         if group < cur or (group == cur and obj < self._next):
+            self._arrived_late(group, obj)
             if budget is not None and (group, obj) < self._start:
                 self.early += 1
             elif fetched:
@@ -275,6 +284,9 @@ class MediaOrder:
 
     def _jump(self, group: int, obj: int) -> None:
         """Go on at Location {group, obj}, counting what is passed over."""
+        first = self._next if group == self._group else 0
+        if obj > first:
+            self._lost.append((group, first, obj))
         if group == self._group:
             self.skipped_objects += obj - self._next
             self._next = obj
@@ -282,6 +294,17 @@ class MediaOrder:
         self.skipped_objects += obj
         self.short_groups += not self._done
         self._group, self._next, self._done = group, obj, False
+
+    def _arrived_late(self, group: int, obj: int) -> None:
+        """Count an object passed over that arrives now, once."""
+        lost = self._lost
+        for i, (g, first, end) in enumerate(lost):
+            if g == group and first <= obj < end:
+                del lost[i]
+                lost.extend(r for r in ((g, first, obj), (g, obj + 1, end))
+                            if r[1] < r[2])
+                self.lost_late += 1
+                return
 
     def gap(self) -> Optional[Tuple[int, int, int]]:
         """(group, first, end) of the objects the order waits for: first
