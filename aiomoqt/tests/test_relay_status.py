@@ -356,7 +356,8 @@ async def _relay(port, use_quic, draft):
 @_TRANSPORTS
 async def test_snapshot_reports_namespaces_tracks_and_sessions(
         use_quic, relay_tables, tmp_path, monkeypatch):
-    # Rates from snapshots this close together, as the reads below are.
+    # Rates from snapshots 0.3 s apart: the third read's pairs with the
+    # first's (time_us); the second's was taken just after the first read.
     monkeypatch.setattr(relay, "_RATE_MIN_SPAN_S", 0.1)
     # Two tracks on one publisher, two subscribers, and a session that
     # used only the watchdog's namespace, which the dashboard leaves out.
@@ -388,9 +389,9 @@ async def test_snapshot_reports_namespaces_tracks_and_sessions(
         status = relay._Status(str(tmp_path / "status.json"),
                                {"started": time.time()}, [connect.handle])
         loop = asyncio.get_running_loop()
-        status.snapshot(loop.time(), time.time())
-        await asyncio.sleep(0.3)
-        snap = status.snapshot(loop.time(), time.time())
+        for _ in range(3):
+            snap = status.snapshot(loop.time(), time.time())
+            await asyncio.sleep(0.3)
 
     totals = snap["totals"]
     assert totals["sessions"] == 3
