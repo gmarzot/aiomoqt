@@ -1252,7 +1252,10 @@ class SubgroupDelivery:
         END_OF_GROUP bit set; shared under its own key."""
         key = None
         if encoded is not None and self._datagrams_shared:
-            key = (self._datagram_key(), True)
+            # _datagram_key()'s fields and the bit, in one tuple.
+            prof = self._prof
+            key = (self.track_alias, self.priority,
+                   prof is not None and prof.vi64, True)
             data = _cached(encoded, key, extensions)
             if data is not None:
                 return data
