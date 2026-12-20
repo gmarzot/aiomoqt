@@ -143,8 +143,9 @@ _RECONNECT_MAX_S = 30.0
 _GOAWAY_MARGIN_S = 0.5
 # The longest wait for the answer to each PUBLISH of a move.
 _ANSWER_S = 5.0
-# A session up this long resets the redial backoff; a moved one lost
-# sooner goes back to the URL given.
+# A session up this long resets the redial backoff, and a moved one
+# makes its relay the one redialled; one lost or sent GOAWAY sooner goes
+# back to the relay it left.
 _SETTLED_S = 30.0
 # Signal shutdown: the most spent waiting for PUBLISH_DONEs to go out.
 _SHUTDOWN_DRAIN_S = 0.5
@@ -411,8 +412,11 @@ def parse_args():
                              'naming no address, one --goaway-follow '
                              'declines or one naming a relay this run '
                              'already publishes to, and a move that fails, '
-                             'leave the old relay by then and redial the '
-                             'URL given here. '
+                             'leave the old relay by then and redial it. A '
+                             'moved relay lost or sending GOAWAY within '
+                             '30 s is left for the relay before it; one '
+                             'that lasts is the relay redialled from then '
+                             'on. '
                              'Default: a lost relay is dropped')
     _cli.add_goaway_follow(parser)
     parser.add_argument('--initial-group-id', type=_group_id, default=0,
@@ -2335,9 +2339,9 @@ class _Endpoint:
     def __init__(self, url: str, relay, args, libquicr: bool):
         self.url = url
         self.relay = relay
-        # The URL given, and where open() dials in order: after a move, the
-        # relay moved to first.
-        self.home = url
+        # The relay redialled (home), and where open() dials in order:
+        # after a move, the relay moved to first.
+        self._home = url
         self.urls = [url]
         self.args = args
         self.libquicr = libquicr
@@ -2432,6 +2436,17 @@ class _Endpoint:
             session.on_goaway = on_goaway
             if session.goaway_received is not None:
                 on_goaway(session.goaway_received, None)
+
+    @property
+    def home(self) -> str:
+        """The relay redialled: the URL given, or the relay moved to once
+        the moved session has lasted _SETTLED_S; the one left is then
+        forgotten."""
+        moved = self.moved
+        if moved is not None and time.monotonic() - moved[0] >= _SETTLED_S:
+            self.urls = [u for u in self.urls if u != self._home]
+            self._home, self.moved = self.url, None
+        return self._home
 
     def settled(self) -> bool:
         """True once the session has been up _SETTLED_S."""
@@ -2692,8 +2707,12 @@ async def _on_goaway(ep: _Endpoint, msg, pub: FanoutPublisher, start: dict,
     left once the new one has answered every track; at the latest just
     before the GOAWAY Timeout, or within _DIAL_TIMEOUT_S when it is 0.
     Otherwise, or when the move fails, the old session is left once its
-    subscriptions end, or by then, and the URL given redialled."""
+    subscriptions end, or by then, and `ep.home` redialled. On a moved
+    session younger than _SETTLED_S any GOAWAY goes back to the relay
+    left."""
     old, url = ep.session, ep.url
+    home = ep.home
+    back, ep.moved = ep.moved, None
     uri = msg.new_session_uri or ''
     loop = asyncio.get_running_loop()
     timeout = (msg.timeout or 0) / 1000
@@ -2701,8 +2720,11 @@ async def _on_goaway(ep: _Endpoint, msg, pub: FanoutPublisher, start: dict,
     if ep.settled():
         ep.retry_s = 1.0
     targets = goaway_targets(uri, url)
-    why = (await _declines(ep, targets[0], endpoints, args.goaway_follow)
-           if targets else None)
+    if back is not None:
+        why = 'GOAWAY soon after'
+    else:
+        why = (await _declines(ep, targets[0], endpoints,
+                               args.goaway_follow) if targets else None)
     follow = bool(targets) and why is None
     go = asyncio.Event()
     leaving = asyncio.ensure_future(_leave(
@@ -2727,8 +2749,8 @@ async def _on_goaway(ep: _Endpoint, msg, pub: FanoutPublisher, start: dict,
                 new, d = d.session, None
                 ep.moved = (time.monotonic(), url, msg)
                 ep.urls = [ep.url, *(u for u in targets if u != ep.url)]
-                if ep.home not in ep.urls:
-                    ep.urls.append(ep.home)
+                if home not in ep.urls:
+                    ep.urls.append(home)
                 again = [t for t, e in detail if e.response is not None]
                 if again:
                     ep._offer = asyncio.ensure_future(
@@ -2736,19 +2758,23 @@ async def _on_goaway(ep: _Endpoint, msg, pub: FanoutPublisher, start: dict,
                 return
             why = detail
             print(f"  {url}: GOAWAY: moving to {url_origin(targets[0])} "
-                  f"failed ({why}) — redialling {ep.home}")
+                  f"failed ({why}) — redialling {home}")
             _goaway_event(events, url, msg, 'came_back', why)
             if not timeout:
                 go.set()
+        elif back is not None:
+            print(f"  {url}: GOAWAY soon after the move — going back to "
+                  f"{home}")
+            _goaway_event(events, back[1], back[2], 'came_back', why,
+                          to=url_origin(url))
+            ep.urls = [home]
         elif targets:
             print(f"  {url}: GOAWAY to {url_origin(targets[0])} declined "
-                  f"({why}) — redialling {ep.home}")
+                  f"({why}) — redialling {home}")
             _goaway_event(events, url, msg, 'declined', why)
         else:
             print(f"  {url}: GOAWAY — redialling")
             _goaway_event(events, url, msg, 'redial')
-        if targets:
-            ep.urls = [ep.home]
         await leaving
     finally:
         if d is not None:
@@ -3249,20 +3275,20 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
                     if events is not None:
                         events.emit('endpoint_lost', url=ep.url,
                                     reason=f"code={code} {reason}".strip())
-                    moved = ep.moved
+                    home = ep.home
+                    moved, ep.moved = ep.moved, None
                     pub.drop(ep.session)
                     await ep.close()
                     lost = f"{ep.url} closed: code={code} reason='{reason}'"
                     if args.reconnect:
                         print(f"  error: {lost} — reconnecting")
                         delay = 1.0
-                        if (moved is not None
-                                and time.monotonic() - moved[0] < _SETTLED_S):
+                        if moved is not None:
                             # A move that did not last goes back.
                             _goaway_event(events, moved[1], moved[2],
                                           'came_back', 'lost soon after',
                                           to=url_origin(ep.url))
-                            ep.urls, delay = [ep.home], None
+                            ep.urls, delay = [home], None
                         redial[asyncio.ensure_future(
                             _redial(ep, pub, start, delay, events))] = ep
                     elif live:

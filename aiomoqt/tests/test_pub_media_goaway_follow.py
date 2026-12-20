@@ -1,9 +1,10 @@
 """pub_media --reconnect at a relay's GOAWAY. --goaway-follow decides where
 it may go; a move dials the relay named and leaves the old one once the new
 one has answered every track; a GOAWAY it does not follow, or a move that
-fails, leaves the old relay before the deadline and redials the URL given.
-The relays run in this process: one set of tables behind several
-listeners."""
+fails, leaves the old relay before the deadline and redials the run's relay:
+the URL given, or the relay moved to once that move has lasted. A move lost
+or sent GOAWAY sooner goes back to the relay it left. The relays run in this
+process: one set of tables behind several listeners."""
 import asyncio
 import contextlib
 import json
@@ -18,7 +19,9 @@ from aiomoqt.tests.test_relay_goaway_drain import _clear_relay, _connect
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media
 from aiomoqt.track import PublishedTrack
-from aiomoqt.types import MOQTRequestError, RequestErrorCode
+from aiomoqt.types import (
+    MOQTRequestError, RequestErrorCode, SessionCloseCode,
+)
 from aiomoqt.utils.url import (
     goaway_host_allowed, goaway_targets, local_address, parse_goaway_follow,
     parse_relay_url, url_origin,
@@ -128,8 +131,22 @@ async def test_what_is_declined(monkeypatch):
     assert await why("https://inside.example/", ("*.example",)) == (
         "local address")
     assert await why("https://inside.example/", None) is None
-    ep.home = "moqt://lab.example/"
+    ep._home = "moqt://lab.example/"
     assert await why("https://inside.example/", ("*.example",)) is None
+
+
+def test_a_move_that_lasts_becomes_the_relay_redialled(monkeypatch):
+    a, b, b_wt = "moqt://a.example/", "moqt://b.example/", "https://b.example/"
+    args = _argv(monkeypatch, "pub_media", a, "--reconnect")
+    ep = pub_media._Endpoint(a, parse_relay_url(a), args, False)
+    ep.url, ep.urls = b, [b, b_wt, a]
+    ep.moved = (time.monotonic(), a, None)
+    assert ep.home == a
+    assert ep.moved is not None
+    ep.moved = (time.monotonic() - pub_media._SETTLED_S, a, None)
+    assert ep.home == b
+    assert ep.moved is None
+    assert ep.urls == [b, b_wt]
 
 
 # -- relays in this process ----------------------------------------------------
@@ -506,3 +523,111 @@ async def test_a_move_lost_soon_after_comes_back(relay_tables, monkeypatch,
     assert [(e["action"], e.get("reason")) for e in run.events("goaway")] == [
         ("followed", None), ("came_back", "lost soon after")]
     assert [e["url"] for e in run.events("endpoint_up")] == [b_url, a_url]
+
+
+_SOON = ["nothing", "not allowed", "allowed"]
+
+
+@requires_certs
+@pytest.mark.parametrize("named", _SOON)
+async def test_a_goaway_soon_after_a_move_goes_back(relay_tables, monkeypatch,
+                                                    capsys, named):
+    port = _BASE_PORT + 150 + 3 * _SOON.index(named)
+    a_url, b_url, c_url = (_url(port + i, True) for i in range(3))
+    servers = [await _serve(port + i, True, 22) for i in range(3)]
+    uri = {"nothing": "", "not allowed": "moqt://other.example:4433/",
+           "allowed": c_url}[named]
+    run = _Run(monkeypatch, capsys, a_url, "--draft", "22", "-t", "10",
+               "--goaway-follow", "localhost")
+    try:
+        await run.until(lambda: run.events("ready"))
+        drain = _drain(servers[0][0], b_url, 2.0)
+        await run.until(lambda: run.events("endpoint_up"))
+        await asyncio.wait_for(drain.gone.wait(), 2.5)
+        drain.cancel()
+        (s,) = servers[1][0]._live
+        s.goaway(uri, timeout=1000)
+        await run.until(lambda: len(run.events("endpoint_up")) == 2, 10)
+        await run.end()
+    finally:
+        await run.stop()
+        await _close(servers)
+    assert [(e["action"], e.get("reason")) for e in run.events("goaway")] == [
+        ("followed", None), ("came_back", "GOAWAY soon after")]
+    back = run.events("goaway")[1]
+    assert (back["url"], back["to"], back["timeout_ms"]) == (
+        a_url, url_origin(b_url), 2000)
+    assert [e["url"] for e in run.events("endpoint_up")] == [b_url, a_url]
+
+
+_LASTS = ["lost", "nothing", "not allowed"]
+
+
+@requires_certs
+@pytest.mark.parametrize("then", _LASTS)
+async def test_a_move_that_lasts_is_redialled(relay_tables, monkeypatch,
+                                              capsys, then):
+    monkeypatch.setattr(pub_media, "_SETTLED_S", 1.0)
+    port = _BASE_PORT + 170 + 2 * _LASTS.index(then)
+    a_url, b_url = _url(port, True), _url(port + 1, True)
+    servers = [await _serve(port, True, 22), await _serve(port + 1, True, 22)]
+    run = _Run(monkeypatch, capsys, a_url, "--draft", "22", "-t", "10",
+               "--goaway-follow", "localhost")
+    try:
+        await run.until(lambda: run.events("ready"))
+        drain = _drain(servers[0][0], b_url, 2.0)
+        await run.until(lambda: run.events("endpoint_up"))
+        await asyncio.wait_for(drain.gone.wait(), 2.5)
+        drain.cancel()
+        await asyncio.sleep(1.5)
+        (s,) = servers[1][0]._live
+        if then == "lost":
+            s.close(SessionCloseCode.NO_ERROR, "lost in test")
+        else:
+            s.goaway("" if then == "nothing" else "moqt://other.example/",
+                     timeout=1000)
+        await run.until(lambda: len(run.events("endpoint_up")) == 2, 10)
+        await run.end()
+    finally:
+        await run.stop()
+        await _close(servers)
+    assert [(e["action"], e.get("reason")) for e in run.events("goaway")] == [
+        ("followed", None),
+        *{"lost": [], "nothing": [("redial", None)],
+          "not allowed": [("declined", "host not allowed")]}[then]]
+    assert [e["url"] for e in run.events("endpoint_up")] == [b_url, b_url]
+
+
+@requires_certs
+async def test_a_failed_second_move_goes_back_one_step(
+        relay_tables, monkeypatch, capsys):
+    monkeypatch.setattr(pub_media, "_SETTLED_S", 1.0)
+    monkeypatch.setattr(pub_media, "_ANSWER_S", 1.0)
+    port = _BASE_PORT + 180
+    a_url, b_url, c_url = (_url(port + i, True) for i in range(3))
+    servers = [await _serve(port, True, 22), await _serve(port + 1, True, 22)]
+    _refuse(monkeypatch)
+    servers.append(await _serve(port + 2, True, 22))
+    run = _Run(monkeypatch, capsys, a_url, "--draft", "22", "-t", "12",
+               "--goaway-follow", "localhost")
+    try:
+        await run.until(lambda: run.events("ready"))
+        drain = _drain(servers[0][0], b_url, 2.0)
+        await run.until(lambda: run.events("endpoint_up"))
+        await asyncio.wait_for(drain.gone.wait(), 2.5)
+        drain.cancel()
+        await asyncio.sleep(1.5)
+        drain = _drain(servers[1][0], c_url, 3.0)
+        await run.until(lambda: len(run.events("goaway")) == 2)
+        await asyncio.wait_for(drain.gone.wait(), 3.5)
+        drain.cancel()
+        await run.until(lambda: len(run.events("endpoint_up")) == 2, 10)
+        await run.end()
+    finally:
+        await run.stop()
+        await _close(servers)
+    assert [(e["action"], e.get("reason")) for e in run.events("goaway")] == [
+        ("followed", None), ("came_back", "every track refused")]
+    back = run.events("goaway")[1]
+    assert (back["url"], back["to"]) == (b_url, url_origin(c_url))
+    assert [e["url"] for e in run.events("endpoint_up")] == [b_url, b_url]
