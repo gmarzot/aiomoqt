@@ -1,0 +1,560 @@
+"""aiomoqt-relay --guard: per-address limits and the access file.
+
+Unit tests drive RelayGuard with fake sessions and clocks; loopback tests
+run the relay over raw QUIC and WebTransport with the loopback exemption
+lifted, so 127.0.0.1 counts as a client address."""
+import asyncio
+import contextlib
+import ipaddress
+import logging
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from aiomoqt.client import MOQTClient
+from aiomoqt.messages import Fetch, Publish, Subscribe, SubscribeNamespace
+from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.tools import relay_guard as g
+from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.types import (MOQTException, MOQTRequestError, RequestErrorCode,
+                           SessionCloseCode)
+
+from aiomoqt.tests._certs import CERT, KEY, requires_certs
+
+
+class Clock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _session(host="203.0.113.5", port=1234, **kw):
+    return SimpleNamespace(peer_address=(host, port), _track_aliases={},
+                           _rx_held_bytes=0, **kw)
+
+
+def _guard(mode="on", **kw):
+    clock = kw.pop("clock", Clock())
+    return g.RelayGuard(mode, clock=clock, wall=clock, **kw)
+
+
+def _write(path, text):
+    """Replace `path` by rename, as relay-ban does."""
+    tmp = f"{path}.new"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# -- addresses ---------------------------------------------------------------
+
+@pytest.mark.parametrize("host,key", [
+    ("198.51.100.7", "198.51.100.7"),
+    ("::ffff:198.51.100.7", "198.51.100.7"),
+    ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"),
+    ("fe80::1%eth0", "fe80::/64"),
+])
+def test_address_keys(host, key):
+    assert g.addr_key(g.parse_ip(host)) == key
+
+
+@pytest.mark.parametrize("host", [None, "", "not-an-ip", "300.1.1.1"])
+def test_unparseable_hosts_are_not_keyed(host):
+    assert g.parse_ip(host) is None
+    assert _guard().admit_session(_session(host), {}) is None
+
+
+def test_retry_interval_bounds():
+    for wait in (0.0005, 0.25, 1.0):
+        for _ in range(50):
+            ms = g._retry_ms(wait)
+            assert int(wait * 1000) + 1 <= ms <= int(wait * 1000) + 1 + \
+                g.RETRY_JITTER_MS
+
+
+# -- sessions -----------------------------------------------------------------
+
+def test_starts_bucket_refills():
+    clock = Clock()
+    guard = _guard(clock=clock, max_connections=1 << 20)
+    for i in range(g.STARTS_BURST):
+        assert guard.admit_session(_session(port=i), {}) is None
+    code, _ = guard.admit_session(_session(port=99999), {})
+    assert code == SessionCloseCode.UNAUTHORIZED
+    clock.t += 1.0 / g.STARTS_PER_S + 1e-6
+    assert guard.admit_session(_session(port=99998), {}) is None
+    assert guard.admit_session(_session(port=99997), {}) is not None
+    assert guard.refused["starts"] == 2
+
+
+def test_live_sessions_cap_and_close():
+    guard = _guard(max_connections=128)
+    assert guard.live_cap == 2
+    a, b, c = _session(port=1), _session(port=2), _session(port=3)
+    assert guard.admit_session(a, {}) is None
+    assert guard.admit_session(b, {}) is None
+    assert guard.admit_session(c, {})[0] == SessionCloseCode.UNAUTHORIZED
+    # A refused session leaves nothing behind.
+    assert id(c) not in guard._sessions
+    assert guard.request_check(c) is None
+    guard.session_closed(a)
+    assert guard.admit_session(c, {}) is None
+    # Another address has its own count.
+    assert guard.admit_session(_session("198.51.100.9"), {}) is None
+
+
+def test_observe_refuses_nothing_but_counts():
+    clock = Clock()
+    guard = _guard("observe", clock=clock, max_connections=64)
+    sessions = [_session(port=i) for i in range(5)]
+    for s in sessions:
+        assert guard.admit_session(s, {}) is None
+    assert guard.refused["sessions"] == 4
+    check = guard.request_check(sessions[0])
+    assert check is not None
+    for _ in range(g.REQUESTS_BURST * 3):
+        assert check(sessions[0], Subscribe.__new__(Subscribe)) is None
+    assert guard.refused["request rate"] > 0
+    assert guard.report()["mode"] == "observe"
+
+
+def test_loopback_and_exempt_skip_all_counting():
+    guard = _guard(max_connections=64, exempt=["192.0.2.1"])
+    for host in ("127.0.0.1", "::1", "192.0.2.1", "::ffff:127.0.0.1"):
+        for port in range(3):
+            s = _session(host, port)
+            assert guard.admit_session(s, {}) is None
+            assert guard.request_check(s) is None
+    assert not guard._ledger and not guard._sessions
+
+
+# -- requests -----------------------------------------------------------------
+
+def _msg(cls):
+    return cls.__new__(cls)
+
+
+def test_request_rate_per_session_and_address():
+    clock = Clock()
+    guard = _guard(clock=clock, max_connections=1 << 20)
+    s = _session()
+    guard.admit_session(s, {})
+    check = guard.request_check(s)
+    for _ in range(g.REQUESTS_BURST):
+        assert check(s, _msg(Subscribe)) is None
+    code, reason, retry = check(s, _msg(Subscribe))
+    assert code == RequestErrorCode.EXCESSIVE_LOAD
+    assert 1 <= retry - int(1000 / g.REQUESTS_PER_S) <= g.RETRY_JITTER_MS + 1
+    clock.t += 1.0 / g.REQUESTS_PER_S + 1e-6
+    assert check(s, _msg(Subscribe)) is None
+    # The address's own bucket holds ADDR_FACTOR sessions' bursts.
+    admitted = g.REQUESTS_BURST + 1
+    for i in range(g.ADDR_FACTOR):
+        o = _session(port=10 + i)
+        guard.admit_session(o, {})
+        for _ in range(g.REQUESTS_BURST):
+            admitted += guard.admit_request(o, _msg(Subscribe)) is None
+    refill = 1 / g.REQUESTS_PER_S * g.REQUESTS_PER_S * g.ADDR_FACTOR
+    assert admitted == int(g.REQUESTS_BURST * g.ADDR_FACTOR + refill)
+
+
+def test_concurrent_fetches():
+    guard = _guard(max_connections=1 << 20)
+    s = _session()
+    guard.admit_session(s, {})
+    for _ in range(g.FETCHES_PER_SESSION):
+        assert guard.admit_request(s, _msg(Fetch)) is None
+    assert guard.admit_request(s, _msg(Fetch))[0] == \
+        RequestErrorCode.EXCESSIVE_LOAD
+    guard.fetch_done(s)
+    assert guard.admit_request(s, _msg(Fetch)) is None
+    guard.session_closed(s)
+    assert guard._ledger["203.0.113.5"].fetches == 0
+
+
+def test_publish_counts_toward_the_subscription_cap():
+    counts = {}
+    guard = _guard(max_connections=1 << 20, subscriptions_cap=4,
+                   namespaces_cap=2,
+                   counts=lambda s, exact=False: counts.get(id(s), (0, 0)))
+    s = _session()
+    guard.admit_session(s, {})
+    counts[id(s)] = (3, 0)
+    s._track_aliases = {1: 1}
+    assert guard.admit_request(s, _msg(Publish))[0] == \
+        RequestErrorCode.EXCESSIVE_LOAD
+    s._track_aliases = {}
+    assert guard.admit_request(s, _msg(Publish)) is None
+    # Address totals: ADDR_FACTOR times the per-session caps.
+    counts[id(s)] = (4 * g.ADDR_FACTOR, 2 * g.ADDR_FACTOR)
+    assert guard.admit_request(s, _msg(Subscribe)) is not None
+    assert guard.admit_request(s, _msg(SubscribeNamespace)) is not None
+
+
+def test_counts_are_checked_again_before_refusing():
+    seen = []
+
+    def counts(s, exact=False):
+        seen.append(exact)
+        return (0, 0) if exact else (1 << 20, 1 << 20)
+    guard = _guard(max_connections=1 << 20, counts=counts)
+    s = _session()
+    guard.admit_session(s, {})
+    assert guard.admit_request(s, _msg(Subscribe)) is None
+    assert True in seen
+
+
+# -- access file --------------------------------------------------------------
+
+_ACCESS = """
+[[allow]]
+ip = "203.0.113.5/32"
+why = "home"
+
+[[deny]]
+ip = "198.51.100.0/24"
+until = 2099-01-01T00:00:00Z
+why = "reconnect loop"
+firewall = true
+
+[[deny]]
+namespace = "free-iptv/**"
+
+[publish]
+open = ["moq-test/**"]
+
+[[limit]]
+namespace = "g5/**"
+egress = "50M"
+"""
+
+
+def test_access_file_entries_and_precedence(tmp_path):
+    path = tmp_path / "access.toml"
+    _write(path, _ACCESS)
+    guard = _guard(access_file=str(path), max_connections=64)
+    assert (len(guard.allow), len(guard.deny), guard.rules_skipped) == (1, 1, 1)
+    # Allow is exempt from the live cap too.
+    for port in range(3):
+        assert guard.admit_session(_session(port=port), {}) is None
+    code, reason = guard.admit_session(_session("198.51.100.77"), {})
+    assert code == SessionCloseCode.UNAUTHORIZED
+    assert guard.deny.entries[0]["hits"] == 1
+    assert guard.admit_session(_session("198.51.101.1"), {}) is None
+
+
+def test_inline_entries_and_naive_until(tmp_path):
+    path = tmp_path / "access.toml"
+    _write(path, 'allow = [ { ip = "192.0.2.10/32" } ]\n'
+                 'deny = [ { ip = "198.51.100.7", until = 2000-01-01T00:00:00 },'
+                 ' { ip = "198.51.100.8/32", until = "2099-01-01T00:00:00Z" } ]\n')
+    clock = Clock(946684800 - 1)  # 1999-12-31T23:59:59Z
+    guard = _guard(access_file=str(path), clock=clock)
+    assert guard.admit_session(_session("198.51.100.7"), {}) is not None
+    clock.t += 2
+    assert guard.admit_session(_session("198.51.100.7", 2), {}) is None
+    assert guard.admit_session(_session("198.51.100.8"), {}) is not None
+    assert guard.admit_session(_session("192.0.2.10"), {}) is None
+
+
+def test_broken_file_keeps_the_previous_entries(tmp_path, caplog):
+    path = tmp_path / "access.toml"
+    _write(path, '[[deny]]\nip = "198.51.100.0/24"\n')
+    guard = _guard(access_file=str(path))
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    for text in ('[[deny]\nip = "x', '[[deny]]\nip = "not-an-address"\n'):
+        _write(path, text)
+        assert guard.reload() is False
+        assert len(guard.deny) == 1 and guard.rules_error
+    assert len([r for r in caplog.records
+                if r.levelno == logging.WARNING]) == 2
+    _write(path, "")
+    assert guard.reload() is True
+    assert len(guard.deny) == 0 and guard.rules_error is None
+
+
+def test_missing_file_means_no_entries(tmp_path):
+    path = tmp_path / "access.toml"
+    guard = _guard(access_file=str(path))
+    assert not guard.deny
+    _write(path, '[[deny]]\nip = "198.51.100.0/24"\n')
+    assert guard.reload() and len(guard.deny) == 1
+    os.unlink(path)
+    assert guard.reload() and not guard.deny
+
+
+def test_sweep_closes_denied_sessions(tmp_path):
+    path = tmp_path / "access.toml"
+    closed = []
+    guard = _guard(access_file=str(path))
+    s = _session(_close_session=lambda code, why: closed.append(code))
+    t = _session("198.51.100.9",
+                 _close_session=lambda code, why: closed.append(code))
+    guard.admit_session(s, {})
+    guard.admit_session(t, {})
+    _write(path, '[[deny]]\nip = "203.0.113.0/24"\n')
+    guard.tick()
+    assert closed == [SessionCloseCode.UNAUTHORIZED]
+
+
+def test_report_is_bounded_and_written_when_changed(tmp_path):
+    clock = Clock()
+    guard = _guard(clock=clock, status_dir=str(tmp_path),
+                   max_connections=1 << 20)
+    for i in range(g.TOP_ROWS + 20):
+        guard.admit_session(_session(str(ipaddress.ip_address(
+            "198.51.100.0") + i)), {})
+    report = guard.tick()
+    assert report is not None and len(report["top"]) == g.TOP_ROWS
+    for _ in range(g.REPORT_TICKS):
+        assert guard.tick() is None
+
+
+def test_ledger_evicts_idle_addresses():
+    guard = _guard(max_connections=1 << 20)
+    live = _session("10.0.0.1")
+    guard.admit_session(live, {})
+    for i in range(g.LEDGER_MAX + 10):
+        s = _session(str(ipaddress.ip_address("10.1.0.0") + i))
+        guard.admit_session(s, {})
+        guard.session_closed(s)
+    assert len(guard._ledger) <= g.LEDGER_MAX
+    assert "10.0.0.1" in guard._ledger
+
+
+def test_held_bytes_bound_resets_the_largest_holder():
+    resets = []
+
+    def holder(host, held):
+        s = _session(host)
+        s._rx_held_bytes = held
+
+        def reset(reason, s=s):
+            freed, s._rx_held_bytes = s._rx_held_bytes, 0
+            resets.append(host)
+            return freed
+        s.reset_largest_held_stream = reset
+        return s
+    guard = _guard(cache_bytes=8 * 1000, max_connections=1 << 20)
+    small, big = holder("198.51.100.1", 300), holder("198.51.100.2", 900)
+    for s in (small, big):
+        guard.admit_session(s, {})
+    guard.bound_held()
+    assert resets == ["198.51.100.2"]
+    observe = _guard("observe", cache_bytes=8 * 1000)
+    other = holder("198.51.100.3", 5000)
+    observe.admit_session(other, {})
+    observe.bound_held()
+    assert resets == ["198.51.100.2"] and observe.refused["held bytes"]
+
+
+# -- relay counters -------------------------------------------------------------
+
+def _clear_relay():
+    for table in (relay._announced, relay._announce_requests, relay._tracks,
+                  relay._subscribing, relay._ds_held, relay._ns_held,
+                  relay._sessions):
+        table.clear()
+    relay._cap_warned.clear()
+    relay._ns_subs.clear()
+    relay._track_subs.clear()
+
+
+@pytest.fixture
+def lift_loopback(monkeypatch):
+    monkeypatch.setattr(g, "_loopback", lambda ip: False)
+    _clear_relay()
+    yield
+    _clear_relay()
+
+
+_BASE_PORT = 26700
+_TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
+                                      ids=["quic", "wt"])
+_DRAFTS = pytest.mark.parametrize("draft", [16, 18, 20, 22])
+_D = {16: 0, 18: 1, 20: 2, 22: 3}
+# EXCESSIVE_LOAD's wire value; d16 has no such code.
+_TOO_MANY = {16: 0x0, 18: 0x9, 20: 0x9, 22: 0x9}
+
+
+def _port(case, draft, use_quic):
+    return _BASE_PORT + 8 * case + 2 * _D[draft] + (not use_quic)
+
+
+@contextlib.asynccontextmanager
+async def _relay(port, draft, use_quic, guard):
+    server = relay._build_server("localhost", port, CERT, KEY,
+                                 use_quic=use_quic, draft=draft,
+                                 admission=guard)
+    handle = await server.serve()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            async def connect():
+                client = MOQTClient("localhost", port, path="/",
+                                    use_quic=use_quic, verify_tls=False,
+                                    supported_drafts=draft)
+                s = await stack.enter_async_context(client.connect())
+                await s.client_session_init()
+                return s
+            connect.server = server
+            connect.stack = stack
+            yield connect
+    finally:
+        handle.close()
+
+
+def _publish(pub, names, ns="guard/live"):
+    for name in names:
+        PublishedTrack(pub, namespace=ns, trackname=name, object_size=100,
+                       group_size=10, rate=50).attach()
+
+
+async def _receiving(sub, name, ns="guard/live"):
+    got = []
+    track = SubscribedTrack(sub, ns, name, on_object=lambda *_: got.append(1))
+    await track.subscribe(timeout=5)
+    for _ in range(100):
+        if got:
+            break
+        await asyncio.sleep(0.05)
+    assert got, f"no objects on {name}"
+    return got
+
+
+async def _settle(cond, tries=100):
+    for _ in range(tries):
+        if cond():
+            return True
+        await asyncio.sleep(0.05)
+    return cond()
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+async def test_second_session_refused_first_keeps_receiving(
+        draft, use_quic, lift_loopback):
+    guard = g.RelayGuard("on", max_connections=128,
+                         counts=relay._session_counts)
+    async with _relay(_port(0, draft, use_quic), draft, use_quic,
+                      guard) as connect:
+        pub = await connect()
+        _publish(pub, ["a"])
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        sub = await connect()
+        got = await _receiving(sub, "a")
+        with pytest.raises(MOQTException) as refused:
+            await connect()
+        assert refused.value.error_code == SessionCloseCode.UNAUTHORIZED
+        assert len(guard._sessions) == 2
+        (entry,) = guard._ledger.values()
+        assert entry.live == 2 and guard.refused["sessions"] == 1
+        before = len(got)
+        assert await _settle(lambda: len(got) > before + 5)
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+async def test_request_burst_refused_then_retried(draft, use_quic,
+                                                  lift_loopback, monkeypatch):
+    monkeypatch.setattr(g, "REQUESTS_BURST", 3)
+    monkeypatch.setattr(g, "REQUESTS_PER_S", 2.0)
+    guard = g.RelayGuard("on", counts=relay._session_counts)
+    async with _relay(_port(1, draft, use_quic), draft, use_quic,
+                      guard) as connect:
+        pub = await connect()
+        names = [f"t{i}" for i in range(5)]
+        _publish(pub, names)
+        sub = await connect()
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        for name in names[:3]:
+            await sub.subscribe("guard/live", name, wait_response=True)
+        with pytest.raises(MOQTRequestError) as refused:
+            await sub.subscribe("guard/live", names[3], wait_response=True)
+        assert refused.value.error_code == _TOO_MANY[draft]
+        retry_ms = refused.value.retry_interval - 1
+        assert 0 < retry_ms <= 1000 + g.RETRY_JITTER_MS + 1
+        await asyncio.sleep(retry_ms / 1000)
+        await sub.subscribe("guard/live", names[3], wait_response=True)
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+async def test_denied_address_ends_its_sessions(draft, use_quic,
+                                                lift_loopback, tmp_path):
+    path = tmp_path / "access.toml"
+    guard = g.RelayGuard("on", str(path), counts=relay._session_counts)
+    async with _relay(_port(2, draft, use_quic), draft, use_quic,
+                      guard) as connect:
+        pub = await connect()
+        _publish(pub, ["a", "b"])
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        sub = await connect()
+        got_a = await _receiving(sub, "a")
+        got_b = await _receiving(sub, "b")
+        assert got_a and got_b
+        host = next(iter(guard._ledger))
+        _write(path, f'[[deny]]\nip = "{host}"\nwhy = "test"\n')
+        guard.tick()
+        for s in (pub, sub):
+            await asyncio.wait_for(s.async_closed(), 5)
+            assert s._close_err[0] == SessionCloseCode.UNAUTHORIZED
+        assert await _settle(lambda: not guard._sessions
+                             and not relay._ds_held and not relay._ns_held
+                             and not relay._sessions)
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+async def test_access_file_rewrite_applies_within_one_tick(
+        draft, use_quic, lift_loopback, tmp_path):
+    path = tmp_path / "access.toml"
+    guard = g.RelayGuard("on", str(path))
+    async with _relay(_port(3, draft, use_quic), draft, use_quic,
+                      guard) as connect:
+        first = await connect()
+        host = next(iter(guard._ledger))
+        _write(path, f'[[deny]]\nip = "{host}"\n')
+        guard.tick()
+        with pytest.raises(MOQTException) as refused:
+            await connect()
+        assert refused.value.error_code == SessionCloseCode.UNAUTHORIZED
+        await asyncio.wait_for(first.async_closed(), 5)
+        _write(path, f'[[allow]]\nip = "{host}"\n')
+        guard.tick()
+        await connect()
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_counters_match_the_scans(use_quic, lift_loopback):
+    draft = 18
+    async with _relay(_port(4, draft, use_quic), draft, use_quic,
+                      None) as connect:
+        pub = await connect()
+        _publish(pub, ["a", "b", "c"])
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        await pub.publish_namespace(namespace="guard/other",
+                                    wait_response=True)
+        subs = [await connect() for _ in range(2)]
+        held = []
+        for s in subs:
+            for name in ("a", "b"):
+                held.append((s, await s.subscribe("guard/live", name,
+                                                  wait_response=True)))
+            await s.subscribe_namespace("guard", wait_response=True)
+        subs[0].unsubscribe(held[0][1].request_id)
+        await asyncio.sleep(0.3)
+        live = [i["session"] for i in relay._sessions.values()]
+        assert len(live) == 3
+        for s in live:
+            fast = relay._session_counts(s)
+            assert fast == relay._session_counts(s, exact=True), s
+        assert sorted(relay._session_counts(s)[0] for s in live) == [0, 1, 2]
+        assert sorted(relay._session_counts(s)[1] for s in live) == [1, 1, 2]
