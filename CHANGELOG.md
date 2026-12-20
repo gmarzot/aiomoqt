@@ -7,6 +7,7 @@
 - `PublishedTrack.answered(session)` returns once the peer on `session` has accepted the track's PUBLISH, and raises `MOQTRequestError` when it was refused or not answered.
 - A WebTransport or QUIC connection that closes under a running control task is logged at DEBUG; it showed as ERROR "control task failed". A datagram that closes the session is logged once, by the close line.
 - aiomoqt-relay sends a group's first object, when it is over 64 KiB, to all subscribers from one buffer; it made a copy for each, which delayed the first frame of a 4K group with many viewers.
+- `aiomoqt.agent.mcp.bridge` takes the server command after `--` on early Python 3.12 releases (3.12.3, as Ubuntu 24.04 ships); argparse there refused it once an option had been given.
 - `sub_media` started on a relay that is draining goes on at the relay it names, at most three in a row; it stopped with "the peer sent GOAWAY". Not with `--ha`.
 - aiomoqt-relay: `connect_time_us` of a moq-fabric peer, in `GET /moq-fabric` and `status.json`, is the Unix time the session connected, as moq-fabric reports it; it was how long connecting took.
 - aiomoqt-relay can be drained while it runs: `POST /drain` on its `--control` socket sends its clients to another relay within a time limit, `DELETE /drain` takes clients again without a restart, and `GET /drain` reports it. `resume()` on a session undoes `drain()`, `MOQTServer.accept_sessions()` undoes `refuse_sessions()`.
