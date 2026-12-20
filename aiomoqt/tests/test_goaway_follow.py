@@ -15,7 +15,7 @@ from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import (  # noqa: F401  (fixtures)
     _paced_fifo, h264_aac,
 )
-from aiomoqt.tools import sub_media
+from aiomoqt.tools import moq_interop_relay, sub_media
 from aiomoqt.utils.url import goaway_urls
 
 _HOME = "https://relay.example:4433/moq"
@@ -27,23 +27,38 @@ _HOME = "https://relay.example:4433/moq"
     ("moqt://b.example:4433/moq?x=1",
      ["https://b.example:4433/moq?x=1", "moqt://b.example:4433/moq?x=1",
       _HOME]),
-    ("https://b.example/", ["https://b.example/", "moqt://b.example/",
-                            _HOME]),
     ("MOQT://[2001:db8::1]:4433/app#1:live",
      ["https://[2001:db8::1]:4433/app", "moqt://[2001:db8::1]:4433/app",
       _HOME]),
-    ("wt://b.example:4433", ["https://b.example:4433", "moqt://b.example:4433",
-                             _HOME]),
-    (_HOME, [_HOME, "moqt://relay.example:4433/moq"]),
-    ("relay is going away", [_HOME]),
-    ("moqt://", [_HOME]),
-    ("moqt://b.example:port/", [_HOME]),
+    ("https://b.example/", ["https://b.example/", _HOME]),
+    (_HOME, [_HOME]),
 ])
-def test_addresses_in_order(uri, urls):
+def test_addresses_in_order(uri, urls, caplog):
     assert goaway_urls(uri, _HOME) == urls
+    assert not caplog.records
 
 
-@pytest.mark.parametrize("uri", ["moqt://b.example/", "https://b.example/"])
+@pytest.mark.parametrize("uri", [
+    "relay is going away", "b.example:4433", "http://b.example/",
+    "wt://b.example:4433", "moqt://", "moqt://b.example:port/",
+    "moqt://b.example/#live", "https://b.example/#1:live",
+    " moqt://b.example/", "moqt://u:p@b.example/",
+])
+def test_any_other_address_is_refused(uri, caplog, capsys):
+    with caplog.at_level("WARNING", "aiomoqt.control"):
+        assert goaway_urls(uri, _HOME) == [_HOME]
+    assert [f"{uri!r} not used" in r.getMessage() for r in caplog.records] \
+        == [True]
+    with pytest.raises(SystemExit):
+        moq_interop_relay.parse_args(["--goaway-uri", uri])
+    assert f"{uri!r}: expected " in capsys.readouterr().err
+
+
+def test_an_https_address_keeps_to_webtransport():
+    assert goaway_urls("https://b.example/", "moqt://relay.example/") == [
+        "https://b.example/", "moqt://relay.example/"]
+
+
 @pytest.mark.parametrize("url, used, first", [
     (_HOME, None, "https"),
     ("relay.example:4433", None, "https"),
@@ -51,9 +66,9 @@ def test_addresses_in_order(uri, urls):
     (_HOME, "moqt://a.example/", "moqt"),
     ("moqt://relay.example/", "https://a.example/", "https"),
 ])
-def test_the_transport_in_use_is_tried_first(uri, url, used, first):
+def test_the_transport_in_use_is_tried_first(url, used, first):
     other = {"https": "moqt", "moqt": "https"}[first]
-    assert goaway_urls(uri, url, used) == [
+    assert goaway_urls("moqt://b.example/", url, used) == [
         f"{first}://b.example/", f"{other}://b.example/", url]
 
 
@@ -170,8 +185,9 @@ async def test_sub_media_moves_without_a_gap(net, h264_aac,  # noqa: F811
     assert await asyncio.to_thread(a.wait, 4) == 0, net.log("a")
     assert await asyncio.to_thread(sub.wait, 30) == 0, net.log("sub")
     log = net.log("sub")
-    assert f"GOAWAY: going on at {net.url('b', quic)}" in log
-    assert f"relay: {net.url('b', quic)}" in log
+    to = net.url("b", quic and uri_quic)
+    assert f"GOAWAY: going on at {to}" in log
+    assert f"relay: {to}" in log
     assert "drained, all sessions gone" in net.log("a"), net.log("a")
     got = await _check_whole(net, frames, ref)
     assert got["video"][-1][0] - got["video"][0][0] > 2, log
@@ -319,12 +335,12 @@ async def test_ha_relay_goes_on_at_the_named_address(net, h264_aac):  # noqa: F8
 @pytest.mark.parametrize("quic", [True, False], ids=["quic", "wt"])
 async def test_relay_upstream_moves_without_a_gap(net, h264_aac,  # noqa: F811
                                                   quic):
-    """The edge's only --upstream drains and names another, with the scheme
-    of the other transport: subscribers at the edge keep every object."""
+    """The edge's only --upstream drains and names another: the edge keeps
+    its transport, and its subscribers every object."""
     net.relay("hub")
     net.relay("b", "--upstream", net.url("hub"))
     a = net.relay("a", "--upstream", net.url("hub"), "--goaway-uri",
-                  net.url("b", not quic))
+                  net.url("b"))
     net.relay("edge", "--upstream", net.url("a", quic))
     _publish(net, h264_aac)
     await net.until("pub", "publishing")

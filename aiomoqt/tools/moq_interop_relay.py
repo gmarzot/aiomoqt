@@ -257,7 +257,8 @@ from aiomoqt.utils.buffer import Buffer, BufferReadError
 from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
                                add_fabric_node, add_help, add_logging,
                                apply_logging, auth_from_args)
-from aiomoqt.utils.url import goaway_urls, parse_relay_url
+from aiomoqt.utils.url import (goaway_uri_fault, goaway_urls,
+                               parse_relay_url)
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
 # PR #95) — or older MOQT_DRAFT — to pin the relay to one draft; the client
@@ -5098,6 +5099,14 @@ async def _backfill(track, msg, largest) -> None:
                 f"{start}..{cf}")
 
 
+def _goaway_uri(text):
+    """argparse type for a New Session URI."""
+    fault = goaway_uri_fault(text)
+    if fault:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected {fault}")
+    return text
+
+
 def _active_rule(text):
     """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
     field and a final ** any remaining ones; an empty TRACK matches every
@@ -7096,9 +7105,11 @@ def parse_args(argv=None):
                              "exempt. 0 = no time limit: a subscriber with "
                              "no delivery timeout is ended past 4 MiB "
                              f"held. Default: {LAG_LIMIT_S:g}")
-    parser.add_argument("--goaway-uri", type=str, default="", metavar="URL",
+    parser.add_argument("--goaway-uri", type=_goaway_uri, default="",
+                        metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
-                             "SIGINT. Default: empty, peers reconnect to "
+                             "SIGINT, moqt:// or https:// (WebTransport "
+                             "only). Default: empty, peers reconnect to "
                              "the same address")
     parser.add_argument("--drain-timeout", type=float, default=None,
                         metavar="SEC",
@@ -10439,9 +10450,8 @@ DRAIN_TIMEOUT_S = 5.0
 DRAIN_TIMEOUT_NO_URI_S = 2.0
 # How long a client sent on to a drain's destination may stay.
 REDIRECT_S = 2.0
-# Longest POST /drain timeout, and New Session URI (§10.4).
+# Longest POST /drain timeout.
 DRAIN_MAX_MS = 86_400_000
-GOAWAY_URI_MAX = 8192
 
 
 def _shutdown_reason(uri: str) -> str:
@@ -10673,31 +10683,10 @@ def _drain_request(body: bytes) -> tuple[str, float]:
         timeout = ms / 1000
     if "destination" in req:
         uri = req["destination"]
-        why = _bad_destination(uri)
+        why = goaway_uri_fault(uri)
         if why:
             raise ValueError(f"destination: {why}")
     return uri, timeout
-
-
-def _bad_destination(uri) -> str | None:
-    """Why `uri` is no New Session URI; None when it is, or is empty."""
-    if not isinstance(uri, str):
-        return "a string"
-    if not uri:
-        return None
-    if len(uri) > GOAWAY_URI_MAX or not uri.isascii() or not uri.isprintable() \
-            or " " in uri:
-        return f"at most {GOAWAY_URI_MAX} printable ASCII characters"
-    try:
-        u = urllib.parse.urlsplit(uri)
-        host, _port = u.hostname, u.port
-    except ValueError as e:
-        return str(e)
-    if u.scheme not in ("moqt", "https") or not host:
-        return "a moqt:// or https:// URI with a host"
-    if "@" in u.netloc or "#" in uri:
-        return "no credentials and no fragment"
-    return None
 
 
 def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
