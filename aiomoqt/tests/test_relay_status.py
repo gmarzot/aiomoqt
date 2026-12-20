@@ -355,7 +355,9 @@ async def _relay(port, use_quic, draft):
 @requires_certs
 @_TRANSPORTS
 async def test_snapshot_reports_namespaces_tracks_and_sessions(
-        use_quic, relay_tables, tmp_path):
+        use_quic, relay_tables, tmp_path, monkeypatch):
+    # Rates from snapshots this close together, as the reads below are.
+    monkeypatch.setattr(relay, "_RATE_MIN_SPAN_S", 0.1)
     # Two tracks on one publisher, two subscribers, and a session that
     # used only the watchdog's namespace, which the dashboard leaves out.
     port = _PORT + (not use_quic)
