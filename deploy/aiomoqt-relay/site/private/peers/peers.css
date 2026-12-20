@@ -1,2 +1,44 @@
 #t-ips td, #t-namespaces td { vertical-align: top; }
 #t-ips summary { color: var(--dim); cursor: pointer; }
+
+.tag {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--edge);
+  border-radius: 3px; color: var(--faint); font-size: 11px; vertical-align: 1px;
+}
+.log-bar label.check { gap: 5px; }
+.log-bar label.check input { accent-color: var(--brand); }
+
+/* charts */
+.chart figcaption .unit { color: var(--faint); text-transform: none; letter-spacing: 0; font-weight: 400; }
+.chart .bar { stroke: none; }
+.chart .col-hl { fill: #ffffff10; }
+.tip-row.total { border-top: 1px solid var(--edge); margin-top: 3px; padding-top: 3px; }
+.charts.stack { grid-template-columns: minmax(0, 1fr); align-content: start; }
+.charts.stack .chart svg { height: 150px; }
+.h2-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.h2-row select {
+  background: var(--field); color: var(--text); border: 1px solid var(--edge); border-radius: 4px;
+  padding: 2px 6px; font: 12px/1.4 Inter, system-ui, sans-serif; text-transform: none; letter-spacing: 0;
+}
+.h2-row select:focus-visible { outline: 1px solid var(--gold); }
+
+/* ranked lists */
+.barlist { list-style: none; margin: 0; padding: 0; }
+.barlist li.empty { color: var(--faint); text-align: center; padding: 14px; }
+.bl-row {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(48px, 1fr) minmax(7ch, max-content);
+  grid-template-areas: "label bar value" "sub sub sub"; gap: 1px 10px; align-items: center;
+  width: 100%; padding: 4px 6px; border: 0; border-radius: 3px; background: none; color: var(--text);
+  font: inherit; text-align: left; cursor: pointer;
+}
+.bl-row:hover { background: var(--panel-2); }
+.bl-row:focus-visible { outline: 1px solid var(--gold); }
+.bl-label { grid-area: label; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bl-label code { font-size: 12px; }
+.bl-bar { grid-area: bar; height: 8px; background: var(--track); border-radius: 2px; overflow: hidden; }
+.bl-bar i { display: block; height: 100%; background: #3987e5; border-radius: 0 4px 4px 0; }
+.bl-value { grid-area: value; text-align: right; font-variant-numeric: tabular-nums; }
+.bl-sub {
+  grid-area: sub; color: var(--faint); font-size: 11px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
