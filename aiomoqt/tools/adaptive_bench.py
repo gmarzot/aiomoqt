@@ -2686,7 +2686,8 @@ def _video_cfg(args) -> dict:
     if not args.video:
         return {}
     return dict(video=args.video, video_fps=args.video_fps,
-                side_tracks=args.side_tracks)
+                side_tracks=args.side_tracks,
+                audio_per_group=args.audio_frames_per_group)
 
 
 def _print_banner(args):
