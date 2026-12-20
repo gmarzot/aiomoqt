@@ -383,8 +383,10 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), 0x7f)}
 _SESSION_CLOSE_CODES = frozenset(int(c) for c in SessionCloseCode)
 
 
-# _admit_request of a server session admission has not decided on yet.
+# _admit_request of a server session admission has not decided on yet,
+# and of one it refused.
 _ADMISSION_PENDING = object()
+_ADMISSION_REFUSED = object()
 
 
 async def _dropped(session: Any, msg: Any) -> None:
@@ -2933,7 +2935,8 @@ class _MOQTSessionMixin:
             self._control_chains[stream_id] = chain
         if data:
             chain.extend(data)
-        while chain.capacity > 0:
+        # Nothing after the session closed is dispatched.
+        while chain.capacity > 0 and self._close_err is None:
             request_id = (self._bidi_stream_requests.get(stream_id)
                           if is_request_bidi else None)
             chain.save()
@@ -4791,7 +4794,7 @@ class _MOQTSessionMixin:
             self._moqt_session_closed.add_done_callback(
                 lambda _f: adm.session_closed(self))
             return True
-        self._admit_request = None
+        self._admit_request = _ADMISSION_REFUSED
         self._admission_refused = True
         self._close_session(*refusal)
         return False
@@ -4799,6 +4802,8 @@ class _MOQTSessionMixin:
     def _admission_refusal(self, msg: MOQTMessage) -> Optional[Callable]:
         """The handler refusing a request the admission check turns away,
         or dropping the messages of a session admission refused."""
+        if self._admit_request is _ADMISSION_REFUSED:
+            return _dropped
         if self._admit_request is _ADMISSION_PENDING:
             options = ((getattr(msg, 'options', None)
                         or getattr(msg, 'parameters', None))

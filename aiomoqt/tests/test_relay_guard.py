@@ -399,14 +399,10 @@ def test_held_bytes_bound_resets_the_largest_holder():
 
 # -- protocol -------------------------------------------------------------------
 
-def test_requests_pipelined_with_setup_are_checked(monkeypatch):
-    """Admission decides as SETUP is parsed: requests parsed in the same
-    read, before SETUP's handler runs, are checked."""
+def _stub_session(guard, draft=16):
+    """A server session's admission paths, without a transport."""
     from aiomoqt import protocol as p
-    from aiomoqt.messages import ClientSetup, TrackStatus
     from aiomoqt.context import profile_for
-    monkeypatch.setattr(g, "REQUESTS_BURST", 3)
-    guard = _guard(max_connections=1 << 20)
 
     class Stub:
         _admit_request = p._ADMISSION_PENDING
@@ -416,22 +412,60 @@ def test_requests_pipelined_with_setup_are_checked(monkeypatch):
         _admit_session = p._MOQTSessionMixin._admit_session
         _refusal = staticmethod(p._MOQTSessionMixin._refusal)
         peer_address = ("203.0.113.5", 1)
-        _profile = profile_for(16)
+        _track_aliases: dict = {}
+        _rx_held_bytes = 0
 
         def __init__(self):
+            self._profile = profile_for(draft)
             self._session = SimpleNamespace(admission=guard)
             self._moqt_session_closed = asyncio.Future(
                 loop=asyncio.new_event_loop())
-    s = Stub()
-    setup = ClientSetup.__new__(ClientSetup)
-    setup.parameters = {}
-    assert s._admission_refusal(setup) is None
+            self.closed = []
+
+        def _close_session(self, *why):
+            self.closed.append(why)
+    return Stub()
+
+
+def _setup(draft):
+    from aiomoqt.messages import ClientSetup
+    from aiomoqt.messages.d18 import Setup
+    if draft == 16:
+        msg = ClientSetup.__new__(ClientSetup)
+        msg.parameters = {}
+    else:
+        msg = Setup.__new__(Setup)
+        msg.options = {}
+    return msg
+
+
+def test_requests_pipelined_with_setup_are_checked(monkeypatch):
+    """Admission decides as SETUP is parsed: requests parsed in the same
+    read, before SETUP's handler runs, are checked."""
+    from aiomoqt.messages import TrackStatus
+    monkeypatch.setattr(g, "REQUESTS_BURST", 3)
+    s = _stub_session(_guard(max_connections=1 << 20))
+    assert s._admission_refusal(_setup(16)) is None
     handlers = []
     for rid in range(0, 10, 2):
         msg = TrackStatus.__new__(TrackStatus)
         msg.request_id = rid
         handlers.append(s._admission_refusal(msg))
     assert handlers[:3] == [None] * 3 and all(handlers[3:])
+
+
+@pytest.mark.parametrize("draft", [16, 22])
+def test_requests_after_a_refused_setup_are_dropped(draft, tmp_path):
+    from aiomoqt import protocol as p
+    path = tmp_path / "access.toml"
+    _write(path, '[[deny]]\nip = "203.0.113.0/24"\n')
+    s = _stub_session(_guard(access_file=str(path)), draft)
+    assert s._admission_refusal(_setup(draft)) is p._dropped
+    assert s.closed[0][0] == SessionCloseCode.UNAUTHORIZED
+    for cls in (Subscribe, Publish, Fetch, SubscribeNamespace):
+        msg = _msg(cls)
+        msg.request_id = 0
+        assert s._admission_refusal(msg) is p._dropped
 
 
 # -- relay counters -------------------------------------------------------------
@@ -612,6 +646,58 @@ async def test_access_file_rewrite_applies_within_one_tick(
         _write(path, f'[[allow]]\nip = "{host}"\n')
         guard.tick()
         await connect()
+
+
+@requires_certs
+@pytest.mark.parametrize("kind", ["subscribe", "publish", "fetch"])
+async def test_requests_in_the_write_of_a_refused_setup_do_nothing(
+        kind, lift_loopback, tmp_path, monkeypatch):
+    """d16 raw QUIC: CLIENT_SETUP and a request in one write from a denied
+    address. The session closes, no relay handler runs, and the relay holds
+    nothing from it."""
+    handled = []
+    for name in ("_on_subscribe", "_on_publish", "_on_fetch"):
+        async def record(session, msg, name=name):
+            handled.append(name)
+        monkeypatch.setattr(relay, name, record)
+    path = tmp_path / "access.toml"
+    _write(path, '[[deny]]\nip = "127.0.0.0/8"\n')
+    guard = g.RelayGuard("on", str(path), counts=relay._session_counts)
+    port = _BASE_PORT + 60 + ["subscribe", "publish", "fetch"].index(kind)
+    fetches = relay._fetch_count
+    server = relay._build_server("127.0.0.1", port, CERT, KEY, use_quic=True,
+                                 draft=16, admission=guard)
+    handle = await server.serve()
+    try:
+        client = MOQTClient("127.0.0.1", port, path="/", use_quic=True,
+                            verify_tls=False, supported_drafts=16)
+        async with client.connect() as s:
+            sid = s._quic.get_next_available_stream_id(is_unidirectional=False)
+            s._control_stream_id = sid
+            send, sent = s._quic.send_stream_data, []
+            s._quic.send_stream_data = (
+                lambda stream_id, data, end_stream=False: sent.append(data))
+            s.client_setup({})
+            if kind == "subscribe":
+                s.subscribe("guard/live", "a")
+            elif kind == "publish":
+                s.publish("guard/live", "a", forward=1)
+            else:
+                s.fetch("guard/live", "a", end_group=5)
+            s._quic.send_stream_data = send
+            assert len(sent) == 2
+            send(stream_id=sid, data=b"".join(sent), end_stream=False)
+            await asyncio.wait_for(s.async_closed(), 5)
+            assert s._close_err[0] == SessionCloseCode.UNAUTHORIZED
+        await asyncio.sleep(0.2)
+        assert not handled
+        assert guard.refused["denied"] == 1 and not guard._sessions
+        assert not (relay._tracks or relay._establishing or relay._subscribing
+                    or relay._announced or relay._sessions or relay._ds_held
+                    or relay._ns_held)
+        assert relay._fetch_count == fetches
+    finally:
+        handle.close()
 
 
 @requires_certs
