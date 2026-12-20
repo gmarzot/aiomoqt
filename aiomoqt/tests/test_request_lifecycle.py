@@ -21,6 +21,8 @@ import pytest
 
 from types import SimpleNamespace
 
+from aiopquic.quic.events import StreamReset
+
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.messages.request import RequestOk, RequestError
 from aiomoqt.messages.subscribe import SubscribeOk
@@ -140,6 +142,34 @@ async def test_reply_parsed_before_the_reset_wins():
                                        retry_interval=0, reason="timeout"))
     await asyncio.sleep(0)
     assert s.fut.result().error_code == 0x2
+
+
+def _stopped_unbound_session():
+    """Peer request stream 5 STOP_SENDINGed before any opener on it."""
+    s = _session(is_client=False)
+    s._stopped_unbound = {5}
+    s._bidi_streams = {}
+    s._bidi_stream_requests = {}
+    s._cancelled_request_streams = set()
+    s._control_chains = {}
+    s._data_streams = {}
+    s._uni_peek_stash = {}
+    s._stream_torn_down = {}
+    s._stream_torn_down_evict_after = 30.0
+    s._stream_torn_down_last_sweep = 0.0
+    s._d18_control_read_sid = None
+    s._profile = profile_for(18)
+    return s
+
+
+@pytest.mark.parametrize("end", ["fin", "reset"])
+async def test_stopped_stream_ending_without_an_opener_is_forgotten(end):
+    s = _stopped_unbound_session()
+    if end == "fin":
+        s._on_control_data(5, b"", True, is_request_bidi=True)
+    else:
+        s._quic_event(StreamReset(stream_id=5, error_code=0))
+    assert not s._stopped_unbound
 
 
 @pytest.fixture

@@ -60,6 +60,15 @@ def test_audio_frames_per_group_sets_the_audio_group_size(monkeypatch):
     assert tracks["catalog"].group_size == 1
 
 
+@pytest.mark.parametrize("extra, per_group", [([], 10), (["-D"], 1)])
+def test_audio_frames_per_group_default(monkeypatch, extra, per_group):
+    monkeypatch.setattr(sys, "argv", ["pub_bench", "moqt://x:1", "--video",
+                                      "720p", "--audio", *extra])
+    args = pub_bench.parse_args()
+    tracks = {t.trackname: t for t in pub_bench._side_tracks(None, args)}
+    assert tracks["audio"].group_size == per_group
+
+
 @pytest.mark.parametrize("extra, err", [
     ([], "--audio-frames-per-group needs --audio"),
     (["--audio", "--audio-frames-per-group", "0"], "must be 1-100"),
@@ -137,12 +146,13 @@ async def test_audio_and_catalog_beside_video(tmp_path, use_quic,
     assert {size for _, _, _, size, _ in video} <= {
         prof["i_frame"], prof["p_frame"], prof["b_frame"]}
     assert len({gid for _, gid, _, _, _ in video}) < len(video)
-    for objs, size in ((audio, _cli.AUDIO_OBJECT_SIZE),
-                       (catalog, _cli.CATALOG_OBJECT_SIZE)):
+    per_group = 1 if audio_dgram else _cli.AUDIO_FRAMES_PER_GROUP
+    for objs, size, per in ((audio, _cli.AUDIO_OBJECT_SIZE, per_group),
+                            (catalog, _cli.CATALOG_OBJECT_SIZE, 1)):
         assert {s for _, _, _, s, _ in objs} == {size}
-        assert {oid for _, _, oid, _, _ in objs} == {0}
+        assert {oid for _, _, oid, _, _ in objs} == set(range(per))
         gids = [gid for _, gid, _, _, _ in objs]
-        assert len(set(gids)) == len(gids)
+        assert len(set(gids)) >= len(gids) // per
     assert {d for *_, d in audio} == {audio_dgram}
     assert not any(d for *_, d in video + catalog)
     assert _rate(audio) == pytest.approx(_cli.AUDIO_RATE, rel=0.1)
