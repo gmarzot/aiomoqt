@@ -1214,7 +1214,9 @@ async def _publisher_task(config: Dict[str, Any], mp_stop_event,
             for name, size, rate, datagram in config.get('side_tracks', ()):
                 side = PublishedTrack(
                     session, namespace=config['namespace'], trackname=name,
-                    object_size=size, group_size=1, rate=rate,
+                    object_size=size, rate=rate,
+                    group_size=(config.get('audio_per_group') or 1
+                                if name == 'audio' else 1),
                     forwarding=(ForwardingPreference.DATAGRAM if datagram
                                 else ForwardingPreference.SUBGROUP))
                 side._stats_header_printed = True
