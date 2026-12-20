@@ -52,7 +52,7 @@ function render() {
     cell(el('code', {}, p.ip)), cell(p.roles.join(' + ') || '—'), cell(fmt.num(p.sessions), {class: 'n'}),
     cell(when(p.first)), cell(when(p.last)),
     cell([p.transports.join(', '), p.drafts.length ? ` · d${p.drafts.join('/')}` : ''].join('') || '—'),
-    cell(nsList(p.pub)), cell(nsList(p.sub)))), 8, q ? 'No match.' : 'No peers.');
+    cell(nsList(p.pub)), cell(nsList(p.sub)))), 8, q ? 'No match.' : 'No clients.');
 
   fill('t-namespaces', report.namespaces.filter((n) => hit(n.namespace, ...n.publishers, ...n.sub_sample))
     .map((n) => el('tr', {},
