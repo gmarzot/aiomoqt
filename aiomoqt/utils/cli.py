@@ -677,9 +677,9 @@ def add_goaway_follow(p):
                         'host, none, or the hosts listed, each exact or '
                         '*.domain for the names under it. A host not '
                         'allowed is declined: the tool leaves that relay '
-                        'and redials its own URL. With a list, a loopback, '
+                        'and redials its own relay. With a list, a loopback, '
                         'private or link-local address is declined unless '
-                        'the own URL is one too. Default: any')
+                        'its own relay is one too. Default: any')
 
 
 def add_compat(p):
