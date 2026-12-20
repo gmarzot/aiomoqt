@@ -374,6 +374,9 @@ WATCHDOG_REPORT_S = 3600.0
 WATCHDOG_KICK_S = 0.5
 # Dashboard (--status-dir): write period and history kept.
 STATUS_INTERVAL_S = 2.0
+# Least time between a session's snapshots for a rate: two taken moments
+# apart, as another reader's refresh can leave them, hold a burst or none.
+_RATE_MIN_SPAN_S = STATUS_INTERVAL_S / 2
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
@@ -8543,21 +8546,25 @@ def _path_quality(session) -> dict:
         return {}
 
 
-def _session_rates(d, at, last, dt):
-    """(tx, rx) bit/s of a session from its byte deltas `d`, over the time
-    between its two snapshots (time_us), else over the status interval
-    `dt`; the last rates when its snapshot has not moved, None on the
-    first."""
+def _session_rates(cur, at, last, dt):
+    """((tx, rx) bit/s, base) of a session: the change in its byte counts
+    `cur` since the base, over the time between the two snapshots
+    (time_us), else over the status interval `dt`. Snapshots less than
+    _RATE_MIN_SPAN_S apart keep the last rates and the base. No rates on
+    the first."""
     if last is None:
-        return None
-    if at is not None and last[1] is not None:
-        span = (at - last[1]) / 1e6
-        if span <= 0:
-            return last[2]
-        return round(d[0] * 8 / span), round(d[1] * 8 / span)
-    if not dt:
-        return None
-    return round(d[0] * 8 / dt), round(d[1] * 8 / dt)
+        return None, (cur[0], cur[1], at)
+    _, base, rates = last
+    if at is not None and base[2] is not None:
+        span = (at - base[2]) / 1e6
+        if span < _RATE_MIN_SPAN_S:
+            return rates, base
+    elif not dt:
+        return None, (cur[0], cur[1], at)
+    else:
+        span = dt
+    tx, rx = max(0, cur[0] - base[0]), max(0, cur[1] - base[1])
+    return (round(tx * 8 / span), round(rx * 8 / span)), (cur[0], cur[1], at)
 
 
 def _ns_str(ns) -> str:
@@ -8748,7 +8755,8 @@ class _Status:
         # id(track) -> (bytes in, bytes out, drops) at the last sample.
         self._track_prev: dict[int, tuple] = {}
         # id(session) -> ((bytes sent, bytes received, packets sent, lost,
-        # spurious losses), its snapshot's time_us, (tx, rx) bit/s).
+        # spurious losses), the (bytes sent, bytes received, time_us) its
+        # rates are taken from, (tx, rx) bit/s).
         self._quic_prev: dict[int, tuple] = {}
         self._delivered = 0
         self._drops = 0
@@ -8959,8 +8967,8 @@ class _Status:
             last = self._quic_prev.get(id(s))
             d = ([max(0, c - p) for c, p in zip(cur, last[0])]
                  if last is not None else [0, 0, 0, 0, 0])
-            rates = _session_rates(d, at, last, dt)
-            quic[id(s)] = (cur, at, rates)
+            rates, base = _session_rates(cur, at, last, dt)
+            quic[id(s)] = (cur, base, rates)
             if rates is not None:
                 tx, rx = tx + rates[0], rx + rates[1]
             # Loss counts on delivery only: toward a publisher the relay sends
