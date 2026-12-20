@@ -1844,7 +1844,11 @@ class _MOQTSessionMixin:
             # Schedule handler if one exists
             if handler is not None:
                 control_log.debug(f"MOQT event: creating handler task: {getattr(handler, '__name__', repr(handler))}")
-                task = asyncio.create_task(handler(self, msg))
+                coro = (self._unless_gone(handler, msg)
+                        if request_id is None
+                        and isinstance(msg, self._REQUEST_OPENERS)
+                        else handler(self, msg))
+                task = asyncio.create_task(coro)
                 task.add_done_callback(self._control_task_done)
                 self._tasks.add(task)
 
@@ -2976,6 +2980,11 @@ class _MOQTSessionMixin:
                     self._note_fetch_stream(stream_id)
                 elif isinstance(msg, Publish):
                     self._note_peer_publish(stream_id)
+                if (self._stopped_unbound
+                        and stream_id in self._stopped_unbound):
+                    self._stopped_unbound.discard(stream_id)
+                    self._on_request_stream_terminated(
+                        stream_id, stop_sending_code=0)
             # d18 §10 Table 5: only SETUP and GOAWAY ride the control
             # stream; a request there cannot own a reply stream, and
             # echoing a reply onto our control stream would mirror the
@@ -3011,6 +3020,8 @@ class _MOQTSessionMixin:
                     self._report_goaway(msg, None)
         if end_stream:
             self._control_chains.pop(stream_id, None)
+            if self._stopped_unbound:
+                self._stopped_unbound.discard(stream_id)
             # §3.3: the control stream is never closed while the session
             # lives.
             if not is_request_bidi and stream_id == self._control_read_stream_id:
@@ -3438,10 +3449,17 @@ class _MOQTSessionMixin:
             self._on_request_stream_terminated(
                 event.stream_id,
                 stop_sending_code=int(event.error_code or 0))
-            if not bound and event.stream_id not in self._stream_torn_down:
-                self._stopped_streams.add(event.stream_id)
-                self._cleanup_stream(
-                    event.stream_id, QuicErrorCode.APPLICATION_ERROR)
+            if bound or event.stream_id in self._stream_torn_down:
+                return
+            if self._peer_request_stream(event.stream_id):
+                # Its request is cancelled as it is parsed.
+                if self._stopped_unbound is None:
+                    self._stopped_unbound = set()
+                self._stopped_unbound.add(event.stream_id)
+                return
+            self._stopped_streams.add(event.stream_id)
+            self._cleanup_stream(
+                event.stream_id, QuicErrorCode.APPLICATION_ERROR)
             return
         elif isinstance(event, StreamReset):
             transport_log.debug(f"MOQT event: StreamReset: stream {event.stream_id}")
@@ -3454,6 +3472,8 @@ class _MOQTSessionMixin:
                 data_log.debug(f"stream({sid}): reset "
                                f"(code {int(event.error_code or 0)}) before "
                                f"its subgroup header")
+            if self._stopped_unbound:
+                self._stopped_unbound.discard(sid)
             self._on_request_stream_terminated(event.stream_id)
             self._cleanup_stream(
                 event.stream_id, QuicErrorCode.APPLICATION_ERROR,
@@ -5237,6 +5257,25 @@ class _MOQTSessionMixin:
     # oldest first; messages for them are dropped.
     _gone_requests: Optional['OrderedDict[int, None]'] = None
     GONE_REQUESTS_MAX = 1024
+
+    # Peer request streams stopped before their opener was parsed.
+    _stopped_unbound: Optional[Set[int]] = None
+
+    def _peer_request_stream(self, stream_id: int) -> bool:
+        """A bidi stream the peer opened, other than the d16 control
+        stream."""
+        return (not stream_is_unidirectional(stream_id)
+                and stream_id & 1 != (0 if self._is_client else 1)
+                and stream_id != self._control_stream_id)
+
+    async def _unless_gone(self, handler, msg) -> None:
+        """Run a peer request's handler unless the peer has cancelled the
+        request since it was parsed."""
+        if self._gone_requests and msg.request_id in self._gone_requests:
+            control_log.debug(f"MOQT: request {msg.request_id} cancelled "
+                              f"before its handler ran")
+            return
+        await handler(self, msg)
 
     def _note_request_gone(self, request_id: int) -> None:
         gone = self._gone_requests
