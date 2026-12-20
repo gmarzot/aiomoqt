@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A session's records of track aliases nothing binds go once no stream has used them for 5 s, and end bounds and malformed marks are kept for at most 64 such aliases; a peer sending each stream under a new alias grew them without limit.
 - aiomoqt-relay measures BW in/out and each session's rates in `status.json` over the time between that session's snapshots (`time_us` from aiopquic's `path_quality()`); while another reader such as `--otlp` also refreshed them, each sample was between a hundredth and twice the real rate. Two snapshots less than 1 s apart, as a read just before the status tick can leave them, keep the last rates. Without `time_us` the status interval is used, as before.
 - `pub_media --reconnect` at a relay's GOAWAY dials the address named while the old relay publishes on, and leaves the old one once the new one has answered every track, or just before the GOAWAY Timeout; it left at once. Tracks the new relay refused are offered again 1, 2, 4 ... 30 s apart. `--goaway-follow any|none|HOST[,HOST...]` limits the hosts it follows; a host not allowed, or a relay the run already publishes to, is declined: the old relay is left by the deadline and the URL given redialled, with a GOAWAY at setup counted as a failed attempt. `--stats-json` reports each GOAWAY as a `goaway` event.
 - `PublishedTrack.answered(session)` returns once the peer on `session` has accepted the track's PUBLISH, and raises `MOQTRequestError` when it was refused or not answered.

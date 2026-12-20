@@ -678,9 +678,10 @@ class _MOQTSessionMixin:
         # omits the Priority field and inherits this.
         self._track_default_priority: Dict[int, int] = {}
         # Aliases seen on data streams before any control message bound
-        # them: {alias: [first_seen_monotonic, streams_admitted]}. Data
-        # legitimately races SUBSCRIBE_OK (§10.4.2), so an entry here is
-        # only a problem if it never clears — see _check_unbound_aliases.
+        # them: {alias: [first_seen, streams_admitted, last_seen]}
+        # (monotonic). Data legitimately races SUBSCRIBE_OK (§10.4.2), so
+        # an entry is only a problem if it never clears — see
+        # _check_unbound_aliases; _expire_unbound_aliases forgets it.
         # Datagrams that failed to parse — dropped objects, not
         # session errors. Surfaced in stats rather than raising.
         self._dgram_parse_errors: int = 0
@@ -2042,8 +2043,8 @@ class _MOQTSessionMixin:
 
     def _reap_streams(self) -> None:
         """Drop uni streams still header-less or on an unbound alias
-        past the binding deadline; runs once a period while any data
-        stream is open."""
+        past the binding deadline, and expired unbound-alias records;
+        runs once a period while any data stream or record remains."""
         self._reaper_handle = None
         if self._close_err is not None:
             return
@@ -2064,16 +2065,55 @@ class _MOQTSessionMixin:
                     sid, StreamResetCode.CANCELLED,
                     f"track_alias={parser.track_alias} unbound after "
                     f"{self.STREAM_BIND_DEADLINE_S:g}s")
-        if self._data_streams:
+        records = getattr(self, '_unbound_aliases', None)
+        if records:
+            self._expire_unbound_aliases()
+        if self._data_streams or records:
             self._schedule_stream_reaper()
 
     def _alias_unbound(self, alias: int) -> bool:
         """No control message or application has claimed this alias."""
-        return (alias in self._unbound_aliases
-                and alias not in self._track_aliases
-                and alias not in self._object_handlers
-                and alias not in (self._established_aliases or ())
-                and alias not in (self._offered_aliases or ()))
+        return alias in self._unbound_aliases and not self._alias_bound(alias)
+
+    def _alias_bound(self, alias: int) -> bool:
+        return (alias in self._track_aliases
+                or alias in self._object_handlers
+                or alias in (self._established_aliases or ())
+                or alias in (self._offered_aliases or ()))
+
+    def _expire_unbound_aliases(self) -> None:
+        """Forget the records of aliases no open stream uses and none has
+        used for UNBOUND_ALIAS_GRACE_S."""
+        cutoff = time.monotonic() - self.UNBOUND_ALIAS_GRACE_S
+        stale = [a for a, st in self._unbound_aliases.items()
+                 if st[2] <= cutoff]
+        if not stale:
+            return
+        open_aliases = {state.parser.track_alias
+                        for state in self._data_streams.values()
+                        if isinstance(state.parser, SubgroupHeader)}
+        for alias in stale:
+            if alias not in open_aliases:
+                del self._unbound_aliases[alias]
+                self._unbound_escalated.discard(alias)
+
+    # Aliases holding end bounds, a malformed mark or an escalation,
+    # newest last; past ALIAS_STATE_MAX the oldest loses them unless bound.
+    ALIAS_STATE_MAX = 64
+    _alias_state: Optional["OrderedDict[int, None]"] = None
+
+    def _note_alias_state(self, alias: int) -> None:
+        held = self._alias_state
+        if held is None:
+            held = self._alias_state = OrderedDict()
+        elif alias in held:
+            return
+        held[alias] = None
+        if len(held) > self.ALIAS_STATE_MAX:
+            old = held.popitem(last=False)[0]
+            if not self._alias_bound(old):
+                self._forget_track_bounds(old)
+                self._unbound_escalated.discard(old)
 
     def _mark_stream_torn_down(self, stream_id: int) -> None:
         """Mark a stream torn down so subsequent in-flight chunks are
@@ -2392,6 +2432,7 @@ class _MOQTSessionMixin:
         sids = [] if stream_id is None else [stream_id]
         if first:
             self._malformed_aliases.add(alias)
+            self._note_alias_state(alias)
             sids += [sid for key, sid in self._subgroup_stream_by_key.items()
                      if key[0] == alias and sid != stream_id]
         self._note_peer_address()
@@ -2447,6 +2488,7 @@ class _MOQTSessionMixin:
                 f"END_OF_GROUP object {group_id}.{object_id}")
         elif status == ObjectStatus.END_OF_TRACK:
             self._track_bound[alias] = (group_id, object_id)
+            self._note_alias_state(alias)
         elif end_of_group_bit:
             self._set_group_bound(
                 alias, group_id, object_id + 1,
@@ -2459,6 +2501,7 @@ class _MOQTSessionMixin:
         groups = self._group_bound.get(alias)
         if groups is None:
             groups = self._group_bound[alias] = {}
+            self._note_alias_state(alias)
         elif (group_id not in groups
               and len(groups) >= self.GROUP_BOUNDS_PER_TRACK):
             del groups[next(iter(groups))]
@@ -2575,9 +2618,11 @@ class _MOQTSessionMixin:
             # quiet; _check_unbound_aliases escalates on the failure
             # shape (still unbound after a grace period AND more
             # streams than a single race could explain).
+            now = time.monotonic()
             st = self._unbound_aliases.setdefault(
-                header.track_alias, [time.monotonic(), 0])
+                header.track_alias, [now, 0, now])
             st[1] += 1
+            st[2] = now
             data_log.debug(
                 f"MOQT stream({stream_id}): subgroup with "
                 f"unknown track_alias={header.track_alias} "
@@ -2600,11 +2645,12 @@ class _MOQTSessionMixin:
         st = self._unbound_aliases.get(alias)
         if st is None or alias in self._unbound_escalated:
             return
-        first_seen, streams = st
+        first_seen, streams = st[0], st[1]
         age = time.monotonic() - first_seen
         if (streams >= self.UNBOUND_ALIAS_MAX_STREAMS
                 and age >= self.UNBOUND_ALIAS_GRACE_S):
             self._unbound_escalated.add(alias)
+            self._note_alias_state(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
                 f"{streams} data streams over {age:.1f}s — the "
@@ -2620,7 +2666,7 @@ class _MOQTSessionMixin:
         st = self._unbound_aliases.pop(alias, None)
         self._unbound_escalated.discard(alias)
         if st is not None:
-            first_seen, streams = st
+            first_seen, streams = st[0], st[1]
             data_log.debug(
                 f"MOQT: track_alias={alias} bound after "
                 f"{(time.monotonic() - first_seen) * 1000:.0f}ms "
