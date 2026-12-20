@@ -329,6 +329,9 @@ TERMINAL_GRACE_S = 3.0
 # How long a SUBSCRIBE waits for an upstream to (re)appear before the
 # relay answers "track does not exist".
 UPSTREAM_WAIT_S = 3.0
+# A track whose dialled origin is lost, with no standby to take over,
+# keeps its subscribers this long for an origin to come back.
+UPSTREAM_HOLD_S = 30.0
 # d18 SUBSCRIBE parameter (§10.2.6); 0x04 is MAX_CACHE_DURATION before d18.
 RENDEZVOUS_TIMEOUT = 0x04
 # Longest a SUBSCRIBE is held for a publisher, whatever it asks for.
@@ -527,6 +530,9 @@ async def _hold_upstream(url: str, at: list, draft, auth,
                 if session.goaway_received is not None:
                     on_goaway(session.goaway_received, None)
                 _arm_dialled(session)
+                for key, track in list(_tracks.items()):
+                    if track.held:
+                        track.rejoin(key, session)
                 try:
                     await session.async_closed()
                 finally:
@@ -658,7 +664,7 @@ def _track_live(track) -> bool:
         return False
     if track.pending_publish is not None:
         return _session_live(track.pending_publish[0])
-    return (_session_live(_upstream_session(track))
+    return (track.held or _session_live(_upstream_session(track))
             or any(_session_live(f.session) for f in track.standby)
             or any(_session_live(f.session) for f in track.warm))
 
@@ -2574,6 +2580,10 @@ class _RelayedTrack(FanoutTrack):
         # before it.
         self._resubscribed_at = None
         self._resubscribe_wait = 0.0
+        # While its dialled origin is lost (hold()): the timer that ends
+        # it, and whether a SUBSCRIBE on an origin back is outstanding.
+        self._held: asyncio.TimerHandle | None = None
+        self._rejoining = False
         # Dashboard counters: payload bytes, most subscribers at once,
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
@@ -2968,15 +2978,90 @@ class _RelayedTrack(FanoutTrack):
         _spawn(_resubscribe_upstream(self, key, session, wait, reason))
         return True
 
-    def end_untimed(self, reason) -> int:
-        """§5.2: end with TOO_FAR_BEHIND each subscriber with no delivery
-        timeout, which may not be given a gap; returns how many."""
+    def end_untimed(self, reason, lost=False) -> int:
+        """§5.2: end each subscriber with no delivery timeout, which may
+        not be given a gap: TOO_FAR_BEHIND, or INTERNAL_ERROR when the
+        upstream was `lost`. Returns how many."""
         n = 0
         for d in list(self.downstream):
-            if not (self._timeout_s(d) or self._subgroup_ms(d)):
+            if self._timeout_s(d) or self._subgroup_ms(d):
+                continue
+            if lost:
+                self.downstream.remove(d)
+                self._ds_ver += 1
+                self._hold_priority(d, release=True)
+                self._end(d, SubscribeDoneCode.INTERNAL_ERROR,
+                          StreamResetCode.INTERNAL_ERROR, reason)
+            else:
                 self._end_too_far(d, reason)
-                n += 1
+            n += 1
         return n
+
+    @property
+    def held(self) -> bool:
+        """Its dialled origin was lost; it waits for one to come back."""
+        return self._held is not None
+
+    def hold(self, key) -> bool:
+        """The dialled origin serving the track was lost and no standby
+        took over. Subscribers with a delivery timeout stay, and the track
+        is subscribed again on the first origin up (rejoin()) within
+        UPSTREAM_HOLD_S; those without one are ended with INTERNAL_ERROR.
+        False when it does not apply."""
+        session = _upstream_session(self)
+        if (self._closed or self._finished or self._end_at is not None
+                or self.pending_publish is not None
+                or not isinstance(self.upstream, SubscribedTrack)
+                or isinstance(session, FabricSource)
+                or id(session) not in _upstream_url):
+            return False
+        ended = self.end_untimed("upstream lost", lost=True)
+        if not self.downstream:
+            return False
+        self._held = asyncio.get_running_loop().call_later(
+            UPSTREAM_HOLD_S, self._hold_expired, key)
+        logger.info(f"relay: upstream {key} lost: {len(self.downstream)} "
+                    f"subscriber(s) with a delivery timeout held up to "
+                    f"{UPSTREAM_HOLD_S:g}s for an origin, {ended} without "
+                    f"one ended")
+        for up in _dialled():
+            if _session_live(up):
+                self.rejoin(key, up)
+                break
+        return True
+
+    def rejoin(self, key, session) -> None:
+        """A held track: subscribe again at the live edge on `session`, a
+        dialled origin up, taking over at once."""
+        if self._held is None or self._rejoining:
+            return
+        self._rejoining = True
+        _spawn(self._rejoin(key, session))
+
+    async def _rejoin(self, key, session) -> None:
+        try:
+            if (await _subscribe_standby(self, session, again=True)
+                    and self.fail_over(key, "subscribed again on "
+                                       f"{_upstream_url.get(id(session))}")):
+                if self._held is not None:
+                    self._held.cancel()
+                    self._held = None
+        finally:
+            self._rejoining = False
+
+    def _hold_expired(self, key) -> None:
+        self._held = None
+        if self._closed or self._finished:
+            return
+        logger.info(f"relay: upstream {key} not back in "
+                    f"{UPSTREAM_HOLD_S:g}s: ending the track")
+        status = SubscribeDoneCode.INTERNAL_ERROR
+        if self.task is None and not self.attaching:
+            self.finish(status_code=status, reason="upstream lost")
+            self.close()
+            _drop_track(key, self)
+        else:
+            self._enqueue_terminal(status, "upstream lost", key)
 
     def _end_too_far(self, d, reason) -> None:
         """End `d` with TOO_FAR_BEHIND: its streams reset, then
@@ -2994,6 +3079,9 @@ class _RelayedTrack(FanoutTrack):
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""
         self._closed = True
+        if self._held is not None:
+            self._held.cancel()
+            self._held = None
         if self._done_timer is not None:
             self._done_timer.cancel()
             self._done_timer = None
@@ -4653,7 +4741,7 @@ def _forget_session(session) -> None:
         if _upstream_session(track) is session or (
                 track.pending_publish is not None
                 and track.pending_publish[0] is session):
-            if track.fail_over(key):
+            if track.fail_over(key) or track.hold(key):
                 continue
             # Upstream is gone: give each subscriber a clean terminal
             # before dropping the fan-out, with the publisher's status if
