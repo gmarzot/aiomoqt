@@ -42,9 +42,79 @@
   <section class="panel">
     <div class="log-bar">
       <label class="grow">Filter <input type="search" id="q" placeholder="IP or namespace" autocomplete="off"></label>
+      <label>Range <select id="range">
+        <option value="short">last 14 days, by hour</option>
+        <option value="long">all kept, by day</option>
+      </select></label>
+      <label class="check"><input type="checkbox" id="local"> include the relay's own addresses</label>
       <span class="log-status" id="generated"></span>
     </div>
   </section>
+
+  <div id="charts" hidden>
+    <section class="panel charts" aria-label="Clients over time">
+      <figure class="chart" id="c-ips">
+        <figcaption><span>Client IPs <span class="unit" data-unit></span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="Client IPs over time"></svg>
+      </figure>
+      <figure class="chart" id="c-sessions">
+        <figcaption><span>Sessions <span class="unit" data-unit></span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="Sessions over time"></svg>
+      </figure>
+      <figure class="chart" id="c-new">
+        <figcaption><span>New and returning IPs <span class="unit">per day</span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="New and returning IPs per day"></svg>
+      </figure>
+      <figure class="chart" id="c-data">
+        <figcaption><span>Data <span class="unit" data-unit></span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="Data in and out over time"></svg>
+      </figure>
+    </section>
+
+    <section class="split">
+      <section class="panel">
+        <h2 class="h2-row">Most frequent clients
+          <select id="ip-metric" aria-label="Rank clients by">
+            <option value="sessions">by sessions</option>
+            <option value="seconds">by session time</option>
+            <option value="bytes">by data</option>
+          </select></h2>
+        <ol class="barlist" id="b-ips"></ol>
+      </section>
+      <section class="panel">
+        <h2>Most watched namespaces <span class="h2-scope">by viewer IPs</span></h2>
+        <ol class="barlist" id="b-watched"></ol>
+      </section>
+    </section>
+
+    <section class="split">
+      <section class="panel">
+        <h2>Namespace families <span class="h2-scope">the first two parts of a name, by namespaces published</span></h2>
+        <ol class="barlist" id="b-families"></ol>
+      </section>
+      <section class="panel charts stack" aria-label="Histograms">
+        <figure class="chart" id="h-per-ip">
+          <figcaption><span>Sessions per IP <span class="unit">IPs</span></span></figcaption>
+          <svg role="img" aria-label="IPs by number of sessions"></svg>
+        </figure>
+        <figure class="chart" id="h-length">
+          <figcaption><span>Session length <span class="unit">sessions</span></span></figcaption>
+          <svg role="img" aria-label="Sessions by length"></svg>
+        </figure>
+      </section>
+    </section>
+
+    <section class="panel charts" aria-label="Sessions by transport and draft">
+      <figure class="chart" id="c-transport">
+        <figcaption><span>Sessions by transport <span class="unit">per day</span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="Sessions per day by transport"></svg>
+      </figure>
+      <figure class="chart" id="c-draft">
+        <figcaption><span>Sessions by draft <span class="unit">per day</span></span><span class="legend"></span></figcaption>
+        <svg role="img" aria-label="Sessions per day by draft"></svg>
+      </figure>
+    </section>
+  </div>
 
   <section class="panel">
     <h2>IPs</h2>
@@ -72,9 +142,10 @@
     <h2>Days, UTC</h2>
     <div class="table-wrap">
       <table id="t-days" class="compact">
-        <thead><tr><th>Day</th><th class="n">IPs</th><th class="n">Publishing</th><th class="n">Subscribing</th>
-          <th class="n">Sessions</th><th class="n">Namespaces</th></tr></thead>
-        <tbody><tr><td colspan="6" class="empty">No days.</td></tr></tbody>
+        <thead><tr><th>Day</th><th class="n">IPs</th><th class="n">New</th><th class="n">Publishing</th>
+          <th class="n">Subscribing</th><th class="n">Sessions</th><th class="n">QUIC / WT</th>
+          <th class="n">Namespaces</th><th class="n">Data out / in</th></tr></thead>
+        <tbody><tr><td colspan="9" class="empty">No days.</td></tr></tbody>
       </table>
     </div>
   </section>
