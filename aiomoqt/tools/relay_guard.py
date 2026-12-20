@@ -197,7 +197,7 @@ class _Sess:
     """An admitted session counted against its address."""
     __slots__ = ("session", "entry", "level", "last", "fetches")
 
-    def __init__(self, session, entry: _Entry, now: float) -> None:
+    def __init__(self, session: Any, entry: _Entry, now: float) -> None:
         self.session = session
         self.entry = entry
         self.level, self.last = float(REQUESTS_BURST), now
@@ -239,6 +239,10 @@ class RelayGuard:
         self._mtime: Optional[tuple] = None
         self._ledger: "OrderedDict[str, _Entry]" = OrderedDict()
         self._sessions: Dict[int, _Sess] = {}
+        # Sessions an allow entry admitted uncounted, for later deny entries.
+        self._allowed: Dict[int, Any] = {}
+        # When the next entry's `until` passes.
+        self._next_expiry: Optional[float] = None
         # Refusals since start, by reason.
         self.refused: Counter = Counter()
         # (address, reason) -> [last INFO time, refusals since].
@@ -250,12 +254,13 @@ class RelayGuard:
 
     # -- admission ------------------------------------------------------
 
-    def admit_session(self, session, options: Dict) -> Optional[Refusal]:
+    def admit_session(self, session: Any, options: Dict) -> Optional[Refusal]:
         ip = parse_ip((getattr(session, "peer_address", None) or (None,))[0])
         if ip is None or _loopback(ip) or ip in self.exempt:
             return None
         now, wall = self.clock(), self.wall()
         if self.allow.match(ip, wall) is not None:
+            self._allowed[id(session)] = session
             return None
         key = addr_key(ip)
         e = self._entry(key, now, wall)
@@ -282,10 +287,11 @@ class RelayGuard:
         e.sessions.add(st)
         return None
 
-    def request_check(self, session) -> Optional[Callable]:
+    def request_check(self, session: Any) -> Optional[Callable]:
         return self.admit_request if id(session) in self._sessions else None
 
-    def admit_request(self, session, msg) -> Optional[Tuple[int, str, int]]:
+    def admit_request(self, session: Any,
+                      msg: Any) -> Optional[Tuple[int, str, int]]:
         st = self._sessions.get(id(session))
         if st is None:
             return None
@@ -307,11 +313,7 @@ class RelayGuard:
         if kind is Fetch:
             if (st.fetches >= FETCHES_PER_SESSION
                     or e.fetches >= FETCHES_PER_ADDR):
-                refused = self._refuse_request(e, "fetches", 0)
-                if refused is not None:
-                    return refused
-            st.fetches += 1
-            e.fetches += 1
+                return self._refuse_request(e, "fetches", 0)
             return None
         if self.counts is None:
             return None
@@ -340,14 +342,22 @@ class RelayGuard:
                 break
         return n
 
-    def fetch_done(self, session) -> None:
-        """A FETCH the session was admitted for has ended."""
+    def fetch_started(self, session: Any) -> None:
+        """The relay serves a FETCH of the session."""
+        st = self._sessions.get(id(session))
+        if st is not None:
+            st.fetches += 1
+            st.entry.fetches += 1
+
+    def fetch_done(self, session: Any) -> None:
+        """A FETCH fetch_started() counted has ended."""
         st = self._sessions.get(id(session))
         if st is not None and st.fetches > 0:
             st.fetches -= 1
             st.entry.fetches = max(0, st.entry.fetches - 1)
 
-    def session_closed(self, session) -> None:
+    def session_closed(self, session: Any) -> None:
+        self._allowed.pop(id(session), None)
         st = self._sessions.pop(id(session), None)
         if st is None:
             return
@@ -357,7 +367,7 @@ class RelayGuard:
         e.sessions.discard(st)
         e.seen = self.wall()
 
-    def note_bytes(self, session, sent: int, received: int) -> None:
+    def note_bytes(self, session: Any, sent: int, received: int) -> None:
         """Bytes the relay sent to and received from a session since the
         last sample."""
         st = self._sessions.get(id(session))
@@ -375,9 +385,9 @@ class RelayGuard:
     def _entry(self, key: str, now: float, wall: float) -> _Entry:
         e = self._ledger.get(key)
         if e is None:
-            e = self._ledger[key] = _Entry(key, now, wall)
-            if len(self._ledger) > LEDGER_MAX:
+            if len(self._ledger) >= LEDGER_MAX:
                 self._evict()
+            e = self._ledger[key] = _Entry(key, now, wall)
         else:
             self._ledger.move_to_end(key)
             e.seen = wall
@@ -483,6 +493,12 @@ class RelayGuard:
         self.rules_skipped = skipped
         self.rules_loaded = self.wall()
         self.rules_error = None
+        self._next_expiry = self._expiry_after(self.rules_loaded)
+
+    def _expiry_after(self, wall: float) -> Optional[float]:
+        return min((e["until"] for e in self.allow.entries + self.deny.entries
+                    if e["until"] is not None and e["until"] > wall),
+                   default=None)
 
     def sweep(self) -> int:
         """Close admitted sessions a deny entry now matches; how many."""
@@ -490,15 +506,18 @@ class RelayGuard:
             return 0
         wall = self.wall()
         closed = 0
-        for st in list(self._sessions.values()):
-            ip = parse_ip((getattr(st.session, "peer_address", None)
+        sessions = [(st.session, st.entry) for st in self._sessions.values()]
+        sessions += [(s, None) for s in self._allowed.values()]
+        for session, e in sessions:
+            ip = parse_ip((getattr(session, "peer_address", None)
                            or (None,))[0])
             if (ip is None or self.allow.match(ip, wall) is not None
                     or self.deny.match(ip, wall) is None):
                 continue
-            self._refuse(st.entry, "denied", wall)
-            st.session._close_session(SessionCloseCode.UNAUTHORIZED,
-                                      "address denied")
+            if e is not None:
+                self._refuse(e, "denied", wall)
+            session._close_session(SessionCloseCode.UNAUTHORIZED,
+                                   "address denied")
             closed += 1
         return closed
 
@@ -598,10 +617,13 @@ class RelayGuard:
 
     def tick(self) -> Optional[dict]:
         """The 2 s timer's work; the report when it changed."""
+        wall = self.wall()
         if self.reload():
             self.sweep()
+        elif self._next_expiry is not None and wall >= self._next_expiry:
+            self._next_expiry = self._expiry_after(wall)
+            self.sweep()
         self.bound_held()
-        wall = self.wall()
         if len(self._logged) > LEDGER_MAX:
             self._logged = {k: v for k, v in self._logged.items()
                             if wall - v[0] < LOG_EVERY_S}
@@ -619,9 +641,8 @@ class RelayGuard:
             try:
                 report = self.tick()
                 if report is not None:
-                    report["generated"] = self.wall()
                     await asyncio.to_thread(_write_private, self.report_path,
-                                            report)
+                                            dict(report, generated=self.wall()))
             except Exception:
                 logger.exception("relay: guard tick failed")
             await asyncio.sleep(TICK_S)
@@ -635,6 +656,6 @@ _REASONS = {
 }
 
 
-def _published(session) -> int:
+def _published(session: Any) -> int:
     """Tracks the session sends us."""
     return len(getattr(session, "_track_aliases", ()))

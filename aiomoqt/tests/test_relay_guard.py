@@ -165,14 +165,18 @@ def test_concurrent_fetches():
     guard = _guard(max_connections=1 << 20)
     s = _session()
     guard.admit_session(s, {})
-    for _ in range(g.FETCHES_PER_SESSION):
+    # Admitted but never served (cancelled before its handler) holds nothing.
+    for _ in range(g.FETCHES_PER_SESSION + 5):
         assert guard.admit_request(s, _msg(Fetch)) is None
+    for _ in range(g.FETCHES_PER_SESSION):
+        guard.fetch_started(s)
     assert guard.admit_request(s, _msg(Fetch))[0] == \
         RequestErrorCode.EXCESSIVE_LOAD
     guard.fetch_done(s)
     assert guard.admit_request(s, _msg(Fetch)) is None
     guard.session_closed(s)
     assert guard._ledger["203.0.113.5"].fetches == 0
+    guard.fetch_done(s)
 
 
 def test_publish_counts_toward_the_subscription_cap():
@@ -300,6 +304,48 @@ def test_sweep_closes_denied_sessions(tmp_path):
     assert closed == [SessionCloseCode.UNAUTHORIZED]
 
 
+def test_allowed_session_closed_once_allow_is_gone(tmp_path):
+    path = tmp_path / "access.toml"
+    closed = []
+    _write(path, '[[allow]]\nip = "203.0.113.5/32"\n')
+    guard = _guard(access_file=str(path))
+    s = _session(_close_session=lambda code, why: closed.append(code))
+    assert guard.admit_session(s, {}) is None
+    assert guard.request_check(s) is None and not guard._ledger
+    _write(path, '[[deny]]\nip = "203.0.113.0/24"\n')
+    guard.tick()
+    assert closed == [SessionCloseCode.UNAUTHORIZED]
+    guard.session_closed(s)
+    assert not guard._allowed
+
+
+def test_expired_allow_lets_a_deny_close_without_a_file_change(tmp_path):
+    path = tmp_path / "access.toml"
+    clock = Clock(946684800 - 10)  # 1999-12-31T23:59:50Z
+    closed = []
+    _write(path, '[[allow]]\nip = "203.0.113.5/32"\n'
+                 'until = 2000-01-01T00:00:00Z\n'
+                 '[[deny]]\nip = "203.0.113.0/24"\n')
+    guard = _guard(access_file=str(path), clock=clock)
+    s = _session(_close_session=lambda code, why: closed.append(code))
+    assert guard.admit_session(s, {}) is None
+    guard.tick()
+    assert not closed
+    clock.t += 20
+    guard.tick()
+    assert closed == [SessionCloseCode.UNAUTHORIZED]
+
+
+def test_eviction_keeps_the_address_being_admitted():
+    guard = _guard(max_connections=1 << 30)
+    for i in range(g.LEDGER_MAX):
+        guard.admit_session(_session(str(ipaddress.ip_address("10.1.0.0") + i)),
+                            {})
+    new = _session("198.51.100.1")
+    assert guard.admit_session(new, {}) is None
+    assert guard._sessions[id(new)].entry is guard._ledger["198.51.100.1"]
+
+
 def test_report_is_bounded_and_written_when_changed(tmp_path):
     clock = Clock()
     guard = _guard(clock=clock, status_dir=str(tmp_path),
@@ -349,6 +395,43 @@ def test_held_bytes_bound_resets_the_largest_holder():
     observe.admit_session(other, {})
     observe.bound_held()
     assert resets == ["198.51.100.2"] and observe.refused["held bytes"]
+
+
+# -- protocol -------------------------------------------------------------------
+
+def test_requests_pipelined_with_setup_are_checked(monkeypatch):
+    """Admission decides as SETUP is parsed: requests parsed in the same
+    read, before SETUP's handler runs, are checked."""
+    from aiomoqt import protocol as p
+    from aiomoqt.messages import ClientSetup, TrackStatus
+    from aiomoqt.context import profile_for
+    monkeypatch.setattr(g, "REQUESTS_BURST", 3)
+    guard = _guard(max_connections=1 << 20)
+
+    class Stub:
+        _admit_request = p._ADMISSION_PENDING
+        _admission_refused = False
+        _ADMITTED = p._MOQTSessionMixin._ADMITTED
+        _admission_refusal = p._MOQTSessionMixin._admission_refusal
+        _admit_session = p._MOQTSessionMixin._admit_session
+        _refusal = staticmethod(p._MOQTSessionMixin._refusal)
+        peer_address = ("203.0.113.5", 1)
+        _profile = profile_for(16)
+
+        def __init__(self):
+            self._session = SimpleNamespace(admission=guard)
+            self._moqt_session_closed = asyncio.Future(
+                loop=asyncio.new_event_loop())
+    s = Stub()
+    setup = ClientSetup.__new__(ClientSetup)
+    setup.parameters = {}
+    assert s._admission_refusal(setup) is None
+    handlers = []
+    for rid in range(0, 10, 2):
+        msg = TrackStatus.__new__(TrackStatus)
+        msg.request_id = rid
+        handlers.append(s._admission_refusal(msg))
+    assert handlers[:3] == [None] * 3 and all(handlers[3:])
 
 
 # -- relay counters -------------------------------------------------------------

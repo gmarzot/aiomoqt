@@ -7834,13 +7834,14 @@ async def _on_fetch(session, msg):
     request stream terminated, or STOP_SENDING on its data stream): the
     upstream FETCH or the data stream write it waits on is then
     cancelled."""
+    _fetch_admission(session, "fetch_started")
     task = asyncio.current_task()
     handlers = getattr(session, "_request_cancel_handlers", None)
     if task is None or handlers is None:
         try:
             await _serve_fetch_request(session, msg)
         finally:
-            _fetch_done(session)
+            _fetch_admission(session, "fetch_done")
         return
     rid = msg.request_id
     gone = []
@@ -7858,15 +7859,15 @@ async def _on_fetch(session, msg):
     finally:
         if handlers.get(rid) is _cancelled:
             del handlers[rid]
-        _fetch_done(session)
+        _fetch_admission(session, "fetch_done")
 
 
-def _fetch_done(session) -> None:
-    """Tell the session's admission its FETCH ended."""
-    done = getattr(getattr(getattr(session, "_session", None), "admission",
-                           None), "fetch_done", None)
-    if done is not None:
-        done(session)
+def _fetch_admission(session, event: str) -> None:
+    """Tell the session's admission a FETCH started or ended."""
+    note = getattr(getattr(getattr(session, "_session", None), "admission",
+                           None), event, None)
+    if note is not None:
+        note(session)
 
 
 async def _serve_fetch_request(session, msg):
@@ -9077,7 +9078,7 @@ class _Status:
             d = ([max(0, c - p) for c, p in zip(cur, last[0])]
                  if last is not None else [0, 0, 0, 0, 0])
             if _guard is not None:
-                _guard.note_bytes(s, d[0], d[1])
+                _guard.note_bytes(s, *(cur[:2] if last is None else d[:2]))
             rates, base = _session_rates(cur, at, last, dt)
             quic[id(s)] = (cur, base, rates)
             if rates is not None:

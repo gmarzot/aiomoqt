@@ -383,6 +383,14 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), 0x7f)}
 _SESSION_CLOSE_CODES = frozenset(int(c) for c in SessionCloseCode)
 
 
+# _admit_request of a server session admission has not decided on yet.
+_ADMISSION_PENDING = object()
+
+
+async def _dropped(session: Any, msg: Any) -> None:
+    """The handler of a message from a session admission refused."""
+
+
 def _log_safe_reason(reason: Any) -> str:
     """A Reason Phrase for a log line: cut to REASON_PHRASE_MAX bytes,
     anything outside printable ASCII backslash-escaped."""
@@ -412,9 +420,10 @@ class _MOQTSessionMixin:
     # the rest of the event whose SETUP marked it.
     _log_quiet = False
     _quiet_token = None
-    # The server's admission check for this session's requests, set at
-    # SETUP; None checks nothing.
-    _admit_request: Optional[Callable] = None
+    # The server's admission check for this session's requests:
+    # _ADMISSION_PENDING until admission decides on the session, None for
+    # no check.
+    _admit_request: Any = None
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -494,6 +503,8 @@ class _MOQTSessionMixin:
     def __init__(self, *args, session: 'MOQTPeer', **kwargs):
         super().__init__(*args, **kwargs)
         self._session: MOQTPeer = session  # backref to session object with config
+        if getattr(session, 'admission', None) is not None:
+            self._admit_request = _ADMISSION_PENDING
         self._session_id: Optional[int] = None
         self._control_stream_id: Optional[int] = None
         # d18 control = pair of uni streams; pre-d18 the
@@ -4769,26 +4780,33 @@ class _MOQTSessionMixin:
         return self._refusal(msg, int(rid), RequestErrorCode.UNAUTHORIZED,
                              "authorization token does not permit action")
 
-    def _refuse_setup_admission(self, options: Optional[Dict]) -> bool:
-        """Close the session if the server's admission refuses it; else
-        take the request check admission gives it."""
-        adm = (None if self._is_client
-               else getattr(getattr(self, '_session', None), 'admission', None))
-        if adm is None:
-            return False
+    def _admit_session(self, options: Optional[Dict]) -> bool:
+        """Ask the server's admission, once, whether the session may stay;
+        a refusal closes it. Runs as its SETUP, or a request ahead of it,
+        is parsed, so no later message goes unchecked."""
+        adm = self._session.admission
         refusal = adm.admit_session(self, options or {})
         if refusal is None:
             self._admit_request = adm.request_check(self)
             self._moqt_session_closed.add_done_callback(
                 lambda _f: adm.session_closed(self))
-            return False
-        code, reason = refusal
+            return True
+        self._admit_request = None
         self._admission_refused = True
-        self._close_session(code, reason)
-        return True
+        self._close_session(*refusal)
+        return False
 
     def _admission_refusal(self, msg: MOQTMessage) -> Optional[Callable]:
-        """The handler refusing a request the admission check turns away."""
+        """The handler refusing a request the admission check turns away,
+        or dropping the messages of a session admission refused."""
+        if self._admit_request is _ADMISSION_PENDING:
+            options = ((getattr(msg, 'options', None)
+                        or getattr(msg, 'parameters', None))
+                       if isinstance(msg, (Setup, ClientSetup)) else None)
+            if not self._admit_session(options):
+                return _dropped
+            if self._admit_request is None:
+                return None
         rid = getattr(msg, 'request_id', None)
         if rid is None or not isinstance(msg, self._ADMITTED):
             return None
@@ -7331,8 +7349,7 @@ class _MOQTSessionMixin:
                     "no WT-Protocol: offer moqt-NN in WT-Available-Protocols")
                 return
             if (self._refuse_setup_location(msg.parameters)
-                    or self._refuse_setup_auth(msg.parameters)
-                    or self._refuse_setup_admission(msg.parameters)):
+                    or self._refuse_setup_auth(msg.parameters)):
                 return
             self._ingest_request_limit(msg.parameters)
             self.server_setup()
@@ -7891,8 +7908,7 @@ class _MOQTSessionMixin:
             return
         self._d18_setup_seen = True
         opts = getattr(msg, 'options', None) or {}
-        if (self._refuse_setup_location(opts) or self._refuse_setup_auth(opts)
-                or self._refuse_setup_admission(opts)):
+        if self._refuse_setup_location(opts) or self._refuse_setup_auth(opts):
             return
         self._note_session_uid(opts)
         # Server side has no separate session-init step: bring up our own
