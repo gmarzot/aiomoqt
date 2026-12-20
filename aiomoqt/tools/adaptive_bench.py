@@ -540,12 +540,13 @@ def _hold_label(sig: Signal, default: str) -> str:
     return default
 
 
-def _apportion(b: int, counts: dict) -> dict:
-    """Split b over counts in proportion (largest remainder), at most each
-    count and their total."""
+def _apportion(b: int, counts: dict, capped: bool = True) -> dict:
+    """Split b over counts in proportion (largest remainder); capped, at
+    most each count and their total."""
     total = sum(counts.values())
-    b = min(b, total)
-    if b <= 0:
+    if capped:
+        b = min(b, total)
+    if b <= 0 or total <= 0:
         return {}
     exact = {k: b * c / total for k, c in counts.items()}
     out = {k: int(x) for k, x in exact.items()}
@@ -617,8 +618,9 @@ class SubsActuator:
         self.sparse_tracks = tuple(sparse_tracks)
         # Most negative latency a slot keeps (us); None = TrackStats' own.
         self.lat_min_us = lat_min_us
-        # Workers get a shared trial Array (start time, joiners); see
-        # start_trial(). They judge health on watchers once one starts.
+        # Workers get a shared trial Array (start time, joiners, window); see
+        # start_trial() and start_rate_trial(). They judge health on watchers
+        # once one starts.
         self.join_burst = join_burst
         self.watchers = watchers
         self._trial_arrays: dict = {}
@@ -770,6 +772,8 @@ class SubsActuator:
                         tr['reported'].add(wid)
                 tr['joins'] += [(s, f) for jt, s, f in msg.get('trial_joins', ()) if jt == t]
                 tr['failed'] += sum(ft == t for ft in msg.get('trial_failed', ()))
+                if t in msg.get('trial_done', ()):
+                    tr.setdefault('done', set()).add(wid)
             self._oldest_report_s = max(self._oldest_report_s,
                                         now - msg.get('t', now))
             tick = self._tick.setdefault(
@@ -869,7 +873,7 @@ class SubsActuator:
             stop_ev = self._mp.Event()
             cfg = self._worker_cfg(wid)
             if self.join_burst:
-                cfg['trial'] = self._trial_arrays[wid] = self._mp.Array('d', 2)
+                cfg['trial'] = self._trial_arrays[wid] = self._mp.Array('d', 3)
                 if self.join_sizes:
                     cfg['watch_bursts'] = True
                 else:
@@ -922,19 +926,34 @@ class SubsActuator:
         t = time.monotonic()
         for wid, arr in self._trial_arrays.items():
             with arr.get_lock():
-                arr[0], arr[1] = t, share.get(wid, 0)
+                arr[0], arr[1], arr[2] = t, share.get(wid, 0), 0.0
         self._trial = {'t': t, 'asked': set(self._trial_arrays), 'reported': set(),
                        'picked': 0, 'joins': [], 'failed': 0}
         return t
 
+    def start_rate_trial(self, rate: float, window_s: float) -> float:
+        """Have eligible joiners redial at rate per second for window_s,
+        spread over the workers in proportion to their eligible counts;
+        returns the trial start time."""
+        share = _apportion(round(rate * window_s), self._eligible(), capped=False)
+        t = time.monotonic()
+        for wid, arr in self._trial_arrays.items():
+            with arr.get_lock():
+                arr[0], arr[1], arr[2] = t, share.get(wid, 0), window_s
+        self._trial = {'t': t, 'asked': set(self._trial_arrays), 'reported': set(),
+                       'done': set(), 'paced': True, 'picked': 0, 'joins': [],
+                       'failed': 0}
+        return t
+
     def trial_view(self) -> dict:
         """The open trial: joiners picked, (SUBSCRIBE_OK ms, first object ms)
-        from its start per completed join, failed joins, and whether every
-        worker has picked and every pick has resolved."""
+        from its start per completed join (from each pick, paced), failed
+        joins, and whether every worker has picked (ended its window, paced)
+        and every pick has resolved."""
         tr = self._trial or {'asked': set(), 'reported': set(), 'picked': 0,
                              'joins': [], 'failed': 0}
-        resolved = (tr['asked'] <= tr['reported']
-                    and len(tr['joins']) + tr['failed'] >= tr['picked'])
+        picked_all = tr['asked'] <= (tr['done'] if tr.get('paced') else tr['reported'])
+        resolved = picked_all and len(tr['joins']) + tr['failed'] >= tr['picked']
         return dict(picked=tr['picked'], joins=list(tr['joins']), failed=tr['failed'],
                     resolved=resolved)
 
@@ -1949,34 +1968,53 @@ def _pctl(values, p: float) -> float:
 
 @dataclass
 class JoinTrial:
-    """One burst of b joins; passed only once judged."""
+    """One burst of b joins, or with window_s, b joins per second over it;
+    passed only once judged."""
     b: int
     bound_ms: float
-    ok: int = 0                 # first object within bound_ms of the start
+    window_s: float = 0.0
+    ok: int = 0                 # first object within bound_ms of the start (paced: the pick)
+    picked: int = 0             # paced: joiners picked in the window
     sub_ms: list = field(default_factory=list)
     first_ms: list = field(default_factory=list)
     burst_ms: float = 0.0       # start to the last first object within bound
     fault: Optional[str] = None
     passed: bool = False
 
-    def judge(self, joins: list, share: float) -> None:
-        """Take (SUBSCRIBE_OK ms, first object ms) per completed join."""
+    @property
+    def planned(self) -> int:
+        return round(self.b * self.window_s) if self.window_s else self.b
+
+    def judge(self, joins: list, share: float, picked: Optional[int] = None,
+              pick_share: float = 1.0) -> None:
+        """Take (SUBSCRIBE_OK ms, first object ms) per completed join; paced,
+        the joiners picked, of which share must join in bound, and at least
+        pick_share of planned picked."""
         self.sub_ms = [s for s, _ in joins]
         self.first_ms = [f for _, f in joins]
         within = [f for f in self.first_ms if f <= self.bound_ms]
         self.ok, self.burst_ms = len(within), max(within, default=0.0)
-        if self.fault is None and self.ok < share * self.b:
+        self.picked = self.b if picked is None else picked
+        if self.fault is None and self.picked < pick_share * self.planned:
+            self.fault = "joiners short"
+        if self.fault is None and self.ok < share * self.picked:
             self.fault = "joins late or failed"
         self.passed = self.fault is None
 
     def line(self) -> str:
         verdict = "passed" if self.passed else f"failed ({self.fault or 'run ended'})"
         sub, first = self.sub_ms, self.first_ms
-        return (f"  Join trial:  B={self.b} {verdict}, {self.ok}/{self.b} joined within "
-                f"{self.bound_ms:g} ms, SUBSCRIBE_OK p50/p99 "
+        if self.window_s:
+            head = (f"  Join trial:  R={self.b}/s for {self.window_s:g} s {verdict}, "
+                    f"{self.ok}/{self.picked} joined within {self.bound_ms:g} ms, "
+                    f"{self.picked} of {self.planned} picked")
+        else:
+            head = (f"  Join trial:  B={self.b} {verdict}, {self.ok}/{self.b} joined "
+                    f"within {self.bound_ms:g} ms")
+        return (f"{head}, SUBSCRIBE_OK p50/p99 "
                 f"{_pctl(sub, 50):.0f}/{_pctl(sub, 99):.0f} ms, first object p50/p99 "
-                f"{_pctl(first, 50):.0f}/{_pctl(first, 99):.0f} ms, "
-                f"burst {self.burst_ms:.0f} ms")
+                f"{_pctl(first, 50):.0f}/{_pctl(first, 99):.0f} ms"
+                + ("" if self.window_s else f", burst {self.burst_ms:.0f} ms"))
 
 
 class JoinSearchController(HoldController):
@@ -1997,6 +2035,7 @@ class JoinSearchController(HoldController):
     """
 
     JOIN_OK_SHARE = 0.99
+    WHAT = "join burst"
     GROW, GROW_NEAR = 1.5, 1.2
     CONFIRMS = 3
     MAX_STEP_DOWNS = 3
@@ -2082,16 +2121,29 @@ class JoinSearchController(HoldController):
                 return True
             self._emit(sig, "base")
 
+    def _amount(self, b: int) -> str:
+        return str(b)
+
+    def _label(self, b: int) -> str:
+        return f"B={self._amount(b)}"
+
+    def _start(self, b: int) -> tuple:
+        """Start a trial of b; (its JoinTrial, start time, seconds it picks for)."""
+        return JoinTrial(b, self.join_bound_ms), self.actuator.start_trial(b), 0.0
+
+    def _judge(self, tr: JoinTrial, view: dict) -> None:
+        tr.judge(view['joins'], self.JOIN_OK_SHARE)
+
     async def _trial(self, b: int) -> JoinTrial:
         """Run one trial and the reset after it; sets _ended if the run ends."""
         a = self.actuator
-        tr = JoinTrial(b, self.join_bound_ms)
-        self.trials.append(tr)
         lost0 = a.lost_total[0]
-        t0 = a.start_trial(b)
-        self._emit(self._sig, f"trial B={b}", force=True)
+        tr, t0, picking_s = self._start(b)
+        self.trials.append(tr)
+        label = self._label(b)
+        self._emit(self._sig, f"trial {label}", force=True)
         from aiomoqt.utils.workers import JOIN_TIMEOUT_S
-        deadline = t0 + JOIN_TIMEOUT_S + self.RESOLVE_SLACK_S
+        deadline = t0 + picking_s + JOIN_TIMEOUT_S + self.RESOLVE_SLACK_S
         while True:
             sig = await self._tick()
             if sig is None:
@@ -2101,9 +2153,9 @@ class JoinSearchController(HoldController):
             view = a.trial_view()
             if view['resolved'] or self._now() >= deadline:
                 break
-            self._emit(sig, f"trial B={b}")
-        tr.judge(view['joins'], self.JOIN_OK_SHARE)
-        self._emit(sig, f"B={b} " + ("passed" if tr.passed else f"failed ({tr.fault})"),
+            self._emit(sig, f"trial {label}")
+        self._judge(tr, view)
+        self._emit(sig, f"{label} " + ("passed" if tr.passed else f"failed ({tr.fault})"),
                    force=True)
         await self._reset(b)
         return tr
@@ -2125,7 +2177,7 @@ class JoinSearchController(HoldController):
             if clean is not None and now - clean >= self.trial_gap_s:
                 return
             if now - start >= self.RESET_TIMEOUT_S:
-                self._give_up(f"relay did not recover after B={b}")
+                self._give_up(f"relay did not recover after {self._label(b)}")
                 return
             self._emit(sig, "reset")
 
@@ -2143,7 +2195,7 @@ class JoinSearchController(HoldController):
             if last.passed:
                 break
             if b <= 1:
-                self._give_up(f"B=1 failed: {last.fault}")
+                self._give_up(f"{self._label(1)} failed: {last.fault}")
                 return
             failed_b, b = b, max(1, b // 2)
         lo, hi, capped = b, failed_b, False
@@ -2176,10 +2228,58 @@ class JoinSearchController(HoldController):
                 if capped:
                     at_max = self.join_max is not None and lo >= self.join_max
                     self.cap_flag = " (at --join-max)" if at_max else " (pool-limited)"
-                self._finish(self._sig, f"join burst of {lo} confirmed{self.cap_flag}")
+                self._finish(self._sig, f"{self.WHAT} of {self._amount(lo)} confirmed"
+                                        f"{self.cap_flag}")
                 return
             hi, lo, capped = lo, max(1, math.floor(lo * 0.9)), False
         self._give_up(f"confirmation failed after {self.MAX_STEP_DOWNS} step(s) down")
+
+
+class JoinRateController(JoinSearchController):
+    """Sustained join rate: the most new sessions per second a relay serves
+    while an existing audience stays healthy (subs mode).
+
+    As JoinSearchController, in joins per second: a trial of R has eligible
+    joiners leave and redial as new sessions at R per second for window_s,
+    evenly spaced and spread over the workers. It passes when PICK_SHARE of
+    R x window_s were picked, JOIN_OK_SHARE of those got a first object
+    within join_bound_ms of their pick, and no watcher fault occurred until
+    they all resolved. The pool caps R at what its joiners can sustain:
+    eligible / (JOINER_DWELL_S + the join bound). `burst` is the confirmed
+    rate or None.
+    """
+
+    WHAT = "join rate"
+    PICK_SHARE = 0.95
+
+    def __init__(self, actuator, state: BenchState, *, window_s: float, **kw):
+        super().__init__(actuator, state, **kw)
+        self.window_s = window_s
+
+    def _amount(self, r: int) -> str:
+        return f"{r}/s"
+
+    def _label(self, r: int) -> str:
+        return f"R={self._amount(r)}"
+
+    def _cap(self) -> int:
+        from aiomoqt.utils.workers import JOINER_DWELL_S
+        pool = self.actuator.eligible_total
+        rate = int(pool / (JOINER_DWELL_S + self.join_bound_ms / 1000))
+        return rate if self.join_max is None else min(self.join_max, rate)
+
+    def _start(self, r: int) -> tuple:
+        t0 = self.actuator.start_rate_trial(r, self.window_s)
+        return JoinTrial(r, self.join_bound_ms, window_s=self.window_s), t0, self.window_s
+
+    def _judge(self, tr: JoinTrial, view: dict) -> None:
+        tr.judge(view['joins'], self.JOIN_OK_SHARE, picked=view['picked'],
+                 pick_share=self.PICK_SHARE)
+
+    def confirmed_trials(self) -> list:
+        """The trials that confirmed the rate."""
+        done = [t for t in self.trials if t.passed and t.b == self.burst]
+        return done[-self.confirmed:] if self.confirmed else []
 
 
 class JoinBurstController(JoinSearchController):
@@ -2527,27 +2627,39 @@ def parse_args():
                         "in order instead: --max-subs viewers watch throughout, "
                         "and B new ones join three quarters into a group, stay "
                         "11 s and leave (default: off)")
+    p.add_argument("--join-rate", type=int, default=None, metavar="R0",
+                   help="subs-mode: find the most new sessions per second a relay "
+                        "sustains. Hold --max-subs for --base-s, then have "
+                        "joiners leave and redial as new sessions at R per second "
+                        "for --join-rate-s, from R0 up, bisecting after the first "
+                        "failure and confirming 3x; each joiner also asks for the "
+                        "current group's cached media (as --join-cached); "
+                        "--start-subs is ignored (default: off)")
+    p.add_argument("--join-rate-s", type=float, default=30, metavar="SEC",
+                   help="with --join-rate: seconds each rate is held (default: 30)")
     p.add_argument("--join-cached", action="store_true",
                    help="with --join-burst: joiners also ask for the current "
                         "group's cached media, with a joining FETCH, or a fill "
-                        "from draft 20 (default: off)")
+                        "from draft 20 (default: off; always on with --join-rate)")
     p.add_argument("--join-max", type=int, default=None, metavar="N",
-                   help="with --join-burst: largest burst to try (default: the "
-                        "eligible joiner pool)")
+                   help="with --join-burst: largest burst to try; with "
+                        "--join-rate: highest rate (default: what the eligible "
+                        "joiner pool allows)")
     p.add_argument("--join-bound", type=float, default=1000, metavar="MS",
-                   help="with --join-burst: a join counts only with its first "
-                        "object within MS of the burst (default: 1000)")
+                   help="with --join-burst or --join-rate: a join counts only "
+                        "with its first object within MS of the burst, or of its "
+                        "redial (default: 1000)")
     p.add_argument("--trial-gap", type=float, default=5, metavar="SEC",
-                   help="with --join-burst: seconds the watchers must run clean "
-                        "between bursts; with --hold: seconds with no subscribers "
-                        "after a failure (default: 5)")
+                   help="with --join-burst or --join-rate: seconds the watchers "
+                        "must run clean between trials; with --hold: seconds with "
+                        "no subscribers after a failure (default: 5)")
     p.add_argument("--base-s", type=float, default=30, metavar="SEC",
-                   help="with --join-burst: seconds the base audience must "
-                        "hold first (default: 30)")
+                   help="with --join-burst or --join-rate: seconds the base "
+                        "audience must hold first (default: 30)")
     p.add_argument("--watchers", type=float, default=0.25, metavar="SHARE",
-                   help="with --join-burst: share of each group's subscribers "
-                        "never cycled, whose health the bursts are judged on; "
-                        "the rest join (default: 0.25)")
+                   help="with --join-burst or --join-rate: share of each group's "
+                        "subscribers never cycled, whose health the trials are "
+                        "judged on; the rest join (default: 0.25)")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
@@ -2593,10 +2705,20 @@ def parse_args():
     sizes = args.join_burst or []
     args.join_sizes = tuple(sizes) if len(sizes) > 1 else ()
     args.join_burst = sizes[0] if sizes else None
-    if args.join_cached and args.join_burst is None:
+    if args.join_rate is not None and args.join_burst is not None:
+        p.error("--join-rate and --join-burst: one search per run")
+    if args.join_cached and args.join_burst is None and args.join_rate is None:
         p.error("--join-cached needs --join-burst")
+    if args.join_rate is not None:
+        if args.join_rate < 1 or args.join_rate_s <= 0:
+            p.error("--join-rate: at least 1 per second, over a positive --join-rate-s")
+        if args.sub_filter != "latest-object":
+            p.error("--join-rate joins at the latest object; drop --sub-filter")
+        args.join_cached = True
     if args.join_cached and args.sub_filter != "latest-object":
         p.error("--join-cached joins at the latest object; drop --sub-filter")
+    search = ("--join-burst" if args.join_burst is not None
+              else "--join-rate" if args.join_rate is not None else None)
     if args.join_burst is not None:
         if min(sizes) < 1:
             p.error("--join-burst: a burst of at least 1")
@@ -2604,14 +2726,18 @@ def parse_args():
             p.error("--join-max bounds the search; drop it with a list of sizes")
         if args.join_max is not None and args.join_max < args.join_burst:
             p.error("--join-max: at least --join-burst")
+    if args.join_rate is not None and args.join_max is not None \
+            and args.join_max < args.join_rate:
+        p.error("--join-max: at least --join-rate")
+    if search:
         if args.mode != "subs":
-            p.error("--join-burst is subs-mode only")
+            p.error(f"{search} is subs-mode only")
         if args.hold:
-            p.error("--join-burst runs its own trials; drop --hold")
+            p.error(f"{search} runs its own trials; drop --hold")
         if args.exit_on:
-            p.error("--join-burst ends with its result; drop --exit")
+            p.error(f"{search} ends with its result; drop --exit")
         if args.too_far_behind:
-            p.error("--join-burst judges each viewer's p90; drop --too-far-behind")
+            p.error(f"{search} judges each viewer's p90; drop --too-far-behind")
     if args.hold and args.mode != "subs":
         p.error("--hold is subs-mode only")
     if args.hold and args.exit_on == "max":
@@ -2731,6 +2857,12 @@ def _print_banner(args):
         print(f"  join bursts:        {', '.join(map(str, args.join_sizes))} joining "
               f"{args.max_subs} watching, {'with' if args.join_cached else 'without'} "
               f"cached media")
+    elif getattr(args, "join_rate", None):
+        top = f"R={args.join_max}/s" if args.join_max else "the pool"
+        print(f"  join rate:          {args.max_subs} subs (--start-subs ignored) held "
+              f"{args.base_s:g} s, then {args.join_rate_s:g} s per rate from "
+              f"R={args.join_rate}/s to {top}, bound {args.join_bound:g} ms, gap "
+              f"{args.trial_gap:g} s, {args.watchers:.0%} watchers, cached media")
     elif getattr(args, "join_burst", None):
         top = f"B={args.join_max}" if args.join_max else "the pool"
         print(f"  join search:        {args.max_subs} subs (--start-subs ignored) held "
@@ -2771,6 +2903,20 @@ def _print_summary(state: BenchState, controller, samples: int, args):
     if isinstance(controller, JoinBurstController):
         print(f"  Measured:    {sum(not b.invalid() for b in controller.bursts)} of "
               f"{len(controller.sizes)} bursts")
+    elif isinstance(controller, JoinRateController):
+        for trial in controller.trials:
+            print(trial.line())
+        done = controller.confirmed_trials()
+        if controller.burst is not None and done:
+            first = [f for t in done for f in t.first_ms]
+            print(f"  Join rate:   {controller.burst}/s sustained for "
+                  f"{controller.window_s:g} s over {controller.actuator.max_level:.0f} "
+                  f"viewers, {sum(t.picked for t in done)} new sessions, first object "
+                  f"p50/p99 {_pctl(first, 50):.0f}/{_pctl(first, 99):.0f} ms "
+                  f"(confirmed {controller.confirmed}x){controller.cap_flag}")
+        else:
+            print(f"  Join rate:   not demonstrated "
+                  f"({controller.not_demonstrated or 'run ended'})")
     elif isinstance(controller, JoinSearchController):
         for trial in controller.trials:
             print(trial.line())
@@ -2980,7 +3126,7 @@ async def main():
             slot_latency_ms=(0.0 if args.skew_safe_signals
                              else args.too_far_behind * 1000
                              or args.latency_threshold),
-            join_burst=args.join_burst is not None,
+            join_burst=args.join_burst is not None or args.join_rate is not None,
             watchers=args.watchers,
             join_sizes=args.join_sizes,
             join_cached=args.join_cached,
@@ -3111,6 +3257,10 @@ async def main():
         kind, hold = JoinSearchController, dict(
             b0=args.join_burst, join_max=args.join_max, join_bound_ms=args.join_bound,
             trial_gap_s=args.trial_gap, base_s=args.base_s)
+    if args.join_rate is not None:
+        kind, hold = JoinRateController, dict(
+            b0=args.join_rate, join_max=args.join_max, join_bound_ms=args.join_bound,
+            trial_gap_s=args.trial_gap, base_s=args.base_s, window_s=args.join_rate_s)
     if args.join_sizes:
         kind, hold = JoinBurstController, dict(
             sizes=args.join_sizes, trial_gap_s=args.trial_gap, base_s=args.base_s)
