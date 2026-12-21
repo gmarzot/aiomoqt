@@ -1,9 +1,10 @@
 """Receive bounds. An object declaring more than max_object_bytes stops
 its own stream and nothing else; bytes held in incomplete objects are
 bounded per session; a stream on a track alias nothing binds is reaped
-at the binding deadline; the announcement queues are bounded. Two
-tracks on one session throughout; the oversize case also over raw QUIC
-and WebTransport."""
+at the binding deadline, and what the session keeps for such aliases
+is bounded; the announcement queues are bounded. Two tracks on one
+session throughout; the oversize and unbound-alias cases also over raw
+QUIC and WebTransport."""
 import asyncio
 import contextlib
 import logging
@@ -16,10 +17,11 @@ import pytest
 import aiomoqt.protocol as protocol_mod
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
-from aiomoqt.messages.data import SubgroupHeader
+from aiomoqt.messages.data import ObjectDatagram, SubgroupHeader
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.server import MOQTServer
-from aiomoqt.types import MOQTMessageType, SessionCloseCode, StreamResetCode
+from aiomoqt.types import (MOQTMessageType, ObjectStatus, SessionCloseCode,
+                           StreamResetCode)
 from aiopquic.buffer import Buffer
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -211,6 +213,61 @@ def test_a_stream_on_an_alias_nothing_binds_is_reaped():
     assert not s.closed
 
 
+def _finish(s, sid, alias, end_of_group=False):
+    """One subgroup stream on `alias`, one object, FIN."""
+    hdr = SubgroupHeader(track_alias=alias, group_id=1, subgroup_id=0,
+                         end_of_group=end_of_group, prof=profile_for(18))
+    s._on_stream_data(sid, bytes(hdr.serialize().data)
+                      + bytes(hdr.next_object(payload=b"o" * 10).data), True)
+
+
+_MANY = 2000
+
+
+def test_records_of_aliases_nothing_binds_go_with_their_streams():
+    s = _stub()
+    s.is_client = False
+    for i in range(_MANY):
+        _finish(s, 3 + 4 * i, 1000 + i)
+    sid = 3 + 4 * _MANY
+    for i in range(s.UNBOUND_ALIAS_MAX_STREAMS):
+        _finish(s, sid, 999)
+        sid += 4
+    s._unbound_aliases[999][0] -= s.UNBOUND_ALIAS_GRACE_S + 1
+    _finish(s, sid, 999)                             # escalates
+    _open(s, sid + 4, 998)                           # still open
+    assert 999 in s._unbound_escalated
+    s._reap_streams()                                # inside the grace
+    assert len(s._unbound_aliases) == _MANY + 2
+    s.UNBOUND_ALIAS_GRACE_S = 0.0
+    s._reap_streams()
+    assert list(s._unbound_aliases) == [998]
+    assert not s._unbound_escalated
+    s._on_stream_data(sid + 4, b"", True)
+    s._reap_streams()
+    assert not s._unbound_aliases and not s._data_streams
+    assert not s.closed
+
+
+def test_end_bounds_and_marks_are_kept_for_few_aliases_nothing_binds():
+    s = _stub()
+    s._peer_addr = None
+    s._note_peer_address = lambda: None
+    _finish(s, 3, BOUND, end_of_group=True)
+    aliases = range(1000, 1000 + 4 * s.ALIAS_STATE_MAX)
+    for i, alias in enumerate(aliases):
+        _finish(s, 7 + 4 * i, alias, end_of_group=True)
+        s._deliver_datagram(ObjectDatagram(
+            track_alias=alias, group_id=2, object_id=0,
+            status=ObjectStatus.END_OF_TRACK), 1, 0)
+        s._malformed_track(alias, "test")
+    for table in (s._group_bound, s._track_bound, s._malformed_aliases):
+        assert len(set(aliases) & set(table)) <= s.ALIAS_STATE_MAX
+        assert aliases[-1] in table
+    assert 1 in s._group_bound[BOUND]                # a bound alias keeps its own
+    assert not s.closed
+
+
 # -- over a real session -----------------------------------------------
 
 _NS = "rx/bounds"
@@ -218,9 +275,23 @@ _LIMIT = 64 * 1024
 _SMALL = 40
 
 
+# Aliases nothing binds, for the "unbound" track's streams.
+_UNBOUND_FROM, _UNBOUND_N = 10_000, 200
+
+
 async def _serve(session, alias, name):
     await asyncio.sleep(0.1)
     prof = session._profile
+    if name == b"unbound":
+        for i in range(_UNBOUND_N):
+            sid = await session.open_uni_stream()
+            hdr = SubgroupHeader(track_alias=_UNBOUND_FROM + i, group_id=0,
+                                 subgroup_id=0, extensions_present=False,
+                                 end_of_group=True, prof=prof)
+            session.stream_write(sid, hdr.serialize().data)
+            session.stream_write(sid, hdr.next_object(payload=b"u").data)
+            session.stream_write(sid, b"", end_stream=True)
+        return
     sid = await session.open_uni_stream()
     hdr = SubgroupHeader(track_alias=alias, group_id=0, subgroup_id=0,
                          extensions_present=False, prof=prof)
@@ -307,6 +378,32 @@ async def test_oversize_object_stops_one_track_the_other_keeps_delivering(
         assert ends["small"] == [(True, 0)]
         assert session._close_err is None
         assert session._rx_held_bytes == 0
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_state_for_aliases_nothing_binds_is_bounded(use_quic):
+    async with _loopback(_BASE_PORT + 3 + (not use_quic),
+                         use_quic) as session:
+        session.UNBOUND_ALIAS_GRACE_S = 0.3
+        session.STREAM_REAPER_PERIOD_S = 0.1
+        got = []
+        for name in ("small", "unbound"):
+            ok = await session.subscribe(_NS, name, wait_response=True)
+            if name == "small":
+                session.register_object_handler(
+                    ok.track_alias, lambda obj, *_: got.append(obj.object_id))
+        unbound = range(_UNBOUND_FROM, _UNBOUND_FROM + _UNBOUND_N)
+        assert await _until(lambda: _UNBOUND_FROM + _UNBOUND_N - 1
+                            in session._group_bound)
+        assert await _until(lambda: len(got) == _SMALL)
+        assert got == list(range(_SMALL))
+        assert await _until(lambda: not set(unbound)
+                            & set(session._unbound_aliases))
+        assert (len(set(unbound) & set(session._group_bound))
+                <= session.ALIAS_STATE_MAX)
+        assert session._close_err is None
 
 
 @requires_certs
