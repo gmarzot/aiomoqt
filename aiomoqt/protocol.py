@@ -396,6 +396,16 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), 0x7f)}
 _SESSION_CLOSE_CODES = frozenset(int(c) for c in SessionCloseCode)
 
 
+# _admit_request of a server session admission has not decided on yet,
+# and of one it refused.
+_ADMISSION_PENDING = object()
+_ADMISSION_REFUSED = object()
+
+
+async def _dropped(session: Any, msg: Any) -> None:
+    """The handler of a message from a session admission refused."""
+
+
 def _log_safe_reason(reason: Any) -> str:
     """A Reason Phrase for a log line: cut to REASON_PHRASE_MAX bytes,
     anything outside printable ASCII backslash-escaped."""
@@ -425,6 +435,12 @@ class _MOQTSessionMixin:
     # the rest of the event whose SETUP marked it.
     _log_quiet = False
     _quiet_token = None
+    # The server's admission check for this session's requests:
+    # _ADMISSION_PENDING until admission decides on the session, None for
+    # no check.
+    _admit_request: Any = None
+    # Admission refused the session: its close line is DEBUG.
+    _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
     _goaway_sent = False
     # drain(): every later peer SUBSCRIBE and FETCH is refused.
@@ -502,6 +518,8 @@ class _MOQTSessionMixin:
     def __init__(self, *args, session: 'MOQTPeer', **kwargs):
         super().__init__(*args, **kwargs)
         self._session: MOQTPeer = session  # backref to session object with config
+        if getattr(session, 'admission', None) is not None:
+            self._admit_request = _ADMISSION_PENDING
         self._session_id: Optional[int] = None
         self._control_stream_id: Optional[int] = None
         # d18 control = pair of uni streams; pre-d18 the
@@ -691,9 +709,10 @@ class _MOQTSessionMixin:
         # omits the Priority field and inherits this.
         self._track_default_priority: Dict[int, int] = {}
         # Aliases seen on data streams before any control message bound
-        # them: {alias: [first_seen_monotonic, streams_admitted]}. Data
-        # legitimately races SUBSCRIBE_OK (§10.4.2), so an entry here is
-        # only a problem if it never clears — see _check_unbound_aliases.
+        # them: {alias: [first_seen, streams_admitted, last_seen]}
+        # (monotonic). Data legitimately races SUBSCRIBE_OK (§10.4.2), so
+        # an entry is only a problem if it never clears — see
+        # _check_unbound_aliases; _expire_unbound_aliases forgets it.
         # Datagrams that failed to parse — dropped objects, not
         # session errors. Surfaced in stats rather than raising.
         self._dgram_parse_errors: int = 0
@@ -1849,6 +1868,8 @@ class _MOQTSessionMixin:
                 self._observer.received(self, msg)
             refusal = (self._resolve_auth_token(msg)
                        or self._authorize_request(msg)
+                       or (self._admit_request is not None
+                           and self._admission_refusal(msg))
                        or self._refuse_request(msg))
             routed = refusal or self._track_handler(msg, handler)
             if routed is not None:
@@ -1857,7 +1878,11 @@ class _MOQTSessionMixin:
             # Schedule handler if one exists
             if handler is not None:
                 control_log.debug(f"MOQT event: creating handler task: {getattr(handler, '__name__', repr(handler))}")
-                task = asyncio.create_task(handler(self, msg))
+                coro = (self._unless_gone(handler, msg)
+                        if request_id is None
+                        and isinstance(msg, self._REQUEST_OPENERS)
+                        else handler(self, msg))
+                task = asyncio.create_task(coro)
                 task.add_done_callback(self._control_task_done)
                 self._tasks.add(task)
 
@@ -2055,8 +2080,8 @@ class _MOQTSessionMixin:
 
     def _reap_streams(self) -> None:
         """Drop uni streams still header-less or on an unbound alias
-        past the binding deadline; runs once a period while any data
-        stream is open."""
+        past the binding deadline, and expired unbound-alias records;
+        runs once a period while any data stream or record remains."""
         self._reaper_handle = None
         if self._close_err is not None:
             return
@@ -2077,16 +2102,55 @@ class _MOQTSessionMixin:
                     sid, StreamResetCode.CANCELLED,
                     f"track_alias={parser.track_alias} unbound after "
                     f"{self.STREAM_BIND_DEADLINE_S:g}s")
-        if self._data_streams:
+        records = getattr(self, '_unbound_aliases', None)
+        if records:
+            self._expire_unbound_aliases()
+        if self._data_streams or records:
             self._schedule_stream_reaper()
 
     def _alias_unbound(self, alias: int) -> bool:
         """No control message or application has claimed this alias."""
-        return (alias in self._unbound_aliases
-                and alias not in self._track_aliases
-                and alias not in self._object_handlers
-                and alias not in (self._established_aliases or ())
-                and alias not in (self._offered_aliases or ()))
+        return alias in self._unbound_aliases and not self._alias_bound(alias)
+
+    def _alias_bound(self, alias: int) -> bool:
+        return (alias in self._track_aliases
+                or alias in self._object_handlers
+                or alias in (self._established_aliases or ())
+                or alias in (self._offered_aliases or ()))
+
+    def _expire_unbound_aliases(self) -> None:
+        """Forget the records of aliases no open stream uses and none has
+        used for UNBOUND_ALIAS_GRACE_S."""
+        cutoff = time.monotonic() - self.UNBOUND_ALIAS_GRACE_S
+        stale = [a for a, st in self._unbound_aliases.items()
+                 if st[2] <= cutoff]
+        if not stale:
+            return
+        open_aliases = {state.parser.track_alias
+                        for state in self._data_streams.values()
+                        if isinstance(state.parser, SubgroupHeader)}
+        for alias in stale:
+            if alias not in open_aliases:
+                del self._unbound_aliases[alias]
+                self._unbound_escalated.discard(alias)
+
+    # Aliases holding end bounds, a malformed mark or an escalation,
+    # newest last; past ALIAS_STATE_MAX the oldest loses them unless bound.
+    ALIAS_STATE_MAX = 64
+    _alias_state: Optional["OrderedDict[int, None]"] = None
+
+    def _note_alias_state(self, alias: int) -> None:
+        held = self._alias_state
+        if held is None:
+            held = self._alias_state = OrderedDict()
+        elif alias in held:
+            return
+        held[alias] = None
+        if len(held) > self.ALIAS_STATE_MAX:
+            old = held.popitem(last=False)[0]
+            if not self._alias_bound(old):
+                self._forget_track_bounds(old)
+                self._unbound_escalated.discard(old)
 
     def _mark_stream_torn_down(self, stream_id: int) -> None:
         """Mark a stream torn down so subsequent in-flight chunks are
@@ -2162,6 +2226,17 @@ class _MOQTSessionMixin:
                 logger.warning(f"MOQT stream({stream_id}): FIN with "
                                f"{residual} bytes of unparsed header")
             self._cleanup_stream(stream_id)
+
+    def reset_largest_held_stream(self, reason: str) -> int:
+        """Reset, with EXCESSIVE_LOAD, the data stream holding the most
+        bytes of incomplete objects; the bytes it held."""
+        held, sid = max(((st.held, sid) for sid, st in self._data_streams.items()),
+                        default=(0, None))
+        if not held:
+            return 0
+        self._reject_stream(sid, StreamResetCode.EXCESSIVE_LOAD, reason,
+                            quiet=True)
+        return held
 
     def _drain_stream(self, stream_id: int, state: _DataStreamState) -> None:
         """Drain as many complete messages as the chain currently holds.
@@ -2405,6 +2480,7 @@ class _MOQTSessionMixin:
         sids = [] if stream_id is None else [stream_id]
         if first:
             self._malformed_aliases.add(alias)
+            self._note_alias_state(alias)
             sids += [sid for key, sid in self._subgroup_stream_by_key.items()
                      if key[0] == alias and sid != stream_id]
         self._note_peer_address()
@@ -2460,6 +2536,7 @@ class _MOQTSessionMixin:
                 f"END_OF_GROUP object {group_id}.{object_id}")
         elif status == ObjectStatus.END_OF_TRACK:
             self._track_bound[alias] = (group_id, object_id)
+            self._note_alias_state(alias)
         elif end_of_group_bit:
             self._set_group_bound(
                 alias, group_id, object_id + 1,
@@ -2472,6 +2549,7 @@ class _MOQTSessionMixin:
         groups = self._group_bound.get(alias)
         if groups is None:
             groups = self._group_bound[alias] = {}
+            self._note_alias_state(alias)
         elif (group_id not in groups
               and len(groups) >= self.GROUP_BOUNDS_PER_TRACK):
             del groups[next(iter(groups))]
@@ -2588,9 +2666,11 @@ class _MOQTSessionMixin:
             # quiet; _check_unbound_aliases escalates on the failure
             # shape (still unbound after a grace period AND more
             # streams than a single race could explain).
+            now = time.monotonic()
             st = self._unbound_aliases.setdefault(
-                header.track_alias, [time.monotonic(), 0])
+                header.track_alias, [now, 0, now])
             st[1] += 1
+            st[2] = now
             data_log.debug(
                 f"MOQT stream({stream_id}): subgroup with "
                 f"unknown track_alias={header.track_alias} "
@@ -2613,11 +2693,12 @@ class _MOQTSessionMixin:
         st = self._unbound_aliases.get(alias)
         if st is None or alias in self._unbound_escalated:
             return
-        first_seen, streams = st
+        first_seen, streams = st[0], st[1]
         age = time.monotonic() - first_seen
         if (streams >= self.UNBOUND_ALIAS_MAX_STREAMS
                 and age >= self.UNBOUND_ALIAS_GRACE_S):
             self._unbound_escalated.add(alias)
+            self._note_alias_state(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
                 f"{streams} data streams over {age:.1f}s — the "
@@ -2633,7 +2714,7 @@ class _MOQTSessionMixin:
         st = self._unbound_aliases.pop(alias, None)
         self._unbound_escalated.discard(alias)
         if st is not None:
-            first_seen, streams = st
+            first_seen, streams = st[0], st[1]
             data_log.debug(
                 f"MOQT: track_alias={alias} bound after "
                 f"{(time.monotonic() - first_seen) * 1000:.0f}ms "
@@ -2913,7 +2994,8 @@ class _MOQTSessionMixin:
             self._control_chains[stream_id] = chain
         if data:
             chain.extend(data)
-        while chain.capacity > 0:
+        # Nothing after the session closed is dispatched.
+        while chain.capacity > 0 and self._close_err is None:
             request_id = (self._bidi_stream_requests.get(stream_id)
                           if is_request_bidi else None)
             chain.save()
@@ -2989,6 +3071,11 @@ class _MOQTSessionMixin:
                     self._note_fetch_stream(stream_id)
                 elif isinstance(msg, Publish):
                     self._note_peer_publish(stream_id)
+                if (self._stopped_unbound
+                        and stream_id in self._stopped_unbound):
+                    self._stopped_unbound.discard(stream_id)
+                    self._on_request_stream_terminated(
+                        stream_id, stop_sending_code=0)
             # d18 §10 Table 5: only SETUP and GOAWAY ride the control
             # stream; a request there cannot own a reply stream, and
             # echoing a reply onto our control stream would mirror the
@@ -3024,6 +3111,8 @@ class _MOQTSessionMixin:
                     self._report_goaway(msg, None)
         if end_stream:
             self._control_chains.pop(stream_id, None)
+            if self._stopped_unbound:
+                self._stopped_unbound.discard(stream_id)
             # §3.3: the control stream is never closed while the session
             # lives.
             if not is_request_bidi and stream_id == self._control_read_stream_id:
@@ -3451,10 +3540,17 @@ class _MOQTSessionMixin:
             self._on_request_stream_terminated(
                 event.stream_id,
                 stop_sending_code=int(event.error_code or 0))
-            if not bound and event.stream_id not in self._stream_torn_down:
-                self._stopped_streams.add(event.stream_id)
-                self._cleanup_stream(
-                    event.stream_id, QuicErrorCode.APPLICATION_ERROR)
+            if bound or event.stream_id in self._stream_torn_down:
+                return
+            if self._peer_request_stream(event.stream_id):
+                # Its request is cancelled as it is parsed.
+                if self._stopped_unbound is None:
+                    self._stopped_unbound = set()
+                self._stopped_unbound.add(event.stream_id)
+                return
+            self._stopped_streams.add(event.stream_id)
+            self._cleanup_stream(
+                event.stream_id, QuicErrorCode.APPLICATION_ERROR)
             return
         elif isinstance(event, StreamReset):
             transport_log.debug(f"MOQT event: StreamReset: stream {event.stream_id}")
@@ -3467,6 +3563,8 @@ class _MOQTSessionMixin:
                 data_log.debug(f"stream({sid}): reset "
                                f"(code {int(event.error_code or 0)}) before "
                                f"its subgroup header")
+            if self._stopped_unbound:
+                self._stopped_unbound.discard(sid)
             self._on_request_stream_terminated(event.stream_id)
             self._cleanup_stream(
                 event.stream_id, QuicErrorCode.APPLICATION_ERROR,
@@ -3547,7 +3645,9 @@ class _MOQTSessionMixin:
             msg += ", before MoQT setup"
         if reason_phrase:
             msg += f"; reason: {_log_safe_reason(reason_phrase)}"
-        if local:
+        if self._admission_refused:
+            logger.debug(msg)
+        elif local:
             (logger.info if local == "idle timeout" else logger.warning)(msg)
         elif code == 0 or (self._is_wt and kind != 'transport'
                            and code == _H3_NO_ERROR):
@@ -4742,6 +4842,46 @@ class _MOQTSessionMixin:
         return self._refusal(msg, int(rid), RequestErrorCode.UNAUTHORIZED,
                              "authorization token does not permit action")
 
+    def _admit_session(self, options: Optional[Dict]) -> bool:
+        """Ask the server's admission, once, whether the session may stay;
+        a refusal closes it. Runs as its SETUP, or a request ahead of it,
+        is parsed, so no later message goes unchecked."""
+        adm = self._session.admission
+        refusal = adm.admit_session(self, options or {})
+        if refusal is None:
+            self._admit_request = adm.request_check(self)
+            self._moqt_session_closed.add_done_callback(
+                lambda _f: adm.session_closed(self))
+            return True
+        self._admit_request = _ADMISSION_REFUSED
+        self._admission_refused = True
+        self._close_session(*refusal)
+        return False
+
+    def _admission_refusal(self, msg: MOQTMessage) -> Optional[Callable]:
+        """The handler refusing a request the admission check turns away,
+        or dropping the messages of a session admission refused."""
+        if self._admit_request is _ADMISSION_REFUSED:
+            return _dropped
+        if self._admit_request is _ADMISSION_PENDING:
+            options = ((getattr(msg, 'options', None)
+                        or getattr(msg, 'parameters', None))
+                       if isinstance(msg, (Setup, ClientSetup)) else None)
+            if not self._admit_session(options):
+                return _dropped
+            if self._admit_request is None:
+                return None
+        rid = getattr(msg, 'request_id', None)
+        if rid is None or not isinstance(msg, self._ADMITTED):
+            return None
+        refused = self._admit_request(self, msg)
+        if refused is None:
+            return None
+        code, reason, retry_ms = refused
+        return self._refusal(msg, int(rid),
+                             request_error_code(code, self._profile), reason,
+                             retry_interval=retry_ms + 1, quiet=True)
+
     _CAT_ACTIONS: Dict[type, int] = {
         Subscribe: ACTION_SUBSCRIBE,
         Fetch: ACTION_FETCH,
@@ -5004,13 +5144,14 @@ class _MOQTSessionMixin:
                              "authorization token refused")
 
     @staticmethod
-    def _refusal(msg: MOQTMessage, rid: int, code: int,
-                 reason: str) -> Callable:
+    def _refusal(msg: MOQTMessage, rid: int, code: int, reason: str,
+                 retry_interval: int = 0, quiet: bool = False) -> Callable:
         """The handler that answers request `rid` with REQUEST_ERROR. It runs
         as a task, after the request's stream is bound."""
-        logger.info(f"MOQT: refusing {type(msg).__name__} {rid}: {reason}")
+        (logger.debug if quiet else logger.info)(
+            f"MOQT: refusing {type(msg).__name__} {rid}: {reason}")
         err = RequestError(request_id=rid, error_code=int(code),
-                           retry_interval=0, reason=reason)
+                           retry_interval=retry_interval, reason=reason)
 
         async def refuse(session, _msg):
             if isinstance(msg, RequestUpdate):
@@ -5253,6 +5394,25 @@ class _MOQTSessionMixin:
     _gone_requests: Optional['OrderedDict[int, None]'] = None
     GONE_REQUESTS_MAX = 1024
 
+    # Peer request streams stopped before their opener was parsed.
+    _stopped_unbound: Optional[Set[int]] = None
+
+    def _peer_request_stream(self, stream_id: int) -> bool:
+        """A bidi stream the peer opened, other than the d16 control
+        stream."""
+        return (not stream_is_unidirectional(stream_id)
+                and stream_id & 1 != (0 if self._is_client else 1)
+                and stream_id != self._control_stream_id)
+
+    async def _unless_gone(self, handler, msg) -> None:
+        """Run a peer request's handler unless the peer has cancelled the
+        request since it was parsed."""
+        if self._gone_requests and msg.request_id in self._gone_requests:
+            control_log.debug(f"MOQT: request {msg.request_id} cancelled "
+                              f"before its handler ran")
+            return
+        await handler(self, msg)
+
     def _note_request_gone(self, request_id: int) -> None:
         gone = self._gone_requests
         if gone is None:
@@ -5381,6 +5541,7 @@ class _MOQTSessionMixin:
     # with the d18 control-message set in a later phase.)
     _REQUEST_OPENERS = (Subscribe, Fetch, Publish, TrackStatus,
                         PublishNamespace, SubscribeNamespace, SubscribeTracks)
+    _ADMITTED = _REQUEST_OPENERS + (RequestUpdate,)
 
     def send_dgram_message(self, buf: Buffer) -> int:
         """Send a MoQT message via QUIC datagram, fire-and-forget.

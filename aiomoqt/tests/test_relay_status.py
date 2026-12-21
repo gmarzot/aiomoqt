@@ -355,7 +355,10 @@ async def _relay(port, use_quic, draft):
 @requires_certs
 @_TRANSPORTS
 async def test_snapshot_reports_namespaces_tracks_and_sessions(
-        use_quic, relay_tables, tmp_path):
+        use_quic, relay_tables, tmp_path, monkeypatch):
+    # Rates from snapshots 0.3 s apart: the third read's pairs with the
+    # first's (time_us); the second's was taken just after the first read.
+    monkeypatch.setattr(relay, "_RATE_MIN_SPAN_S", 0.1)
     # Two tracks on one publisher, two subscribers, and a session that
     # used only the watchdog's namespace, which the dashboard leaves out.
     port = _PORT + (not use_quic)
@@ -386,9 +389,9 @@ async def test_snapshot_reports_namespaces_tracks_and_sessions(
         status = relay._Status(str(tmp_path / "status.json"),
                                {"started": time.time()}, [connect.handle])
         loop = asyncio.get_running_loop()
-        status.snapshot(loop.time(), time.time())
-        await asyncio.sleep(0.3)
-        snap = status.snapshot(loop.time(), time.time())
+        for _ in range(3):
+            snap = status.snapshot(loop.time(), time.time())
+            await asyncio.sleep(0.3)
 
     totals = snap["totals"]
     assert totals["sessions"] == 3
@@ -661,6 +664,78 @@ async def test_publishing_subscriber_reports_no_loss(relay_tables, tmp_path,
     assert by_role["pub+sub"]["loss_pct"] is None
     assert by_role["pub+sub"]["lost_packets"] > 0
     assert snap["totals"]["loss_pct"] == 0.0
+
+
+class _Snapshots:
+    """One session's path_quality() as aiopquic serves it: the last
+    snapshot taken. A call asks for a new one, taken _FILL_S later, unless
+    one is already on its way. Bytes arrive in bursts _BURST_S apart."""
+
+    _FILL_S = 0.003
+    _BURST_S = 0.05
+
+    def __init__(self, rate, stamped):
+        self.rate, self.stamped = rate, stamped
+        self.snap, self.due = None, None
+
+    def _take(self, t):
+        sent = int(self.rate * (t // self._BURST_S) * self._BURST_S)
+        snap = {"bytes_sent": sent, "bytes_received": sent // 10}
+        if self.stamped:
+            snap["time_us"] = round(t * 1e6)
+        return snap
+
+    def read(self, t):
+        if self.due is not None and self.due <= t:
+            self.snap, self.due = self._take(self.due), None
+        if self.due is None:
+            self.due = t + self._FILL_S
+        return self.snap or {}
+
+
+@requires_certs
+@pytest.mark.parametrize("stamped", [True, False], ids=["time_us", "none"])
+async def test_rates_hold_when_another_reader_refreshes_the_snapshot(
+        relay_tables, tmp_path, monkeypatch, stamped):
+    # Status every 2 s; another reader (OTLP) every 5 s, just before the
+    # status read when both fall due together.
+    rates = (1_000_000, 250_000)
+    clock = [0.0]
+
+    async with _relay(_PORT + 20 + stamped, True, 18) as connect:
+        for i in range(len(rates)):
+            s = await connect()
+            # The relay lists a session from its first request.
+            await s.publish_namespace(namespace=("bw", str(i)),
+                                      wait_response=True)
+        live = [i["session"] for i in relay._sessions.values()]
+        assert len(live) == len(rates)
+        snaps = {id(s): _Snapshots(r, stamped) for s, r in zip(live, rates)}
+        monkeypatch.setattr(relay, "_path_quality",
+                            lambda session: snaps[id(session)].read(clock[0]))
+        status = relay._Status(str(tmp_path / "status.json"),
+                               {"started": time.time()}, [connect.handle])
+        events = sorted([(2.0 * k, "status") for k in range(1, 31)]
+                        + [(5.0 * k - 0.01, "other") for k in range(1, 13)])
+        seen = []
+        for t, who in events:
+            clock[0] = t
+            if who == "other":
+                for s in live:
+                    snaps[id(s)].read(t)
+            else:
+                seen.append(status.snapshot(t, time.time()))
+    egress = [snap["totals"]["egress_bps"] for snap in seen[2:]]
+    want = 8 * sum(rates)
+    if not stamped:
+        # Over the status interval alone, each sample is off.
+        assert max(egress) > 1.4 * want and min(egress) < 0.7 * want, egress
+        return
+    assert all(abs(e - want) <= 0.05 * want for e in egress), egress
+    for snap in seen[2:]:
+        for s in snap["sessions"]:
+            assert any(abs(s["tx_bps"] - 8 * r) <= 0.05 * 8 * r
+                       for r in rates), snap["sessions"]
 
 
 _KINDS = ((dict, "object"), (list, "array"), (str, "string"), (bool, "bool"),

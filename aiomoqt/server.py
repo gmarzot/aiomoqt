@@ -4,8 +4,8 @@ import socket
 import ssl
 import weakref
 from asyncio.futures import Future
-from typing import (Any, Callable, Coroutine, Iterable, List, Optional,
-                    Tuple, Union)
+from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Optional,
+                    Protocol, Tuple, Union)
 
 from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.asyncio.dispatch import serve_dispatch
@@ -28,6 +28,23 @@ _WILDCARDS = (None, "", "::", "0.0.0.0")
 
 # Seconds between checks for new sessions to close while close_sessions waits.
 _CLOSE_POLL_S = 0.05
+
+
+class Admission(Protocol):
+    """MOQTServer(admission=): admits or refuses sessions and requests."""
+
+    def admit_session(self, session: Any,
+                      options: Dict) -> Optional[Tuple[int, str]]:
+        """At SETUP: None admits; (session close code, reason) refuses."""
+
+    def request_check(self, session: Any) -> Optional[
+            Callable[[Any, Any], Optional[Tuple[int, str, int]]]]:
+        """For an admitted session: the check run on each of its requests,
+        returning None or (request error code, reason, retry ms); None
+        checks none."""
+
+    def session_closed(self, session: Any) -> None:
+        """An admitted session ended."""
 
 
 def _cnx_ended(session) -> Optional[asyncio.Event]:
@@ -110,6 +127,7 @@ class MOQTServer(MOQTPeer):
         session_metrics: Optional[bool] = False,
         client_ca: Optional[str] = None,
         client_cert_required: bool = True,
+        admission: Optional["Admission"] = None,
     ):
         if client_ca is not None and not hasattr(TransportContext,
                                                  "peer_certificate"):
@@ -177,6 +195,9 @@ class MOQTServer(MOQTPeer):
         if auth is not None and not callable(getattr(auth, 'admit', None)):
             raise ValueError(f"auth: {auth!r} cannot verify tokens")
         self.auth = auth
+        # Admits or refuses each session at SETUP and its requests; None
+        # admits everything.
+        self.admission = admission
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.
         self.max_filter_ranges = int(max_filter_ranges)

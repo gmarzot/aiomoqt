@@ -154,6 +154,28 @@ so the host keeps other work from competing with them:
   docker update --cpu-shares 262144 aiomoqt-relay    # applies the weight without a restart
   ```
 
+## Bans
+
+`host/relay-ban` keeps ban and allow entries in `access/access.toml`, the file the relay reads when
+`relay.toml` sets `access-file`. Allow entries exempt an address from bans and from the relay's
+limits. `--firewall` also drops the source's packets in the kernel, all but SSH, for floods. The
+rule that checks the kernel set sits in the `raw` table only while a firewall ban exists. A
+transient timer runs `relay-ban sync` at each expiry, and `relay-ban.service` runs it at boot.
+`rules.v4` doesn't mention the set. relay-ban refuses a ban that covers an allow entry, this host,
+a peer relay or a connected SSH client, or one wider than /16 without `--force`.
+
+```sh
+sudo apt-get install -y ipset
+sudo install -m 755 host/relay-ban /usr/local/sbin/
+sudo install -m 644 host/relay-ban.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now relay-ban.service
+
+sudo relay-ban allow 192.0.2.10 --why "office"
+sudo relay-ban add 198.51.100.0/24 --for 1d --why "reconnect loop" --firewall
+sudo relay-ban del 198.51.100.0/24
+relay-ban list
+```
+
 ## Relay image
 
 The relay runs the newest aiomoqt (`gmarzot-0.13.2`) and aiopquic (`gmarzot-0.7.0`) code, built on
@@ -279,12 +301,15 @@ into one "via moq-fabric" line.
 The relay sends an event for each session and request, and each subscription's counters every 5 s,
 to the analytics stack as OTLP (`otlp` keys in `relay.toml`, [docs/otlp.md](../../docs/otlp.md)): no
 log lines, full client addresses and session UIDs, so only to a private collector. `otlp/env`, mode
-0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key) and
-`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`; `otlp/ca.pem` is the stack's CA, which needs a
+0600, holds `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` (the stack's key),
+`OTEL_EXPORTER_OTLP_CERTIFICATE=/otlp/ca.pem`, and the relay's client certificate, which the collector
+requires: `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE=/otlp/client.pem` and
+`OTEL_EXPORTER_OTLP_CLIENT_KEY=/otlp/client.key`. `otlp/ca.pem` is the stack's CA, which needs a
 `keyUsage` extension (Python 3.13 and later check strictly). `otlp` is mode 0711, so the relay, which
-runs without capabilities, reads `ca.pem` but not `env`. Without `otlp/env` the records go to
-`http://localhost:4318` and are dropped. The landing page's "Data we record" says
-what is recorded; keep it in step.
+runs as root without capabilities, reads `ca.pem` and `client.pem` (mode 0644) but not `env`;
+`client.key` is owned by root, mode 0400. The relay does not start if only one of the pair is set or
+either fails to load. Without `otlp/env` the records go to `http://localhost:4318` and are dropped.
+The landing page's "Data we record" says what is recorded; keep it in step.
 
 ## Core dumps
 

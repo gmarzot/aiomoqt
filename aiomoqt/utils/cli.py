@@ -42,8 +42,8 @@ publisher media   -s/--object-size -g/--group-size -P/--streams
                   -r/--rate -D/--datagram, plus video
 video             --video RES: -r = frame rate, -g = GOP frames; refuses
                   -s/-P/-D (check_video)
-side tracks       --audio --catalog beside --video; with them -D applies to
-                  --audio (check_side_tracks)
+side tracks       --audio --audio-frames-per-group --catalog beside --video;
+                  with them -D applies to --audio (check_side_tracks)
 run               -t/--duration -d/--debug --no-stats
 logging           --log-level --log (long only; -d/--debug = --log-level
                   debug)
@@ -82,6 +82,9 @@ fabric node       --peer HOST[:PORT] (repeatable) --node-id
 fabric listener   --bind -p/--port --cert --key, on the fabric tools (no
                   --client-ca: moq-fabric asks for no client certificate)
 fabric            fabric node + fabric listener
+GOAWAY follow     --goaway-follow any|none|HOST[,HOST...] (long only), on
+                  tools that follow a relay's GOAWAY: the hosts its New
+                  Session URI may send them to, each exact or *.domain
 help              -h/-?/--help on every tool (-? is a shell glob: quote it)
 entry point       run(main) in place of asyncio.run: Ctrl-C reaches the
                   main task through the event loop, between callbacks;
@@ -104,7 +107,7 @@ from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
 from aiomoqt.utils.logger import (CATEGORIES, LEVELS, configure_logging,
                                   parse_log_spec)
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import parse_goaway_follow, parse_relay_url
 
 # Defaults, one place. Powers of two, same on every tool.
 DEFAULT_OBJECT_SIZE = 4096
@@ -718,6 +721,27 @@ def add_session_metrics(p):
                         'a relay refuses it.')
 
 
+def _goaway_follow(value):
+    try:
+        return parse_goaway_follow(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def add_goaway_follow(p):
+    """--goaway-follow: None for any host, () for none, else a tuple of
+    hosts (aiomoqt.utils.url.goaway_host_allowed())."""
+    p.add_argument('--goaway-follow', type=_goaway_follow, default=None,
+                   action=StoreGiven, metavar='any|none|HOST[,HOST...]',
+                   help='Where a relay\'s GOAWAY may send this tool: any '
+                        'host, none, or the hosts listed, each exact or '
+                        '*.domain for the names under it. A host not '
+                        'allowed is declined: the tool leaves that relay '
+                        'and redials its own relay. With a list, a loopback, '
+                        'private or link-local address is declined unless '
+                        'its own relay is one too. Default: any')
+
+
 def add_compat(p):
     p.add_argument('--compat', type=str, default='',
                    help='Comma-separated relay compat tolerances: '
@@ -938,15 +962,20 @@ AUDIO_RATE = 48000 / 1024
 AUDIO_OBJECT_SIZE = 341
 CATALOG_RATE = 1.0
 CATALOG_OBJECT_SIZE = 512
+AUDIO_FRAMES_PER_GROUP = 10
 
 
 def add_side_tracks(p):
-    """--audio and --catalog: tracks beside --video, one object per group."""
+    """--audio and --catalog: tracks beside --video."""
     p.add_argument('--audio', action='store_true',
                    help="With --video: also 'audio', "
                         f"{AUDIO_OBJECT_SIZE} B objects at {AUDIO_RATE:g}/s "
-                        "(AAC, 128 kbps), one object per group; with -D, as "
-                        "ObjectDatagrams")
+                        "(AAC, 128 kbps); with -D, as ObjectDatagrams")
+    p.add_argument('--audio-frames-per-group', type=int, default=None,
+                   metavar='N',
+                   help='With --audio: N audio objects per group, one '
+                        'subgroup stream per group, 1-100 (default: '
+                        f'{AUDIO_FRAMES_PER_GROUP}; with -D, 1)')
     p.add_argument('--catalog', action='store_true',
                    help="With --video: also 'catalog', "
                         f"{CATALOG_OBJECT_SIZE} B objects at {CATALOG_RATE:g}/s, "
@@ -956,16 +985,26 @@ def add_side_tracks(p):
 
 def check_side_tracks(parser, args):
     """--audio/--catalog validity and -T's default, before check_video.
-    With --video, -D applies to the --audio track. Sets args.side_tracks."""
+    With --video, -D applies to the --audio track. Sets args.side_tracks
+    and resolves args.audio_frames_per_group."""
     side = [n for n in ('audio', 'catalog') if getattr(args, n)]
     for name in side:
         if not args.video:
             parser.error(f'--{name} needs --video')
+    n = args.audio_frames_per_group
+    if n is not None:
+        if not args.audio:
+            parser.error('--audio-frames-per-group needs --audio')
+        if not 1 <= n <= 100:
+            parser.error('--audio-frames-per-group must be 1-100')
     args.audio_datagram = bool(args.video and args.audio
                                and getattr(args, 'datagram', False))
     if args.audio_datagram:
         args.datagram = False
         given(args).discard('datagram')
+    if args.audio and n is None:
+        args.audio_frames_per_group = (1 if args.audio_datagram
+                                       else AUDIO_FRAMES_PER_GROUP)
     if side and args.trackname is None:
         args.trackname = 'video'
     if args.trackname in side:

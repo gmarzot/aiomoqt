@@ -235,6 +235,7 @@ from aiomoqt.track import (SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack,
 from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
                              request_error_code)
 from aiomoqt.tools import relay_status
+from aiomoqt.tools.relay_guard import MODES as GUARD_MODES, RelayGuard
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              HopRetiring, node_id_format, parse_identity,
                              track_hashes)
@@ -259,7 +260,8 @@ from aiomoqt.utils.cli import (AUTH_KEY_ENV, AUTH_TYPE_ENV, add_auth,
                                add_fabric_node, add_help, add_logging,
                                apply_logging, auth_from_args,
                                client_auth_kwargs, client_cert_kwargs)
-from aiomoqt.utils.url import goaway_urls, parse_relay_url
+from aiomoqt.utils.url import (goaway_uri_fault, goaway_urls,
+                               parse_relay_url)
 
 # Version confinement. The interop runner injects DRAFT (moq-interop-runner
 # PR #95) — or older MOQT_DRAFT — to pin the relay to one draft; the client
@@ -333,6 +335,9 @@ TERMINAL_GRACE_S = 3.0
 # How long a SUBSCRIBE waits for an upstream to (re)appear before the
 # relay answers "track does not exist".
 UPSTREAM_WAIT_S = 3.0
+# A track whose dialled origin is lost, with no standby to take over,
+# keeps its subscribers this long for an origin to come back.
+UPSTREAM_HOLD_S = 30.0
 # d18 SUBSCRIBE parameter (§10.2.6); 0x04 is MAX_CACHE_DURATION before d18.
 RENDEZVOUS_TIMEOUT = 0x04
 # Longest a SUBSCRIBE is held for a publisher, whatever it asks for.
@@ -375,6 +380,9 @@ WATCHDOG_REPORT_S = 3600.0
 WATCHDOG_KICK_S = 0.5
 # Dashboard (--status-dir): write period and history kept.
 STATUS_INTERVAL_S = 2.0
+# Least time between a session's snapshots for a rate: two taken moments
+# apart, as another reader's refresh can leave them, hold a burst or none.
+_RATE_MIN_SPAN_S = STATUS_INTERVAL_S / 2
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
@@ -430,6 +438,8 @@ _fanout = False
 _fanout_paused = False
 # --otlp: the relay's relay_events.RelayEvents; None when off.
 _events: Any = None
+# --guard: per-address limits, None when off.
+_guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
 _pause_sweep = None
@@ -532,6 +542,9 @@ async def _hold_upstream(url: str, at: list, draft, auth,
                 if session.goaway_received is not None:
                     on_goaway(session.goaway_received, None)
                 _arm_dialled(session)
+                for key, track in list(_tracks.items()):
+                    if track.held:
+                        track.rejoin(key, session)
                 try:
                     await session.async_closed()
                 finally:
@@ -663,7 +676,7 @@ def _track_live(track) -> bool:
         return False
     if track.pending_publish is not None:
         return _session_live(track.pending_publish[0])
-    return (_session_live(_upstream_session(track))
+    return (track.held or _session_live(_upstream_session(track))
             or any(_session_live(f.session) for f in track.standby)
             or any(_session_live(f.session) for f in track.warm))
 
@@ -761,6 +774,10 @@ MAX_SUBSCRIBERS = 0
 _admission_refused = 0
 # id(session) -> its SUBSCRIBE handlers still running.
 _subscribing: Counter = Counter()
+# id(session) -> downstream subscriptions it holds, and namespace requests;
+# the scans in _session_subscriptions/_session_namespaces correct them.
+_ds_held: Counter = Counter()
+_ns_held: Counter = Counter()
 # (id(session), cap) already warned about.
 _cap_warned: set = set()
 
@@ -2579,6 +2596,10 @@ class _RelayedTrack(FanoutTrack):
         # before it.
         self._resubscribed_at = None
         self._resubscribe_wait = 0.0
+        # While its dialled origin is lost (hold()): the timer that ends
+        # it, and whether a SUBSCRIBE on an origin back is outstanding.
+        self._held: asyncio.TimerHandle | None = None
+        self._rejoining = False
         # Dashboard counters: payload bytes, most subscribers at once,
         # FETCHes served, subscribers dropped on a failed write.
         self._shed_done = 0      # bytes skipped by lanes that have ended
@@ -2973,15 +2994,90 @@ class _RelayedTrack(FanoutTrack):
         _spawn(_resubscribe_upstream(self, key, session, wait, reason))
         return True
 
-    def end_untimed(self, reason) -> int:
-        """§5.2: end with TOO_FAR_BEHIND each subscriber with no delivery
-        timeout, which may not be given a gap; returns how many."""
+    def end_untimed(self, reason, lost=False) -> int:
+        """§5.2: end each subscriber with no delivery timeout, which may
+        not be given a gap: TOO_FAR_BEHIND, or INTERNAL_ERROR when the
+        upstream was `lost`. Returns how many."""
         n = 0
         for d in list(self.downstream):
-            if not (self._timeout_s(d) or self._subgroup_ms(d)):
+            if self._timeout_s(d) or self._subgroup_ms(d):
+                continue
+            if lost:
+                self._ds_remove(d)
+                self._ds_ver += 1
+                self._hold_priority(d, release=True)
+                self._end(d, SubscribeDoneCode.INTERNAL_ERROR,
+                          StreamResetCode.INTERNAL_ERROR, reason)
+            else:
                 self._end_too_far(d, reason)
-                n += 1
+            n += 1
         return n
+
+    @property
+    def held(self) -> bool:
+        """Its dialled origin was lost; it waits for one to come back."""
+        return self._held is not None
+
+    def hold(self, key) -> bool:
+        """The dialled origin serving the track was lost and no standby
+        took over. Subscribers with a delivery timeout stay, and the track
+        is subscribed again on the first origin up (rejoin()) within
+        UPSTREAM_HOLD_S; those without one are ended with INTERNAL_ERROR.
+        False when it does not apply."""
+        session = _upstream_session(self)
+        if (self._closed or self._finished or self._end_at is not None
+                or self.pending_publish is not None
+                or not isinstance(self.upstream, SubscribedTrack)
+                or isinstance(session, FabricSource)
+                or id(session) not in _upstream_url):
+            return False
+        ended = self.end_untimed("upstream lost", lost=True)
+        if not self.downstream:
+            return False
+        self._held = asyncio.get_running_loop().call_later(
+            UPSTREAM_HOLD_S, self._hold_expired, key)
+        logger.info(f"relay: upstream {key} lost: {len(self.downstream)} "
+                    f"subscriber(s) with a delivery timeout held up to "
+                    f"{UPSTREAM_HOLD_S:g}s for an origin, {ended} without "
+                    f"one ended")
+        for up in _dialled():
+            if _session_live(up):
+                self.rejoin(key, up)
+                break
+        return True
+
+    def rejoin(self, key, session) -> None:
+        """A held track: subscribe again at the live edge on `session`, a
+        dialled origin up, taking over at once."""
+        if self._held is None or self._rejoining:
+            return
+        self._rejoining = True
+        _spawn(self._rejoin(key, session))
+
+    async def _rejoin(self, key, session) -> None:
+        try:
+            if (await _subscribe_standby(self, session, again=True)
+                    and self.fail_over(key, "subscribed again on "
+                                       f"{_upstream_url.get(id(session))}")):
+                if self._held is not None:
+                    self._held.cancel()
+                    self._held = None
+        finally:
+            self._rejoining = False
+
+    def _hold_expired(self, key) -> None:
+        self._held = None
+        if self._closed or self._finished:
+            return
+        logger.info(f"relay: upstream {key} not back in "
+                    f"{UPSTREAM_HOLD_S:g}s: ending the track")
+        status = SubscribeDoneCode.INTERNAL_ERROR
+        if self.task is None and not self.attaching:
+            self.finish(status_code=status, reason="upstream lost")
+            self.close()
+            _drop_track(key, self)
+        else:
+            self._enqueue_terminal(status, "upstream lost", key)
 
     def _end_too_far(self, d, reason) -> None:
         """End `d` with TOO_FAR_BEHIND: its streams reset, then
@@ -2990,7 +3086,7 @@ class _RelayedTrack(FanoutTrack):
             d.restart()
             return
         if d in self.downstream:
-            self.downstream.remove(d)
+            self._ds_remove(d)
             self._ds_ver += 1
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
@@ -2999,6 +3095,9 @@ class _RelayedTrack(FanoutTrack):
     def close(self) -> None:
         """Release the fan-out: stop the drain and forget its streams."""
         self._closed = True
+        if self._held is not None:
+            self._held.cancel()
+            self._held = None
         if self._done_timer is not None:
             self._done_timer.cancel()
             self._done_timer = None
@@ -3033,7 +3132,7 @@ class _RelayedTrack(FanoutTrack):
             if id(d.session) not in draining and _session_live(d.session):
                 self._close_streams(d.session, StreamResetCode.CANCELLED)
             self._hold_priority(d, release=True)
-        self.downstream.clear()
+        self._ds_clear()
         self._ds_ver += 1
         self._fanout_hist.clear()
         for k in [k for k in self._streams if k[0] not in draining]:
@@ -3226,7 +3325,7 @@ class _RelayedTrack(FanoutTrack):
                              exc_info=True)
             return
         if d in self.downstream:
-            self.downstream.remove(d)
+            self._ds_remove(d)
             self._ds_ver += 1
             self._hold_priority(d, release=True)
             if self._queued(d):
@@ -3621,7 +3720,7 @@ class _RelayedTrack(FanoutTrack):
         if forward:
             # A joining FETCH from this subscriber backfills to here.
             d.joined_at = self.largest
-        self.downstream.append(d)
+        self._ds_append(d)
         self._ds_ver += 1
         self._peak_subs = max(self._peak_subs, len(self.downstream))
         if replay:
@@ -3640,6 +3739,24 @@ class _RelayedTrack(FanoutTrack):
         if priority is not None and priority != d.priority:
             d.priority = priority
             self._hold_priority(d)
+
+    def _ds_append(self, d) -> None:
+        self.downstream.append(d)
+        _ds_held[id(d.session)] += 1
+
+    def _ds_remove(self, d) -> None:
+        self.downstream.remove(d)
+        _release(_ds_held, d.session)
+
+    def _ds_clear(self) -> None:
+        for d in self.downstream:
+            _release(_ds_held, d.session)
+        self.downstream.clear()
+
+    def _ds_drop_session(self, session) -> None:
+        kept = [d for d in self.downstream if d.session is not session]
+        _release(_ds_held, session, len(self.downstream) - len(kept))
+        self.downstream = kept
 
     def _hold_priority(self, d, release=False) -> None:
         """Tell d's session the subscriber priority it is sent under, or
@@ -3685,8 +3802,7 @@ class _RelayedTrack(FanoutTrack):
                 for task in list(d.fills):
                     task.cancel()
                 self._hold_priority(d, release=True)
-        self.downstream = [d for d in self.downstream
-                           if d.session is not session]
+        self._ds_drop_session(session)
         self._ds_ver += 1
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
@@ -4658,7 +4774,7 @@ def _forget_session(session) -> None:
         if _upstream_session(track) is session or (
                 track.pending_publish is not None
                 and track.pending_publish[0] is session):
-            if track.fail_over(key):
+            if track.fail_over(key) or track.hold(key):
                 continue
             # Upstream is gone: give each subscriber a clean terminal
             # before dropping the fan-out, with the publisher's status if
@@ -4670,6 +4786,8 @@ def _forget_session(session) -> None:
                 track.finish()
             track.close()
             _drop_track(key, track)
+    _ds_held.pop(id(session), None)
+    _ns_held.pop(id(session), None)
 
 
 def _ns_tuple(namespace):
@@ -4685,19 +4803,52 @@ def _ns_tuple(namespace):
     return tuple()
 
 
-def _session_namespaces(session) -> int:
-    """Namespace requests the session holds."""
+def _release(counter: Counter, session, n: int = 1) -> None:
+    left = counter[id(session)] - n
+    if left > 0:
+        counter[id(session)] = left
+    else:
+        counter.pop(id(session), None)
+
+
+def _resync(counter: Counter, session, n: int) -> int:
+    if n:
+        counter[id(session)] = n
+    else:
+        counter.pop(id(session), None)
+    return n
+
+
+def _session_namespaces(session, exact: bool = False) -> int:
+    """Namespace requests the session holds; `exact` counts them again."""
+    if not exact:
+        return _ns_held[id(session)]
     held = sum(1 for sid, _ in _announce_requests if sid == id(session))
     subs = {e[2] for table in (_ns_subs, _track_subs)
             for e in table if e[0] is session}
-    return held + len(subs)
+    return _resync(_ns_held, session, held + len(subs))
 
 
-def _session_subscriptions(session) -> int:
-    """SUBSCRIBEs the session has in flight or attached to a track."""
-    return _subscribing[id(session)] + sum(
-        1 for t in _tracks.values() for d in t.downstream
-        if d.session is session)
+def _session_subscriptions(session, exact: bool = False) -> int:
+    """SUBSCRIBEs the session has in flight or attached to a track;
+    `exact` counts them again."""
+    if exact:
+        _resync(_ds_held, session, sum(
+            1 for t in _tracks.values() for d in t.downstream
+            if d.session is session))
+    return _subscribing[id(session)] + _ds_held[id(session)]
+
+
+def _held(count, session, cap: int) -> int:
+    """count(session), counted again once it reaches `cap`."""
+    n = count(session)
+    return count(session, exact=True) if n >= cap else n
+
+
+def _session_counts(session, exact: bool = False) -> tuple:
+    """--guard: the session's (subscriptions, namespace requests)."""
+    return (_session_subscriptions(session, exact),
+            _session_namespaces(session, exact))
 
 
 def _subscriber_sessions() -> int:
@@ -4749,7 +4900,8 @@ def _refused_over_cap(session, msg, what: str, cap: int, held: int) -> bool:
 def _namespaces_full(session, msg) -> bool:
     return _refused_over_cap(session, msg, "namespaces",
                              MAX_NAMESPACES_PER_SESSION,
-                             _session_namespaces(session))
+                             _held(_session_namespaces, session,
+                                   MAX_NAMESPACES_PER_SESSION))
 
 
 async def _on_publish_namespace(session, msg):
@@ -4764,6 +4916,8 @@ async def _on_publish_namespace(session, msg):
         _catalogs.pop(ns, None)
     holders = _announced.setdefault(ns, {})
     holders[session] = holders.get(session, 0) + 1
+    if (id(session), msg.request_id) not in _announce_requests:
+        _ns_held[id(session)] += 1
     _announce_requests[(id(session), msg.request_id)] = ns
     # d18 has no PUBLISH_NAMESPACE_DONE: cancelling the request withdraws
     # the namespace (§3.3.2).
@@ -4791,6 +4945,8 @@ def _withdraw_namespace(session, request_id=None, ns=None) -> None:
                            in _announce_requests.items()
                            if sid == id(session) and held == ns), None)
     ns = _announce_requests.pop((id(session), request_id), None)
+    if ns is not None:
+        _release(_ns_held, session)
     holders = _announced.get(ns) if ns is not None else None
     if not holders or session not in holders:
         logger.info(f"relay: withdrawal of unknown namespace "
@@ -5010,6 +5166,14 @@ async def _backfill(track, msg, largest) -> None:
     track.upstream_from = min(track.upstream_from or cf, start)
     logger.info(f"relay: backfilled {len(new)} object(s) of {track.key} "
                 f"{start}..{cf}")
+
+
+def _goaway_uri(text):
+    """argparse type for a New Session URI."""
+    fault = goaway_uri_fault(text)
+    if fault:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected {fault}")
+    return text
 
 
 def _active_rule(text):
@@ -6719,7 +6883,7 @@ def _update_filters(session, msg, track, d) -> bool:
             error_code=int(D20RequestErrorCode.INVALID_FILTER),
             retry_interval=0, reason=why))
         if d in track.downstream:
-            track.downstream.remove(d)
+            track._ds_remove(d)
             track._ds_ver += 1
             track._hold_priority(d, release=True)
         track._end(d, SubscribeDoneCode.UPDATE_FAILED, None, why)
@@ -6732,7 +6896,8 @@ async def _on_subscribe(session, msg):
     """Relay a SUBSCRIBE within the session's subscription cap."""
     if _refused_over_cap(session, msg, "subscriptions",
                          MAX_SUBSCRIPTIONS_PER_SESSION,
-                         _session_subscriptions(session)):
+                         _held(_session_subscriptions, session,
+                               MAX_SUBSCRIPTIONS_PER_SESSION)):
         return
     if _refused_by_load(session, msg):
         return
@@ -7012,9 +7177,11 @@ def parse_args(argv=None):
                              "exempt. 0 = no time limit: a subscriber with "
                              "no delivery timeout is ended past 4 MiB "
                              f"held. Default: {LAG_LIMIT_S:g}")
-    parser.add_argument("--goaway-uri", type=str, default="", metavar="URL",
+    parser.add_argument("--goaway-uri", type=_goaway_uri, default="",
+                        metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
-                             "SIGINT. Default: empty, peers reconnect to "
+                             "SIGINT, moqt:// or https:// (WebTransport "
+                             "only). Default: empty, peers reconnect to "
                              "the same address")
     parser.add_argument("--drain-timeout", type=float, default=None,
                         metavar="SEC",
@@ -7136,6 +7303,16 @@ def parse_args(argv=None):
                         help="QUIC idle timeout the relay offers, seconds; a "
                              "connection uses the lower of both ends'. "
                              "Default: aiopquic's, 30")
+    parser.add_argument("--guard", choices=GUARD_MODES, default="off",
+                        help="Per-address limits on sessions and requests, "
+                             "and the --access-file entries: observe logs "
+                             "and counts what it would refuse, on refuses. "
+                             "Default: off")
+    parser.add_argument("--access-file", type=str, default=None,
+                        metavar="PATH",
+                        help="TOML allow and deny entries by address, "
+                             "reread within 2 s of a change (needs "
+                             "--guard)")
     parser.add_argument("--max-subscribers", type=int, default=0,
                         metavar="N",
                         help="Sessions the relay serves SUBSCRIBEs for; new "
@@ -7670,10 +7847,14 @@ async def _on_fetch(session, msg):
     request stream terminated, or STOP_SENDING on its data stream): the
     upstream FETCH or the data stream write it waits on is then
     cancelled."""
+    _fetch_admission(session, "fetch_started")
     task = asyncio.current_task()
     handlers = getattr(session, "_request_cancel_handlers", None)
     if task is None or handlers is None:
-        await _serve_fetch_request(session, msg)
+        try:
+            await _serve_fetch_request(session, msg)
+        finally:
+            _fetch_admission(session, "fetch_done")
         return
     rid = msg.request_id
     gone = []
@@ -7691,6 +7872,15 @@ async def _on_fetch(session, msg):
     finally:
         if handlers.get(rid) is _cancelled:
             del handlers[rid]
+        _fetch_admission(session, "fetch_done")
+
+
+def _fetch_admission(session, event: str) -> None:
+    """Tell the session's admission a FETCH started or ended."""
+    note = getattr(getattr(getattr(session, "_session", None), "admission",
+                           None), event, None)
+    if note is not None:
+        note(session)
 
 
 async def _serve_fetch_request(session, msg):
@@ -7937,11 +8127,16 @@ async def _on_subscribe_namespace(session, msg):
     def _drop(rid, s=session, r=msg.request_id):
         _ns_offered.difference_update(
             [k for k in _ns_offered if k[0] is s and k[1] == r])
+        held = len(_ns_subs) + len(_track_subs)
         _ns_subs[:] = [e for e in _ns_subs
                        if not (e[0] is s and e[2] == r)]
         _track_subs[:] = [e for e in _track_subs
                           if not (e[0] is s and e[2] == r)]
+        if len(_ns_subs) + len(_track_subs) < held:
+            _release(_ns_held, s)
     session.register_request_cancel_handler(msg.request_id, _drop)
+    # Every path below holds the request in _ns_subs or _track_subs.
+    _ns_held[id(session)] += 1
 
     if session._profile.two_level_discovery:
         _ns_subs.append((session, prefix, msg.request_id))
@@ -8045,10 +8240,14 @@ async def _on_subscribe_tracks(session, msg):
     session.subscribe_tracks_ok(msg)
 
     def _drop(rid, s=session, r=msg.request_id):
+        held = len(_track_subs)
         _track_subs[:] = [e for e in _track_subs
                           if not (e[0] is s and e[2] == r)]
+        if len(_track_subs) < held:
+            _release(_ns_held, s)
         _track_sub_filters.pop((id(s), r), None)
     _track_subs.append((session, prefix, msg.request_id))
+    _ns_held[id(session)] += 1
     filters = merge_range_filters({}, msg.parameters or {})
     if filters:
         _track_sub_filters[(id(session), msg.request_id)] = filters
@@ -8141,7 +8340,8 @@ class _RelayServer(MOQTServer):
         return super()._adopt(session)
 
 
-def _build_server(bind, port, cert, key, use_quic, draft, **transport):
+def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
+                  **transport):
     """Construct a MOQTServer with the relay's control-plane handlers.
     `transport` passes MOQTServer transport settings through."""
     server = _RelayServer(
@@ -8152,6 +8352,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, **transport):
         supported_drafts=draft,
         quiet_peers=(WATCHDOG_IMPL,),
         max_filter_ranges=MAX_FILTER_RANGES,
+        admission=admission,
         **transport,
     )
     server.stream_scheduling = STREAM_SCHEDULING
@@ -8473,6 +8674,27 @@ def _path_quality(session) -> dict:
         return {}
 
 
+def _session_rates(cur, at, last, dt):
+    """((tx, rx) bit/s, base) of a session: the change in its byte counts
+    `cur` since the base, over the time between the two snapshots
+    (time_us), else over the status interval `dt`. Snapshots less than
+    _RATE_MIN_SPAN_S apart keep the last rates and the base. No rates on
+    the first."""
+    if last is None:
+        return None, (cur[0], cur[1], at)
+    _, base, rates = last
+    if at is not None and base[2] is not None:
+        span = (at - base[2]) / 1e6
+        if span < _RATE_MIN_SPAN_S:
+            return rates, base
+    elif not dt:
+        return None, (cur[0], cur[1], at)
+    else:
+        span = dt
+    tx, rx = max(0, cur[0] - base[0]), max(0, cur[1] - base[1])
+    return (round(tx * 8 / span), round(rx * 8 / span)), (cur[0], cur[1], at)
+
+
 def _ns_str(ns) -> str:
     return "/".join(p.decode(errors="replace") for p in ns)
 
@@ -8660,7 +8882,9 @@ class _Status:
         self._ns_peak: dict[tuple, int] = {}
         # id(track) -> (bytes in, bytes out, drops) at the last sample.
         self._track_prev: dict[int, tuple] = {}
-        # id(session) -> (bytes sent, bytes received, packets sent, lost).
+        # id(session) -> ((bytes sent, bytes received, packets sent, lost,
+        # spurious losses), the (bytes sent, bytes received, time_us) its
+        # rates are taken from, (tx, rx) bit/s).
         self._quic_prev: dict[int, tuple] = {}
         self._delivered = 0
         self._drops = 0
@@ -8867,11 +9091,16 @@ class _Status:
             cur = (pq.get("bytes_sent", 0), pq.get("bytes_received", 0),
                    pq.get("sent", 0), pq.get("lost", 0),
                    pq.get("spurious_losses", 0))
+            at = pq.get("time_us")
             last = self._quic_prev.get(id(s))
-            quic[id(s)] = cur
-            d = ([max(0, c - p) for c, p in zip(cur, last)]
+            d = ([max(0, c - p) for c, p in zip(cur, last[0])]
                  if last is not None else [0, 0, 0, 0, 0])
-            tx, rx = tx + d[0], rx + d[1]
+            if _guard is not None:
+                _guard.note_bytes(s, *(cur[:2] if last is None else d[:2]))
+            rates, base = _session_rates(cur, at, last, dt)
+            quic[id(s)] = (cur, base, rates)
+            if rates is not None:
+                tx, rx = tx + rates[0], rx + rates[1]
             # Loss counts on delivery only: toward a publisher the relay sends
             # mostly ACK-only packets, which picoquic counts lost unacked, and
             # a session that also publishes can't split its count by direction.
@@ -8892,8 +9121,8 @@ class _Status:
                 "rtt_ms": round(rtt, 1) if rtt is not None else None,
                 "rtt_min_ms": (round(pq["rtt_min"] / 1000, 1)
                                if pq.get("rtt_min") else None),
-                "tx_bps": bps(d[0]) if last is not None else None,
-                "rx_bps": bps(d[1]) if last is not None else None,
+                "tx_bps": rates[0] if rates is not None else None,
+                "rx_bps": rates[1] if rates is not None else None,
                 "loss_pct": (round(100 * real / d[2], 2)
                              if delivery and d[2] else None),
                 "spurious_pct": (round(100 * d[4] / d[2], 2)
@@ -8934,7 +9163,8 @@ class _Status:
             "subscribers": len(subs),
             "subscriptions": sum(r["subscribers"] for _, r in tracks),
             "subscribers_peak": None,
-            "ingress_bps": bps(rx), "egress_bps": bps(tx),
+            "ingress_bps": rx if dt else None,
+            "egress_bps": tx if dt else None,
             "media_in_bps": media_in, "media_out_bps": media_out,
             "objects_in_per_s": (None if dt is None else round(
                 sum(r["objects_per_s"] or 0 for _, r in tracks), 1)),
@@ -10339,9 +10569,8 @@ DRAIN_TIMEOUT_S = 5.0
 DRAIN_TIMEOUT_NO_URI_S = 2.0
 # How long a client sent on to a drain's destination may stay.
 REDIRECT_S = 2.0
-# Longest POST /drain timeout, and New Session URI (§10.4).
+# Longest POST /drain timeout.
 DRAIN_MAX_MS = 86_400_000
-GOAWAY_URI_MAX = 8192
 
 
 def _shutdown_reason(uri: str) -> str:
@@ -10573,31 +10802,10 @@ def _drain_request(body: bytes) -> tuple[str, float]:
         timeout = ms / 1000
     if "destination" in req:
         uri = req["destination"]
-        why = _bad_destination(uri)
+        why = goaway_uri_fault(uri)
         if why:
             raise ValueError(f"destination: {why}")
     return uri, timeout
-
-
-def _bad_destination(uri) -> str | None:
-    """Why `uri` is no New Session URI; None when it is, or is empty."""
-    if not isinstance(uri, str):
-        return "a string"
-    if not uri:
-        return None
-    if len(uri) > GOAWAY_URI_MAX or not uri.isascii() or not uri.isprintable() \
-            or " " in uri:
-        return f"at most {GOAWAY_URI_MAX} printable ASCII characters"
-    try:
-        u = urllib.parse.urlsplit(uri)
-        host, _port = u.hostname, u.port
-    except ValueError as e:
-        return str(e)
-    if u.scheme not in ("moqt", "https") or not host:
-        return "a moqt:// or https:// URI with a host"
-    if "@" in u.netloc or "#" in uri:
-        return "no credentials and no fragment"
-    return None
 
 
 def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
@@ -10717,6 +10925,8 @@ async def main():
         fabric_id, fabric_label = parse_identity(args.node_id, FABRIC_LABEL)
     except ValueError as e:
         sys.exit(f"error: --node-id: {e}")
+    if args.access_file and args.guard == "off":
+        sys.exit("error: --access-file needs --guard observe or on")
     global MAX_SUBSCRIBERS
     MAX_SUBSCRIBERS = args.max_subscribers
     global MAX_NAMESPACES_PER_SESSION, MAX_SUBSCRIPTIONS_PER_SESSION
@@ -10726,10 +10936,23 @@ async def main():
     _client_tls.clear()
     _client_tls.update(client_cert_kwargs(args))
     transport = transport_settings(args)
+    global _guard
+    if args.guard != "off":
+        _guard = RelayGuard(
+            args.guard, args.access_file,
+            max_connections=args.max_connections,
+            cache_bytes=CACHE_BUDGET_BYTES,
+            subscriptions_cap=MAX_SUBSCRIPTIONS_PER_SESSION,
+            namespaces_cap=MAX_NAMESPACES_PER_SESSION,
+            counts=_session_counts, status_dir=args.status_dir,
+            exempt=() if args.bind in ("0.0.0.0", "::", "", None)
+            else (args.bind,))
+        _background.add(asyncio.create_task(_guard.run()))
 
     # Primary listener: WebTransport unless --quic; both with --dual.
     listeners = [(_build_server(args.bind, args.port, cert, key,
-                                args.quic, args.draft, **transport),
+                                args.quic, args.draft, admission=_guard,
+                                **transport),
                   args.port,
                   "dual raw QUIC + H3/WebTransport" if args.dual
                   else ("raw QUIC" if args.quic else "H3/WebTransport"))]
@@ -10745,7 +10968,7 @@ async def main():
             sys.exit(2)
         listeners.append(
             (_build_server(args.bind, args.quic_port, cert, key,
-                           True, args.draft, **transport),
+                           True, args.draft, admission=_guard, **transport),
              args.quic_port, "raw QUIC"))
 
     handles = [await (server.serve_dual() if args.dual else server.serve())
@@ -10810,7 +11033,8 @@ async def main():
     print(
         "=" * 64
         + "\n aiomoqt-relay: a MoQT relay in Python.\n"
-        " CAT authorization with --auth-key; no rate limiting.\n"
+        " CAT authorization with --auth-key; per-address limits with "
+        "--guard.\n"
         + "=" * 64,
         file=sys.stderr,
     )

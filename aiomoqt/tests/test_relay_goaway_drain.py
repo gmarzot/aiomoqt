@@ -1,7 +1,7 @@
 """aiomoqt-relay stops by draining: GOAWAY to every session, with
 --goaway-uri as the New Session URI, a wait of up to --drain-timeout (5 s
 with a URI, 2 s without) for sessions to leave, GOAWAY_TIMEOUT for the rest, then exit. pub_media
---reconnect follows a GOAWAY at once, to the URI when given."""
+--reconnect leaves before the GOAWAY Timeout, for the URI when given."""
 import asyncio
 import contextlib
 import logging
@@ -594,8 +594,8 @@ async def test_pub_media_reconnects_on_goaway(
             pub.cancel()
         for s, h in servers:
             await _stop(s, h)
-    # pub_media left at the GOAWAY instead of waiting out the drain.
-    assert drained < 1.0, drained
+    # pub_media left before the drain's deadline: nothing was closed on it.
+    assert drained < 2.0 - pub_media._GOAWAY_MARGIN_S / 2, drained
     for track in ("video", "audio"):
         assert _groups(first, track) and _groups(second, track), track
     events = [e for e in _pub_events(capsys.readouterr().out)
@@ -607,5 +607,5 @@ async def test_pub_media_reconnects_on_goaway(
     assert up and up[-1]["url"] == (next_url if migrate else url), events
     if migrate:
         assert [e["event"] for e in events] == [
-            "ready", "endpoint_lost", "endpoint_up", "done"], events
+            "ready", "goaway", "endpoint_lost", "endpoint_up", "done"], events
     assert events[-1]["reason"] == "duration"
