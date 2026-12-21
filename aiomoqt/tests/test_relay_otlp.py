@@ -1,5 +1,5 @@
 """aiomoqt-relay --otlp: an event per session and request with its result and
-latency, SUB_STATS and PUB_STATS, the log lines, and what none of them may
+latency, the Metric Reports, the log lines, and what none of them may
 carry."""
 import asyncio
 import contextlib
@@ -56,7 +56,9 @@ async def _serving(collector, monkeypatch, use_quic=True, draft=22, auth=None,
     _reset_relay_state()
     events = RelayEvents(otlp.settings(collector.url, {}), port=1, version="v",
                          ids=itertools.count(1),
-                         counters=relay._subscription_counters, **kw)
+                         counters=relay._subscription_counters,
+                         members=relay._report_members,
+                         relay_sets=relay._RelaySets(), **kw)
     events.exporter._flush_s = 0.05
     events.exporter.start()
     monkeypatch.setattr(relay, "_events", events)
@@ -120,9 +122,17 @@ async def _until(ready, timeout=10.0):
             await asyncio.sleep(0.02)
 
 
-def _stats(c):
-    """SUB_STATS and PUB_STATS, in order."""
-    return [(e, a) for e, a in c.events() if e in ("SUB_STATS", "PUB_STATS")]
+def _sets(c, report=-1):
+    """The sets of one sample, by id: the last by default."""
+    samples = sorted({r["generatedAt"] for _, r in c.reports()})
+    at = samples[report]
+    return {s["id"]: s for _, r in c.reports() if r["generatedAt"] == at
+            for s in r["sets"]}
+
+
+def _every_set(c):
+    """Each set reported, in order."""
+    return [s for _, r in c.reports() for s in r["sets"]]
 
 
 def _one(rows, **want):
@@ -237,44 +247,142 @@ async def test_fetch(use_quic, draft, monkeypatch):
 
 
 @requires_certs
-async def test_stats(monkeypatch):
-    """A peer's PUBLISH has PUB_STATS with the counters received, a viewer's
-    SUBSCRIBE SUB_STATS with those sent. Deltas add up to the totals."""
+async def test_reports(monkeypatch):
+    """A Metric Report of the relay, its track, and both sessions: the
+    publisher's PUBLISH that the relay receives, the viewer's SUBSCRIBE that
+    it sends. No access event carries counters every few seconds."""
     with Collector() as c:
         async with _serving(c, monkeypatch) as (events, connect), \
                 connect() as pub, connect() as sub:
             await _Prod(pub, _NS, "video").publish()
             await until_published(_NS, ["video"])
-            await _sub(sub, "video", 3)
-            for _ in range(3):
-                await events.sweep()
-                await asyncio.sleep(0.2)
-            await _until(lambda: len(_stats(c)) == 6)
-            sent = [a for _, a in c.events("SUB_STATS")]
-            received = [a for _, a in c.events("PUB_STATS")]
-            rows = sent + received
+            viewer = await _sub(sub, "video", 3)
+            await asyncio.sleep(0.2)
+            await events.report()
+            await _until(lambda: c.reports())
         published = _one(c.events("PUBLISH"), session=1)
-        assert c.resource()["relay.schema"] == "aiomoqt.v2"
-    assert len(sent) == len(received) == 3
-    assert {(a["session"], a["dir"]) for a in sent} == {(2, "rx")}
-    assert {(a["session"], a["dir"], a["req"]) for a in received} == {
-        (1, "rx", published["req"])}
-    for series, names in ((received, ("objects", "bytes", "groups")),
-                          (sent, ("subgroups", "bytes_queued",
-                                  "bytes_written", "shed_objects"))):
-        for n in names:
-            assert sum(a[f"d_{n}"] for a in series) == series[-1][n]
-    assert received[-1]["d_objects"] > 0 and sent[-1]["d_bytes_written"] > 0
-    for a in rows:
-        assert a["class"] == "periodic" and "priority" not in a
-        assert a["srtt_us"] > 0 and a["cwnd"] > 0 and a["pkts_sent"] > 0
-        assert a["interval_start"].endswith("Z") and a["interval_ms"] >= 0
-    assert "objects" not in sent[0] and sent[0]["lane_bytes"] == 0
-    assert "subgroups" not in received[0]
+        resource = c.resource()
+    assert resource["relay.schema"] == "aiomoqt.v3"
+    attributes, report = c.reports()[0]
+    reporter = f"{resource['host.name']}_1.{resource['relay.boot_id'][:8]}"
+    assert attributes == {
+        "reporter.id": reporter, "report.relay": True,
+        "report.version": "draft-00", "report.sequence": 0,
+        "report.part": 1, "report.parts": 1}
+    assert report["reporter"] == {"id": reporter, "relay": True}
+    assert (report["version"], report["sequence"]) == ("draft-00", 0)
+    sets = _sets(c)
+    ns, pub_req, sub_req = ["otlp", "live show"], published["req"], \
+        viewer.request_id
+    r = sets["relay:1"]
+    assert (r["name"], r["software"]) == (resource["service.instance.id"],
+                                          "aiomoqt-relay v")
+    assert r["startedAt"] == resource["relay.started"]
+    assert (r["sessions"], r["tracks"], r["subscriptions"], r["subscribers"],
+            r["publishers"]) == (2, 1, 1, 1, 1)
+    assert r["bytesReceived"] >= 300 and r["totalCpuTime"] > 0
+    track, = [s for s in sets.values() if s["type"] == "relay-track"]
+    assert (track["namespace"], track["trackName"], track["source"],
+            track["sourceId"], track["subscribers"]) == (
+        ns, "video", "publisher", "session:1", 1)
+    assert track["bytesReceived"] == r["bytesReceived"]
+    for n in (1, 2):
+        s = sets[f"session:{n}"]
+        assert (s["role"], s["version"], s["binding"], s["state"],
+                s["transportId"]) == ("server", "draft-22", "quic",
+                                      "established", f"transport:{n}")
+        assert s["startedAt"] <= report["generatedAt"] and s["setupTime"] > 0
+        assert "sessionUid" not in s
+        assert sets[f"transport:{n}"]["bytesSent"] > 0
+    inbound = sets[f"inbound-track:1:{pub_req}"]
+    assert (inbound["namespace"], inbound["trackName"],
+            inbound["sessionId"]) == (ns, "video", "session:1")
+    assert inbound["objectsReceived"] >= 3
+    received = sets[f"subscription:1:{pub_req}"]
+    assert (received["trackId"], received["state"], received["paused"]) == (
+        f"inbound-track:1:{pub_req}", "active", False)
+    outbound = sets[f"outbound-track:2:{sub_req}"]
+    assert (outbound["subscriptions"], outbound["objectsDropped"]) == (1, 0)
+    assert "objectsSent" not in outbound
+    sent = sets[f"subscription:2:{sub_req}"]
+    assert (sent["trackId"], sent["requestId"], sent["state"], sent["paused"],
+            sent["priority"], sent["totalPauseTime"]) == (
+        f"outbound-track:2:{sub_req}", sub_req, "active", False, 128, 0)
+    assert 0 <= sent["firstObjectTime"] < 5
+    assert sent["deliveryStallThreshold"] == 10 and "forward" not in sent
+    assert "127.0.0.1" not in json.dumps(c.reports())
+    assert not [e for e, _ in c.events() if e.endswith("_STATS")]
 
 
 @requires_certs
-async def test_the_relays_subscribe_has_pub_stats(monkeypatch):
+async def test_reports_have_the_final_sets(monkeypatch):
+    """A subscription, then its session, reported once more, ended, and
+    never again."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect() as pub:
+            await _Prod(pub, _NS, "video").publish()
+            await until_published(_NS, ["video"])
+            async with connect() as sub:
+                viewer = await _sub(sub, "video", 3)
+                await events.report()
+                sub.unsubscribe(viewer.request_id)
+                await asyncio.sleep(0.2)
+                await events.report()
+                sub.close(SessionCloseCode.PROTOCOL_VIOLATION, "see 10.1.2.3")
+                await _until(lambda: c.events("SESSION_END"))
+            await events.report()
+            await asyncio.sleep(0.01)
+            await events.report()
+            await _until(lambda: len({r["generatedAt"]
+                                      for _, r in c.reports()}) == 4)
+    req = viewer.request_id
+    left = _sets(c, 1)
+    for id_ in (f"subscription:2:{req}", f"outbound-track:2:{req}"):
+        assert left[id_]["ended"] is True
+    assert left[f"subscription:2:{req}"]["state"] == "done"
+    assert "errorCode" not in left[f"subscription:2:{req}"]
+    assert left[f"outbound-track:2:{req}"]["subscriptions"] == 0
+    assert "ended" not in left["session:2"]
+    closed = _sets(c, 2)
+    s = closed["session:2"]
+    assert (s["state"], s["ended"], s["errorCode"], s["reason"]) == (
+        "closed", True, 3, "see [address]")
+    assert closed["transport:2"]["ended"] is True
+    assert "session:2" not in _sets(c, 3)
+    for id_ in ("session:2", f"subscription:2:{req}"):
+        reported = [x for x in _every_set(c) if x["id"] == id_]
+        assert [x.get("ended", False) for x in reported][-1] is True
+        assert sum(x.get("ended", False) for x in reported) == 1
+
+
+@requires_certs
+async def test_a_paused_subscription(monkeypatch):
+    """Forward State 0 from a REQUEST_UPDATE: paused, and the time counts."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect() as pub, connect() as sub:
+            await _Prod(pub, _NS, "video").publish()
+            await until_published(_NS, ["video"])
+            viewer = await _sub(sub, "video", 1)
+            await sub.request_update(viewer.request_id, forward=0,
+                                     wait_response=True)
+            await asyncio.sleep(0.3)
+            await events.report()
+            await sub.request_update(viewer.request_id, forward=1,
+                                     wait_response=True)
+            await asyncio.sleep(0.1)
+            await events.report()
+            await _until(lambda: len(c.reports()) == 2)
+    paused = _sets(c, 0)[f"subscription:2:{viewer.request_id}"]
+    resumed = _sets(c, 1)[f"subscription:2:{viewer.request_id}"]
+    assert paused["paused"] is True and paused["totalPauseTime"] >= 0.25
+    assert resumed["paused"] is False
+    assert resumed["totalPauseTime"] >= paused["totalPauseTime"]
+
+
+@requires_certs
+async def test_the_relays_subscribe_is_an_inbound_track(monkeypatch):
     """The relay receives the objects of its SUBSCRIBE to a publisher."""
     with Collector() as c:
         async with _serving(c, monkeypatch) as (events, connect), \
@@ -283,20 +391,19 @@ async def test_the_relays_subscribe_has_pub_stats(monkeypatch):
             track.attach(pub)
             await pub.publish_namespace(_NS, wait_response=True)
             await _sub(sub, "video", 3)
-            await events.sweep()
-            await _until(lambda: len(_stats(c)) == 2)
+            await events.report()
+            await _until(lambda: c.reports())
     upstream = _one(c.events("SUBSCRIBE"), dir="tx")
-    received = _one(c.events("PUB_STATS"))
-    assert (received["session"], received["dir"], received["req"]) == (
-        1, "tx", upstream["req"])
-    assert received["objects"] >= 3 and "subgroups" not in received
-    sent = _one(c.events("SUB_STATS"))
-    assert (sent["session"], sent["dir"]) == (2, "rx")
-    assert sent["bytes_queued"] > 0 and "objects" not in sent
+    sets = _sets(c)
+    received = sets[f"inbound-track:1:{upstream['req']}"]
+    assert received["objectsReceived"] >= 3
+    assert sets[f"subscription:1:{upstream['req']}"]["priority"] == 128
+    viewer = _one(c.events("SUBSCRIBE"), dir="rx")
+    assert sets[f"outbound-track:2:{viewer['req']}"]["subscriptions"] == 1
 
 
 @requires_certs
-async def test_the_relays_publish_has_sub_stats(monkeypatch):
+async def test_the_relays_publish_is_an_outbound_track(monkeypatch):
     """The relay sends the objects of the PUBLISH that offers a track."""
     with Collector() as c:
         async with _serving(c, monkeypatch) as (events, connect), \
@@ -305,16 +412,16 @@ async def test_the_relays_publish_has_sub_stats(monkeypatch):
             await _Prod(pub, _NS, "video").publish()
             sub.publish_ok(await sub.await_publish(timeout=5))
             await _until(lambda: len(c.events("PUBLISH")) == 2)
-            await events.sweep()
-            await _until(lambda: len(_stats(c)) == 2)
+            await asyncio.sleep(0.2)
+            await events.report()
+            await _until(lambda: c.reports())
     offered = _one(c.events("PUBLISH"), dir="tx")
-    sent = _one(c.events("SUB_STATS"))
-    assert (sent["session"], sent["dir"], sent["req"]) == (
-        1, "tx", offered["req"])
-    assert "subgroups" in sent and "objects" not in sent
-    received = _one(c.events("PUB_STATS"))
-    assert (received["session"], received["dir"]) == (2, "rx")
-    assert "objects" in received and "subgroups" not in received
+    sets = _sets(c)
+    sent = sets[f"subscription:1:{offered['req']}"]
+    assert sent["trackId"] == f"outbound-track:1:{offered['req']}"
+    assert "queuedObjects" in sent
+    cause = _one(c.events("PUBLISH"), dir="rx")
+    assert sets[f"inbound-track:2:{cause['req']}"]["objectsReceived"] > 0
 
 
 @requires_certs
@@ -475,16 +582,24 @@ async def test_addresses_and_session_uid_are_sent_as_configured(address,
                                                                 monkeypatch):
     with Collector() as c:
         async with _serving(c, monkeypatch, client_address=address,
-                            session_uid=address == "full") as (_, connect):
+                            session_uid=address == "full") as (events,
+                                                               connect):
             async with connect() as s:
                 uid = f"{s.session_uid:016x}"
+                await events.report()
+            await events.report()
+            await _until(lambda: len(c.reports()) == 2)
         setup, = [a for _, a in c.events("SETUP")]
     assert ("peer" in setup) == (address == "full")
     assert ("peer_trunc" in setup) == (address != "none")
+    sessions = [x for x in _every_set(c) if x["type"] == "session"]
+    assert len(sessions) == 2 and sessions[1]["ended"]
     if address == "full":
         assert all(a["session_uid"] == uid for _, a in c.events())
+        assert all(x["sessionUid"] == uid for x in sessions)
     else:
         assert uid not in json.dumps(c.requests)
+    assert "127.0.0" not in json.dumps(c.reports())
 
 
 @requires_certs
@@ -509,8 +624,8 @@ async def test_a_failing_event_costs_only_itself(broken, monkeypatch, caplog):
 
 
 @requires_certs
-async def test_stats_go_on_after_a_failure(monkeypatch):
-    """One session's, and a whole sweep's."""
+async def test_reports_go_on_after_a_failure(monkeypatch):
+    """One session's, the relay's sets, and a whole report's."""
     with Collector() as c:
         async with _serving(c, monkeypatch, interval=0.1) as (events, connect), \
                 connect() as pub, connect() as sub:
@@ -522,21 +637,22 @@ async def test_stats_go_on_after_a_failure(monkeypatch):
                 raise RuntimeError("broken")
             relayed = events.sessions[1].session()
             monkeypatch.setattr(relayed, "_path_stats", fail)
-            await events.sweep()
-            assert events._failures == 1
-            await _until(lambda: {a["session"] for _, a in _stats(c)} == {
-                1, 2})
-            sweep, left = events.sweep, [fail]
+            monkeypatch.setattr(events, "relay_sets", fail)
+            await events.report()
+            assert events._failures >= 2
+            await _until(lambda: c.reports())
+            sets = _sets(c)
+            assert "session:2" in sets and "session:1" not in sets
+            assert sets["relay:1"]["sessions"] == 2
+            report, left = events.report, [fail]
 
             async def once():
                 if left:
                     left.pop()()
-                await sweep()
-            monkeypatch.setattr(events, "sweep", once)
-            before = len(c.events("SUB_STATS"))
+                await report()
+            monkeypatch.setattr(events, "report", once)
             task = asyncio.create_task(events.run())
-            await _until(lambda: not left and len(
-                c.events("SUB_STATS")) > before)
+            await _until(lambda: not left and len(c.reports()) > 1)
             task.cancel()
 
 
@@ -554,7 +670,7 @@ async def test_closed_sessions_leave_no_garbage(use_quic, monkeypatch):
                 for _ in range(3):
                     async with connect() as sub:
                         await _sub(sub, "video", 1)
-                        await events.sweep()
+                        await events.report()
                 await _until(lambda: len(c.events("SESSION_END")) == 3)
                 await asyncio.sleep(0.2)
                 assert len(events.sessions) == 1
@@ -600,7 +716,7 @@ def test_text_cut_within_a_secret(secret, shown, cut_at, text):
             assert shown not in kept and len(kept) <= MAX_TEXT, kept
 
 
-async def test_the_sweep_forgets_a_session_that_is_gone():
+async def test_a_report_forgets_a_session_that_is_gone():
     events = RelayEvents(otlp.settings("http://127.0.0.1:9", {}), port=1,
                          version="v", ids=itertools.count(1), counters=None)
 
@@ -609,7 +725,7 @@ async def test_the_sweep_forgets_a_session_that_is_gone():
     session = Session()
     events.sessions[7] = relay_events._Observer(events, session, 7, {})
     del session
-    await events.sweep()
+    await events.report()
     assert not events.sessions
 
 
@@ -652,15 +768,19 @@ async def test_the_relay_sends_its_log_and_flushes_at_exit(tmp_path):
         proc, port, _ = _relay(
             tmp_path, "--otlp", c.url, "--log-dir", tmp_path / "logs",
             "--status-dir", tmp_path / "status", "--otlp-session-uid",
-            "--otlp-client-address", "full")
+            "--otlp-client-address", "full", "--otlp-stats-interval", 0.5)
         try:
             uid = await _visit(port)
             await _until(lambda: c.events("SESSION_END"))
             await _until((tmp_path / "status/platform.json").exists)
+            await _until(lambda: any(
+                s["id"] == "session:1" and s.get("ended")
+                for _, r in c.reports() for s in r["sets"]))
         finally:
             stop(proc)
         lines = c.lines()
         started = c.resource()["relay.started"]
+        reports = c.reports()
     assert proc.returncode == 0
     logged = [line.split(": ", 1)[1] for line in
               (tmp_path / "logs/relay.log").read_text().splitlines()]
@@ -680,6 +800,12 @@ async def test_the_relay_sends_its_log_and_flushes_at_exit(tmp_path):
 
     assert all(a["session_uid"] == uid for _, a in c.events())
     assert uid not in json.dumps(lines)
+    session, = [s for _, r in reports for s in r["sets"]
+                if s["id"] == "session:1" and s.get("ended")]
+    assert session["sessionUid"] == uid
+    assert all(r["sets"][0]["type"] == "relay" for _, r in reports)
+    assert [a["report.sequence"] for a, _ in reports] == list(
+        range(len(reports)))
     status = json.loads((tmp_path / "status/status.json").read_text())
     assert int(status["relay"]["started"] * 1000) == started
     for name in ("logs/relay.log", "status/status.json",
@@ -722,7 +848,8 @@ def test_flags(tmp_path):
     args = relay.parse_args([])
     assert args.otlp is None
     assert (args.otlp_log_level, args.otlp_client_address,
-            args.otlp_session_uid) == ("info", "prefix", False)
+            args.otlp_session_uid, args.otlp_stats_interval) == (
+        "info", "prefix", False, 5.0)
     assert relay.parse_args(["--otlp"]).otlp == ""
     path = tmp_path / "relay.toml"
     path.write_text('otlp = "http://c:4318"\notlp-session-uid = true\n'
