@@ -39,6 +39,7 @@
 - moq-fabric: aiomoqt-relay's subscribers get the end-of-group and first-object flags a publisher on another node wrote in its subgroup headers; both were dropped.
 - moq-fabric: aiomoqt-relay ends the streams it has open to a peer when the last subscriber there leaves. The peer kept them open for the life of the session, and once its stream limit was used up, no track reached it any more.
 - moq-fabric: a track that a node reports as ended, with an END_OF_TRACK object in group 2^62-1, ends for aiomoqt-relay's subscribers with PUBLISH_DONE TRACK_ENDED once its subgroups are done, unless another node announces it too. The relay passed that object on as data, and then dropped everything the track sent later.
+- moq-fabric: a withdraw of an announce that aiomoqt originates sets ANNOUNCE_INFO flags bit 1 (origin withdraw, moq-fabric#76), so relays drop every copy of it, also those passed round a loop; one a relay sends after losing the route stays unmarked. Transit nodes pass the flags on unchanged.
 - moq-fabric: a peer that sets no delivery timeout and falls `--lag-limit` behind goes on from the next group; aiomoqt-relay stopped sending it the track for good, with no word to it.
 - moq-fabric: where peers form a loop, a subscriber that leaves is forgotten at once; a node could keep it listed, and aiomoqt-relay kept the track running, until the peer session closed.
 - `aiomoqt.moq_fabric` carries the moq-fabric scope ID (ALPN `moq-fabric-01`) and still peers with 0.1.3 (`moq-fabric`) in scope 0; aiomoqt-relay's clients are all in scope 0.
