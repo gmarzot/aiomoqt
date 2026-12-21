@@ -1089,8 +1089,12 @@ class SubgroupDelivery:
         epoch = self._epoch
         try:
             if self.mapping is StreamMapping.DATAGRAM:
-                data = self._datagram_bytes(
-                    group_id, object_id, payload, extensions, encoded)
+                if end_of_group:
+                    data = self._end_datagram_bytes(
+                        group_id, object_id, payload, extensions, encoded)
+                else:
+                    data = self._datagram_bytes(
+                        group_id, object_id, payload, extensions, encoded)
                 limit = self.session.datagram_max_payload()
                 if len(data) > limit:
                     raise DatagramTooLarge(len(data), limit)
@@ -1236,6 +1240,29 @@ class SubgroupDelivery:
             track_alias=self.track_alias, group_id=group_id,
             object_id=object_id, publisher_priority=self.priority,
             extensions=extensions,
+            payload=payload).serialize(prof=self._prof).data
+        if key is not None:
+            _cache(encoded, key, extensions, data)
+        return data
+
+    def _end_datagram_bytes(self, group_id: int, object_id: int,
+                            payload: bytes, extensions,
+                            encoded: Optional[list]) -> bytes:
+        """The group's last object as this peer's datagram, its
+        END_OF_GROUP bit set; shared under its own key."""
+        key = None
+        if encoded is not None and self._datagrams_shared:
+            # _datagram_key()'s fields and the bit, in one tuple.
+            prof = self._prof
+            key = (self.track_alias, self.priority,
+                   prof is not None and prof.vi64, True)
+            data = _cached(encoded, key, extensions)
+            if data is not None:
+                return data
+        data = ObjectDatagram(
+            track_alias=self.track_alias, group_id=group_id,
+            object_id=object_id, publisher_priority=self.priority,
+            extensions=extensions, end_of_group=True,
             payload=payload).serialize(prof=self._prof).data
         if key is not None:
             _cache(encoded, key, extensions, data)
