@@ -1,5 +1,6 @@
 """OTLP export: the settings from the environment, the JSON sent, and a
 collector that is down, hangs, refuses or comes back."""
+import json
 import logging
 import os
 import shutil
@@ -225,6 +226,23 @@ def test_a_record_with_its_own_scope_is_sent_as_it_is(collector):
                                                      "E")
     assert plain(record["attributes"]) == {"a": 1}
     assert plain(events["logRecords"][0]["attributes"])["seq"] == 1
+
+
+def test_a_quoted_body_is_not_escaped_again(collector, monkeypatch):
+    """Copied as it is: the exporter's thread holds the interpreter for no
+    escape of it."""
+    escaped = []
+    escape = otlp._quote
+    monkeypatch.setattr(otlp, "_quote",
+                        lambda text: escaped.append(len(text)) or escape(text))
+    body = json.dumps({"a": 'x\\"y' * 50_000})
+    e = _exporter(collector.url)
+    e.put(otlp.Record(7, _INFO, {}, body=escape(body), event="E",
+                      scope="s.r", quoted=True))
+    e.close(5)
+    record, = collector.records()
+    assert record["body"]["stringValue"] == body
+    assert escaped and max(escaped) < 100
 
 
 def test_batches_are_bounded_in_bytes(collector):

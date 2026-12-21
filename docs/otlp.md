@@ -156,6 +156,11 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   digits, `.`, `_` and `-` as `_`, then a dot and 8 random hex digits drawn
   at start, the first 8 of `relay.boot_id`: `edge-1.example.com.3f9a2b7c`.
 - `sequence` starts at 0 and goes up by one with every record.
+- A report is built in slices of at most 0.5 ms of the event loop's time,
+  each followed by 2 ms left to the loop, so that at most a fifth of the
+  loop goes to it: a relay with thousands of viewers spreads one over a
+  second or so. Its records carry the report's JSON already escaped, so
+  that the export thread only copies it.
 - A sample over 256 KiB of JSON is sent in parts, each a whole report with
   the same `generatedAt`: the relay-wide sets in the first, each session's
   sets together in one. A session whose sets alone take more has a part of
