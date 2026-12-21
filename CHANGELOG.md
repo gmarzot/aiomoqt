@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `adaptive_bench --join-rate R0` finds the most new sessions per second a relay sustains over a held audience: joiners leave and redial at R per second for `--join-rate-s` (30) seconds, each fetching the current group, and a rate counts when 99% reach a first object within `--join-bound`, confirmed three times.
 - `pub_bench` and `adaptive_bench` `--audio` send 10 audio objects per group, as `pub_media` does, or `--audio-frames-per-group N`; they sent one per group (`pub_bench` took the flag, `adaptive_bench` did not). With `-D` audio stays one per group.
 - A request whose stream the peer stops (STOP_SENDING) before its handler runs, the STOP_SENDING read before the request or in the same read after it, is reported cancelled and its handler does not run; a SUBSCRIBE was admitted and sent objects, and a FETCH was served.
 - aiomoqt-relay measures BW in/out and each session's rates in `status.json` over the time between that session's snapshots (`time_us` from aiopquic's `path_quality()`); while another reader such as `--otlp` also refreshed them, each sample was between a hundredth and twice the real rate. Two snapshots less than 1 s apart, as a read just before the status tick can leave them, keep the last rates. Without `time_us` the status interval is used, as before.
