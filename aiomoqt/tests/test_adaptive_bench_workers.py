@@ -291,6 +291,21 @@ async def test_rx_covers_the_tick_on_a_two_second_gop(monkeypatch):
     await act.shutdown()
 
 
+async def test_a_report_read_on_several_ticks_is_one_sample(monkeypatch):
+    """Ticks shorter than the report: a second without the I-frame is one
+    short sample, however many ticks read it."""
+    act = _subs_actuator(monkeypatch)
+    events = await _mature_worker(act)
+    events.put(_report(rx_mbps=12.6))
+    for _ in range(3):
+        sig = await act.observe()
+        assert sig.rx_mbps < 0.85 * 16.0 and not sig.shortfall
+    events.put(_report(rx_mbps=12.6))
+    sig = await act.observe()
+    assert sig.shortfall, 'a second short report in a row is'
+    await act.shutdown()
+
+
 async def test_controller_acts_on_the_worst_p90_of_the_tick(monkeypatch):
     act = _subs_actuator(monkeypatch)
     events = await _mature_worker(act)
