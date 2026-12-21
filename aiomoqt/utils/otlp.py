@@ -318,8 +318,7 @@ def cut_head(text: str, limit: int) -> str:
 class Record(NamedTuple):
     """One log record: a log line with a `body`, or an `event`. With
     `scope`, an event with a body, in that scope: the body and attributes
-    are sent as they are, and with `quoted` the body is a JSON string
-    already, quotes included."""
+    are sent as they are."""
     time_ns: int
     severity: Tuple[int, str]
     attributes: Mapping[str, Any]
@@ -330,7 +329,6 @@ class Record(NamedTuple):
     trace_id: Optional[str] = None
     span_id: Optional[str] = None
     scope: Optional[str] = None
-    quoted: bool = False
 
     def size(self) -> int:
         """Roughly the memory it holds, in bytes."""
@@ -551,9 +549,8 @@ class LogExporter:
                 kind = r.scope
                 if kind not in self._scopes:
                     self._scopes[kind] = json.dumps({"name": kind})
-                body = r.body if r.quoted else _quote(r.body or "")
                 what = (f'"eventName":{_quote(r.event or "")},'
-                        f'"body":{{"stringValue":{body}}}')
+                        f'"body":{{"stringValue":{_quote(r.body or "")}}}')
             elif r.event is not None:
                 self._seq += 1
                 what = f'"eventName":{_quote(r.event)}'

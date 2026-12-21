@@ -51,10 +51,8 @@ logger = get_category_logger("relay")
 SCHEMA = "aiomoqt.v3"
 SERVICE_NAME = "aiomoqt-relay"
 REPORT_INTERVAL_S = 5.0
-# Longest a report holds the event loop at a time, and how long it then
-# leaves it free: at most a fifth of the loop's time goes to reports.
+# Longest a report holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
-SWEEP_GAP_S = 0.002
 # Metric Reports: the scope and event name of their records, and the most
 # JSON a part holds unless one session's sets take more.
 REPORT_SCOPE = "moq.analytics"
@@ -992,17 +990,17 @@ class RelayEvents:
                 self.failed()
 
     async def turn(self, now: bool = False) -> None:
-        """Leave the event loop free for SWEEP_GAP_S once SWEEP_SLICE_S of
-        it has been used, or `now`."""
+        """Let the event loop in once SWEEP_SLICE_S of it has been used, or
+        `now`."""
         if now or time.monotonic() > self._until:
-            await asyncio.sleep(SWEEP_GAP_S)
+            await asyncio.sleep(0)
             self._until = time.monotonic() + SWEEP_SLICE_S
 
     async def report(self) -> None:
         """Send one Metric Report: each session's sets with those of its
         subscriptions, the final sets of what ended since the last, and the
-        relay-wide sets, in slices of the event loop's time between
-        subscriptions, sets and parts."""
+        relay-wide sets, letting the event loop in between subscriptions,
+        sets and parts."""
         reports = self.reports
         generated = int(time.time() * 1000)
         self._until = time.monotonic() + SWEEP_SLICE_S
@@ -1088,12 +1086,8 @@ class RelayEvents:
         await reports.send(generated, relay.sets, groups, self.turn)
 
 
-_escape = json.encoder.encode_basestring_ascii
-
-
 class _Group:
-    """Sets as JSON, escaped as the inside of a JSON string, and the length
-    of their JSON with commas."""
+    """Sets as JSON, and their length with commas."""
 
     __slots__ = ("sets", "size")
 
@@ -1104,7 +1098,7 @@ class _Group:
 
     def add(self, sets) -> None:
         for f in _fragments(list(sets)):
-            self.sets.append(_escape(f)[1:-1])
+            self.sets.append(f)
             self.size += len(f) + 1
 
 
@@ -1115,9 +1109,7 @@ async def _no_turn(now: bool = False) -> None:
 class RelayReports:
     """The relay's Metric Reports, each part one record on `exporter`, as
     `reporter_id`. `sequence` numbers the parts; `ended` holds, by session
-    ID, the final sets of what ended since the last report. Records carry
-    their report JSON escaped as a JSON string, so that the exporter's
-    thread need not escape it."""
+    ID, the final sets of what ended since the last report."""
 
     def __init__(self, exporter: LogExporter, reporter_id: str,
                  limit: int = MAX_REPORT_BYTES):
@@ -1126,13 +1118,10 @@ class RelayReports:
         self.limit = limit
         self.sequence = 0
         self.ended: Dict[int, List[Dict[str, Any]]] = {}
-        head = ('{"version":' + json.dumps(REPORT_VERSION) + ',"reporter":'
-                + json.dumps({"id": reporter_id, "relay": True},
-                             separators=(",", ":")) + ',"generatedAt":')
-        self._base = len(head)
-        self._head = _escape(head)[:-1]
-        self._sequence = _escape(',"sequence":')[1:-1]
-        self._sets = _escape(',"sets":[')[1:-1]
+        self._head = ('{"version":' + json.dumps(REPORT_VERSION)
+                      + ',"reporter":' + json.dumps(
+                          {"id": reporter_id, "relay": True},
+                          separators=(",", ":")) + ',"generatedAt":')
 
     async def parts(self, relay: List[str],
                     groups: List[Tuple[List[str], int]],
@@ -1142,7 +1131,7 @@ class RelayReports:
         their length with commas), would take one past `limit` bytes.
         Awaits `turn()` before each group."""
         # The head with the longest generatedAt and sequence, and the end.
-        base = self._base + 64
+        base = len(self._head) + 64
         parts = [[relay]]
         size = base + sum(len(f) + 1 for f in relay)
         for sets, n in groups:
@@ -1156,11 +1145,12 @@ class RelayReports:
 
     async def send(self, generated: int, relay: List[str],
                    groups: List[Tuple[List[str], int]],
-                   turn: Callable = _no_turn) -> None:
+                   turn: Callable = _no_turn) -> List[str]:
         """Put the parts of the sample at `generated` on the exporter,
-        each in a turn of its own. Empties the lists of sets, so that each
-        part's are freed in its turn."""
+        letting the event loop in before each; returns the reports. Empties
+        the lists of sets, so that each part's are freed in its turn."""
         parts = await self.parts(relay, groups, turn)
+        out = []
         for i, part in enumerate(parts, 1):
             await turn(True)
             # Taken before the put: no number is sent twice.
@@ -1168,13 +1158,14 @@ class RelayReports:
             sets = ",".join(itertools.chain.from_iterable(part))
             for group in part:
                 group.clear()
-            body = (f'{self._head}{generated}{self._sequence}{sequence}'
-                    f'{self._sets}{sets}]}}"')
+            body = (f'{self._head}{generated},"sequence":{sequence},'
+                    f'"sets":[{sets}]}}')
             self.exporter.put(Record(
                 generated * 1_000_000, _INFO, {
                     "reporter.id": self.reporter_id, "report.relay": True,
                     "report.version": REPORT_VERSION,
                     "report.sequence": sequence, "report.part": i,
                     "report.parts": len(parts)},
-                body=body, event=REPORT_EVENT, scope=REPORT_SCOPE,
-                quoted=True))
+                body=body, event=REPORT_EVENT, scope=REPORT_SCOPE))
+            out.append(body)
+        return out

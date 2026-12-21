@@ -98,9 +98,8 @@ def _subscribe(s, req, forward=1, name=b"video"):
 
 
 def _reports(events):
-    """(attributes, report) of each report queued on the exporter: its
-    body is the report's JSON as a JSON string."""
-    return [(r.attributes, json.loads(json.loads(r.body)))
+    """(attributes, report) of each report queued on the exporter."""
+    return [(r.attributes, json.loads(r.body))
             for r, _ in events.exporter._queue if r.scope == REPORT_SCOPE]
 
 
@@ -352,7 +351,6 @@ class _Slices:
 
     def __init__(self, monkeypatch):
         self.work = self.most = self.turns = 0
-        self.gaps = set()
         monkeypatch.setattr(relay_events, "SWEEP_SLICE_S", -1.0)
         monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
             sleep=self.sleep))
@@ -367,8 +365,7 @@ class _Slices:
     async def sleep(self, delay):
         self.turns += 1
         self.work = 0
-        self.gaps.add(delay)
-        await asyncio.sleep(0)
+        await asyncio.sleep(delay)
 
 
 def test_a_session_with_many_subscriptions_is_built_in_slices(monkeypatch):
@@ -391,45 +388,11 @@ def test_a_session_with_many_subscriptions_is_built_in_slices(monkeypatch):
     _report(events)
     reports = _reports(events)
     assert slices.most == 2 and slices.turns > 1000 + 300 + len(reports)
-    assert slices.gaps == {relay_events.SWEEP_GAP_S}
     big, = [r for _, r in reports if any(
         x["id"] == "subscription:1:1998" for x in r["sets"])]
     assert len([x for x in big["sets"] if x["type"] == "subscription"]
                ) == 1000
     assert len(reports) > 2
-
-
-def test_a_report_leaves_the_loop_mostly_free(monkeypatch):
-    """On a clock that moves only with the work of encoding sets and with
-    the report's sleeps, no 10 ms window is more than a quarter report
-    work."""
-    events = _events()
-    sessions = [_session(events, n)[0] for n in range(1, 200)]
-    for s in sessions:
-        _subscribe(s, 0)
-        _subscribe(s, 2, name=b"audio")
-    clock, busy, cost = [0.0], [], 20e-6
-
-    def dumps(*args, **kw):
-        busy.append(clock[0])
-        clock[0] += cost
-        return json.dumps(*args, **kw)
-
-    async def sleep(delay):
-        clock[0] += delay
-        await asyncio.sleep(0)
-    monkeypatch.setattr(relay_events, "json", types.SimpleNamespace(
-        dumps=dumps))
-    monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
-        sleep=sleep))
-    monkeypatch.setattr(relay_events, "time", types.SimpleNamespace(
-        monotonic=lambda: clock[0], time=time.time, time_ns=time.time_ns))
-    _report(events)
-    assert len(busy) > 1000 and len(_reports(events)) >= 1
-    width = 0.010
-    shares = [sum(cost for at in busy if w * width <= at < (w + 1) * width)
-              / width for w in range(int(clock[0] / width) + 1)]
-    assert max(shares) < 0.25 and clock[0] > len(busy) * cost * 4
 
 
 def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
