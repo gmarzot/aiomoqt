@@ -23,10 +23,18 @@ def _release_relay_state():
     relay._held_updates.clear()
     relay._announced.clear()
     relay._tracks.clear()
-    # Keyed by id(session), which a later session can get again.
-    for held in (relay._subscribing, relay._ds_held, relay._ns_held):
-        held.clear()
     relay._budget = relay._CacheBudget()
+
+
+@pytest.fixture(autouse=True)
+def _relay_session_counts():
+    """Clear the in-process relay's per-session counts before each test:
+    keyed by id(session), a later session can get an earlier one's id."""
+    relay = sys.modules.get("aiomoqt.tools.moq_interop_relay")
+    if relay is not None:
+        for held in (relay._subscribing, relay._ds_held, relay._ns_held):
+            held.clear()
+    yield
 
 
 def pytest_configure(config):
