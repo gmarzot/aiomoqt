@@ -387,7 +387,11 @@ def test_a_collector_that_comes_back_gets_what_was_queued(caplog):
     url = _dead_url()
     e = _exporter(url)
     e.put(_event(1))
-    time.sleep(0.2)
+    # The collector comes up only after a send has failed.
+    deadline = time.monotonic() + 5
+    while not any(r.levelno == logging.WARNING for r in caplog.records):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
     e.put(_event(2))
     with Collector(int(url.rpartition(":")[2])) as c:
         c.wait(lambda c: len(c.events()) == 2)

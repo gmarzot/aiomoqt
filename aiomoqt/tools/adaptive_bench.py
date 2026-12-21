@@ -578,7 +578,7 @@ class SubsActuator:
       active_subs     = subscribed slots
       delivering_subs = subscribed slots receiving >= half their rate
                         over the keep window (judged in the worker)
-      shortfall       = for 2+ ticks, mature delivering slots short of
+      shortfall       = for 2+ reports, mature delivering slots short of
                         the mature target, or rx_mbps under
                         shortfall_ratio x delivering_subs x per_sub_mbps;
                         or any failed_subs
@@ -1088,6 +1088,7 @@ class SubsActuator:
                 jitter_sum += jit
                 jitter_n += 1
 
+        fresh = bool(self._tick)
         self._tick.clear()
         acted_p90 = max(worst_p90, tick_p90 or 0.0)
 
@@ -1125,10 +1126,9 @@ class SubsActuator:
         rx_short = (delivering_subs > 0 and rx_mbps < self.shortfall_ratio
                     * delivering_subs * self.per_sub_mbps)
         behind = mature_active < mature_target or rx_short
-        if behind:
-            self._shortfall_streak += 1
-        else:
-            self._shortfall_streak = 0
+        # A tick with no new report re-reads the last one: not a second sample.
+        if fresh:
+            self._shortfall_streak = self._shortfall_streak + 1 if behind else 0
         shortfall = self._shortfall_streak >= 2 or failed_this_window > 0
 
         if failed_this_window > 0:
