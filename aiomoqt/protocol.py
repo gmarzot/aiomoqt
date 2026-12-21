@@ -383,6 +383,16 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), 0x7f)}
 _SESSION_CLOSE_CODES = frozenset(int(c) for c in SessionCloseCode)
 
 
+# _admit_request of a server session admission has not decided on yet,
+# and of one it refused.
+_ADMISSION_PENDING = object()
+_ADMISSION_REFUSED = object()
+
+
+async def _dropped(session: Any, msg: Any) -> None:
+    """The handler of a message from a session admission refused."""
+
+
 def _log_safe_reason(reason: Any) -> str:
     """A Reason Phrase for a log line: cut to REASON_PHRASE_MAX bytes,
     anything outside printable ASCII backslash-escaped."""
@@ -412,6 +422,12 @@ class _MOQTSessionMixin:
     # the rest of the event whose SETUP marked it.
     _log_quiet = False
     _quiet_token = None
+    # The server's admission check for this session's requests:
+    # _ADMISSION_PENDING until admission decides on the session, None for
+    # no check.
+    _admit_request: Any = None
+    # Admission refused the session: its close line is DEBUG.
+    _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
     _goaway_sent = False
     # drain(): every later peer SUBSCRIBE and FETCH is refused.
@@ -489,6 +505,8 @@ class _MOQTSessionMixin:
     def __init__(self, *args, session: 'MOQTPeer', **kwargs):
         super().__init__(*args, **kwargs)
         self._session: MOQTPeer = session  # backref to session object with config
+        if getattr(session, 'admission', None) is not None:
+            self._admit_request = _ADMISSION_PENDING
         self._session_id: Optional[int] = None
         self._control_stream_id: Optional[int] = None
         # d18 control = pair of uni streams; pre-d18 the
@@ -1837,6 +1855,8 @@ class _MOQTSessionMixin:
                 self._observer.received(self, msg)
             refusal = (self._resolve_auth_token(msg)
                        or self._authorize_request(msg)
+                       or (self._admit_request is not None
+                           and self._admission_refusal(msg))
                        or self._refuse_request(msg))
             routed = refusal or self._track_handler(msg, handler)
             if routed is not None:
@@ -2193,6 +2213,17 @@ class _MOQTSessionMixin:
                 logger.warning(f"MOQT stream({stream_id}): FIN with "
                                f"{residual} bytes of unparsed header")
             self._cleanup_stream(stream_id)
+
+    def reset_largest_held_stream(self, reason: str) -> int:
+        """Reset, with EXCESSIVE_LOAD, the data stream holding the most
+        bytes of incomplete objects; the bytes it held."""
+        held, sid = max(((st.held, sid) for sid, st in self._data_streams.items()),
+                        default=(0, None))
+        if not held:
+            return 0
+        self._reject_stream(sid, StreamResetCode.EXCESSIVE_LOAD, reason,
+                            quiet=True)
+        return held
 
     def _drain_stream(self, stream_id: int, state: _DataStreamState) -> None:
         """Drain as many complete messages as the chain currently holds.
@@ -2950,7 +2981,8 @@ class _MOQTSessionMixin:
             self._control_chains[stream_id] = chain
         if data:
             chain.extend(data)
-        while chain.capacity > 0:
+        # Nothing after the session closed is dispatched.
+        while chain.capacity > 0 and self._close_err is None:
             request_id = (self._bidi_stream_requests.get(stream_id)
                           if is_request_bidi else None)
             chain.save()
@@ -3600,7 +3632,9 @@ class _MOQTSessionMixin:
             msg += ", before MoQT setup"
         if reason_phrase:
             msg += f"; reason: {_log_safe_reason(reason_phrase)}"
-        if local:
+        if self._admission_refused:
+            logger.debug(msg)
+        elif local:
             (logger.info if local == "idle timeout" else logger.warning)(msg)
         elif code == 0 or (self._is_wt and kind != 'transport'
                            and code == _H3_NO_ERROR):
@@ -4795,6 +4829,46 @@ class _MOQTSessionMixin:
         return self._refusal(msg, int(rid), RequestErrorCode.UNAUTHORIZED,
                              "authorization token does not permit action")
 
+    def _admit_session(self, options: Optional[Dict]) -> bool:
+        """Ask the server's admission, once, whether the session may stay;
+        a refusal closes it. Runs as its SETUP, or a request ahead of it,
+        is parsed, so no later message goes unchecked."""
+        adm = self._session.admission
+        refusal = adm.admit_session(self, options or {})
+        if refusal is None:
+            self._admit_request = adm.request_check(self)
+            self._moqt_session_closed.add_done_callback(
+                lambda _f: adm.session_closed(self))
+            return True
+        self._admit_request = _ADMISSION_REFUSED
+        self._admission_refused = True
+        self._close_session(*refusal)
+        return False
+
+    def _admission_refusal(self, msg: MOQTMessage) -> Optional[Callable]:
+        """The handler refusing a request the admission check turns away,
+        or dropping the messages of a session admission refused."""
+        if self._admit_request is _ADMISSION_REFUSED:
+            return _dropped
+        if self._admit_request is _ADMISSION_PENDING:
+            options = ((getattr(msg, 'options', None)
+                        or getattr(msg, 'parameters', None))
+                       if isinstance(msg, (Setup, ClientSetup)) else None)
+            if not self._admit_session(options):
+                return _dropped
+            if self._admit_request is None:
+                return None
+        rid = getattr(msg, 'request_id', None)
+        if rid is None or not isinstance(msg, self._ADMITTED):
+            return None
+        refused = self._admit_request(self, msg)
+        if refused is None:
+            return None
+        code, reason, retry_ms = refused
+        return self._refusal(msg, int(rid),
+                             request_error_code(code, self._profile), reason,
+                             retry_interval=retry_ms + 1, quiet=True)
+
     _CAT_ACTIONS: Dict[type, int] = {
         Subscribe: ACTION_SUBSCRIBE,
         Fetch: ACTION_FETCH,
@@ -5055,13 +5129,14 @@ class _MOQTSessionMixin:
                              "authorization token refused")
 
     @staticmethod
-    def _refusal(msg: MOQTMessage, rid: int, code: int,
-                 reason: str) -> Callable:
+    def _refusal(msg: MOQTMessage, rid: int, code: int, reason: str,
+                 retry_interval: int = 0, quiet: bool = False) -> Callable:
         """The handler that answers request `rid` with REQUEST_ERROR. It runs
         as a task, after the request's stream is bound."""
-        logger.info(f"MOQT: refusing {type(msg).__name__} {rid}: {reason}")
+        (logger.debug if quiet else logger.info)(
+            f"MOQT: refusing {type(msg).__name__} {rid}: {reason}")
         err = RequestError(request_id=rid, error_code=int(code),
-                           retry_interval=0, reason=reason)
+                           retry_interval=retry_interval, reason=reason)
 
         async def refuse(session, _msg):
             if isinstance(msg, RequestUpdate):
@@ -5451,6 +5526,7 @@ class _MOQTSessionMixin:
     # with the d18 control-message set in a later phase.)
     _REQUEST_OPENERS = (Subscribe, Fetch, Publish, TrackStatus,
                         PublishNamespace, SubscribeNamespace, SubscribeTracks)
+    _ADMITTED = _REQUEST_OPENERS + (RequestUpdate,)
 
     def send_dgram_message(self, buf: Buffer) -> int:
         """Send a MoQT message via QUIC datagram, fire-and-forget.

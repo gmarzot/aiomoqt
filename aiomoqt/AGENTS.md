@@ -11,6 +11,10 @@ Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server`
 `MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
 (its `__all__`; see Agent API below).
 
+`MOQTServer(admission=)` takes an `aiomoqt.server.Admission`: `admit_session()` may refuse a session at
+SETUP, `request_check()` gives the check run on each request of one it admits, and `session_closed()` is
+called when that session ends.
+
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
 `aiomoqt.utils.workers`. Prefer the track layer over hand-driving the session:
