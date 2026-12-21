@@ -62,6 +62,8 @@ services:
       - ./cores:/cores
       - ./fabric:/fabric
       - ./otlp:/otlp:ro
+      # The directory, not the file: relay-ban replaces the file by rename.
+      - ./access:/etc/aiomoqt-relay/access:ro
       # Host OS name for the dashboard; the container's is the image's.
       - /etc/os-release:/host/etc/os-release:ro
     logging:

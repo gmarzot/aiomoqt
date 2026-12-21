@@ -300,8 +300,19 @@ def left(entry, t):
     return f"until {_utc(until):%Y-%m-%d %H:%MZ} ({span})"
 
 
+def relay_bans_missing(access):
+    """Why the relay would not enforce a deny entry itself, or None."""
+    conf = access.relay_conf()
+    if not conf.get("access-file"):
+        return "relay.toml has no access-file"
+    if conf.get("guard", "off") != "on":
+        return f"relay.toml sets guard = \"{conf.get('guard', 'off')}\", not \"on\""
+    return None
+
+
 def show(access):
     t = now()
+    relay_note = "relay" if relay_bans_missing(access) is None else "relay, not enforced"
     allows = [network(a["ip"]) for a in access.entries("allow") if live(a, t)]
     for kind in ("allow", "deny"):
         print(kind)
@@ -312,7 +323,7 @@ def show(access):
             net = network(e["ip"])
             notes = []
             if kind == "deny":
-                notes.append("firewall" if e.get("firewall") else "relay")
+                notes.append("firewall" if e.get("firewall") else relay_note)
                 if live(e, t) and any(net.overlaps(a) for a in allows):
                     notes.append("suspended")
             print(f"  {str(net):20} {left(e, t):38} {' '.join(notes):19} {e.get('why', '')}")
@@ -359,9 +370,10 @@ def main():
             why = refuse_ban(access, args.net, args.force)
             if why:
                 sys.exit(f"relay-ban: refused: {why}")
-            if not args.firewall and not access.relay_conf().get("access-file"):
-                sys.exit("relay-ban: the relay reads no access file yet "
-                         "(relay.toml has no access-file); add --firewall")
+            missing = None if args.firewall else relay_bans_missing(access)
+            if missing:
+                sys.exit(f"relay-ban: the relay does not enforce bans ({missing}); "
+                         "add --firewall")
             if args.firewall and args.net.version != 4:
                 sys.exit("relay-ban: the firewall set is IPv4 only")
             fields = {"ip": str(args.net)}

@@ -6,10 +6,14 @@ Guide for agents using the installed `aiomoqt` package: an asyncio implementatio
 ## API boundary
 
 Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
-(`PublishedTrack`, `SubscribedTrack`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
+(`PublishedTrack`, `SubscribedTrack`, `FetchRefused`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
 (its `__all__`), `aiomoqt.types` (`MOQTMessageType`, `ParamType`, `SetupParamType`,
 `MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
 (its `__all__`; see Agent API below).
+
+`MOQTServer(admission=)` takes an `aiomoqt.server.Admission`: `admit_session()` may refuse a session at
+SETUP, `request_check()` gives the check run on each request of one it admits, and `session_closed()` is
+called when that session ends.
 
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
@@ -171,6 +175,8 @@ SIGUSR1.
   a source port all land on one worker thread of a relay that hashes ports to threads (mvfst).
 - FETCH: a `PublishedTrack` keeps no object history unless given `fetch_history_bytes`, and
   refuses FETCH (NOT_SUPPORTED) without one; the MSF catalog track keeps 64 KiB.
+- FETCH range: override `PublishedTrack.fetch_range()` to decide what a FETCH is served and
+  FETCH_OK's End Location, raising `FetchRefused` to refuse it; its docstring has the contract.
 - Ending a track: a `produce()` track sends End of Track after its last object, then
   PUBLISH_DONE TRACK_ENDED, when `produce()` returns or on `end()`; `end()` cancels `produce()`
   at its next await, so keep each object's write whole. A generator track (no `produce()`)

@@ -25,3 +25,6 @@ otlp = ""
 otlp-log-level = "off"
 otlp-client-address = "full"
 otlp-session-uid = true
+# Per-address limits, logged but not enforced, and the allow and deny entries relay-ban writes.
+guard = "observe"
+access-file = "/etc/aiomoqt-relay/access/access.toml"
