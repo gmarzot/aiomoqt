@@ -208,6 +208,40 @@ def test_batches_share_one_connection(collector):
     assert collector.connections == 1 and (e.sent, e.dropped) == (25, 0)
 
 
+def test_a_record_with_its_own_scope_is_sent_as_it_is(collector):
+    """Its body neither cut nor scrubbed, its attributes alone."""
+    e = _exporter(collector.url)
+    body = "x 203.0.113.7 token=abc " * 200
+    e.put(otlp.Record(7, _INFO, {"a": 1}, body=body, event="E",
+                      scope="moq.analytics"))
+    e.put(_event(1))
+    e.close(5)
+    (_, _, sent), = collector.requests
+    events, scoped = sent["resourceLogs"][0]["scopeLogs"]
+    assert scoped["scope"] == {"name": "moq.analytics"}
+    record, = scoped["logRecords"]
+    assert len(body) > otlp.MAX_TEXT
+    assert (record["body"], record["eventName"]) == ({"stringValue": body},
+                                                     "E")
+    assert plain(record["attributes"]) == {"a": 1}
+    assert plain(events["logRecords"][0]["attributes"])["seq"] == 1
+
+
+def test_batches_are_bounded_in_bytes(collector):
+    """A record larger than the bound goes alone."""
+    e = _exporter(collector.url, batch_bytes=100_000, flush_s=30)
+    for i in range(10):
+        e.put(otlp.Record(i, _INFO, {}, body="x" * 30_000, event="E",
+                          scope="s.r"))
+    e.put(otlp.Record(11, _INFO, {}, body="y" * 200_000, event="E",
+                      scope="s.r"))
+    e.put(_event())
+    e.close(5)
+    assert [sum(len(s["logRecords"]) for s in b["resourceLogs"][0][
+        "scopeLogs"]) for _, _, b in collector.requests] == [3, 3, 3, 1, 1, 1]
+    assert (e.sent, e.dropped) == (12, 0)
+
+
 def test_gzip(collector):
     e = _exporter(collector.url, gzip=True)
     e.put(_event(3))

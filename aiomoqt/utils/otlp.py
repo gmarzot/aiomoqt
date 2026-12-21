@@ -27,8 +27,10 @@ DEFAULT_ENDPOINT = "http://localhost:4318"
 LOGS_PATH = "/v1/logs"
 
 # One POST carries up to this many records, sent once the first has waited
-# FLUSH_S.
+# FLUSH_S, and up to BATCH_BYTES of their Record.size(), or one record: a
+# quoted body takes up to twice its length.
 BATCH_RECORDS = 256
+BATCH_BYTES = 1 << 20
 FLUSH_S = 1.0
 # Records waiting for the collector; past either the oldest are dropped.
 QUEUE_RECORDS = 16384
@@ -314,7 +316,9 @@ def cut_head(text: str, limit: int) -> str:
 # -- records ------------------------------------------------------------
 
 class Record(NamedTuple):
-    """One log record: a log line with a `body`, or an `event`."""
+    """One log record: a log line with a `body`, or an `event`. With
+    `scope`, an event with a body, in that scope: the body and attributes
+    are sent as they are."""
     time_ns: int
     severity: Tuple[int, str]
     attributes: Mapping[str, Any]
@@ -324,6 +328,7 @@ class Record(NamedTuple):
     common: Mapping[str, Any] = {}
     trace_id: Optional[str] = None
     span_id: Optional[str] = None
+    scope: Optional[str] = None
 
     def size(self) -> int:
         """Roughly the memory it holds, in bytes."""
@@ -378,13 +383,15 @@ class LogExporter:
     """Sends records to an OTLP/HTTP endpoint in batches.
 
     `scope` names the instrumentation scopes, `scope`.events and
-    `scope`.log, with `version`. Events are numbered in `seq`. `scrub` runs
-    over the text of log lines. `log` takes the exporter's own lines."""
+    `scope`.log, with `version`; a record with its own scope goes in that.
+    Events are numbered in `seq`. `scrub` runs over the text of log lines.
+    `log` takes the exporter's own lines."""
 
     def __init__(self, to: Settings, resource: Mapping[str, Any], *,
                  scope: str, version: str, log: logging.Logger,
                  scrub: Callable[[str], str] = scrubber(),
-                 batch_records: int = BATCH_RECORDS, flush_s: float = FLUSH_S,
+                 batch_records: int = BATCH_RECORDS,
+                 batch_bytes: int = BATCH_BYTES, flush_s: float = FLUSH_S,
                  queue_records: int = QUEUE_RECORDS,
                  queue_bytes: int = QUEUE_BYTES):
         self.to = to
@@ -393,14 +400,16 @@ class LogExporter:
         self.dropped = 0
         self._scrub = scrub
         self._batch_records = batch_records
+        self._batch_bytes = batch_bytes
         self._flush_s = flush_s
         self._queue_records = queue_records
         self._queue_bytes = queue_bytes
         self._head = ('{"resourceLogs":[{"resource":{"attributes":'
                       f'{_attributes(resource)}}},"scopeLogs":[')
-        self._scopes = [json.dumps({"name": f"{scope}.{kind}",
-                                    "version": version})
-                        for kind in ("events", "log")]
+        self._scopes: Dict[Any, str] = {
+            kind is None: json.dumps({"name": f"{scope}.{kind or 'log'}",
+                                      "version": version})
+            for kind in ("events", None)}
         # Guards the queue, its size and the counts of dropped records.
         self._lock = threading.Lock()
         self._queue: deque = deque()
@@ -459,25 +468,32 @@ class LogExporter:
             # Read first: what is queued before close() is taken below.
             closing = self._closing.is_set()
             while time.monotonic() < self._close_at:
-                batch = self._take()
+                batch, more = self._take()
                 if batch:
                     try:
                         self._send(batch)
                     except Exception as e:
                         self._lost(len(batch), f"{type(e).__name__}: {e}")
-                if len(batch) < self._batch_records:
+                if not more:
                     break
             if closing:
                 self._disconnect()
                 return
 
-    def _take(self) -> List[Record]:
+    def _take(self) -> Tuple[List[Record], bool]:
+        """The next batch, and whether records are left."""
+        batch: List[Record] = []
+        taken = 0
         with self._lock:
             queue = self._queue
-            batch = [queue.popleft()
-                     for _ in range(min(len(queue), self._batch_records))]
-            self._bytes -= sum(size for _, size in batch)
-        return [record for record, _ in batch]
+            while queue and len(batch) < self._batch_records:
+                size = queue[0][1]
+                if batch and taken + size > self._batch_bytes:
+                    break
+                batch.append(queue.popleft()[0])
+                taken += size
+            self._bytes -= taken
+            return batch, bool(queue)
 
     def _send(self, batch: List[Record]) -> None:
         """POST `batch` until the collector takes or refuses it, or it has
@@ -519,14 +535,23 @@ class LogExporter:
             self._closing.wait(wait)
 
     def _encode(self, batch: List[Record]) -> bytes:
-        kinds: Tuple[List[str], List[str]] = ([], [])
+        # Scope key -> records: True for log lines, False for events, else
+        # the scope's name.
+        kinds: Dict[Any, List[str]] = {False: [], True: []}
         now = time.time_ns()
         for i, r in enumerate(batch):
             if i % ENCODE_SLICE == ENCODE_SLICE - 1:
                 # Lets a waiting event loop in ahead of the switch interval.
                 time.sleep(0)
             attributes = r.attributes
-            if r.event is not None:
+            kind: Any = r.event is None
+            if r.scope is not None:
+                kind = r.scope
+                if kind not in self._scopes:
+                    self._scopes[kind] = json.dumps({"name": kind})
+                what = (f'"eventName":{_quote(r.event or "")},'
+                        f'"body":{{"stringValue":{_quote(r.body or "")}}}')
+            elif r.event is not None:
                 self._seq += 1
                 what = f'"eventName":{_quote(r.event)}'
                 # The name again, for stores that keep only the attributes.
@@ -541,12 +566,13 @@ class LogExporter:
             if r.trace_id is not None:
                 what += f',"traceId":"{r.trace_id}","spanId":"{r.span_id}"'
             number, text = r.severity
-            kinds[r.event is None].append(
+            kinds.setdefault(kind, []).append(
                 f'{{"timeUnixNano":"{r.time_ns}","observedTimeUnixNano":"'
                 f'{now}","severityNumber":{number},"severityText":"{text}",'
                 f'{what},"attributes":{_attributes(r.common, attributes)}}}')
-        scopes = ",".join(f'{{"scope":{scope},"logRecords":[{",".join(rs)}]}}'
-                          for scope, rs in zip(self._scopes, kinds) if rs)
+        scopes = ",".join(
+            f'{{"scope":{self._scopes[kind]},"logRecords":[{",".join(rs)}]}}'
+            for kind, rs in kinds.items() if rs)
         data = f"{self._head}{scopes}]}}]}}".encode()
         return gzip.compress(data, 1) if self.to.gzip else data
 
