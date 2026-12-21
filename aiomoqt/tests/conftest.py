@@ -23,6 +23,9 @@ def _release_relay_state():
     relay._held_updates.clear()
     relay._announced.clear()
     relay._tracks.clear()
+    # Keyed by id(session), which a later session can get again.
+    for held in (relay._subscribing, relay._ds_held, relay._ns_held):
+        held.clear()
     relay._budget = relay._CacheBudget()
 
 
