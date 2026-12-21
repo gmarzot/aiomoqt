@@ -837,6 +837,10 @@ class FabricNode:
         self.events_dropped = 0
         self.event_seq = 0
         self.dial_failures: Counter = Counter()
+        # Control counts of sessions dropped from self.sessions.
+        self._ctrl_dropped: Dict[str, Any] = {
+            "rx_msgs": Counter(), "tx_msgs": Counter(),
+            "rx_bytes": 0, "tx_bytes": 0}
         # Our own state, by AnnounceInfo.key and by track.
         self._announces: Dict[AnnounceKey, AnnounceInfo] = {}
         self._subscribes: Dict[TrackKey, SubscribeInfo] = {}
@@ -1267,6 +1271,11 @@ class FabricNode:
                 self._dial_remembered(proto.accepted_host)
         closed = [s for s in self.sessions.values() if s.state == "closed"]
         for old in closed[:-MAX_CLOSED_SESSIONS]:
+            dropped = self._ctrl_dropped
+            dropped["rx_msgs"].update(old.rx_msgs)
+            dropped["tx_msgs"].update(old.tx_msgs)
+            dropped["rx_bytes"] += old.rx_ctrl_bytes
+            dropped["tx_bytes"] += old.tx_ctrl_bytes
             del self.sessions[old.id]
 
     def _record(self, kind: str, session: Optional[PeerSession] = None,
@@ -1626,6 +1635,10 @@ class FabricNode:
                 "rx_bytes": sum(f.bytes for f in flows),
                 "tx_datagrams": proto.tx_datagrams,
                 "rx_datagrams": sum(f.datagrams for f in flows),
+                "tx_msgs": dict(session.tx_msgs),
+                "rx_msgs": dict(session.rx_msgs),
+                "tx_ctrl_bytes": session.tx_ctrl_bytes,
+                "rx_ctrl_bytes": session.rx_ctrl_bytes,
             })
         for host, port in self.peers:
             if (host, port) in up:
@@ -1641,8 +1654,24 @@ class FabricNode:
                 "node_metric": None, "connect_time_us": None,
                 "subscribe_tracks": 0, "publishes": 0, "active_streams": 0,
                 "tx_streams": 0, "rx_streams": 0, "tx_bytes": 0,
-                "rx_bytes": 0, "tx_datagrams": 0, "rx_datagrams": 0})
+                "rx_bytes": 0, "tx_datagrams": 0, "rx_datagrams": 0,
+                "tx_msgs": {}, "rx_msgs": {}, "tx_ctrl_bytes": 0,
+                "rx_ctrl_bytes": 0})
         return rows
+
+    def control_totals(self) -> Dict[str, Any]:
+        """Control messages by type and control-stream bytes, each way,
+        over every session since start."""
+        dropped = self._ctrl_dropped
+        tx, rx = Counter(dropped["tx_msgs"]), Counter(dropped["rx_msgs"])
+        tx_bytes, rx_bytes = dropped["tx_bytes"], dropped["rx_bytes"]
+        for s in self.sessions.values():
+            tx.update(s.tx_msgs)
+            rx.update(s.rx_msgs)
+            tx_bytes += s.tx_ctrl_bytes
+            rx_bytes += s.rx_ctrl_bytes
+        return {"tx_msgs": dict(tx), "rx_msgs": dict(rx),
+                "tx_bytes": tx_bytes, "rx_bytes": rx_bytes}
 
     def _tx_open(self, session_id: int) -> int:
         """Data streams this node has open toward a session."""

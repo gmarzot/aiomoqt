@@ -1049,6 +1049,35 @@ async def test_peer_api_add_remove_metric_and_table():
     assert node.peer_table() == []
 
 
+@pytest.mark.asyncio
+async def test_control_counts_per_session_and_since_start(monkeypatch):
+    node = FabricNode(label="n", transit=True)
+    node.add_peer("192.0.2.7", 4000)
+    (row,) = node.peer_table()
+    assert (row["tx_msgs"], row["rx_msgs"], row["tx_ctrl_bytes"],
+            row["rx_ctrl_bytes"]) == ({}, {}, 0, 0)
+    w = _Wire(node, 1, _remote(A, "a"), dial_key=("192.0.2.7", 4000))
+    w.control(b"")
+    (row,) = node.peer_table()
+    assert row["tx_msgs"] == dict(w.session.tx_msgs)
+    assert row["tx_msgs"]["CONNECT"] == 1
+    assert row["rx_msgs"]["CONNECT_RESPONSE"] == 1
+    assert row["tx_ctrl_bytes"] > 0 and row["rx_ctrl_bytes"] > 0
+    assert node.control_totals() == {
+        "tx_msgs": row["tx_msgs"], "rx_msgs": row["rx_msgs"],
+        "tx_bytes": row["tx_ctrl_bytes"], "rx_bytes": row["rx_ctrl_bytes"]}
+    # Counts outlive a closed session dropped from the node's table.
+    monkeypatch.setattr(node_mod, "MAX_CLOSED_SESSIONS", 1)
+    w2 = _Wire(node, 2, _remote(B, "b"))
+    w2.control(b"")
+    w.close()
+    before = node.control_totals()
+    w2.close()
+    assert 1 not in node.sessions
+    assert node.control_totals() == before
+    assert before["tx_msgs"]["CONNECT"] == 2
+
+
 async def _hop_group(hops, track, gid, per=6, at=None, then=None):
     """One group through the egress the way a relay writes it: opened on
     a hop taking new streams, written to its end there. `then` runs

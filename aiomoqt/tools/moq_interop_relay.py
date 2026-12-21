@@ -10132,7 +10132,8 @@ class _Fabric:
                 "contact", "remote_node_id", "srtt_us", "connect_time_us",
                 "subscribe_tracks", "publishes", "active_streams",
                 "tx_streams", "rx_streams", "tx_bytes", "rx_bytes",
-                "tx_datagrams", "rx_datagrams")
+                "tx_datagrams", "rx_datagrams", "tx_msgs", "rx_msgs",
+                "tx_ctrl_bytes", "rx_ctrl_bytes")
         node = self.node
         for s in node.connected():
             node.sample_srtt(s)
@@ -10192,24 +10193,44 @@ class _Fabric:
                 "tx_objects": self._tx_objects[s.id],
                 "rx_objects": self._rx_objects(s.id),
                 "rx_streams": sum(f.streams for f in s.flows.values()),
-                "rx_bytes": sum(f.bytes for f in s.flows.values())})
+                "rx_bytes": sum(f.bytes for f in s.flows.values()),
+                "tx_msgs": dict(s.tx_msgs), "rx_msgs": dict(s.rx_msgs),
+                "tx_ctrl_bytes": s.tx_ctrl_bytes,
+                "rx_ctrl_bytes": s.rx_ctrl_bytes})
         return rows
 
     def _node_rows(self) -> list:
+        """Each node's best route, with every connected session's route to
+        it as `candidates`."""
         node = self.node
-        if node.transit is not None:
-            rows = []
-            for n, sid, info in sorted(node.transit.routes()):
-                s = node.sessions.get(sid)
-                cost = node.advertised_metric(sid) - node.local.metric
-                rows.append({"node_id": node_id_format(n),
-                             "contact": info.contact,
-                             "best_peer": s.peer if s is not None else None,
-                             "best_session": sid,
-                             "path_metric": info.sum_metric() + cost,
-                             "hops": len(info.path) + 1})
-            return rows
-        return []
+        if node.transit is None:
+            return []
+
+        def metric(sid, info):
+            return (info.sum_metric() + node.advertised_metric(sid)
+                    - node.local.metric)
+        candidates: dict = {}
+        for s, rec in node.learned_nodes():
+            if s.state == "connected":
+                info = rec.body
+                candidates.setdefault(info.node_id, []).append({
+                    "session": s.id, "peer": s.peer,
+                    "path_metric": metric(s.id, info),
+                    "hops": len(info.path) + 1})
+        rows = []
+        for n, sid, info in sorted(node.transit.routes()):
+            s = node.sessions.get(sid)
+            rows.append({"node_id": node_id_format(n),
+                         "contact": info.contact,
+                         "best_peer": s.peer if s is not None else None,
+                         "best_session": sid,
+                         "path_metric": metric(sid, info),
+                         "hops": len(info.path) + 1,
+                         "candidates": sorted(
+                             candidates.get(n, []),
+                             key=lambda c: (c["path_metric"], c["hops"],
+                                            c["session"]))})
+        return rows
 
     def _transit_rows(self) -> list:
         """One row per ingress SNS and track it carried (None before its
@@ -10304,6 +10325,7 @@ class _Fabric:
             "node_type": node_type_text(node.local.node_type),
             "start_unix_ns": node.start_unix_ns,
             "latest_event": node.event_seq,
+            "control": node.control_totals(),
             "peers": self._peer_rows(),
             "closed_sessions": self._closed_rows(),
             "nodes": self._node_rows(),
