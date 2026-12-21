@@ -39,8 +39,8 @@ publisher media   -s/--object-size -g/--group-size -P/--streams
                   -r/--rate -D/--datagram, plus video
 video             --video RES: -r = frame rate, -g = GOP frames; refuses
                   -s/-P/-D (check_video)
-side tracks       --audio --catalog beside --video; with them -D applies to
-                  --audio (check_side_tracks)
+side tracks       --audio --audio-frames-per-group --catalog beside --video;
+                  with them -D applies to --audio (check_side_tracks)
 run               -t/--duration -d/--debug --no-stats
 logging           --log-level --log (long only; -d/--debug = --log-level
                   debug)
@@ -677,9 +677,9 @@ def add_goaway_follow(p):
                         'host, none, or the hosts listed, each exact or '
                         '*.domain for the names under it. A host not '
                         'allowed is declined: the tool leaves that relay '
-                        'and redials its own URL. With a list, a loopback, '
+                        'and redials its own relay. With a list, a loopback, '
                         'private or link-local address is declined unless '
-                        'the own URL is one too. Default: any')
+                        'its own relay is one too. Default: any')
 
 
 def add_compat(p):
@@ -897,15 +897,20 @@ AUDIO_RATE = 48000 / 1024
 AUDIO_OBJECT_SIZE = 341
 CATALOG_RATE = 1.0
 CATALOG_OBJECT_SIZE = 512
+AUDIO_FRAMES_PER_GROUP = 10
 
 
 def add_side_tracks(p):
-    """--audio and --catalog: tracks beside --video, one object per group."""
+    """--audio and --catalog: tracks beside --video."""
     p.add_argument('--audio', action='store_true',
                    help="With --video: also 'audio', "
                         f"{AUDIO_OBJECT_SIZE} B objects at {AUDIO_RATE:g}/s "
-                        "(AAC, 128 kbps), one object per group; with -D, as "
-                        "ObjectDatagrams")
+                        "(AAC, 128 kbps); with -D, as ObjectDatagrams")
+    p.add_argument('--audio-frames-per-group', type=int, default=None,
+                   metavar='N',
+                   help='With --audio: N audio objects per group, one '
+                        'subgroup stream per group, 1-100 (default: '
+                        f'{AUDIO_FRAMES_PER_GROUP}; with -D, 1)')
     p.add_argument('--catalog', action='store_true',
                    help="With --video: also 'catalog', "
                         f"{CATALOG_OBJECT_SIZE} B objects at {CATALOG_RATE:g}/s, "
@@ -915,16 +920,26 @@ def add_side_tracks(p):
 
 def check_side_tracks(parser, args):
     """--audio/--catalog validity and -T's default, before check_video.
-    With --video, -D applies to the --audio track. Sets args.side_tracks."""
+    With --video, -D applies to the --audio track. Sets args.side_tracks
+    and resolves args.audio_frames_per_group."""
     side = [n for n in ('audio', 'catalog') if getattr(args, n)]
     for name in side:
         if not args.video:
             parser.error(f'--{name} needs --video')
+    n = args.audio_frames_per_group
+    if n is not None:
+        if not args.audio:
+            parser.error('--audio-frames-per-group needs --audio')
+        if not 1 <= n <= 100:
+            parser.error('--audio-frames-per-group must be 1-100')
     args.audio_datagram = bool(args.video and args.audio
                                and getattr(args, 'datagram', False))
     if args.audio_datagram:
         args.datagram = False
         given(args).discard('datagram')
+    if args.audio and n is None:
+        args.audio_frames_per_group = (1 if args.audio_datagram
+                                       else AUDIO_FRAMES_PER_GROUP)
     if side and args.trackname is None:
         args.trackname = 'video'
     if args.trackname in side:

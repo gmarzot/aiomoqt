@@ -690,17 +690,19 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'track_hist': {},
             'tally': tally, 'join_t0': None, 'join_setup_ms': None,
             'join_sub_ms': None, 'join_first_at': None, 'cycle': False,
-            'trial_t': None, 'wake': asyncio.Event()}
+            'trial_t': None, 'pick_t': None, 'wake': asyncio.Event()}
 
 
 def new_join_tally() -> dict:
     """A batch's joins since its last report: completed (first object
     received), failed, and latencies in ms from the dial; and for join
     trials, keyed by trial start t, (t, SUBSCRIBE_OK ms, first object ms)
-    from t per completed join, t per failed join, and (t, joiners picked)."""
+    from the joiner's pick per completed join, t per failed join,
+    (t, joiners picked), and t once a paced trial's window has ended."""
     return {'joins': 0, 'join_failed': 0, 'join_setup_ms': [],
             'join_sub_ms': [], 'join_first_ms': [],
-            'trial_joins': [], 'trial_failed': [], 'trial_picked': []}
+            'trial_joins': [], 'trial_failed': [], 'trial_picked': [],
+            'trial_done': []}
 
 
 def take_join_tally(tally: dict) -> dict:
@@ -751,6 +753,7 @@ def _join_done(state, first_t: float) -> None:
     state['join_t0'] = None
     state['joined_at'] = first_t
     trial_t, state['trial_t'] = state.get('trial_t'), None
+    pick_t, state['pick_t'] = state.get('pick_t') or trial_t, None
     tally = state.get('tally')
     if tally is not None:
         tally['joins'] += 1
@@ -760,7 +763,7 @@ def _join_done(state, first_t: float) -> None:
         if trial_t is not None:
             sub_t = t0 + state['join_sub_ms'] / 1000
             tally['trial_joins'].append(
-                (trial_t, (sub_t - trial_t) * 1000, (first_t - trial_t) * 1000))
+                (trial_t, (sub_t - pick_t) * 1000, (first_t - pick_t) * 1000))
 
 
 def join_fail(state) -> None:
@@ -769,6 +772,7 @@ def join_fail(state) -> None:
         return
     state['join_t0'] = None
     trial_t, state['trial_t'] = state.get('trial_t'), None
+    state['pick_t'] = None
     tally = state.get('tally')
     if tally is not None:
         tally['join_failed'] += 1
@@ -790,15 +794,41 @@ def eligible(state, now: float) -> bool:
             and now - state['joined_at'] >= JOINER_DWELL_S)
 
 
-def pick_burst(states, n: int, trial_t: float, now: float, rng=random) -> int:
+def pick_burst(states, n: int, trial_t: float, now: float, rng=random,
+               pick_t: Optional[float] = None) -> int:
     """Have up to n random eligible joiners redial at once for the trial
-    started at trial_t; returns how many."""
+    started at trial_t, their joins timed from pick_t (default trial_t);
+    returns how many."""
     ready = [s for s in states if eligible(s, now)]
     picked = rng.sample(ready, min(n, len(ready)))
     for s in picked:
         s['cycle'], s['trial_t'] = True, trial_t
+        s['pick_t'] = trial_t if pick_t is None else pick_t
         s['wake'].set()
     return len(picked)
+
+
+class PacedPicks:
+    """One batch's share of a join-rate trial: n joiners redial, evenly
+    spaced over window_s from t, each join timed from its own pick. A pick
+    the pool cannot fill now stays owed until the window ends."""
+
+    def __init__(self, t: float, n: int, window_s: float):
+        self.t, self.n, self.window_s = t, n, window_s
+        self.picked = 0
+
+    def step(self, states, now: float, tally: dict, rng=random) -> bool:
+        """Pick what is due by now; True once the window has ended."""
+        due = min(self.n, math.floor(max(0.0, now - self.t) * self.n / self.window_s))
+        if due > self.picked:
+            k = pick_burst(states, due - self.picked, self.t, now, rng, pick_t=now)
+            if k:
+                self.picked += k
+                tally['trial_picked'].append((self.t, k))
+        if now >= self.t + self.window_s:
+            tally['trial_done'].append(self.t)
+            return True
+        return False
 
 
 def watcher_count(k: int, share) -> int:
@@ -850,9 +880,10 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     subscribed slot passes that test), and only while not lossy, late
     or track-starved.
 
-    config 'trial' (a shared Array: trial start time, joiners) starts a
-    join trial when its time changes: that many eligible joiners redial at
-    once (pick_burst). The first watcher_count(K, config 'watchers') slots
+    config 'trial' (a shared Array: trial start time, joiners, and for a
+    join-rate trial its window in seconds) starts a join trial
+    when its time changes: that many eligible joiners redial at once
+    (pick_burst), or paced over the window (PacedPicks). The first watcher_count(K, config 'watchers') slots
     are watchers; once a trial has started the health fields (all but the
     totals and the join tally) cover watchers only. "eligible" counts the
     joiners a trial could pick now.
@@ -974,13 +1005,21 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     async def _trial_loop():
         states = [state for _, state in slots]
         seen = 0.0
+        paced = None
         while not stop_ev.is_set():
             with trial.get_lock():
                 t, n = trial[0], int(trial[1])
+                window = trial[2] if len(trial) > 2 else 0.0
+            now = time.monotonic()
             if t > 0 and t != seen:
                 seen = t
-                tally['trial_picked'].append(
-                    (t, pick_burst(states, n, t, time.monotonic())))
+                if window > 0:
+                    paced = PacedPicks(t, n, window)
+                else:
+                    paced = None
+                    tally['trial_picked'].append((t, pick_burst(states, n, t, now)))
+            if paced is not None and paced.step(states, now, tally):
+                paced = None
             await asyncio.sleep(TRIAL_POLL_S)
 
     # One picoquic thread; one source port per sub, so a relay hashing them
@@ -1214,7 +1253,9 @@ async def _publisher_task(config: Dict[str, Any], mp_stop_event,
             for name, size, rate, datagram in config.get('side_tracks', ()):
                 side = PublishedTrack(
                     session, namespace=config['namespace'], trackname=name,
-                    object_size=size, group_size=1, rate=rate,
+                    object_size=size, rate=rate,
+                    group_size=(config.get('audio_per_group') or 1
+                                if name == 'audio' else 1),
                     forwarding=(ForwardingPreference.DATAGRAM if datagram
                                 else ForwardingPreference.SUBGROUP))
                 side._stats_header_printed = True

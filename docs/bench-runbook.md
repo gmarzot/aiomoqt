@@ -326,7 +326,9 @@ there, and `-T v1080p` on both is what selects the track.
   one second of frames): `--video 1080p -r 60 -g 120` is 60 fps with 2 s
   GOPs. pub_bench, pub_server and adaptive_bench subs mode all take it.
 - `--audio` and `--catalog` add those tracks beside `--video` on `pub_bench` and
-  `adaptive_bench`, one object per group; `-D` then sends the audio as ObjectDatagrams.
+  `adaptive_bench`. Catalog sends one object per group; audio sends
+  `--audio-frames-per-group` (default 10, as pub_media), and `-D` sends it as
+  ObjectDatagrams, one per group.
   In `adaptive_bench --mode subs` each viewer takes every track, with loss and worst
   latency across them counted in its checks.
 - Otherwise `--video` refuses `-s`, `-P` and `-D`: the profile sets each frame's
