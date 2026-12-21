@@ -19,6 +19,7 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.media import analytics
 from aiomoqt.media.analytics import AnalyticsReporter
 from aiomoqt.media.catalog import Catalog
+from aiomoqt.media import order as order_mod
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages import RequestOk
 from aiomoqt.protocol import _MOQTSessionMixin
@@ -101,6 +102,28 @@ def test_inbound_counters_count_distinct_objects_and_repeats():
                                   'groupsReceived': 0, 'duplicateCount': 0}
 
 
+def test_inbound_counters_out_of_order_and_a_group_that_never_ends():
+    c = analytics.InboundCounters()
+    # Joined mid-group, gaps filled out of order, then repeats of each.
+    for o in (5, 6, 9, 7, 3, 4, 8, 2):
+        c.record('v', 0, o, 1)
+    for o in range(2, 10):
+        c.record('v', 0, o, 1)
+    snap = c.snapshot('v')
+    assert (snap['objectsReceived'], snap['duplicateCount']) == (8, 8)
+    assert c._tracks['v'][6][0] == [2, 10]
+    # Every other object lost in a long group: the runs kept are capped,
+    # and the newest still tell a repeat.
+    c = analytics.InboundCounters()
+    for o in range(0, 100_000, 2):
+        c.record('v', 0, o, 1)
+    assert len(c._tracks['v'][6][0]) == 2 * analytics.InboundCounters.RUNS
+    c.record('v', 0, 99_998, 1)
+    c.record('v', 0, 99_999, 1)
+    snap = c.snapshot('v')
+    assert (snap['objectsReceived'], snap['duplicateCount']) == (50_001, 1)
+
+
 def test_order_counts_an_object_late_only_after_counting_it_lost():
     order = MediaOrder(hold_s=0.5)
     for o in (0, 1, 3):
@@ -117,6 +140,27 @@ def test_order_counts_an_object_late_only_after_counting_it_lost():
     order.timeout(2.0)
     order.push(2, 0, 0, 2.1)
     assert order.skipped_objects == 2 and order.lost_late == 2
+
+
+def test_order_keeps_lost_runs_of_the_newest_groups_only():
+    order = MediaOrder(hold_s=0.5)
+    order.push(0, 0, 0, 0.0)
+    now = 0.0
+    # Each group joined past its first two objects, which never come.
+    for g in range(1, 201):
+        now += 1.0
+        order.push(g, 2, 2, now)
+        order.timeout(now + 0.6)
+    assert len(order._lost) == order_mod.LOST_GROUPS
+    # Too old to be remembered: late, not counted lost-then-late.
+    order.push(1, 0, 0, now)
+    assert order.lost_late == 0
+    # Within the newest groups: counted once, and the run splits.
+    order.push(200, 0, 0, now)
+    order.push(200, 0, 0, now)
+    assert order.lost_late == 1 and order._lost[200] == [(1, 2)]
+    order.push(200, 1, 1, now)
+    assert order.lost_late == 2 and 200 not in order._lost
 
 
 class _Session:
@@ -288,6 +332,76 @@ def test_sub_media_msfts_sets():
         'kind': 'video', 'codec': 'avc1.64001f'}
 
 
+def _swap_metrics(feeds=None):
+    order = MediaOrder()
+    session = _Session(session_uid=1)
+    track = _Stub(order=order, repair_s=0.5, repairs=0, repaired=0,
+                  namespace='c/f', session=session, request_id=6, end=None,
+                  publish_done=None)
+    sub = _Stub(catalog=None, tracks={'live': track}, feeds=feeds,
+                namespace='c/f')
+    m = sub_media._SubMetrics(session, 1, None, sub, _Stub(name='live',
+                                                            player=None))
+    return m, sub, track, session
+
+
+def test_sub_media_counts_go_on_when_a_track_is_replaced():
+    """A name's new track object: inbound-track counts never drop; the
+    new subscription counts its own FETCHes."""
+    m, sub, old, session = _swap_metrics()
+    m.inbound.record('live', 0, 0, 1316)
+    old.order.skipped_objects, old.order.lost_late = 5, 2
+    old.repairs, old.repaired, old.order.late_fetched = 3, 4, 1
+    first = {s['id']: s for s in m(1000)}
+    assert first['subscription:1:6']['repairRequestCount'] == 3
+    # The old track goes on a little after the report, then is replaced.
+    old.order.skipped_objects = 6
+    sub.tracks.pop('live')
+    gone = {s['id']: s for s in m(1500)}
+    assert gone['inbound-track:1:live']['objectsLost'] == 6
+    new = _Stub(order=MediaOrder(), repair_s=0.5, repairs=1, repaired=1,
+                namespace='c/f', session=session, request_id=8, end=None,
+                publish_done=None)
+    new.order.skipped_objects = 1
+    sub.tracks['live'] = new
+    sets = {s['id']: s for s in m(2000)}
+    it = sets['inbound-track:1:live']
+    assert (it['objectsLost'], it['objectsLate']) == (7, 2)
+    assert it['net.marzresearch.aiomoqt.objectsRepaired'] == 5
+    assert sets['subscription:1:8']['repairRequestCount'] == 1
+
+
+def test_sub_media_feed_subscription_has_no_repair_count():
+    feed_sub = _Stub(request_id=4, end=None, publish_done=None)
+    m, _, track, session = _swap_metrics()
+    m.sub.feeds = _Stub(feeds={0: _Stub(session=session, sub=feed_sub)})
+    track.repairs = 2
+    sets = {s['id']: s for s in m(1000)}
+    assert 'repairRequestCount' not in sets['subscription:1:4']
+    assert 'duplicateCount' not in sets['inbound-track:1:live']
+
+
+async def test_a_write_cut_short_never_repeats_a_sequence():
+    class _Reporter(AnalyticsReporter):
+        producing = True
+    sent = []
+
+    class _Out:
+        async def write(self, group, obj, payload, **kw):
+            sent.append(json.loads(payload)['sequence'])
+            # The report is out; the move's cancel lands here.
+            await asyncio.sleep(3600)
+    r = _Reporter(None, 'a/%reporterId%', 'subscriber', lambda now: [],
+                  reporter_id='0123456789abcdef', sequence=7)
+    task = asyncio.ensure_future(r.produce(_Out()))
+    while not sent:
+        await asyncio.sleep(0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert sent == [7] and r.sequence == 8
+
+
 def test_sub_media_msfts_sets_simulated():
     """--simulate-player: the PCR playout model's jitter on inbound-media
     and its playback, re-syncs and late packets on playback."""
@@ -336,6 +450,23 @@ def test_pub_media_sets():
     ms = sets(True)['media-source:1:video']
     assert (ms['framesEncoded'], ms['keyFramesEncoded'], ms['frameWidth'],
             ms['frameHeight']) == (30, 1, 640, 360)
+
+
+def test_pub_media_reports_go_on_after_a_track_is_removed():
+    """An MSFTS PSI change removes a track whose deliveries were
+    counted: its outbound-track set is left out, the rest goes on."""
+    session = _Session(stats={})
+    delivery = _Stub(objects_sent=4, bytes_sent=400)
+    track = _Stub(namespace='p/q', subscriptions=[
+        _Stub(session=session, delivery=delivery)])
+    pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
+    m = pub_media._PubMetrics(_Stub(session=session, setup_s=None), 1, pub,
+                              {})
+    assert 'outbound-track:1:live' in {s['id'] for s in m(1000)}
+    pub.tracks.pop('live')
+    pub.tracks['live-program-1'] = _Stub(namespace='p/q', subscriptions=[])
+    ids = {s['id'] for s in m(2000)}
+    assert 'session:1' in ids and 'outbound-track:1:live' not in ids
 
 
 # -- flags ---------------------------------------------------------------------

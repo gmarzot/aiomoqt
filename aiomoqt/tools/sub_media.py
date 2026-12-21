@@ -1753,17 +1753,33 @@ class _SubMetrics:
         self.sub, self.lane, self.simulate = sub, lane, simulate
         self.inbound = analytics.InboundCounters()
         self._rates: Dict[str, analytics.Rate] = {}
-        # name -> (track, its own counts when this was made).
-        self._base = {name: (t, _track_counts(t))
+        # name -> (track, its counts when this was made or it came, the
+        # counts of the name's tracks before it).
+        self._base = {name: (t, _track_counts(t), {})
                       for name, t in sub.tracks.items()}
 
-    def _since(self, name: str, track) -> Dict[str, int]:
-        """`track`'s own counts since this was made."""
-        now = _track_counts(track)
+    def _since(self, name: str, track) -> tuple:
+        """(the counts of the name's tracks since this was made, those
+        of `track` alone); `track` None: the last one's."""
         base = self._base.get(name)
-        if base is None or base[0] is not track:
-            base = self._base[name] = (track, dict.fromkeys(now, 0))
-        return {k: v - base[1][k] for k, v in now.items()}
+        if track is None:
+            if base is None:
+                return {}, {}
+            track = base[0]
+        now = _track_counts(track)
+        if base is None:
+            base = self._base[name] = (track, dict.fromkeys(now, 0), {})
+        elif base[0] is not track:
+            old, start, before = base
+            gone = _track_counts(old)
+            before = {k: before.get(k, 0) + gone.get(k, 0) - start.get(k, 0)
+                      for k in {*before, *gone}}
+            base = self._base[name] = (track, dict.fromkeys(now, 0), before)
+        own = {k: v - base[1].get(k, 0) for k, v in now.items()}
+        total = dict(base[2])
+        for k, v in own.items():
+            total[k] = total.get(k, 0) + v
+        return total, own
 
     def _subscription(self, name: str, track):
         """The subscription that carries `track` on this session: the
@@ -1798,13 +1814,13 @@ class _SubMetrics:
             if sub.feeds is not None:
                 # The relays' merge drops repeats unseen.
                 del snap['duplicateCount']
-            own = self._since(name, track) if track is not None else {}
-            if 'lost' in own:
-                snap.update(objectsLost=own['lost'],
-                            objectsLate=own['late'])
-            if 'repairs' in own:
-                snap[ext('objectsRepaired')] = own['repaired']
-                snap[ext('objectsRepairedLate')] = own['repaired_late']
+            counts, own = self._since(name, track)
+            if 'lost' in counts:
+                snap.update(objectsLost=counts['lost'],
+                            objectsLate=counts['late'])
+            if 'repairs' in counts:
+                snap[ext('objectsRepaired')] = counts['repaired']
+                snap[ext('objectsRepairedLate')] = counts['repaired_late']
             sets.append(analytics.metric_set(
                 'inbound-track', it, now_ms, **ref, **snap))
             req = (self._subscription(name, track) if track is not None
@@ -1815,7 +1831,10 @@ class _SubMetrics:
                     analytics.label('subscription', n, req.request_id),
                     now_ms, **ref, trackId=it, requestId=req.request_id,
                     state=analytics.subscription_state(req),
-                    repairRequestCount=own.get('repairs')))
+                    # A feed's FETCHes are counted per track, not per
+                    # subscription.
+                    repairRequestCount=(own.get('repairs')
+                                        if sub.feeds is None else None)))
             if entry is None:
                 continue
             rate = self._rates.setdefault(name, analytics.Rate())
@@ -2028,6 +2047,7 @@ async def run(args):
     async with opened as session:
         # Dial to MoQT setup; a listener waits for its publisher instead.
         setup_s = None if listen else time.monotonic() - t0
+        dialed = session
 
         def _select(entry):
             nonlocal ts_mode
@@ -2154,8 +2174,9 @@ async def run(args):
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
             metrics.start()
         if args.analytics == 'auto':
-            collect = _SubMetrics(session, sessions, setup_s, sub, lane,
-                                  args.simulate_player)
+            collect = _SubMetrics(session, sessions,
+                                  setup_s if session is dialed else None,
+                                  sub, lane, args.simulate_player)
             counting = collect.inbound
             reporting = await _start_analytics(args, session, catalog,
                                                collect, reporter_id)
@@ -2193,9 +2214,9 @@ async def run(args):
             if metrics is not None:
                 metrics.rebind(now_on)
             if reporting is not None:
-                sequence = reporting[0].sequence
                 with contextlib.suppress(Exception):
                     await _stop_analytics(reporting)
+                sequence = reporting[0].sequence
                 sessions += 1
                 collect = _SubMetrics(now_on, sessions, None, sub, lane,
                                       args.simulate_player)

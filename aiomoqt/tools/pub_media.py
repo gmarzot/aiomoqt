@@ -2281,7 +2281,9 @@ class _PubMetrics:
         sets = self.sessions(now_ms)
         sid, n = self.sessions.id, self.n
         for name, row in self.sent.take(self.pub.tracks).items():
-            track = self.pub.tracks[name]
+            track = self.pub.tracks.get(name)
+            if track is None:
+                continue
             sets.append(analytics.metric_set(
                 'outbound-track', analytics.label('outbound-track', n, name),
                 now_ms, namespace=track.namespace.split('/'),

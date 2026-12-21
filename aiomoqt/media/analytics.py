@@ -16,6 +16,7 @@ it: `session:N`, `transport:N`, `inbound-track:N:NAME`,
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import math
@@ -318,38 +319,61 @@ class InboundCounters:
     # Groups remembered to tell a repeat, and a new group from an old
     # one's late object.
     RECENT = 64
+    # Runs of object IDs kept per group; past it the lowest is dropped.
+    RUNS = 64
 
     def __init__(self):
-        # name -> [objects, bytes, groups, repeats, largest, {group:
-        # {object IDs}}]
+        # name -> [objects, bytes, groups, repeats, largest group, its
+        # largest object, {group: [start, end, ...]}]: per group the
+        # sorted runs of object IDs seen, start to end - 1.
         self._tracks: Dict[str, list] = {}
 
     def record(self, name: str, group: int, obj: int, size: int) -> None:
         t = self._tracks.get(name)
         if t is None:
-            t = self._tracks[name] = [0, 0, 0, 0, (group, obj), {}]
-        recent = t[5]
-        seen = recent.get(group)
-        if seen is None:
+            t = self._tracks[name] = [0, 0, 0, 0, group, obj, {}]
+        runs = t[6].get(group)
+        if runs is None:
             t[2] += 1
-            seen = recent[group] = set()
+            recent = t[6]
+            recent[group] = [obj, obj + 1]
             if len(recent) > self.RECENT:
                 del recent[next(iter(recent))]
-        elif obj in seen:
+        elif obj == runs[-1]:
+            runs[-1] = obj + 1
+        elif not self._add(runs, obj):
             t[3] += 1
             return
-        seen.add(obj)
         t[0] += 1
         t[1] += size
-        if (group, obj) > t[4]:
-            t[4] = (group, obj)
+        if group > t[4] or (group == t[4] and obj > t[5]):
+            t[4], t[5] = group, obj
+
+    def _add(self, runs: List[int], obj: int) -> bool:
+        """Put `obj` in `runs`; False when it is there already."""
+        i = bisect.bisect_right(runs, obj)
+        if i & 1:
+            return False
+        after = i > 0 and runs[i - 1] == obj
+        before = i < len(runs) and runs[i] == obj + 1
+        if after and before:
+            del runs[i - 1:i + 1]
+        elif after:
+            runs[i - 1] = obj + 1
+        elif before:
+            runs[i] = obj
+        else:
+            runs[i:i] = (obj, obj + 1)
+            if len(runs) > 2 * self.RUNS:
+                del runs[:2]
+        return True
 
     def restart(self, name: str) -> None:
         """Track `name` starts over: its next objects are new, whatever
         their Locations."""
         t = self._tracks.get(name)
         if t is not None:
-            t[5].clear()
+            t[6].clear()
 
     def names(self) -> List[str]:
         return list(self._tracks)
@@ -361,7 +385,7 @@ class InboundCounters:
                     'groupsReceived': 0, 'duplicateCount': 0}
         return {'objectsReceived': t[0], 'bytesReceived': t[1],
                 'groupsReceived': t[2], 'duplicateCount': t[3],
-                'largestLocation': {'group': t[4][0], 'object': t[4][1]}}
+                'largestLocation': {'group': t[4], 'object': t[5]}}
 
 
 # -- the analytics track -------------------------------------------------
@@ -440,10 +464,12 @@ class AnalyticsReporter(PublishedTrack):
                 payload = None
             if payload is not None:
                 group = max(now_ms, self._last_group + 1)
+                # Taken before the write: a write cut short leaves a gap,
+                # never a repeat.
+                self.sequence += 1
+                self._last_group = group
                 await out.write(group, 0, payload, group_start=True,
                                 end_of_group=True)
-                self._last_group = group
-                self.sequence += 1
             due = loop.time() + self.interval
             # A pause wakes the wait; the resume reports at once.
             while self.producing:

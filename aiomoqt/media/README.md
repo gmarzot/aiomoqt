@@ -230,8 +230,9 @@ track carry its `namespace` and `trackName`.
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
 which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY
 move), whose merge drops copies unseen. For an mpeg2ts track `objectsLost` counts the objects the in-order output passed over that
-the packaging shows exist, and `objectsLate` those of them that arrived after. With `--repair`,
-`subscription` has `repairRequestCount`.
+the packaging shows exist, and `objectsLate` those of them that arrived after; a track subscribed
+again under its name goes on counting in the same set. With `--repair`, `subscription` has
+`repairRequestCount`, except through relay feeds, whose FETCHes are counted per track.
 
 By default only what aiomoqt measures is reported. `--simulate-player`, on either tool, adds values
 modelled from object counts, the catalog and the PCR playout model, and marks the report with
