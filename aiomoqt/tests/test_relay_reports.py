@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import time
+import types
 
 import pytest
 
@@ -60,10 +61,11 @@ def _members(session, request_id, key, sending, sub):
     return None, {"objectsReceived": 40, "bytesReceived": 4000}, {}
 
 
-def _relay_sets(now_ms):
+async def _relay_sets(now_ms, served, turn):
     return {"tracks": 1, "bytesReceived": 4000}, [relay_events.metric_set(
         "relay-track", "relay-track:live/show/video", now_ms,
-        namespace=["live", "show"], trackName="video", objectsReceived=40)]
+        namespace=["live", "show"], trackName="video", objectsReceived=40,
+        subscribers=len(served.get((_NS, b"video"), ())))]
 
 
 def _events(**kw):
@@ -152,8 +154,10 @@ def test_the_sets_of_a_relay_and_its_sessions():
                                   "relay": True}
     relay = sets["relay:1"]
     assert (relay["name"], relay["software"], relay["sessions"],
-            relay["tracks"], relay["bytesReceived"]) == (
-        events.name, "aiomoqt-relay 0.15.0", 2, 1, 4000)
+            relay["subscribers"], relay["queuedBytes"], relay["tracks"],
+            relay["bytesReceived"]) == (
+        events.name, "aiomoqt-relay 0.15.0", 2, 1, 200, 1, 4000)
+    assert sets["relay-track:live/show/video"]["subscribers"] == 1
     assert relay["startedAt"] == int(events.started * 1000)
     assert report["sets"][0]["id"] == "relay:1"
     assert report["sets"][1]["id"] == "relay-track:live/show/video"
@@ -300,10 +304,12 @@ def test_parts():
     in one; a group too large alone has a part of its own."""
     r = RelayReports(None, "r.00000000", limit=1000)
     relay = ["r" * 300]
-    groups = [["a" * 200, "b" * 200], ["c" * 300], ["d" * 1500], ["e" * 10]]
-    assert r.parts(relay, groups) == [
-        relay + groups[0], groups[1], groups[2], groups[3]]
-    assert r.parts(relay, []) == [relay]
+    sets = [["a" * 200, "b" * 200], ["c" * 300], ["d" * 1500], ["e" * 10]]
+    groups = [(g, sum(len(f) + 1 for f in g)) for g in sets]
+    assert asyncio.run(r.parts(relay, groups)) == [
+        [relay, sets[0]], [sets[1]], [sets[2]], [sets[3]]]
+    assert asyncio.run(r.parts(relay, [])) == [[relay]]
+    assert asyncio.run(r.parts([], groups[1:2])) == [[[], sets[1]]]
 
 
 def test_a_large_sample_in_parts(monkeypatch):
@@ -338,18 +344,142 @@ def test_a_large_sample_in_parts(monkeypatch):
     assert len([n for n in where if n]) == 12
 
 
+class _Slices:
+    """Counts the event loop turns a report gives back, and the most sets
+    encoded between two: SWEEP_SLICE_S below 0 has it yield at every
+    chance."""
+
+    def __init__(self, monkeypatch):
+        self.work = self.most = self.turns = 0
+        monkeypatch.setattr(relay_events, "SWEEP_SLICE_S", -1.0)
+        monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
+            sleep=self.sleep))
+        monkeypatch.setattr(relay_events, "json", types.SimpleNamespace(
+            dumps=self.dumps))
+
+    def dumps(self, *args, **kw):
+        self.work += 1
+        self.most = max(self.most, self.work)
+        return json.dumps(*args, **kw)
+
+    async def sleep(self, delay):
+        self.turns += 1
+        self.work = 0
+        await asyncio.sleep(delay)
+
+
+def test_a_session_with_many_subscriptions_is_built_in_slices(monkeypatch):
+    """At most one subscription's two sets, or one relay-wide set, are
+    encoded between two turns of the loop, and parts are sent a turn
+    apart; the session's sets still go in one part."""
+    async def relay_sets(now_ms, served, turn):
+        return {}, [relay_events.metric_set(
+            "relay-track", f"relay-track:{i}", now_ms, namespace=["n"],
+            trackName=str(i)) for i in range(300)]
+    events = _events(relay_sets=relay_sets)
+    events.reports.limit = 20_000
+    s, o = _session(events, 1)
+    for req in range(0, 2000, 2):
+        _subscribe(s, req)
+    viewers = [_session(events, n)[0] for n in range(2, 40)]
+    for v in viewers:
+        _subscribe(v, 0)
+    slices = _Slices(monkeypatch)
+    _report(events)
+    reports = _reports(events)
+    assert slices.most == 2 and slices.turns > 1000 + 300 + len(reports)
+    big, = [r for _, r in reports if any(
+        x["id"] == "subscription:1:1998" for x in r["sets"])]
+    assert len([x for x in big["sets"] if x["type"] == "subscription"]
+               ) == 1000
+    assert len(reports) > 2
+
+
+def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
+    """A turn of the loop before each track; a track's subscribers come
+    from the sessions' pass, never from a walk over its subscriptions."""
+    from aiomoqt.tools import moq_interop_relay as relay
+
+    class Viewers(list):
+        def __iter__(self):
+            raise AssertionError("walked")
+
+    class Track:
+        def __init__(self, i):
+            self.key = (_NS, b"t%d" % i)
+            self.created = 1797800000.0 + i
+            self.downstream = Viewers([None] * 3000)
+            self._objects_in = self._objects_out = 10
+            self._bytes_in = self._bytes_out = 1000
+
+    tracks = {t.key: t for t in map(Track, range(2))}
+    for name, value in (("_tracks", tracks), ("_announced", {}),
+                        ("_upstream_urls", []), ("_fabric", None),
+                        ("_track_owner", lambda t: None),
+                        ("_fabric_fed", lambda t: False)):
+        monkeypatch.setattr(relay, name, value)
+    built, between = [], [0]
+    sets = relay._RelaySets()
+    track_set = sets._track_set
+
+    def counted(*args):
+        between[0] += 1
+        built.append(between[0])
+        return track_set(*args)
+
+    async def turn():
+        between[0] = 0
+    monkeypatch.setattr(sets, "_track_set", counted)
+    served = {(_NS, b"t0"): set(range(3000))}
+    members, out = asyncio.run(sets(1, served, turn))
+    assert max(built) == 1 and len(built) == 2
+    assert [x["subscribers"] for x in out] == [3000, 0]
+    assert (members["subscriptions"], members["tracks"]) == (6000, 2)
+    del tracks[(_NS, b"t1")]
+    members, out = asyncio.run(sets(2, served, turn))
+    assert out[-1]["ended"] is True and members["bytesReceived"] == 2000
+
+
+def test_no_first_object_time_for_datagrams(monkeypatch):
+    """A fanout can send a datagram past the lane, so none is noted."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    seen = []
+    monkeypatch.setattr(relay, "_events", types.SimpleNamespace(
+        first_object=lambda session, request_id: seen.append(request_id)))
+
+    def lane(datagram_fanout=None):
+        x = relay._RelayLane.__new__(relay._RelayLane)
+        x.track = types.SimpleNamespace(_fanout_dg=datagram_fanout)
+        x.d = types.SimpleNamespace(session=None, request_id=4)
+        x.on_sent = x._first_sent
+        return x
+
+    def item(oid, shape):
+        return (0, 1, True, None, 0, oid, b"x", None, 0, None, shape, None)
+    stream = (True, False, False)
+    for x, first in ((lane(), item(0, ("DGRAM", False))),
+                     (lane(object()), item(0, stream))):
+        x._first_sent(item(None, None))
+        assert x.on_sent is not None
+        x._first_sent(first)
+        assert x.on_sent is None
+    assert seen == []
+    lane()._first_sent(item(0, stream))
+    assert seen == [4]
+
+
 def test_report_records_are_sent_whole():
     """Scope, event name and attributes; the body as built, past 2 KB, and
     not scrubbed, unlike a log line."""
     with Collector() as c:
+        async def relay_sets(now_ms, served, turn):
+            return {}, [relay_events.metric_set(
+                "relay-track", f"relay-track:{i}", now_ms,
+                namespace=["203.0.113.7"], trackName="token=x" * 20)
+                for i in range(30)]
         events = RelayEvents(otlp.settings(c.url, {}), port=1, version="v",
                              ids=itertools.count(1), counters=None,
-                             relay_sets=lambda now_ms: ({}, [
-                                 relay_events.metric_set(
-                                     "relay-track", f"relay-track:{i}",
-                                     now_ms, namespace=["203.0.113.7"],
-                                     trackName="token=x" * 20)
-                                 for i in range(30)]))
+                             relay_sets=relay_sets)
         events.exporter._flush_s = 0.05
         events.exporter.start()
         asyncio.run(events.report())

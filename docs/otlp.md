@@ -169,7 +169,7 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 
 | Set | Id | Members |
 |---|---|---|
-| `relay` | `relay:1` | `name` (`service.instance.id`), `software`, `startedAt`, `sessions`, `subscriptions`, `subscribers`, `publishers`, `tracks`, `bytesReceived`, `bytesSent`, `queuedBytes`, `totalCpuTime`, `cpuCapacity`, `residentMemory` |
+| `relay` | `relay:1` | `name` (`service.instance.id`), `software`, `startedAt`, `sessions`, `subscriptions`, `subscribers`, `publishers`, `tracks`, `bytesReceived`, `bytesSent`, `queuedBytes` (toward MoQT sessions, not moq-fabric's), `totalCpuTime`, `cpuCapacity`, `residentMemory` |
 | `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent` |
 | `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `sessionId`, `state`, `smoothedRtt` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above); ended, `errorCode` of a MoQT close and `reason` |
@@ -188,4 +188,5 @@ same of `relay-track`, and its `subscriberBytesSent`; `relay-link`'s
 `groupsSent` and `streamsReset`; `inbound-track`'s `groupsReceived` and
 the members a player measures; `subscription`'s `responseTime`,
 `repairRequestCount` and `totalDeliveryStallTime`, and `firstObjectTime`
-where the relay receives.
+where the relay receives, or sends datagrams, which a fanout can send past
+the subscription's own queue.

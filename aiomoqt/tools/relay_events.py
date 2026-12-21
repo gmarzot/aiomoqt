@@ -16,6 +16,7 @@ import contextlib
 import copy
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import re
@@ -674,18 +675,9 @@ class _Observer:
         if r.paused:
             r.paused_at = r.established
 
-    def report_sets(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
-        """The session's `session` and `transport` sets, and those of each
-        subscription answered."""
-        out = self._session_sets(session, now_ms)
-        for r in list(self.requests.values()):
-            if (r.event in _SUBSCRIPTIONS and r.established is not None
-                    and r.key is not None):
-                out += self._subscription_sets(session, r, now_ms)
-        return out
-
     def _session_sets(self, session: Any,
                       now_ms: int) -> List[Dict[str, Any]]:
+        """The session's `session` and `transport` sets."""
         if self.sets is None:
             self.sets = SessionSets(session, self.id, self.setup_s)
         s, transport = self.sets(now_ms)
@@ -816,7 +808,8 @@ def _no_members(session: Any, request_id: int, key: Any, sending: bool,
     return sub, {}, {}
 
 
-def _no_relay_sets(now_ms: int) -> tuple:
+async def _no_relay_sets(now_ms: int, served: Dict[Any, set],
+                         turn: Callable) -> tuple:
     return {}, []
 
 
@@ -828,9 +821,11 @@ class RelayEvents:
     sub)` returns the relay's record of a subscription, `sub` on later calls,
     and its counters; `members(session, request_id, key, sending, sub)` the
     same record and the members the relay measures of the subscription's
-    track set and `subscription` set. `relay_sets(now_ms)` returns the
-    members of the `relay` set the relay measures and its other relay-wide
-    sets. `client_address` is "full", "prefix" or "none"; `session_uid` puts
+    track set and `subscription` set. `await relay_sets(now_ms, served,
+    turn)` returns the members of the `relay` set the relay measures and
+    its other relay-wide sets; `served` maps a track's key to the sessions
+    it is sent to, other relays' aside, and `turn()` is awaited between
+    its steps. `client_address` is "full", "prefix" or "none"; `session_uid` puts
     each session's SESSION_UID on its events and in its `session` set."""
 
     def __init__(self, to: Settings, *, port: int, version: str,
@@ -871,6 +866,7 @@ class RelayEvents:
         self.report_scrub = scrubber("none")
         self.reports = (RelayReports(self.exporter, reporter_id(
             self.name, self.boot_id[:8])) if interval > 0 else None)
+        self._until = 0.0
 
     def log_handler(self, level: int,
                     then: Optional[logging.Handler] = None) -> LogHandler:
@@ -993,27 +989,32 @@ class RelayEvents:
             except Exception:
                 self.failed()
 
+    async def turn(self, now: bool = False) -> None:
+        """Let the event loop in once SWEEP_SLICE_S of it has been used, or
+        `now`."""
+        if now or time.monotonic() > self._until:
+            await asyncio.sleep(0)
+            self._until = time.monotonic() + SWEEP_SLICE_S
+
     async def report(self) -> None:
-        """Send one Metric Report: the relay-wide sets, and each session's
-        with those of its subscriptions, a few sessions per loop turn; the
-        final sets of what ended since the last."""
+        """Send one Metric Report: each session's sets with those of its
+        subscriptions, the final sets of what ended since the last, and the
+        relay-wide sets, letting the event loop in between subscriptions,
+        sets and parts."""
         reports = self.reports
         generated = int(time.time() * 1000)
-        try:
-            members, relay_sets = self.relay_sets(generated)
-        except Exception:
-            self.failed()
-            members, relay_sets = {}, []
+        self._until = time.monotonic() + SWEEP_SLICE_S
         ended, reports.ended = reports.ended, {}
-        groups: List[List[str]] = []
+        groups: List[Tuple[List[str], int]] = []
+        # Track key -> sessions it is sent to, other relays' aside, and all
+        # those sessions; payload queued toward any session, None when not
+        # known.
+        served: Dict[Any, set] = {}
+        viewers: set = set()
+        queued: Optional[int] = 0
         sessions = 0
-        now_ms = generated
-        until = time.monotonic() + SWEEP_SLICE_S
         for o in list(self.sessions.values()):
-            if time.monotonic() > until:
-                await asyncio.sleep(0)
-                until = time.monotonic() + SWEEP_SLICE_S
-                now_ms = int(time.time() * 1000)
+            await self.turn()
             session = o.session()
             if session is None:
                 self.sessions.pop(o.id, None)
@@ -1024,23 +1025,85 @@ class RelayEvents:
             if not o.ready:
                 continue
             sessions += 1
+            late = ended.pop(o.id, [])
+            relay_peer = o.attributes.get("peer_class") == "relay-peer"
             try:
-                group = _fragments(o.report_sets(session, now_ms)
-                                   + ended.pop(o.id, []))
+                now_ms = int(time.time() * 1000)
+                group = _Group(o._session_sets(session, now_ms))
+                for r in list(o.requests.values()):
+                    if (r.event not in _SUBSCRIPTIONS or r.established is None
+                            or r.key is None):
+                        continue
+                    await self.turn()
+                    if session._observer is not o:
+                        break
+                    if o.requests.get(r.req) is not r:
+                        continue
+                    track, sub = o._subscription_sets(session, r, now_ms)
+                    group.add((track, sub))
+                    if not r.sending:
+                        continue
+                    if not relay_peer:
+                        served.setdefault(r.key, set()).add(o.id)
+                        viewers.add(o.id)
+                    if queued is not None and "queuedObjects" in sub:
+                        q = sub.get("queuedBytes")
+                        queued = None if q is None else queued + q
+                for x in late:
+                    await self.turn()
+                    group.add((x,))
+            except Exception:
+                self.failed()
+                ended[o.id] = late
+                continue
+            groups.append((group.sets, group.size))
+        for sets in ended.values():
+            try:
+                group = _Group(())
+                for x in sets:
+                    await self.turn()
+                    group.add((x,))
             except Exception:
                 self.failed()
                 continue
-            groups.append(group)
-        for sets in ended.values():
-            try:
-                groups.append(_fragments(sets))
-            except Exception:
-                self.failed()
-        relay = metric_set(
-            "relay", "relay:1", generated, name=self.name,
+            groups.append((group.sets, group.size))
+        now_ms = int(time.time() * 1000)
+        try:
+            members, relay_sets = await self.relay_sets(now_ms, served,
+                                                        self.turn)
+        except Exception:
+            self.failed()
+            members, relay_sets = {}, []
+        await self.turn()
+        relay = _Group((metric_set(
+            "relay", "relay:1", now_ms, name=self.name,
             software=f"{SERVICE_NAME} {self.version}",
-            startedAt=int(self.started * 1000), sessions=sessions, **members)
-        reports.send(generated, _fragments([relay, *relay_sets]), groups)
+            startedAt=int(self.started * 1000), sessions=sessions,
+            subscribers=len(viewers), queuedBytes=queued, **members),))
+        for x in relay_sets:
+            await self.turn()
+            relay.add((x,))
+        await reports.send(generated, relay.sets, groups, self.turn)
+
+
+class _Group:
+    """Sets as JSON, and their length with commas."""
+
+    __slots__ = ("sets", "size")
+
+    def __init__(self, sets):
+        self.sets: List[str] = []
+        self.size = 0
+        self.add(sets)
+
+    def add(self, sets) -> None:
+        for f in _fragments(list(sets)):
+            self.sets.append(f)
+            self.size += len(f) + 1
+
+
+async def _no_turn(now: bool = False) -> None:
+    pass
 
 
 class RelayReports:
@@ -1060,35 +1123,43 @@ class RelayReports:
                           {"id": reporter_id, "relay": True},
                           separators=(",", ":")) + ',"generatedAt":')
 
-    def parts(self, relay: List[str], groups: List[List[str]]
-              ) -> List[List[str]]:
-        """The sets' JSON in parts: `relay` in the first, each group whole
-        in one, a new part where the next group would take one past
-        `limit` bytes."""
+    async def parts(self, relay: List[str],
+                    groups: List[Tuple[List[str], int]],
+                    turn: Callable = _no_turn) -> List[List[List[str]]]:
+        """The groups of sets' JSON in each part: `relay` in the first,
+        each group whole in one, a new part where the next group, (sets,
+        their length with commas), would take one past `limit` bytes.
+        Awaits `turn()` before each group."""
         # The head with the longest generatedAt and sequence, and the end.
         base = len(self._head) + 64
-        parts = [list(relay)]
+        parts = [[relay]]
         size = base + sum(len(f) + 1 for f in relay)
-        for group in groups:
-            n = sum(len(f) + 1 for f in group)
-            if parts[-1] and size + n > self.limit:
+        for sets, n in groups:
+            await turn()
+            if size + n > self.limit and any(parts[-1]):
                 parts.append([])
                 size = base
-            parts[-1].extend(group)
+            parts[-1].append(sets)
             size += n
         return parts
 
-    def send(self, generated: int, relay: List[str],
-             groups: List[List[str]]) -> List[str]:
-        """Put the parts of the sample at `generated` on the exporter;
-        returns the reports."""
-        parts = self.parts(relay, groups)
+    async def send(self, generated: int, relay: List[str],
+                   groups: List[Tuple[List[str], int]],
+                   turn: Callable = _no_turn) -> List[str]:
+        """Put the parts of the sample at `generated` on the exporter,
+        letting the event loop in before each; returns the reports. Empties
+        the lists of sets, so that each part's are freed in its turn."""
+        parts = await self.parts(relay, groups, turn)
         out = []
-        for i, sets in enumerate(parts, 1):
+        for i, part in enumerate(parts, 1):
+            await turn(True)
             # Taken before the put: no number is sent twice.
             sequence, self.sequence = self.sequence, self.sequence + 1
+            sets = ",".join(itertools.chain.from_iterable(part))
+            for group in part:
+                group.clear()
             body = (f'{self._head}{generated},"sequence":{sequence},'
-                    f'"sets":[{",".join(sets)}]}}')
+                    f'"sets":[{sets}]}}')
             self.exporter.put(Record(
                 generated * 1_000_000, _INFO, {
                     "reporter.id": self.reporter_id, "report.relay": True,

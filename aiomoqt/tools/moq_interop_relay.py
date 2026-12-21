@@ -2091,10 +2091,15 @@ class _RelayLane(SendLane):
             self.d.objects_sent += 1
 
     def _first_sent(self, item) -> None:
-        """--otlp reports: note the first object sent, once."""
+        """--otlp reports: note the first object sent, once. Not of
+        datagrams, which a fanout can send past the lane."""
         if item[5] is None:
             return
         self.on_sent = None
+        shape = item[10]
+        if (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
+                or self.track._fanout_dg is not None):
+            return
         if self.d is not None and _events is not None:
             _events.first_object(self.d.session, self.d.request_id)
 
@@ -9618,10 +9623,12 @@ def _resident_memory():
 
 class _RelaySets:
     """For --otlp reports: the members of the `relay` set the relay
-    measures, and its `relay-track` and `relay-link` sets. A track gone
-    since the last report is reported once more, ended, from the track if
-    it is still about, else as last reported; its payload counts stay in
-    the relay's."""
+    measures, and its `relay-track` and `relay-link` sets, awaiting
+    `turn()` before each track. `served` maps a track's key to the
+    sessions it is sent to, other relays' aside. A track gone since the
+    last report is reported once more, ended, from the track if it is
+    still about, else as last reported; its payload counts stay in the
+    relay's."""
 
     def __init__(self):
         # id(track) -> (weak reference to it, its set as last reported).
@@ -9630,55 +9637,51 @@ class _RelaySets:
         self.gone_in = self.gone_out = 0
         self.cpus = _cpu_capacity()
 
-    def __call__(self, now_ms: int) -> tuple:
+    async def __call__(self, now_ms: int, served: dict, turn) -> tuple:
         sets, held = [], {}
         bytes_in = bytes_out = subscriptions = 0
-        queued = 0
-        subscribers, publishers = set(), set()
+        publishers = set()
         for key, t in list(_tracks.items()):
+            await turn()
             if _internal_ns(key[0]):
                 continue
-            s = self._track_set(t, now_ms)
+            s = self._track_set(t, now_ms, len(served.get(key, ())))
             held[id(t)] = (weakref.ref(t), s)
             sets.append(s)
             bytes_in += t._bytes_in
             bytes_out += t._bytes_out
             subscriptions += len(t.downstream)
-            for d in t.downstream:
-                if not _relay_peer(d.session):
-                    subscribers.add(id(d.session))
-                if d.lane is not None and queued is not None:
-                    q = _queued_payload(d.lane)
-                    queued = None if q is None else queued + q
             owner = _track_owner(t)
             if owner is not None and not _relay_peer(owner):
                 publishers.add(id(owner))
-        for k, (ref, last) in self.held.items():
+        for k, (ref, last) in list(self.held.items()):
+            await turn()
             t = ref()
             if t is not None and k in held and held[k][0]() is t:
                 continue
-            final = dict(last) if t is None else self._track_set(t, now_ms)
+            final = (dict(last, subscribers=0) if t is None
+                     else self._track_set(t, now_ms, 0))
             final["ended"] = True
             self.gone_in += final.get("bytesReceived", 0)
             self.gone_out += final.get("bytesSent", 0)
             sets.append(final)
         self.held = held
         for ns, holders in list(_announced.items()):
+            await turn()
             if not _internal_ns(ns):
                 publishers.update(id(s) for s in holders
                                   if _session_live(s) and not _relay_peer(s))
         sets.extend(self._links(now_ms))
         return {
-            "subscriptions": subscriptions, "subscribers": len(subscribers),
-            "publishers": len(publishers), "tracks": len(held),
-            "bytesReceived": self.gone_in + bytes_in,
-            "bytesSent": self.gone_out + bytes_out, "queuedBytes": queued,
+            "subscriptions": subscriptions, "publishers": len(publishers),
+            "tracks": len(held), "bytesReceived": self.gone_in + bytes_in,
+            "bytesSent": self.gone_out + bytes_out,
             "totalCpuTime": round(time.process_time(), 3),
             "cpuCapacity": self.cpus,
             "residentMemory": _resident_memory()}, sets
 
     @staticmethod
-    def _track_set(t, now_ms: int) -> dict:
+    def _track_set(t, now_ms: int, subscribers: int) -> dict:
         from aiomoqt.media.analytics import label, metric_set
         from aiomoqt.tools.relay_events import track_names
         ns, name = track_names(t.key)
@@ -9695,9 +9698,7 @@ class _RelaySets:
             "relay-track", label("relay-track", "/".join([*ns, name]),
                                  int(t.created * 1000)), now_ms,
             namespace=ns, trackName=name, source=source, sourceId=source_id,
-            subscribers=len({id(d.session) for d in t.downstream
-                             if not _relay_peer(d.session)}),
-            objectsReceived=t._objects_in, bytesReceived=t._bytes_in,
+            subscribers=subscribers, objectsReceived=t._objects_in, bytesReceived=t._bytes_in,
             objectsSent=t._objects_out, bytesSent=t._bytes_out)
 
     @staticmethod
