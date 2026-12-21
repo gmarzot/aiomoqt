@@ -43,7 +43,7 @@ from .delivery import (
     default_group_order, live_rank, properties_charge,
 )
 from .messages import (
-    FetchHeader, LocationFilter, MOQTMessage, ObjectDatagram, PublishOk,
+    Fetch, FetchHeader, LocationFilter, MOQTMessage, ObjectDatagram, PublishOk,
     RequestError, RequestOk, RequestUpdate,
 )
 from .messages.base import BUF_SIZE
@@ -529,13 +529,18 @@ def _answered(sub, error=None) -> None:
         sub.answer.set_result(error)
 
 
-class _FetchRefused(Exception):
-    """A FETCH this track answers with REQUEST_ERROR."""
+class FetchRefused(Exception):
+    """Raised by PublishedTrack.fetch_range() to answer a FETCH with
+    REQUEST_ERROR. `code` is a RequestErrorCode, encoded for the session's
+    draft; one the draft lacks is sent as INTERNAL_ERROR."""
 
     def __init__(self, code: int, reason: str):
         super().__init__(reason)
         self.code = code
         self.reason = reason
+
+
+_FetchRefused = FetchRefused
 
 
 class _Subscription:
@@ -1825,10 +1830,20 @@ class PublishedTrack(Track):
                                       track_properties=self._track_properties(
                                           session)), fin=True)
 
-    def _fetch_range(self, session, msg):
-        """Resolve a FETCH to (start, last, end): the first and last
-        Locations served, inclusive, and the End Location FETCH_OK
-        reports. Raises _FetchRefused."""
+    def fetch_range(self, session, msg: Fetch
+                    ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+        """The range a FETCH of this track is served, decided before any
+        reply: (start, last, end), each (group, object). `start` and
+        `last` bound the objects read from the history, inclusive; `end`
+        is FETCH_OK's End Location as the last Object plus one on every
+        draft (object 0, the whole group, at d16 and d18 only). Raise
+        FetchRefused to answer REQUEST_ERROR; any other exception answers
+        INTERNAL_ERROR.
+
+        Override to apply your own rules. `msg` carries the negotiated
+        draft's fields (session.negotiated_draft); the default resolves
+        it against the Largest Location, and a d16/d18 Joining FETCH
+        against its subscription."""
         largest = self._largest
         if session._profile.fetch_location_filter:
             return self._fetch_range_d20(msg, largest)
@@ -1837,7 +1852,7 @@ class PublishedTrack(Track):
             sub = self._sub_of(session, msg.joining_request_id)
             anchor = sub.joining.get(msg.joining_request_id)
             if not sub.forward or anchor is None:
-                raise _FetchRefused(
+                raise FetchRefused(
                     RequestErrorCode.INVALID_RANGE,
                     "subscription has no Joining Location")
             if msg.fetch_type == FetchType.RELATIVE_JOINING:
@@ -1847,14 +1862,14 @@ class PublishedTrack(Track):
             return start, anchor, (anchor[0], anchor[1] + 1)
         start = (msg.start_group or 0, msg.start_object or 0)
         if largest is None or start > largest:
-            raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                "no object at or after the start")
+            raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                               "no object at or after the start")
         end = (msg.end_group or 0, msg.end_object or 0)
         # End Location is the last object plus one; object 0 = whole group.
         last = (end[0], 1 << 62) if end[1] == 0 else (end[0], end[1] - 1)
         if last < start:
-            raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                "end before start")
+            raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                               "end before start")
         if last >= largest:
             last, end = largest, (largest[0], largest[1] + 1)
         return start, last, end
@@ -1864,33 +1879,45 @@ class PublishedTrack(Track):
         Largest Object (d22 §3.2); a whole End Group ends at its last
         Object."""
         if largest is None:
-            raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                "no object published")
+            raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                               "no object published")
         lf = msg.location_filter or LocationFilter.none()
         start, last = lf.resolve(largest, fetch=True)
         if start > largest:
-            raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                "start after the Largest Object")
+            raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                               "start after the Largest Object")
         if last < start:
-            raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                "end before start")
+            raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                               "end before start")
         if last[1] == U64_MAX:
             held = self._history.last_object(last[0])
             last = max(start, (last[0], 0 if held is None else held))
         return start, last, (last[0], last[1] + 1)
+
+    def _fetch_range(self, session, msg):
+        # Subclasses may override this name instead.
+        return self.fetch_range(session, msg)
 
     async def _on_fetch(self, session, msg) -> None:
         """FETCH (§10.12) answered from the object history."""
         rid = msg.request_id
         try:
             if self._history is None:
-                raise _FetchRefused(RequestErrorCode.NOT_SUPPORTED,
-                                    "track keeps no object history")
+                raise FetchRefused(RequestErrorCode.NOT_SUPPORTED,
+                                   "track keeps no object history")
             start, last, end = self._fetch_range(session, msg)
             if start > last:
-                raise _FetchRefused(RequestErrorCode.INVALID_RANGE,
-                                    "start after the joining location")
-        except _FetchRefused as e:
+                raise FetchRefused(RequestErrorCode.INVALID_RANGE,
+                                   "start after the joining location")
+            if session._profile.fetch_location_filter and not end[1]:
+                raise ValueError(f"whole-group End Location {end} at "
+                                 f"d{session.negotiated_draft}")
+        except Exception as e:
+            if not isinstance(e, FetchRefused):
+                logger.warning(f"Track: FETCH {rid}: fetch_range() failed",
+                               exc_info=True)
+                e = FetchRefused(RequestErrorCode.INTERNAL_ERROR,
+                                 "internal error")
             logger.info(f"Track: FETCH {rid} refused: {e.reason}")
             session.fetch_error(request_id=rid, error_code=e.code,
                                 reason=e.reason)
