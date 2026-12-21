@@ -32,6 +32,7 @@ from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
 from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.types import MOQTRequestError, RequestErrorCode
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -423,6 +424,66 @@ async def test_a_local_publisher_announces_its_draft_into_the_fabric(
                            for h in e.hops.values())
                 assert rx.inner_encoding(e.ftrack.fullname_hash) == draft
             assert not any(s.bad_data for s in rx.sessions.values())
+
+
+async def _fetch(session, name, start, end):
+    """FETCH `name` from Location `start` to `end`, both inclusive: the
+    objects, or the refusal's (code, reason)."""
+    got = []
+    try:
+        ok = await session.fetch(
+            NS, name, start_group=start[0], start_object=start[1],
+            end_group=end[0], end_object=end[1] + 1, wait_response=True,
+            on_object=lambda o, *_: got.append((o.group_id, o.object_id)))
+    except MOQTRequestError as e:
+        return e.error_code, e.reason
+    assert await session.await_fetch_done(ok.request_id, 5)
+    return got
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+@_TRANSPORTS
+async def test_a_fetch_only_the_fabric_could_serve_is_refused(
+        draft, use_quic, caplog):
+    """The fabric serves no FETCH: a range the relay holds is served, any
+    other refused with NOT_SUPPORTED, watched or not."""
+    port = _PORT + 230 + (draft == 22) * 2 + (not use_quic)
+    fport = _FABRIC_PORT + 230 + (draft == 22) * 2 + (not use_quic)
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            feeder = _Feeder(tracks)
+            await _until(lambda: feeder.groups >= 3)
+            s = await connect()
+
+            async def refused(name, start, end):
+                code, reason = await _fetch(s, name, start, end)
+                assert code == RequestErrorCode.NOT_SUPPORTED, reason
+            for n in NAMES:
+                await refused(n, (0, 0), (0, 4))
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(len(viewer.got[n]) > 20 for n in NAMES))
+            for n in NAMES:
+                first = viewer.got[n][0][0]
+                assert first > 0
+                await refused(n, (0, 0), (0, 4))
+                # Into what the relay holds.
+                await refused(n, (0, 0), (first + 1, 4))
+                assert await _fetch(s, n, (first + 1, 0), (first + 2, 4)) == [
+                    (g, o) for g in (first + 1, first + 2) for o in range(5)]
+            await feeder.stop()
+            # Announced by nobody.
+            code, _ = await _fetch(s, "other", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+    assert "handler failed" not in caplog.text
 
 
 @pytest.mark.asyncio
