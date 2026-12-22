@@ -20,6 +20,7 @@ from aiomoqt.media.broadcast import CatalogTrackPublisher
 from aiomoqt.media.catalog import Catalog, CatalogTrack
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_status
+from aiomoqt.tools.relay_sampler import HealthRec
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import FilterType, MOQTMessageType
 
@@ -999,28 +1000,32 @@ def test_a_ratio_window_is_growth_over_its_last_points():
 
 def test_relay_health_reads_each_input(monkeypatch):
     monkeypatch.setattr(relay, "ANALYTICS_WINDOW_S", 2.0)
-    monkeypatch.setattr(relay, "_status", None)
     t = SimpleNamespace(wall=0.0, cpu=0.0)
     host = [(0, 0)]
-    monkeypatch.setattr(relay_status, "cpu_jiffies", lambda: host[0])
-    rows = [{"loop_late_checks": 100, "loop_late_us": 0}]
-    monkeypatch.setattr(relay, "transport_counters", lambda handles: rows)
-    health = relay._RelayHealth(clock=lambda: t.wall, cpu=lambda: t.cpu)
+    late = [(100, 0)]
+    delivery = [(None,) * 5]
+
+    def sample():
+        sent, dropped, delivered, shed, stalled = delivery[0]
+        return SimpleNamespace(health=HealthRec(
+            t=t.wall, thread_cpu=t.cpu, host_busy=host[0][0],
+            host_total=host[0][1], late_checks=late[0][0],
+            late_us=late[0][1], objects_sent=sent, objects_dropped=dropped,
+            bytes_delivered=delivered, bytes_shed=shed, stalled=stalled))
+    health = relay._RelayHealth(sample)
     names = ("main_cpu", "host_cpu", "send_late", "dropped", "shed",
              "stalled")
     assert health() == dict.fromkeys(names)
     t.wall, t.cpu = 1.0, 0.5
     host[0] = (80, 100)
-    rows[0] = {"loop_late_checks": 300, "loop_late_us": 1_200_000}
+    late[0] = (300, 1_200_000)
     assert health() == dict(zip(names, (0.5, 0.8, 6.0, None, None, None)))
-    # With --status-dir: host CPU from its sampler, delivery from its pass.
-    status = SimpleNamespace(
-        host=SimpleNamespace(cpu_jiffies=lambda: (90, 200)),
-        delivery=lambda: (990, 10, 9900, 100, 0.25))
-    monkeypatch.setattr(relay, "_status", status)
+    # Delivery once the sample has it.
+    host[0] = (90, 200)
+    delivery[0] = (990, 10, 9900, 100, 0.25)
     t.wall, t.cpu = 2.0, 0.75
     assert health() == dict(zip(names, (0.375, 0.45, 6.0, None, None, 0.25)))
-    status.delivery = lambda: (1980, 20, 19800, 200, 0.0)
+    delivery[0] = (1980, 20, 19800, 200, 0.0)
     assert health() == dict(zip(names, (0.25, 0.1, None, 0.01, 0.01, 0.0)))
 
 
