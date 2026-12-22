@@ -1152,14 +1152,15 @@ async def test_trace_subscribers_counts_what_each_subscription_is_sent(
         for sub in row.get("subscriptions", ()):
             sent.setdefault(sub["track"].split("\x1f")[-1], []).append(
                 sub["objects_sent"])
+    # Status objects (End of Group) are not counted.
     for n in names:
-        assert sorted(sent[n]) == sorted(got[i, n] for i in range(2)) \
-            == [11, 11], (n, sent, got)
+        assert sorted(sent[n]) == [9, 9], (n, sent, got)
+        assert sorted(got[i, n] for i in range(2)) == [11, 11], got
     assert all(type(d.lane.writer) is relay._TracedRelayDelivery
                for d in lanes_of), lanes_of
     listed = {t["name"]: t["subscriber_list"] for t in snap["tracks"]}
     for n in names:
-        assert sorted(r["objects_sent"] for r in listed[n]) == [11, 11]
+        assert sorted(r["objects_sent"] for r in listed[n]) == [9, 9]
         assert all(r["largest_sent"] == [2, 2] and r["bytes_sent"] == 9 * 64
                    for r in listed[n]), listed[n]
 

@@ -820,7 +820,7 @@ def _no_members(session: Any, request_id: int, key: Any, sending: bool,
 
 
 async def _no_relay_sets(now_ms: int, served: Dict[Any, set],
-                         turn: Callable) -> tuple:
+                         turn: Callable, dropped: Dict[Any, list]) -> tuple:
     return {}, []
 
 
@@ -833,12 +833,14 @@ class RelayEvents:
     and its counters; `members(session, request_id, key, sending, sub)` the
     same record and the members the relay measures of the subscription's
     track set and `subscription` set. `await relay_sets(now_ms, served,
-    turn)` returns the members of the `relay` set the relay measures and
-    its other relay-wide sets; `served` maps a track's key to the sessions
-    it is sent to, other relays' aside, and `turn()` is awaited between
-    its steps. `client_address` is "full", "prefix" or "none"; `session_uid` puts
-    each session's SESSION_UID on its events and in its `session` set.
-    `level`, the relay's analytics level, spaces and trims the reports."""
+    turn, dropped)` returns the members of the `relay` set the relay
+    measures and its other relay-wide sets; `served` maps a track's key to
+    the sessions it is sent to, other relays' aside, `dropped` to the
+    objects its live subscriptions dropped and of them expired, and
+    `turn()` is awaited between its steps. `client_address` is "full",
+    "prefix" or "none"; `session_uid` puts each session's SESSION_UID on
+    its events and in its `session` set. `level`, the relay's analytics
+    level, spaces and trims the reports."""
 
     def __init__(self, to: Settings, *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
@@ -1045,6 +1047,7 @@ class RelayEvents:
         # those sessions; payload queued toward any session, None when not
         # known.
         served: Dict[Any, set] = {}
+        dropped: Dict[Any, list] = {}
         viewers: set = set()
         queued: Optional[int] = 0
         sessions = 0
@@ -1086,6 +1089,10 @@ class RelayEvents:
                     if not relay_peer:
                         served.setdefault(r.key, set()).add(o.id)
                         viewers.add(o.id)
+                    if "objectsDropped" in sub:
+                        n = dropped.setdefault(r.key, [0, 0])
+                        n[0] += sub["objectsDropped"]
+                        n[1] += sub.get("objectsExpired", 0)
                     if queued is not None and "queuedObjects" in sub:
                         q = sub.get("queuedBytes")
                         queued = None if q is None else queued + q
@@ -1110,7 +1117,7 @@ class RelayEvents:
         now_ms = int(time.time() * 1000)
         try:
             members, relay_sets = await self.relay_sets(now_ms, served,
-                                                        self.turn)
+                                                        self.turn, dropped)
         except Exception:
             self.failed()
             members, relay_sets = {}, []
