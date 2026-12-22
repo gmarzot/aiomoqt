@@ -6,7 +6,8 @@ and SESSION_END; a request with its result and latency once answered
 (SUBSCRIBE, PUBLISH, FETCH, ...), and how it ended (UNSUBSCRIBE,
 PUBLISH_DONE, ...). Every few seconds a Metric Report
 (draft-marzot-moq-relay-analytics) of the relay, its tracks, links and
-sessions follows, one record per part. docs/otlp.md has both.
+sessions follows, one record per part; clients' own reports are one record
+each (client_report()). docs/otlp.md has them all.
 
 A session's `_observer` feeds them from its control messages. Nothing runs
 per object: the counters are those the relay keeps anyway.
@@ -969,6 +970,19 @@ class RelayEvents:
         r = None if o is None else o.requests.get(request_id)
         if r is not None:
             r.messages[name] = r.messages.get(name, 0) + 1
+
+    def client_report(self, body: bytes, session_id: int,
+                      session_uid: Optional[int]) -> None:
+        """relay_client_reports.ReportSink: queue a client's report as one
+        record, its text as received."""
+        attributes: Dict[str, Any] = {"report.relay": False,
+                                      "relay.session.id": session_id}
+        if self.session_uid and session_uid is not None:
+            attributes["session_uid"] = f"{session_uid:016x}"
+        self.exporter.put(Record(
+            time.time_ns(), _INFO, attributes,
+            body=body.decode("utf-8", "replace"), event=REPORT_EVENT,
+            scope=REPORT_SCOPE))
 
     def failed(self) -> None:
         """Log the exception being handled, the first as a warning."""
