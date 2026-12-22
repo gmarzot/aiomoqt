@@ -525,6 +525,9 @@
   ".analytics_level": [
    "int"
   ],
+  ".analytics_trips": [
+   "array"
+  ],
   ".generated": [
    "float"
   ],

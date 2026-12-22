@@ -216,8 +216,9 @@ arrival. Attributes: `report.relay` (false),
 
 ## Under load
 
-While the relay's event loop falls behind, its analytics steps down a level,
-0 to 3 (docs/session-analytics.md, "Under load"). Metric Reports come every
+While the relay is overloaded (loop lag, CPU, network thread lateness or
+delivery losses), its analytics steps down a level, 0 to 3
+(docs/session-analytics.md, "Under load"). Metric Reports come every
 2x `--otlp-stats-interval` at level 1 and 4x from level 2, still at
 wall-clock multiples. At level 3 they hold only the `relay`, `relay-track`
 and `relay-link` sets, without `queuedBytes`; the final sets of what ends

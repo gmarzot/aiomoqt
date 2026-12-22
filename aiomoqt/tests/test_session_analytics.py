@@ -1176,4 +1176,5 @@ async def test_the_session_uid_is_in_sessions_json_only(tmp_path):
             assert not _shown(text, uid), where
     origin_text = "".join(_files(origin_root).values())
     assert "analytics" not in origin_text.replace(
-        "session_analytics", "").replace('"analytics_level"', "")
+        "session_analytics", "").replace('"analytics_level"', "").replace(
+        '"analytics_trips"', "")

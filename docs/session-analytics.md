@@ -101,12 +101,28 @@ reporter.
 ## Under load
 
 With any analytics on (`--session-analytics`, `--collect-session-analytics`,
-or `--otlp` with a stats interval), aiomoqt-relay times its event loop, as
-for `status.json`'s `loop_lag_ms`, and steps analytics down a level while it
-falls behind: one level when the p99 over the last 5 s reaches 50 ms, at
-most one step every 5 s, and one level back after 30 s under 20 ms. Each
-change is one INFO line; `status.json` has the level as `analytics_level`.
-There is no flag.
+or `--otlp` with a stats interval), aiomoqt-relay reads its own health every
+second and steps analytics down a level while it is overloaded. Each input
+is relay-wide and taken over the last 5 s:
+
+| Input | High mark | Low mark |
+|---|---|---|
+| event loop lag p99, as `status.json`'s `loop_lag_ms` | 50 ms | 20 ms |
+| CPU share of the event loop's thread | 85% | 70% |
+| host CPU busy | 90% | 75% |
+| network threads' mean wake lateness, as `send_late_ms` | 5 ms | 2 ms |
+| objects dropped or expired, of those sent or dropped | 1% | 0.2% |
+| bytes shed, of those delivered or shed | 1% | 0.2% |
+| subscriptions in delivery stall | 5% | 1% |
+
+The last three come from the `--status-dir` pass and are not read without
+it. Analytics steps down one level when any input reaches its high mark, at
+most one step every 5 s, and one level back once every input has stayed
+under its low mark for 30 s. An input not known yet counts as healthy. Each
+change is one INFO line naming the inputs that tripped it, with their
+values. `status.json` has the level as `analytics_level` and the inputs now
+at or over their high mark as `analytics_trips`. The marks are constants;
+there is no flag.
 
 | Level | Reports to each session | Collection of clients' reports |
 |---|---|---|

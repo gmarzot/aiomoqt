@@ -843,21 +843,30 @@ def test_loop_lag_summary_is_rounded():
 
 # -- analytics load guard -----------------------------------------------
 
+_MARKS = {"loop_lag": (50.0, 20.0), "main_cpu": (0.85, 0.70),
+          "host_cpu": (0.90, 0.75), "send_late": (5.0, 2.0),
+          "dropped": (0.01, 0.002), "shed": (0.01, 0.002),
+          "stalled": (0.05, 0.01)}
+
+
 @pytest.fixture
 def guard(monkeypatch, caplog):
-    """A guard on a fake LoopLag and clock, with these thresholds, and
-    run(ms, seconds): ticks 1 s apart, each after a second of `ms` lag
-    samples, returning the (time, level) of each step."""
-    for name, value in (("ANALYTICS_LAG_HIGH_MS", 50.0),
-                        ("ANALYTICS_LAG_LOW_MS", 20.0),
-                        ("ANALYTICS_RECOVER_S", 30.0),
+    """A guard on a fake LoopLag and clock, with these thresholds, its
+    other inputs as set in `values`, and run(ms, seconds): ticks 1 s
+    apart, each after a second of `ms` lag samples, returning the (time,
+    level) of each step."""
+    for name, value in (("ANALYTICS_RECOVER_S", 30.0),
                         ("ANALYTICS_STEP_S", 5.0),
-                        ("ANALYTICS_LAG_WINDOW_S", 5.0)):
+                        ("ANALYTICS_WINDOW_S", 5.0)):
         monkeypatch.setattr(relay, name, value)
+    monkeypatch.setattr(relay, "ANALYTICS_MARKS", _MARKS)
     lag = SimpleNamespace(interval=0.1, samples=deque(maxlen=600))
     clock = SimpleNamespace(t=0.0)
     levels = []
-    g = relay._AnalyticsGuard(lag, levels.append, lambda: clock.t)
+    values = {}
+    g = relay._AnalyticsGuard(lag, levels.append, lambda: clock.t,
+                              inputs=lambda: dict(values))
+    g.values = values
 
     def run(ms, seconds):
         steps = []
@@ -917,6 +926,145 @@ def test_lag_over_the_low_mark_starts_the_spell_again(guard):
     assert guard.run_for(5, 1) == [(65, 0)]
 
 
+# Per input: a value over its high mark, between its marks, under its low.
+_OVER = {"main_cpu": 0.95, "host_cpu": 0.97, "send_late": 8.0,
+         "dropped": 0.03, "shed": 0.02, "stalled": 0.1}
+_BETWEEN = {"main_cpu": 0.8, "host_cpu": 0.8, "send_late": 3.0,
+            "dropped": 0.005, "shed": 0.005, "stalled": 0.03}
+_UNDER = {"main_cpu": 0.3, "host_cpu": 0.4, "send_late": 0.5,
+          "dropped": 0.0, "shed": 0.001, "stalled": 0.0}
+_SHOWN = {"main_cpu": "main thread CPU 95%", "host_cpu": "host CPU 97%",
+          "send_late": "send late 8.0 ms", "dropped": "objects dropped 3.0%",
+          "shed": "bytes shed 2.0%", "stalled": "subscriptions stalled 10.0%"}
+
+
+@pytest.mark.parametrize("name", list(_OVER))
+def test_each_input_alone_steps_the_guard_down_and_back(guard, caplog, name):
+    guard.values[name] = _OVER[name]
+    assert guard.run_for(5, 10) == [(5, 1), (10, 2)]
+    assert guard.trips == [name]
+    assert [r.getMessage() for r in _level_lines(caplog)] == [
+        f"relay: analytics level {n}, {_SHOWN[name]}" for n in (1, 2)]
+    guard.values[name] = _BETWEEN[name]
+    assert guard.run_for(5, 60) == [] and guard.trips == []
+    guard.values[name] = _UNDER[name]
+    assert guard.run_for(5, 61) == [(101, 1), (131, 0)]
+    back = _level_lines(caplog)[-1].getMessage()
+    assert back.startswith("relay: analytics level 0, loop lag p99 5 ms, ")
+    assert back.count(", ") == 2, back
+
+
+def test_one_input_recovering_holds_while_another_is_not_low(guard):
+    guard.values.update(host_cpu=0.97, send_late=0.5)
+    assert guard.run_for(5, 5) == [(5, 1)]
+    guard.values.update(host_cpu=0.4, send_late=3.0)
+    assert guard.run_for(5, 120) == [] and guard.level == 1
+    # Over its own high mark, the other steps it down further.
+    guard.values["send_late"] = 6.0
+    assert guard.run_for(5, 1) == [(126, 2)]
+    guard.values["send_late"] = 0.5
+    assert guard.run_for(5, 61) == [(157, 1), (187, 0)]
+
+
+def test_the_line_names_each_input_over_its_mark(guard, caplog):
+    guard.values.update(main_cpu=0.95, host_cpu=0.8, send_late=8.0)
+    assert guard.run_for(80, 5) == [(5, 1)]
+    assert guard.trips == ["loop_lag", "main_cpu", "send_late"]
+    assert _level_lines(caplog)[-1].getMessage() == (
+        "relay: analytics level 1, loop lag p99 80 ms, main thread CPU 95%, "
+        "send late 8.0 ms")
+
+
+def test_unknown_inputs_count_as_healthy(guard):
+    guard.values.update(dict.fromkeys(_OVER))
+    assert guard.run_for(5, 30) == []
+    assert guard.run_for(80, 1) == [(31, 1)] and guard.trips == ["loop_lag"]
+    # The lag window is all low from t=36.
+    assert guard.run_for(5, 40) == [(66, 0)]
+
+
+def test_a_ratio_window_is_growth_over_its_last_points():
+    w = relay_status.RatioWindow(3)
+    w.add(0, 0)
+    assert w.ratio() is None
+    w.add(1, 10)
+    assert w.ratio() == 0.1
+    w.add(1, 10)
+    w.add(5, 20)
+    assert w.ratio() == 0.4
+    w.add(5, 20)
+    w.add(5, 20)
+    assert w.ratio() is None
+
+
+def test_relay_health_reads_each_input(monkeypatch):
+    monkeypatch.setattr(relay, "ANALYTICS_WINDOW_S", 2.0)
+    monkeypatch.setattr(relay, "_status", None)
+    t = SimpleNamespace(wall=0.0, cpu=0.0)
+    host = [(0, 0)]
+    monkeypatch.setattr(relay_status, "cpu_jiffies", lambda: host[0])
+    rows = [{"loop_late_checks": 100, "loop_late_us": 0}]
+    monkeypatch.setattr(relay, "transport_counters", lambda handles: rows)
+    health = relay._RelayHealth(clock=lambda: t.wall, cpu=lambda: t.cpu)
+    names = ("main_cpu", "host_cpu", "send_late", "dropped", "shed",
+             "stalled")
+    assert health() == dict.fromkeys(names)
+    t.wall, t.cpu = 1.0, 0.5
+    host[0] = (80, 100)
+    rows[0] = {"loop_late_checks": 300, "loop_late_us": 1_200_000}
+    assert health() == dict(zip(names, (0.5, 0.8, 6.0, None, None, None)))
+    # With --status-dir: host CPU from its sampler, delivery from its pass.
+    status = SimpleNamespace(
+        host=SimpleNamespace(cpu_jiffies=lambda: (90, 200)),
+        delivery=lambda: (990, 10, 9900, 100, 0.25))
+    monkeypatch.setattr(relay, "_status", status)
+    t.wall, t.cpu = 2.0, 0.75
+    assert health() == dict(zip(names, (0.375, 0.45, 6.0, None, None, 0.25)))
+    status.delivery = lambda: (1980, 20, 19800, 200, 0.0)
+    assert health() == dict(zip(names, (0.25, 0.1, None, 0.01, 0.01, 0.0)))
+
+
+def test_relay_health_leaves_the_status_lateness_alone(monkeypatch,
+                                                         tmp_path):
+    rows = [{"loop_late_checks": 100, "loop_late_us": 200_000}]
+    monkeypatch.setattr(relay, "transport_counters", lambda handles: rows)
+    status = relay._Status(str(tmp_path / "status.json"), {"started": 0}, [])
+    health = relay._RelayHealth()
+    assert status._send_late_ms() == 2.0
+    health()
+    rows[0] = {"loop_late_checks": 300, "loop_late_us": 1_400_000}
+    health()
+    assert status._send_late_ms() == 6.0
+    assert health.send_late.ratio() == 6.0
+
+
+@requires_certs
+async def test_the_status_pass_totals_drops_and_stalls(relay_tables,
+                                                       tmp_path):
+    async with _relay(free_udp_port(), True, 22) as connect:
+        pub = await connect()
+        PublishedTrack(pub, namespace=_NS, trackname="video",
+                       object_size=200, group_size=10, rate=200).attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        sub = await connect()
+        await SubscribedTrack(sub, _NS, "video").subscribe(timeout=5)
+        status = relay._Status(str(tmp_path / "status.json"),
+                               {"started": time.time()}, [connect.handle])
+        await _delivery_window(status)
+        sent, dropped, delivered, shed, stalled = status.delivery()
+        assert sent > 0 and delivered > 0
+        assert (dropped, shed, stalled) == (0, 0, 0.0)
+        (lane,) = [d.lane for t in relay._tracks.values()
+                   for d in t.downstream]
+        lane.shed += 3
+        lane.expired += 2
+        lane._stalled = True
+        loop = asyncio.get_running_loop()
+        status.snapshot(loop.time(), time.time())
+        assert status.delivery()[1] == 5
+        assert status.delivery()[4] == 1.0
+
+
 def test_a_level_reaches_every_analytics_part(monkeypatch):
     from aiomoqt.session_analytics import SessionAnalytics
     from aiomoqt.tools.relay_client_reports import ClientReports, _Collection
@@ -955,6 +1103,7 @@ async def test_status_shares_the_guards_lag_timer_and_shows_the_level(
     monkeypatch.setattr(relay_status, "write_json_atomic",
                         lambda path, obj: None)
     monkeypatch.setattr(relay, "_loop_lag", None)
+    monkeypatch.setattr(relay, "_analytics_guard", None)
     monkeypatch.setattr(relay, "_analytics_level", 0)
     monkeypatch.setattr(relay, "_analytics_serves", [])
     background = set(relay._background)
@@ -977,6 +1126,10 @@ async def test_status_shares_the_guards_lag_timer_and_shows_the_level(
         relay._set_analytics_level(2)
         assert status.snapshot(loop.time(), time.time())[
             "analytics_level"] == 2
+        assert relay._analytics_guard.trips == []
+        relay._analytics_guard.trips = ["host_cpu", "send_late"]
+        assert status.snapshot(loop.time(), time.time())[
+            "analytics_trips"] == ["host_cpu", "send_late"]
     finally:
         for task in set(relay._background) - background:
             task.cancel()
