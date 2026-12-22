@@ -42,3 +42,6 @@
   grid-area: sub; color: var(--faint); font-size: 11px; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+
+/* The "show all" row stays at the left edge of a table wider than the page. */
+td.more { text-align: left; }

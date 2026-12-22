@@ -12,6 +12,9 @@ const dayEpoch = (d) => Date.parse(`${d}T00:00:00Z`) / 1000;
 
 const SHOWN = 3;
 const TOP_SHOWN = 15;
+// Rows drawn per table until "show all"; the filter still searches every row.
+const ROWS_SHOWN = 200;
+const showAll = new Set();
 
 // The first SHOWN namespaces, the rest of the sample behind a toggle.
 function nsList(side) {
@@ -30,6 +33,19 @@ function fill(id, rows, cols, emptyText) {
   const body = $(id).tBodies[0];
   body.replaceChildren(...(rows.length ? rows
     : [el('tr', {}, el('td', {colspan: cols, class: 'empty'}, emptyText))]));
+}
+
+// Draws the first ROWS_SHOWN of `items`, then a row offering the rest.
+function fillCapped(id, items, cols, toRow, emptyText) {
+  const n = showAll.has(id) ? items.length : Math.min(items.length, ROWS_SHOWN);
+  const rows = items.slice(0, n).map(toRow);
+  if (n < items.length) {
+    const more = el('button', {type: 'button'}, `show all ${fmt.num(items.length)}`);
+    more.addEventListener('click', () => { showAll.add(id); renderTables(); });
+    rows.push(el('tr', {}, el('td', {colspan: cols, class: 'empty more'},
+      `Showing ${fmt.num(n)} of ${fmt.num(items.length)}. Filter to narrow, or `, more)));
+  }
+  fill(id, rows, cols, emptyText);
 }
 
 function cell(content, attrs) {
@@ -381,19 +397,19 @@ function renderTables() {
   const q = $('q').value.trim().toLowerCase();
   const hit = (...xs) => !q || xs.some((x) => String(x).toLowerCase().includes(q));
   const nsOf = (side) => side.sample.map((s) => s.namespace);
-  fill('t-ips', report.ips.filter((p) => hit(p.ip, ...nsOf(p.pub), ...nsOf(p.sub))).map((p) => el('tr', {},
+  fillCapped('t-ips', report.ips.filter((p) => hit(p.ip, ...nsOf(p.pub), ...nsOf(p.sub))), 8, (p) => el('tr', {},
     cell([el('code', {}, p.ip), ...(p.local ? [localTag()] : [])]), cell(p.roles.join(' + ') || '—'),
     cell(fmt.num(p.sessions), {class: 'n'}), cell(when(p.first)), cell(when(p.last)),
     cell([p.transports.join(', '), p.drafts.length ? ` · d${p.drafts.join('/')}` : ''].join('') || '—'),
-    cell(nsList(p.pub)), cell(nsList(p.sub)))), 8, q ? 'No match.' : 'No clients.');
+    cell(nsList(p.pub)), cell(nsList(p.sub))), q ? 'No match.' : 'No clients.');
 
-  fill('t-namespaces', report.namespaces.filter((n) => hit(n.namespace, ...n.publishers, ...n.sub_sample))
-    .map((n) => el('tr', {},
+  fillCapped('t-namespaces', report.namespaces.filter((n) => hit(n.namespace, ...n.publishers, ...n.sub_sample)), 6,
+    (n) => el('tr', {},
       cell(el('code', {}, n.namespace)),
       cell(n.publishers.length ? n.publishers.map((ip) => el('div', {}, el('code', {}, ip))) : '—'),
       cell(fmt.num(n.tracks), {class: 'n'}),
       cell(fmt.num(n.subscribers), {class: 'n', title: n.sub_sample.join('\n')}),
-      cell(when(n.first)), cell(when(n.last)))), 6, q ? 'No match.' : 'No namespaces.');
+      cell(when(n.first)), cell(when(n.last))), q ? 'No match.' : 'No namespaces.');
 
   const D = report.charts && report.charts.days;
   const di = D ? new Map(D.day.map((d, i) => [d, i])) : new Map();
@@ -438,7 +454,11 @@ async function load() {
   }
 }
 
-$('q').addEventListener('input', renderTables);
+let typing = null;
+$('q').addEventListener('input', () => {
+  clearTimeout(typing);
+  typing = setTimeout(renderTables, 150);
+});
 for (const id of ['range', 'local', 'ip-metric']) $(id).addEventListener('change', renderCharts);
 let resizing = null;
 window.addEventListener('resize', () => {
