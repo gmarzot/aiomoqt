@@ -493,6 +493,12 @@ class TrackAnalysis:
                and self._arrivals[0][0] < recv_us - _ARRIVAL_KEEP_US):
             self._arrivals.popleft()
 
+    def target_us(self) -> Optional[int]:
+        """The latency the playout holds, from the publisher's timestamp to
+        render: fastest recent transit plus the cushion; None before it
+        has one."""
+        return self._base[0][1] + self._cushion_us if self._base else None
+
     def buffer_us(self, now_us: int) -> Optional[int]:
         """Media buffered ahead of the playout position at `now_us`;
         None before playout starts."""

@@ -1787,15 +1787,21 @@ class _Playback:
         buf = t.buffer_us(now_us) / 1e6
         started = now_us >= t.first_due
         dry = 'ended' if ended else 'stalled'
-        return dict(
-            state=(dry if started and not buf
-                   else 'playing' if started else 'startup'),
-            startupTime=((t.first_due - self.start_us) / 1e6
-                         if started else None),
+        state = (dry if started and not buf
+                 else 'playing' if started else 'startup')
+        # Capture to render: only on a wall clock, where the playout holds it.
+        target = t.target_us() / 1e6 if t.wall and t.target_us() else None
+        return {
+            'state': state,
+            'startupTime': ((t.first_due - self.start_us) / 1e6
+                            if started else None),
             # A player at 1x runs dry when its buffer does.
-            bufferLevel=buf, deadline=buf,
-            targetLatency=t.cushion_ms / 1000, stallCount=t.underruns,
-            totalStallTime=t.stall_us / 1e6, objectsNotRendered=t.late)
+            'bufferLevel': buf, 'deadline': buf,
+            'targetLatency': target,
+            'liveLatency': target if state == 'playing' else None,
+            'stallCount': t.underruns, 'totalStallTime': t.stall_us / 1e6,
+            'objectsNotRendered': t.late,
+            analytics.ext('playoutCushion'): t.cushion_ms / 1000}
 
 
 class _SubMetrics:
@@ -1936,9 +1942,9 @@ class _SubMetrics:
                 'playback', analytics.label('playback', 1), now_ms,
                 trackIds=[analytics.label('inbound-track', n, lane.name)],
                 state='playing' if m.last is not None else 'startup',
-                targetLatency=p.buffer_ms / 1000, stallCount=m.breaks,
-                totalStallTime=m.break_ns / 1e9,
-                **{ext('rebuffers'): m.rebuffers,
+                stallCount=m.breaks, totalStallTime=m.break_ns / 1e9,
+                **{ext('playoutCushion'): p.buffer_ms / 1000,
+                   ext('rebuffers'): m.rebuffers,
                    ext('packetsLate'): m.late}))
         elif pb is not None and pb.name is not None:
             entry = catalog.find(pb.name) if catalog is not None else None

@@ -416,7 +416,8 @@ def test_sub_media_msfts_sets_simulated():
     assert sets['playback:1'] == {
         'type': 'playback', 'id': 'playback:1', 'timestamp': 1000,
         'trackIds': ['inbound-track:2:program-1'], 'state': 'playing',
-        'targetLatency': 0.3, 'stallCount': 2, 'totalStallTime': 0.3,
+        'stallCount': 2, 'totalStallTime': 0.3,
+        'net.marzresearch.aiomoqt.playoutCushion': 0.3,
         'net.marzresearch.aiomoqt.rebuffers': 1,
         'net.marzresearch.aiomoqt.packetsLate': 7}
 
@@ -453,7 +454,11 @@ _CDDL = {
         'deadline': _number, 'stallCount': _uint,
         'totalStallTime': _number, 'pauseCount': _uint,
         'totalPauseTime': _number, 'objectsNotRendered': _uint,
-        'switchCount': _uint},
+        'switchCount': _uint,
+        # Extensions (ext-key).
+        'net.marzresearch.aiomoqt.playoutCushion': _number,
+        'net.marzresearch.aiomoqt.rebuffers': _uint,
+        'net.marzresearch.aiomoqt.packetsLate': _uint},
 }
 
 
@@ -567,7 +572,15 @@ def test_sub_media_playback_of_a_video_and_audio_pair(packaging):
     pb = sets['playback:1']
     # The first frame is due a 500 ms cushion after it arrives.
     assert pb['startupTime'] == pytest.approx(0.25 + 0.02 + 0.5)
-    assert pb['state'] == 'playing' and pb['targetLatency'] == 0.5
+    assert pb['state'] == 'playing'
+    assert pb['net.marzresearch.aiomoqt.playoutCushion'] == 0.5
+    if packaging == 'loc':
+        # Wall-clock capture times: capture to render, transit plus cushion.
+        assert pb['targetLatency'] == pb['liveLatency'] == pytest.approx(
+            _TRANSIT_US / 1e6 + 0.5)
+    else:
+        # CMAF media time: no capture-to-render latency to hold.
+        assert 'targetLatency' not in pb and 'liveLatency' not in pb
     assert pb['bufferLevel'] == pytest.approx(0.499, abs=1e-3)
     assert pb['deadline'] == pb['bufferLevel']
     assert (pb['stallCount'], pb['totalStallTime'],
