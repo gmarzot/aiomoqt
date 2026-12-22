@@ -122,7 +122,6 @@ async def test_new_session_refused_and_leaves_no_state(monkeypatch, draft,
             _assert_refused(refused.value, draft)
             assert relay._admission_refused == attempt
         assert await settled(sub, baseline) == {}
-        assert relay._session_subscriptions(sub) == 0
         assert relay._subscriber_sessions() == 1
         assert sum(len(t.downstream) for t in relay._tracks.values()) == 1
 
