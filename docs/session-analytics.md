@@ -50,9 +50,9 @@ Members the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session:N` | minimal: `state` (`established`, or `draining` after GOAWAY), `sessionUid`; full: also `role` (`server`), `transportId`, `version`, `binding` |
-| `transport:N`, full only | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate) |
-| `subscription:N:REQUEST_ID`, full only, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority`, `groupOrder` if the peer asked for one; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
+| `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`; with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
+| `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate) |
+| `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority`, `groupOrder` if the peer asked for one; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
 
 - The transport counters are those of the connection's current path. On a
   new path they start over, under a new set id (`transport:N:2`).
@@ -72,3 +72,28 @@ type 0xA11C1C; `session.session_uid` on the client), as 16 lowercase
 hexadecimal digits. `--status-dir`'s private `sessions.json` has it too, as
 `session_uid`, so that a collector can join a client's reports with the
 relay's record of the session. Keep it out of logs and public files.
+
+## Report requests
+
+With `--collect-session-analytics` too (see `docs/otlp.md`), the relay
+follows the `reportRequest` in a client's reports on its own track
+(draft-marzot-moq-client-analytics, "Report Requests"), for that session:
+
+- `metricSets`: the `session` set, and of `transport` and `subscription`
+  those named; other names are ignored. Without it, as
+  `--session-analytics-sets` sets.
+- `reportInterval` (ms): used when longer than
+  `--session-analytics-interval`, never when shorter.
+- `deltaReports` is ignored: every report is complete.
+- `{}` withdraws the request; a report without one keeps it. A value that
+  is not a JSON map is ignored, with one DEBUG line per session.
+
+The relay reads only that member; the report goes to the collector as
+received. Once a client has accepted the relay's SUBSCRIBE, the relay's
+reports to it carry the relay's own request, `{"reportInterval": 2000}`
+from `--session-analytics-interval`.
+
+In code, `session.report_request` is what a session's own reports ask
+for and `session.peer_report_request` the peer's latest. A client serving
+its own track (`MOQTClient.session_analytics`) leaves `relay` out of its
+reporter.

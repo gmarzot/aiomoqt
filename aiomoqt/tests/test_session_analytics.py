@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from aiomoqt.messages import Fetch, Subscribe, TrackStatus
+from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.messages.namespace import (
     PublishNamespace, SubscribeNamespace, SubscribeTracks,
 )
@@ -113,6 +114,11 @@ _CDDL = {
 _REPORT = {"version": _text, "reporter": lambda v: type(v) is dict,
            "generatedAt": _uint, "sets": lambda v: type(v) is list}
 _REPORTER = {"id": _matches("[A-Za-z0-9._-]{1,64}")}
+_REPORT_REQUEST = {
+    "metricSets": lambda v: _texts(v) and len(v) > 0,
+    "reportInterval": _uint, "deltaReports": _bool, "connectionURI": _text,
+    "namespace": _texts, "trackName": _text,
+    "authInfo": lambda v: type(v) is dict}
 
 
 def _conforms(value, required, optional):
@@ -126,7 +132,10 @@ def check_report(report):
     """`report` conforms to the drafts' CDDL and holds only the sets a
     relay may send its peer about their session; returns them by type."""
     _conforms(report, _REPORT, {"sequence": _uint,
-                                "guidance": lambda v: type(v) is dict})
+                                "guidance": lambda v: type(v) is dict,
+                                "reportRequest": lambda v: type(v) is dict})
+    if "reportRequest" in report:
+        _conforms(report["reportRequest"], {}, _REPORT_REQUEST)
     _conforms(report["reporter"], _REPORTER, {
         "relay": lambda v: v is True, "displayName": _text,
         "userId": _text, "client": lambda v: type(v) is dict,
@@ -247,7 +256,8 @@ def _fake_session(pq=None, sets=(), full=False, number=None, serve=None,
     return SimpleNamespace(**{
         "negotiated_draft": 22, "_is_wt": False, "_is_client": False,
         "_goaway_sent": False, "_close_err": None, "_path_stats": path_stats,
-        "reads": reads, "session_uid": None,
+        "reads": reads, "session_uid": None, "report_request": None,
+        "peer_report_request": None,
         "_session": SimpleNamespace(session_analytics=serve), **kw})
 
 
@@ -487,6 +497,121 @@ async def test_the_delivery_a_report_takes(limit):
     assert t.mapping is StreamMapping.PER_GROUP and len(added) == 1
     t._deliver(1100)
     assert t.mapping is StreamMapping.DATAGRAM and len(added) == 2
+
+
+# -- report requests ----------------------------------------------------
+
+_take = _MOQTSessionMixin.set_peer_report_request
+
+
+def _types(report):
+    check_report(report)
+    return [s["type"] for s in report["sets"]]
+
+
+_ALL = ["session", "transport", "subscription"]
+
+
+async def test_a_request_picks_the_sets():
+    """The session set always, and those of `transport` and `subscription`
+    asked for; unknown names ignored."""
+    minimal = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION])
+    track = AnalyticsTrack(minimal)
+    assert _types(track.report(1)) == ["session"] and not minimal.reads
+    for asked, want in ((["transport", "playback"], ["session", "transport"]),
+                        (["subscription", "x"], ["session", "subscription"]),
+                        (_ALL, _ALL), (["inbound-track"], ["session"])):
+        _take(minimal, {"metricSets": asked})
+        assert _types(track.report(2)) == want, asked
+    full = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION], full=True)
+    track = AnalyticsTrack(full)
+    assert _types(track.report(1)) == _ALL
+    _take(full, {"metricSets": ["session"]})
+    assert _types(track.report(2)) == ["session"]
+    # A metricSets that is not a list of names is ignored.
+    for bad in ("transport", [], ["session", 1], {"session": 1}, None):
+        _take(full, {"metricSets": bad, "reportInterval": 3000})
+        assert _types(track.report(3)) == _ALL, bad
+    # Without SessionAnalytics.sets there are no subscription sets.
+    plain = _fake_session(serve=SessionAnalytics())
+    _take(plain, {"metricSets": _ALL})
+    assert _types(AnalyticsTrack(plain).report(1)) == ["session",
+                                                       "transport"]
+
+
+async def test_a_request_lengthens_the_interval():
+    session = _fake_session()
+    track = AnalyticsTrack(session)
+    for ms, want in ((3000, 3.0), (500, 2.0), (2001, 2.001)):
+        _take(session, {"reportInterval": ms})
+        track.report(1)
+        assert track.interval == want
+    for bad in (0, -1000, 3000.0, "3000", True, None):
+        _take(session, {"reportInterval": 5000})
+        track.report(1)
+        _take(session, {"reportInterval": bad})
+        track.report(2)
+        assert track.interval == 2.0, bad
+    # The spread of the second report and the growth past 100 sets stay.
+    _take(session, {"reportInterval": 4000})
+    track.report(3)
+    track.sent = 1
+    waits = [track._next_interval() for _ in range(100)]
+    assert 4 <= min(waits) and max(waits) <= 8
+    track.sent, track._sets = 2, 200
+    assert track._next_interval() == 8
+
+
+async def test_an_empty_request_withdraws_it():
+    """A report without one keeps the request; `{}` withdraws it."""
+    session = _fake_session(pq=_PQ)
+    track = AnalyticsTrack(session)
+    asked = {"metricSets": ["transport"], "reportInterval": 4000}
+    assert _take(session, asked) is True
+    for now in (1, 2):
+        assert _types(track.report(now)) == ["session", "transport"]
+        assert track.interval == 4
+    assert _take(session, dict(asked)) is True
+    assert session.peer_report_request is asked
+    assert _take(session, {}) is True and session.peer_report_request is None
+    assert _types(track.report(3)) == ["session"] and track.interval == 2
+
+
+async def test_a_request_that_is_not_a_map_is_ignored():
+    session = _fake_session(pq=_PQ)
+    track = AnalyticsTrack(session)
+    asked = {"metricSets": ["transport"]}
+    _take(session, asked)
+    for bad in (None, [], ["transport"], "x", 3, True):
+        assert _take(session, bad) is False
+        assert session.peer_report_request is asked
+    assert _types(track.report(1)) == ["session", "transport"]
+    real = _session(22)
+    assert real.set_peer_report_request([1]) is False
+    assert real.set_peer_report_request(asked) is True
+    assert real.peer_report_request is asked
+
+
+async def test_our_request_is_in_every_report():
+    session = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION], full=True)
+    track = AnalyticsTrack(session)
+    assert "reportRequest" not in track.report(1)
+    session.report_request = {"reportInterval": 2000}
+    for _ in range(2):
+        report = json.loads(track.payload())
+        assert report["reportRequest"] == {"reportInterval": 2000}
+        assert _types(report) == _ALL
+    session.report_request = None
+    assert "reportRequest" not in track.report(2)
+
+
+async def test_the_reporter_is_a_relay_only_as_the_server():
+    serve = SessionAnalytics()
+    assert AnalyticsTrack(_fake_session(serve=serve)).reporter == {
+        "id": serve.reporter_id, "relay": True}
+    client = AnalyticsTrack(_fake_session(serve=serve, _is_client=True))
+    assert client.reporter == {"id": serve.reporter_id}
+    check_report(client.report(1))
 
 
 # -- through the relay --------------------------------------------------

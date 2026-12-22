@@ -5,16 +5,22 @@ import asyncio
 import collections
 import contextlib
 import itertools
+import json
 import logging
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.session_analytics import AnalyticsTrack, SessionAnalytics
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.tools.relay_client_reports import MAX_REPORT_BYTES, ClientReports
+from aiomoqt.tools.relay_client_reports import (
+    MAX_REPORT_BYTES, ClientReports, _Collection,
+)
 from aiomoqt.tools.relay_events import RelayEvents
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.utils import otlp
@@ -26,15 +32,17 @@ from aiomoqt.tests._procs import ENV, REPO, free_udp_port
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_relay_forwarding import _reset_relay_state
 from aiomoqt.tests.test_relay_otlp import _NS, _Prod, _until, capture_log
+from aiomoqt.tests.test_session_analytics import _Viewer, check_report
 
 # Reports each serving client sends.
 REPORTS = 5
 
 
-def _serving(monkeypatch, count=REPORTS, big=()):
+def _serving(monkeypatch, count=REPORTS, big=(), edit=None):
     """Clients with session_analytics serve `count` reports a session, 50 ms
-    apart, those whose index is in `big` padded past MAX_REPORT_BYTES. The
-    bodies served, by client session."""
+    apart, those whose index is in `big` padded past MAX_REPORT_BYTES, the
+    others passed through edit(index, body) if given. The bodies served, by
+    serving session."""
     served = collections.defaultdict(list)
     payload, takes = AnalyticsTrack.payload, AnalyticsTrack._takes_object
 
@@ -47,6 +55,8 @@ def _serving(monkeypatch, count=REPORTS, big=()):
         bodies = served[self._subs[0].session]
         if len(bodies) in big:
             body = body[:-1] + b',"pad":"' + b"x" * MAX_REPORT_BYTES + b'"}'
+        elif edit is not None:
+            body = edit(len(bodies), body)
         bodies.append(body)
         return body
     monkeypatch.setattr(AnalyticsTrack, "_takes_object", counted_takes)
@@ -56,18 +66,25 @@ def _serving(monkeypatch, count=REPORTS, big=()):
 
 
 @contextlib.asynccontextmanager
-async def _relay(collector, monkeypatch, use_quic=True, collect=True, **kw):
-    """The relay in this process with --otlp, and --collect-session-analytics
-    if `collect`; its ClientReports and a function that connects a client,
-    one that serves `.session/analytics` with `analytics`."""
+async def _relay(collector, monkeypatch, use_quic=True, collect=True,
+                 serve=False, **kw):
+    """The relay in this process with --otlp, --collect-session-analytics
+    if `collect` and minimal --session-analytics if `serve`; its
+    ClientReports and a function that connects a client, one that serves
+    `.session/analytics` with `analytics`. connect.server is the relay's."""
     _reset_relay_state()
+    monkeypatch.setattr(relay, "_session_analytics", serve)
+    monkeypatch.setattr(relay, "_session_analytics_interval", 2.0)
+    monkeypatch.setattr(relay, "_session_analytics_sets", "minimal")
+    monkeypatch.setattr(relay, "_session_analytics_delivery", "stream")
     events = RelayEvents(otlp.settings(collector.url, {}), port=1, version="v",
                          ids=itertools.count(1),
                          counters=relay._subscription_counters,
                          members=relay._report_members, interval=0, **kw)
     events.exporter._flush_s = 0.05
     events.exporter.start()
-    reports = ClientReports(events) if collect else None
+    reports = (ClientReports(events, on_subscribed=relay._request_reports)
+               if collect else None)
     monkeypatch.setattr(relay, "_events", events)
     monkeypatch.setattr(relay, "_client_reports", reports)
     port = free_udp_port()
@@ -84,6 +101,7 @@ async def _relay(collector, monkeypatch, use_quic=True, collect=True, **kw):
         async with client.connect() as s:
             await s.client_session_init()
             yield s
+    connect.server = server
     try:
         yield reports, connect
     finally:
@@ -128,6 +146,12 @@ def _spy(monkeypatch):
 
 def _uids(reports):
     return sorted(s.session_uid for s in reports.sessions)
+
+
+def _end(connect, client):
+    """The relay's end of `client`'s session."""
+    return next(s for s in connect.server._live
+                if s.session_uid == client.session_uid)
 
 
 @contextlib.contextmanager
@@ -285,6 +309,138 @@ async def test_publish_done_ends_the_collection(monkeypatch, caplog):
              if "session analytics ended" in r.getMessage()]
     assert len(ended) == 1 and ended[0].levelno == logging.DEBUG
     assert "PUBLISH_DONE" in ended[0].getMessage()
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_clients_request_changes_its_reports_only(use_quic,
+                                                          monkeypatch):
+    """With --session-analytics too: of two clients serving their reports,
+    one asks for the transport set every 3 s, and only its session's
+    reports from the relay follow. The relay's reports ask for the
+    clients' every 2 s from its collection SUBSCRIBE_OK on, and not on a
+    session that refused it."""
+    served = _serving(monkeypatch, count=10**6)
+    accepted = {}
+    request_reports = relay._request_reports
+
+    def spied(session):
+        accepted[session] = int(time.time() * 1000)
+        request_reports(session)
+    monkeypatch.setattr(relay, "_request_reports", spied)
+    asked = {"metricSets": ["session", "transport"], "reportInterval": 3000}
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True) as (
+                reports, connect):
+            async with connect(True) as a, connect(True) as b, \
+                    connect(False) as refusing:
+                a.report_request = asked
+                viewers = {s: await _Viewer(s).follow()
+                           for s in (a, b, refusing)}
+                ends = {s: _end(connect, s) for s in (a, b, refusing)}
+                await _until(lambda: ends[a].peer_report_request == asked
+                             and len(accepted) == 2)
+                await asyncio.gather(*(v.next(3, 0.05)
+                                       for v in viewers.values()))
+                tracks = {s: e._analytics_track for s, e in ends.items()}
+                assert tracks[a].interval == 3.0
+                assert tracks[b].interval == tracks[refusing].interval == 2.0
+                assert ends[b].peer_report_request is None
+                assert ends[refusing].peer_report_request is None
+        records = _client_reports(c)
+    newest = {s: check_report(v.reports[-1]) for s, v in viewers.items()}
+    assert [s["type"] for s in viewers[a].reports[-1]["sets"]] == [
+        "session", "transport"]
+    for s in (b, refusing):
+        assert [x["type"] for x in viewers[s].reports[-1]["sets"]] == [
+            "session"]
+    assert newest[a]["transport"][0]["bytesSent"] > 0
+    # The clients' bodies reach the collector as served.
+    assert records and {body for _, body in records} <= {
+        body.decode() for s in (a, b) for body in served[s]}
+    first = next(i for i, body in enumerate(served[a])
+                 if b'"reportRequest"' in body)
+    assert all(b'"reportRequest"' in body for body in served[a][first:])
+    assert not any(b'"reportRequest"' in body for body in served[b])
+    # Only the server end reports as a relay.
+    assert "relay" not in json.loads(served[a][-1])["reporter"]
+    assert viewers[a].reports[-1]["reporter"]["relay"] is True
+    # The relay's own request, only after its SUBSCRIBE was accepted.
+    assert set(accepted) == {ends[a], ends[b]}
+    for s in (a, b):
+        at = accepted[ends[s]]
+        for r in viewers[s].reports:
+            if "reportRequest" in r:
+                assert r["reportRequest"] == {"reportInterval": 2000}
+                assert r["generatedAt"] >= at
+            else:
+                assert r["generatedAt"] <= at
+        assert "reportRequest" in viewers[s].reports[-1]
+    assert ends[refusing].report_request is None
+    assert not any("reportRequest" in r for r in viewers[refusing].reports)
+
+
+def _with_request(value):
+    def edit(index, body):
+        extra = value(index)
+        return body if extra is None else body[:-1] + extra + b"}"
+    return edit
+
+
+@requires_certs
+async def test_a_bad_request_is_counted_and_collection_goes_on(monkeypatch,
+                                                               caplog):
+    """A request that is not JSON, or not a map, is ignored and counted,
+    with one DEBUG line; every report is still sent on as received."""
+    requests = {1: b',"reportRequest":{"metricSets":}',
+                2: b',"reportRequest" : [1]',
+                3: b',"reportRequest":{"metricSets":["transport"]}'}
+    served = _serving(monkeypatch, edit=_with_request(requests.get))
+    with Collector() as c, capture_log(caplog), _debug():
+        async with _relay(c, monkeypatch) as (reports, connect), \
+                connect(True) as a:
+            await _until(lambda: len(_client_reports(c)) == REPORTS)
+            end = _end(connect, a)
+            assert reports.bad_requests == 2
+            assert reports.sessions[end].bad_requests == 2
+            # A report without one keeps the request.
+            assert end.peer_report_request == {"metricSets": ["transport"]}
+        records = _client_reports(c)
+    assert sorted(body for _, body in records) == sorted(
+        body.decode() for body in served[a])
+    lines = [r for r in caplog.records
+             if "reportRequest ignored" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelno == logging.DEBUG
+    assert lines[0].getMessage().startswith("relay: session 1:")
+
+
+def test_the_scan_reads_only_the_request():
+    class Sink:
+        got = []
+
+        def client_report(self, body, session_id, session_uid):
+            self.got.append(body)
+    reports = ClientReports(Sink())
+    session = object.__new__(_MOQTSessionMixin)
+    c = _Collection(7)
+    on_object = reports._on_object(session, c, None)
+    asked = {"metricSets": ["transport"], "reportInterval": 3000}
+    for body, want, bad in (
+            (b'{"version":"1","sets":[]}', None, 0),
+            (b'{"version":"1","reportRequest" :\n {"metricSets":'
+             b'["transport"],"reportInterval":3000},"sets":[]}', asked, 0),
+            # No request keeps the last.
+            (memoryview(b'{"sets":[]}'), asked, 0),
+            # Not a key.
+            (b'{"sets":[],"note":"reportRequest"}', asked, 0),
+            (b'{"reportRequest":[1],"sets":[]}', asked, 1),
+            (b'{"sets":[],"reportRequest":{"a":', asked, 2),
+            (b'{"reportRequest":{},"sets":[]}', None, 2)):
+        on_object(SimpleNamespace(payload=body))
+        assert session.peer_report_request == want, body
+        assert reports.bad_requests == c.bad_requests == bad
+        assert Sink.got[-1] == bytes(body)
+        assert Sink.got[-1].__class__ is bytes
 
 
 def test_flag_and_config(tmp_path):
