@@ -303,8 +303,9 @@ async def test_reports(monkeypatch):
         f"inbound-track:1:{pub_req}", "active", False)
     outbound = sets[f"outbound-track:2:{sub_req}"]
     assert (outbound["subscriptions"], outbound["objectsDropped"]) == (1, 0)
-    assert "objectsSent" not in outbound
     sent = sets[f"subscription:2:{sub_req}"]
+    assert 0 < outbound["objectsSent"] == sent["objectsSent"]
+    assert 0 < outbound["bytesSent"] == sent["bytesSent"]
     assert (sent["trackId"], sent["requestId"], sent["state"], sent["paused"],
             sent["priority"], sent["totalPauseTime"]) == (
         f"outbound-track:2:{sub_req}", sub_req, "active", False, 128, 0)

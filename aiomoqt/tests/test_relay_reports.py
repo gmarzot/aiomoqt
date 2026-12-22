@@ -61,7 +61,7 @@ def _members(session, request_id, key, sending, sub):
     return None, {"objectsReceived": 40, "bytesReceived": 4000}, {}
 
 
-async def _relay_sets(now_ms, served, turn):
+async def _relay_sets(now_ms, served, turn, dropped):
     return {"tracks": 1, "bytesReceived": 4000}, [relay_events.metric_set(
         "relay-track", "relay-track:live/show/video", now_ms,
         namespace=["live", "show"], trackName="video", objectsReceived=40,
@@ -372,7 +372,7 @@ def test_a_session_with_many_subscriptions_is_built_in_slices(monkeypatch):
     """At most one subscription's two sets, or one relay-wide set, are
     encoded between two turns of the loop, and parts are sent a turn
     apart; the session's sets still go in one part."""
-    async def relay_sets(now_ms, served, turn):
+    async def relay_sets(now_ms, served, turn, dropped):
         return {}, [relay_events.metric_set(
             "relay-track", f"relay-track:{i}", now_ms, namespace=["n"],
             trackName=str(i)) for i in range(300)]
@@ -411,6 +411,7 @@ def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
             self.downstream = Viewers([None] * 3000)
             self._objects_in = self._objects_out = 10
             self._bytes_in = self._bytes_out = 1000
+            self._dropped_done, self._expired_done = 5, 2
 
     tracks = {t.key: t for t in map(Track, range(2))}
     for name, value in (("_tracks", tracks), ("_announced", {}),
@@ -431,13 +432,20 @@ def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
         between[0] = 0
     monkeypatch.setattr(sets, "_track_set", counted)
     served = {(_NS, b"t0"): set(range(3000))}
-    members, out = asyncio.run(sets(1, served, turn))
+    live = {(_NS, b"t0"): [4, 1]}
+    members, out = asyncio.run(sets(1, served, turn, live))
     assert max(built) == 1 and len(built) == 2
     assert [x["subscribers"] for x in out] == [3000, 0]
     assert (members["subscriptions"], members["tracks"]) == (6000, 2)
+    # Lanes ended, and those live.
+    assert [(x["objectsDropped"], x["objectsExpired"]) for x in out] == [
+        (9, 3), (5, 2)]
+    assert (members["objectsDropped"], members["objectsExpired"]) == (14, 5)
     del tracks[(_NS, b"t1")]
-    members, out = asyncio.run(sets(2, served, turn))
+    members, out = asyncio.run(sets(2, served, turn, live))
     assert out[-1]["ended"] is True and members["bytesReceived"] == 2000
+    # A track gone keeps its drops in the relay's.
+    assert (members["objectsDropped"], members["objectsExpired"]) == (14, 5)
 
 
 def test_no_first_object_time_for_datagrams(monkeypatch):
@@ -472,7 +480,7 @@ def test_report_records_are_sent_whole():
     """Scope, event name and attributes; the body as built, past 2 KB, and
     not scrubbed, unlike a log line."""
     with Collector() as c:
-        async def relay_sets(now_ms, served, turn):
+        async def relay_sets(now_ms, served, turn, dropped):
             return {}, [relay_events.metric_set(
                 "relay-track", f"relay-track:{i}", now_ms,
                 namespace=["203.0.113.7"], trackName="token=x" * 20)
@@ -499,3 +507,19 @@ def test_report_records_are_sent_whole():
         "report.version": "draft-00", "report.sequence": 0,
         "report.part": 1, "report.parts": 1}
     assert line["body"]["stringValue"] == "from 203.0.113.0/24"
+
+
+def test_an_ended_lanes_drops_stay_with_its_track():
+    """A lane's dropped and expired objects move to its track once, at
+    stop() or its task's exit, whichever comes first."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    lane = object.__new__(relay._RelayLane)
+    track = types.SimpleNamespace(
+        _lanes={lane}, _shed_done=0, _dropped_done=0, _expired_done=0,
+        _fanout_leave_session=lambda *a: None)
+    lane.track, lane._sid, lane._time_due, lane._stalled = track, 1, None, False
+    lane.shed, lane.expired, lane.shed_bytes = 3, 2, 300
+    relay._RelayLane._exit(lane)
+    relay._RelayLane._exit(lane)
+    assert (track._dropped_done, track._expired_done,
+            track._shed_done) == (5, 2, 300)
