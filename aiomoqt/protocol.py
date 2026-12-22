@@ -74,6 +74,7 @@ from aiopquic.asyncio.webtransport import (
 
 if TYPE_CHECKING:
     from .delivery import FillPlace
+    from .session_analytics import SessionAnalytics
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -187,9 +188,9 @@ class MOQTPeer:
     _concurrent_subscribes = True
     # Serve this end's `.session` metrics track to each peer (d18+).
     session_metrics = False
-    # Serve each peer the `.session` analytics track (d18+) with the metric
-    # sets session_analytics(session, now_ms) adds to the session's own.
-    session_analytics: Optional[Callable[[Any, int], List[Dict]]] = None
+    # Serve each peer the `.session` analytics track (d18+) as this sets
+    # out.
+    session_analytics: Optional["SessionAnalytics"] = None
 
     def __init__(self, libquicr_compat: bool = False,
                  tx_max_inflight_bytes: Optional[int] =

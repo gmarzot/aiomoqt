@@ -21,30 +21,41 @@ Subscribe as to any track, and skip the empty end-of-group objects:
 The relay never forwards the request, and the track is in neither its
 cache, its discovery replies nor `status.json`.
 
+## Settings
+
+| Flag (`--config` key) | Default | |
+|---|---|---|
+| `--session-analytics-interval SEC` | 2 | Seconds between reports, at least 1 |
+| `--session-analytics-sets minimal\|full` | minimal | What a report holds (below) |
+| `--session-analytics-delivery stream\|datagram` | stream | `datagram`: a report that fits one QUIC datagram goes as one, others on a stream |
+
 ## Sending
 
-One JSON report per group, about once a second, only while the peer is
-subscribed at Forward State 1; the Group ID is `generatedAt`. The second
-report comes up to a second later than that, so that sessions which
-subscribed together spread out, and past 100 metric sets the interval
-grows in proportion. A pause or a new subscription does not bring the next
-report forward. Reports have publisher priority 255 and are sent after
-media whatever their subscriber priority. While one is still unsent, the
-next is skipped.
+One JSON report per group, every `--session-analytics-interval`, only
+while the peer is subscribed at Forward State 1; the Group ID is
+`generatedAt`. The second report comes up to one interval later than that,
+so that sessions which subscribed together spread out, and past 100
+metric sets the interval grows in proportion. A pause or a new
+subscription does not bring the next report forward. Reports have
+publisher priority 255, and on streams are sent after media whatever their
+subscriber priority. While one is still unsent, the next is skipped.
 
 ## Report
 
-`reporter.role` is `relay`; `reporter.id` is random per session. Members
-the relay cannot measure as defined are absent.
+The reporter is `{"id": ..., "relay": true}`. Its id is the relay's: that
+of its `--otlp` Metric Reports, else one made the same way (instance name
+and 8 random hex digits) for the relay's run. Set ids carry the session's
+number N, the one the relay's `--otlp` records and `sessions.json` use.
+Members the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session` | `transportId`, `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `sessionUid` |
-| `transport` | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `cwnd`, `bytesInFlight`; `availableBitrate` with `--cc-algo` bbr or bbr1, their bandwidth estimate |
-| `subscription`, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `requestId`, `state`, `forward`, `priority`, `groupOrder` if the peer asked for one, `objectsDropped`, `queuedObjects`, `queuedBytes` |
+| `session:N` | minimal: `state` (`established`, or `draining` after GOAWAY), `sessionUid`; full: also `role` (`server`), `transportId`, `version`, `binding` |
+| `transport:N`, full only | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate) |
+| `subscription:N:REQUEST_ID`, full only, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority`, `groupOrder` if the peer asked for one; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
 
 - The transport counters are those of the connection's current path. On a
-  new path they start over, under a new set `id`.
+  new path they start over, under a new set id (`transport:N:2`).
 - `objectsDropped` counts objects the relay shed or let expire before
   writing them to the transport, not those in a stream it reset later.
 - `queuedObjects` and `queuedBytes` are what waits in the relay's send
@@ -52,9 +63,8 @@ the relay cannot measure as defined are absent.
   1,000 queued items.
 - Objects with a status, such as End of Group, count as objects.
 - `packetsSent` is absent: picoquic reports packet numbers used, some of
-  them skipped. So are `objectsObserved`, `objectsForwarded`,
-  `bytesForwarded` and `lastForwardAge`, which need a count per object
-  sent, and `bytesDropped`, as the relay's count includes overhead.
+  them skipped. So is `bytesDropped`, as the relay's count includes
+  overhead.
 
 `sessionUid` is the random 64-bit integer the relay makes for each session
 and sends in its SETUP (an even-type Setup Option, SESSION_UID, provisional

@@ -188,6 +188,7 @@ import queue
 import random
 import secrets
 import signal
+import socket
 import sys
 import time
 import tomllib
@@ -428,8 +429,12 @@ LANE_MARK_S = 0.05
 LANE_MARKS = 100
 # --trace-subscribers: count what each subscription is sent.
 _trace_subscribers = False
-# --session-analytics: serve each session its `.session/analytics` track.
+# --session-analytics: serve each session its `.session/analytics` track,
+# with --session-analytics-interval, -sets and -delivery.
 _session_analytics = False
+_session_analytics_interval = 2.0
+_session_analytics_sets = "minimal"
+_session_analytics_delivery = "stream"
 # Queued items up to which its reports add up `queuedBytes`.
 QUEUED_BYTES_SCAN = 1000
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
@@ -439,6 +444,9 @@ _fanout = False
 _fanout_paused = False
 # --otlp: the relay's relay_events.RelayEvents; None when off.
 _events: Any = None
+# --collect-session-analytics: relay_client_reports.ClientReports; None when
+# off.
+_client_reports: Any = None
 # --guard: per-address limits, None when off.
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
@@ -1013,7 +1021,8 @@ class _Downstream:
                  "fills", "filling", "range_params", "filters", "lane",
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
-                 "reply_start", "key", "streams_before", "restart")
+                 "reply_start", "key", "streams_before", "restart",
+                 "report_fixed")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -1068,6 +1077,8 @@ class _Downstream:
         # What its lane sent, counted with --trace-subscribers.
         self.objects_sent = self.bytes_sent = 0
         self.largest_sent = None
+        # --session-analytics: its set's id and fixed members.
+        self.report_fixed = None
 
     def take_timeout(self, params) -> bool:
         """Record the OBJECT_ and (d18+) SUBGROUP_DELIVERY_TIMEOUT a
@@ -7184,10 +7195,28 @@ def parse_args(argv=None):
     parser.add_argument("--session-analytics", action="store_true",
                         help="Experimental, d18+: serve each session that "
                              "subscribes to it a .session/analytics track, "
-                             "a JSON report about that session only, about "
-                             "once a second: its transport as the relay "
-                             "measures it and its subscriptions' queues. "
-                             "Default: off")
+                             "a JSON report about that session only every "
+                             "--session-analytics-interval. Default: off")
+    parser.add_argument("--session-analytics-interval", type=float,
+                        default=_session_analytics_interval, metavar="SEC",
+                        help="--session-analytics: seconds between "
+                             "reports, at least 1. Default: "
+                             f"{_session_analytics_interval:g}")
+    parser.add_argument("--session-analytics-sets",
+                        choices=("minimal", "full"),
+                        default=_session_analytics_sets,
+                        help="--session-analytics: minimal, the session "
+                             "set with the session UID; full, also the "
+                             "transport set as the relay measures it and a "
+                             "set for each of the session's subscriptions. "
+                             f"Default: {_session_analytics_sets}")
+    parser.add_argument("--session-analytics-delivery",
+                        choices=("stream", "datagram"),
+                        default=_session_analytics_delivery,
+                        help="--session-analytics: datagram sends a report "
+                             "that fits one QUIC datagram as a datagram, "
+                             "others on a stream. Default: "
+                             f"{_session_analytics_delivery}")
     parser.add_argument("--fanout", action="store_true",
                         help="Experimental: write a subgroup's later objects "
                              "to the subscribers in step on it with one "
@@ -7295,6 +7324,11 @@ def parse_args(argv=None):
                              "reads it can send reports in the session's "
                              "name: only for a private collector. Default: "
                              "off")
+    parser.add_argument("--collect-session-analytics", action="store_true",
+                        help="Experimental, d18+, needs --otlp: SUBSCRIBE to "
+                             "each client session's .session/analytics and "
+                             "send each report it serves, as received, as "
+                             "one OTLP record. Default: off")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -8374,6 +8408,35 @@ def _answered(handler):
     return _wrapped if _events is None else _events.handling(_wrapped)
 
 
+# --session-analytics without --otlp: the relay's reporter id for this run.
+_reporter_id: str | None = None
+
+
+def _analytics_reporter_id(port: int) -> str:
+    """The reporter id of the relay's --otlp reports; without them, one
+    made the same way, from the instance name, once a run."""
+    global _reporter_id
+    from aiomoqt.tools.relay_events import reporter_id
+    if _events is not None:
+        reports = _events.reports
+        return (reports.reporter_id if reports is not None
+                else reporter_id(_events.name, _events.boot_id[:8]))
+    if _reporter_id is None:
+        from aiomoqt.utils.otlp import resource_attributes
+        found = resource_attributes({"service.instance.id": None,
+                                     "host.name": socket.gethostname()})
+        name = found["service.instance.id"] or f"{found['host.name']}:{port}"
+        _reporter_id = reporter_id(str(name), secrets.token_hex(4))
+    return _reporter_id
+
+
+def _analytics_session_number(session) -> int:
+    """A session's number in its --session-analytics set ids: the one its
+    --otlp records and the dashboard use, given now if it has none."""
+    _watch_session(session)
+    return _report_session_id(session)
+
+
 class _RelayServer(MOQTServer):
     """Gives each session a SESSION_UID, before its SETUP goes out."""
 
@@ -8407,8 +8470,16 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     server._concurrent_subscribes = False
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
-        from aiomoqt import session_analytics  # noqa: F401
-        server.session_analytics = _subscription_sets
+        from aiomoqt.session_analytics import SessionAnalytics
+        server.session_analytics = SessionAnalytics(
+            sets=_subscription_sets, full=_session_analytics_sets == "full",
+            interval=_session_analytics_interval,
+            datagrams=_session_analytics_delivery == "datagram",
+            reporter_id=_analytics_reporter_id(port),
+            session_number=_analytics_session_number)
+    if _client_reports is not None:
+        server.register_session_handler(
+            partial(_collect_reports, _client_reports))
     server.register_handler(
         MOQTMessageType.PUBLISH_NAMESPACE, _answered(_on_publish_namespace))
     server.register_handler(
@@ -8431,6 +8502,16 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     server.register_handler(
         D18MessageType.SUBSCRIBE_TRACKS, _answered(_on_subscribe_tracks))
     return server
+
+
+def _collect_reports(reports, session) -> None:
+    """--collect-session-analytics: ask a client session that has set up
+    for its reports, until it closes. The watchdog's sessions are not
+    asked."""
+    sid = None if _events is None else _events.session_id(session)
+    if sid is not None and reports.attach(session, sid, session.session_uid):
+        session._moqt_session_closed.add_done_callback(
+            lambda _closed: reports.detach(session))
 
 
 # Tasks kept alive for the life of the process.
@@ -8878,25 +8959,33 @@ def _queued_payload(lane):
                if it[0].__class__ is not str)
 
 
-def _subscription_sets(session, now_ms: int) -> list[dict]:
-    """The `subscription` metric sets of a session's own subscriptions, for
-    its `.session/analytics` track. Reads state, counts nothing."""
-    from aiomoqt.media.analytics import metric_set
+def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
+    """The `subscription` sets of session `n`'s own subscriptions, for its
+    `.session/analytics` track, with the members its --otlp reports carry.
+    Reads state, counts nothing."""
     sets = []
     # The session's own table of what it is served: no walk over the tracks.
     for d in list(session._prio_holders or ()):
         if d.__class__ is not _Downstream:
             continue
-        ns, name = _text_name(d.key)
-        lane = d.lane
-        sets.append(metric_set(
-            "subscription", f"R{d.request_id}", now_ms, namespace=ns,
-            trackName=name, sessionId="S1", requestId=d.request_id,
-            state="active", forward=bool(d.forward), priority=d.priority,
-            groupOrder=_GROUP_ORDERS.get(d.group_order),
-            objectsDropped=lane.shed + lane.expired if lane else 0,
-            queuedObjects=lane.objects if lane else 0,
-            queuedBytes=_queued_payload(lane) if lane else 0))
+        fixed = d.report_fixed
+        if fixed is None:
+            ns, name = _text_name(d.key)
+            members = {"namespace": ns, "trackName": name,
+                       "sessionId": f"session:{n}",
+                       "requestId": d.request_id}
+            d.report_fixed = fixed = (
+                f"subscription:{n}:{d.request_id}",
+                {k: v for k, v in members.items() if v is not None})
+        s = {"type": "subscription", "id": fixed[0], "timestamp": now_ms,
+             **fixed[1], "state": "active", "paused": not d.forward,
+             "priority": d.priority}
+        order = _GROUP_ORDERS.get(d.group_order)
+        if order is not None:
+            s["groupOrder"] = order
+        _, _, members = _report_members(session, d.request_id, d.key, True, d)
+        s.update((k, v) for k, v in members.items() if v is not None)
+        sets.append(s)
     return sets
 
 
@@ -9518,8 +9607,9 @@ def _start_log_dir(log_dir: str) -> None:
 
 
 def _start_otlp(args) -> None:
-    """--otlp: send the log and the sessions' events to a collector."""
-    global _events
+    """--otlp: send the log and the sessions' events to a collector, and
+    with --collect-session-analytics the clients' reports."""
+    global _events, _client_reports
     from aiomoqt.tools.relay_events import RelayEvents
     from aiomoqt.utils import otlp
     try:
@@ -9541,10 +9631,15 @@ def _start_otlp(args) -> None:
     atexit.register(_stop_otlp)
     if args.otlp_stats_interval:
         _background.add(asyncio.create_task(_events.run()))
+    if args.collect_session_analytics:
+        from aiomoqt.tools.relay_client_reports import ClientReports
+        _client_reports = ClientReports(_events)
     logger.info(f"relay: otlp: sending to {_events.exporter.to.url}, log "
                 f"level {args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
-                f"{'on' if args.otlp_session_uid else 'off'}")
+                f"{'on' if args.otlp_session_uid else 'off'}, clients' "
+                f"session analytics "
+                f"{'on' if _client_reports is not None else 'off'}")
 
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
@@ -11105,14 +11200,28 @@ def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
                       else _draining.report())
 
 
+def _take_session_analytics(args) -> None:
+    """--session-analytics and its settings, for _build_server."""
+    global _session_analytics, _session_analytics_interval
+    global _session_analytics_sets, _session_analytics_delivery
+    if args.session_analytics_interval < 1:
+        sys.exit("error: --session-analytics-interval must be at least 1")
+    _session_analytics = args.session_analytics
+    _session_analytics_interval = args.session_analytics_interval
+    _session_analytics_sets = args.session_analytics_sets
+    _session_analytics_delivery = args.session_analytics_delivery
+
+
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
     global _upstream_resubscribe
-    global _active_rules, _fanout, _session_analytics
+    global _active_rules, _fanout
     global _draining, _drain_args
     args = parse_args()
+    if args.collect_session_analytics and args.otlp is None:
+        sys.exit("error: --collect-session-analytics needs --otlp")
     _trace_subscribers = args.trace_subscribers
-    _session_analytics = args.session_analytics
+    _take_session_analytics(args)
     if args.fanout and not _has_fanout():
         sys.exit("error: --fanout needs aiopquic with fanout() "
                  "(aiopquic.fanout); this aiopquic has none")
