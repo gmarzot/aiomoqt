@@ -63,13 +63,14 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   each session
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
-analytics         draft-marzot-moq-client-analytics Metric Reports (long only).
-                  Catalog publishers: --analytics --analytics-collector
-                  --analytics-namespace --analytics-track
-                  --analytics-interval --analytics-sets
+analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
+                  sent only when the flags ask. Catalog publishers:
+                  --analytics --analytics-collector --analytics-namespace
+                  --analytics-track --analytics-interval --analytics-sets
                   (add_analytics_request). Catalog subscribers:
-                  --analytics auto|off --analytics-allow
-                  (add_analytics_reporting)
+                  --analytics auto|off (default off) --analytics-allow
+                  (add_analytics_reporting). Both: --simulate-player adds
+                  modelled values, marked simulated
 payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
@@ -800,6 +801,15 @@ def add_analytics_request(p):
                    help='Comma-separated metric set types subscribers are '
                         f'asked for (default: {",".join(a.VIEWER_SETS)}); '
                         'implies --analytics')
+    _add_simulate_player(p)
+
+
+def _add_simulate_player(p):
+    p.add_argument('--simulate-player', action='store_true',
+                   help='Add values modelled from object counts, the '
+                        'catalog or a playout model (frames, frame size, '
+                        'jitter, playback) to Metric Reports, marked '
+                        'simulated; for testing')
 
 
 def check_analytics_request(parser, args) -> None:
@@ -830,14 +840,16 @@ def check_analytics_request(parser, args) -> None:
 
 def add_analytics_reporting(p):
     """Catalog subscribers: report as the catalog's analytics entry asks."""
-    p.add_argument('--analytics', choices=('auto', 'off'), default='auto',
-                   help='auto: send Metric Reports (draft-marzot-moq-'
-                        'analytics) when the catalog asks for them; off: '
-                        'never (default: auto)')
+    p.add_argument('--analytics', choices=('auto', 'off'), default='off',
+                   help='auto: send Metric Reports (draft-marzot-moq-client-'
+                        'analytics) where and as the catalog asks for them; '
+                        'off: never, also when the catalog asks (default: '
+                        'off)')
     p.add_argument('--analytics-allow', action='append', default=None,
                    metavar='HOST',
                    help='A collector host the catalog may send reports to '
                         'besides the relay\'s own; * for any. Repeatable')
+    _add_simulate_player(p)
 
 
 def add_split_role(p):

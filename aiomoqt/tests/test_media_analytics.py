@@ -1,14 +1,16 @@
 """Metric Reports (draft-marzot-moq-client-analytics) from pub_media and
-sub_media: the report model, the catalog request, the flags, and both
-reporters' reports reaching a subscriber through aiomoqt-relay over raw
-QUIC and WebTransport at d20 and d22; the collector named by the
-catalog on a second relay; the Forward State 0 hold and its resume."""
+sub_media: the report model, set ids, loss and repeats as defined, the
+catalog request, the flags, and both reporters' reports reaching a
+subscriber through aiomoqt-relay over raw QUIC and WebTransport at d20
+and d22; the collector named by the catalog on a second relay; the
+Forward State 0 hold and its resume; reporting across a GOAWAY move."""
 import asyncio
 import base64
 import contextlib
 import json
 import math
 import re
+import signal
 
 import pytest
 
@@ -17,11 +19,14 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.media import analytics
 from aiomoqt.media.analytics import AnalyticsReporter
 from aiomoqt.media.catalog import Catalog
+from aiomoqt.media import order as order_mod
+from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages import RequestOk
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
+from aiomoqt.tests.test_goaway_follow import net  # noqa: F401  (fixture)
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
 from aiomoqt.tools import moq_interop_relay as relay
@@ -30,7 +35,9 @@ from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import ParamType
 
 _PUB_SETS = {'session', 'transport', 'outbound-track', 'media-source'}
-_SUB_SETS = {'session', 'transport', 'inbound-track', 'inbound-media'}
+_SUB_SETS = {'session', 'transport', 'inbound-track', 'subscription',
+             'inbound-media'}
+_SIM = 'net.marzresearch.aiomoqt.simulated'
 
 
 # -- model ---------------------------------------------------------------------
@@ -52,16 +59,147 @@ def test_reporter_id_is_16_random_hex_digits():
 def test_report_shape_and_set_filter():
     r = AnalyticsReporter(
         None, 'a/analytics/%reporterId%', 'subscriber',
-        lambda now: [analytics.metric_set('session', 'S1', now),
+        lambda now: [analytics.metric_set('session', 'session:1', now),
                      analytics.metric_set('relay', 'R1', now)],
         metric_sets=('session',), reporter_id='0123456789abcdef')
     assert r.namespace == 'a/analytics/0123456789abcdef'
     assert r.trackname == 'analytics' and r.priority == 255
     assert r.report(7) == {
-        'version': 'draft-00',
-        'reporter': {'id': '0123456789abcdef', 'role': 'subscriber'},
+        'version': 'draft-00', 'reporter': {'id': '0123456789abcdef'},
         'generatedAt': 7, 'sequence': 0,
-        'sets': [{'type': 'session', 'id': 'S1', 'timestamp': 7}]}
+        'sets': [{'type': 'session', 'id': 'session:1', 'timestamp': 7}]}
+    # Moved on: the same id, the sequence goes on; modelled values marked.
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                          lambda now: [], reporter_id='0123456789abcdef',
+                          sequence=12, simulated=True)
+    assert r.report(8) == {
+        'version': 'draft-00',
+        'reporter': {'id': '0123456789abcdef', _SIM: True},
+        'generatedAt': 8, 'sequence': 12, 'sets': []}
+
+
+def test_labels_and_extension_names():
+    assert analytics.label('inbound-track', 2, 'video') == (
+        'inbound-track:2:video')
+    assert analytics.label('subscription', 1, 4) == 'subscription:1:4'
+    assert analytics.ext('objectsRepaired') == (
+        'net.marzresearch.aiomoqt.objectsRepaired')
+    assert analytics.SIMULATED == _SIM
+
+
+def test_inbound_counters_count_distinct_objects_and_repeats():
+    c = analytics.InboundCounters()
+    for g, o in [(0, 0), (0, 1), (0, 1), (1, 0), (0, 0), (1, 0)]:
+        c.record('v', g, o, 100)
+    assert c.snapshot('v') == {
+        'objectsReceived': 3, 'bytesReceived': 300, 'groupsReceived': 2,
+        'duplicateCount': 3, 'largestLocation': {'group': 1, 'object': 0}}
+    # A track that starts over: its Locations are new again.
+    c.restart('v')
+    c.record('v', 0, 0, 100)
+    assert c.snapshot('v')['objectsReceived'] == 4
+    assert c.snapshot('none') == {'objectsReceived': 0, 'bytesReceived': 0,
+                                  'groupsReceived': 0, 'duplicateCount': 0}
+
+
+def test_inbound_counters_out_of_order_and_a_group_that_never_ends():
+    c = analytics.InboundCounters()
+    # Joined mid-group, gaps filled out of order, then repeats of each.
+    for o in (5, 6, 9, 7, 3, 4, 8, 2):
+        c.record('v', 0, o, 1)
+    for o in range(2, 10):
+        c.record('v', 0, o, 1)
+    snap = c.snapshot('v')
+    assert (snap['objectsReceived'], snap['duplicateCount']) == (8, 8)
+    assert c._tracks['v'][6][0] == [2, 10]
+    # Every other object lost in a long group: the runs kept are capped,
+    # and the newest still tell a repeat.
+    c = analytics.InboundCounters()
+    for o in range(0, 100_000, 2):
+        c.record('v', 0, o, 1)
+    assert len(c._tracks['v'][6][0]) == 2 * analytics.InboundCounters.RUNS
+    c.record('v', 0, 99_998, 1)
+    c.record('v', 0, 99_999, 1)
+    snap = c.snapshot('v')
+    assert (snap['objectsReceived'], snap['duplicateCount']) == (50_001, 1)
+
+
+def test_order_counts_an_object_late_only_after_counting_it_lost():
+    order = MediaOrder(hold_s=0.5)
+    for o in (0, 1, 3):
+        order.push(0, o, o, 0.0)
+    order.timeout(1.0)
+    assert order.skipped_objects == 1 and order.lost_late == 0
+    order.push(0, 2, 2, 1.1)
+    order.push(0, 2, 2, 1.2)
+    order.push(0, 1, 1, 1.3)
+    # The order's own `late` takes repeats too.
+    assert order.lost_late == 1 and order.late == 3
+    # A group joined past its head: the objects before are lost.
+    order.push(2, 1, 1, 1.4)
+    order.timeout(2.0)
+    order.push(2, 0, 0, 2.1)
+    assert order.skipped_objects == 2 and order.lost_late == 2
+
+
+def test_order_keeps_lost_runs_of_the_newest_groups_only():
+    order = MediaOrder(hold_s=0.5)
+    order.push(0, 0, 0, 0.0)
+    now = 0.0
+    # Each group joined past its first two objects, which never come.
+    for g in range(1, 201):
+        now += 1.0
+        order.push(g, 2, 2, now)
+        order.timeout(now + 0.6)
+    assert len(order._lost) == order_mod.LOST_GROUPS
+    # Too old to be remembered: late, not counted lost-then-late.
+    order.push(1, 0, 0, now)
+    assert order.lost_late == 0
+    # Within the newest groups: counted once, and the run splits.
+    order.push(200, 0, 0, now)
+    order.push(200, 0, 0, now)
+    assert order.lost_late == 1 and order._lost[200] == [(1, 2)]
+    order.push(200, 1, 1, now)
+    assert order.lost_late == 2 and 200 not in order._lost
+
+
+class _Session:
+    def __init__(self, **kw):
+        self.negotiated_draft, self._is_wt, self._close_err = 22, False, None
+        self._is_client, self.session_uid = True, None
+        self.stats = {}
+        self.__dict__.update(kw)
+
+    def _path_stats(self):
+        return self.stats
+
+
+def test_session_sets_ids_role_uid_and_a_new_path():
+    s = _Session(session_uid=0x0123456789abcdef, stats={
+        'bytes_sent': 900, 'bytes_received': 5000, 'lost': 3, 'sent': 40,
+        'rtt': 20_000, 'rtt_sample': 21_000, 'cwin': 15000})
+    sets = analytics.SessionSets(s, 3, 0.25)
+    session, transport = sets(1000)
+    assert session == {
+        'type': 'session', 'id': 'session:3', 'timestamp': 1000,
+        'role': 'client', 'transportId': 'transport:3',
+        'version': 'draft-22', 'binding': 'quic', 'state': 'established',
+        'setupTime': 0.25, 'sessionUid': '0123456789abcdef'}
+    assert transport == {
+        'type': 'transport', 'id': 'transport:3', 'timestamp': 1000,
+        'sessionId': 'session:3', 'bytesSent': 900, 'bytesReceived': 5000,
+        'packetsLost': 3, 'latestRtt': 0.021, 'smoothedRtt': 0.02,
+        'congestionWindow': 15000}
+    # picoquic starts its counters over on a new path: so does the set.
+    s.stats = {'bytes_sent': 10, 'bytes_received': 20, 'lost': 0}
+    session, transport = sets(2000)
+    assert transport['id'] == session['transportId'] == 'transport:3:2'
+    # No RTT sample yet: picoquic's initial values are not reported.
+    assert 'smoothedRtt' not in transport
+    s.stats = {'bytes_sent': 50, 'bytes_received': 90, 'lost': 0}
+    assert sets(3000)[1]['id'] == 'transport:3:2'
+    server = _Session(_is_client=False)
+    assert analytics.SessionSets(server, 1)(0)[0]['role'] == 'server'
 
 
 def _catalog_entry(**kw):
@@ -127,50 +265,208 @@ class _Stub:
         self.__dict__.update(kw)
 
 
-def test_sub_media_msfts_sets():
-    """An mpeg2ts track played out on its PCR: loss, lateness and repair
-    on inbound-track, PCR jitter on inbound-media, the playout model's
-    breaks, re-syncs and late packets on playback."""
-    from aiomoqt.media.order import MediaOrder
+def _msfts_metrics(simulate):
+    """_SubMetrics of an mpeg2ts track played out on its PCR, after some
+    loss, lateness, repair and repeats."""
     order = MediaOrder()
-    order.skipped, order.late, order.late_fetched = 3, 2, 1
-    track = _Stub(order=order, repair_s=0.5, repairs=4, repaired=6)
+    order.skipped_objects, order.lost_late, order.late_fetched = 1, 1, 1
+    session = _Session(session_uid=0xfedcba9876543210,
+                       stats={'rtt': 20_000, 'rtt_sample': 20_000,
+                              'lost': 0})
+    track = _Stub(order=order, repair_s=0.5, repairs=1, repaired=2,
+                  namespace='c/f', session=session, request_id=6, end=None,
+                  publish_done=None)
+    # The catalog entry inherits the namespace.
     catalog = Catalog.from_dict({'version': 1, 'tracks': [
-        {'name': 'program-1', 'namespace': 'c/f', 'packaging': 'mpeg2ts',
-         'role': 'video', 'codec': 'avc1.64001f', 'width': 1280}]})
-    sub = _Stub(catalog=catalog, tracks={'program-1': track})
+        {'name': 'program-1', 'packaging': 'mpeg2ts', 'role': 'video',
+         'codec': 'avc1.64001f', 'width': 1280}]})
+    sub = _Stub(catalog=catalog, tracks={'program-1': track}, feeds=None,
+                namespace='c/f')
     model = _Stub(late=7, breaks=2, break_ns=300_000_000, rebuffers=1,
                   last=123)
     lane = _Stub(name='program-1', player=_Stub(
         _jitter=2_500_000.0, buffer_ms=300, model=model))
-    session = _Stub(negotiated_draft=22, _is_wt=False, _close_err=None,
-                    _path_stats=lambda: {'rtt': 20_000, 'lost': 0})
-    inbound = analytics.InboundCounters()
+    m = sub_media._SubMetrics(session, 2, 0.25, sub, lane, simulate)
+    # Counted from here on.
+    order.skipped_objects, order.lost_late, order.late_fetched = 4, 3, 2
+    track.repairs, track.repaired = 5, 8
     for g in range(3):
-        inbound.record('program-1', g, 0, 1316)
-    sets = {s['id']: s for s in sub_media._SubMetrics(
-        session, 0.25, sub, inbound, lane)(1000)}
-    assert sets['S1'] == {'type': 'session', 'id': 'S1', 'timestamp': 1000,
-                          'transportId': 'T1', 'version': 'draft-22',
-                          'binding': 'quic', 'state': 'established',
-                          'setupTime': 0.25}
-    assert sets['T1']['smoothedRtt'] == 0.02 and sets['T1']['packetsLost'] == 0
-    assert 'bytesSent' not in sets['T1']
-    it = sets['IT:program-1']
-    assert it['namespace'] == ['c', 'f']
-    assert (it['objectsReceived'], it['bytesReceived'], it['groupsReceived'],
-            it['largestLocation']) == (3, 3948, 3, {'group': 2, 'object': 0})
-    assert (it['objectsLost'], it['objectsLate'], it['repairRequests'],
-            it['objectsRepaired'], it['objectsRepairedLate']) == (3, 2, 4, 6, 1)
-    im = sets['IM:program-1']
-    assert im['jitter'] == 0.0025 and im['codec'] == 'avc1.64001f'
+        m.inbound.record('program-1', g, 0, 1316)
+    m.inbound.record('program-1', 2, 0, 1316)
+    return {s['id']: s for s in m(1000)}
+
+
+def test_sub_media_msfts_sets():
+    """Only what aiomoqt measures: loss, lateness, repeats and repair on
+    inbound-track and subscription, the session's role and UID; no
+    frames, frame size, jitter or playback."""
+    sets = _msfts_metrics(simulate=False)
+    assert set(sets) == {'session:2', 'transport:2', 'inbound-track:2:program-1',
+                         'subscription:2:6', 'inbound-media:2:program-1'}
+    assert sets['session:2'] == {
+        'type': 'session', 'id': 'session:2', 'timestamp': 1000,
+        'role': 'client', 'transportId': 'transport:2',
+        'version': 'draft-22', 'binding': 'quic', 'state': 'established',
+        'setupTime': 0.25, 'sessionUid': 'fedcba9876543210'}
+    t = sets['transport:2']
+    assert t['smoothedRtt'] == 0.02 and t['packetsLost'] == 0
+    assert 'bytesSent' not in t and 'cwnd' not in t
+    it = sets['inbound-track:2:program-1']
+    assert it == {
+        'type': 'inbound-track', 'id': 'inbound-track:2:program-1',
+        'timestamp': 1000, 'namespace': ['c', 'f'], 'trackName': 'program-1',
+        'sessionId': 'session:2', 'objectsReceived': 3, 'bytesReceived': 3948,
+        'groupsReceived': 3, 'duplicateCount': 1,
+        'largestLocation': {'group': 2, 'object': 0},
+        'objectsLost': 3, 'objectsLate': 2,
+        'net.marzresearch.aiomoqt.objectsRepaired': 6,
+        'net.marzresearch.aiomoqt.objectsRepairedLate': 1}
+    assert sets['subscription:2:6'] == {
+        'type': 'subscription', 'id': 'subscription:2:6', 'timestamp': 1000,
+        'namespace': ['c', 'f'], 'trackName': 'program-1',
+        'sessionId': 'session:2', 'trackId': 'inbound-track:2:program-1',
+        'requestId': 6, 'state': 'active', 'repairRequestCount': 4}
+    assert sets['inbound-media:2:program-1'] == {
+        'type': 'inbound-media', 'id': 'inbound-media:2:program-1',
+        'timestamp': 1000, 'trackId': 'inbound-track:2:program-1',
+        'kind': 'video', 'codec': 'avc1.64001f'}
+
+
+def _swap_metrics(feeds=None):
+    order = MediaOrder()
+    session = _Session(session_uid=1)
+    track = _Stub(order=order, repair_s=0.5, repairs=0, repaired=0,
+                  namespace='c/f', session=session, request_id=6, end=None,
+                  publish_done=None)
+    sub = _Stub(catalog=None, tracks={'live': track}, feeds=feeds,
+                namespace='c/f')
+    m = sub_media._SubMetrics(session, 1, None, sub, _Stub(name='live',
+                                                            player=None))
+    return m, sub, track, session
+
+
+def test_sub_media_counts_go_on_when_a_track_is_replaced():
+    """A name's new track object: inbound-track counts never drop; the
+    new subscription counts its own FETCHes."""
+    m, sub, old, session = _swap_metrics()
+    m.inbound.record('live', 0, 0, 1316)
+    old.order.skipped_objects, old.order.lost_late = 5, 2
+    old.repairs, old.repaired, old.order.late_fetched = 3, 4, 1
+    first = {s['id']: s for s in m(1000)}
+    assert first['subscription:1:6']['repairRequestCount'] == 3
+    # The old track goes on a little after the report, then is replaced.
+    old.order.skipped_objects = 6
+    sub.tracks.pop('live')
+    gone = {s['id']: s for s in m(1500)}
+    assert gone['inbound-track:1:live']['objectsLost'] == 6
+    new = _Stub(order=MediaOrder(), repair_s=0.5, repairs=1, repaired=1,
+                namespace='c/f', session=session, request_id=8, end=None,
+                publish_done=None)
+    new.order.skipped_objects = 1
+    sub.tracks['live'] = new
+    sets = {s['id']: s for s in m(2000)}
+    it = sets['inbound-track:1:live']
+    assert (it['objectsLost'], it['objectsLate']) == (7, 2)
+    assert it['net.marzresearch.aiomoqt.objectsRepaired'] == 5
+    assert sets['subscription:1:8']['repairRequestCount'] == 1
+
+
+def test_sub_media_feed_subscription_has_no_repair_count():
+    feed_sub = _Stub(request_id=4, end=None, publish_done=None)
+    m, _, track, session = _swap_metrics()
+    m.sub.feeds = _Stub(feeds={0: _Stub(session=session, sub=feed_sub)})
+    track.repairs = 2
+    sets = {s['id']: s for s in m(1000)}
+    assert 'repairRequestCount' not in sets['subscription:1:4']
+    assert 'duplicateCount' not in sets['inbound-track:1:live']
+
+
+async def test_a_write_cut_short_never_repeats_a_sequence():
+    class _Reporter(AnalyticsReporter):
+        producing = True
+    sent = []
+
+    class _Out:
+        async def write(self, group, obj, payload, **kw):
+            sent.append(json.loads(payload)['sequence'])
+            # The report is out; the move's cancel lands here.
+            await asyncio.sleep(3600)
+    r = _Reporter(None, 'a/%reporterId%', 'subscriber', lambda now: [],
+                  reporter_id='0123456789abcdef', sequence=7)
+    task = asyncio.ensure_future(r.produce(_Out()))
+    while not sent:
+        await asyncio.sleep(0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert sent == [7] and r.sequence == 8
+
+
+def test_sub_media_msfts_sets_simulated():
+    """--simulate-player: the PCR playout model's jitter on inbound-media
+    and its playback, re-syncs and late packets on playback."""
+    sets = _msfts_metrics(simulate=True)
+    im = sets['inbound-media:2:program-1']
+    assert im['jitter'] == 0.0025
     # TS packets are not frames.
-    assert 'framesReceived' not in im and 'width' not in im
-    assert sets['P1'] == {
-        'type': 'playback', 'id': 'P1', 'timestamp': 1000,
-        'trackIds': ['IT:program-1'], 'state': 'playing',
+    assert 'framesReceived' not in im and 'frameWidth' not in im
+    assert sets['playback:1'] == {
+        'type': 'playback', 'id': 'playback:1', 'timestamp': 1000,
+        'trackIds': ['inbound-track:2:program-1'], 'state': 'playing',
         'targetLatency': 0.3, 'stallCount': 2, 'totalStallTime': 0.3,
-        'rebuffers': 1, 'packetsLate': 7}
+        'net.marzresearch.aiomoqt.rebuffers': 1,
+        'net.marzresearch.aiomoqt.packetsLate': 7}
+
+
+def test_pub_media_sets():
+    """outbound-track counts this session's deliveries; media-source has
+    frames and frame size only with --simulate-player."""
+    session = _Session(stats={'bytes_sent': 10})
+    delivery = _Stub(objects_sent=40, bytes_sent=4000)
+    track = _Stub(namespace='p/q', subscriptions=[
+        _Stub(session=session, delivery=delivery)])
+    catalog = Catalog.from_dict({'version': 1, 'tracks': [
+        {'name': 'video', 'packaging': 'loc', 'role': 'video',
+         'codec': 'avc1.64001f', 'width': 640, 'height': 360}]})
+    pub = _Stub(tracks={'video': track},
+                catalog_track=_Stub(catalog=catalog))
+    ep = _Stub(session=session, setup_s=0.1)
+    st = pub_media._TrackStats()
+    st.objects, st.groups, st.bytes = 10, 1, 1000
+
+    def sets(simulate):
+        m = pub_media._PubMetrics(ep, 1, pub, {'video': st}, simulate)
+        st.objects, st.groups = st.objects + 30, st.groups + 1
+        return {s['id']: s for s in m(1000)}
+    plain = sets(False)
+    assert plain['outbound-track:1:video'] == {
+        'type': 'outbound-track', 'id': 'outbound-track:1:video',
+        'timestamp': 1000, 'namespace': ['p', 'q'], 'trackName': 'video',
+        'sessionId': 'session:1', 'objectsSent': 40, 'bytesSent': 4000}
+    assert plain['media-source:1:video'] == {
+        'type': 'media-source', 'id': 'media-source:1:video',
+        'timestamp': 1000, 'trackId': 'outbound-track:1:video',
+        'kind': 'video', 'codec': 'avc1.64001f'}
+    ms = sets(True)['media-source:1:video']
+    assert (ms['framesEncoded'], ms['keyFramesEncoded'], ms['frameWidth'],
+            ms['frameHeight']) == (30, 1, 640, 360)
+
+
+def test_pub_media_reports_go_on_after_a_track_is_removed():
+    """An MSFTS PSI change removes a track whose deliveries were
+    counted: its outbound-track set is left out, the rest goes on."""
+    session = _Session(stats={})
+    delivery = _Stub(objects_sent=4, bytes_sent=400)
+    track = _Stub(namespace='p/q', subscriptions=[
+        _Stub(session=session, delivery=delivery)])
+    pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
+    m = pub_media._PubMetrics(_Stub(session=session, setup_s=None), 1, pub,
+                              {})
+    assert 'outbound-track:1:live' in {s['id'] for s in m(1000)}
+    pub.tracks.pop('live')
+    pub.tracks['live-program-1'] = _Stub(namespace='p/q', subscriptions=[])
+    ids = {s['id'] for s in m(2000)}
+    assert 'session:1' in ids and 'outbound-track:1:live' not in ids
 
 
 # -- flags ---------------------------------------------------------------------
@@ -182,7 +478,8 @@ def _pub(monkeypatch, *argv):
 
 def test_pub_media_flags(monkeypatch):
     a = _pub(monkeypatch)
-    assert not a.analytics
+    assert not a.analytics and not a.simulate_player
+    assert _pub(monkeypatch, '--simulate-player').simulate_player
     assert (a.analytics_namespace, a.analytics_track, a.analytics_interval,
             a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'analytics', 2000,
                                   analytics.VIEWER_SETS)
@@ -215,10 +512,14 @@ def test_pub_media_flag_errors(monkeypatch, capsys, argv, error):
 def test_sub_media_flags(monkeypatch, capsys):
     url = 'moqt://localhost:1/'
     a = _argv(monkeypatch, 'sub_media', url)
-    assert a.analytics == 'auto' and a.analytics_allow is None
-    a = _argv(monkeypatch, 'sub_media', url, '--analytics', 'off',
-              '--analytics-allow', 'c.example', '--analytics-allow', '*')
-    assert a.analytics == 'off' and a.analytics_allow == ['c.example', '*']
+    # Opt-in: a catalog that asks does not turn reporting on.
+    assert a.analytics == 'off' and a.analytics_allow is None
+    assert not a.simulate_player
+    a = _argv(monkeypatch, 'sub_media', url, '--analytics', 'auto',
+              '--analytics-allow', 'c.example', '--analytics-allow', '*',
+              '--simulate-player')
+    assert a.analytics == 'auto' and a.analytics_allow == ['c.example', '*']
+    assert a.simulate_player
     with pytest.raises(SystemExit):
         _argv(monkeypatch, 'sub_media', url, '--analytics', 'on')
     assert 'invalid choice' in capsys.readouterr().err
@@ -242,9 +543,10 @@ def reporters(monkeypatch):
 class _Watch:
     """A subscriber to each reporter's analytics track on one relay."""
 
-    def __init__(self, port, use_quic, draft, auth=None):
+    def __init__(self, port, use_quic, draft, auth=None, host='localhost'):
         self.port, self.use_quic, self.draft, self.auth = (
             port, use_quic, draft, auth)
+        self.host = host
         self.reports = {}
         self.objects = {}
         self.session = None
@@ -252,7 +554,7 @@ class _Watch:
 
     async def __aenter__(self):
         self._stack = contextlib.AsyncExitStack()
-        client = MOQTClient('localhost', self.port, path='/',
+        client = MOQTClient(self.host, self.port, path='/',
                             use_quic=self.use_quic, verify_tls=False,
                             supported_drafts=self.draft, auth=self.auth)
         self.session = await self._stack.enter_async_context(
@@ -291,7 +593,7 @@ def _check_reports(watch, r, want_sets):
     assert seqs == sorted(set(seqs))
     for rep, group in zip(reports, groups):
         assert rep['version'] == 'draft-00'
-        assert rep['reporter'] == {'id': r.reporter_id, 'role': r.role}
+        assert rep['reporter'] == {'id': r.reporter_id}
         assert rep['generatedAt'] <= group
         assert all(v is not None for s in rep['sets'] for v in s.values())
     types = {s['type'] for s in reports[-1]['sets']}
@@ -309,7 +611,7 @@ async def _run_both(monkeypatch, reporters, port, use_quic, draft,
                      '-N', ns, '--analytics-interval', '500', *pub_extra)
     sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
                      str(draft), '-N', ns, '--analyze', '-t', '4', '-i',
-                     '1', *sub_extra)
+                     '1', '--analytics', 'auto', *sub_extra)
     srv, handle = await _serve(port, use_quic, draft)
     watch = _Watch(port, use_quic, draft)
     far = collector
@@ -349,20 +651,33 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
         reports = _check_reports(
             watch, r, _PUB_SETS if r.role == 'publisher' else _SUB_SETS)
         last = {s['id']: s for s in reports[-1]['sets']}
-        session = last['S1']
+        session = last['session:1']
+        assert session['role'] == 'client'
         assert session['version'] == f'draft-{draft}'
         assert session['binding'] == ('quic' if use_quic else 'webtransport')
         assert session['setupTime'] > 0
-        assert last['T1']['bytesSent'] > 0 and last['T1']['smoothedRtt'] > 0
+        assert session['transportId'] == 'transport:1'
+        t = last['transport:1']
+        assert t['sessionId'] == 'session:1'
+        assert t['bytesSent'] > 0 and t['smoothedRtt'] > 0
         if r.role == 'publisher':
-            assert last['OT:audio']['objectsSent'] > 0
-            assert last['MS:audio']['codec'] == 'pcm-s16'
+            ot = last['outbound-track:1:audio']
+            assert ot['objectsSent'] > 0 and ot['namespace'] == [
+                'an', str(port)]
+            assert last['media-source:1:audio']['codec'] == 'pcm-s16'
             assert not any(s['type'].startswith('inbound')
                            for s in reports[-1]['sets'])
         else:
-            assert last['IT:audio']['objectsReceived'] > 0
-            assert last['IT:audio']['largestLocation']['group'] >= 0
-            assert last['IM:audio']['kind'] == 'audio'
+            it = last['inbound-track:1:audio']
+            assert it['objectsReceived'] > 0
+            assert it['largestLocation']['group'] >= 0
+            assert it['namespace'] == ['an', str(port)]
+            assert last['inbound-media:1:audio']['kind'] == 'audio'
+            sub = next(s for s in reports[-1]['sets']
+                       if s['type'] == 'subscription')
+            assert sub['id'] == f"subscription:1:{sub['requestId']}"
+            assert sub['trackId'] == 'inbound-track:1:audio'
+            assert sub['state'] == 'active'
             # Only the sets the catalog lists.
             assert {s['type'] for s in reports[-1]['sets']} <= set(
                 analytics.VIEWER_SETS)
@@ -371,14 +686,16 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
 
 
 @requires_certs
-async def test_analytics_off_reports_nothing(monkeypatch, reporters):
+@pytest.mark.parametrize('argv', [[], ['--analytics', 'off']],
+                         ids=['default', 'off'])
+async def test_analytics_off_reports_nothing(monkeypatch, reporters, argv):
+    """The catalog asks; sub_media reports only when its flags say so."""
     port = _procs.free_udp_port()
     url, ns = _url(port, True), f'an/{port}'
     pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '3',
                      '--stats', '0', '--pub-ns', '-N', ns, '--analytics')
     sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '-N', ns,
-                     '--analyze', '-t', '2', '-i', '1', '--analytics',
-                     'off')
+                     '--analyze', '-t', '2', '-i', '1', *argv)
     srv, handle = await _serve(port, True, 22)
     try:
         pub = asyncio.ensure_future(pub_media.run(pub_args))
@@ -478,3 +795,53 @@ async def test_hold_at_forward_state_0_and_resume(monkeypatch, reporters,
            if ParamType.LARGEST_OBJECT in p]
     assert largest is not None and tuple(largest) in map(tuple, got), (
         got, largest)
+
+
+@requires_certs
+async def test_reports_go_on_across_a_goaway_move(net, monkeypatch,  # noqa: F811
+                                                  reporters):
+    """sub_media moved by its relay's GOAWAY reports on the new session as
+    the same reporter: its id kept, `sequence` going on from the last
+    report, and the sets of its session 2."""
+    net.relay('hub')
+    net.relay('b', '--upstream', net.url('hub'))
+    a = net.relay('a', '--upstream', net.url('hub'), '--goaway-uri',
+                  net.url('b'))
+    net.run('pub', 'pub_media', net.url('hub'), '-k', '-N', 'go/on', '-t',
+            '60', '--stats', '0', '--pub-ns', '--analytics',
+            '--analytics-interval', '500')
+    await net.until('pub', 'publishing')
+    args = _argv(monkeypatch, 'sub_media', net.url('a'), '-k', '-N', 'go/on',
+                 '--draft', '22', '--analyze', '-t', '14', '-i', '1',
+                 '--analytics', 'auto')
+    sub = asyncio.ensure_future(sub_media.run(args))
+    try:
+        await _until(lambda: reporters or sub.done(), 15)
+        first = reporters[0]
+        async with _Watch(net.port['a'], True, 22,
+                          host='127.0.0.1') as before:
+            await before.subscribe(first)
+            await _until(lambda: len(before.reports.get(
+                first.reporter_id, ())) >= 2, 10)
+            a.send_signal(signal.SIGTERM)
+            await _until(lambda: len(reporters) == 2 or sub.done(), 20)
+        second = reporters[1]
+        async with _Watch(net.port['b'], True, 22,
+                          host='127.0.0.1') as after:
+            await after.subscribe(second)
+            await _until(lambda: after.reports.get(second.reporter_id), 10)
+        assert await asyncio.wait_for(sub, 30) == 0
+    finally:
+        if not sub.done():
+            sub.cancel()
+            await asyncio.gather(sub, return_exceptions=True)
+    old = before.reports[first.reporter_id]
+    new = after.reports[second.reporter_id]
+    assert second.reporter_id == first.reporter_id
+    assert second.namespace == first.namespace
+    assert new[0]['sequence'] == first.sequence > old[-1]['sequence']
+    assert {'session:1', 'transport:1', 'inbound-track:1:audio'} <= {
+        s['id'] for s in old[-1]['sets']}
+    ids = {s['id'] for s in new[0]['sets']}
+    assert {'session:2', 'transport:2', 'inbound-track:2:audio'} <= ids, ids
+    assert not [i for i in ids if i.split(':')[1] == '1'], ids

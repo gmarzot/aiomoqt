@@ -30,7 +30,7 @@ def _entry(ns, uri=None):
         'role': 'metrics',
         'mimeType': 'application/moq-analytics+json',
         'metricSets': ['session', 'transport', 'inbound-track',
-                       'inbound-media', 'playback'],
+                       'subscription', 'inbound-media', 'playback'],
         'reportInterval': 2000,
     }
     if uri is not None:
