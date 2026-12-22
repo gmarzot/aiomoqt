@@ -120,8 +120,9 @@ def test_reporter_id():
     long = reporter_id("x" * 100, "3f9a2b7c")
     assert len(long) == 64 and long.endswith(".3f9a2b7c")
     events = _events()
-    assert events.reports.reporter_id == (
-        f"{events.name.replace(':', '_')}.{events.boot_id[:8]}")
+    assert events.reports.reporter_id == reporter_id(
+        events.name, events.boot_id[:8])
+    assert len(events.reports.reporter_id) <= 64
 
 
 def test_track_names():
