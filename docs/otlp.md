@@ -15,6 +15,7 @@ package beyond aiomoqt's own.
 | `--otlp-stats-interval SEC` | 5 | time between Metric Reports; 0 sends none |
 | `--otlp-client-address` | `prefix` | `full`, `prefix` (the /24 or /48) or `none` |
 | `--otlp-session-uid` | off | adds `session_uid` to every event, and `sessionUid` to the reports' `session` sets |
+| `--collect-session-analytics` | off | experimental, d18+: sends each client's own session reports too; see [Clients' reports](#clients-reports) |
 
 Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 
@@ -39,6 +40,9 @@ Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 - **`session_uid`** is on events, and in the reports' `session` sets, only
   with `--otlp-session-uid`, never in log lines. Whoever reads it can send
   reports in the session's name: turn it on for a private collector only.
+- **Clients' reports** (`--collect-session-analytics`) are sent as the
+  client wrote them, never scrubbed: whatever it puts in them, such as its
+  `sessionUid`, is in the record.
 - Tokens, authorization values and the query of any URL or path are in no
   record. Log lines and peers' texts are searched for them before they are
   sent.
@@ -190,3 +194,21 @@ the members a player measures; `subscription`'s `responseTime`,
 `repairRequestCount` and `totalDeliveryStallTime`, and `firstObjectTime`
 where the relay receives, or sends datagrams, which a fanout can send past
 the subscription's own queue.
+
+### Clients' reports
+
+With `--collect-session-analytics` the relay SUBSCRIBEs to `.session/analytics`
+on each client session of draft 18 or later (not on `--upstream` or
+moq-fabric sessions), and sends each report object it receives as one record,
+in the same scope and with the same event name. The body is the report as
+received, bytes that are not UTF-8 replaced, never parsed, cut or scrubbed;
+the time is its arrival. Attributes: `report.relay` (false),
+`relay.session.id` (the `session` of the events) and, with
+`--otlp-session-uid`, `session_uid`.
+
+- An object over 256 KiB is dropped, with one INFO line per session.
+- A client that refuses the SUBSCRIBE, or ends the track, is not asked again
+  on that session; the session goes on.
+- The SUBSCRIBE has its events like any request the relay sends, a refusal
+  a `SUBSCRIBE` with status `error`, and its `inbound-track` and
+  `subscription` sets in the relay's own reports.
