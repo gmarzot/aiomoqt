@@ -28,3 +28,5 @@ otlp-session-uid = true
 # Per-address limits, logged but not enforced, and the allow and deny entries relay-ban writes.
 guard = "observe"
 access-file = "/etc/aiomoqt-relay/access/access.toml"
+# Serve each session that subscribes its own .session/analytics report.
+session-analytics = true
