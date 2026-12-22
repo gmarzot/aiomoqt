@@ -11,6 +11,7 @@ import json
 import math
 import re
 import signal
+import struct
 
 import pytest
 
@@ -19,6 +20,8 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.media import analytics
 from aiomoqt.media.analytics import AnalyticsReporter
 from aiomoqt.media.catalog import Catalog
+from aiomoqt.media.cmaf import CmafChunker
+from aiomoqt.media.loc import LocFrame
 from aiomoqt.media import order as order_mod
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.messages import RequestOk
@@ -418,6 +421,220 @@ def test_sub_media_msfts_sets_simulated():
         'net.marzresearch.aiomoqt.packetsLate': 7}
 
 
+# The client draft's CDDL for the sets --simulate-player models.
+def _uint(v):
+    return type(v) is int and v >= 0
+
+
+def _number(v):
+    return type(v) in (int, float)
+
+
+def _text(v):
+    return type(v) is str
+
+
+_SET_COMMON = {'type': _text, 'id': _text, 'timestamp': _uint}
+_CDDL = {
+    'inbound-media': {
+        'trackId': _text, 'kind': _text, 'codec': _text, 'bitrate': _number,
+        'framesReceived': _uint, 'framesDecoded': _uint,
+        'keyFramesDecoded': _uint, 'framesDropped': _uint,
+        'framesPerSecond': _number, 'totalDecodeTime': _number,
+        'decodeQueue': _uint, 'jitter': _number, 'frameWidth': _uint,
+        'frameHeight': _uint, 'concealedSamples': _uint},
+    'playback': {
+        'trackIds': lambda v: type(v) is list and all(map(_text, v)),
+        'renderGroup': _uint,
+        'state': lambda v: v in ('startup', 'playing', 'paused', 'stalled',
+                                 'ended'),
+        'startupTime': _number, 'bufferLevel': _number,
+        'targetLatency': _number, 'liveLatency': _number,
+        'deadline': _number, 'stallCount': _uint,
+        'totalStallTime': _number, 'pauseCount': _uint,
+        'totalPauseTime': _number, 'objectsNotRendered': _uint,
+        'switchCount': _uint},
+}
+
+
+def _conforms(s):
+    rules = {**_SET_COMMON, **_CDDL[s['type']]}
+    assert set(_SET_COMMON) <= set(s) <= set(rules), s
+    assert all(rules[k](v) for k, v in s.items()), s
+
+
+# Wall-clock µs, a whole millisecond; frames of 30 fps video.
+_T0 = 1_700_000_000_000_000
+_FRAME_US = 33_333
+_TRANSIT_US = 20_000
+
+
+class _Player:
+    """sub_media --simulate-player on a video and an audio track of one
+    render group: the playout model and the metric sets of session `n`.
+    Startup counts from 250 ms before the first frame is captured."""
+
+    def __init__(self, packaging='loc', simulate=True, n=2):
+        self.packaging, self.simulate = packaging, simulate
+        catalog = Catalog.from_dict({'version': 1, 'tracks': [
+            {'name': 'video', 'packaging': packaging, 'role': 'video',
+             'codec': 'avc1.64001f', 'width': 1280, 'height': 720,
+             'timescale': 90000, 'renderGroup': 1, 'targetLatency': 500},
+            {'name': 'audio', 'packaging': packaging, 'role': 'audio',
+             'codec': 'opus', 'timescale': 48000, 'renderGroup': 1,
+             'targetLatency': 500}]})
+        self.sub = _Stub(catalog=catalog, tracks={}, feeds=None,
+                         namespace='c/f')
+        self.pb = sub_media._Playback(None, _T0 - 250_000)
+        self.lane = _Stub(name=None, player=None)
+        self.chunker = CmafChunker(_Stub(
+            timescale=90000, width=64, height=64,
+            sample_entry_bytes=struct.pack('>I4s', 86, b'avc1') + bytes(78)))
+        self.session = None
+        for i, entry in enumerate(catalog.tracks):
+            self.pb.select(catalog, entry)
+            self.sub.tracks[entry.name] = _Stub(
+                namespace='c/f', session=None, request_id=2 * i, end=None,
+                publish_done=None)
+        self.move(n)
+
+    def move(self, n):
+        """The tracks go on through a new session, reported as `n`."""
+        self.session = _Session(session_uid=n)
+        for t in self.sub.tracks.values():
+            t.session = self.session
+        self.metrics = sub_media._SubMetrics(
+            self.session, n, None, self.sub, self.lane, self.simulate,
+            self.pb)
+
+    def video(self, i, recv_us=None):
+        """Frame i, captured i frames after _T0; by default it arrives
+        _TRANSIT_US later."""
+        media_us = _T0 + i * _FRAME_US
+        if recv_us is None:
+            recv_us = media_us + _TRANSIT_US
+        g, o = divmod(i, 30)
+        if self.packaging == 'cmaf':
+            payload = self.chunker.chunk(bytes(100), 3000, o == 0,
+                                         decode_time=i * 3000)
+            frame = _Stub(payload=payload, timestamp=None)
+        else:
+            payload = bytes(100)
+            frame = LocFrame(payload=payload, key_frame=o == 0,
+                             timestamp=media_us)
+        self._arrive('video', g, o, recv_us, frame)
+
+    def audio(self, i):
+        g, o = divmod(i, 10)
+        self._arrive('audio', g, o, _T0 + i * 20_000 + _TRANSIT_US,
+                     LocFrame(payload=bytes(40), timestamp=_T0 + i * 20_000))
+
+    def _arrive(self, name, g, o, recv_us, frame):
+        msg = _Stub(object_id=o, extensions={}, status=None,
+                    payload=frame.payload, stream_flags=None)
+        self.pb.on_arrival(name, msg, recv_us, g, 0, frame)
+        self.metrics.inbound.record(name, g, o, len(frame.payload))
+
+    def sets(self, now_us):
+        sets = {s['id']: s for s in self.metrics(now_us // 1000)}
+        for s in sets.values():
+            if s['type'] in _CDDL:
+                _conforms(s)
+        return sets
+
+
+def _recv(i):
+    return _T0 + i * _FRAME_US + _TRANSIT_US
+
+
+@pytest.mark.parametrize('packaging', ['loc', 'cmaf'])
+def test_sub_media_playback_of_a_video_and_audio_pair(packaging):
+    """--simulate-player on LOC or CMAF: one playback:1 for the
+    presentation, played against the video track, both tracks in
+    trackIds; framesDecoded on the video's inbound-media."""
+    p = _Player(packaging)
+    assert p.sets(_T0)['playback:1'] == {
+        'type': 'playback', 'id': 'playback:1',
+        'timestamp': _T0 // 1000,
+        'trackIds': ['inbound-track:2:video', 'inbound-track:2:audio'],
+        'renderGroup': 1, 'state': 'startup'}
+    for i in range(60):
+        p.video(i)
+    for i in range(100):
+        p.audio(i)
+    now = _recv(59) + 1000
+    sets = p.sets(now)
+    pb = sets['playback:1']
+    # The first frame is due a 500 ms cushion after it arrives.
+    assert pb['startupTime'] == pytest.approx(0.25 + 0.02 + 0.5)
+    assert pb['state'] == 'playing' and pb['targetLatency'] == 0.5
+    assert pb['bufferLevel'] == pytest.approx(0.499, abs=1e-3)
+    assert pb['deadline'] == pb['bufferLevel']
+    assert (pb['stallCount'], pb['totalStallTime'],
+            pb['objectsNotRendered']) == (0, 0, 0)
+    video = sets['inbound-media:2:video']
+    assert video['framesReceived'] == video['framesDecoded'] == 60
+    assert 'framesDecoded' not in sets['inbound-media:2:audio']
+
+
+@pytest.mark.parametrize('packaging', ['loc', 'cmaf'])
+def test_sub_media_playback_stalls_when_video_comes_late(packaging):
+    """Video held back 1.116 s past frame 60's arrival: playback stalls
+    once the buffer runs dry, the 19 frames past their deadline are not
+    rendered, and the stall lasts from frame 60's deadline to its
+    arrival."""
+    p = _Player(packaging)
+    for i in range(60):
+        p.video(i)
+    burst = _recv(60) + 1_116_000
+    # 0.6 s after frame 60 would have arrived, before the burst.
+    assert p.sets(_T0 + 2_620_000)['playback:1']['state'] == 'stalled'
+    for i in range(120):
+        if i >= 60:
+            p.video(i, max(_recv(i), burst))
+    sets = p.sets(_recv(119) + 1000)
+    pb = sets['playback:1']
+    assert pb['state'] == 'playing'
+    assert pb['stallCount'] == 1
+    assert pb['totalStallTime'] == pytest.approx(0.616, abs=1e-4)
+    assert pb['objectsNotRendered'] == 19
+    assert sets['inbound-media:2:video']['framesDecoded'] == 120 - 19
+
+
+def test_sub_media_playback_goes_on_across_a_move():
+    """After a GOAWAY move: still playback:1, its stalls counted over the
+    run, trackIds those of the new session, and framesDecoded counted
+    from the move as framesReceived is."""
+    p = _Player()
+    for i in range(60):
+        p.video(i)
+    burst = _recv(60) + 1_116_000
+    for i in range(60, 120):
+        p.video(i, max(_recv(i), burst))
+    p.move(3)
+    for i in range(120, 150):
+        p.video(i)
+    sets = p.sets(_recv(149) + 1000)
+    pb = sets['playback:1']
+    assert pb['trackIds'] == ['inbound-track:3:video',
+                              'inbound-track:3:audio']
+    assert pb['stallCount'] == 1 and pb['objectsNotRendered'] == 19
+    video = sets['inbound-media:3:video']
+    assert video['framesReceived'] == video['framesDecoded'] == 30
+
+
+def test_sub_media_playback_only_with_simulate_player():
+    """Without --simulate-player nothing modelled: no playback, no
+    frames."""
+    p = _Player(simulate=False)
+    for i in range(60):
+        p.video(i)
+    sets = p.sets(_recv(59) + 1000)
+    assert not [s for s in sets.values() if s['type'] == 'playback']
+    video = sets['inbound-media:2:video']
+    assert 'framesDecoded' not in video and 'framesReceived' not in video
+
+
 def test_pub_media_sets():
     """outbound-track counts this session's deliveries; media-source has
     frames and frame size only with --simulate-player."""
@@ -683,6 +900,54 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
                 analytics.VIEWER_SETS)
         # PUBLISH_DONE when the tool exits.
         assert all(s.done for s in r.subscriptions)
+
+
+@requires_certs
+@pytest.mark.parametrize('analyze', [False, True], ids=['own', 'analyze'])
+async def test_simulated_playback_through_the_relay(monkeypatch, reporters,
+                                                    tmp_path, analyze):
+    """sub_media --simulate-player on pub_media's LOC audio, with the
+    --analyze model or a model of its own: playback:1 played against
+    the audio track."""
+    port = _procs.free_udp_port()
+    url, ns = _url(port, True), f'an/{port}'
+    pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '5',
+                     '--stats', '0', '--pub-ns', '-N', ns, '--analytics',
+                     '--analytics-interval', '500')
+    sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '-N', ns, '-t',
+                     '4', '--analytics', 'auto', '--simulate-player',
+                     *(['--analyze', '-i', '1'] if analyze
+                       else ['--out', str(tmp_path)]))
+    srv, handle = await _serve(port, True, 22)
+    try:
+        async with _Watch(port, True, 22) as watch:
+            pub = asyncio.ensure_future(pub_media.run(pub_args))
+            await _until(lambda: relay._announced or pub.done(), 10)
+            sub = asyncio.ensure_future(sub_media.run(sub_args))
+            await _until(lambda: len(reporters) == 2 or sub.done(), 10)
+            r = next(r for r in reporters if r.role == 'subscriber')
+            await until_published(r.namespace, [r.trackname])
+            await watch.subscribe(r)
+            assert await asyncio.wait_for(sub, 20) == 0
+            await asyncio.wait_for(pub, 20)
+    finally:
+        await _stop(srv, handle)
+    reports = watch.reports[r.reporter_id]
+    assert all(rep['reporter'][_SIM] is True for rep in reports)
+    played = [s for rep in reports for s in rep['sets']
+              if s['type'] == 'playback']
+    assert len(played) == len(reports)
+    for s in played:
+        _conforms(s)
+        assert s['id'] == 'playback:1'
+        assert s['trackIds'] == ['inbound-track:1:audio']
+    assert any(s['state'] == 'playing' for s in played)
+    last = played[-1]
+    assert last['startupTime'] > 0 and last['targetLatency'] > 0
+    assert last['objectsNotRendered'] >= 0
+    media = {s['id']: s for s in reports[-1]['sets']}['inbound-media:1:audio']
+    _conforms(media)
+    assert 'framesDecoded' not in media
 
 
 @requires_certs

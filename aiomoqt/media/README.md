@@ -237,9 +237,11 @@ again under its name goes on counting in the same set. With `--repair`, `subscri
 By default only what aiomoqt measures is reported. `--simulate-player`, on either tool, adds values
 modelled from object counts, the catalog and the PCR playout model, and marks the report with
 `net.marzresearch.aiomoqt.simulated: true` in `reporter`: frames, key frames, frame rate and frame
-size on `media-source` and `inbound-media`, PCR jitter on `inbound-media`, and for an mpeg2ts track
-played out with `--ts-playout` a `playback` set (output breaks as `stallCount` and
-`totalStallTime`).
+size on `media-source` and `inbound-media`, PCR jitter on `inbound-media`, and a `playback` set: for
+an mpeg2ts track played out with `--ts-playout`, its output breaks as `stallCount` and
+`totalStallTime`; for LOC, CMAF and LOCMAF tracks, the `--analyze` playout model run on the video
+track, else the audio (state, startup time, buffer, deadline, stalls, objects not rendered), with
+`framesDecoded` on that video's `inbound-media`.
 
 Members the draft does not define carry the prefix `net.marzresearch.aiomoqt.`: on `inbound-track`
 `objectsRepaired` and `objectsRepairedLate` (with `--repair`); on `playback` `rebuffers` (re-syncs)
