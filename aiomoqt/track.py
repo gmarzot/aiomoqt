@@ -1031,7 +1031,9 @@ class PublishedTrack(Track):
             self._out = FanoutDelivery(max_bytes=self.lane_bytes)
             self._out.name = self.fqtn
             self._out.on_write = self._on_produced
-            self._out.on_sent = self._on_sent
+            # Only an overriding subclass pays a call per object per peer.
+            if type(self)._on_sent is not PublishedTrack._on_sent:
+                self._out.on_sent = self._on_sent
             if self.trace_heads:
                 self._out.head_trace = HeadTrace(self.trackname)
         if sub.delivery is not None:
