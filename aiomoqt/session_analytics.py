@@ -130,8 +130,8 @@ class AnalyticsTrack(MetricsTrack):
 
     def _set_forward(self, sub, forward) -> None:
         super()._set_forward(sub, forward)
-        # A pause stops the timer at once.
-        self._kick.set()
+        # A pause unschedules the next report at once, a resume schedules it.
+        self._schedule()
 
     def _takes_object(self, out) -> bool:
         # One unsent report at a time: on a full link the next would only

@@ -7,13 +7,20 @@ under `.session`, and relays do not forward it. No `.session` names are
 registered yet, so the name below is provisional.
 
 One object per group, one group per second, at publisher priority 255,
-while the peer is subscribed; nothing is sent, and no timer runs,
+while the peer is subscribed; nothing is sent, and nothing is scheduled,
 otherwise. The payload is compact JSON (SNAPSHOT_FIELDS, then the app
 hook's keys). A field whose source reports nothing is left out.
+
+The session-level tracks of one peer object, server or client, share one
+ReportScheduler: one task sends every report as it falls due.
 """
 import asyncio
+import heapq
+import itertools
 import json
+import math
 import time
+import weakref
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .track import PublishedTrack
@@ -155,6 +162,70 @@ def snapshot(session, rates: _Rates,
     return snap
 
 
+def _wake(fut) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+class ReportScheduler:
+    """Sends the due reports of every session-level track of one peer from
+    one task: a heap of (due loop time, track) it sleeps on until the
+    earliest falls due. An entry a track has since replaced is skipped;
+    the task ends when the heap is empty."""
+
+    def __init__(self) -> None:
+        self._heap: list = []
+        self._seq = itertools.count()
+        self._task: Optional[asyncio.Task] = None
+        self._loop: Any = None
+        self._wake: Optional[asyncio.Future] = None
+        self._wake_at = math.inf
+
+    @classmethod
+    def of(cls, peer) -> "ReportScheduler":
+        """The scheduler of `peer`, made on first use."""
+        sched = getattr(peer, "_report_scheduler", None)
+        if sched is None:
+            sched = cls()
+            if peer is not None:
+                peer._report_scheduler = sched
+        return sched
+
+    def add(self, track: "MetricsTrack", due: float) -> None:
+        """Send `track`'s next report at loop time `due`."""
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop:
+            self._loop, self._heap, self._task = loop, [], None
+            self._wake, self._wake_at = None, math.inf
+        heapq.heappush(self._heap, (due, next(self._seq), weakref.ref(track),
+                                    track._report_epoch))
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._run())
+        elif self._wake is not None and due < self._wake_at:
+            _wake(self._wake)
+
+    async def _run(self) -> None:
+        loop, heap = self._loop, self._heap
+        while heap:
+            due = heap[0][0]
+            if due > loop.time():
+                wake = self._wake = loop.create_future()
+                self._wake_at = due
+                timer = loop.call_at(due, _wake, wake)
+                try:
+                    await wake
+                finally:
+                    timer.cancel()
+                    self._wake, self._wake_at = None, math.inf
+                continue
+            _, _, ref, epoch = heapq.heappop(heap)
+            track = ref()
+            if track is not None and track._report_epoch == epoch:
+                await track._report_due()
+            # Not kept alive through the next sleep.
+            track = None
+
+
 class MetricsTrack(PublishedTrack):
     """The session's metrics track, served only to its own peer."""
 
@@ -172,8 +243,13 @@ class MetricsTrack(PublishedTrack):
         self.ticking = False
         self.sent = 0
         self._due = 0.0
-        self._kick = asyncio.Event()
         self._rates = _Rates()
+        self._peer = getattr(session, "_session", None)
+        # Bumped at each (re)scheduling: older heap entries are stale.
+        self._report_epoch = 0
+        # While produce() runs: what it awaits, and where reports go.
+        self._report_park: Optional[asyncio.Future] = None
+        self._report_out: Any = None
 
     def payload(self) -> bytes:
         session = self._subs[0].session
@@ -191,43 +267,62 @@ class MetricsTrack(PublishedTrack):
         return True
 
     async def produce(self, out) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            self._kick.clear()
-            if not self.producing:
-                self.ticking = False
-                if not self.paced:
-                    self._due = 0.0
-                await self._kick.wait()
-                continue
-            self.ticking = True
-            left = self._due - loop.time()
-            if left > 0:
-                # A demand change wakes the wait; the last subscriber
-                # leaving stops the timer at once.
-                try:
-                    await asyncio.wait_for(self._kick.wait(), left)
-                except TimeoutError:
-                    pass
-                continue
-            if self._takes_object(out):
-                payload = self.payload()
-                await out.write(self._next_group(), 0, payload,
-                                group_start=True, end_of_group=True)
-                self.sent += 1
-            self._due = loop.time() + self._next_interval()
+        """Park while the peer's scheduler sends the reports; an error in
+        a report ends production with it."""
+        self._report_out = out
+        self._report_park = asyncio.get_running_loop().create_future()
+        self._schedule()
+        try:
+            await self._report_park
+        finally:
+            self._report_park = self._report_out = None
+            self._report_epoch += 1
+            self.ticking = False
+
+    def _schedule(self) -> None:
+        """Follow demand: while a peer takes objects the next report is due
+        at `_due`, else none is scheduled."""
+        if self._report_park is None:
+            return
+        self._report_epoch += 1
+        if not self.producing:
+            self.ticking = False
+            if not self.paced:
+                self._due = 0.0
+            return
+        self.ticking = True
+        ReportScheduler.of(self._peer).add(self, self._due)
+
+    async def _report_due(self) -> None:
+        """The scheduler's call at `_due`."""
+        try:
+            out = self._report_out
+            if out is not None and self.producing:
+                if self._takes_object(out):
+                    payload = self.payload()
+                    await out.write(self._next_group(), 0, payload,
+                                    group_start=True, end_of_group=True)
+                    self.sent += 1
+                self._due = (asyncio.get_running_loop().time()
+                             + self._next_interval())
+            self._schedule()
+        except Exception as e:
+            park = self._report_park
+            if park is not None and not park.done():
+                park.set_exception(e)
 
     async def _start_generating(self, session, trigger: str, sub=None):
         await super()._start_generating(session, trigger, sub=sub)
-        self._kick.set()
+        self._schedule()
 
     def _stop_producing(self, sub=None) -> None:
         super()._stop_producing(sub)
-        self._kick.set()
+        self._schedule()
 
     def close(self) -> None:
-        """Stop the timer at session close."""
+        """Stop the reports at session close."""
         self.ticking = False
+        self._report_epoch += 1
         prod = self._production
         if prod is not None and not prod.done():
             prod.cancel()
