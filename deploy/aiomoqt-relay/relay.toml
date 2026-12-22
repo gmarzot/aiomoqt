@@ -30,3 +30,6 @@ guard = "observe"
 access-file = "/etc/aiomoqt-relay/access/access.toml"
 # Serve each session that subscribes its own .session/analytics report.
 session-analytics = true
+# The relay collects clients' .session/analytics and sends its own with full sets.
+collect-session-analytics = true
+session-analytics-sets = "full"
