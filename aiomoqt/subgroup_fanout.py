@@ -57,7 +57,8 @@ class FanoutMember:
     """A subscriber's subgroup stream written by its variant's fanout()."""
 
     __slots__ = ("d", "lane", "skey", "header", "fanout", "variant",
-                 "transport", "index", "base", "join_n", "leave_n")
+                 "transport", "index", "base", "join_n", "leave_n",
+                 "objects0", "payload0")
 
     def __init__(self, d, lane, skey, header, fanout, variant, transport,
                  index, base, join_n):
@@ -74,6 +75,9 @@ class FanoutMember:
         self.base = base
         self.join_n = join_n
         self.leave_n = None
+        # variant.objects and variant.payload at the join.
+        self.objects0 = variant.objects
+        self.payload0 = variant.payload
 
 
 class FanoutVariant:
@@ -81,7 +85,7 @@ class FanoutVariant:
     encoding state. One DestSet per shard transport."""
 
     __slots__ = ("header", "last", "dests", "n", "bytes", "born", "prof",
-                 "alias", "limit")
+                 "alias", "limit", "objects", "payload")
 
     def __init__(self, header=None, prof=None, alias=None, limit=0):
         # None for datagrams: prof and alias give their bytes, and `limit`
@@ -98,6 +102,8 @@ class FanoutVariant:
         # Bytes written to each member, cumulative; newest object's arrival.
         self.bytes = 0
         self.born = None
+        # Objects and their payload bytes written to each member, cumulative.
+        self.objects = self.payload = 0
 
     def follow(self, header) -> None:
         """Encode from `header`'s state on. `last` is the newest Object
@@ -423,6 +429,9 @@ class FanoutTrack:
                 extra.extend(m.d for m in v.members())
                 continue
             n += self._fanout_send(v, data)
+            if not status:
+                v.objects += 1
+                v.payload += size
         if n:
             self._objects_out += n
             self._bytes_out += n * size
@@ -442,6 +451,8 @@ class FanoutTrack:
                 continue
             n += self._fanout_send(v, data)
             v.bytes += len(data)
+            v.objects += 1
+            v.payload += len(payload or b"")
             v.born = born
             v.last = oid
         if n:
@@ -492,6 +503,7 @@ class FanoutTrack:
         if v.last is not None:
             m.header.advance(v.last)
         m.fanout.outsiders[id(m.d)] = m.d
+        self._fanout_sent(m.d, v.objects - m.objects0, v.payload - m.payload0)
         # Kept only for the marks: no links back to the track.
         m.d = m.lane = m.fanout = None
         if v.bytes > m.base:
@@ -500,6 +512,9 @@ class FanoutTrack:
             born, tb = v.born, self._tx_born
             if born is not None and (tb.get(sk) is None or born > tb[sk]):
                 tb[sk] = born
+
+    def _fanout_sent(self, d, objects: int, payload: int) -> None:
+        """`d` was sent `objects` objects of `payload` bytes as a member."""
 
     def _fanout_empty(self, v, why) -> None:
         for m in v.members():

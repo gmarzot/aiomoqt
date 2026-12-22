@@ -321,7 +321,10 @@ async def _relay_run(port, use_quic, drafts, workers=1, shape=None,
                                    for k, t in run.tracks.items()},
                      "forwarding": all(t.task is not None
                                        and not t.task.done()
-                                       for t in run.tracks.values())}
+                                       for t in run.tracks.values()),
+                     # (objects, payload bytes) sent to each viewer.
+                     "sent": {k: sorted(t.sent(d) for d in t.downstream)
+                              for k, t in run.tracks.items()}}
             run.views = [c.view() for c in run.caps]
             run.audio = [c.audio() for c in run.caps]
             for i in done:
@@ -416,6 +419,28 @@ async def test_viewers_get_the_same_bytes_with_fanout_on_and_off(
     video = (_VIDEO_GROUPS - 1) * (_VIDEO_OBJECTS - 1) + _RESET_AFTER - 1
     most = video * on[1]["viewers"]
     assert most // 2 <= on[1]["fanout_writes"] <= most, on[1]
+
+
+def _received(caps, name):
+    """(objects, payload bytes) of `name` each viewer received, sorted."""
+    return sorted((len(objs), sum(len(o[3]) for o in objs))
+                  for objs in ([o for o in c.objects if o[0] == name]
+                               for c in caps))
+
+
+@needs_fanout
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_each_viewer_is_counted_what_it_was_sent(use_quic, monkeypatch):
+    """objects_sent and bytes_sent of each subscription, by lane and as a
+    fanout member, are what its viewer received, status objects aside;
+    the same with fanout off."""
+    on, off = await _on_and_off(_port(20, use_quic), use_quic, [22],
+                                monkeypatch, shape=_shape(reset=None))
+    for run, stats in (on, off):
+        for name in ("video", "audio"):
+            assert stats["sent"][name] == _received(run.caps, name), name
+    assert on[1]["fanout_writes"] > 0 and off[1]["fanout_writes"] == 0
 
 
 @needs_fanout
