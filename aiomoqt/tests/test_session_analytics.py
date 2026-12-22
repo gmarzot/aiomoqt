@@ -386,6 +386,7 @@ async def test_the_subscription_sets(monkeypatch):
     sets = relay._subscription_sets(session, 3, 5)
     common = {"type": "subscription", "timestamp": 5,
               "sessionId": "session:3", "state": "active",
+              "objectsSent": 0, "bytesSent": 0,
               "deliveryStallThreshold": relay.LANE_STALL_S}
     assert sets == [
         {**common, "id": "subscription:3:2", "namespace": ["a", "b"],
