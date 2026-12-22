@@ -36,6 +36,8 @@ DEFAULT_NODE_METRIC = 100
 MAX_MESSAGE_SIZE = 1 << 20
 
 ANNOUNCE_NAMESPACE = 0x01
+# On a withdraw the origin sends: every copy of the announce goes.
+ANNOUNCE_ORIGIN_WITHDRAW = 0x02
 # ANNOUNCE_INFO encoding: the publisher's MoQT draft.
 ENCODINGS = (16, 18, 22, 23)
 DEFAULT_ENCODING = 18
@@ -376,6 +378,7 @@ class SubscribeInfo:
 @dataclass(frozen=True)
 class AnnounceInfo:
     """ANNOUNCE_INFO_ADV / _WD body. flags bit 0: namespace, else track;
+    bit 1 (_WD): sent by the origin, not by a relay that lost the route;
     encoding: the publisher's MoQT draft, one of ENCODINGS."""
     source: int
     fullname_hash: int

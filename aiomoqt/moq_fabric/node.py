@@ -56,6 +56,7 @@ from aiomoqt.moq_fabric.session import (DataFlow, Inbound, Learned,
                                         TrackKey, log, now_stamp)
 from aiomoqt.moq_fabric.transit import SNS_HOLD_S, Transit
 from aiomoqt.moq_fabric.wire import (ALPNS, ANNOUNCE_NAMESPACE,
+                                  ANNOUNCE_ORIGIN_WITHDRAW,
                                   DEFAULT_ENCODING, DEFAULT_NODE_METRIC,
                                   DEFAULT_PORT, AnnounceInfo,
                                   DataHeader, DataType, MsgType, NodeInfo,
@@ -1855,7 +1856,8 @@ class FabricNode:
         self._record("announce_withdrawn_originated", scope=scope_id,
                      hash=f"0x{ann.fullname_hash:016x}",
                      track=track_text(ns, nm))
-        self._send_all(MsgType.ANNOUNCE_INFO_WD, ann)
+        self._send_all(MsgType.ANNOUNCE_INFO_WD, dataclasses.replace(
+            ann, flags=ann.flags | ANNOUNCE_ORIGIN_WITHDRAW))
 
     def subscribe(self, namespace: Name, name: Union[str, bytes], *,
                   priority: int = 128, forward: int = 1,
