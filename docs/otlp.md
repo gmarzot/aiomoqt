@@ -213,3 +213,14 @@ arrival. Attributes: `report.relay` (false),
 - The SUBSCRIBE has its events like any request the relay sends, a refusal
   a `SUBSCRIBE` with status `error`, and its `inbound-track` and
   `subscription` sets in the relay's own reports.
+
+## Under load
+
+While the relay's event loop falls behind, its analytics steps down a level,
+0 to 3 (docs/session-analytics.md, "Under load"). Metric Reports come every
+2x `--otlp-stats-interval` at level 1 and 4x from level 2, still at
+wall-clock multiples. At level 3 they hold only the `relay`, `relay-track`
+and `relay-link` sets, without `queuedBytes`; the final sets of what ends
+then are not made, its events still are, and clients' reports stop. From
+level 1 the `relay` set has `net.marzresearch.aiomoqt.analyticsLevel`, so a
+gap in session or client data shows as degraded, not missing.

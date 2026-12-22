@@ -447,6 +447,32 @@ _events: Any = None
 # --collect-session-analytics: relay_client_reports.ClientReports; None when
 # off.
 _client_reports: Any = None
+# Analytics load guard, on with any analytics: a level (0-3) one higher
+# when the loop lag's p99 over the last ANALYTICS_LAG_WINDOW_S reaches
+# ANALYTICS_LAG_HIGH_MS, one lower once it has stayed under
+# ANALYTICS_LAG_LOW_MS for ANALYTICS_RECOVER_S; at most one step per
+# ANALYTICS_STEP_S.
+ANALYTICS_LAG_HIGH_MS = 50.0
+ANALYTICS_LAG_LOW_MS = 20.0
+ANALYTICS_RECOVER_S = 30.0
+ANALYTICS_STEP_S = 5.0
+ANALYTICS_LAG_WINDOW_S = 5.0
+ANALYTICS_GUARD_TICK_S = 1.0
+ANALYTICS_TOP_LEVEL = 3
+# Per level, --session-analytics reports: (interval multiple, least
+# interval in seconds, minimal sets only).
+SESSION_REPORTS_AT = ((1.0, 0.0, False), (4.0, 0.0, False),
+                      (4.0, 0.0, True), (4.0, 30.0, True))
+# From level 1 the relay asks clients for reports this many times further
+# apart; from COLLECT_PAUSE_LEVEL collection is paused.
+COLLECT_SLOWER = 4
+COLLECT_PAUSE_LEVEL = 3
+_analytics_level = 0
+# The loop-lag timer status.json and the guard share; None while the guard
+# is off.
+_loop_lag: Any = None
+# Weak references to each server's SessionAnalytics.
+_analytics_serves: list = []
 # --guard: per-address limits, None when off.
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
@@ -8449,12 +8475,17 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
-        server.session_analytics = SessionAnalytics(
+        serve = server.session_analytics = SessionAnalytics(
             sets=_subscription_sets, full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port),
             session_number=_analytics_session_number)
+        serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[
+            _analytics_level]
+        _analytics_serves[:] = [r for r in _analytics_serves
+                                if r() is not None]
+        _analytics_serves.append(weakref.ref(serve))
     if _client_reports is not None:
         server.register_session_handler(
             partial(_collect_reports, _client_reports))
@@ -8498,8 +8529,104 @@ def _request_reports(session) -> None:
     --session-analytics-interval. Not before: a request without
     connectionURI asks a client not yet subscribed to PUBLISH its track."""
     if _session_analytics:
-        session.report_request = {
-            "reportInterval": int(_session_analytics_interval * 1000)}
+        session.report_request = _report_request()
+
+
+def _report_request() -> dict:
+    """The relay's `reportRequest` at the analytics level."""
+    slower = COLLECT_SLOWER if _analytics_level else 1
+    return {"reportInterval": int(_session_analytics_interval * 1000
+                                  * slower)}
+
+
+class _AnalyticsGuard:
+    """Steps the analytics level from `lag`'s samples (a LoopLag), calling
+    apply(level) on each change."""
+
+    def __init__(self, lag: Any, apply, clock=time.monotonic) -> None:
+        self.lag = lag
+        self.apply = apply
+        self.clock = clock
+        self.level = 0
+        self._stepped = -math.inf
+        # Since when the lag has been low; None while it is not.
+        self._low_since: float | None = None
+
+    def p99_ms(self) -> float | None:
+        """The lag's p99 over the last ANALYTICS_LAG_WINDOW_S, None until
+        that many samples are in."""
+        n = max(1, round(ANALYTICS_LAG_WINDOW_S / self.lag.interval))
+        samples = self.lag.samples
+        if len(samples) < n:
+            return None
+        p99 = relay_status.percentile(
+            itertools.islice(reversed(samples), n), 99)
+        return p99 * 1000
+
+    def tick(self) -> None:
+        p99 = self.p99_ms()
+        if p99 is None:
+            return
+        now = self.clock()
+        if p99 >= ANALYTICS_LAG_LOW_MS:
+            self._low_since = None
+        elif self._low_since is None:
+            self._low_since = now
+        if now - self._stepped < ANALYTICS_STEP_S:
+            return
+        if p99 >= ANALYTICS_LAG_HIGH_MS and self.level < ANALYTICS_TOP_LEVEL:
+            self._step(self.level + 1, now, p99)
+        elif (self.level and self._low_since is not None
+              and now - self._low_since >= ANALYTICS_RECOVER_S):
+            self._step(self.level - 1, now, p99)
+            # Each further step back needs its own low spell.
+            self._low_since = now
+
+    def _step(self, level: int, now: float, p99: float) -> None:
+        self.level = level
+        self._stepped = now
+        logger.info(f"relay: analytics level {level}, loop lag p99 "
+                    f"{p99:.0f} ms")
+        self.apply(level)
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.sleep(ANALYTICS_GUARD_TICK_S)
+            try:
+                self.tick()
+            except Exception:
+                logger.warning("relay: analytics guard failed", exc_info=True)
+
+
+def _set_analytics_level(level: int) -> None:
+    """Apply analytics level `level` to session reports, the collection of
+    clients' reports and --otlp Metric Reports."""
+    global _analytics_level
+    was, _analytics_level = _analytics_level, level
+    for ref in _analytics_serves:
+        serve = ref()
+        if serve is not None:
+            serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[level]
+    if _events is not None:
+        _events.level = level
+    reports = _client_reports
+    if reports is None:
+        return
+    if _session_analytics and bool(was) != bool(level):
+        asked = _report_request()
+        for session in list(reports.sessions):
+            if session.report_request is not None:
+                session.report_request = asked
+    reports.set_forward(0 if level >= COLLECT_PAUSE_LEVEL else 1)
+
+
+def _start_analytics_guard() -> None:
+    """Start the loop-lag timer and the guard that reads it."""
+    global _loop_lag
+    _loop_lag = relay_status.LoopLag()
+    _background.add(asyncio.create_task(_loop_lag.run()))
+    guard = _AnalyticsGuard(_loop_lag, _set_analytics_level)
+    _background.add(asyncio.create_task(guard.run()))
 
 
 # Tasks kept alive for the life of the process.
@@ -8992,7 +9119,9 @@ class _Status:
                                           "sessions.json")
         self.relay = relay
         self.host = relay_status.HostSampler(udp_port=relay.get("port"))
-        self.lag = relay_status.LoopLag()
+        # The guard's timer when it runs.
+        self.lag = (relay_status.LoopLag() if _loop_lag is None
+                    else _loop_lag)
         self.gc = relay_status.GcTimer.shared()
         self.gc_totals = relay_status.GcTotals()
         length = int(STATUS_HISTORY_S / STATUS_INTERVAL_S)
@@ -9017,7 +9146,8 @@ class _Status:
         self._last = None
 
     async def run(self) -> None:
-        _background.add(asyncio.create_task(self.lag.run()))
+        if self.lag is not _loop_lag:
+            _background.add(asyncio.create_task(self.lag.run()))
         loop = asyncio.get_running_loop()
         platform_due = sessions_due = 0.0
         while True:
@@ -9356,6 +9486,7 @@ class _Status:
                           uptime_s=round(wall - self.relay["started"]),
                           fanout=_fanout_on()),
             "totals": totals,
+            "analytics_level": _analytics_level,
             "namespaces": sorted(spaces.values(),
                                  key=lambda r: r["namespace"]),
             "tracks": sorted((r for _, r in tracks),
@@ -11366,6 +11497,10 @@ async def main():
         _background.add(asyncio.create_task(relay_status.StallSampler(
             args.stall_trace, logger, relay_status.GcTimer.shared(),
             prefix="relay: ").run()))
+
+    if (_session_analytics or _client_reports is not None
+            or (_events is not None and _events.reports is not None)):
+        _start_analytics_guard()
 
     if args.status_dir:
         os.makedirs(args.status_dir, exist_ok=True)

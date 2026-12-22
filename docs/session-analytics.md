@@ -97,3 +97,20 @@ In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest. A client serving
 its own track (`MOQTClient.session_analytics`) leaves `relay` out of its
 reporter.
+
+## Under load
+
+With any analytics on (`--session-analytics`, `--collect-session-analytics`,
+or `--otlp` with a stats interval), aiomoqt-relay times its event loop, as
+for `status.json`'s `loop_lag_ms`, and steps analytics down a level while it
+falls behind: one level when the p99 over the last 5 s reaches 50 ms, at
+most one step every 5 s, and one level back after 30 s under 20 ms. Each
+change is one INFO line; `status.json` has the level as `analytics_level`.
+There is no flag.
+
+| Level | Reports to each session | Collection of clients' reports |
+|---|---|---|
+| 0 | as set or requested | as set |
+| 1 | 4x the interval | the relay's request asks for 4x `--session-analytics-interval` |
+| 2 | also the session set alone, whatever the client asks for; a longer requested interval still counts | as level 1 |
+| 3 | also at least 30 s apart | paused: REQUEST_UPDATE Forward State 0 on each collection, 1 again below level 3; a session that connects meanwhile is subscribed paused |

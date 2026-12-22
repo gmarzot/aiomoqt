@@ -522,6 +522,9 @@
   "": [
    "object"
   ],
+  ".analytics_level": [
+   "int"
+  ],
   ".generated": [
    "float"
   ],

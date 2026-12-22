@@ -9,6 +9,8 @@ import os
 import sys
 import threading
 import time
+import weakref
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -837,6 +839,148 @@ def test_loop_lag_summary_is_rounded():
     lag = relay_status.LoopLag()
     lag.samples.extend([0.0012345, 0.0098765])
     assert lag.summary() == {"p50": 1.23, "p99": 9.88, "max": 9.88}
+
+
+# -- analytics load guard -----------------------------------------------
+
+@pytest.fixture
+def guard(monkeypatch, caplog):
+    """A guard on a fake LoopLag and clock, with these thresholds, and
+    run(ms, seconds): ticks 1 s apart, each after a second of `ms` lag
+    samples, returning the (time, level) of each step."""
+    for name, value in (("ANALYTICS_LAG_HIGH_MS", 50.0),
+                        ("ANALYTICS_LAG_LOW_MS", 20.0),
+                        ("ANALYTICS_RECOVER_S", 30.0),
+                        ("ANALYTICS_STEP_S", 5.0),
+                        ("ANALYTICS_LAG_WINDOW_S", 5.0)):
+        monkeypatch.setattr(relay, name, value)
+    lag = SimpleNamespace(interval=0.1, samples=deque(maxlen=600))
+    clock = SimpleNamespace(t=0.0)
+    levels = []
+    g = relay._AnalyticsGuard(lag, levels.append, lambda: clock.t)
+
+    def run(ms, seconds):
+        steps = []
+        for _ in range(seconds):
+            clock.t += 1
+            lag.samples.extend([ms / 1000] * 10)
+            n = len(levels)
+            g.tick()
+            steps += [(clock.t, level) for level in levels[n:]]
+        return steps
+    g.run_for = run
+    relay.logger.addHandler(caplog.handler)
+    try:
+        yield g
+    finally:
+        relay.logger.removeHandler(caplog.handler)
+
+
+def _level_lines(caplog):
+    return [r for r in caplog.records
+            if r.getMessage().startswith("relay: analytics level")]
+
+
+def test_the_guard_steps_down_once_per_step_time(guard, caplog):
+    # Nothing before a window of samples is in.
+    assert guard.run_for(80, 4) == []
+    assert guard.run_for(80, 16) == [(5, 1), (10, 2), (15, 3)]
+    assert guard.run_for(80, 20) == [] and guard.level == 3
+    lines = _level_lines(caplog)
+    assert [r.getMessage() for r in lines] == [
+        f"relay: analytics level {n}, loop lag p99 80 ms" for n in (1, 2, 3)]
+    assert {r.levelno for r in lines} == {logging.INFO}
+
+
+def test_the_guard_holds_between_the_thresholds(guard, caplog):
+    guard.run_for(80, 5)
+    assert guard.run_for(30, 120) == [] and guard.level == 1
+    assert len(_level_lines(caplog)) == 1
+
+
+def test_the_guard_steps_back_after_each_low_spell(guard, caplog):
+    guard.run_for(80, 15)
+    # The window is all low from t=20; each step back takes 30 s more.
+    assert guard.run_for(5, 100) == [(50, 2), (80, 1), (110, 0)]
+    assert len(_level_lines(caplog)) == 6
+    assert _level_lines(caplog)[-1].getMessage() == (
+        "relay: analytics level 0, loop lag p99 5 ms")
+
+
+def test_lag_over_the_low_mark_starts_the_spell_again(guard):
+    guard.run_for(80, 5)
+    # Low in the window from t=10, until 25 ms at t=30.
+    assert guard.run_for(5, 24) == []
+    assert guard.run_for(25, 1) == []
+    # Out of the window at t=35: back 30 s later.
+    assert guard.run_for(5, 34) == []
+    assert guard.run_for(5, 1) == [(65, 0)]
+
+
+def test_a_level_reaches_every_analytics_part(monkeypatch):
+    from aiomoqt.session_analytics import SessionAnalytics
+    from aiomoqt.tools.relay_client_reports import ClientReports, _Collection
+    serves = [SessionAnalytics(), SessionAnalytics()]
+    events = SimpleNamespace(level=0)
+    reports = ClientReports(SimpleNamespace(client_report=None))
+    class Session:
+        def __init__(self, asked):
+            self.report_request = asked
+    accepted, waiting = Session({"reportInterval": 2000}), Session(None)
+    for n, s in enumerate((accepted, waiting)):
+        reports.sessions[s] = _Collection(n)
+    monkeypatch.setattr(relay, "_analytics_serves",
+                        [weakref.ref(s) for s in serves])
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_events", events)
+    monkeypatch.setattr(relay, "_client_reports", reports)
+    monkeypatch.setattr(relay, "_session_analytics", True)
+    monkeypatch.setattr(relay, "_session_analytics_interval", 2.0)
+    for level, interval, forward in ((1, 8000, 1), (2, 8000, 1),
+                                     (3, 8000, 0), (0, 2000, 1)):
+        relay._set_analytics_level(level)
+        assert relay._analytics_level == events.level == level
+        for s in serves:
+            assert (s.scale, s.floor, s.minimal) == (
+                relay.SESSION_REPORTS_AT[level])
+        assert accepted.report_request == {"reportInterval": interval}
+        assert waiting.report_request is None
+        assert reports.forward == forward
+    assert relay.SESSION_REPORTS_AT[0] == (1.0, 0.0, False)
+
+
+async def test_status_shares_the_guards_lag_timer_and_shows_the_level(
+        relay_tables, monkeypatch, tmp_path):
+    monkeypatch.setattr(relay, "STATUS_INTERVAL_S", 0.05)
+    monkeypatch.setattr(relay_status, "write_json_atomic",
+                        lambda path, obj: None)
+    monkeypatch.setattr(relay, "_loop_lag", None)
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_analytics_serves", [])
+    background = set(relay._background)
+    loop = asyncio.get_running_loop()
+    try:
+        relay._start_analytics_guard()
+        started = set(relay._background) - background
+        assert len(started) == 2
+        status = relay._Status(str(tmp_path / "status.json"),
+                               {"started": time.time()})
+        assert status.lag is relay._loop_lag
+        runner = asyncio.create_task(status.run())
+        await asyncio.sleep(0.3)
+        runner.cancel()
+        # No second timer.
+        assert set(relay._background) - background == started
+        assert status.lag.samples
+        assert status.snapshot(loop.time(), time.time())[
+            "analytics_level"] == 0
+        relay._set_analytics_level(2)
+        assert status.snapshot(loop.time(), time.time())[
+            "analytics_level"] == 2
+    finally:
+        for task in set(relay._background) - background:
+            task.cancel()
+            relay._background.discard(task)
 
 
 async def test_platform_written_less_often_than_status(
