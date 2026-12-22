@@ -1,11 +1,12 @@
-"""aiomoqt-relay's session and request events, for --otlp.
+"""aiomoqt-relay's session and request events, and its Metric Reports, for
+--otlp.
 
-Each is an OpenTelemetry log record named by its event: SETUP, GOAWAY and
-SESSION_END; a request with its result and latency once answered (SUBSCRIBE,
-PUBLISH, FETCH, ...), and how it ended (UNSUBSCRIBE, PUBLISH_DONE, ...); and
-each subscription's counters every few seconds, SUB_STATS where the relay
-sends its objects and PUB_STATS where it receives them. docs/otlp.md lists
-the attributes.
+Each event is an OpenTelemetry log record named by its event: SETUP, GOAWAY
+and SESSION_END; a request with its result and latency once answered
+(SUBSCRIBE, PUBLISH, FETCH, ...), and how it ended (UNSUBSCRIBE,
+PUBLISH_DONE, ...). Every few seconds a Metric Report
+(draft-marzot-moq-relay-analytics) of the relay, its tracks, links and
+sessions follows, one record per part. docs/otlp.md has both.
 
 A session's `_observer` feeds them from its control messages. Nothing runs
 per object: the counters are those the relay keeps anyway.
@@ -13,18 +14,22 @@ per object: the counters are those the relay keeps anyway.
 import asyncio
 import contextlib
 import copy
-import datetime
 import functools
 import hashlib
+import itertools
+import json
 import logging
+import re
 import secrets
 import socket
 import time
 import weakref
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from aiomoqt.context import canonical_request_error
+from aiomoqt.media.analytics import (REPORT_VERSION, SessionSets, label,
+                                     metric_set)
 from aiomoqt.messages import (
     ClientSetup, Fetch, FetchOk, GoAway, Publish, PublishNamespace,
     PublishNamespaceCancel, PublishNamespaceDone, PublishOk, RequestError,
@@ -42,12 +47,17 @@ from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings, cut,
 
 logger = get_category_logger("relay")
 
-# Version of the attributes' names and meanings.
-SCHEMA = "aiomoqt.v2"
+# Version of the events' names and attributes.
+SCHEMA = "aiomoqt.v3"
 SERVICE_NAME = "aiomoqt-relay"
-STATS_INTERVAL_S = 5.0
-# Longest the stats sweep holds the event loop at a time.
+REPORT_INTERVAL_S = 5.0
+# Longest a report holds the event loop at a time.
 SWEEP_SLICE_S = 0.0005
+# Metric Reports: the scope and event name of their records, and the most
+# JSON a part holds unless one session's sets take more.
+REPORT_SCOPE = "moq.analytics"
+REPORT_EVENT = "moq.metric_report"
+MAX_REPORT_BYTES = 256 << 10
 # Longest text from a peer, how much is read for it, and longest name.
 MAX_TEXT = 256
 READ_TEXT = 512
@@ -79,18 +89,25 @@ _ENDS = {
                             ("SUBSCRIBE_NAMESPACE_DONE", "reset")),
     "SUBSCRIBE_TRACKS": (("UNSUBSCRIBE_TRACKS", "unsubscribed"),
                          ("SUBSCRIBE_TRACKS_DONE", "reset"))}
-_HAS_STATS = frozenset(("SUBSCRIBE", "PUBLISH"))
+# Requests that make a subscription.
+_SUBSCRIPTIONS = frozenset(("SUBSCRIBE", "PUBLISH"))
 # PUBLISH_DONE codes as drafts from 18 number them.
 _DONE_CODES = {SubscribeDoneCode.EXPIRED: 6,
                SubscribeDoneCode.TOO_FAR_BEHIND: 5}
+# End reasons of a subscription in state `error`; a session's close also
+# when it has an error.
+_ERROR_ENDS = frozenset(
+    ("request_error", "?", *(c.name.lower() for c in SubscribeDoneCode
+                             if c not in (SubscribeDoneCode.TRACK_ENDED,
+                                          SubscribeDoneCode.SUBSCRIPTION_ENDED,
+                                          SubscribeDoneCode.GOING_AWAY))))
+_CLOSED = frozenset(("session_closed", "shutdown"))
+_ORDERS = {1: "ascending", 2: "descending"}
 _FETCH_TYPES = {FetchType.STANDALONE: "standalone",
                 FetchType.RELATIVE_JOINING: "relative",
                 FetchType.ABSOLUTE_JOINING: "absolute"}
 _GROUP_ORDERS = {1: "oldest", 2: "newest"}
 _MESSAGE_COUNTS = ("namespace_msgs", "namespace_done_msgs")
-# Counters the stats records also give the growth of, as d_*.
-_DELTAS = ("objects", "bytes", "groups", "subgroups", "bytes_queued",
-           "bytes_written", "shed_objects", "lane_expired")
 # Close code of a WebTransport client that just leaves.
 _H3_NO_ERROR = 0x100
 
@@ -123,11 +140,6 @@ def _ms(since: float) -> int:
     return int((time.monotonic() - since) * 1000)
 
 
-def _iso(at: float) -> str:
-    return (datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
-            .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
-
-
 def _code_name(kind: Any, code: Any) -> Optional[str]:
     try:
         return kind(code).name.lower()
@@ -147,6 +159,29 @@ def _largest(msg: Any) -> Optional[str]:
 def _address(addr: Any) -> str:
     host, port = addr[0], addr[1]
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+_NOT_ID = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def reporter_id(name: str, boot_id: str) -> str:
+    """`name`.`boot_id` as a reporter id: other characters of `name` as
+    `_`, and `name` cut to fit 64 characters."""
+    return f"{_NOT_ID.sub('_', name)[:63 - len(boot_id)]}.{boot_id}"
+
+
+def track_names(key: Tuple[Tuple[bytes, ...], Any]) -> Tuple[List[str], str]:
+    """A track's namespace fields and name as text, bytes that are not
+    UTF-8 as \\xhh."""
+    ns, name = key
+    return ([f.decode("utf-8", "backslashreplace") for f in ns],
+            name if isinstance(name, str)
+            else bytes(name).decode("utf-8", "backslashreplace"))
+
+
+def _fragments(sets: List[Dict[str, Any]]) -> List[str]:
+    return [json.dumps(s, separators=(",", ":"), allow_nan=False)
+            for s in sets]
 
 
 class _Scope:
@@ -194,7 +229,8 @@ class _Request:
 
     __slots__ = ("event", "rx", "req", "key", "attributes", "params",
                  "trace_id", "span_id", "started", "latency_ms",
-                 "established", "messages", "sub", "last", "last_at")
+                 "established", "messages", "sub", "paused", "paused_at",
+                 "paused_s", "prio", "order", "first_at")
 
     def __init__(self, event: str, rx: bool, req: int):
         self.event = event
@@ -203,7 +239,7 @@ class _Request:
         self.req = req
         # (namespace, track name) of a subscription.
         self.key: Any = None
-        # On all its records, and on all but the stats records.
+        # On all its records.
         self.attributes: Dict[str, Any] = {"dir": "rx" if rx else "tx",
                                            "req": req}
         self.params: Dict[str, Any] = {}
@@ -215,9 +251,16 @@ class _Request:
         self.messages: Dict[str, int] = {}
         # The relay's record of the subscription, once found.
         self.sub: Any = None
-        # Counters at the last stats record, and when (monotonic, wall clock).
-        self.last: Optional[Dict[str, int]] = None
-        self.last_at = (0.0, 0.0)
+        # A subscription's Forward State is 0; since when, once answered;
+        # seconds paused before that.
+        self.paused = False
+        self.paused_at: Optional[float] = None
+        self.paused_s = 0.0
+        # SUBSCRIBER_PRIORITY and group order (1 ascending, 2 descending).
+        self.prio: Optional[int] = None
+        self.order: Optional[int] = None
+        # When the relay sent its first object.
+        self.first_at: Optional[float] = None
 
     @property
     def sending(self) -> bool:
@@ -255,6 +298,17 @@ class _Observer:
         self.count = 0
         # Transport figures as last read: a closed connection has none.
         self.path: Dict[str, int] = {}
+        # For reports: when setup completed (ms since the epoch) and how
+        # long it took; GOAWAYs received, and whether one passed either
+        # way; the session's sets and its last transport set with
+        # counters; whether it closed with an error.
+        self.started_ms: Optional[int] = None
+        self.setup_s: Optional[float] = None
+        self.goaways = 0
+        self.draining = False
+        self.sets: Optional[SessionSets] = None
+        self.transport: Optional[Dict[str, Any]] = None
+        self.close_error = False
 
     # -- from the session
 
@@ -291,14 +345,15 @@ class _Observer:
         session._observer = None
         self.events.sessions.pop(self.id, None)
         shutdown = self.events.stopping
+        code = int(code or 0)
+        if code == _H3_NO_ERROR and session._is_wt and kind != "transport":
+            code = 0
+        self.close_error = bool(code or cause)
         for r in list(self.requests.values()):
             event, _ = self._ended_by(r, peer=not shutdown)
             self._end(session, r, event,
                       "shutdown" if shutdown else "session_closed")
         self.read_path(session)
-        code = int(code or 0)
-        if code == _H3_NO_ERROR and session._is_wt and kind != "transport":
-            code = 0
         if cause:
             error = cause.replace(" ", "_")
         else:
@@ -315,6 +370,11 @@ class _Observer:
             "dir": None if cause else "tx" if ours else "rx",
             "duration_ms": _ms(self.opened), "requests": self.count,
             **self.path})
+        if self.ready and self.events.reports is not None:
+            # A MoQT close's code; a WebTransport one that ends cleanly is 0.
+            moqt = not cause and (kind is None
+                                  or (kind == "connection" and not code))
+            self._report_end(session, code if moqt else None, reason)
 
     # -- sessions
 
@@ -341,6 +401,8 @@ class _Observer:
                 or fut.cancelled() or fut.result() is not True):
             return
         self.ready = True
+        self.started_ms = int(time.time() * 1000)
+        self.setup_s = round(time.monotonic() - self.opened, 6)
         self._identify(session)
         self._write("SETUP", "session", {"status": _OK,
                                          "latency_ms": _ms(self.opened)})
@@ -410,6 +472,9 @@ class _Observer:
                 self._end(session, r, *_ENDS["PUBLISH_NAMESPACE"][
                     kind is PublishNamespaceDone])
         elif kind is GoAway:
+            if rx:
+                self.goaways += 1
+            self.draining = True
             self._write("GOAWAY", "session", {
                 "dir": "rx" if rx else "tx",
                 "goaway_uri": self._text(msg.new_session_uri, url=True)})
@@ -430,8 +495,12 @@ class _Observer:
                                else "subscriber_priority")
             p["priority"] = 128 if priority is None else priority
         p["group_order"] = _GROUP_ORDERS.get(getattr(msg, "group_order", 0))
-        if event in _HAS_STATS:
+        if event in _SUBSCRIPTIONS:
             p["forward"] = msg.forward is None or bool(msg.forward)
+            r.paused = not p["forward"]
+            r.prio = p.get("priority")
+            order = getattr(msg, "group_order", None)
+            r.order = order if order in _ORDERS else None
         if event == "PUBLISH":
             a["alias"] = msg.track_alias
             p["largest"] = _largest(msg)
@@ -487,16 +556,22 @@ class _Observer:
             r.attributes[k] = of.attributes.get(k)
         r.params = {"priority": params.get(ParamType.SUBSCRIBER_PRIORITY),
                     "forward": None if forward is None else bool(forward)}
+        if of.event in _SUBSCRIPTIONS:
+            if forward is not None:
+                self._pause(of, not forward)
+            if r.params["priority"] is not None:
+                of.prio = r.params["priority"]
         self._trace(r)
         self.requests[r.req] = r
 
     def _answered(self, r: _Request, msg: Any) -> None:
         r.latency_ms = _ms(r.started)
         r.established = time.monotonic()
-        r.last_at = (r.established, time.time())
         if type(msg) is SubscribeOk:
             r.attributes["alias"] = msg.track_alias
             r.params["largest"] = _largest(msg)
+        if r.event in _SUBSCRIPTIONS:
+            self._took(r, msg)
         if r.event == "FETCH":
             # Written once its objects are through.
             return
@@ -544,13 +619,16 @@ class _Observer:
                 "status": _OK if ok else _ERROR, "latency_ms": r.latency_ms,
                 "fetch_ms": _ms(r.started), **out, **counts})
             return
-        if r.event in _HAS_STATS:
+        if r.event in _SUBSCRIPTIONS:
             self.read_path(session)
             out.update(self._counters(session, r))
         if r.event in ("SUBSCRIBE_NAMESPACE", "SUBSCRIBE_TRACKS"):
             out.update({n: r.messages.get(n, 0) for n in _MESSAGE_COUNTS})
         out["age_ms"] = _ms(r.established)
         self._write_request(r, out, event)
+        if (r.event in _SUBSCRIPTIONS and r.key is not None
+                and self.events.reports is not None):
+            self._report_ended(session, r, why, code, reason)
 
     @_guarded
     def fetched(self, session: Any, request_id: int, objects: int,
@@ -568,33 +646,129 @@ class _Observer:
                                              r.sub)
         return counts
 
-    @_guarded
-    def stats(self, session: Any, r: _Request) -> None:
-        """Write a subscription's SUB_STATS, or PUB_STATS where the relay
-        receives its objects."""
-        counts = self._counters(session, r)
-        now = time.monotonic()
-        out: Dict[str, Any] = {
-            "interval_start": _iso(r.last_at[1]),
-            "interval_ms": int((now - r.last_at[0]) * 1000)}
-        for name in _DELTAS:
-            if name in counts:
-                # One missing last time, as from a standby, starts here.
-                base = 0 if r.last is None else r.last.get(name, counts[name])
-                out[f"d_{name}"] = max(counts[name] - base, 0)
-        r.last, r.last_at = counts, (now, time.time())
-        out.update(counts)
-        out["age_ms"] = _ms(r.established or now)
-        out.update(self.path)
-        self._write_request(r, out, "SUB_STATS" if r.sending else "PUB_STATS",
-                            "periodic")
+    # -- reports
+
+    @staticmethod
+    def _pause(r: _Request, paused: bool) -> None:
+        if r.established is not None:
+            now = time.monotonic()
+            if paused and r.paused_at is None:
+                r.paused_at = now
+            elif not paused and r.paused_at is not None:
+                r.paused_s += now - r.paused_at
+                r.paused_at = None
+        r.paused = paused
+
+    @staticmethod
+    def _took(r: _Request, msg: Any) -> None:
+        """What the answer to a SUBSCRIBE or PUBLISH sets."""
+        if type(msg) is PublishOk:
+            if msg.forward is not None:
+                r.paused = not msg.forward
+            if msg.priority is not None:
+                r.prio = msg.priority
+            if msg.group_order in _ORDERS:
+                r.order = msg.group_order
+        elif type(msg) is SubscribeOk and r.order is None:
+            if msg.group_order in _ORDERS:
+                r.order = msg.group_order
+        if r.paused:
+            r.paused_at = r.established
+
+    def _session_sets(self, session: Any,
+                      now_ms: int) -> List[Dict[str, Any]]:
+        """The session's `session` and `transport` sets."""
+        if self.sets is None:
+            self.sets = SessionSets(session, self.id, self.setup_s)
+        s, transport = self.sets(now_ms)
+        if not self.events.session_uid:
+            s.pop("sessionUid", None)
+        if self.draining and s.get("state") == "established":
+            s["state"] = "draining"
+        if self.started_ms is not None:
+            s["startedAt"] = self.started_ms
+        s["goawayCount"] = self.goaways
+        if "bytesSent" in transport:
+            self.transport = transport
+        return [s, transport]
+
+    def _subscription_sets(self, session: Any, r: _Request, now_ms: int,
+                           end: Optional[tuple] = None
+                           ) -> List[Dict[str, Any]]:
+        """A subscription's `outbound-track` or `inbound-track` set and its
+        `subscription` set; ended with `end`, (state, error code,
+        reason)."""
+        n = self.id
+        kind = "outbound-track" if r.sending else "inbound-track"
+        track_id = label(kind, n, r.req)
+        r.sub, track, sub = self.events.members(session, r.req, r.key,
+                                                r.sending, r.sub)
+        ns, name = track_names(r.key)
+        where = {"namespace": ns, "trackName": name,
+                 "sessionId": label("session", n)}
+        if r.sending:
+            track = {**track, "subscriptions": 0 if end else 1}
+        paused_s = r.paused_s
+        if r.paused_at is not None:
+            paused_s += time.monotonic() - r.paused_at
+        first = (None if r.first_at is None or r.established is None
+                 else round(max(r.first_at - r.established, 0.0), 6))
+        out = [metric_set(kind, track_id, now_ms, **where, **track),
+               metric_set("subscription", label("subscription", n, r.req),
+                          now_ms, **where, trackId=track_id, requestId=r.req,
+                          state="active" if end is None else end[0],
+                          paused=r.paused, priority=r.prio,
+                          groupOrder=_ORDERS.get(r.order),
+                          firstObjectTime=first,
+                          totalPauseTime=round(paused_s, 3), **sub)]
+        if end is not None:
+            for s in out:
+                s["ended"] = True
+            out[1].update((k, v) for k, v in zip(("errorCode", "reason"),
+                                                 end[1:]) if v is not None)
+        return out
+
+    def _report_ended(self, session: Any, r: _Request, why: Optional[str],
+                      code: Any, reason: Any) -> None:
+        """Queue the final sets of a subscription that ended."""
+        try:
+            error = why in _ERROR_ENDS or (why in _CLOSED and self.close_error)
+            end = ("error" if error else "done",
+                   code if isinstance(code, int) else None,
+                   self._text(reason, scrub=self.events.report_scrub))
+            self.events.reports.ended.setdefault(self.id, []).extend(
+                self._subscription_sets(session, r, int(time.time() * 1000),
+                                        end))
+        except Exception:
+            self.events.failed()
+
+    def _report_end(self, session: Any, code: Optional[int],
+                    reason: Any) -> None:
+        """Queue the final sets of the session, ahead of its
+        subscriptions'."""
+        s, transport = self._session_sets(session, int(time.time() * 1000))
+        s["state"] = "closed"
+        s["ended"] = True
+        if code is not None:
+            s["errorCode"] = code
+        text = self._text(reason, scrub=self.events.report_scrub)
+        if text is not None:
+            s["reason"] = text
+        if "bytesSent" not in transport and self.transport is not None:
+            # The connection's counters are gone: those last read.
+            transport = dict(self.transport)
+        transport["ended"] = True
+        self.events.reports.ended.setdefault(self.id, [])[0:0] = [
+            s, transport]
 
     # -- records
 
-    def _text(self, value: Any, url: bool = False) -> Optional[str]:
+    def _text(self, value: Any, url: bool = False,
+              scrub: Optional[Callable[[str], str]] = None) -> Optional[str]:
         """A peer's free text without tokens or URL queries, its addresses
-        as --otlp-client-address asks; a backslash and bytes outside
-        printable ASCII as \\xHH. `url`: cut at the query."""
+        as --otlp-client-address asks, or as `scrub` leaves them; a
+        backslash and bytes outside printable ASCII as \\xHH. `url`: cut
+        at the query."""
         if not value:
             return None
         # One character more shows cut() that there is more.
@@ -605,7 +779,7 @@ class _Observer:
         if url:
             text = text.partition("?")[0]
         # Cut before the patterns run: this is the event loop.
-        text = self.events.scrub(cut(text, READ_TEXT))
+        text = (scrub or self.events.scrub)(cut(text, READ_TEXT))
         return "".join(
             c if " " <= c <= "~" and c != "\\" else f"\\x{ord(c):02x}"
             for c in text[:MAX_TEXT])
@@ -629,23 +803,44 @@ class _Observer:
             **attributes}, r)
 
 
+def _no_members(session: Any, request_id: int, key: Any, sending: bool,
+                sub: Any) -> tuple:
+    return sub, {}, {}
+
+
+async def _no_relay_sets(now_ms: int, served: Dict[Any, set],
+                         turn: Callable) -> tuple:
+    return {}, []
+
+
 class RelayEvents:
-    """The relay's OTLP export: an exporter, the observers of its sessions
-    and the stats sweep.
+    """The relay's OTLP export: an exporter, the observers of its sessions,
+    and a Metric Report every `interval` seconds (none for 0).
 
     `ids` numbers the sessions. `counters(session, request_id, key, sending,
     sub)` returns the relay's record of a subscription, `sub` on later calls,
-    and its counters. `client_address` is "full", "prefix" or "none";
-    `session_uid` puts each session's SESSION_UID on its events."""
+    and its counters; `members(session, request_id, key, sending, sub)` the
+    same record and the members the relay measures of the subscription's
+    track set and `subscription` set. `await relay_sets(now_ms, served,
+    turn)` returns the members of the `relay` set the relay measures and
+    its other relay-wide sets; `served` maps a track's key to the sessions
+    it is sent to, other relays' aside, and `turn()` is awaited between
+    its steps. `client_address` is "full", "prefix" or "none"; `session_uid` puts
+    each session's SESSION_UID on its events and in its `session` set."""
 
     def __init__(self, to: Settings, *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
+                 members: Callable = _no_members,
+                 relay_sets: Callable = _no_relay_sets,
                  client_address: str = "prefix", session_uid: bool = False,
-                 interval: float = STATS_INTERVAL_S):
+                 interval: float = REPORT_INTERVAL_S):
         self.boot_id = secrets.token_hex(8)
         self.started = time.time()
+        self.version = version
         self.ids = ids
         self.counters = counters
+        self.members = members
+        self.relay_sets = relay_sets
         self.client_address = client_address
         self.session_uid = session_uid
         self.interval = interval
@@ -666,6 +861,12 @@ class RelayEvents:
         self.exporter = LogExporter(
             to, resource, scope="aiomoqt.relay", version=version, log=logger,
             scrub=self.scrub)
+        self.name = str(resource["service.instance.id"])
+        # No address of any kind goes in a report.
+        self.report_scrub = scrubber("none")
+        self.reports = (RelayReports(self.exporter, reporter_id(
+            self.name, self.boot_id[:8])) if interval > 0 else None)
+        self._until = 0.0
 
     def log_handler(self, level: int,
                     then: Optional[logging.Handler] = None) -> LogHandler:
@@ -754,6 +955,14 @@ class RelayEvents:
             o.fetched(session, request_id, objects, size, clean)
 
     @staticmethod
+    def first_object(session: Any, request_id: int) -> None:
+        """The relay has sent the first object of a subscription."""
+        o = getattr(session, "_observer", None)
+        r = None if o is None else o.requests.get(request_id)
+        if r is not None and r.first_at is None:
+            r.first_at = time.monotonic()
+
+    @staticmethod
     def count(session: Any, request_id: int, name: str) -> None:
         """Count a message within a SUBSCRIBE_NAMESPACE."""
         o = getattr(session, "_observer", None)
@@ -768,7 +977,7 @@ class RelayEvents:
                    "relay: otlp: an event failed", exc_info=True)
 
     async def run(self) -> None:
-        """Sweep at each wall-clock multiple of the interval."""
+        """Report at each wall-clock multiple of the interval."""
         while True:
             wait = self.interval - time.time() % self.interval
             if wait < self.interval / 10:
@@ -776,25 +985,187 @@ class RelayEvents:
                 wait += self.interval
             await asyncio.sleep(wait)
             try:
-                await self.sweep()
+                await self.report()
             except Exception:
                 self.failed()
 
-    async def sweep(self) -> None:
-        """Write every subscription's stats record, a few per loop turn."""
-        until = time.monotonic() + SWEEP_SLICE_S
+    async def turn(self, now: bool = False) -> None:
+        """Let the event loop in once SWEEP_SLICE_S of it has been used, or
+        `now`."""
+        if now or time.monotonic() > self._until:
+            await asyncio.sleep(0)
+            self._until = time.monotonic() + SWEEP_SLICE_S
+
+    async def report(self) -> None:
+        """Send one Metric Report: each session's sets with those of its
+        subscriptions, the final sets of what ended since the last, and the
+        relay-wide sets, letting the event loop in between subscriptions,
+        sets and parts."""
+        reports = self.reports
+        generated = int(time.time() * 1000)
+        self._until = time.monotonic() + SWEEP_SLICE_S
+        ended, reports.ended = reports.ended, {}
+        groups: List[Tuple[List[str], int]] = []
+        # Track key -> sessions it is sent to, other relays' aside, and all
+        # those sessions; payload queued toward any session, None when not
+        # known.
+        served: Dict[Any, set] = {}
+        viewers: set = set()
+        queued: Optional[int] = 0
+        sessions = 0
         for o in list(self.sessions.values()):
-            for r in (None, *o.requests.values()):
-                if time.monotonic() > until:
-                    await asyncio.sleep(0)
-                    until = time.monotonic() + SWEEP_SLICE_S
-                session = o.session()
-                if session is None:
-                    self.sessions.pop(o.id, None)
-                if session is None or session._observer is not o:
-                    break
-                if r is None:
-                    o.read_path(session)
-                elif (r.established is not None and r.event in _HAS_STATS
-                        and o.requests.get(r.req) is r):
-                    o.stats(session, r)
+            await self.turn()
+            session = o.session()
+            if session is None:
+                self.sessions.pop(o.id, None)
+                continue
+            if session._observer is not o:
+                continue
+            o.read_path(session)
+            if not o.ready:
+                continue
+            sessions += 1
+            late = ended.pop(o.id, [])
+            relay_peer = o.attributes.get("peer_class") == "relay-peer"
+            try:
+                now_ms = int(time.time() * 1000)
+                group = _Group(o._session_sets(session, now_ms))
+                for r in list(o.requests.values()):
+                    if (r.event not in _SUBSCRIPTIONS or r.established is None
+                            or r.key is None):
+                        continue
+                    await self.turn()
+                    if session._observer is not o:
+                        break
+                    if o.requests.get(r.req) is not r:
+                        continue
+                    track, sub = o._subscription_sets(session, r, now_ms)
+                    group.add((track, sub))
+                    if not r.sending:
+                        continue
+                    if not relay_peer:
+                        served.setdefault(r.key, set()).add(o.id)
+                        viewers.add(o.id)
+                    if queued is not None and "queuedObjects" in sub:
+                        q = sub.get("queuedBytes")
+                        queued = None if q is None else queued + q
+                for x in late:
+                    await self.turn()
+                    group.add((x,))
+            except Exception:
+                self.failed()
+                ended[o.id] = late
+                continue
+            groups.append((group.sets, group.size))
+        for sets in ended.values():
+            try:
+                group = _Group(())
+                for x in sets:
+                    await self.turn()
+                    group.add((x,))
+            except Exception:
+                self.failed()
+                continue
+            groups.append((group.sets, group.size))
+        now_ms = int(time.time() * 1000)
+        try:
+            members, relay_sets = await self.relay_sets(now_ms, served,
+                                                        self.turn)
+        except Exception:
+            self.failed()
+            members, relay_sets = {}, []
+        await self.turn()
+        relay = _Group((metric_set(
+            "relay", "relay:1", now_ms, name=self.name,
+            software=f"{SERVICE_NAME} {self.version}",
+            startedAt=int(self.started * 1000), sessions=sessions,
+            subscribers=len(viewers), queuedBytes=queued, **members),))
+        for x in relay_sets:
+            await self.turn()
+            relay.add((x,))
+        await reports.send(generated, relay.sets, groups, self.turn)
+
+
+class _Group:
+    """Sets as JSON, and their length with commas."""
+
+    __slots__ = ("sets", "size")
+
+    def __init__(self, sets):
+        self.sets: List[str] = []
+        self.size = 0
+        self.add(sets)
+
+    def add(self, sets) -> None:
+        for f in _fragments(list(sets)):
+            self.sets.append(f)
+            self.size += len(f) + 1
+
+
+async def _no_turn(now: bool = False) -> None:
+    pass
+
+
+class RelayReports:
+    """The relay's Metric Reports, each part one record on `exporter`, as
+    `reporter_id`. `sequence` numbers the parts; `ended` holds, by session
+    ID, the final sets of what ended since the last report."""
+
+    def __init__(self, exporter: LogExporter, reporter_id: str,
+                 limit: int = MAX_REPORT_BYTES):
+        self.exporter = exporter
+        self.reporter_id = reporter_id
+        self.limit = limit
+        self.sequence = 0
+        self.ended: Dict[int, List[Dict[str, Any]]] = {}
+        self._head = ('{"version":' + json.dumps(REPORT_VERSION)
+                      + ',"reporter":' + json.dumps(
+                          {"id": reporter_id, "relay": True},
+                          separators=(",", ":")) + ',"generatedAt":')
+
+    async def parts(self, relay: List[str],
+                    groups: List[Tuple[List[str], int]],
+                    turn: Callable = _no_turn) -> List[List[List[str]]]:
+        """The groups of sets' JSON in each part: `relay` in the first,
+        each group whole in one, a new part where the next group, (sets,
+        their length with commas), would take one past `limit` bytes.
+        Awaits `turn()` before each group."""
+        # The head with the longest generatedAt and sequence, and the end.
+        base = len(self._head) + 64
+        parts = [[relay]]
+        size = base + sum(len(f) + 1 for f in relay)
+        for sets, n in groups:
+            await turn()
+            if size + n > self.limit and any(parts[-1]):
+                parts.append([])
+                size = base
+            parts[-1].append(sets)
+            size += n
+        return parts
+
+    async def send(self, generated: int, relay: List[str],
+                   groups: List[Tuple[List[str], int]],
+                   turn: Callable = _no_turn) -> List[str]:
+        """Put the parts of the sample at `generated` on the exporter,
+        letting the event loop in before each; returns the reports. Empties
+        the lists of sets, so that each part's are freed in its turn."""
+        parts = await self.parts(relay, groups, turn)
+        out = []
+        for i, part in enumerate(parts, 1):
+            await turn(True)
+            # Taken before the put: no number is sent twice.
+            sequence, self.sequence = self.sequence, self.sequence + 1
+            sets = ",".join(itertools.chain.from_iterable(part))
+            for group in part:
+                group.clear()
+            body = (f'{self._head}{generated},"sequence":{sequence},'
+                    f'"sets":[{sets}]}}')
+            self.exporter.put(Record(
+                generated * 1_000_000, _INFO, {
+                    "reporter.id": self.reporter_id, "report.relay": True,
+                    "report.version": REPORT_VERSION,
+                    "report.sequence": sequence, "report.part": i,
+                    "report.parts": len(parts)},
+                body=body, event=REPORT_EVENT, scope=REPORT_SCOPE))
+            out.append(body)
+        return out

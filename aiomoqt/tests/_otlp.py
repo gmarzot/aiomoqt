@@ -8,6 +8,8 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+REPORT_SCOPE = "moq.analytics"
+
 
 def plain(attributes):
     """OTLP attributes as a dict; intValue strings as ints."""
@@ -128,12 +130,19 @@ class Collector:
         return out
 
     def events(self, name=None):
-        """(event name, attributes) of the events, or those of `name`."""
+        """(event name, attributes) of the events, or those of `name`;
+        Metric Reports aside."""
         return [(r["eventName"], r["attributes"]) for r in self.records()
-                if "eventName" in r and name in (None, r["eventName"])]
+                if "eventName" in r and r["scope"] != REPORT_SCOPE
+                and name in (None, r["eventName"])]
 
     def lines(self):
-        return [r for r in self.records() if "body" in r]
+        return [r for r in self.records() if "eventName" not in r]
+
+    def reports(self):
+        """(attributes, report) of each Metric Report record, in order."""
+        return [(r["attributes"], json.loads(r["body"]["stringValue"]))
+                for r in self.records() if r["scope"] == REPORT_SCOPE]
 
     def wait(self, ready, timeout=10.0):
         """Wait until ready(self)."""

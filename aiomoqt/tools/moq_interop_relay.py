@@ -191,6 +191,7 @@ import signal
 import sys
 import time
 import tomllib
+import weakref
 from typing import Any, NamedTuple
 import urllib.parse
 from collections import Counter
@@ -2085,6 +2086,8 @@ class _RelayLane(SendLane):
         if isinstance(d.session, FabricHop) and not _trace_subscribers:
             # GET /moq-fabric counts each fabric session's objects.
             self.on_sent = self._count_sent
+        elif _events is not None and _events.reports is not None:
+            self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
         track._lanes.add(self)
@@ -2092,6 +2095,19 @@ class _RelayLane(SendLane):
     def _count_sent(self, _item) -> None:
         if self.d is not None:
             self.d.objects_sent += 1
+
+    def _first_sent(self, item) -> None:
+        """--otlp reports: note the first object sent, once. Not of
+        datagrams, which a fanout can send past the lane."""
+        if item[5] is None:
+            return
+        self.on_sent = None
+        shape = item[10]
+        if (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
+                or self.track._fanout_dg is not None):
+            return
+        if self.d is not None and _events is not None:
+            _events.first_object(self.d.session, self.d.request_id)
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
@@ -7229,9 +7245,10 @@ def parse_args(argv=None):
                              "DIR/crash.log. Off by default.")
     parser.add_argument("--otlp", type=str, nargs="?", const="", default=None,
                         metavar="URL",
-                        help="Send the log, and an event for each session and "
-                             "request, to the OpenTelemetry collector at URL "
-                             "as OTLP/HTTP log records (docs/otlp.md). "
+                        help="Send the log, an event for each session and "
+                             "request, and Metric Reports to the "
+                             "OpenTelemetry collector at URL as OTLP/HTTP "
+                             "log records (docs/otlp.md). "
                              "Without URL: $OTEL_EXPORTER_OTLP_ENDPOINT, else "
                              "http://localhost:4318. The other "
                              "OTEL_EXPORTER_OTLP_* variables apply. Off by "
@@ -7242,8 +7259,9 @@ def parse_args(argv=None):
                              "off sends events only. Default: info")
     parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
                         metavar="SEC",
-                        help="--otlp: send each subscription's counters "
-                             "every SEC seconds; 0 = never. Default: 5")
+                        help="--otlp: send a Metric Report of the relay, "
+                             "its tracks and its sessions every SEC "
+                             "seconds; 0 = never. Default: 5")
     parser.add_argument("--otlp-client-address", default="prefix",
                         choices=("full", "prefix", "none"),
                         help="--otlp: client addresses in events and log "
@@ -9486,6 +9504,7 @@ def _start_otlp(args) -> None:
         _events = RelayEvents(
             otlp.settings(args.otlp), port=args.port, version=AIOMOQT_VERSION,
             ids=_session_ids, counters=_subscription_counters,
+            members=_report_members, relay_sets=_RelaySets(),
             client_address=args.otlp_client_address,
             session_uid=args.otlp_session_uid,
             interval=args.otlp_stats_interval)
@@ -9550,6 +9569,195 @@ def _subscription_counters(session, request_id, key, sending, sub) -> tuple:
                    lane_objects=lane.objects, shed_objects=lane.shed,
                    lane_expired=lane.expired, lane_stalls=lane.stalls)
     return sub, out
+
+
+def _report_members(session, request_id, key, sending, sub) -> tuple:
+    """For --otlp reports: the _Downstream of a subscription the relay
+    sends (`sub` once known), and the members the relay measures of its
+    `outbound-track` and `subscription` sets. Of one it receives, the
+    track's counters for its `inbound-track` set, on the request that feeds
+    the track."""
+    if not sending:
+        track = _tracks.get(key)
+        feed = None if track is None else _upstream_request(track)
+        if feed is None or feed[0] is not session or feed[1] != request_id:
+            return None, {}, {}
+        return None, {"objectsReceived": track._objects_in,
+                      "bytesReceived": track._bytes_in}, {}
+    if sub is None:
+        sub = next((d for d in session._prio_holders or ()
+                    if d.__class__ is _Downstream
+                    and d.request_id == request_id), None)
+    if sub is None:
+        return None, {}, {}
+    lane = sub.lane
+    shed, expired = (lane.shed, lane.expired) if lane else (0, 0)
+    track = {"objectsDropped": shed + expired}
+    subscription = {
+        "objectsDropped": shed + expired, "objectsExpired": expired,
+        "queuedObjects": lane.objects if lane else 0,
+        "queuedBytes": _queued_payload(lane) if lane else 0,
+        "deliveryStallCount": lane.stalls if lane else 0,
+        "deliveryStallThreshold": LANE_STALL_S}
+    if _trace_subscribers:
+        sent = {"objectsSent": sub.objects_sent, "bytesSent": sub.bytes_sent}
+        track.update(sent)
+        subscription.update(sent)
+        if sub.largest_sent is not None:
+            track["largestLocation"] = {"group": sub.largest_sent[0],
+                                        "object": sub.largest_sent[1]}
+    return sub, track, subscription
+
+
+def _relay_peer(session) -> bool:
+    """A session with another relay: moq-fabric's, or an --upstream."""
+    return (isinstance(session, (FabricHop, FabricSource))
+            or id(session) in _upstream_url)
+
+
+def _report_session_id(session):
+    n = None if _events is None else _events.session_id(session)
+    return _session_id(session) if n is None else n
+
+
+def _cpu_capacity():
+    """CPUs the relay may run on, less a cgroup v2 quota; None unknown."""
+    try:
+        n = float(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        n = float(os.cpu_count() or 0)
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()[:2]
+        if quota != "max":
+            q = int(quota) / int(period)
+            n = min(n, q) if n else q
+    except (OSError, ValueError):
+        pass
+    return (int(n) if n == int(n) else round(n, 2)) if n else None
+
+
+def _resident_memory():
+    """The relay's resident memory in bytes; None unknown."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+class _RelaySets:
+    """For --otlp reports: the members of the `relay` set the relay
+    measures, and its `relay-track` and `relay-link` sets, awaiting
+    `turn()` before each track. `served` maps a track's key to the
+    sessions it is sent to, other relays' aside. A track gone since the
+    last report is reported once more, ended, from the track if it is
+    still about, else as last reported; its payload counts stay in the
+    relay's."""
+
+    def __init__(self):
+        # id(track) -> (weak reference to it, its set as last reported).
+        self.held: dict = {}
+        # Payload bytes received and sent by tracks gone.
+        self.gone_in = self.gone_out = 0
+        self.cpus = _cpu_capacity()
+
+    async def __call__(self, now_ms: int, served: dict, turn) -> tuple:
+        sets, held = [], {}
+        bytes_in = bytes_out = subscriptions = 0
+        publishers = set()
+        for key, t in list(_tracks.items()):
+            await turn()
+            if _internal_ns(key[0]):
+                continue
+            s = self._track_set(t, now_ms, len(served.get(key, ())))
+            held[id(t)] = (weakref.ref(t), s)
+            sets.append(s)
+            bytes_in += t._bytes_in
+            bytes_out += t._bytes_out
+            subscriptions += len(t.downstream)
+            owner = _track_owner(t)
+            if owner is not None and not _relay_peer(owner):
+                publishers.add(id(owner))
+        for k, (ref, last) in list(self.held.items()):
+            await turn()
+            t = ref()
+            if t is not None and k in held and held[k][0]() is t:
+                continue
+            final = (dict(last, subscribers=0) if t is None
+                     else self._track_set(t, now_ms, 0))
+            final["ended"] = True
+            self.gone_in += final.get("bytesReceived", 0)
+            self.gone_out += final.get("bytesSent", 0)
+            sets.append(final)
+        self.held = held
+        for ns, holders in list(_announced.items()):
+            await turn()
+            if not _internal_ns(ns):
+                publishers.update(id(s) for s in holders
+                                  if _session_live(s) and not _relay_peer(s))
+        sets.extend(self._links(now_ms))
+        return {
+            "subscriptions": subscriptions, "publishers": len(publishers),
+            "tracks": len(held), "bytesReceived": self.gone_in + bytes_in,
+            "bytesSent": self.gone_out + bytes_out,
+            "totalCpuTime": round(time.process_time(), 3),
+            "cpuCapacity": self.cpus,
+            "residentMemory": _resident_memory()}, sets
+
+    @staticmethod
+    def _track_set(t, now_ms: int, subscribers: int) -> dict:
+        from aiomoqt.media.analytics import label, metric_set
+        from aiomoqt.tools.relay_events import track_names
+        ns, name = track_names(t.key)
+        owner = _track_owner(t)
+        source = source_id = None
+        if _fabric_fed(t):
+            source = "relay"
+        elif owner is not None:
+            source = "relay" if _relay_peer(owner) else "publisher"
+            n = _report_session_id(owner)
+            source_id = None if n is None else label("session", n)
+        # A track made again for the same name starts its counters over.
+        return metric_set(
+            "relay-track", label("relay-track", "/".join([*ns, name]),
+                                 int(t.created * 1000)), now_ms,
+            namespace=ns, trackName=name, source=source, sourceId=source_id,
+            subscribers=subscribers, objectsReceived=t._objects_in, bytesReceived=t._bytes_in,
+            objectsSent=t._objects_out, bytesSent=t._bytes_out)
+
+    @staticmethod
+    def _links(now_ms: int) -> list:
+        """One set per --upstream, and per moq-fabric session."""
+        from aiomoqt.media.analytics import label, metric_set
+        out = []
+        for k, url in enumerate(_upstream_urls, 1):
+            live = [s for s in _upstreams
+                    if _upstream_url.get(id(s)) == url and _session_live(s)]
+            s = live[-1] if live else None
+            n = rtt = None
+            if s is not None:
+                n = _report_session_id(s)
+                pq = s._path_stats()
+                if pq.get("rtt_sample"):
+                    rtt = pq["rtt"] / 1e6
+            out.append(metric_set(
+                "relay-link", label("relay-link", k), now_ms,
+                sessionId=None if n is None else label("session", n),
+                state="connected" if s is not None else "down",
+                smoothedRtt=rtt))
+        if _fabric is not None:
+            for row in _fabric.node.peer_table():
+                if row["session"] is None:
+                    continue
+                srtt = row["srtt_us"]
+                out.append(metric_set(
+                    "relay-link", label("relay-link", "fabric",
+                                        row["session"]), now_ms,
+                    state=row["status"] if row["status"] in (
+                        "connecting", "connected") else None,
+                    smoothedRtt=srtt / 1e6 if srtt else None))
+        return out
 
 
 def _debug_on() -> bool:
