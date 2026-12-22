@@ -2,33 +2,56 @@
 
 The server end of a session serves its peer Metric Reports
 (draft-marzot-moq-client-analytics) about that session alone, on a track
-in the reserved `.session` namespace: a `session` set, a `transport` set
-and the sets MOQTPeer.session_analytics adds. The name is provisional.
+in the reserved `.session` namespace, as MOQTPeer.session_analytics, a
+SessionAnalytics, sets out. The reporter is a relay. A report holds the
+`session` set with the session UID; a full one also the `transport` set
+(media.analytics.SessionSets) and the sets SessionAnalytics.sets adds. Set
+ids carry the session's number N. The name is provisional.
 
 It runs as the metrics track does (session_metrics), with these
-differences: the Group ID is the report's `generatedAt`, the streams sit
-below every media stream whatever the subscriber priority, and reports
-keep their distance across a pause or a new subscription.
+differences: the Group ID is the report's `generatedAt`, streams sit below
+every media stream whatever the subscriber priority, reports keep their
+distance across a pause or a new subscription, and with `datagrams` a
+report that fits a datagram goes as one.
 """
 import json
 import random
 import time
-from typing import Any, Dict, List
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
 
-from .media.analytics import (REPORT_VERSION, _seconds, metric_set,
-                              new_reporter_id, session_set)
-from .session_metrics import (INTERVAL_S, SESSION_NAMESPACE, FullTrackName,
-                              MetricsTrack)
+from .delivery import StreamMapping
+from .media.analytics import REPORT_VERSION, SessionSets, new_reporter_id
+from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING
 
 # Provisional Full Track Name.
 ANALYTICS_NAME: FullTrackName = (SESSION_NAMESPACE, b"analytics")
 
+REPORT_INTERVAL_S = 2.0
 # Past this many metric sets a report's interval grows in proportion.
 SETS_PER_INTERVAL = 100
-# Congestion controllers whose `cc_param` is their bandwidth estimate in
-# bytes per second.
-_BANDWIDTH_MODELS = ("bbr", "bbr1")
+# The most an OBJECT_DATAGRAM header without properties takes: type,
+# alias, group and object varints and the priority.
+_DATAGRAM_HEADER = 26
+
+_encode = json.JSONEncoder(separators=(",", ":"), check_circular=False).encode
+
+
+@dataclass
+class SessionAnalytics:
+    """What a server's `.session/analytics` track carries, and how."""
+    # sets(session, n, now_ms): the sets a full report adds for session n.
+    sets: Optional[Callable[[Any, int, int], List[Dict[str, Any]]]] = None
+    # The transport set and `sets` too; else the session set alone.
+    full: bool = False
+    interval: float = REPORT_INTERVAL_S
+    # A report that fits a datagram goes as one, the rest on streams.
+    datagrams: bool = False
+    # None makes one, for all of the server's sessions.
+    reporter_id: Optional[str] = None
+    # session_number(session): the session's N; None for 1.
+    session_number: Optional[Callable[[Any], Optional[int]]] = None
 
 
 class AnalyticsTrack(MetricsTrack):
@@ -37,14 +60,29 @@ class AnalyticsTrack(MetricsTrack):
     full_name = ANALYTICS_NAME
     paced = True
 
-    def __init__(self, session, interval: float = INTERVAL_S):
-        super().__init__(session, interval)
+    def __init__(self, session):
+        serve = session._session.session_analytics
+        super().__init__(session, serve.interval)
         self.stream_priority = STREAM_BAND_PADDING - 1
-        self.reporter_id = new_reporter_id()
+        if serve.reporter_id is None:
+            serve.reporter_id = new_reporter_id()
+        self.reporter = {"id": serve.reporter_id, "relay": True}
+        number = serve.session_number
+        self.n = (number(session) if number is not None else None) or 1
+        self._served = session
+        self._id = f"session:{self.n}"
+        uid = session.session_uid
+        self._uid = None if uid is None else f"{uid:016x}"
+        # Full mode: the session and transport sets, from one path read.
+        self.sessions = SessionSets(session, self.n) if serve.full else None
+        self._more = serve.sets if serve.full else None
+        # Datagram payload limit, 0 for streams only.
+        self._datagram_max = (session.datagram_max_payload()
+                              if serve.datagrams else 0)
+        if self._datagram_max:
+            self.mapping = StreamMapping.DATAGRAM
         self._group = -1
         self._sets = 0
-        self._counters: tuple = ()
-        self._paths = 1
 
     def _hold_priority(self, sub, release: bool = False) -> None:
         """Its fixed band takes no part in ranking the session's
@@ -72,49 +110,44 @@ class AnalyticsTrack(MetricsTrack):
         return wait
 
     def payload(self) -> bytes:
-        return json.dumps(self.report(int(time.time() * 1000)),
-                          separators=(",", ":")).encode()
+        data = _encode(self.report(int(time.time() * 1000))).encode()
+        if self._datagram_max:
+            self._deliver(len(data))
+        return data
+
+    def _deliver(self, size: int) -> None:
+        """Deliver the next report as a datagram if `size` bytes fit one,
+        else on a stream. Each report is a group: a peer given a new
+        delivery joins with it."""
+        if size + _DATAGRAM_HEADER <= self._datagram_max:
+            mapping = StreamMapping.DATAGRAM
+        else:
+            mapping = StreamMapping.PER_GROUP
+        if mapping is self.mapping:
+            return
+        self.mapping = mapping
+        for sub in self._subs:
+            if sub.delivery is not None:
+                self._add_delivery(sub)
 
     def report(self, now_ms: int) -> Dict[str, Any]:
-        session = self._subs[0].session
-        transport = self._transport_set(session, now_ms)
-        own = session_set(session, now_ms, transport_id=transport["id"])
-        if session._goaway_sent:
+        session = self._served
+        if self.sessions is None:
+            own = {"type": "session", "id": self._id, "timestamp": now_ms,
+                   "state": ("closed" if session._close_err is not None
+                             else "established")}
+            if self._uid is not None:
+                own["sessionUid"] = self._uid
+            sets: List[Dict[str, Any]] = [own]
+        else:
+            # One path read for both sets.
+            own, transport = self.sessions(now_ms)
+            sets = [own, transport]
+            if self._more is not None:
+                sets += self._more(session, self.n, now_ms)
+        if session._goaway_sent and own["state"] == "established":
             own["state"] = "draining"
-        if session.session_uid is not None:
-            own["sessionUid"] = f"{session.session_uid:016x}"
-        sets: List[Dict[str, Any]] = [
-            own, transport,
-            *session._session.session_analytics(session, now_ms)]
         self._sets = len(sets)
         self._group = max(now_ms, self._group + 1)
-        return {"version": REPORT_VERSION,
-                "reporter": {"id": self.reporter_id, "role": "relay"},
+        return {"version": REPORT_VERSION, "reporter": self.reporter,
                 "generatedAt": now_ms, "sequence": self.sent, "sets": sets}
-
-    def _transport_set(self, session, now_ms: int) -> Dict[str, Any]:
-        pq = session._path_stats()
-        counters = tuple(pq.get(k) or 0 for k in (
-            "bytes_sent", "bytes_received", "lost"))
-        if pq:
-            # picoquic counts per path: on a new one the counters restart,
-            # and so does the set.
-            if any(a < b for a, b in zip(counters, self._counters)):
-                self._paths += 1
-            self._counters = counters
-        # Without a sample the RTT members hold picoquic's initial values.
-        rtt = pq if pq.get("rtt_sample") else {}
-        bandwidth = (pq.get("cc_param") if getattr(
-            session._session, "congestion_control_algorithm", None)
-            in _BANDWIDTH_MODELS else None)
-        return metric_set(
-            "transport", f"T{self._paths}", now_ms, sessionId="S1",
-            bytesSent=pq.get("bytes_sent"),
-            bytesReceived=pq.get("bytes_received"),
-            packetsLost=pq.get("lost"),
-            latestRtt=_seconds(rtt.get("rtt_sample")),
-            minRtt=_seconds(rtt.get("rtt_min")),
-            smoothedRtt=_seconds(rtt.get("rtt")),
-            rttVar=_seconds(rtt.get("rtt_variant")),
-            cwnd=pq.get("cwin"), bytesInFlight=pq.get("bytes_in_transit"),
-            availableBitrate=bandwidth * 8 if bandwidth else None)
