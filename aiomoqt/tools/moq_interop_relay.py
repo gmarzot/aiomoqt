@@ -738,12 +738,13 @@ def _publishers_for(ns: tuple, name=None) -> list:
 
 def _fetch_sources(ns: tuple, track_name) -> list:
     """Sessions to FETCH a track from: the one serving it, then the
-    publishers of `ns`."""
+    publishers of `ns`; not the fabric, which serves no FETCH."""
     name = (track_name.encode() if isinstance(track_name, str)
             else bytes(track_name))
     track = _tracks.get((tuple(ns), name))
     owner = _track_owner(track) if track is not None else None
-    pubs = _publishers_for(ns)
+    pubs = [p for p in _publishers_for(ns)
+            if not isinstance(p, FabricSource)]
     if isinstance(owner, FabricSource):
         owner = None
     if not _session_live(owner) or any(p is owner for p in pubs):
@@ -7691,8 +7692,6 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False):
     ok = objs = cut = refusal = None
     deadline = time.monotonic() + timeout
     for pub in _fetch_sources(ns, track_name):
-        if cut and isinstance(pub, FabricSource):
-            continue  # serves no FETCH
         if cut and total:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
@@ -7997,12 +7996,15 @@ async def _serve_fetch_request(session, msg):
                                 reason=reason)
             return
         elif upstream is None:
+            code, reason = (
+                (RequestErrorCode.NOT_SUPPORTED,
+                 "no FETCH of a moq-fabric track beyond the relay's cache")
+                if _fabric_covers(ns, track_name) else
+                (RequestErrorCode.DOES_NOT_EXIST, "track does not exist"))
             logger.info(f"relay: FETCH ns={ns} track={track_name} "
-                        f"-> DOES_NOT_EXIST")
-            session.fetch_error(
-                request_id=msg.request_id,
-                error_code=RequestErrorCode.DOES_NOT_EXIST,
-                reason="track does not exist")
+                        f"-> {code.name}")
+            session.fetch_error(request_id=msg.request_id, error_code=code,
+                                reason=reason)
             return
         else:
             objs = _fetch_rows(upstream)
