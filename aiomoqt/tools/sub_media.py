@@ -306,9 +306,9 @@ def parse_args():
                              'beside --ts-out if given.')
     parser.add_argument('--target-latency', type=float, default=None,
                         metavar='MS',
-                        help='Playout cushion for --analyze; overrides '
-                             'the catalog targetLatency (default: catalog, '
-                             'else 500)')
+                        help='Playout cushion for --analyze and '
+                             '--simulate-player; overrides the catalog '
+                             'targetLatency (default: catalog, else 500)')
     parser.add_argument('--delivery-timeout', type=int, default=0,
                         metavar='MS',
                         help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in '
@@ -1739,26 +1739,96 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
         handle.close()
 
 
+class _Playback:
+    """The presentation of LOC, CMAF and LOCMAF tracks as a player would
+    play it, for --simulate-player: the --analyze playout model run on
+    the track playback renders against, the first video track
+    subscribed, else the first audio track. `analysis` is the --analyze
+    model, which already runs on every track; without it this runs one
+    of its own on that track alone. Startup counts from `start_us`."""
+
+    def __init__(self, analysis: Optional[MediaAnalysis], start_us: int,
+                 cushion_ms: Optional[float] = None,
+                 timing_of: Optional[Callable] = None):
+        self.own = analysis is None
+        self.analysis = analysis or MediaAnalysis(
+            cushion_ms=cushion_ms, timing_of=timing_of, intervals=False)
+        self.start_us = start_us
+        self.name: Optional[str] = None
+        self.video = False
+
+    def select(self, catalog, entry) -> None:
+        """`entry` is being subscribed."""
+        if (self.video or entry.packaging not in MEDIA_PACKAGINGS
+                or entry.role not in ('video', 'audio')
+                or (entry.role == 'audio' and self.name is not None)):
+            return
+        self.name, self.video = entry.name, entry.role == 'video'
+        if self.own:
+            _register(self.analysis, catalog, entry)
+
+    def on_arrival(self, name: str, *a: Any) -> None:
+        if name == self.name:
+            self.analysis.on_arrival(name, *a)
+
+    def model(self):
+        """The render track's playout model; None before it has a
+        timed object."""
+        t = self.analysis.tracks.get(self.name) if self.name else None
+        return t if t is not None and t.timed else None
+
+    def members(self, now_us: int, ended: bool = False) -> Dict[str, Any]:
+        """The playback set's modelled members at `now_us`; `ended`: the
+        broadcast has ended. Stalled: the playout has run out of media;
+        the model counts the stall when the late object arrives."""
+        t = self.model()
+        if t is None or t.first_due is None:
+            return {'state': 'startup'}
+        buf = t.buffer_us(now_us) / 1e6
+        started = now_us >= t.first_due
+        dry = 'ended' if ended else 'stalled'
+        state = (dry if started and not buf
+                 else 'playing' if started else 'startup')
+        # Capture to render: only on a wall clock, where the playout holds it.
+        target = t.target_us() / 1e6 if t.wall and t.target_us() else None
+        return {
+            'state': state,
+            'startupTime': ((t.first_due - self.start_us) / 1e6
+                            if started else None),
+            # A player at 1x runs dry when its buffer does.
+            'bufferLevel': buf, 'deadline': buf,
+            'targetLatency': target,
+            'liveLatency': target if state == 'playing' else None,
+            'stallCount': t.underruns, 'totalStallTime': t.stall_us / 1e6,
+            'objectsNotRendered': t.late,
+            analytics.ext('playoutCushion'): t.cushion_ms / 1000}
+
+
 class _SubMetrics:
     """The subscriber metric sets of the reporter's session `n`, counted
     from when this is made: session, transport, and per track subscribed
     inbound-track, subscription and inbound-media. With `simulate`, the
-    values modelled from object counts, the catalog and the PCR playout
-    model too: frames, frame size and jitter, and playback for an
-    mpeg2ts track played out on its PCR."""
+    values modelled from object counts, the catalog and a playout model
+    too: frames, frame size and jitter, and playback, for an mpeg2ts
+    track played out on its PCR or from `playback` for other tracks."""
 
     def __init__(self, session, n: int, setup_s: Optional[float],
                  sub: MediaSubscriber, lane: _TsLane,
-                 simulate: bool = False):
+                 simulate: bool = False,
+                 playback: Optional[_Playback] = None):
         self.session, self.n = session, n
         self.sessions = analytics.SessionSets(session, n, setup_s)
         self.sub, self.lane, self.simulate = sub, lane, simulate
+        self.playback = playback
         self.inbound = analytics.InboundCounters()
         self._rates: Dict[str, analytics.Rate] = {}
         # name -> (track, its counts when this was made or it came, the
         # counts of the name's tracks before it).
         self._base = {name: (t, _track_counts(t), {})
                       for name, t in sub.tracks.items()}
+        # The render track's frames decoded before this session.
+        t = playback.model() if playback is not None else None
+        self._decoded = (playback.name, t.on_time) if t else (None, 0)
 
     def _since(self, name: str, track) -> tuple:
         """(the counts of the name's tracks since this was made, those
@@ -1803,6 +1873,9 @@ class _SubMetrics:
         lane, p = self.lane, self.lane.player
         sim = self.simulate
         ext = analytics.ext
+        pb = self.playback if sim else None
+        played = pb.model() if pb is not None else None
+        playing = []
         for name in dict.fromkeys([*sub.tracks, *self.inbound.names()]):
             track = sub.tracks.get(name)
             entry = catalog.find(name) if catalog is not None else None
@@ -1839,6 +1912,9 @@ class _SubMetrics:
                                         if sub.feeds is None else None)))
             if entry is None:
                 continue
+            if (track is not None and entry.role in ('video', 'audio')
+                    and entry.packaging in MEDIA_PACKAGINGS):
+                playing.append(it)
             rate = self._rates.setdefault(name, analytics.Rate())
             media = dict(trackId=it, kind=entry.role, codec=entry.codec,
                          bitrate=rate.take(snap['bytesReceived'], now_ms))
@@ -1848,9 +1924,13 @@ class _SubMetrics:
                 # The MPEG-TS playout model's PCR jitter.
                 jitter = (p._jitter / 1e9
                           if p is not None and name == lane.name else None)
+                decoded = None
+                if video and played is not None and name == pb.name:
+                    was, before = self._decoded
+                    decoded = played.on_time - (before if was == name else 0)
                 media.update(
                     framesReceived=snap['objectsReceived'] if video else None,
-                    jitter=jitter,
+                    framesDecoded=decoded, jitter=jitter,
                     frameWidth=entry.width if video else None,
                     frameHeight=entry.height if video else None)
             sets.append(analytics.metric_set(
@@ -1862,10 +1942,18 @@ class _SubMetrics:
                 'playback', analytics.label('playback', 1), now_ms,
                 trackIds=[analytics.label('inbound-track', n, lane.name)],
                 state='playing' if m.last is not None else 'startup',
-                targetLatency=p.buffer_ms / 1000, stallCount=m.breaks,
-                totalStallTime=m.break_ns / 1e9,
-                **{ext('rebuffers'): m.rebuffers,
+                stallCount=m.breaks, totalStallTime=m.break_ns / 1e9,
+                **{ext('playoutCushion'): p.buffer_ms / 1000,
+                   ext('rebuffers'): m.rebuffers,
                    ext('packetsLate'): m.late}))
+        elif pb is not None and pb.name is not None:
+            entry = catalog.find(pb.name) if catalog is not None else None
+            sets.append(analytics.metric_set(
+                'playback', analytics.label('playback', 1), now_ms,
+                trackIds=playing or None,
+                renderGroup=entry.renderGroup if entry is not None else None,
+                **pb.members(now_ms * 1000, ended=bool(
+                    catalog is not None and catalog.isComplete))))
         return sets
 
 
@@ -2045,11 +2133,16 @@ async def run(args):
         if pub_feeds is not None:
             return pub_feeds.feeds[_PUBLISHER].session
         return s
-    t0 = time.monotonic()
+    t0, t0_us = time.monotonic(), _now_us()
     async with opened as session:
         # Dial to MoQT setup; a listener waits for its publisher instead.
         setup_s = None if listen else time.monotonic() - t0
         dialed = session
+        # Playback starts at the dial, or once a listener's publisher is up.
+        playback = (_Playback(analysis, _now_us() if listen else t0_us,
+                              args.target_latency, _timing_of)
+                    if args.simulate_player and args.analytics == 'auto'
+                    else None)
 
         def _select(entry):
             nonlocal ts_mode
@@ -2062,6 +2155,8 @@ async def run(args):
                 return ts_entry is entry
             if analysis is not None:
                 _register(analysis, sub.catalog, entry)
+            if playback is not None:
+                playback.select(sub.catalog, entry)
             return True
 
         def _on_frame(name, frame, group_id, object_id):
@@ -2132,6 +2227,8 @@ async def run(args):
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
                               analysis and _analysis_arrival,
+                              playback and playback.own
+                              and playback.on_arrival,
                               frame_log and frame_log.on_arrival, _rx)
         try:
             if feeds is None:
@@ -2178,7 +2275,7 @@ async def run(args):
         if args.analytics == 'auto':
             collect = _SubMetrics(session, sessions,
                                   setup_s if session is dialed else None,
-                                  sub, lane, args.simulate_player)
+                                  sub, lane, args.simulate_player, playback)
             counting = collect.inbound
             reporting = await _start_analytics(args, session, catalog,
                                                collect, reporter_id)
@@ -2221,7 +2318,7 @@ async def run(args):
                 sequence = reporting[0].sequence
                 sessions += 1
                 collect = _SubMetrics(now_on, sessions, None, sub, lane,
-                                      args.simulate_player)
+                                      args.simulate_player, playback)
                 counting = collect.inbound
                 reporting = await _start_analytics(
                     args, now_on, sub.catalog, collect, reporter_id,

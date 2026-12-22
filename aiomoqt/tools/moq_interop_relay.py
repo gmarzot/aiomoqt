@@ -444,6 +444,9 @@ _fanout = False
 _fanout_paused = False
 # --otlp: the relay's relay_events.RelayEvents; None when off.
 _events: Any = None
+# --collect-session-analytics: relay_client_reports.ClientReports; None when
+# off.
+_client_reports: Any = None
 # --guard: per-address limits, None when off.
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
@@ -7299,6 +7302,11 @@ def parse_args(argv=None):
                              "reads it can send reports in the session's "
                              "name: only for a private collector. Default: "
                              "off")
+    parser.add_argument("--collect-session-analytics", action="store_true",
+                        help="Experimental, d18+, needs --otlp: SUBSCRIBE to "
+                             "each client session's .session/analytics and "
+                             "send each report it serves, as received, as "
+                             "one OTLP record. Default: off")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -8447,6 +8455,9 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port),
             session_number=_analytics_session_number)
+    if _client_reports is not None:
+        server.register_session_handler(
+            partial(_collect_reports, _client_reports))
     server.register_handler(
         MOQTMessageType.PUBLISH_NAMESPACE, _answered(_on_publish_namespace))
     server.register_handler(
@@ -8469,6 +8480,16 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     server.register_handler(
         D18MessageType.SUBSCRIBE_TRACKS, _answered(_on_subscribe_tracks))
     return server
+
+
+def _collect_reports(reports, session) -> None:
+    """--collect-session-analytics: ask a client session that has set up
+    for its reports, until it closes. The watchdog's sessions are not
+    asked."""
+    sid = None if _events is None else _events.session_id(session)
+    if sid is not None and reports.attach(session, sid, session.session_uid):
+        session._moqt_session_closed.add_done_callback(
+            lambda _closed: reports.detach(session))
 
 
 # Tasks kept alive for the life of the process.
@@ -9564,8 +9585,9 @@ def _start_log_dir(log_dir: str) -> None:
 
 
 def _start_otlp(args) -> None:
-    """--otlp: send the log and the sessions' events to a collector."""
-    global _events
+    """--otlp: send the log and the sessions' events to a collector, and
+    with --collect-session-analytics the clients' reports."""
+    global _events, _client_reports
     from aiomoqt.tools.relay_events import RelayEvents
     from aiomoqt.utils import otlp
     try:
@@ -9587,10 +9609,15 @@ def _start_otlp(args) -> None:
     atexit.register(_stop_otlp)
     if args.otlp_stats_interval:
         _background.add(asyncio.create_task(_events.run()))
+    if args.collect_session_analytics:
+        from aiomoqt.tools.relay_client_reports import ClientReports
+        _client_reports = ClientReports(_events)
     logger.info(f"relay: otlp: sending to {_events.exporter.to.url}, log "
                 f"level {args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
-                f"{'on' if args.otlp_session_uid else 'off'}")
+                f"{'on' if args.otlp_session_uid else 'off'}, clients' "
+                f"session analytics "
+                f"{'on' if _client_reports is not None else 'off'}")
 
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
@@ -11151,6 +11178,8 @@ async def main():
     global _active_rules, _fanout
     global _draining, _drain_args
     args = parse_args()
+    if args.collect_session_analytics and args.otlp is None:
+        sys.exit("error: --collect-session-analytics needs --otlp")
     _trace_subscribers = args.trace_subscribers
     _take_session_analytics(args)
     if args.fanout and not _has_fanout():

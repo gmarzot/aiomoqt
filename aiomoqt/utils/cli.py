@@ -60,7 +60,8 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   metrics track and subscribe to the peer's (d18+,
                   experimental; a relay refuses it). Not the same as
                   aiomoqt-relay's --session-analytics, its Metric Reports to
-                  each session
+                  each session, or --collect-session-analytics, those it
+                  collects from each client
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
