@@ -229,7 +229,8 @@ async def test_off_asks_nobody(monkeypatch):
 async def test_an_oversized_object_is_dropped_and_counted(monkeypatch,
                                                           caplog):
     served = _serving(monkeypatch, big={1, 3})
-    with Collector() as c, capture_log(caplog):
+    # INFO whatever level an earlier test left.
+    with Collector() as c, capture_log(caplog), _debug():
         async with _relay(c, monkeypatch) as (reports, connect), \
                 connect(True) as a:
             await _until(lambda: reports.dropped == 2
