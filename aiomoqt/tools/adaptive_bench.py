@@ -144,6 +144,10 @@ class Signal:
     late_subs: int = 0
     # subs-mode: slots with a continuous track that stopped advancing.
     starved_subs: int = 0
+    # subs-mode: session analytics reports/s the viewers received and
+    # served; None when not asked for.
+    reports_rx_per_s: Optional[float] = None
+    reports_served_per_s: Optional[float] = None
 
 
 @dataclass
@@ -584,6 +588,8 @@ class SubsActuator:
                         or any failed_subs
       failed_subs     = subs lost to reaped (dead/silent) workers since
                         the last observe()
+      reports_*_per_s = session analytics reports the viewers received
+                        and served, per second over the tick
 
     Each worker is GIL-isolated. The publisher runs in its own process
     (spawned by the subs-mode entrypoint) so its event loop is never
@@ -612,8 +618,14 @@ class SubsActuator:
                  join_sizes: tuple = (),
                  join_cached: bool = False,
                  sparse_tracks: tuple = (),
-                 lat_min_us: Optional[int] = None):
+                 lat_min_us: Optional[int] = None,
+                 session_analytics: bool = False,
+                 serve_session_analytics: float = 0.0):
         self.too_far_behind = too_far_behind
+        # Viewers follow the relay's `.session/analytics`, and serve their
+        # own every serve_session_analytics seconds (0 = off).
+        self.session_analytics = session_analytics
+        self.serve_session_analytics = serve_session_analytics
         # Tracks exempt from the per-track progress check (catalogs).
         self.sparse_tracks = tuple(sparse_tracks)
         # Most negative latency a slot keeps (us); None = TrackStats' own.
@@ -777,9 +789,12 @@ class SubsActuator:
             self._oldest_report_s = max(self._oldest_report_s,
                                         now - msg.get('t', now))
             tick = self._tick.setdefault(
-                wid, {'rx_bytes': 0, 'dt': 0.0, 'p90': None})
+                wid, {'rx_bytes': 0, 'dt': 0.0, 'p90': None,
+                      'reports_rx': 0, 'reports_served': 0})
             tick['rx_bytes'] += msg.get('rx_bytes', 0)
             tick['dt'] += msg.get('dt', 1.0)
+            tick['reports_rx'] += msg.get('reports_rx', 0)
+            tick['reports_served'] += msg.get('reports_served', 0)
             if (msg.get('lat_n', 0) > 0 and now - self._spawned_t.get(wid, now)
                     >= self._startup_grace):
                 p90 = msg['lat_p90_ms']
@@ -830,6 +845,8 @@ class SubsActuator:
             sparse_tracks=self.sparse_tracks,
             lat_min_us=self.lat_min_us,
             join_cached=self.join_cached,
+            session_analytics=self.session_analytics,
+            serve_session_analytics=self.serve_session_analytics,
             **self.transport_options,
         )
 
@@ -1088,6 +1105,7 @@ class SubsActuator:
                 jitter_sum += jit
                 jitter_n += 1
 
+        reports_rx, reports_served = self._report_rates()
         fresh = bool(self._tick)
         self._tick.clear()
         acted_p90 = max(worst_p90, tick_p90 or 0.0)
@@ -1169,7 +1187,24 @@ class SubsActuator:
             starved_subs=sum(
                 self._latest_batch.get(wid, {}).get('track_starved', 0)
                 for wid in self._workers),
+            reports_rx_per_s=reports_rx,
+            reports_served_per_s=reports_served,
         )
+
+    def _report_rates(self) -> tuple:
+        """Session analytics (received, served) reports/s over the tick,
+        each None when off. A worker with no report this tick counts at
+        its last one's rate."""
+        if not (self.session_analytics or self.serve_session_analytics):
+            return None, None
+        rx = served = 0.0
+        for wid in self._workers:
+            tick = self._tick.get(wid) or self._latest_batch.get(wid, {})
+            dt = max(tick.get('dt', 1.0), 1e-3)
+            rx += tick.get('reports_rx', 0) / dt
+            served += tick.get('reports_served', 0) / dt
+        return (rx if self.session_analytics else None,
+                served if self.serve_session_analytics else None)
 
     def _finish_reaping(self) -> None:
         """Terminate reaped workers still running since the last observe."""
@@ -1231,6 +1266,15 @@ BEHIND_SHARE = 0.05
 # Split hosts: negative latency kept down to this (us), so the skew-safe
 # baseline can cancel a clock offset instead of every sample being dropped.
 SKEW_LAT_MIN_US = -60_000_000
+
+
+def _report_cells(sig: Signal) -> Optional[tuple]:
+    """The row's session analytics (received, served) reports/s, '-' for
+    one not asked for; None when neither is."""
+    rates = (sig.reports_rx_per_s, sig.reports_served_per_s)
+    if rates == (None, None):
+        return None
+    return tuple("-" if v is None else f"{v:.1f}" for v in rates)
 
 
 class AIMDController:
@@ -1604,6 +1648,7 @@ class AIMDController:
             # Without a latency sample the cells are blank.
             def ms(v):
                 return f"{v:.2f}" if sig.latency_known else ""
+            rates = (sig.reports_rx_per_s, sig.reports_served_per_s)
             self.writer.writerow([
                 f"{sig.t:.3f}",
                 f"{sig.target_mbps:.2f}",
@@ -1615,6 +1660,8 @@ class AIMDController:
                 f"{sig.loss_pct:.3f}",
                 *self._cpu,
                 *([] if sig.latest_p90_ms is None else [ms(sig.latency_p90_ms)]),
+                *([] if rates == (None, None)
+                  else ["" if v is None else f"{v:.2f}" for v in rates]),
             ])
         self._print_row(sig, action)
 
@@ -1641,7 +1688,7 @@ class AIMDController:
         self._emit(sig, action, force=force)
         await self.actuator.apply(new_level)
 
-    def _print_header(self) -> None:
+    def _print_header(self, sig: Signal) -> None:
         has_subs = self.actuator.unit == "subs"
         # Group spans — must match widths used by _print_row.
         # Target:  BW(7) + gap(2) + [Nsubs(5) + gap(2)] if subs
@@ -1660,12 +1707,14 @@ class AIMDController:
             f"{lat_title.center(latency_span)}  │"
         )
         if has_subs:
+            reports = ("" if _report_cells(sig) is None
+                       else f"{'rpt in/s':<8}  {'rpt out/s':<9}  ")
             print(
                 f"  {'time':>6}      "
                 f"{'BW':<7}   {'Nsub':<5}  │  "
                 f"{'Tx':<7}  {'Rx':<7}   {'Nsub':<5}  │  "
                 f"{'mean':<6}  {'p90':<6}  {'jitter':<6}  │  "
-                f"loss   action"
+                f"loss   {reports}action"
             )
         else:
             print(
@@ -1680,7 +1729,7 @@ class AIMDController:
 
     def _print_row(self, sig: Signal, action: str) -> None:
         if not getattr(self, '_hdr_done', False):
-            self._print_header()
+            self._print_header(sig)
             self._hdr_done = True
         t_rel = sig.t - self.t0
         bw = fmt_bps(sig.target_mbps * 1e6)
@@ -1695,12 +1744,15 @@ class AIMDController:
                 and sig.latency_mean_ms < CLOCK_OFFSET_MIN_MS):
             action = f"{action} {CLOCK_OFFSET_MARK}"
         if self.actuator.unit == "subs":
+            cells = _report_cells(sig)
+            reports = ("" if cells is None
+                       else f"{cells[0]:<8}  {cells[1]:<9}  ")
             print(
                 f"  {int(round(t_rel)):>5d}s     "
                 f"{bw:<7}    {sig.target_subs:<5}  │  "
                 f"{tx:<7}  {rx:<7}   {sig.delivering_subs:<5}  │  "
                 f"{mean:<6}  {p90:<6}  {jit:<6}  │  "
-                f"{f'{sig.loss_pct:.1f}%':<5}  {action}",
+                f"{f'{sig.loss_pct:.1f}%':<5}  {reports}{action}",
                 flush=True,
             )
         else:
@@ -2660,6 +2712,18 @@ def parse_args():
                    help="with --join-burst or --join-rate: share of each group's "
                         "subscribers never cycled, whose health the trials are "
                         "judged on; the rest join (default: 0.25)")
+    p.add_argument("--viewer-session-analytics", action="store_true",
+                   help="subs mode: each viewer also subscribes to the relay's "
+                        ".session/analytics (aiomoqt-relay --session-analytics) "
+                        "and counts the reports, per row as rpt in/s "
+                        "(default: off)")
+    p.add_argument("--viewer-serve-session-analytics", type=float, default=0,
+                   metavar="SEC",
+                   help="subs mode: each viewer serves its own "
+                        ".session/analytics, a report every SEC seconds, to a "
+                        "relay that subscribes to it (aiomoqt-relay "
+                        "--collect-session-analytics), and counts the reports, "
+                        "per row as rpt out/s (default: 0, off)")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
@@ -2746,6 +2810,13 @@ def parse_args():
         p.error("--exit sustained needs --hold")
     if args.hold and args.too_far_behind:
         p.error("--hold judges each viewer's p90; drop --too-far-behind")
+    if args.viewer_serve_session_analytics < 0:
+        p.error("--viewer-serve-session-analytics: seconds, or 0 for off")
+    if ((args.viewer_session_analytics or args.viewer_serve_session_analytics)
+            and (args.mode != "subs" or args.role == "pub")):
+        p.error("--viewer-session-analytics and "
+                "--viewer-serve-session-analytics are for subs-mode viewers: "
+                "--mode subs, not --role pub")
 
     # Splitting the run across hosts is subs-mode only. In subs mode the
     # publisher is fixed-rate and the controller's only actuator is the
@@ -2871,6 +2942,13 @@ def _print_banner(args):
               f"bound {args.join_bound:g} ms, gap {args.trial_gap:g} s, "
               f"{args.watchers:.0%} watchers"
               + (", cached media" if args.join_cached else ""))
+    follow = getattr(args, "viewer_session_analytics", False)
+    serve = getattr(args, "viewer_serve_session_analytics", 0)
+    if follow or serve:
+        does = (["follow the relay's .session/analytics (rpt in/s)"] if follow
+                else []) + ([f"serve their own every {serve:g} s (rpt out/s)"]
+                            if serve else [])
+        print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals
              else ""))
@@ -3090,6 +3168,9 @@ async def main():
             "t_monotonic", "target_mbps", "tx_mbps", "rx_mbps",
             *lat_cols, "loss_pct", *CPU_FIELDS,
             *([] if args.mode == "bw" else ["tick_p90_ms"]),
+            *(["reports_rx_per_s", "reports_served_per_s"]
+              if args.viewer_session_analytics
+              or args.viewer_serve_session_analytics else []),
         ])
 
     mp_cleanup_queues: list = []
@@ -3133,6 +3214,8 @@ async def main():
             join_cached=args.join_cached,
             sparse_tracks=('catalog',) if args.catalog else (),
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
+            session_analytics=args.viewer_session_analytics,
+            serve_session_analytics=args.viewer_serve_session_analytics,
         )
     else:
         # BW mode. SP loopback runs publisher + subscriber as in-process

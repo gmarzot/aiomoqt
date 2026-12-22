@@ -35,12 +35,16 @@ from aiomoqt.client import MOQTClient, SharedTransport
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.session_analytics import ANALYTICS_NAME, SessionAnalytics
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import FilterType, MOQTRequestError, ObjectStatus, ParamType
 from aiomoqt.utils import join_burst
 from aiomoqt.utils.url import parse_relay_url
-from aiomoqt.utils.logger import set_log_handler, set_log_level
+from aiomoqt.utils.logger import (get_category_logger, set_log_handler,
+                                  set_log_level)
 from aiomoqt.utils.stats import TrackStats, ViewerStats
+
+control_log = get_category_logger("control")
 
 
 def apply_compat(compat) -> bool:
@@ -418,6 +422,43 @@ def ask_cached(session, on_object) -> Dict[str, Any]:
     return {'on_sent': _sent}
 
 
+async def follow_session_analytics(session: Any,
+                                   counts: Dict[str, int]) -> None:
+    """SUBSCRIBE to the peer's `.session/analytics` (d18+) and count each
+    report in counts['reports_rx']. A refusal ends it with a DEBUG line."""
+    if not session._profile.reserved_period_namespaces:
+        return
+
+    def _on_report(msg, *_args):
+        # End of Group markers carry no payload.
+        if msg.payload:
+            counts['reports_rx'] += 1
+
+    ns, name = ANALYTICS_NAME
+    track = SubscribedTrack(session, "/".join(f.decode() for f in ns),
+                            name.decode(), on_object=_on_report)
+    track._quiet = True
+    try:
+        await track.subscribe(timeout=SUBSCRIBE_EACH_TIMEOUT_S)
+    except Exception as e:
+        control_log.debug(f"viewer: session analytics not followed: {e}")
+
+
+def served_reports(state: Dict[str, Any]) -> int:
+    """Reports the slot's sessions served on their `.session/analytics`."""
+    session = state['session']
+    if session is not None and state['served_track'] is None:
+        # Held here: the session drops its track as it closes.
+        state['served_track'] = session._analytics_track
+    track = state['served_track']
+    return state['served'] + (0 if track is None else track.sent)
+
+
+def _end_served(state: Dict[str, Any]) -> None:
+    state['served'] = served_reports(state)
+    state['session'] = state['served_track'] = None
+
+
 async def _slot_supervisor(config, relay, stop_ev, stats, state,
                            initial_delay, shared=None):
     """Maintain ONE subscription for the batch's lifetime: connect,
@@ -430,6 +471,11 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     state['since'] is the time of its latest subscribe. Each dial is a
     join, timed into state['tally'] (see join_begin). state['cycle'] asks
     the slot to close its session and redial at once as a new viewer.
+
+    config 'session_analytics': each session, once subscribed, also
+    follows the relay's `.session/analytics` into state['reports'].
+    config 'serve_session_analytics' (seconds): each session serves its
+    own; served_reports(state) counts them.
     """
     if initial_delay > 0:
         try:
@@ -442,6 +488,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     multi = len(names) > 1
     watch_log = state.get('watch_log')
     cached = config.get('join_cached') and not state.get('watcher', True)
+    follow = config.get('session_analytics')
+    serve = config.get('serve_session_analytics')
 
     def _on_cached(msg, *_args):
         if state['join_t0'] is not None and msg.status in _NORMAL:
@@ -498,8 +546,15 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         state['active'] = False
         redial = False
         join_begin(state, time.monotonic())
+        followed = None
         try:
-            async with viewer_client(config, relay, shared).connect() as session:
+            client = viewer_client(config, relay, shared)
+            if serve:
+                # One per viewer: each reports under its own reporter id.
+                client.session_analytics = SessionAnalytics(interval=serve)
+            async with client.connect() as session:
+                if serve:
+                    state['session'] = session
                 await session.client_session_init()
                 join_mark(state, 'join_setup_ms', time.monotonic())
                 resubscribe = True
@@ -517,6 +572,10 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                         state['active'] = True
                         state['refusing'] = False
                         state['since'] = time.monotonic()
+                        if follow and followed is None:
+                            followed = asyncio.ensure_future(
+                                follow_session_analytics(session,
+                                                         state['reports']))
                         # Any track ending, the session's close included,
                         # reopens the slot.
                         ends = track_end_waiters(tracks)
@@ -544,6 +603,11 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                 session.close()
         except Exception:
             pass
+        finally:
+            if followed is not None:
+                followed.cancel()
+            if serve:
+                _end_served(state)
         if stop_ev.is_set():
             break
         join_fail(state)
@@ -690,7 +754,9 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'track_hist': {},
             'tally': tally, 'join_t0': None, 'join_setup_ms': None,
             'join_sub_ms': None, 'join_first_at': None, 'cycle': False,
-            'trial_t': None, 'pick_t': None, 'wake': asyncio.Event()}
+            'trial_t': None, 'pick_t': None, 'wake': asyncio.Event(),
+            'reports': {'reports_rx': 0}, 'session': None,
+            'served_track': None, 'served': 0}
 
 
 def new_join_tally() -> dict:
@@ -871,8 +937,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
        "lossy" (slots that lost an object in the window), "late" (slots
        with p90 over config 'slot_latency_ms'), "track_starved" (slots
        with a track that stopped advancing; config 'sparse_tracks' are
-       exempt), "judged" (slots the health fields cover), and
-       new_join_tally()'s fields}
+       exempt), "judged" (slots the health fields cover),
+       "reports_rx", "reports_served" (session analytics reports received
+       and served over dt), and new_join_tally()'s fields}
 
     "loss" counts whole groups and group tails a slot never got. A slot
     is delivering per slot_delivering() against config 'per_sub_mbps'
@@ -913,8 +980,11 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     n_watch = watcher_count(K, config.get('watchers'))
     slots = [(new_viewer_stats(config), new_slot_state(tally, i < n_watch))
              for i in range(K)]
+    serve = config.get('serve_session_analytics')
+    reports = {'reports_rx': 0}
     for _, state in slots:
         state['new_stats'] = partial(new_viewer_stats, config)
+        state['reports'] = reports
     log = None
     if config.get('watch_bursts'):
         log = join_burst.WatchLog(K, config['trackname'])
@@ -923,6 +993,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
 
     async def _batch_stats_loop():
         last_t = time.monotonic()
+        served_before = 0
         while not stop_ev.is_set():
             await asyncio.sleep(STATS_INTERVAL_S)
             now = time.monotonic()
@@ -980,6 +1051,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                     lossy += lost
                     late += slow
                     starved_n += starved
+            served = (sum(served_reports(state) for _, state in slots)
+                      if serve else 0)
+            reports_rx, reports['reports_rx'] = reports['reports_rx'], 0
             _post(events_queue, {
                 'kind': 'batch_stats', 'worker_id': worker_id,
                 'batch_size': K, 'active': active,
@@ -998,9 +1072,11 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'lossy': lossy, 'late': late, 'track_starved': starved_n,
                 'judged': judged, 'eligible': ready,
                 'head': log.head() if log else None,
+                'reports_rx': reports_rx,
+                'reports_served': served - served_before,
                 **take_join_tally(tally),
             })
-            last_t = now
+            last_t, served_before = now, served
 
     async def _trial_loop():
         states = [state for _, state in slots]
