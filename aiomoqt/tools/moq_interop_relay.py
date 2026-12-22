@@ -3401,8 +3401,11 @@ class _RelayedTrack(FanoutTrack):
     def _end(self, d, status_code, reset_code, reason) -> None:
         """FIN (or reset) a subscriber's open streams, then PUBLISH_DONE.
         Objects its lane still held are dropped, so its streams are reset."""
-        session = d.session
-        if (d.lane is not None and d.lane.stop() and reset_code is None):
+        session, lane = d.session, d.lane
+        # Its lane may be opening a stream the subscriber gets or not.
+        opening = (lane is not None and lane.busy and lane.opening
+                   and lane.sid is None)
+        if lane is not None and lane.stop() and reset_code is None:
             reset_code = StreamResetCode.CANCELLED
         if (status_code == SubscribeDoneCode.SUBSCRIPTION_ENDED
                 and not session._profile.publish_done_subscription_ended):
@@ -3412,8 +3415,10 @@ class _RelayedTrack(FanoutTrack):
             self._close_streams(session, reset_code)
             session.subscribe_done(
                 request_id=d.request_id, status_code=status_code,
-                stream_count=max(0, self._sent_streams.get(id(session), 0)
-                                 - d.streams_before),
+                stream_count=(
+                    session._profile.unknown_stream_count if opening else
+                    max(0, self._sent_streams.get(id(session), 0)
+                        - d.streams_before)),
                 reason=reason)
         except ConnectionError:
             logger.debug("relay: ending a subscription on a closed session")
