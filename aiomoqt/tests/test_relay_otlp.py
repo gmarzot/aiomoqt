@@ -264,7 +264,10 @@ async def test_reports(monkeypatch):
         resource = c.resource()
     assert resource["relay.schema"] == "aiomoqt.v3"
     attributes, report = c.reports()[0]
-    reporter = f"{resource['host.name']}_1.{resource['relay.boot_id'][:8]}"
+    # Cut to 64 characters with the boot ID kept: CI hosts' names run long.
+    reporter = relay_events.reporter_id(f"{resource['host.name']}:1",
+                                        resource['relay.boot_id'][:8])
+    assert reporter.startswith(resource['host.name'][:40])
     assert attributes == {
         "reporter.id": reporter, "report.relay": True,
         "report.version": "draft-00", "report.sequence": 0,
