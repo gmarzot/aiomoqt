@@ -441,6 +441,11 @@ class _Observer:
 
     def _message(self, session: Any, msg: Any, rx: bool) -> None:
         kind = type(msg)
+        if (kind is Subscribe and not rx
+                and (msg.track_namespace or ("",))[0][:1] in (b".", ".")):
+            # The relay's own ask for a client's session-level track: a
+            # client that serves none is not an error to report.
+            return
         if kind in _OPENERS:
             self._open(msg, _OPENERS[kind], rx)
         elif kind is RequestUpdate:

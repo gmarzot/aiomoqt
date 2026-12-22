@@ -100,10 +100,30 @@ def _client_reports(c):
 
 
 def _asked(c):
-    """The relay's SUBSCRIBE events for clients' `.session/analytics`."""
+    """The relay's SUBSCRIBE events for clients' `.session/analytics`:
+    none are written."""
     return [a for e, a in c.events("SUBSCRIBE")
             if a["dir"] == "tx" and a["namespace"] == ".2esession"
             and a["track"] == "analytics"]
+
+
+def _spy(monkeypatch):
+    """(session ids asked, (session id, why) of collections ended)."""
+    asked, ended = [], []
+    attach, end = ClientReports.attach, ClientReports._ended
+
+    def spied_attach(self, session, session_id, session_uid):
+        ok = attach(self, session, session_id, session_uid)
+        if ok:
+            asked.append(session_id)
+        return ok
+
+    def spied_end(self, session, c, why):
+        ended.append((c.session_id, why))
+        return end(self, session, c, why)
+    monkeypatch.setattr(ClientReports, "attach", spied_attach)
+    monkeypatch.setattr(ClientReports, "_ended", spied_end)
+    return asked, ended
 
 
 def _uids(reports):
@@ -130,6 +150,7 @@ async def test_reports_reach_the_collector_once_each(use_quic, draft, uid,
     """Two clients: one serves its reports, each sent on once, as received;
     the other refuses and goes on to receive media."""
     served = _serving(monkeypatch)
+    asked, ended = _spy(monkeypatch)
     with Collector() as c:
         async with _relay(c, monkeypatch, use_quic, session_uid=uid) as (
                 reports, connect):
@@ -137,7 +158,7 @@ async def test_reports_reach_the_collector_once_each(use_quic, draft, uid,
                 await _Prod(a, _NS, "video").publish()
                 await until_published(_NS, ["video"])
                 await _until(lambda: len(_client_reports(c)) >= REPORTS
-                             and len(_asked(c)) == 2)
+                             and len(asked) == 2 and ended)
                 assert _uids(reports) == [a.session_uid]
                 got = []
                 await SubscribedTrack(
@@ -145,7 +166,11 @@ async def test_reports_reach_the_collector_once_each(use_quic, draft, uid,
                 ).subscribe(timeout=5.0)
                 await _until(lambda: len(got) >= 5)
                 await asyncio.sleep(0.2)
-        records, asked = _client_reports(c), _asked(c)
+        records = _client_reports(c)
+        # A refusal is no error event, and no ask is reported.
+        assert not _asked(c)
+        assert not [a for _, a in c.events("SUBSCRIBE")
+                    if a["status"] == "error"]
     bodies = [body.decode() for body in served[a]]
     assert len(bodies) == REPORTS and not served[b]
     assert collections.Counter(body for _, body in records) == \
@@ -155,10 +180,9 @@ async def test_reports_reach_the_collector_once_each(use_quic, draft, uid,
         if uid:
             want["session_uid"] = f"{a.session_uid:016x}"
         assert attributes == want
-    assert {(x["session"], x["status"]) for x in asked} == {
-        (1, "ok"), (2, "error")}
-    refused, = [x for x in asked if x["status"] == "error"]
-    assert refused["error_class"] == "does_not_exist"
+    assert sorted(asked) == [1, 2]
+    (who, why), = ended
+    assert who == 2 and "code=16" in why
 
 
 @requires_certs
@@ -178,14 +202,14 @@ async def test_a_record_is_a_metric_report_event(monkeypatch):
 @requires_certs
 async def test_a_draft_16_session_is_not_asked(monkeypatch):
     served = _serving(monkeypatch, count=1)
+    asked, _ = _spy(monkeypatch)
     with Collector() as c:
         async with _relay(c, monkeypatch) as (reports, connect):
             async with connect(True, 16) as old, connect(True, 22) as new:
                 await _until(lambda: _client_reports(c))
                 await asyncio.sleep(0.1)
                 assert _uids(reports) == [new.session_uid]
-        asked = _asked(c)
-    assert [x["session"] for x in asked] == [2]
+    assert asked == [2]
     assert not served[old] and len(served[new]) == 1
 
 
@@ -227,12 +251,14 @@ async def test_closing_sessions_leave_nothing(use_quic, monkeypatch, caplog):
     """Two collected sessions close, still serving; the refusal was the only
     end logged, once."""
     served = _serving(monkeypatch, count=1000)
+    asked, ended = _spy(monkeypatch)
     with Collector() as c, capture_log(caplog), _debug():
         async with _relay(c, monkeypatch, use_quic) as (reports, connect):
             async with connect(True) as a, connect(True) as b, \
                     connect(False):
                 await _until(lambda: len(served[a]) > 2
-                             and len(served[b]) > 2 and len(_asked(c)) == 3)
+                             and len(served[b]) > 2 and len(asked) == 3
+                             and ended)
                 held = list(reports.sessions.values())
                 assert len(held) == 2
             await _until(lambda: not reports.sessions)

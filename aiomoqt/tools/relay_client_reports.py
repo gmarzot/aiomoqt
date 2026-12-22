@@ -86,8 +86,9 @@ class ClientReports:
             c.request_id = request_id
 
         try:
+            # Lowest priority: reports yield to the client's media.
             await session.subscribe(
-                ns, name, wait_response=True,
+                ns, name, wait_response=True, priority=255,
                 on_object=self._on_object(c, session_uid),
                 on_done=lambda msg: self._ended(
                     session, c, f"PUBLISH_DONE {msg.status_code}"),
