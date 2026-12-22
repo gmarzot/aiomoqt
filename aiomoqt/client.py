@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import ssl
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, List, Optional, Union
@@ -25,7 +26,8 @@ class SharedTransport:
     """One picoquic worker and RX ring for many MOQTClient connections.
 
     Pass it as MOQTClient(shared_transport=), from one event loop. The first
-    connection's settings apply to all, so give every client the same ones.
+    connection's settings apply to all, so give every client the same ones;
+    a client certificate other than the first connection's raises ValueError.
     close() after the last connection ends. With `sockets` above 1, on Linux,
     connections take that many source ports in turn; otherwise they share one.
     """
@@ -35,6 +37,17 @@ class SharedTransport:
         self.sockets = sockets
         self._engine: Any = None
         self._wt_transport: Optional[TransportContext] = None
+        # (client_cert, client_key) of the first connection.
+        self._identity: Optional[tuple] = None
+
+    def _claim_identity(self, cert: Optional[str], key: Optional[str]) -> None:
+        """Bind the transport to the first connection's client certificate."""
+        if self._identity is None:
+            self._identity = (cert, key)
+        elif self._identity != (cert, key):
+            raise ValueError(
+                f"SharedTransport: client certificate {cert!r} differs from "
+                f"the first connection's {self._identity[0]!r}")
 
     @property
     def engine(self) -> Any:
@@ -84,7 +97,11 @@ class MOQTClient(MOQTPeer):
         shared_transport: Optional[SharedTransport] = None,
         auth: Optional[Union[CatAuth, TokenFileAuth]] = None,
         session_metrics: Optional[bool] = False,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
     ):
+        if (client_cert is None) != (client_key is None):
+            raise ValueError("client_cert and client_key: give both or neither")
         super().__init__(libquicr_compat=libquicr_compat,
                          tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
@@ -99,6 +116,9 @@ class MOQTClient(MOQTPeer):
         self.use_quic = use_quic
         self.verify_tls = verify_tls
         self.ca_file = ca_file
+        # Certificate chain and key this end presents (mutual TLS).
+        self.client_cert = client_cert
+        self.client_key = client_key
         self.debug = debug
         # Path to picoquic text log file. When set, aiopquic enables
         # picoquic_set_log_level(1) + picoquic_set_textlog on the
@@ -170,6 +190,9 @@ class MOQTClient(MOQTPeer):
         if self.use_quic:
             if self.configuration is not None:
                 cfg = self.configuration
+                # A client config, so verification follows verify_mode.
+                if not cfg.is_client:
+                    cfg = dataclasses.replace(cfg, is_client=True)
                 if cfg.server_name is None:
                     cfg.server_name = self.host
                 # Merge, don't trust blindly: a caller config that only
@@ -200,6 +223,11 @@ class MOQTClient(MOQTPeer):
                 cfg.verify_mode = ssl.CERT_NONE
             if self.ca_file is not None and cfg.cafile is None:
                 cfg.cafile = self.ca_file
+            if self.client_cert is not None and cfg.certificate_file is None:
+                cfg.load_cert_chain(self.client_cert, self.client_key)
+            if self.shared_transport is not None:
+                self.shared_transport._claim_identity(
+                    cfg.certificate_file, cfg.private_key_file)
             if self.qlog_dir is not None and cfg.qlog_dir is None:
                 cfg.qlog_dir = self.qlog_dir
             # None keeps the passed configuration's algorithm.
@@ -283,7 +311,13 @@ class MOQTClient(MOQTPeer):
         cc_options = getattr(wt_cfg, "congestion_control_options", None)
         if self.tx_max_queued_bytes is not None:
             wt_cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
+        # A passed configuration's certificate wins, as for raw QUIC.
+        cert_file, key_file = wt_cfg.certificate_file, wt_cfg.private_key_file
+        if cert_file is None:
+            cert_file, key_file = self.client_cert, self.client_key
         shared = self.shared_transport
+        if shared is not None:
+            shared._claim_identity(cert_file, key_file)
         transport = shared._wt_transport if shared is not None else None
         if transport is None:
             ring = (shared.ring_capacity if shared is not None else None) \
@@ -294,8 +328,11 @@ class MOQTClient(MOQTPeer):
                 transport = TransportContext()
             transport.start(
                 is_client=True, alpn="h3",
-                verify_peer=bool(self.verify_tls) and wt_cfg.verify_peer,
+                verify_peer=(bool(self.verify_tls)
+                             and wt_cfg.verify_mode != ssl.CERT_NONE),
                 ca_file=self.ca_file or wt_cfg.cafile,
+                **({"cert_file": cert_file, "key_file": key_file}
+                   if cert_file else {}),
                 max_datagram_frame_size=64 * 1024,
                 debug_log=self.quic_debug_log,
                 rx_data_ring_cap=wt_cfg.max_stream_data,

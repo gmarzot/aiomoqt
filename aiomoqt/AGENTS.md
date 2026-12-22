@@ -148,6 +148,11 @@ SIGUSR1.
 
 - TLS: clients verify the relay's certificate by default. A self-signed relay needs `-k` /
   `verify_tls=False`; a private CA goes in `ca_file=`.
+- Mutual TLS: `MOQTServer(client_ca=)` refuses clients without a certificate it signed
+  (`client_cert_required=False` admits them without identity); `MOQTClient(client_cert=,
+  client_key=)` presents one. Read it with `session.peer_certificate()` in a
+  `register_session_handler` handler; `server.refuse(session)` turns it away. aiomoqt-relay's
+  `--watchdog` probe presents `--client-cert`, so `--client-ca` must accept it.
 - Congestion control: the default is `bbr` (BBRv3) everywhere: `MOQTClient`, `MOQTServer`,
   `aiomoqt-relay`, the tools and the examples, whichever aiopquic is installed.
   `congestion_control_algorithm=None` defers to a passed `configuration` or to aiopquic's own

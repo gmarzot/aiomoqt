@@ -322,10 +322,23 @@ _H3_ERROR_NAMES = {
 }
 
 
+# Certificate TLS alerts (RFC 8446 §6.2), named in CRYPTO_ERROR closes.
+_TLS_CERT_ALERTS = {
+    0x2a: "bad_certificate",
+    0x2b: "unsupported_certificate",
+    0x2c: "certificate_revoked",
+    0x2d: "certificate_expired",
+    0x2e: "certificate_unknown",
+    0x30: "unknown_ca",
+    0x74: "certificate_required",
+}
+
+
 def _transport_error_name(code: int) -> Optional[str]:
     """QUIC transport error name (RFC 9000 §20.1)."""
     if 0x100 <= code <= 0x1ff:
-        return "CRYPTO_ERROR"
+        alert = _TLS_CERT_ALERTS.get(code - 0x100)
+        return f"CRYPTO_ERROR {alert}" if alert else "CRYPTO_ERROR"
     try:
         return QuicErrorCode(code).name
     except ValueError:
@@ -4998,9 +5011,11 @@ class _MOQTSessionMixin:
             cb()
 
     def _on_setup_complete(self) -> None:
+        cn = self._peer_cn()
         logger.info(f"MOQT session: setup complete: "
                     f"draft-{self.negotiated_draft} "
-                    f"({'WT' if self._is_wt else 'raw QUIC'})")
+                    f"({'WT' if self._is_wt else 'raw QUIC'})"
+                    f"{f' peer CN={cn}' if cn else ''}")
         self._sched = self.stream_scheduling
         band = self.data_stream_band(128)
         self.set_default_stream_priority(band)
@@ -5645,6 +5660,36 @@ class _MOQTSessionMixin:
             return fn(ptr) if fn is not None and ptr else None
         fn = getattr(self._quic, 'peer_address', None)
         return fn() if fn is not None else None
+
+    def peer_certificate(self, binary_form: bool = False
+                         ) -> Union[Dict[str, Any], bytes, None]:
+        """The peer's verified TLS certificate, as ssl getpeercert() gives
+        it: a dict, or the DER with `binary_form`. None when the peer sent
+        none or this aiopquic cannot report it."""
+        if self._is_wt:
+            tr = getattr(self, '_transport', None)
+            ptr = getattr(self, 'cnx_ptr', 0)
+            fn = getattr(tr, 'peer_certificate', None)
+            return fn(ptr, binary_form) if fn is not None and ptr else None
+        fn = getattr(self._quic, 'peer_certificate', None)
+        return fn(binary_form) if fn is not None else None
+
+    def _peer_cn(self) -> Optional[str]:
+        """The peer certificate's subject CN, printable, for log lines;
+        None when there is none or it cannot be read."""
+        try:
+            cert = self.peer_certificate()
+            for rdn in (cert or {}).get('subject', ()):
+                for name, value in rdn:
+                    if name != 'commonName':
+                        continue
+                    if isinstance(value, (bytes, bytearray)):
+                        value = bytes(value).decode('utf-8', 'replace')
+                    return ''.join(c if c.isprintable() else '?'
+                                   for c in str(value))
+        except Exception:
+            logger.debug("MOQT: peer certificate unreadable", exc_info=True)
+        return None
 
     @property
     def qlog_paths(self) -> List[str]:
