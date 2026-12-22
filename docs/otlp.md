@@ -201,8 +201,9 @@ With `--collect-session-analytics` the relay SUBSCRIBEs to `.session/analytics`
 on each client session of draft 18 or later (not on `--upstream` or
 moq-fabric sessions), and sends each report object it receives as one record,
 in the same scope and with the same event name. The body is the report as
-received, bytes that are not UTF-8 replaced, never parsed, cut or scrubbed;
-the time is its arrival. Attributes: `report.relay` (false),
+received, bytes that are not UTF-8 replaced, never cut or scrubbed; the relay
+reads only its `reportRequest` (docs/session-analytics.md). The time is its
+arrival. Attributes: `report.relay` (false),
 `relay.session.id` (the `session` of the events) and, with
 `--otlp-session-uid`, `session_uid`.
 

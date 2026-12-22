@@ -457,6 +457,11 @@ class _MOQTSessionMixin:
     _peer_addr: Optional[Tuple[str, int]] = None
     # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
     session_uid: Optional[int] = None
+    # Sent as `reportRequest` in each report on this end's
+    # `.session/analytics` track: the peer's reports this end asks for.
+    report_request: Optional[Dict[str, Any]] = None
+    # The peer's latest `reportRequest`, for this end's analytics track.
+    peer_report_request: Optional[Dict[str, Any]] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
@@ -480,6 +485,16 @@ class _MOQTSessionMixin:
     def _remote_role(self) -> str:
         """The other end's role, for log lines and close reasons."""
         return "server" if self._is_client else "client"
+
+    def set_peer_report_request(self, request: Any) -> bool:
+        """Take the peer's `reportRequest`; `{}` withdraws it. False, and
+        nothing changed, for one that is not a map."""
+        if request.__class__ is not dict:
+            return False
+        # An equal request keeps the object, so readers see no change.
+        if request != self.peer_report_request:
+            self.peer_report_request = request or None
+        return True
 
     @property
     def _control_write_stream_id(self) -> Optional[int]:

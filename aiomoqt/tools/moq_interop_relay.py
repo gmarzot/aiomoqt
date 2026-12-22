@@ -8492,6 +8492,16 @@ def _collect_reports(reports, session) -> None:
             lambda _closed: reports.detach(session))
 
 
+def _request_reports(session) -> None:
+    """With --session-analytics, once the client accepted the relay's
+    SUBSCRIBE: the relay's reports ask for the client's every
+    --session-analytics-interval. Not before: a request without
+    connectionURI asks a client not yet subscribed to PUBLISH its track."""
+    if _session_analytics:
+        session.report_request = {
+            "reportInterval": int(_session_analytics_interval * 1000)}
+
+
 # Tasks kept alive for the life of the process.
 _background: set = set()
 _probe_seq = itertools.count()
@@ -9611,7 +9621,8 @@ def _start_otlp(args) -> None:
         _background.add(asyncio.create_task(_events.run()))
     if args.collect_session_analytics:
         from aiomoqt.tools.relay_client_reports import ClientReports
-        _client_reports = ClientReports(_events)
+        _client_reports = ClientReports(_events,
+                                        on_subscribed=_request_reports)
     logger.info(f"relay: otlp: sending to {_events.exporter.to.url}, log "
                 f"level {args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
