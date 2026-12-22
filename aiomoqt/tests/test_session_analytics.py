@@ -711,7 +711,8 @@ async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
         for v in (big, small):
             await v.follow()
             await v.next(2)
-            assert v.datagrams == [True, True]
+            # The first report can land before the SUBSCRIBE returns.
+            assert len(v.datagrams) >= 2 and all(v.datagrams)
         limit = _server_side(connect, big).datagram_max_payload()
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
