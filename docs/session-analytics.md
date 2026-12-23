@@ -110,18 +110,39 @@ The relay's reports carry its own request for the client's: the
 - `--collect-session-analytics subscribe`: once the client has accepted
   the relay's SUBSCRIBE to its track; before that, a request without
   `connectionURI` would ask it to PUBLISH.
+- `--collect-session-analytics publish-then-subscribe`: as `publish`, and
+  the relay SUBSCRIBEs to a client that has not PUBLISHed two report
+  intervals after the request, such as one that serves its track but
+  does not follow the relay's reports.
 
 The relay takes one such track per session, by PUBLISH or by SUBSCRIBE,
-never both. A PUBLISH that crosses the relay's SUBSCRIBE is taken and
-the SUBSCRIBE dropped; a second PUBLISH, or one while the relay's
-SUBSCRIBE holds the track, is refused. When the relay stops collecting
-from a session by PUBLISH (it drains), its next report asks `{}`, so the
-client ends its PUBLISH.
+never both. A PUBLISH that crosses the relay's SUBSCRIBE, or follows its
+`publish-then-subscribe` SUBSCRIBE, is taken and the SUBSCRIBE dropped;
+a second PUBLISH, or one while a `subscribe` SUBSCRIBE holds the track,
+is refused. When the relay stops collecting from a session by PUBLISH
+(it drains), its next report asks `{}`, so the client ends its PUBLISH.
+
+## A client's own track
+
+A client serving its own track (`MOQTClient.session_analytics`, a
+`SessionAnalytics`) leaves `relay` out of its reporter. If it follows the
+server's reports, with an object handler on its subscription to the
+server's `.session/analytics`, it answers their `reportRequest`:
+
+- its reports keep to the `metricSets` it has, and to the
+  `reportInterval` when longer than its own;
+- asked without `connectionURI`, it PUBLISHes its track on the session
+  (`session_analytics.AnalyticsOffer`), unless the server's SUBSCRIBE
+  already takes it; a SUBSCRIBE that crosses the PUBLISH is served;
+- `{}` ends that PUBLISH with PUBLISH_DONE;
+- a refused PUBLISH is not offered again on the session; a request with
+  a `connectionURI` is not answered.
+
+That PUBLISH is the only one a client sends in `.session`; any other
+still raises ValueError.
 
 In code, `session.report_request` is what a session's own reports ask
-for and `session.peer_report_request` the peer's latest. A client serving
-its own track (`MOQTClient.session_analytics`) leaves `relay` out of its
-reporter.
+for and `session.peer_report_request` the peer's latest.
 
 ## Under load
 

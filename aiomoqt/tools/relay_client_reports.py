@@ -6,35 +6,36 @@ ClientReports takes one `.session/analytics` track at a time from each
 client session of draft 18 or later and passes each object's payload to a
 ReportSink. In publish mode the relay's reports ask the client for its
 reports and the client PUBLISHes the track (published()); in subscribe
-mode the relay SUBSCRIBEs. A PUBLISH that crosses a pending SUBSCRIBE is
-taken and the SUBSCRIBE dropped. It keeps nothing per report and parses
-only a report's `reportRequest`, which it hands to the session:
-formatting, batching and sending are the sink's. set_forward(0) pauses
-every collection with REQUEST_UPDATE, and 1 resumes.
+mode the relay SUBSCRIBEs; publish-then-subscribe asks, and SUBSCRIBEs if
+no PUBLISH has come FALLBACK_INTERVALS report intervals later. A PUBLISH
+that crosses a pending SUBSCRIBE, or follows the fallback one, is taken
+and the SUBSCRIBE dropped. It keeps nothing per report and parses only a
+report's `reportRequest`, which it hands to the session: formatting,
+batching and sending are the sink's. set_forward(0) pauses every
+collection with REQUEST_UPDATE, and 1 resumes.
 """
 import asyncio
-import json
 import math
-import re
 import time
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
-from aiomoqt.session_analytics import ANALYTICS_NAME, REPORT_INTERVAL_S
+from aiomoqt.session_analytics import (
+    ANALYTICS_NAME, NO_REQUEST, REPORT_INTERVAL_S, report_request,
+)
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils.logger import get_category_logger
 
 logger = get_category_logger("relay")
 
 PUBLISH, SUBSCRIBE = "publish", "subscribe"
-MODES = (PUBLISH, SUBSCRIBE)
+PUBLISH_THEN_SUBSCRIBE = "publish-then-subscribe"
+MODES = (PUBLISH, SUBSCRIBE, PUBLISH_THEN_SUBSCRIBE)
+# publish-then-subscribe: report intervals after the request without a
+# PUBLISH before the relay SUBSCRIBEs.
+FALLBACK_INTERVALS = 2
 
 # Largest report object handed on; larger ones are dropped and counted.
 MAX_REPORT_BYTES = 256 << 10
-
-_REQUEST_KEY = b'"reportRequest"'
-# From the end of the key to its value.
-_TO_VALUE = re.compile(rb"[ \t\r\n]*:[ \t\r\n]*")
-_decode = json.JSONDecoder().raw_decode
 
 
 class ReportSink(Protocol):
@@ -50,7 +51,7 @@ class _Collection:
     """One session's collection, until it ends."""
 
     __slots__ = ("session_id", "session_uid", "request_id", "subscribed",
-                 "published", "forward", "task", "stopped", "last",
+                 "published", "forward", "task", "timer", "stopped", "last",
                  "dropped", "bad_requests", "too_fast")
 
     def __init__(self, session_id: int, session_uid: Optional[int] = None):
@@ -64,6 +65,8 @@ class _Collection:
         # Forward State last asked of the track taken, None before one is.
         self.forward: Optional[int] = None
         self.task: Optional[asyncio.Future] = None
+        # publish-then-subscribe: the SUBSCRIBE due if no PUBLISH comes.
+        self.timer: Optional[asyncio.TimerHandle] = None
         # stop(): the relay's request is withdrawn.
         self.stopped = False
         # When the last report on the PUBLISH was taken, on the clock.
@@ -75,13 +78,13 @@ class _Collection:
 
 class ClientReports:
     """Collects clients' session reports into `sink`, in direction `mode`
-    (PUBLISH or SUBSCRIBE). ask(session) starts the relay's reports to the
-    session asking for the client's: in publish mode as it is attached,
-    in subscribe mode once the client accepts the SUBSCRIBE, and as a
-    client's PUBLISH is taken. Each report's `reportRequest` goes to the
-    session's set_peer_report_request(); `bad_requests` counts those that
-    are not a JSON map. `forward` is the Forward State every collection is
-    asked for.
+    (one of MODES). ask(session) starts the relay's reports to the session
+    asking for the client's: as it is attached, in subscribe mode once the
+    client accepts the SUBSCRIBE instead, and as a client's PUBLISH is
+    taken. Each report's `reportRequest` goes to the session's
+    set_peer_report_request(); `bad_requests` counts those that are not a
+    JSON map. `forward` is the Forward State every collection is asked
+    for.
 
     Dropped and counted: `dropped`, objects over `max_bytes`; on a
     PUBLISH, `too_fast`, reports less than half the interval the relay
@@ -142,17 +145,34 @@ class ClientReports:
             return False
         c = _Collection(session_id, session_uid)
         self.sessions[session] = c
-        if self.mode == PUBLISH:
-            self._ask(session)
-        else:
+        if self.mode == SUBSCRIBE:
             c.task = asyncio.ensure_future(self._subscribe(session, c))
+            return True
+        self._ask(session)
+        if self.mode == PUBLISH_THEN_SUBSCRIBE:
+            c.timer = asyncio.get_running_loop().call_later(
+                FALLBACK_INTERVALS * _interval(session), self._fallback,
+                session, c)
         return True
+
+    def _fallback(self, session: Any, c: _Collection) -> None:
+        """No PUBLISH came in time: SUBSCRIBE."""
+        c.timer = None
+        if (self.sessions.get(session) is not c or c.published is not None
+                or c.stopped or c.task is not None
+                or session._moqt_session_closed.done()):
+            return
+        logger.debug(f"relay: session {c.session_id}: no session analytics "
+                     f"PUBLISH, subscribing")
+        c.task = asyncio.ensure_future(self._subscribe(session, c))
 
     def detach(self, session: Any) -> None:
         """Stop collecting from `session` and forget it."""
         c = self.sessions.pop(session, None)
         if c is None:
             return
+        if c.timer is not None:
+            c.timer.cancel()
         if c.task is not None and not c.task.done():
             c.task.cancel()
         if (c.request_id is not None
@@ -169,21 +189,34 @@ class ClientReports:
                 or (self.mode == SUBSCRIBE and c.published is None)):
             return
         c.stopped = True
+        if c.timer is not None:
+            c.timer.cancel()
+            c.timer = None
         session.report_request = {}
 
     def published(self, session: Any,
                   msg: Any) -> Optional[Tuple[Callable, int]]:
         """session_analytics.ReportCollector: take the client's PUBLISH,
-        unless the relay's SUBSCRIBE holds the track, the session is not
-        collected or stop() withdrew the request."""
+        unless the relay's SUBSCRIBE holds the track in subscribe mode, the
+        session is not collected or stop() withdrew the request."""
         c = self.sessions.get(session)
-        if c is None or c.stopped or c.subscribed:
+        if (c is None or c.stopped
+                or (c.subscribed and self.mode == SUBSCRIBE)):
             why = ("not collected" if c is None else "stopped"
                    if c.stopped else "the relay's SUBSCRIBE holds it")
             sid = "" if c is None else f"session {c.session_id}: "
             logger.debug(f"relay: {sid}session analytics PUBLISH refused: "
                          f"{why}")
             return None
+        if c.timer is not None:
+            c.timer.cancel()
+            c.timer = None
+        if c.subscribed:
+            # The fallback SUBSCRIBE gives way.
+            if not session._moqt_session_closed.done():
+                session.unsubscribe(c.request_id)
+            c.request_id = None
+            c.subscribed = False
         c.published = msg.request_id
         c.forward = self.forward
         c.last = -math.inf
@@ -245,11 +278,16 @@ class ClientReports:
         self._ask(session)
 
     def _unsubscribed(self, session: Any, c: _Collection, why: str) -> None:
-        """The relay's SUBSCRIBE was refused or ended."""
+        """The relay's SUBSCRIBE was refused or ended. Only in subscribe
+        mode does that end the collection: elsewhere a PUBLISH may come."""
         c.request_id = None
         c.subscribed = False
-        if c.published is None:
+        if c.published is not None:
+            return
+        if self.mode == SUBSCRIBE:
             self._ended(session, c, why)
+        else:
+            self._log_end(c, why)
 
     def _on_object(self, session: Any, c: _Collection,
                    session_uid: Optional[int],
@@ -278,23 +316,14 @@ class ClientReports:
                 return
             if body.__class__ is not bytes:
                 body = bytes(body)
-            at = body.find(_REQUEST_KEY)
-            if at >= 0:
-                self._request(session, c, body, at + len(_REQUEST_KEY))
+            request = report_request(body)
+            if request is not NO_REQUEST:
+                self._request(session, c, request)
             put(body, sid, session_uid)
         return on_object
 
-    def _request(self, session: Any, c: _Collection, body: bytes,
-                 end: int) -> None:
-        """Hand `session` the value of the key that ends at `end`."""
-        to = _TO_VALUE.match(body, end)
-        if to is None:
-            # Not a key.
-            return
-        try:
-            request, _ = _decode(body[to.end():].decode())
-        except ValueError:
-            request = None
+    def _request(self, session: Any, c: _Collection, request: Any) -> None:
+        """Hand `session` a report's request."""
         if session.set_peer_report_request(request):
             return
         self.bad_requests += 1
@@ -330,11 +359,16 @@ class ClientReports:
                      f"ended: {why}")
 
 
-def _min_gap(session: Any) -> float:
-    """Seconds under which a report on a PUBLISH follows the last too
-    soon: half the `reportInterval` the relay asks the session for."""
+def _interval(session: Any) -> float:
+    """Seconds between reports the relay asks the session for."""
     asked = session.report_request
     ms = asked.get("reportInterval") if asked else None
     if ms.__class__ is not int or ms <= 0:
-        ms = REPORT_INTERVAL_S * 1000
-    return ms / 2000
+        return REPORT_INTERVAL_S
+    return ms / 1000
+
+
+def _min_gap(session: Any) -> float:
+    """Seconds under which a report on a PUBLISH follows the last too
+    soon."""
+    return _interval(session) / 2

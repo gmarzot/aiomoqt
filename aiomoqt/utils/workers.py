@@ -445,18 +445,27 @@ async def follow_session_analytics(session: Any,
 
 
 def served_reports(state: Dict[str, Any]) -> int:
-    """Reports the slot's sessions served on their `.session/analytics`."""
+    """Reports the slot's sessions sent on their `.session/analytics`,
+    served to the relay's SUBSCRIBE or PUBLISHed at its request."""
     session = state['session']
-    if session is not None and state['served_track'] is None:
-        # Held here: the session drops its track as it closes.
-        state['served_track'] = session._analytics_track
-    track = state['served_track']
-    return state['served'] + (0 if track is None else track.sent)
+    if session is not None:
+        # Held here: the session drops its tracks as it closes.
+        if state['served_track'] is None:
+            state['served_track'] = session._analytics_track
+        offer = getattr(session, '_analytics_offer', None)
+        held = state['offer_track']
+        if offer is not None and offer is not held:
+            if held is not None:
+                state['served'] += held.sent
+            state['offer_track'] = offer
+    return state['served'] + sum(
+        t.sent for t in (state['served_track'], state['offer_track'])
+        if t is not None)
 
 
 def _end_served(state: Dict[str, Any]) -> None:
     state['served'] = served_reports(state)
-    state['session'] = state['served_track'] = None
+    state['session'] = state['served_track'] = state['offer_track'] = None
 
 
 async def _slot_supervisor(config, relay, stop_ev, stats, state,
@@ -756,7 +765,7 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'join_sub_ms': None, 'join_first_at': None, 'cycle': False,
             'trial_t': None, 'pick_t': None, 'wake': asyncio.Event(),
             'reports': {'reports_rx': 0}, 'session': None,
-            'served_track': None, 'served': 0}
+            'served_track': None, 'offer_track': None, 'served': 0}
 
 
 def new_join_tally() -> dict:

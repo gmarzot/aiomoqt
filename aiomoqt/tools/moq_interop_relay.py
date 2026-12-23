@@ -7385,7 +7385,8 @@ def parse_args(argv=None):
                              "off")
     parser.add_argument("--collect-session-analytics", nargs="?",
                         const="publish", default=None,
-                        choices=("publish", "subscribe"),
+                        choices=("publish", "subscribe",
+                                 "publish-then-subscribe"),
                         help="Experimental, d18+, needs --otlp or "
                              "--records-file: take each client session's "
                              ".session/analytics and hand on each report "
@@ -7395,7 +7396,11 @@ def parse_args(argv=None):
                              "--session-analytics reports ask each client "
                              "for its reports, and it PUBLISHes them; needs "
                              "--session-analytics. subscribe: the relay "
-                             "SUBSCRIBEs to each client's. Default: off")
+                             "SUBSCRIBEs to each client's. "
+                             "publish-then-subscribe: publish, and the "
+                             "relay SUBSCRIBEs to a client that has not "
+                             "PUBLISHed two report intervals after the "
+                             "request. Default: off")
     parser.add_argument("--collect-session-analytics-sets",
                         type=_metric_sets, default=None, metavar="LIST",
                         help="--collect-session-analytics: comma-separated "
@@ -11582,10 +11587,11 @@ async def main():
             and not args.records_file):
         sys.exit("error: --collect-session-analytics needs --otlp or "
                  "--records-file")
-    if (args.collect_session_analytics == "publish"
+    if (args.collect_session_analytics in ("publish", "publish-then-subscribe")
             and not args.session_analytics):
-        sys.exit("error: --collect-session-analytics publish needs "
-                 "--session-analytics, whose reports ask for the clients'")
+        sys.exit(f"error: --collect-session-analytics "
+                 f"{args.collect_session_analytics} needs --session-analytics, "
+                 f"whose reports ask for the clients'")
     _trace_subscribers = args.trace_subscribers
     _take_session_analytics(args)
     if args.fanout and not _has_fanout():

@@ -2721,9 +2721,11 @@ def parse_args():
                    metavar="SEC",
                    help="subs mode: each viewer serves its own "
                         ".session/analytics, a report every SEC seconds, to a "
-                        "relay that subscribes to it (aiomoqt-relay "
-                        "--collect-session-analytics subscribe), and counts "
-                        "the reports, per row as rpt out/s (default: 0, off)")
+                        "relay that subscribes to it, or PUBLISHes it when "
+                        "the relay's reports ask, with "
+                        "--viewer-session-analytics (aiomoqt-relay "
+                        "--collect-session-analytics), and counts the "
+                        "reports, per row as rpt out/s (default: 0, off)")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
