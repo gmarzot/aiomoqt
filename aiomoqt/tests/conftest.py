@@ -37,6 +37,16 @@ def _relay_session_counts():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _loud_session():
+    """Start each test outside a quiet session's log scope: a test that
+    drives a quiet peer's SETUP outside quic_event_received leaves it set."""
+    from aiomoqt.utils.logger import quiet_session
+    token = quiet_session.set(False)
+    yield
+    quiet_session.reset(token)
+
+
 def pytest_configure(config):
     """Generate a self-signed loopback cert if absent so the
     test_loopback_* suites run on a fresh clone without a manual step.
