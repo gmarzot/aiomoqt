@@ -1492,8 +1492,8 @@ class PublishedTrack(Track):
                 return
             logger.info(f"Track: ignoring duplicate {trigger}")
             return
-        logger.info(f"Track: subscriber arrived via {trigger}, "
-                     f"alias={sub.track_alias}")
+        logger.debug("Track: subscriber arrived via %s, alias=%s", trigger,
+                     sub.track_alias)
         sub.state = TrackState.SUBSCRIBED
         self._subscriber_event.set()
         sub.generating = True

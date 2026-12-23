@@ -253,7 +253,7 @@ from aiomoqt.subgroup_fanout import (DATAGRAMS, FANOUT_MIN, FanoutTrack,
                                      available as _has_fanout, object_data)
 from aiomoqt.utils.certs import (SERVER_KEY_NAMES, find_cert, find_key,
                                  server_cert_dirs)
-from aiomoqt.utils.logger import (get_category_logger, get_log_level,
+from aiomoqt.utils.logger import (TRACE, get_category_logger, get_log_level,
                                   parse_level, set_log_handler,
                                   set_log_level, step_log_level)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
@@ -6997,9 +6997,9 @@ async def _relay_subscribe(session, msg):
     rendezvous_s = _rendezvous_s(session, msg)
     wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
-        logger.info(f"relay: subscribe ns={ns} track={msg.track_name} "
-                    f"held up to {wait_s:.3f}s for a publisher"
-                    + ("" if rendezvous_s else " (startup hold)"))
+        logger.debug("relay: subscribe ns=%s track=%s held up to %.3fs for "
+                     "a publisher%s", ns, msg.track_name, wait_s,
+                     "" if rendezvous_s else " (startup hold)")
         key = (ns, msg.track_name)
         wants = msg.forward is None or bool(msg.forward)
         _held_forwards.setdefault(key, []).append(wants)
@@ -7685,21 +7685,22 @@ def _send_datagram(session, buf, alias, gid, oid) -> None:
     forwarding preference, never moving to a stream."""
     wire = buf.data
     limit = session.datagram_max_payload()
-    why = f"{len(wire)}B > {limit}B"
     if len(wire) <= limit:
         try:
             session.send_dgram_message(buf)
             return
         except (NotImplementedError, ValueError) as e:
             why = f"{len(wire)}B: {e}"
+    else:
+        why = f"{len(wire)}B > {limit}B"
     drops = _dgram_drops.get(id(session), 0) + 1
     _dgram_drops[id(session)] = drops
     if drops == 1:
         logger.warning(f"relay: dropping datagram objects that do not fit "
                        f"this session (alias={alias}, {why})")
-    elif logger.isEnabledFor(logging.DEBUG):
-        logger.debug(f"relay: datagram object {gid}.{oid} alias={alias} "
-                     f"dropped ({why})")
+    else:
+        logger.log(TRACE, "relay: datagram object %s.%s alias=%s dropped (%s)",
+                   gid, oid, alias, why)
 
 
 # (id(session), request_id) -> objects collected from an upstream FETCH.

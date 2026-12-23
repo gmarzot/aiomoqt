@@ -1154,8 +1154,9 @@ class _MOQTSessionMixin:
 
     def _early_object_dropped(self, alias: int, why: str) -> None:
         self._early_objects_dropped += 1
-        data_log.log(TRACE, f"MOQT: dropped early object for track_alias={alias} "
-                            f"({why}; {self._early_objects_dropped} dropped)")
+        data_log.log(TRACE, "MOQT: dropped early object for track_alias=%s "
+                            "(%s; %s dropped)", alias, why,
+                     self._early_objects_dropped)
 
     def _latch_track_priority(self, track_alias: int,
                               track_extensions) -> None:
@@ -3548,9 +3549,8 @@ class _MOQTSessionMixin:
                         f"first 32B: "
                         f"0x{msg_buf.data_slice(0, min(msg_buf.capacity, 32)).hex()}")
                 else:
-                    data_log.log(TRACE,
-                        f"MOQT: datagram parse failed "
-                        f"(#{self._dgram_parse_errors}): {e}")
+                    data_log.log(TRACE, "MOQT: datagram parse failed "
+                                 "(#%s): %s", self._dgram_parse_errors, e)
             return
         elif isinstance(event, HandshakeCompleted):
             logger.debug("QUIC: handshake complete")
@@ -3603,7 +3603,7 @@ class _MOQTSessionMixin:
                 reset_code=int(event.error_code or 0))
             return
 
-        if logger.isEnabledFor(logging.DEBUG):
+        if transport_log.isEnabledFor(logging.DEBUG):
             transport_log.debug(f"QUIC event: event not handled({class_name(event)})")
 
     def _fail_pending(self, reason: str, code: int = 0) -> None:
@@ -3642,6 +3642,33 @@ class _MOQTSessionMixin:
             code = None
         if transmit or code:
             local = None
+        if self._admission_refused:
+            level = logging.DEBUG
+        elif local:
+            level = logging.INFO if local == "idle timeout" else logging.WARNING
+        elif code == 0 or (self._is_wt and kind != 'transport'
+                           and code == _H3_NO_ERROR):
+            level = logging.INFO
+        elif transmit and kind is None and code == SessionCloseCode.GOAWAY_TIMEOUT:
+            level = logging.INFO  # an orderly shutdown
+        elif (transmit and (kind is not None or code == SessionCloseCode.INTERNAL_ERROR
+                            or code not in _SESSION_CLOSE_CODES)):
+            level = logging.ERROR
+        else:
+            level = logging.WARNING
+        self._note_peer_address()
+        setup = getattr(self, '_moqt_session_setup', None)
+        before_setup = setup is not None and not (
+            setup.done() and not setup.cancelled() and setup.result())
+        logger.log(level, "%s", _Lazy(
+            self._close_line, error_code, code, reason_phrase, transmit,
+            kind, local, self._peer_addr, before_setup))
+
+    def _close_line(self, error_code: Any, code: Optional[int],
+                    reason_phrase: str, transmit: bool, kind: Optional[str],
+                    local: Optional[str], addr: Optional[Tuple[str, int]],
+                    before_setup: bool) -> str:
+        """_log_close's line, from the state it captured."""
         if local:
             label = local
         elif code is None:
@@ -3666,31 +3693,14 @@ class _MOQTSessionMixin:
         else:
             side, prep = "connection closed", self._remote_role
         msg = f"MOQT: {side}: {label}"
-        self._note_peer_address()
-        addr = self._peer_addr
         if addr:
             host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
             msg += f" {prep} {host}:{addr[1]}"
-        setup = getattr(self, '_moqt_session_setup', None)
-        if setup is not None and not (setup.done() and not setup.cancelled()
-                                      and setup.result()):
+        if before_setup:
             msg += ", before MoQT setup"
         if reason_phrase:
             msg += f"; reason: {_log_safe_reason(reason_phrase)}"
-        if self._admission_refused:
-            logger.debug(msg)
-        elif local:
-            (logger.info if local == "idle timeout" else logger.warning)(msg)
-        elif code == 0 or (self._is_wt and kind != 'transport'
-                           and code == _H3_NO_ERROR):
-            logger.info(msg)
-        elif transmit and kind is None and code == SessionCloseCode.GOAWAY_TIMEOUT:
-            logger.info(msg)  # an orderly shutdown
-        elif (transmit and (kind is not None or code == SessionCloseCode.INTERNAL_ERROR
-                            or code not in _SESSION_CLOSE_CODES)):
-            logger.error(msg)
-        else:
-            logger.warning(msg)
+        return msg
 
     def _note_peer_address(self) -> None:
         """Keep the peer's address while the transport can report it."""

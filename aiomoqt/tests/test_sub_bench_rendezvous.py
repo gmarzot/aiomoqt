@@ -25,7 +25,8 @@ def relay(tmp_path):
         procs.append(spawn("moq_interop_relay", "--bind", "127.0.0.1",
                            "--port", port, "--dual", "--cert", CERT,
                            "--key", KEY, "--startup-hold", 0,
-                           "--log-level", "info", log=log))
+                           "--log-level", "info", "--log", "relay=debug",
+                           log=log))
         wait_for(log, "Listening on", procs[-1])
         return port, log
 
