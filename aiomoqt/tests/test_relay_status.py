@@ -879,11 +879,15 @@ def guard(monkeypatch, caplog):
             steps += [(clock.t, level) for level in levels[n:]]
         return steps
     g.run_for = run
+    # A tool run in-process earlier may have left aiomoqt at WARNING.
+    level = relay.logger.level
+    relay.logger.setLevel(logging.INFO)
     relay.logger.addHandler(caplog.handler)
     try:
         yield g
     finally:
         relay.logger.removeHandler(caplog.handler)
+        relay.logger.setLevel(level)
 
 
 def _level_lines(caplog):
