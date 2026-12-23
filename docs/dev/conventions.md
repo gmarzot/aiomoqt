@@ -38,11 +38,12 @@ rather than scattering version checks. New wire shapes need a case in
 codecs can agree on valid bytes while diverging on invalid ones.
 
 **Logging.** INFO tells a session's story, one line per event: setup (`setup complete:
-draft-N`) and close; each control message where it crosses the wire (`MOQT send:` out,
-`control message parsed:` in); and request or track outcomes no message carries (cancellations,
-refusals, forward-state changes, `Track:` and `relay:` summaries). DEBUG is a second view of a
-message already logged, transport plumbing, per-stream lifecycle (open, close, reset) and request
-or track bookkeeping; its volume does not grow with the object count. TRACE (`TRACE = 5` in
+draft-N`, with the peer's address) and close; the outcome of each request or track event
+(`relay:` and `Track:` outcomes, cancellations, refusals, forward-state changes); and a received
+GOAWAY. A control message where it crosses the wire (`MOQT send:` out, `control message parsed:`
+in) is DEBUG: the outcome line is its INFO view. DEBUG also holds transport plumbing, per-stream
+lifecycle (open, close, reset) and request or track bookkeeping; its volume does not grow with
+the object count. TRACE (`TRACE = 5` in
 `aiomoqt.utils.logger`, registered by name only) is per object, per chunk, per datagram and wire
 hex: emit it as `log.log(TRACE, …)`, behind `log.isEnabledFor(TRACE)` on hot paths. WARNING is a
 tolerated peer deviation, a bound hit, or a session we close for the peer's error; ERROR is a

@@ -1,6 +1,6 @@
-"""What a session logs at INFO: each control message once, where it
-crosses the wire, plus setup and close; transport plumbing and repeated
-views of a message are DEBUG. A MOQTServer quiet_peers session logs
+"""What a session logs at INFO: setup, with the peer's address, and close.
+Each control message logs at DEBUG once, where it crosses the wire;
+transport plumbing is DEBUG too. A MOQTServer quiet_peers session logs
 nothing below WARNING. Raw QUIC and WebTransport."""
 import contextlib
 import logging
@@ -19,9 +19,9 @@ pytestmark = requires_certs
 _BASE_PORT = 18400
 _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
-_DEBUG_ONLY = ("MOQT event: handle", "MOQT receive:", "control write-uni",
-               "control stream created", "version set from",
-               "ignored unknown Setup Options")
+_DEBUG_ONLY = ("control write-uni", "control stream created",
+               "version set from", "ignored unknown Setup Options")
+_WIRE = "control message parsed: "
 
 
 class _Records(logging.Handler):
@@ -76,27 +76,31 @@ def _count(messages, text):
 
 @_TRANSPORTS
 @pytest.mark.asyncio
-async def test_info_logs_each_control_message_once_where_it_crosses(
+async def test_debug_logs_each_control_message_once_where_it_crosses(
         use_quic):
     port = _BASE_PORT + (not use_quic)
     server = await _server(port, use_quic).serve()
     try:
-        with _captured(logging.INFO) as records:
+        with _captured(logging.DEBUG) as records:
             await _session(port, use_quic)
     finally:
         server.close()
-    info = records.at(logging.INFO)
+    info, debug = records.at(logging.INFO), records.at(logging.DEBUG)
     kind = "raw QUIC" if use_quic else "WT"
-    assert _count(info, f"setup complete: draft-18 ({kind})") == 2
-    assert _count(info, "MOQT send: Subscribe(") == 1
-    assert _count(info, "control message parsed: Subscribe(") == 1
-    assert _count(info, "control message parsed: Setup(") == 2
-    assert _count(info, "MOQT send: Setup(") == 2
-    assert _count(info, "MOQT send: RequestError(") == 1
-    # Each message logs once on each side.
-    assert (_count(info, "MOQT send: ")
-            == _count(info, "control message parsed: ") == 4)
+    assert _count(info, f"setup complete: draft-18 ({kind}) from ") == 2
+    assert not [m for m in info if _WIRE in m or "MOQT send: " in m]
     assert not [m for m in info if any(s in m for s in _DEBUG_ONLY)]
+    assert _count(debug, "MOQT send: Subscribe(") == 1
+    assert _count(debug, f"{_WIRE}Subscribe(") == 1
+    assert _count(debug, f"{_WIRE}Setup(") == 2
+    assert _count(debug, "MOQT send: Setup(") == 2
+    assert _count(debug, "MOQT send: RequestError(") == 1
+    # Each message logs once on each side, and only there.
+    assert _count(debug, "MOQT send: ") == _count(debug, _WIRE) == 4
+    assert not [m for m in debug
+                if m.startswith(("MOQT event: handle", "MOQT receive:"))]
+    parsed = [m for m in debug if _WIRE in m]
+    assert all(m.count("(") == m.count(")") for m in parsed), parsed
 
 
 @_TRANSPORTS
@@ -113,14 +117,12 @@ async def test_a_quiet_peer_session_logs_nothing_below_warning(use_quic):
     finally:
         server.close()
     info = records.at(logging.INFO)
-    # The server's view of the probe: its SETUP names probe/1. The probe's
-    # own SETUP send is the client side, which is not quiet.
-    assert not [m for m in info if "probe/1" in m
-                and not m.startswith("MOQT send: Setup(")]
+    assert not [m for m in info if "probe/1" in m]
     # Client side of both sessions, server side of the ordinary one only.
     assert _count(info, "setup complete: draft-18") == 3
-    assert _count(info, "control message parsed: Subscribe(") == 1
-    assert [m for m in debug.at(logging.DEBUG) if "probe/1" in m]
+    # The server's view of the probe: its SETUP names probe/1.
+    assert [m for m in debug.at(logging.DEBUG)
+            if m.startswith(f"MOQT event: {_WIRE}Setup(") and "probe/1" in m]
 
 
 @_TRANSPORTS

@@ -130,8 +130,9 @@ state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/
 
 ## Logging
 
-Levels: ERROR, WARNING, INFO (one line per session event and control message), DEBUG (second
-views, transport plumbing, per-stream lifecycle; bounded however many objects flow) and TRACE
+Levels: ERROR, WARNING, INFO (one line per session event: setup, close, each request's outcome),
+DEBUG (control messages as they cross the wire, transport plumbing, per-stream lifecycle; bounded
+however many objects flow) and TRACE
 (`aiomoqt.utils.logger.TRACE`, 5: per object, per chunk, per datagram, wire hex). Category
 loggers, stable names: `aiomoqt.control`, `aiomoqt.data`, `aiomoqt.fetch`, `aiomoqt.transport`,
 `aiomoqt.relay`, `aiomoqt.moq_fabric`; other lines use module loggers (`aiomoqt.protocol`, ...).

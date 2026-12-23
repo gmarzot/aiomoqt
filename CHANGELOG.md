@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Control messages crossing the wire (`MOQT send:`, `control message parsed:`) log at DEBUG, except a received GOAWAY: at INFO a session logs its setup, request outcomes and close. Setup complete names the peer's address, and aiomoqt-relay's separate `relay: session ... from` line is gone.
 - `adaptive_bench` subs mode reports a delivery shortfall after two short worker reports in a row. With ticks shorter than the 1 s report (`-j` or `-R` under 1 s), one report read on two ticks counted as two, so a second without its group's I-frame stopped `--join-rate` and `--join-burst` runs at the base audience.
 - `adaptive_bench --join-rate R0` finds the most new sessions per second a relay sustains over a held audience: joiners leave and redial at R per second for `--join-rate-s` (30) seconds, each fetching the current group, and a rate counts when 99% reach a first object within `--join-bound`, confirmed three times.
 - `pub_bench` and `adaptive_bench` `--audio` send 10 audio objects per group, as `pub_media` does, or `--audio-frames-per-group N`; they sent one per group (`pub_bench` took the flag, `adaptive_bench` did not). With `-D` audio stays one per group.
