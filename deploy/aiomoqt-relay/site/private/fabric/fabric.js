@@ -205,12 +205,17 @@ function eventDetail(ev, names) {
 function eventRows(names) {
   const kind = $('kind').value;
   const q = $('q').value.trim().toLowerCase();
-  const list = kind ? events.filter((ev) => groupOf(ev.kind) === kind) : events;
-  const rows = list.slice().reverse().map((ev) => el('tr', {title: JSON.stringify(ev)},
-    num(ev.event_seq), cell(utc(ev.t_unix_ns)), cell(ev.kind),
-    cell(!none(ev.session) ? names.link(ev.session) : (ev.peer || '—')),
-    cell(eventDetail(ev, names), {class: 'detail'})))
-    .filter((tr) => !q || tr.textContent.toLowerCase().includes(q)).slice(0, SHOWN);
+  const rows = [];
+  // Newest first, building rows only until SHOWN match.
+  for (let i = events.length - 1; i >= 0 && rows.length < SHOWN; i--) {
+    const ev = events[i];
+    if (kind && groupOf(ev.kind) !== kind) continue;
+    const tr = el('tr', {title: JSON.stringify(ev)},
+      num(ev.event_seq), cell(utc(ev.t_unix_ns)), cell(ev.kind),
+      cell(!none(ev.session) ? names.link(ev.session) : (ev.peer || '—')),
+      cell(eventDetail(ev, names), {class: 'detail'}));
+    if (!q || tr.textContent.toLowerCase().includes(q)) rows.push(tr);
+  }
   $('events-scope').textContent = `${fmt.num(rows.length)} shown, newest first`
     + (dropped ? ` · the relay no longer holds its first ${fmt.num(dropped)}` : '');
   return rows;
@@ -230,8 +235,10 @@ function addEvents(list) {
   if (events.length > KEEP) events = events.slice(-KEEP);
 }
 
-// Pages of events after `next` until caught up with `latest`.
+// Pages of events after `next` until caught up with `latest`. A fresh page starts at the
+// latest KEEP, the most it holds, so a long-running relay costs one request, not one per 1000.
 async function loadEvents(latest) {
+  if (next === 0) next = Math.max(0, latest - KEEP);
   for (let i = 0; i < 20 && next < latest; i++) {
     const page = await getJSON(`${EVENTS}?since=${next}`);
     if (page.start_unix_ns !== start) return;
@@ -323,6 +330,8 @@ async function tick() {
     report = r;
     updated = Date.now();
     failure = null;
+    // The report's tables show while the event log loads.
+    if (!events.length) render();
     try {
       await loadEvents(r.latest_event);
       eventsFailure = null;
