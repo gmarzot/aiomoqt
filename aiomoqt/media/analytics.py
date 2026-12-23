@@ -49,13 +49,14 @@ EXT_PREFIX = 'net.marzresearch.aiomoqt.'
 # Reporter field: the report carries modelled values (--simulate-player).
 SIMULATED = EXT_PREFIX + 'simulated'
 
-# The metric set types the draft defines.
+# The metric set types the drafts define.
 METRIC_SETS = ('session', 'requests', 'transport', 'outbound-track',
                'inbound-track', 'subscription', 'media-source',
-               'inbound-media', 'playback', 'relay')
-# What a subscriber is asked for by default.
-VIEWER_SETS = ('session', 'transport', 'inbound-track', 'subscription',
-               'inbound-media', 'playback')
+               'inbound-media', 'playback', 'environment', 'relay')
+# Every set a client reports: all but the relay's.
+CLIENT_SETS = tuple(s for s in METRIC_SETS if s != 'relay')
+# What a subscriber is asked for by default; it sends those it has.
+VIEWER_SETS = CLIENT_SETS
 
 
 def new_reporter_id() -> str:

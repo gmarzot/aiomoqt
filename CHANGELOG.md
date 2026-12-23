@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - `MOQTPeer.session_analytics_collector`, a `session_analytics.ReportCollector`, takes each peer's PUBLISH of its `.session/analytics` (d18+), one at a time per session, outside the track tables; without it that PUBLISH is refused, as any other `.session` request is.
+- `pub_media --analytics-sets` asks for every client set by default, `requests`, `outbound-track`, `media-source` and `environment` included (`media.analytics.CLIENT_SETS`); `environment` is a known set.
 - `.session/analytics` reports on streams, the relay's and a client's, are the objects of one group on one stream per subscription, Object IDs counting up; each report opened and closed a stream of its own. A pause, a new subscription, a stopped or reset stream, or a switch between datagrams and streams starts a new group. Datagram reports and `.session` metrics are unchanged.
 - aiomoqt-relay's `PUBLISH_DONE` events (`--otlp`, `--records-file`) carry its Stream Count as `stream_count`.
 - aiomoqt-relay `--records-file PATH` writes its telemetry as JSON lines, one per record: the events `--otlp` sends, its log lines, clients' reports (`--collect-session-analytics` no longer needs `--otlp`) and each sample's metrics by session, track and subscription. The records' binary format, `aiomoqt.relay_records`, is in docs/dev/relay-records.md.

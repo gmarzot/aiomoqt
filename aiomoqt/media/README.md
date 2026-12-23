@@ -205,7 +205,7 @@ is opt-in: nothing is sent unless the flags ask for it.
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
 | `--analytics-track NAME` | Track name (default `analytics`) |
 | `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
-| `--analytics-sets LIST` | The sets subscribers are asked for (default `session,transport,inbound-track,inbound-media,playback`) |
+| `--analytics-sets LIST` | The sets subscribers are asked for; each sends those it has (default every client set: `session,requests,transport,outbound-track,inbound-track,subscription,media-source,inbound-media,playback,environment`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
 Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
