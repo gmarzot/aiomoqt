@@ -17,12 +17,15 @@ first report's `generatedAt`. Streams sit below every media stream
 whatever the subscriber priority, reports keep their distance across a
 pause or a new subscription, and with `datagrams` a report that fits a
 datagram goes as one, a group of its own.
+
+A server with a ReportCollector (MOQTPeer.session_analytics_collector)
+takes each peer's PUBLISH of its own `.session/analytics`.
 """
 import json
 import random
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
 from .media.analytics import REPORT_VERSION, SessionSets, new_reporter_id
@@ -62,6 +65,19 @@ class SessionAnalytics:
     scale: float = 1.0
     floor: float = 0.0
     minimal: bool = False
+
+
+class ReportCollector(Protocol):
+    """Takes a peer's PUBLISH of its `.session/analytics`, at most one at a
+    time per session. Called on the event loop."""
+
+    def published(self, session: Any,
+                  msg: Any) -> Optional[Tuple[Callable, int]]:
+        """(object handler, Forward State) to accept `session`'s PUBLISH
+        `msg`; None refuses it."""
+
+    def unpublished(self, session: Any, request_id: int, why: str) -> None:
+        """The accepted PUBLISH ended: PUBLISH_DONE or a reset."""
 
 
 class AnalyticsTrack(MetricsTrack):
