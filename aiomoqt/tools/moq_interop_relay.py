@@ -4751,8 +4751,7 @@ def _watch_session(session, ns=None) -> None:
     if info is None:
         info = _sessions[id(session)] = {
             "session": session, "since": time.time(), "ns": set(),
-            "addr": None, "id": _new_session_id(session)}
-        _background.add(asyncio.create_task(_log_peer(session, info)))
+            "addr": _peer_address(session), "id": _new_session_id(session)}
     if ns is not None:
         info["ns"].add(tuple(ns))
     if session in _watched:
@@ -4795,26 +4794,6 @@ def _addr_of(session):
     if addr and info is not None:
         info["addr"] = addr
     return addr
-
-
-async def _log_peer(session, info) -> None:
-    """Log a new session's full address once the transport reports it."""
-    try:
-        for _ in range(50):
-            addr = info.get("addr") or _peer_address(session)
-            if addr:
-                info["addr"] = addr
-                host, port = addr[0], addr[1]
-                if ":" in host:
-                    host = f"[{host}]"
-                logger.info(f"relay: session {_transport(session)} "
-                            f"d{_draft(session)} from {host}:{port}")
-                return
-            if not _session_live(session):
-                return
-            await asyncio.sleep(0.1)
-    finally:
-        _background.discard(asyncio.current_task())
 
 
 def _supersede_namespace(ns: tuple, session) -> None:

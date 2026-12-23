@@ -5028,9 +5028,15 @@ class _MOQTSessionMixin:
 
     def _on_setup_complete(self) -> None:
         cn = self._peer_cn()
+        self._note_peer_address()
+        addr = self._peer_addr
+        peer = ""
+        if addr:
+            host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
+            peer = f" from {host}:{addr[1]}"
         logger.info(f"MOQT session: setup complete: "
                     f"draft-{self.negotiated_draft} "
-                    f"({'WT' if self._is_wt else 'raw QUIC'})"
+                    f"({'WT' if self._is_wt else 'raw QUIC'}){peer}"
                     f"{f' peer CN={cn}' if cn else ''}")
         self._sched = self.stream_scheduling
         band = self.data_stream_band(128)
