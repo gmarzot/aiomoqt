@@ -162,8 +162,8 @@ SIGUSR1.
   passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
   `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
   connection, starting from its previous window; False if not applied.
-  `--pacing-trains` / `packet_train_mode=True` lets paced sends release up to 10 packets
-  at once (off by default; needs aiopquic with `QuicConfiguration.packet_train_mode`).
+  `--batching` / `batching=True` lets paced sends release up to 10 packets
+  at once (off by default; needs aiopquic with `QuicConfiguration.batching`).
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
   16 MiB per RTT (2.7 Gbps at 50 ms). `--fc-window` / `flow_control_window=` raises it; the
   receiver buffers that much per stream.

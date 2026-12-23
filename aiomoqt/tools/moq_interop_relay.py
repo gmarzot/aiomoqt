@@ -7075,7 +7075,7 @@ def transport_settings(args) -> dict:
     """MOQTServer transport settings from the relay's flags."""
     return {"congestion_control_algorithm": args.cc_algo,
             "congestion_control_options": args.cc_options,
-            "packet_train_mode": args.pacing_trains,
+            "batching": args.batching,
             "max_connections": args.max_connections,
             "workers": args.workers,
             "stream_ring_cap": args.stream_ring_cap,
@@ -7338,7 +7338,7 @@ def parse_args(argv=None):
                         help="Option string for the congestion controller, "
                              "e.g. Q0.02: bbr sends bursts of 20 ms of "
                              "pacing rate")
-    parser.add_argument("--pacing-trains", action="store_true",
+    parser.add_argument("--batching", action="store_true",
                         help="When pacing holds a connection back, send up "
                              "to 10 packets at once instead of one or two")
     parser.add_argument("--max-connections", type=int, default=4096,

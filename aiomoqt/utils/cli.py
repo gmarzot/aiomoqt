@@ -49,7 +49,7 @@ logging           --log-level --log (long only; -d/--debug = --log-level
                   debug)
 interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
-                  --cc-options --pacing-trains --fc-window
+                  --cc-options --batching --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
                   --auth-key --auth-token-file --auth-token-type
                   --client-cert --client-key (long only): the certificate
@@ -499,7 +499,7 @@ def add_session(p):
     p.add_argument('--cc-options', type=str, default=None, metavar='OPTS',
                    help='Option string for the congestion controller, e.g. '
                         'Q0.02: bbr sends bursts of 20 ms of pacing rate')
-    p.add_argument('--pacing-trains', action='store_true', default=None,
+    p.add_argument('--batching', action='store_true', default=None,
                    help='When pacing holds a connection back, send up to '
                         '10 packets at once instead of one or two')
     p.add_argument('--fc-window', type=int, default=None, metavar='BYTES',
@@ -622,7 +622,7 @@ def auth_from_args(args, listen=False, dials=False):
 
 def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
-    --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
+    --cc-options, --batching, --fc-window, --max-queued-bytes,
     --max-inflight-bytes, --keepalive, --idle-timeout, auth and mutual TLS
     flags. An unset flag is left out so the library default applies;
     --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
@@ -630,7 +630,7 @@ def transport_kwargs(args, listen=False, dials=False) -> dict:
     kw = {}
     for attr, key in (('cc_algo', 'congestion_control_algorithm'),
                       ('cc_options', 'congestion_control_options'),
-                      ('pacing_trains', 'packet_train_mode'),
+                      ('batching', 'batching'),
                       ('fc_window', 'flow_control_window'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
                       ('keepalive', 'keep_alive_interval'),
@@ -660,8 +660,8 @@ def describe_transport(args) -> str:
     cc_options = getattr(args, 'cc_options', None)
     if cc_options:
         cc += f" {cc_options}"
-    if getattr(args, 'pacing_trains', None):
-        cc += " trains"
+    if getattr(args, 'batching', None):
+        cc += " batching"
     return (f"cc={cc}  "
             f"queued={budget(getattr(args, 'max_queued_bytes', None), 'default')}  "
             f"inflight={budget(getattr(args, 'max_inflight_bytes', None), 'default')}  "
