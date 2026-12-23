@@ -476,7 +476,8 @@ class _Observer:
                 code = msg.status_code
                 self._end(session, r, "PUBLISH_DONE",
                           _code_name(SubscribeDoneCode, code) or "?",
-                          _DONE_CODES.get(code, code), msg.reason)
+                          _DONE_CODES.get(code, code), msg.reason,
+                          stream_count=msg.stream_count)
         elif kind in (PublishNamespaceDone, PublishNamespaceCancel):
             r = self.requests.get(msg.request_id)
             if r is not None:
@@ -635,6 +636,7 @@ class _Observer:
             out.update(self._counters(session, r))
         if r.event in ("SUBSCRIBE_NAMESPACE", "SUBSCRIBE_TRACKS"):
             out.update({n: r.messages.get(n, 0) for n in _MESSAGE_COUNTS})
+        out.update({k: v for k, v in counts.items() if v is not None})
         out["age_ms"] = _ms(r.established)
         self._write_request(r, out, event)
         if (r.event in _SUBSCRIPTIONS and r.key is not None
