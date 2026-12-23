@@ -38,6 +38,7 @@ _PATH_FIELDS = (
     ("rtt_var_us", "rtt_variant"),
     ("cwnd_bytes", "cwin"),
     ("bytes_in_flight", "bytes_in_transit"),
+    ("send_mtu", "send_mtu"),
 )
 _PATH_COUNTERS = (
     ("packets_sent", "sent"),
