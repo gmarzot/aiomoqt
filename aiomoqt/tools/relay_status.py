@@ -240,6 +240,30 @@ def _host_iface(name: str) -> bool:
     return not name.startswith(_VIRTUAL_IFACES)
 
 
+def cpu_jiffies(proc: str = "/proc") -> Optional[tuple[int, int]]:
+    """All CPUs' (busy, total) jiffies now; None off Linux."""
+    return parse_stat(_read(os.path.join(proc, "stat"))).get("cpu")
+
+
+class RatioWindow:
+    """How much one running total grew against another over the last `n`
+    points added."""
+
+    def __init__(self, n: int) -> None:
+        self.points: deque[tuple[float, float]] = deque(maxlen=n)
+
+    def add(self, num: float, den: float) -> None:
+        self.points.append((num, den))
+
+    def ratio(self) -> Optional[float]:
+        """Growth of `num` over growth of `den`; None while `den` has not
+        grown."""
+        if len(self.points) < 2:
+            return None
+        (n0, d0), (n1, d1) = self.points[0], self.points[-1]
+        return max(0.0, n1 - n0) / (d1 - d0) if d1 > d0 else None
+
+
 class HostSampler:
     """Host and process metrics, with rates taken between successive
     samples. `proc` and `os_release` are paths so a test can point them
@@ -272,6 +296,11 @@ class HostSampler:
 
     def _proc(self, rel: str) -> str:
         return _read(os.path.join(self.proc, rel))
+
+    def cpu_jiffies(self) -> Optional[tuple[int, int]]:
+        """All CPUs' (busy, total) jiffies at the last sample; None before
+        one."""
+        return None if self._prev is None else self._prev["stat"].get("cpu")
 
     def _read_counters(self, now: float) -> dict[str, Any]:
         stat_text = self._proc("stat")

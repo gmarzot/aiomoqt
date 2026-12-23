@@ -29,8 +29,8 @@ from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from aiomoqt.context import canonical_request_error
-from aiomoqt.media.analytics import (REPORT_VERSION, SessionSets, label,
-                                     metric_set)
+from aiomoqt.media.analytics import (EXT_PREFIX, REPORT_VERSION,
+                                     SessionSets, label, metric_set)
 from aiomoqt.messages import (
     ClientSetup, Fetch, FetchOk, GoAway, Publish, PublishNamespace,
     PublishNamespaceCancel, PublishNamespaceDone, PublishOk, RequestError,
@@ -59,6 +59,11 @@ SWEEP_SLICE_S = 0.0005
 REPORT_SCOPE = "moq.analytics"
 REPORT_EVENT = "moq.metric_report"
 MAX_REPORT_BYTES = 256 << 10
+# Per analytics level (RelayEvents.level): the report interval's multiple.
+# From SESSIONS_OFF_LEVEL reports hold no session or subscription sets.
+LEVEL_INTERVALS = (1, 2, 4, 4)
+SESSIONS_OFF_LEVEL = 3
+LEVEL_MEMBER = EXT_PREFIX + "analyticsLevel"
 # Longest text from a peer, how much is read for it, and longest name.
 MAX_TEXT = 256
 READ_TEXT = 512
@@ -371,7 +376,7 @@ class _Observer:
             "dir": None if cause else "tx" if ours else "rx",
             "duration_ms": _ms(self.opened), "requests": self.count,
             **self.path})
-        if self.ready and self.events.reports is not None:
+        if self.ready and self.events.session_sets:
             # A MoQT close's code; a WebTransport one that ends cleanly is 0.
             moqt = not cause and (kind is None
                                   or (kind == "connection" and not code))
@@ -633,7 +638,7 @@ class _Observer:
         out["age_ms"] = _ms(r.established)
         self._write_request(r, out, event)
         if (r.event in _SUBSCRIPTIONS and r.key is not None
-                and self.events.reports is not None):
+                and self.events.session_sets):
             self._report_ended(session, r, why, code, reason)
 
     @_guarded
@@ -832,8 +837,10 @@ class RelayEvents:
     measures and its other relay-wide sets; `served` maps a track's key to
     the sessions it is sent to, other relays' aside, `dropped` to the
     objects its live subscriptions dropped and of them expired, and
-    `turn()` is awaited between its steps. `client_address` is "full", "prefix" or "none"; `session_uid` puts
-    each session's SESSION_UID on its events and in its `session` set."""
+    `turn()` is awaited between its steps. `client_address` is "full",
+    "prefix" or "none"; `session_uid` puts each session's SESSION_UID on
+    its events and in its `session` set. `level`, the relay's analytics
+    level, spaces and trims the reports."""
 
     def __init__(self, to: Settings, *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
@@ -851,6 +858,7 @@ class RelayEvents:
         self.client_address = client_address
         self.session_uid = session_uid
         self.interval = interval
+        self.level = 0
         # The relay is shutting down.
         self.stopping = False
         # Session ID -> observer, until the session closes.
@@ -911,6 +919,11 @@ class RelayEvents:
     def session_id(session: Any) -> Optional[int]:
         o = getattr(session, "_observer", None)
         return None if o is None else o.id
+
+    @property
+    def session_sets(self) -> bool:
+        """Reports carry session and subscription sets."""
+        return self.reports is not None and self.level < SESSIONS_OFF_LEVEL
 
     def handling(self, handler: Callable) -> Callable:
         """`handler` with its request in context: its log lines carry the
@@ -997,12 +1010,14 @@ class RelayEvents:
                    "relay: otlp: an event failed", exc_info=True)
 
     async def run(self) -> None:
-        """Report at each wall-clock multiple of the interval."""
+        """Report at each wall-clock multiple of the interval, times
+        LEVEL_INTERVALS at the level."""
         while True:
-            wait = self.interval - time.time() % self.interval
-            if wait < self.interval / 10:
+            interval = self.interval * LEVEL_INTERVALS[self.level]
+            wait = interval - time.time() % interval
+            if wait < interval / 10:
                 # The timer fired a little early.
-                wait += self.interval
+                wait += interval
             await asyncio.sleep(wait)
             try:
                 await self.report()
@@ -1020,8 +1035,10 @@ class RelayEvents:
         """Send one Metric Report: each session's sets with those of its
         subscriptions, the final sets of what ended since the last, and the
         relay-wide sets, letting the event loop in between subscriptions,
-        sets and parts."""
+        sets and parts. From SESSIONS_OFF_LEVEL only the relay-wide sets,
+        and final sets queued before."""
         reports = self.reports
+        detail = self.level < SESSIONS_OFF_LEVEL
         generated = int(time.time() * 1000)
         self._until = time.monotonic() + SWEEP_SLICE_S
         ended, reports.ended = reports.ended, {}
@@ -1046,8 +1063,13 @@ class RelayEvents:
             if not o.ready:
                 continue
             sessions += 1
-            late = ended.pop(o.id, [])
             relay_peer = o.attributes.get("peer_class") == "relay-peer"
+            if not detail:
+                queued = None
+                if not relay_peer:
+                    _count_served(o, served, viewers)
+                continue
+            late = ended.pop(o.id, [])
             try:
                 now_ms = int(time.time() * 1000)
                 group = _Group(o._session_sets(session, now_ms))
@@ -1104,11 +1126,22 @@ class RelayEvents:
             "relay", "relay:1", now_ms, name=self.name,
             software=f"{SERVICE_NAME} {self.version}",
             startedAt=int(self.started * 1000), sessions=sessions,
-            subscribers=len(viewers), queuedBytes=queued, **members),))
+            subscribers=len(viewers), queuedBytes=queued, **members,
+            **{LEVEL_MEMBER: self.level or None}),))
         for x in relay_sets:
             await self.turn()
             relay.add((x,))
         await reports.send(generated, relay.sets, groups, self.turn)
+
+
+def _count_served(o: _Observer, served: Dict[Any, set],
+                  viewers: set) -> None:
+    """Add the tracks the relay sends on `o`'s session to `served`."""
+    for r in o.requests.values():
+        if (r.event in _SUBSCRIPTIONS and r.sending
+                and r.established is not None and r.key is not None):
+            served.setdefault(r.key, set()).add(o.id)
+            viewers.add(o.id)
 
 
 class _Group:

@@ -283,6 +283,72 @@ def test_a_session_that_ends_is_reported_once_more(code, reason, state):
     assert set(_report(events)) == {"relay:1", "relay-track:live/show/video"}
 
 
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+def test_the_analytics_level_spaces_and_trims_reports(level, monkeypatch):
+    """Intervals x2 at level 1, x4 from 2; at 3 only the relay-wide sets,
+    their counts kept; the level in the relay set from 1."""
+    events = _events()
+    events.level = level
+    s, o = _session(events, 1)
+    _subscribe(s, 4)
+    up, _ = _session(events, 2)
+    up._is_client = True
+    up._observer.received(up, Publish(request_id=1, track_namespace=_NS,
+                                      track_name=b"video", track_alias=9,
+                                      group_order=2, forward=1))
+    up._observer.sent(up, PublishOk(request_id=1, forward=1))
+    sets = _report(events)
+    relay = sets["relay:1"]
+    assert relay.get(relay_events.LEVEL_MEMBER) == (level or None)
+    assert relay_events.LEVEL_MEMBER == (
+        "net.marzresearch.aiomoqt.analyticsLevel")
+    assert (relay["sessions"], relay["subscribers"], relay["tracks"]) == (
+        2, 1, 1)
+    assert sets["relay-track:live/show/video"]["subscribers"] == 1
+    detail = {"session:1", "transport:1", "outbound-track:1:4",
+              "subscription:1:4", "session:2", "inbound-track:2:1",
+              "subscription:2:1"}
+    if level < 3:
+        assert detail <= set(sets) and relay["queuedBytes"] == 200
+    else:
+        assert set(sets) == {"relay:1", "relay-track:live/show/video"}
+        assert "queuedBytes" not in relay
+    waits = []
+
+    async def sleep(wait):
+        waits.append(wait)
+        raise _Stop
+    monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
+        sleep=sleep))
+    monkeypatch.setattr(relay_events, "time", types.SimpleNamespace(
+        time=lambda: 1000.0))
+    with pytest.raises(_Stop):
+        events.run().send(None)
+    assert waits == [events.interval * (1, 2, 4, 4)[level]]
+
+
+def test_at_level_3_no_final_sets_are_made_and_those_queued_go(monkeypatch):
+    events = _events()
+    s, o = _session(events, 1)
+    for req in (4, 6):
+        _subscribe(s, req, name=b"t%d" % req)
+    _report(events)
+    o.cancelled(s, 4)
+    events.level = 3
+    o.cancelled(s, 6)
+    o.closed(s, 0, "", False, None, None)
+    sets = _report(events)
+    assert sets["subscription:1:4"]["ended"] is True
+    assert not {"subscription:1:6", "session:1"} & set(sets)
+    assert not events.reports.ended
+    events.level = 0
+    assert set(_report(events)) == {"relay:1", "relay-track:live/show/video"}
+
+
 def test_a_transport_close_has_no_error_code():
     events = _events()
     s, o = _session(events, 1)

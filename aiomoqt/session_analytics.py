@@ -54,6 +54,12 @@ class SessionAnalytics:
     reporter_id: Optional[str] = None
     # session_number(session): the session's N; None for 1.
     session_number: Optional[Callable[[Any], Optional[int]]] = None
+    # Set by a server under load, read at each report: intervals times
+    # `scale` and at least `floor` seconds; `minimal` sends the session set
+    # alone, whatever the peer asks for.
+    scale: float = 1.0
+    floor: float = 0.0
+    minimal: bool = False
 
 
 class AnalyticsTrack(MetricsTrack):
@@ -137,10 +143,12 @@ class AnalyticsTrack(MetricsTrack):
         return self._group
 
     def _next_interval(self) -> float:
-        wait = self.interval * max(1.0, self._sets / SETS_PER_INTERVAL)
+        serve = self._serve
+        interval = max(self.interval * serve.scale, serve.floor)
+        wait = interval * max(1.0, self._sets / SETS_PER_INTERVAL)
         if self.sent == 1:
             # Sessions that subscribed together spread over the interval.
-            wait += random.uniform(0, self.interval)
+            wait += random.uniform(0, interval)
         return wait
 
     def payload(self) -> bytes:
@@ -168,7 +176,8 @@ class AnalyticsTrack(MetricsTrack):
         session = self._served
         if session.peer_report_request is not self._request:
             self._apply(session.peer_report_request)
-        if self._transport:
+        minimal = self._serve.minimal
+        if self._transport and not minimal:
             # One path read for both sets.
             own, transport = self.sessions(now_ms)
             sets: List[Dict[str, Any]] = [own, transport]
@@ -179,7 +188,7 @@ class AnalyticsTrack(MetricsTrack):
             if self._uid is not None:
                 own["sessionUid"] = self._uid
             sets = [own]
-        if self._more is not None:
+        if self._more is not None and not minimal:
             sets += self._more(session, self.n, now_ms)
         if session._goaway_sent and own["state"] == "established":
             own["state"] = "draining"
