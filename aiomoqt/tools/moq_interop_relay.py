@@ -181,7 +181,7 @@ import json
 import logging
 import marshal
 import math
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
@@ -1057,6 +1057,9 @@ MAX_FILTER_RANGES = 16
 # Admits no object: a track the request's TRACK_PROPERTY_FILTERs exclude.
 _REJECT_ALL = RangeFilters(((D20ParamType.OBJECTID_FILTER, RangeFilter()),),)
 
+_ds_seq = itertools.count()
+_SEQ = attrgetter("seq")
+
 
 class _Downstream:
     """One downstream subscription to a relayed track."""
@@ -1067,13 +1070,15 @@ class _Downstream:
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
                  "reply_start", "key", "streams_before", "restart",
-                 "report_fixed")
+                 "report_fixed", "seq")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
         self.session = session
         self.alias = alias
         self.request_id = request_id
+        # Creation order; a track's `downstream` is sorted by it.
+        self.seq = next(_ds_seq)
         # The track's (namespace, name).
         self.key = None
         # SUBSCRIBER_PRIORITY (§5.1.1); 128 when omitted (§9.20.7).
@@ -1930,6 +1935,8 @@ def _free_some() -> None:
 
 # Send lanes still running, including those draining past their track.
 _lanes: set = set()
+# id(session) -> {lane: None}: the same lanes by session.
+_session_lanes: dict = {}
 # (time, n, lane): lane time checks, soonest first; stale once the lane's
 # _time_due differs.
 _lane_due: list = []
@@ -2153,6 +2160,7 @@ class _RelayLane(SendLane):
             self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
+        _session_lanes.setdefault(self._sid, {})[self] = None
         track._lanes.add(self)
 
     def _first_sent(self, item) -> None:
@@ -2315,6 +2323,11 @@ class _RelayLane(SendLane):
 
     def _exit(self) -> None:
         _lanes.discard(self)
+        mine = _session_lanes.get(self._sid)
+        if mine is not None:
+            mine.pop(self, None)
+            if not mine:
+                del _session_lanes[self._sid]
         self._time_due = None
         self.track._fanout_leave_session(self._sid, "lane ended")
         # stop() and the task's exit both land here: transfer once.
@@ -2561,6 +2574,8 @@ class _RelayedTrack(FanoutTrack):
         # Resumed after a pause: the next object sets complete_from.
         self._resync = False
         self.downstream: list[_Downstream] = []
+        # id(session) -> its entries in `downstream`, in join order.
+        self._ds_of: dict = {}
         # Send lanes still running, including those of subscribers that
         # have left `downstream` and are draining to their PUBLISH_DONE.
         self._lanes: set = set()
@@ -2593,6 +2608,8 @@ class _RelayedTrack(FanoutTrack):
         # (id(session), group, subgroup) whose stream the subscriber
         # stopped: its later objects are skipped, never reopened (§11.3.2).
         self._stopped = set()
+        # The same keys by id(session).
+        self._stopped_of: dict = {}
         self._finished = False
         # Closed: takes no objects and never restarts its drain.
         self._closed = False
@@ -3816,8 +3833,8 @@ class _RelayedTrack(FanoutTrack):
         return d
 
     def find(self, session, request_id):
-        return next((d for d in self.downstream if d.session is session
-                     and d.request_id == request_id), None)
+        return next((d for d in self._ds_of.get(id(session), ())
+                     if d.request_id == request_id), None)
 
     def set_priority(self, d, priority) -> None:
         """A REQUEST_UPDATE's SUBSCRIBER_PRIORITY for `d`."""
@@ -3827,21 +3844,41 @@ class _RelayedTrack(FanoutTrack):
 
     def _ds_append(self, d) -> None:
         self.downstream.append(d)
+        self._ds_of.setdefault(id(d.session), []).append(d)
         _ds_held[id(d.session)] += 1
 
+    def _ds_unlist(self, d) -> None:
+        """Take `d` out of `downstream`, found by bisecting on its seq."""
+        ds = self.downstream
+        i = bisect_left(ds, d.seq, key=_SEQ)
+        if i < len(ds) and ds[i] is d:
+            del ds[i]
+        else:
+            ds.remove(d)
+
     def _ds_remove(self, d) -> None:
-        self.downstream.remove(d)
+        self._ds_unlist(d)
+        mine = self._ds_of[id(d.session)]
+        mine.remove(d)
+        if not mine:
+            del self._ds_of[id(d.session)]
         _release(_ds_held, d.session)
 
     def _ds_clear(self) -> None:
         for d in self.downstream:
             _release(_ds_held, d.session)
         self.downstream.clear()
+        self._ds_of.clear()
 
-    def _ds_drop_session(self, session) -> None:
-        kept = [d for d in self.downstream if d.session is not session]
-        _release(_ds_held, session, len(self.downstream) - len(kept))
-        self.downstream = kept
+    def _ds_drop_session(self, session) -> bool:
+        """Remove the session's entries; False when it had none."""
+        mine = self._ds_of.pop(id(session), None)
+        if mine is None:
+            return False
+        for d in mine:
+            self._ds_unlist(d)
+        _release(_ds_held, session, len(mine))
+        return True
 
     def _hold_priority(self, d, release=False) -> None:
         """Tell d's session the subscriber priority it is sent under, or
@@ -3877,32 +3914,63 @@ class _RelayedTrack(FanoutTrack):
                                      else 128])
 
     def drop_session(self, session):
-        self._fanout_leave_session(id(session), "gone")
-        for lane in [lane for lane in self._lanes
-                     if lane.d.session is session]:
-            lane.stop()
-        for d in self.downstream:
-            if d.session is session:
-                # d22 §3.4.1: a cancelled subscription resets its fills.
-                for task in list(d.fills):
-                    task.cancel()
-                self._hold_priority(d, release=True)
-        self._ds_drop_session(session)
-        self._ds_ver += 1
+        """Forget the session's subscriptions, lanes and streams on this
+        track."""
+        sk = id(session)
+        self._fanout_leave_session(sk, "gone")
+        lanes = _session_lanes.get(sk)
+        if lanes:
+            for lane in [lane for lane in lanes if lane.track is self]:
+                lane.stop()
+        for d in self._ds_of.get(sk, ()):
+            # d22 §3.4.1: a cancelled subscription resets its fills.
+            for task in list(d.fills):
+                task.cancel()
+            self._hold_priority(d, release=True)
+        if self._ds_drop_session(session):
+            self._ds_ver += 1
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
-        sk = id(session)
         for group_key in self._tx_streams.pop(sk, ()):
             self._streams.pop((sk, *group_key), None)
-        self._stopped = {k for k in self._stopped if k[0] != sk}
+        mine = self._stopped_of.pop(sk, None)
+        if mine:
+            self._stopped.difference_update(mine)
         self._sent_streams.pop(sk, None)
-        t = self._subgroup_timers.pop(id(session), None)
+        t = self._subgroup_timers.pop(sk, None)
         if t is not None:
             t.cancel()
-        self._tx_written.pop(id(session), None)
-        self._tx_born.pop(id(session), None)
-        self._fanout_hist.pop(id(session), None)
+        self._tx_written.pop(sk, None)
+        self._tx_born.pop(sk, None)
+        self._fanout_hist.pop(sk, None)
+
+    def _stop(self, skey) -> None:
+        """The subscriber stopped stream `skey`: its later objects are
+        skipped."""
+        self._stopped.add(skey)
+        self._stopped_of.setdefault(skey[0], set()).add(skey)
+
+    def _unstop(self, sk, keys) -> None:
+        """Session `sk`'s streams of (group, subgroup) `keys` are written
+        again."""
+        mine = self._stopped_of.get(sk)
+        if mine is not None:
+            gone = [(sk, *k) for k in keys]
+            self._stopped.difference_update(gone)
+            mine.difference_update(gone)
+            if not mine:
+                del self._stopped_of[sk]
+
+    def _sweep_stopped(self, low) -> None:
+        """Forget the stopped streams of groups below `low`."""
+        self._stopped = {k for k in self._stopped if k[1] >= low}
+        for sk, mine in list(self._stopped_of.items()):
+            kept = {k for k in mine if k[1] >= low}
+            if kept:
+                self._stopped_of[sk] = kept
+            else:
+                del self._stopped_of[sk]
 
     def _end_due(self, k, n) -> None:
         n += self._ends_due.get(k, 0)
@@ -4190,7 +4258,7 @@ class _RelayedTrack(FanoutTrack):
             self._opened = {k for k in self._opened if k[0] >= low}
             self._backfilled = {k: v for k, v in self._backfilled.items()
                                 if k[0] >= low}
-            self._stopped = {k for k in self._stopped if k[1] >= low}
+            self._sweep_stopped(low)
             self._fanout_sweep(low)
         # Copies below the swept state cannot be told apart: dropped.
         self.merge.floor = max(first, self._state_floor)
@@ -4511,7 +4579,7 @@ class _RelayedTrack(FanoutTrack):
                 return None
         except MOQTStreamStopped:
             self._streams.pop(skey, None)
-            self._stopped.add(skey)
+            self._stop(skey)
             return None
         if nowait:
             header.advance(last)
@@ -4526,7 +4594,7 @@ class _RelayedTrack(FanoutTrack):
         except MOQTStreamStopped:
             # The session has reset the stream; the subscription goes on.
             self._streams.pop(skey, None)
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         self._wrote(session, skey, entry, end, ended)
         return True
@@ -4605,10 +4673,10 @@ class _RelayedTrack(FanoutTrack):
         except HopRetiring:
             # The SNS moved: this subgroup goes to the new hop only.
             self._count_tx(session, -len(initial))
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         except MOQTStreamStopped:
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         if lane is not None:
             lane.sid = stream_id
@@ -4863,7 +4931,8 @@ def _forget_session(session) -> None:
             del _announced[ns]
             _retract_namespace(ns)
     _fabric_changed()
-    for lane in [lane for lane in _lanes if lane.d.session is session]:
+    # Its lanes' tracks, those already dropped from _tracks included.
+    for lane in list(_session_lanes.get(id(session), ())):
         lane.track.drop_session(session)
     for key, track in list(_tracks.items()):
         track.drop_session(session)
@@ -10345,8 +10414,7 @@ class _Egress:
         another."""
         hop = self.hops.get(sid)
         if hop is not None and self.track is not None:
-            self.track._stopped.difference_update(
-                [(id(hop), *k) for k in subgroups])
+            self.track._unstop(id(hop), subgroups)
 
 
 class _Fabric:
