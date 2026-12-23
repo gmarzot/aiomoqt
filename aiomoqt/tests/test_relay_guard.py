@@ -6,14 +6,18 @@ lifted, so 127.0.0.1 counts as a client address."""
 import asyncio
 import contextlib
 import ipaddress
+import itertools
 import logging
 import os
+import random
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.messages import Fetch, Publish, Subscribe, SubscribeNamespace
+from aiomoqt.messages import (Fetch, Publish, PublishNamespace, Subscribe,
+                              SubscribeNamespace)
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_guard as g
 from aiomoqt.track import PublishedTrack, SubscribedTrack
@@ -727,3 +731,407 @@ async def test_counters_match_the_scans(use_quic, lift_loopback):
             assert fast == relay._session_counts(s, exact=True), s
         assert sorted(relay._session_counts(s)[0] for s in live) == [0, 1, 2]
         assert sorted(relay._session_counts(s)[1] for s in live) == [1, 1, 2]
+
+
+# -- running totals -------------------------------------------------------------
+
+def test_tally_reports_every_change():
+    got = []
+
+    class Sink:
+        def count_changed(self, sid, i, delta):
+            got.append((sid, i, delta))
+    t, s = relay._Tally(1), SimpleNamespace()
+    sid = id(s)
+    t[sid] += 1
+    assert not got
+    sink = Sink()
+    relay._count_watchers.add(sink)
+    try:
+        t.clear()
+        t[sid] += 2
+        t[sid] -= 1
+        relay._release(t, s, 0)
+        relay._release(t, s)
+        t[sid] += 3
+        relay._resync(t, s, 5)
+        relay._resync(t, s, 0)
+        t[sid] += 1
+        del t[sid]
+        del t[sid]
+        t[sid] += 4
+        assert t.pop(sid) == 4 and t.pop(sid, None) is None
+        t[1], t[2] = 2, 3
+        t.clear()
+        assert t[sid] == 0 and not t
+    finally:
+        relay._count_watchers.discard(sink)
+    assert got == [(sid, 1, -1), (sid, 1, 2), (sid, 1, -1), (sid, 1, -1),
+                   (sid, 1, 3), (sid, 1, 2), (sid, 1, -5), (sid, 1, 1),
+                   (sid, 1, -1), (sid, 1, 4), (sid, 1, -4), (1, 1, 2),
+                   (2, 1, 3), (1, 1, -2), (2, 1, -3)]
+
+
+def _old_cap(guard, st, msg, counts):
+    """The cap checks summing every session of the address on each
+    request: the refusal reason or None. `counts` corrects nothing, so a
+    later read here gives what an exact count found, as the relay's
+    correction leaves it."""
+    fixed = {}
+
+    def read(x, exact):
+        if exact:
+            fixed[id(x)] = counts(x, True)
+        return fixed.get(id(x)) or counts(x, False)
+
+    def held(i, sessions, cap):
+        n = 0
+        for exact in (False, True):
+            n = sum(read(x.session, exact)[i]
+                    + (g._published(x.session) if i == 0 else 0)
+                    for x in sessions)
+            if n < cap:
+                break
+        return n
+    kind = type(msg)
+    if kind is Publish or kind is Subscribe:
+        cap = guard.subscriptions_cap
+        if kind is Publish and held(0, (st,), cap) >= cap:
+            return "subscriptions"
+        cap *= g.ADDR_FACTOR
+        if held(0, st.entry.sessions, cap) >= cap:
+            return "subscriptions"
+    elif kind is SubscribeNamespace or kind is PublishNamespace:
+        cap = guard.namespaces_cap * g.ADDR_FACTOR
+        if held(1, st.entry.sessions, cap) >= cap:
+            return "namespaces"
+    return None
+
+
+def _cap_refusal(guard, check, session, msg):
+    """check(session, msg) and the cap it refused for, or would in
+    observe."""
+    before = {r: guard.refused[r] for r in ("subscriptions", "namespaces")}
+    out = check(session, msg)
+    hit = [r for r in before if guard.refused[r] > before[r]]
+    assert len(hit) <= 1 and (out is not None) == (guard.enforce and bool(hit))
+    return out, (hit[0] if hit else None)
+
+
+def _recounted(e, counts):
+    """e's totals counted again from its sessions."""
+    return [sum(counts(st.session)[0] + g._published(st.session)
+                for st in e.sessions),
+            sum(counts(st.session)[1] for st in e.sessions)]
+
+
+def _totals_hold(e, counts):
+    """e's running totals are its sessions' counts read again, with
+    published tracks as last read, never fewer than now."""
+    assert all(st.pub >= g._published(st.session) for st in e.sessions)
+    assert e.held == [sum(counts(st.session)[0] + st.pub
+                          for st in e.sessions),
+                      sum(counts(st.session)[1] for st in e.sessions)]
+
+
+_COUNTED, _ALLOWED = "203.0.113.5", "198.51.100.10"
+# Steps raising and lowering each total, and the others.
+_RAISE = (("subscribe", "subscribe", "attach", "push", "publish", "upstream"),
+          ("namespace",))
+_LOWER = (("unsubscribe", "unsubscribe", "publish_done", "attach"),
+          ("namespace_done",))
+_OTHER = ("open", "open", "close", "drift", "tick")
+
+
+@pytest.mark.parametrize("mode", ["on", "observe"])
+@pytest.mark.parametrize("seed", range(4))
+def test_address_totals_follow_churn(mode, seed, tmp_path):
+    """Sessions of one address open, subscribe, publish, make namespace
+    requests and close in random order on the relay's counts, which now
+    and then drift from an exact count. After each step the address's
+    running totals equal its sessions' counts, and each request, at and
+    around the caps, gets _old_cap's decision. An allowed address's
+    sessions stay uncounted."""
+    rng = random.Random(seed)
+    path = tmp_path / "access.toml"
+    _write(path, f'[[allow]]\nip = "{_ALLOWED}"\n')
+    scans = {}
+
+    def scan(s):
+        return scans.setdefault(id(s), [0, 0])
+
+    def pure(s, exact=False):
+        sid = id(s)
+        if exact:
+            return relay._subscribing[sid] + scan(s)[0], scan(s)[1]
+        return relay._subscribing[sid] + relay._ds_held[sid], relay._ns_held[sid]
+
+    def counts(s, exact=False):
+        if exact:
+            relay._resync(relay._ds_held, s, scan(s)[0])
+            relay._resync(relay._ns_held, s, scan(s)[1])
+        return pure(s)
+
+    clock = Clock()
+    guard = _guard(mode, clock=clock, access_file=str(path),
+                   max_connections=1 << 20, subscriptions_cap=3,
+                   namespaces_cap=2, counts=counts)
+    caps = (3 * g.ADDR_FACTOR, 2 * g.ADDR_FACTOR)
+    live = {_COUNTED: [], _ALLOWED: []}
+    gone, inflight, decided = [], [], Counter()
+    ports, aliases = itertools.count(1), itertools.count()
+
+    def request(s, cls):
+        """True when the guard admits `cls` from `s`."""
+        clock.t += 1.0
+        if s.peer_address[0] == _ALLOWED:
+            assert guard.request_check(s) is None
+            return True
+        st = guard._sessions[id(s)]
+        i = int(cls in (SubscribeNamespace, PublishNamespace))
+        near = abs(_recounted(st.entry, pure)[i] - caps[i]) <= 2
+        ref = _old_cap(guard, st, _msg(cls), pure)
+        out, got = _cap_refusal(guard, guard.request_check(s), s, _msg(cls))
+        assert got == ref, (cls.__name__, ref, got)
+        decided[(ref, near)] += 1
+        return out is None
+
+    relay._watch_counts(guard)
+    try:
+        for step in range(800):
+            # Mostly near a cap: up below it, down above it.
+            e = guard._ledger.get(_COUNTED)
+            i = rng.randrange(2)
+            held = e.held[i] if e is not None else 0
+            up = (0.75 if held < caps[i] else 0.5 if held <= caps[i] + 2
+                  else 0.2)
+            op = (rng.choice(_OTHER) if rng.random() < 0.15
+                  else rng.choice((_RAISE if rng.random() < up
+                                   else _LOWER)[i]))
+            addr = _COUNTED if rng.random() < 0.8 else _ALLOWED
+            s = rng.choice(live[addr]) if live[addr] else None
+            if op == "open" or s is None:
+                if len(live[addr]) < 8:
+                    s = _session(addr, next(ports))
+                    clock.t += 1.0
+                    assert guard.admit_session(s, {}) is None
+                    live[addr].append(s)
+            elif op == "close":
+                live[addr].remove(s)
+                gone.append(s)
+                inflight[:] = [x for x in inflight if x is not s]
+                steps = [lambda: relay._subscribing.pop(id(s), None),
+                         lambda: relay._ds_held.pop(id(s), None),
+                         lambda: relay._ns_held.pop(id(s), None),
+                         lambda: guard.session_closed(s)]
+                rng.shuffle(steps)
+                for f in steps:
+                    f()
+                scans.pop(id(s), None)
+            elif op == "subscribe":
+                if request(s, Subscribe):
+                    relay._subscribing[id(s)] += 1
+                    inflight.append(s)
+            elif op == "attach":
+                if inflight:
+                    s = inflight.pop(rng.randrange(len(inflight)))
+                    relay._subscribing[id(s)] -= 1
+                    if relay._subscribing[id(s)] <= 0:
+                        del relay._subscribing[id(s)]
+                    if rng.random() < 0.8:
+                        relay._ds_held[id(s)] += 1
+                        scan(s)[0] += 1
+            elif op == "push":
+                relay._ds_held[id(s)] += 1
+                scan(s)[0] += 1
+            elif op == "unsubscribe":
+                if scan(s)[0]:
+                    relay._release(relay._ds_held, s)
+                    scan(s)[0] -= 1
+            elif op in ("publish", "upstream"):
+                if op == "upstream" or request(s, Publish):
+                    s._track_aliases[next(aliases)] = 0
+                    guard.note_published(s)
+            elif op == "publish_done":
+                if s._track_aliases:
+                    del s._track_aliases[rng.choice(list(s._track_aliases))]
+            elif op == "namespace":
+                if request(s, rng.choice((SubscribeNamespace,
+                                          PublishNamespace))):
+                    relay._ns_held[id(s)] += 1
+                    scan(s)[1] += 1
+            elif op == "namespace_done":
+                if scan(s)[1]:
+                    relay._release(relay._ns_held, s)
+                    scan(s)[1] -= 1
+            elif op == "drift":
+                i = rng.randrange(2)
+                scan(s)[i] = max(0, scan(s)[i] + rng.choice((-1, 1)))
+            elif op == "tick":
+                guard.tick()
+            e = guard._ledger.get(_COUNTED)
+            if e is not None:
+                _totals_hold(e, pure)
+                if op == "tick":
+                    assert e.held == _recounted(e, pure)
+            assert _ALLOWED not in guard._ledger
+            assert not any(id(x) in guard._sessions for x in live[_ALLOWED])
+    finally:
+        relay._count_watchers.discard(guard)
+    assert decided[("subscriptions", True)] and decided[("namespaces", True)]
+    assert decided[(None, True)]
+
+
+def test_stale_published_count_is_read_again_at_the_cap():
+    """A published track gone unreported leaves the address's total high:
+    at the cap its sessions are read again and the request admitted."""
+    guard = _guard(max_connections=1 << 20, subscriptions_cap=2,
+                   counts=lambda s, exact=False: (0, 0))
+    guard.watch_counts()
+    a, b = _session(port=1), _session(port=2)
+    for s in (a, b):
+        guard.admit_session(s, {})
+    a._track_aliases = {i: i for i in range(2 * g.ADDR_FACTOR)}
+    guard.note_published(a)
+    assert guard.admit_request(b, _msg(Subscribe)) is not None
+    a._track_aliases.clear()
+    assert guard._ledger[_COUNTED].held[0] == 2 * g.ADDR_FACTOR
+    assert guard.admit_request(b, _msg(Subscribe)) is None
+    assert guard._ledger[_COUNTED].held[0] == 0
+
+
+def _relay_totals_hold(guard):
+    """Each address's running totals equal its sessions' relay counts with
+    published tracks as last read, never fewer than now; read again as the
+    tick does, they equal a full recount."""
+    for e in guard._ledger.values():
+        if any(st.pub < g._published(st.session) for st in e.sessions):
+            return False
+        counts = [relay._session_counts(st.session) for st in e.sessions]
+        n1 = sum(c[1] for c in counts)
+        if e.held != [sum(c[0] for c in counts)
+                      + sum(st.pub for st in e.sessions), n1]:
+            return False
+        guard._reread_published()
+        if e.held != _recounted(e, relay._session_counts):
+            return False
+    return True
+
+
+_RELAY_STEPS = ("connect", "close") + ("subscribe",) * 4 + (
+    "unsubscribe", "publish", "publish", "publish_namespace",
+    "publish_namespace", "publish_namespace_done", "subscribe_namespace")
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("mode", ["on", "observe"])
+async def test_address_totals_follow_relay_churn(mode, use_quic,
+                                                 lift_loopback, monkeypatch):
+    """The relay's sessions from one address subscribe, unsubscribe,
+    PUBLISH, make namespace requests and close in random order: after each
+    step the guard's totals match the relay's counts, and each request
+    gets _old_cap's decision."""
+    draft = 18
+    monkeypatch.setattr(g, "REQUESTS_BURST", 1 << 20)
+    rng = random.Random(11)
+    guard = g.RelayGuard(mode, counts=relay._session_counts,
+                         max_connections=1 << 20, subscriptions_cap=3,
+                         namespaces_cap=1)
+    seen = []
+    admit = guard.admit_request
+
+    def checked(session, msg):
+        st = guard._sessions.get(id(session))
+        ref = (_old_cap(guard, st, msg,
+                        lambda s, exact=False: relay._session_counts(s))
+               if st is not None else None)
+        out, got = _cap_refusal(guard, admit, session, msg)
+        seen.append((ref, got))
+        return out
+    guard.admit_request = checked
+    port = _port(5 + (mode == "observe"), draft, use_quic)
+    async with _relay(port, draft, use_quic, guard) as connect:
+        pub = await connect()
+        names = [f"t{i}" for i in range(6)]
+        _publish(pub, names)
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        viewers, held, announced, pushed = [], {}, {}, []
+        for step in range(60):
+            op = rng.choice(_RELAY_STEPS)
+            v = rng.choice(viewers) if viewers else None
+            try:
+                async with asyncio.timeout(5):
+                    if op == "connect" or v is None:
+                        if len(viewers) < 4:
+                            v = await connect()
+                            viewers.append(v)
+                            held[v], announced[v] = {}, []
+                    elif op == "close":
+                        viewers.remove(v)
+                        v.close()
+                    elif op == "subscribe":
+                        free = [n for n in names if n not in held[v]]
+                        if free:
+                            name = rng.choice(free)
+                            ok = await v.subscribe("guard/live", name,
+                                                   wait_response=True)
+                            held[v][name] = ok.request_id
+                    elif op == "unsubscribe":
+                        if held[v]:
+                            name = rng.choice(sorted(held[v]))
+                            v.unsubscribe(held[v].pop(name))
+                    elif op == "publish":
+                        track = PublishedTrack(
+                            v, namespace="guard/pushed",
+                            trackname=f"p{step}", object_size=100,
+                            group_size=10, rate=50)
+                        pushed.append(track)
+                        await track.publish()
+                        await track.answered(v)
+                    elif op == "publish_namespace":
+                        ns = f"guard/ns{step}"
+                        await v.publish_namespace(namespace=ns,
+                                                  wait_response=True)
+                        announced[v].append(ns)
+                    elif op == "publish_namespace_done":
+                        if announced[v]:
+                            v.publish_namespace_done(
+                                namespace=announced[v].pop())
+                    elif op == "subscribe_namespace":
+                        await v.subscribe_namespace(f"guard/sn{step}",
+                                                    wait_response=True)
+            except MOQTRequestError:
+                assert mode == "on"
+            assert await _settle(lambda: len(guard._sessions)
+                                 == 1 + len(viewers)
+                                 and _relay_totals_hold(guard)), (step, op)
+            for st in guard._sessions.values():
+                fast = relay._session_counts(st.session)
+                assert fast == relay._session_counts(st.session, exact=True)
+    assert all(ref == got for ref, got in seen), seen
+    refused = {ref for ref, _ in seen}
+    assert {"subscriptions", "namespaces", None} <= refused, refused
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_allowed_address_is_not_counted(use_quic, lift_loopback,
+                                              tmp_path):
+    draft = 18
+    path = tmp_path / "access.toml"
+    _write(path, '[[allow]]\nip = "127.0.0.1"\n')
+    guard = g.RelayGuard("on", str(path), counts=relay._session_counts,
+                         max_connections=64, subscriptions_cap=1,
+                         namespaces_cap=1)
+    async with _relay(_port(8, draft, use_quic), draft, use_quic,
+                      guard) as connect:
+        pub = await connect()
+        names = ["a", "b", "c"]
+        _publish(pub, names)
+        await pub.publish_namespace(namespace="guard/live", wait_response=True)
+        for sub in [await connect() for _ in range(2)]:
+            for name in names:
+                await sub.subscribe("guard/live", name, wait_response=True)
+            await sub.subscribe_namespace("guard", wait_response=True)
+    assert not guard._ledger and not guard._sessions and not guard.refused
