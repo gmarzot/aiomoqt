@@ -300,8 +300,7 @@ class MetricsTrack(PublishedTrack):
             if out is not None and self.producing:
                 if self._takes_object(out):
                     payload = self.payload()
-                    await out.write(self._next_group(), 0, payload,
-                                    group_start=True, end_of_group=True)
+                    await self._write_report(out, payload)
                     self.sent += 1
                 self._due = (asyncio.get_running_loop().time()
                              + self._next_interval())
@@ -310,6 +309,11 @@ class MetricsTrack(PublishedTrack):
             park = self._report_park
             if park is not None and not park.done():
                 park.set_exception(e)
+
+    async def _write_report(self, out, payload: bytes) -> None:
+        """One report, a group of its own."""
+        await out.write(self._next_group(), 0, payload,
+                        group_start=True, end_of_group=True)
 
     async def _start_generating(self, session, trigger: str, sub=None):
         await super()._start_generating(session, trigger, sub=sub)
