@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `pub_media`'s `media-source` metric sets carry what the source gives, without `--simulate-player`: `bitrate` is the encoded bitrate (the mp4's mean, the measured TS rate or `--catalog-bitrate`), where it was the rate sent and read 0 while nobody watched; video adds `frameWidth`, `frameHeight`, `framesPerSecond`, `keyFrameInterval` (seconds, from the mp4's sync samples or `--ts-cadence`) and the frames and key frames sent (`framesEncoded`, `keyFramesEncoded`). A value the source does not give is left out. `--simulate-player` adds only a frame rate from the object rate where the source gives none.
 - `adaptive_bench` subs mode reports a delivery shortfall after two short worker reports in a row. With ticks shorter than the 1 s report (`-j` or `-R` under 1 s), one report read on two ticks counted as two, so a second without its group's I-frame stopped `--join-rate` and `--join-burst` runs at the base audience.
 - `adaptive_bench --join-rate R0` finds the most new sessions per second a relay sustains over a held audience: joiners leave and redial at R per second for `--join-rate-s` (30) seconds, each fetching the current group, and a rate counts when 99% reach a first object within `--join-bound`, confirmed three times.
 - `pub_bench` and `adaptive_bench` `--audio` send 10 audio objects per group, as `pub_media` does, or `--audio-frames-per-group N`; they sent one per group (`pub_bench` took the flag, `adaptive_bench` did not). With `-D` audio stays one per group.
