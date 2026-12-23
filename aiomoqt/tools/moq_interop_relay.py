@@ -496,6 +496,10 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# Generation-1 GC passes between full passes, from startup (CPython's
+# default: 10). Python 3.14's incremental collector ignores it.
+GC_FULL_EVERY = 100
+_gc_tuned = False
 _pause_sweep = None
 
 
@@ -9785,15 +9789,22 @@ class _Shown(logging.Handler):
         pass
 
 
-def _freeze_startup_heap() -> None:
-    """Move what startup built (modules, functions, types, the listeners)
-    out of the cyclic GC's reach: later full passes walk only what the
-    relay creates while serving. Frozen objects are still freed by
-    reference counting."""
+def _tune_gc() -> None:
+    """Once per process, as the relay starts serving: freeze what startup
+    built (modules, functions, types, the listeners), so full GC passes
+    walk only what serving creates, and space full passes GC_FULL_EVERY
+    generation-1 passes apart. Reference counting still frees frozen
+    objects; a second freeze would pin live sessions."""
+    global _gc_tuned
+    if _gc_tuned:
+        return
+    _gc_tuned = True
     gc.collect()
     gc.freeze()
+    young, middle, _ = gc.get_threshold()
+    gc.set_threshold(young, middle, GC_FULL_EVERY)
     logger.info(f"relay: froze {gc.get_freeze_count()} startup objects "
-                f"out of GC passes")
+                f"out of GC passes; thresholds {gc.get_threshold()}")
 
 
 def _stop_log_listener() -> None:
@@ -11624,7 +11635,7 @@ async def main():
         print(f"  upstream origin: {url}")
 
     _background.add(asyncio.create_task(_watch_lanes()))
-    _freeze_startup_heap()
+    _tune_gc()
 
     watchdog = None
     if args.watchdog > 0:

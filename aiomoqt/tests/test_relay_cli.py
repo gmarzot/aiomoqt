@@ -1,4 +1,5 @@
 """moq_interop_relay run as a process with its operator flags."""
+import gc
 import json
 import pathlib
 import socket
@@ -10,6 +11,7 @@ import pytest
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import (free_udp_port, objects_received, run, spawn,
                                   stop, wait_for)
+from aiomoqt.tools.moq_interop_relay import GC_FULL_EVERY
 
 
 @requires_certs
@@ -84,6 +86,12 @@ def test_relay_operator_flags(tmp_path, short_dir):
         census = _control(ctl, "GET", "/gc?top=5")
         assert len(census["top"]) == 5 and census["tracked"] > 0, census
         assert len(census["collections"]) == 3, census
+        # Startup froze its heap and spaced full passes; a collector that
+        # reports no third threshold (3.14) ignores it.
+        assert census["frozen"] > 1000, census
+        assert census["thresholds"] == [
+            *gc.get_threshold()[:2],
+            GC_FULL_EVERY if gc.get_threshold()[2] else 0], census
 
         sessions = _control(ctl, "GET", "/sessions")
         assert sessions["trace_subscribers"] is False
