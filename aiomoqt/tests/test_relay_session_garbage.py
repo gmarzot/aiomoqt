@@ -3,7 +3,7 @@ session, its send lanes, deliveries and downstreams are freed by
 reference counting when it closes, so session churn adds no work to GC
 passes. So are tracks that end and publishers that restart, while their
 viewers stay. Raw QUIC and WT. What startup built is frozen out of GC
-passes."""
+passes, once, and full passes run further apart."""
 import asyncio
 import contextlib
 import gc
@@ -205,9 +205,47 @@ async def test_ended_tracks_leave_no_cyclic_garbage(churn, use_quic,
     assert not left, Counter(type(o).__qualname__ for o in left)
 
 
-def test_the_startup_heap_leaves_gc_passes():
+def test_the_startup_heap_leaves_gc_passes(monkeypatch):
+    monkeypatch.setattr(relay, "_gc_tuned", False)
+    thresholds = gc.get_threshold()
     try:
-        relay._freeze_startup_heap()
+        relay._tune_gc()
         assert gc.get_freeze_count() > 1000
     finally:
         gc.unfreeze()
+        gc.set_threshold(*thresholds)
+
+
+class _FakeGc:
+    def __init__(self, thresholds):
+        self.thresholds = thresholds
+        self.calls = []
+
+    def collect(self):
+        self.calls.append("collect")
+
+    def freeze(self):
+        self.calls.append("freeze")
+
+    def get_freeze_count(self):
+        return 1
+
+    def get_threshold(self):
+        return self.thresholds
+
+    def set_threshold(self, *thresholds):
+        self.calls.append(("set_threshold", thresholds))
+
+
+@pytest.mark.parametrize("default", [(700, 10, 10), (2000, 10, 10),
+                                     (2000, 10, 0)],
+                         ids=["py3.12", "py3.13", "py3.14"])
+def test_gc_is_tuned_once(monkeypatch, default):
+    fake = _FakeGc(default)
+    monkeypatch.setattr(relay, "gc", fake)
+    monkeypatch.setattr(relay, "_gc_tuned", False)
+    relay._tune_gc()
+    relay._tune_gc()
+    assert fake.calls == [
+        "collect", "freeze",
+        ("set_threshold", (*default[:2], relay.GC_FULL_EVERY))]
