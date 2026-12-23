@@ -800,11 +800,16 @@ class _Observer:
         attributes["class"] = cls
         if cls == "session":
             attributes["moqt_impl"] = self.impl
-        self.events.exporter.put(Record(
+        record = Record(
             time.time_ns(), _SEVERITY.get(attributes.get("status", ""), _INFO),
             attributes, event=event, common=self.attributes,
             trace_id=None if r is None else r.trace_id,
-            span_id=None if r is None else r.span_id))
+            span_id=None if r is None else r.span_id)
+        events = self.events
+        if events.exporter is not None:
+            events.exporter.put(record)
+        if events.records is not None:
+            events.records.put(record)
 
     def _write_request(self, r: _Request, attributes: Dict[str, Any],
                        event: Optional[str] = None,
@@ -826,7 +831,9 @@ async def _no_relay_sets(now_ms: int, served: Dict[Any, set],
 
 class RelayEvents:
     """The relay's OTLP export: an exporter, the observers of its sessions,
-    and a Metric Report every `interval` seconds (none for 0).
+    and a Metric Report every `interval` seconds (none for 0). Without `to`
+    there is no exporter and no report: the events and clients' reports go
+    only to `records` (relay_recorder.Recorder), as they do with one.
 
     `ids` numbers the sessions. `counters(session, request_id, key, sending,
     sub)` returns the relay's record of a subscription, `sub` on later calls,
@@ -842,12 +849,12 @@ class RelayEvents:
     its events and in its `session` set. `level`, the relay's analytics
     level, spaces and trims the reports."""
 
-    def __init__(self, to: Settings, *, port: int, version: str,
+    def __init__(self, to: Optional[Settings], *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
                  members: Callable = _no_members,
                  relay_sets: Callable = _no_relay_sets,
                  client_address: str = "prefix", session_uid: bool = False,
-                 interval: float = REPORT_INTERVAL_S):
+                 interval: float = REPORT_INTERVAL_S, records: Any = None):
         self.boot_id = secrets.token_hex(8)
         self.started = time.time()
         self.version = version
@@ -873,14 +880,17 @@ class RelayEvents:
         if resource["service.instance.id"] is None:
             resource["service.instance.id"] = (f"{resource['host.name']}:"
                                                f"{port}")
-        self.exporter = LogExporter(
+        self.resource = resource
+        self.records = records
+        self.exporter = None if to is None else LogExporter(
             to, resource, scope="aiomoqt.relay", version=version, log=logger,
             scrub=self.scrub)
         self.name = str(resource["service.instance.id"])
         # No address of any kind goes in a report.
         self.report_scrub = scrubber("none")
         self.reports = (RelayReports(self.exporter, reporter_id(
-            self.name, self.boot_id[:8])) if interval > 0 else None)
+            self.name, self.boot_id[:8]))
+            if interval > 0 and self.exporter is not None else None)
         self._until = 0.0
 
     def log_handler(self, level: int,
@@ -994,6 +1004,10 @@ class RelayEvents:
                       session_uid: Optional[int]) -> None:
         """relay_client_reports.ReportSink: queue a client's report as one
         record, its text as received."""
+        if self.records is not None:
+            self.records.client_report(body, session_id, session_uid)
+        if self.exporter is None:
+            return
         attributes: Dict[str, Any] = {"report.relay": False,
                                       "relay.session.id": session_id}
         if self.session_uid and session_uid is not None:

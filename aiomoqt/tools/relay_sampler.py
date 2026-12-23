@@ -1,8 +1,9 @@
 """aiomoqt-relay telemetry sample: one walk of the relay's tracks, their
 downstreams and lanes, sessions, namespaces, upstream and moq-fabric links
 per tick, sliced, into flat fixed records. status.json, sessions.json, the
---otlp Metric Reports, the `.session/analytics` subscription sets and the
-analytics load guard are built from the latest sample.
+--otlp Metric Reports, the `.session/analytics` subscription sets, the
+analytics load guard and --records-file's metrics are built from the latest
+sample.
 
 Records are tuples of plain numbers. Sessions are keyed by id(session), each
 record carrying the relay's session number (None for one it does not list,
@@ -14,7 +15,8 @@ import asyncio
 import itertools
 import time
 import weakref
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import (Any, Awaitable, Callable, Dict, List, NamedTuple,
+                    Optional, Tuple)
 
 from aiomoqt.utils.logger import get_logger
 
@@ -238,9 +240,10 @@ class _Want(NamedTuple):
     reports: bool      # index, feeds, gone tracks, links (Metric Reports)
     analytics: bool    # per-session lists and fixed members
     queued: bool       # queued payload and sent counts per subscription
+    guard: bool        # each session's bytes noted for --guard
 
 
-_ALL = _Want(True, True, True, True)
+_ALL = _Want(True, True, True, True, True)
 
 
 def _ns_str(ns) -> str:
@@ -294,6 +297,8 @@ class RelaySampler:
         # sid -> (bytes sent, received) at the last path read, for --guard.
         self._bytes: Dict[int, tuple] = {}
         self._health: Optional[HealthRec] = None
+        # Awaited with each sample run() takes, after `after`.
+        self.hooks: List[Callable[[Sample], Awaitable[None]]] = []
 
     # -- taking a sample ------------------------------------------------
 
@@ -335,7 +340,8 @@ class RelaySampler:
         return self._finish(s, want)
 
     async def run(self, after: Optional[Callable] = None) -> None:
-        """Tick every STATUS_INTERVAL_S, awaiting after(sample) each."""
+        """Tick every STATUS_INTERVAL_S, awaiting after(sample), then each
+        of `hooks`, with each sample."""
         self._loop = asyncio.get_running_loop()
         self.running += 1
         try:
@@ -344,6 +350,8 @@ class RelaySampler:
                     sample = await self.tick()
                     if after is not None:
                         await after(sample)
+                    for hook in self.hooks:
+                        await hook(sample)
                 except Exception:
                     logger.warning("relay: telemetry sample failed",
                                    exc_info=True)
@@ -356,8 +364,10 @@ class RelaySampler:
         events = R._events
         reports = events is not None and events.reports is not None
         analytics = bool(R._session_analytics)
-        return _Want(R._status is not None, reports, analytics,
-                     reports or analytics)
+        records = R._records is not None
+        status = R._status is not None
+        return _Want(status or records, reports or records, analytics,
+                     reports or analytics or records, status)
 
     def _begin(self, now, wall) -> Sample:
         return Sample(self.clock() if now is None else now,
@@ -623,7 +633,7 @@ class RelaySampler:
             stalled += rec.stalled
             subscriptions += rec.subscribers
         self._prev = cur
-        if want.paths and R._guard is not None:
+        if want.guard and R._guard is not None:
             self._note_bytes(s)
         status = R._status
         host = (R.relay_status.cpu_jiffies() if status is None
