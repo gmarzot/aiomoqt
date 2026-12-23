@@ -222,6 +222,29 @@ async def test_sessions_and_requests(use_quic, draft, monkeypatch):
 
 @requires_certs
 @_PATHS
+async def test_publish_done_carries_its_stream_count(use_quic, draft,
+                                                     monkeypatch):
+    """A publisher ending its track: the PUBLISH_DONE it sends and the one
+    the relay sends its subscriber each carry their Stream Count."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch, use_quic, draft) as (_, connect), \
+                connect() as pub, connect() as sub:
+            track = _Prod(pub, _NS, "video")
+            await track.publish()
+            await until_published(_NS, ["video"])
+            await _sub(sub, "video", 12)
+            track.end()
+            await _until(lambda: len(c.events("PUBLISH_DONE")) >= 2)
+        dones = c.events("PUBLISH_DONE")
+    # Session 1 publishes, session 2 subscribes.
+    by_session = {a["session"]: a for _, a in dones}
+    assert set(by_session) == {1, 2}, dones
+    for a in by_session.values():
+        assert a["stream_count"] >= 2, a
+
+
+@requires_certs
+@_PATHS
 async def test_fetch(use_quic, draft, monkeypatch):
     with Collector() as c:
         async with _serving(c, monkeypatch, use_quic, draft) as (_, connect), \

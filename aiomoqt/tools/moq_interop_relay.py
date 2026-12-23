@@ -443,8 +443,11 @@ _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
 # a member still counts its fanout bytes until the marks pass them.
 _fanout_paused = False
-# --otlp: the relay's relay_events.RelayEvents; None when off.
+# --otlp or --records-file: the relay's relay_events.RelayEvents; None when
+# both are off.
 _events: Any = None
+# --records-file: the relay's relay_recorder.Recorder; None when off.
+_records: Any = None
 # --collect-session-analytics: relay_client_reports.ClientReports; None when
 # off.
 _client_reports: Any = None
@@ -496,6 +499,11 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# --records-file: size before it rotates, and the rotated files kept.
+RECORDS_FILE_BYTES = 64 << 20
+RECORDS_FILE_BACKUPS = 3
+# --records-file: CPUs the relay may run on, read at the start.
+_cpus = None
 _pause_sweep = None
 
 
@@ -7351,8 +7359,9 @@ def parse_args(argv=None):
                              "default.")
     parser.add_argument("--otlp-log-level", default="info",
                         choices=("error", "warning", "info", "debug", "off"),
-                        help="--otlp: lowest level of the log lines sent; "
-                             "off sends events only. Default: info")
+                        help="--otlp, --records-file: lowest level of the "
+                             "log lines sent; off sends events only. "
+                             "Default: info")
     parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
                         metavar="SEC",
                         help="--otlp: send a Metric Report of the relay, "
@@ -7360,20 +7369,34 @@ def parse_args(argv=None):
                              "seconds; 0 = never. Default: 5")
     parser.add_argument("--otlp-client-address", default="prefix",
                         choices=("full", "prefix", "none"),
-                        help="--otlp: client addresses in events and log "
-                             "lines: in full, cut to their /24 or /48, or "
-                             "left out. Default: prefix")
+                        help="--otlp, --records-file: client addresses in "
+                             "events, log lines and records: in full, cut "
+                             "to their /24 or /48, or left out. Default: "
+                             "prefix")
     parser.add_argument("--otlp-session-uid", action="store_true",
-                        help="--otlp: put each session's session_uid on its "
+                        help="--otlp, --records-file: put each session's "
+                             "session_uid on its "
                              "events, to match clients' reports. Whoever "
                              "reads it can send reports in the session's "
                              "name: only for a private collector. Default: "
                              "off")
     parser.add_argument("--collect-session-analytics", action="store_true",
-                        help="Experimental, d18+, needs --otlp: SUBSCRIBE to "
-                             "each client session's .session/analytics and "
-                             "send each report it serves, as received, as "
-                             "one OTLP record. Default: off")
+                        help="Experimental, d18+, needs --otlp or "
+                             "--records-file: SUBSCRIBE to each client "
+                             "session's .session/analytics and hand on "
+                             "each report it serves as received: one OTLP "
+                             "record, one --records-file record. Default: "
+                             "off")
+    parser.add_argument("--records-file", type=str, default=None,
+                        metavar="PATH",
+                        help="Write the relay's telemetry records to PATH "
+                             "as JSON lines, one per record: an event per "
+                             "session and request, the log lines, clients' "
+                             "reports and each sample's metrics "
+                             "(docs/dev/relay-records.md). Rotated past "
+                             f"{RECORDS_FILE_BYTES >> 20} MB, "
+                             f"{RECORDS_FILE_BACKUPS} kept; mode 0640. Off "
+                             "by default.")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -9853,20 +9876,31 @@ def _start_log_dir(log_dir: str) -> None:
 
 def _start_otlp(args) -> None:
     """--otlp: send the log and the sessions' events to a collector, and
-    with --collect-session-analytics the clients' reports."""
+    with --collect-session-analytics the clients' reports. With
+    --records-file the events and reports are records too; without --otlp
+    they are only records."""
     global _events, _client_reports
     from aiomoqt.tools.relay_events import RelayEvents
     from aiomoqt.utils import otlp
     try:
         _events = RelayEvents(
-            otlp.settings(args.otlp), port=args.port, version=AIOMOQT_VERSION,
+            None if args.otlp is None else otlp.settings(args.otlp),
+            port=args.port, version=AIOMOQT_VERSION,
             ids=_session_ids, counters=_subscription_counters,
             members=_report_members, relay_sets=_RelaySets(),
             client_address=args.otlp_client_address,
             session_uid=args.otlp_session_uid,
-            interval=args.otlp_stats_interval)
+            interval=args.otlp_stats_interval, records=_records)
     except ValueError as e:
         sys.exit(f"error: --otlp: {e}")
+    if _records is not None:
+        _records.open(_events.boot_id, _events.started, _events.resource)
+    if args.collect_session_analytics:
+        from aiomoqt.tools.relay_client_reports import ClientReports
+        _client_reports = ClientReports(_events,
+                                        on_subscribed=_request_reports)
+    if _events.exporter is None:
+        return
     if args.otlp_log_level != "off":
         level = parse_level(args.otlp_log_level)
         shown = logger.handlers[0] if logger.handlers else None
@@ -9876,10 +9910,6 @@ def _start_otlp(args) -> None:
     atexit.register(_stop_otlp)
     if args.otlp_stats_interval:
         _background.add(asyncio.create_task(_events.run()))
-    if args.collect_session_analytics:
-        from aiomoqt.tools.relay_client_reports import ClientReports
-        _client_reports = ClientReports(_events,
-                                        on_subscribed=_request_reports)
     logger.info(f"relay: otlp: sending to {_events.exporter.to.url}, log "
                 f"level {args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
@@ -9890,8 +9920,51 @@ def _start_otlp(args) -> None:
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
     """Send what is queued, for up to `timeout` seconds."""
-    if _events is not None:
+    if _events is not None and _events.exporter is not None:
         _events.exporter.close(timeout)
+
+
+def _start_records(args) -> None:
+    """--records-file: the relay's records to a file sink, from a thread;
+    the log lines from --otlp-log-level up."""
+    global _records, _cpus
+    from aiomoqt.relay_sinks import FileSink, InlineRunner
+    from aiomoqt.tools.relay_recorder import Recorder
+    path = args.records_file
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                         0o640))
+    except OSError as e:
+        sys.exit(f"error: --records-file {path}: {e.strerror or e}")
+    _records = Recorder(InlineRunner([FileSink(
+        path, RECORDS_FILE_BYTES, RECORDS_FILE_BACKUPS)]),
+        client_address=args.otlp_client_address,
+        session_uid=args.otlp_session_uid)
+    _cpus = _cpu_capacity()
+    if args.otlp_log_level != "off":
+        level = parse_level(args.otlp_log_level)
+        shown = logger.handlers[0] if logger.handlers else None
+        set_log_handler(_records.log_handler(level, then=shown))
+        logging.getLogger().addHandler(_records.log_handler(level))
+    _relay_sampler().hooks.append(_record_sample)
+    _background.add(asyncio.create_task(_records.run()))
+    atexit.register(_stop_records)
+    logger.info(f"relay: records: writing {path}, log level "
+                f"{args.otlp_log_level}, client addresses "
+                f"{args.otlp_client_address}, session_uid "
+                f"{'on' if args.otlp_session_uid else 'off'}")
+
+
+async def _record_sample(sample) -> None:
+    """--records-file: a sample's metrics, after its tick."""
+    await _records.metrics(sample, (_resident_memory(), _cpus,
+                                    _analytics_level))
+
+
+def _stop_records(timeout: float = OTLP_FLUSH_S) -> None:
+    """Hand the sinks what is waiting, for up to `timeout` seconds."""
+    if _records is not None:
+        _records.close(timeout)
 
 
 def _subscription_counters(session, request_id, key, sending, sub) -> tuple:
@@ -11463,8 +11536,10 @@ async def main():
     global _active_rules, _fanout
     global _draining, _drain_args, _status
     args = parse_args()
-    if args.collect_session_analytics and args.otlp is None:
-        sys.exit("error: --collect-session-analytics needs --otlp")
+    if (args.collect_session_analytics and args.otlp is None
+            and not args.records_file):
+        sys.exit("error: --collect-session-analytics needs --otlp or "
+                 "--records-file")
     _trace_subscribers = args.trace_subscribers
     _take_session_analytics(args)
     if args.fanout and not _has_fanout():
@@ -11496,7 +11571,9 @@ async def main():
         _start_log_dir(args.log_dir)
     if args.otlp_stats_interval < 0:
         sys.exit("error: --otlp-stats-interval must be 0 or above")
-    if args.otlp is not None:
+    if args.records_file:
+        _start_records(args)
+    if args.otlp is not None or _records is not None:
         _start_otlp(args)
     asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1,
                                                   _step_log_level)
@@ -11665,7 +11742,7 @@ async def main():
         }, handles)
         _status = status
         _background.add(asyncio.create_task(status.run()))
-    elif _analytics_guard is not None:
+    elif _analytics_guard is not None or _records is not None:
         _background.add(asyncio.create_task(_relay_sampler().run()))
 
     print(
@@ -11732,6 +11809,7 @@ async def main():
             h.close()
         logger.info("relay: exit")
         _stop_otlp(OTLP_FLUSH_S if wait else 0)
+        _stop_records(OTLP_FLUSH_S if wait else 0)
 
 
 def cli():

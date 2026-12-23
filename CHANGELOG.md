@@ -3,6 +3,8 @@
 ## v0.15.0 (unreleased)
 
 - `.session/analytics` reports on streams, the relay's and a client's, are the objects of one group on one stream per subscription, Object IDs counting up; each report opened and closed a stream of its own. A pause, a new subscription, a stopped or reset stream, or a switch between datagrams and streams starts a new group. Datagram reports and `.session` metrics are unchanged.
+- aiomoqt-relay's `PUBLISH_DONE` events (`--otlp`, `--records-file`) carry its Stream Count as `stream_count`.
+- aiomoqt-relay `--records-file PATH` writes its telemetry as JSON lines, one per record: the events `--otlp` sends, its log lines, clients' reports (`--collect-session-analytics` no longer needs `--otlp`) and each sample's metrics by session, track and subscription. The records' binary format, `aiomoqt.relay_records`, is in docs/dev/relay-records.md.
 - `adaptive_bench` subs mode reports a delivery shortfall after two short worker reports in a row. With ticks shorter than the 1 s report (`-j` or `-R` under 1 s), one report read on two ticks counted as two, so a second without its group's I-frame stopped `--join-rate` and `--join-burst` runs at the base audience.
 - `adaptive_bench --join-rate R0` finds the most new sessions per second a relay sustains over a held audience: joiners leave and redial at R per second for `--join-rate-s` (30) seconds, each fetching the current group, and a rate counts when 99% reach a first object within `--join-bound`, confirmed three times.
 - `pub_bench` and `adaptive_bench` `--audio` send 10 audio objects per group, as `pub_media` does, or `--audio-frames-per-group N`; they sent one per group (`pub_bench` took the flag, `adaptive_bench` did not). With `-D` audio stays one per group.
