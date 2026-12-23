@@ -451,6 +451,9 @@ _records: Any = None
 # --collect-session-analytics: relay_client_reports.ClientReports; None when
 # off.
 _client_reports: Any = None
+# --collect-session-analytics-sets: the metric sets the relay asks clients
+# for; None for every client set.
+_collect_sets: Any = None
 # Analytics load guard, on with any analytics: a level (0-3) one higher
 # when any relay health input over the last ANALYTICS_WINDOW_S reaches its
 # high mark, one lower once every input has stayed under its low mark for
@@ -7380,13 +7383,25 @@ def parse_args(argv=None):
                              "reads it can send reports in the session's "
                              "name: only for a private collector. Default: "
                              "off")
-    parser.add_argument("--collect-session-analytics", action="store_true",
+    parser.add_argument("--collect-session-analytics", nargs="?",
+                        const="publish", default=None,
+                        choices=("publish", "subscribe"),
                         help="Experimental, d18+, needs --otlp or "
-                             "--records-file: SUBSCRIBE to each client "
-                             "session's .session/analytics and hand on "
-                             "each report it serves as received: one OTLP "
-                             "record, one --records-file record. Default: "
-                             "off")
+                             "--records-file: take each client session's "
+                             ".session/analytics and hand on each report "
+                             "as received: one OTLP record, one "
+                             "--records-file record. publish (given alone, "
+                             "or true in --config): the relay's "
+                             "--session-analytics reports ask each client "
+                             "for its reports, and it PUBLISHes them; needs "
+                             "--session-analytics. subscribe: the relay "
+                             "SUBSCRIBEs to each client's. Default: off")
+    parser.add_argument("--collect-session-analytics-sets",
+                        type=_metric_sets, default=None, metavar="LIST",
+                        help="--collect-session-analytics: comma-separated "
+                             "metric set types the relay's request asks "
+                             "each client for. Default: every set a client "
+                             "reports")
     parser.add_argument("--records-file", type=str, default=None,
                         metavar="PATH",
                         help="Write the relay's telemetry records to PATH "
@@ -7560,6 +7575,10 @@ def _config_value(action, value):
                            argparse._StoreConstAction)):
         if not isinstance(value, bool):
             raise TypeError(f"expected true or false, got {value!r}")
+        return action.const if value else action.default
+    if (isinstance(value, bool) and action.nargs == "?"
+            and action.choices is not None):
+        # A flag whose choice is optional: true is the flag given alone.
         return action.const if value else action.default
     if isinstance(action, argparse._AppendAction) or action.nargs in (
             "*", "+") or isinstance(action.nargs, int):
@@ -8553,6 +8572,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _client_reports is not None:
         server.register_session_handler(
             partial(_collect_reports, _client_reports))
+        server.session_analytics_collector = _client_reports
     server.register_handler(
         MOQTMessageType.PUBLISH_NAMESPACE, _answered(_on_publish_namespace))
     server.register_handler(
@@ -8588,19 +8608,34 @@ def _collect_reports(reports, session) -> None:
 
 
 def _request_reports(session) -> None:
-    """With --session-analytics, once the client accepted the relay's
-    SUBSCRIBE: the relay's reports ask for the client's every
-    --session-analytics-interval. Not before: a request without
-    connectionURI asks a client not yet subscribed to PUBLISH its track."""
+    """With --session-analytics, the relay's reports to `session` ask for
+    the client's from now on. In subscribe mode not before the client takes
+    the SUBSCRIBE or PUBLISHes: a request without connectionURI asks for a
+    PUBLISH."""
     if _session_analytics:
         session.report_request = _report_request()
 
 
 def _report_request() -> dict:
-    """The relay's `reportRequest` at the analytics level."""
+    """The relay's `reportRequest` at the analytics level: the
+    --collect-session-analytics-sets every --session-analytics-interval."""
+    sets = _collect_sets
+    if sets is None:
+        from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
-    return {"reportInterval": int(_session_analytics_interval * 1000
+    return {"metricSets": list(sets),
+            "reportInterval": int(_session_analytics_interval * 1000
                                   * slower)}
+
+
+def _metric_sets(text: str) -> tuple:
+    """--collect-session-analytics-sets: a comma-separated list of
+    metric set types."""
+    from aiomoqt.media.analytics import parse_sets
+    try:
+        return parse_sets(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
 
 
 class _AnalyticsGuard:
@@ -8693,7 +8728,8 @@ def _set_analytics_level(level: int) -> None:
     if _session_analytics and bool(was) != bool(level):
         asked = _report_request()
         for session in list(reports.sessions):
-            if session.report_request is not None:
+            # Not one withdrawn ({}) or not yet asked.
+            if session.report_request:
                 session.report_request = asked
     reports.set_forward(0 if level >= COLLECT_PAUSE_LEVEL else 1)
 
@@ -9897,8 +9933,9 @@ def _start_otlp(args) -> None:
         _records.open(_events.boot_id, _events.started, _events.resource)
     if args.collect_session_analytics:
         from aiomoqt.tools.relay_client_reports import ClientReports
-        _client_reports = ClientReports(_events,
-                                        on_subscribed=_request_reports)
+        _client_reports = ClientReports(
+            _events, mode=args.collect_session_analytics,
+            ask=_request_reports)
     if _events.exporter is None:
         return
     if args.otlp_log_level != "off":
@@ -9915,7 +9952,7 @@ def _start_otlp(args) -> None:
                 f"{args.otlp_client_address}, session_uid "
                 f"{'on' if args.otlp_session_uid else 'off'}, clients' "
                 f"session analytics "
-                f"{'on' if _client_reports is not None else 'off'}")
+                f"{'off' if _client_reports is None else _client_reports.mode}")
 
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
@@ -11368,7 +11405,10 @@ class _Drain:
             self._all_gone()
 
     def _send_away(self, session, timeout: float) -> None:
-        """GOAWAY, unless it had one already: a session takes only one."""
+        """GOAWAY, unless it had one already: a session takes only one.
+        Collection by PUBLISH stops."""
+        if _client_reports is not None:
+            _client_reports.stop(session)
         try:
             session.drain()
             if not session._goaway_sent:
@@ -11522,12 +11562,14 @@ def _take_session_analytics(args) -> None:
     """--session-analytics and its settings, for _build_server."""
     global _session_analytics, _session_analytics_interval
     global _session_analytics_sets, _session_analytics_delivery
+    global _collect_sets
     if args.session_analytics_interval < 1:
         sys.exit("error: --session-analytics-interval must be at least 1")
     _session_analytics = args.session_analytics
     _session_analytics_interval = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
+    _collect_sets = args.collect_session_analytics_sets
 
 
 async def main():
@@ -11540,6 +11582,10 @@ async def main():
             and not args.records_file):
         sys.exit("error: --collect-session-analytics needs --otlp or "
                  "--records-file")
+    if (args.collect_session_analytics == "publish"
+            and not args.session_analytics):
+        sys.exit("error: --collect-session-analytics publish needs "
+                 "--session-analytics, whose reports ask for the clients'")
     _trace_subscribers = args.trace_subscribers
     _take_session_analytics(args)
     if args.fanout and not _has_fanout():

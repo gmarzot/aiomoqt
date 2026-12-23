@@ -1,5 +1,6 @@
-"""aiomoqt-relay --collect-session-analytics: the relay SUBSCRIBEs to each
-client's `.session/analytics` and sends each report, as received, to the OTLP
+"""aiomoqt-relay --collect-session-analytics: the relay takes each client's
+`.session/analytics`, PUBLISHed by the client on the relay's request or by
+the relay's SUBSCRIBE, and sends each report, as received, to the OTLP
 collector."""
 import asyncio
 import collections
@@ -15,14 +16,17 @@ from types import SimpleNamespace
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.context import profile_for
+from aiomoqt.media.analytics import CLIENT_SETS
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.session_analytics import AnalyticsTrack, SessionAnalytics
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools.relay_client_reports import (
-    MAX_REPORT_BYTES, ClientReports, _Collection,
+    MAX_REPORT_BYTES, PUBLISH, SUBSCRIBE, ClientReports, _Collection,
 )
 from aiomoqt.tools.relay_events import RelayEvents
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.types import MOQTRequestError, RequestErrorCode
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import get_log_level, set_log_level
 
@@ -36,6 +40,11 @@ from aiomoqt.tests.test_session_analytics import _Viewer, check_report
 
 # Reports each serving client sends.
 REPORTS = 5
+
+
+def _asking(ms):
+    """The relay's request for every client set, `ms` apart."""
+    return {"metricSets": list(CLIENT_SETS), "reportInterval": ms}
 
 
 def _serving(monkeypatch, count=REPORTS, big=(), edit=None):
@@ -67,14 +76,16 @@ def _serving(monkeypatch, count=REPORTS, big=(), edit=None):
 
 @contextlib.asynccontextmanager
 async def _relay(collector, monkeypatch, use_quic=True, collect=True,
-                 serve=False, **kw):
+                 serve=False, mode="subscribe", interval=2.0, **kw):
     """The relay in this process with --otlp, --collect-session-analytics
-    if `collect` and minimal --session-analytics if `serve`; its
-    ClientReports and a function that connects a client, one that serves
-    `.session/analytics` with `analytics`. connect.server is the relay's."""
+    `mode` if `collect` and minimal --session-analytics every `interval`
+    if `serve`; its ClientReports and a function that connects a client,
+    one that serves `.session/analytics` with `analytics`. connect.server
+    is the relay's."""
     _reset_relay_state()
     monkeypatch.setattr(relay, "_session_analytics", serve)
-    monkeypatch.setattr(relay, "_session_analytics_interval", 2.0)
+    monkeypatch.setattr(relay, "_session_analytics_interval", interval)
+    monkeypatch.setattr(relay, "_collect_sets", None)
     monkeypatch.setattr(relay, "_session_analytics_sets", "minimal")
     monkeypatch.setattr(relay, "_session_analytics_delivery", "stream")
     events = RelayEvents(otlp.settings(collector.url, {}), port=1, version="v",
@@ -83,7 +94,7 @@ async def _relay(collector, monkeypatch, use_quic=True, collect=True,
                          members=relay._report_members, interval=0, **kw)
     events.exporter._flush_s = 0.05
     events.exporter.start()
-    reports = (ClientReports(events, on_subscribed=relay._request_reports)
+    reports = (ClientReports(events, mode=mode, ask=relay._request_reports)
                if collect else None)
     monkeypatch.setattr(relay, "_events", events)
     monkeypatch.setattr(relay, "_client_reports", reports)
@@ -371,7 +382,7 @@ async def test_a_clients_request_changes_its_reports_only(use_quic,
         at = accepted[ends[s]]
         for r in viewers[s].reports:
             if "reportRequest" in r:
-                assert r["reportRequest"] == {"reportInterval": 2000}
+                assert r["reportRequest"] == _asking(2000)
                 assert r["generatedAt"] >= at
             else:
                 assert r["generatedAt"] <= at
@@ -398,9 +409,9 @@ async def test_level_3_pauses_collection_until_it_falls(use_quic,
                 end_a = _end(connect, a)
                 await _until(lambda: len(served[a]) > 2
                              and end_a.report_request is not None)
-                assert end_a.report_request == {"reportInterval": 2000}
+                assert end_a.report_request == _asking(2000)
                 relay._set_analytics_level(3)
-                assert end_a.report_request == {"reportInterval": 8000}
+                assert end_a.report_request == _asking(8000)
                 await _until(lambda: not a._analytics_track.ticking)
                 sent = len(served[a])
                 async with connect(True) as b:
@@ -408,13 +419,13 @@ async def test_level_3_pauses_collection_until_it_falls(use_quic,
                     await _until(lambda: end_b in reports.sessions
                                  and reports.sessions[end_b].forward == 0
                                  and end_b.report_request is not None)
-                    assert end_b.report_request == {"reportInterval": 8000}
+                    assert end_b.report_request == _asking(8000)
                     # Ten report intervals.
                     await asyncio.sleep(0.5)
                     assert len(served[a]) == sent and not served[b]
                     relay._set_analytics_level(0)
-                    assert end_a.report_request == end_b.report_request == {
-                        "reportInterval": 2000}
+                    assert end_a.report_request == end_b.report_request == \
+                        _asking(2000)
                     await _until(lambda: len(served[a]) > sent + 2
                                  and len(served[b]) > 2)
                     assert {col.forward for col in
@@ -487,13 +498,57 @@ def test_the_scan_reads_only_the_request():
 
 
 def test_flag_and_config(tmp_path):
-    assert relay.parse_args([]).collect_session_analytics is False
-    assert relay.parse_args(
-        ["--collect-session-analytics"]).collect_session_analytics is True
+    """Alone, or true in the file, it means publish."""
+    def mode(*argv):
+        return relay.parse_args(list(argv)).collect_session_analytics
+    assert mode() is None
+    assert mode("--collect-session-analytics") == "publish"
+    for given in ("publish", "subscribe"):
+        assert mode("--collect-session-analytics", given) == given
+    assert mode("--collect-session-analytics", "--otlp") == "publish"
+    with pytest.raises(SystemExit):
+        mode("--collect-session-analytics", "pull")
     path = tmp_path / "relay.toml"
+    for value, want in (("true", "publish"), ("false", None),
+                        ('"subscribe"', "subscribe")):
+        path.write_text(f"collect-session-analytics = {value}\n")
+        assert mode("--config", str(path)) == want
     path.write_text("collect-session-analytics = true\n")
-    assert relay.parse_args(
-        ["--config", str(path)]).collect_session_analytics is True
+    assert mode("--config", str(path), "--collect-session-analytics",
+                "subscribe") == "subscribe"
+    for value in ('"pull"', "2"):
+        path.write_text(f"collect-session-analytics = {value}\n")
+        with pytest.raises(SystemExit):
+            mode("--config", str(path))
+
+
+def test_sets_flag_and_config(tmp_path):
+    def sets(*argv):
+        return relay.parse_args(list(argv)).collect_session_analytics_sets
+    assert sets() is None
+    assert sets("--collect-session-analytics-sets",
+                "session, environment") == ("session", "environment")
+    path = tmp_path / "relay.toml"
+    path.write_text('collect-session-analytics-sets = "transport,playback"\n')
+    assert sets("--config", str(path)) == ("transport", "playback")
+    for bad in ("session,qoe", ","):
+        with pytest.raises(SystemExit):
+            sets("--collect-session-analytics-sets", bad)
+
+
+def test_the_request_asks_for_every_client_set(monkeypatch):
+    monkeypatch.setattr(relay, "_session_analytics_interval", 3.0)
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_collect_sets", None)
+    assert relay._report_request() == {
+        "metricSets": ["session", "requests", "transport", "outbound-track",
+                       "inbound-track", "subscription", "media-source",
+                       "inbound-media", "playback", "environment"],
+        "reportInterval": 3000}
+    monkeypatch.setattr(relay, "_collect_sets", ("session", "environment"))
+    monkeypatch.setattr(relay, "_analytics_level", 1)
+    assert relay._report_request() == {
+        "metricSets": ["session", "environment"], "reportInterval": 12000}
 
 
 def test_refused_without_otlp():
@@ -503,6 +558,16 @@ def test_refused_without_otlp():
         env=ENV, cwd=REPO, capture_output=True, text=True, timeout=60)
     assert p.returncode == 1
     assert "--collect-session-analytics needs --otlp" in p.stderr
+
+
+def test_publish_refused_without_session_analytics(tmp_path):
+    p = subprocess.run(
+        [sys.executable, "-m", "aiomoqt.tools.moq_interop_relay",
+         "--records-file", str(tmp_path / "r.jsonl"),
+         "--collect-session-analytics"],
+        env=ENV, cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1
+    assert "publish needs --session-analytics" in p.stderr
 
 
 async def test_attach_skips_what_is_not_a_client_session():
@@ -520,3 +585,410 @@ async def test_attach_skips_what_is_not_a_client_session():
         assert reports.attach(session, 1, None) is False
     assert not reports.sessions
     reports.detach(Dialled())
+
+
+# -- publish mode --------------------------------------------------------
+
+def _reserved_ok(monkeypatch):
+    """Clients may PUBLISH in `.session`, as a browser player does."""
+    monkeypatch.setattr(_MOQTSessionMixin, "_check_sendable_namespace",
+                        lambda self, namespace: None)
+
+
+class _OwnReports(PublishedTrack):
+    """A client's own `.session/analytics`, PUBLISHed: a report every
+    `gap` seconds while the relay forwards, each a group of its own."""
+
+    def __init__(self, session, gap=0.15):
+        super().__init__(session, ".session", "analytics")
+        self.gap = gap
+        self.sent = []
+
+    async def produce(self, out):
+        for g in itertools.count():
+            if self.forward:
+                body = json.dumps({
+                    "version": "draft-00", "reporter": {"id": "c"},
+                    "generatedAt": int(time.time() * 1000), "sequence": g,
+                    "sets": []}).encode()
+                self.sent.append(body)
+                await out.write(g, 0, body, group_start=True)
+            await asyncio.sleep(self.gap)
+
+    async def start(self):
+        await self.publish()
+        await self.answered(self.session)
+        return self
+
+
+def _requests_seen(viewer):
+    return [r["reportRequest"] for r in viewer.reports
+            if "reportRequest" in r]
+
+
+def _publishing(connect, reports, client):
+    """The relay's collection of `client`'s session, which a PUBLISH holds."""
+    end = _end(connect, client)
+    col = reports.sessions[end]
+    return col if col.published is not None else None
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic, draft", [
+    (True, 18), (True, 22), (False, 22)],
+    ids=["quic-18", "quic-22", "wt-22"])
+async def test_publish_mode_takes_the_clients_publish(use_quic, draft,
+                                                      monkeypatch):
+    """Two clients: the relay's reports ask each for every client set,
+    with no connectionURI, from the first that carries a request; one
+    PUBLISHes its reports beside a media track and only its reports reach
+    the collector, outside the relay's track tables; the other gets the
+    media. The relay sends no SUBSCRIBE."""
+    _reserved_ok(monkeypatch)
+    asked, ended = _spy(monkeypatch)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (reports, connect):
+            async with connect(False, draft) as a, connect(False, draft) as b:
+                viewers = [await _Viewer(s).follow() for s in (a, b)]
+                await _until(lambda: all(_requests_seen(v) for v in viewers))
+                own = await _OwnReports(a).start()
+                await _Prod(a, _NS, "video").publish()
+                await until_published(_NS, ["video"])
+                got = []
+                await SubscribedTrack(
+                    b, _NS, "video", on_object=lambda *x: got.append(x)
+                ).subscribe(timeout=5.0)
+                await _until(lambda: len(_client_reports(c)) >= 3
+                             and len(got) >= 5)
+                assert _publishing(connect, reports, a) is not None
+                assert _publishing(connect, reports, b) is None
+                assert _end(connect, b)._analytics_publish is None
+                assert all(col.task is None and col.request_id is None
+                           for col in reports.sessions.values())
+                assert [name for _, name in relay._tracks] == [b"video"]
+        records = _client_reports(c)
+    for v in viewers:
+        assert set(map(json.dumps, _requests_seen(v))) == {
+            json.dumps(_asking(200))}
+        assert all("reportRequest" in r for r in v.reports)
+    assert records and {body for _, body in records} <= {
+        body.decode() for body in own.sent}
+    assert {at["relay.session.id"] for at, _ in records} == {1}
+    assert sorted(asked) == [1, 2] and not ended
+
+
+@requires_certs
+@pytest.mark.parametrize("draft, code", [
+    (18, RequestErrorCode.DUPLICATE_SUBSCRIPTION),
+    (22, RequestErrorCode.NOT_SUPPORTED)], ids=["d18", "d22"])
+async def test_a_second_publish_and_other_reserved_names_are_refused(
+        draft, code, monkeypatch):
+    """The first PUBLISH holds the session's collection."""
+    _reserved_ok(monkeypatch)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(False, draft) as a:
+            await _OwnReports(a).start()
+            with pytest.raises(MOQTRequestError) as e:
+                await a.publish(".session", "analytics", wait_response=True)
+            assert e.value.error_code == code
+            for ns, name in ((".session", "other"),
+                             (".session/x", "analytics"),
+                             (".", "analytics")):
+                with pytest.raises(MOQTRequestError) as e:
+                    await a.publish(ns, name, wait_response=True)
+                assert e.value.error_code == RequestErrorCode.DOES_NOT_EXIST
+            await _until(lambda: len(_client_reports(c)) >= 2)
+            col = _publishing(connect, reports, a)
+            assert col.published == _end(connect, a)._analytics_publish
+        assert not relay._tracks
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_publish_before_the_request_is_read_is_taken(use_quic,
+                                                             monkeypatch):
+    """A client that PUBLISHes before it has followed the relay's reports
+    is taken at once, and the relay sends no SUBSCRIBE."""
+    _reserved_ok(monkeypatch)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(False) as a:
+            await _OwnReports(a).start()
+            await _until(lambda: len(_client_reports(c)) >= 2)
+            col = _publishing(connect, reports, a)
+            assert col.task is None and col.request_id is None
+            assert _end(connect, a).report_request == _asking(200)
+
+
+@requires_certs
+async def test_a_publish_is_refused_when_not_collecting(monkeypatch):
+    """Without --collect-session-analytics it is a reserved name."""
+    _reserved_ok(monkeypatch)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, collect=False, serve=True) as (
+                _, connect), connect(False) as a:
+            with pytest.raises(MOQTRequestError) as e:
+                await a.publish(".session", "analytics", wait_response=True)
+            assert e.value.error_code == RequestErrorCode.DOES_NOT_EXIST
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_reports_too_close_are_dropped_and_counted(use_quic,
+                                                          monkeypatch,
+                                                          caplog):
+    """Asked for one every 200 ms, a client sending every 20 ms has one in
+    at most each 100 ms taken; the others are counted, with one INFO line
+    per session."""
+    _reserved_ok(monkeypatch)
+    with Collector() as c, capture_log(caplog), _debug():
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(False) as a:
+            own = await _OwnReports(a, gap=0.02).start()
+            await _until(lambda: len(own.sent) >= 40)
+            col = _publishing(connect, reports, a)
+            assert col.too_fast == reports.too_fast > 0
+        records = _client_reports(c)
+    assert 1 <= len(records) <= len(own.sent) - reports.too_fast
+    lines = [r for r in caplog.records
+             if "under half the interval" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelno == logging.INFO
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_level_3_pauses_a_published_track_until_it_falls(use_quic,
+                                                               monkeypatch):
+    """REQUEST_UPDATE forward=0 stops the client's PUBLISH, and a PUBLISH
+    taken meanwhile is answered paused; back at level 0 both send."""
+    _reserved_ok(monkeypatch)
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_analytics_serves", [])
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect):
+            async with connect(False) as a:
+                own_a = await _OwnReports(a).start()
+                await _until(lambda: len(own_a.sent) > 2)
+                relay._set_analytics_level(3)
+                assert _end(connect, a).report_request == _asking(800)
+                await _until(lambda: not own_a.forward)
+                sent = len(own_a.sent)
+                async with connect(False) as b:
+                    own_b = await _OwnReports(b).start()
+                    assert not own_b.forward
+                    await asyncio.sleep(0.5)
+                    assert len(own_a.sent) == sent and not own_b.sent
+                    relay._set_analytics_level(0)
+                    await _until(lambda: len(own_a.sent) > sent + 2
+                                 and len(own_b.sent) > 2)
+                    assert {col.forward for col in
+                            reports.sessions.values()} == {1}
+                    await _until(lambda: {at["relay.session.id"] for at, _
+                                          in _client_reports(c)} == {1, 2})
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_drain_withdraws_the_request_and_the_client_ends(
+        use_quic, monkeypatch):
+    """The relay's next report asks `{}`; the client ends its PUBLISH with
+    PUBLISH_DONE and the reports before it are taken. The other session's
+    request is withdrawn too."""
+    _reserved_ok(monkeypatch)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(False) as a, connect(False) as b:
+            viewer = await _Viewer(a).follow()
+            own = await _OwnReports(a).start()
+            await _until(lambda: len(_client_reports(c)) >= 2)
+            drain = relay._Drain([connect.server], "", 30.0, "test")
+            drain.start("test")
+            try:
+                end_a, end_b = _end(connect, a), _end(connect, b)
+                assert end_a.report_request == end_b.report_request == {}
+                await _until(lambda: _requests_seen(viewer)[-1] == {})
+                own.end()
+                await _until(lambda: end_a._analytics_publish is None)
+                col = reports.sessions[end_a]
+                assert col.published is None and col.stopped
+            finally:
+                drain.stop()
+                connect.server.accept_sessions()
+        records = _client_reports(c)
+    assert records and {body for _, body in records} <= {
+        body.decode() for body in own.sent}
+
+
+# -- ClientReports alone ---------------------------------------------------
+
+class _Sink:
+    def __init__(self):
+        self.got = []
+
+    def client_report(self, body, session_id, session_uid):
+        self.got.append((body, session_id, session_uid))
+
+
+class _Session:
+    """What ClientReports uses of a relay's client session; its SUBSCRIBE
+    is answered with `reply`."""
+    _is_client = False
+
+    def __init__(self):
+        loop = asyncio.get_running_loop()
+        self._profile = profile_for(22)
+        self._moqt_session_closed = loop.create_future()
+        self.reply = loop.create_future()
+        self.report_request = None
+        self.peer_report_request = None
+        self.unsubscribed, self.updates = [], []
+
+    async def subscribe(self, ns, name, *, on_sent, **kw):
+        on_sent(7)
+        return await self.reply
+
+    def unsubscribe(self, request_id):
+        self.unsubscribed.append(request_id)
+
+    def request_update(self, request_id, forward):
+        self.updates.append((request_id, forward))
+
+    set_peer_report_request = _MOQTSessionMixin.set_peer_report_request
+
+
+def _report(n=0):
+    return SimpleNamespace(payload=b'{"sequence":%d,"sets":[]}' % n)
+
+
+async def test_publish_mode_asks_at_attach_and_takes_one_publish():
+    asked, sink = [], _Sink()
+    reports = ClientReports(sink, mode=PUBLISH, ask=asked.append)
+    s = _Session()
+    assert reports.attach(s, 3, 0xAB) and asked == [s]
+    col = reports.sessions[s]
+    assert col.task is None and col.request_id is None
+    on_object, forward = reports.published(s, SimpleNamespace(request_id=5))
+    assert forward == 1 and col.published == 5 and asked == [s, s]
+    on_object(_report())
+    assert sink.got == [(_report().payload, 3, 0xAB)]
+    # Pause and resume on the PUBLISH's request.
+    reports.set_forward(0)
+    reports.set_forward(1)
+    assert s.updates == [(5, 0), (5, 1)]
+    # Ended, then taken again; detaching sends nothing.
+    reports.unpublished(s, 5, "PUBLISH_DONE 0")
+    assert col.published is None and reports.sessions[s] is col
+    assert reports.published(s, SimpleNamespace(request_id=9)) is not None
+    reports.detach(s)
+    assert not s.unsubscribed and not reports.sessions
+
+
+async def test_reports_closer_than_half_the_interval_are_dropped():
+    now = [0.0]
+    sink = _Sink()
+    reports = ClientReports(sink, mode=PUBLISH, clock=lambda: now[0])
+    s = _Session()
+    s.report_request = {"metricSets": ["session"], "reportInterval": 2000}
+    reports.attach(s, 1, None)
+    on_object, _ = reports.published(s, SimpleNamespace(request_id=1))
+    for n, at in enumerate((0.0, 0.5, 1.0, 1.9, 2.0, 2.99)):
+        now[0] = at
+        on_object(_report(n))
+    assert [b for b, _, _ in sink.got] == [_report(n).payload
+                                           for n in (0, 2, 4)]
+    assert reports.too_fast == reports.sessions[s].too_fast == 3
+    # Without an interval asked, half the default.
+    s.report_request = {}
+    for n, at in ((6, 3.0), (7, 3.5)):
+        now[0] = at
+        on_object(_report(n))
+    assert sink.got[-1][0] == _report(6).payload and reports.too_fast == 4
+
+
+async def test_a_paused_publish_drops_what_the_client_sends():
+    sink = _Sink()
+    reports = ClientReports(sink, mode=PUBLISH)
+    s = _Session()
+    reports.attach(s, 1, None)
+    reports.set_forward(0)
+    on_object, forward = reports.published(s, SimpleNamespace(request_id=1))
+    assert forward == 0 and reports.sessions[s].forward == 0
+    on_object(_report())
+    assert not sink.got and reports.paused == 1
+    reports.set_forward(1)
+    assert s.updates == [(1, 1)]
+    on_object(_report())
+    assert len(sink.got) == 1
+
+
+async def test_stop_withdraws_the_request_for_a_publish_only():
+    reports = ClientReports(_Sink(), mode=PUBLISH)
+    s = _Session()
+    reports.attach(s, 1, None)
+    s.report_request = _asking(2000)
+    reports.stop(s)
+    assert s.report_request == {} and reports.sessions[s].stopped
+    assert reports.published(s, SimpleNamespace(request_id=1)) is None
+    # Subscribe mode: a collection by SUBSCRIBE goes on.
+    sub = ClientReports(_Sink(), mode=SUBSCRIBE)
+    t = _Session()
+    t.report_request = _asking(2000)
+    sub.attach(t, 1, None)
+    t.reply.set_result(None)
+    await sub.sessions[t].task
+    sub.stop(t)
+    assert t.report_request == _asking(2000)
+    assert not sub.sessions[t].stopped
+
+
+@pytest.mark.parametrize("answer", ["accepted", "refused"])
+async def test_a_publish_crossing_the_subscribe_holds_the_track(answer):
+    """Subscribe mode: the client's PUBLISH arrives while the relay's
+    SUBSCRIBE waits. The PUBLISH is taken; an accepted SUBSCRIBE is
+    dropped, a refused one (the client's DUPLICATE_SUBSCRIPTION) ends
+    nothing, and objects on the SUBSCRIBE are not handed on."""
+    asked, sink = [], _Sink()
+    reports = ClientReports(sink, mode=SUBSCRIBE, ask=asked.append)
+    s = _Session()
+    reports.attach(s, 1, None)
+    col = reports.sessions[s]
+    while col.request_id is None:
+        await asyncio.sleep(0)
+    assert not asked
+    on_object, _ = reports.published(s, SimpleNamespace(request_id=3))
+    assert asked == [s]
+    subscribed = reports._on_object(s, col, None)
+    if answer == "accepted":
+        s.reply.set_result(None)
+    else:
+        s.reply.set_exception(MOQTRequestError(
+            int(RequestErrorCode.DUPLICATE_SUBSCRIPTION), "duplicate"))
+    await col.task
+    assert s.unsubscribed == ([7] if answer == "accepted" else [])
+    assert col.request_id is None and not col.subscribed
+    assert reports.sessions[s] is col and col.published == 3
+    subscribed(_report(1))
+    on_object(_report(2))
+    assert [b for b, _, _ in sink.got] == [_report(2).payload]
+    # The PUBLISH ending ends a subscribe-mode collection.
+    reports.unpublished(s, 3, "PUBLISH_DONE 0")
+    assert s not in reports.sessions
+
+
+async def test_a_publish_is_refused_once_the_subscribe_holds_the_track():
+    reports = ClientReports(_Sink(), mode=SUBSCRIBE)
+    s = _Session()
+    reports.attach(s, 1, None)
+    s.reply.set_result(None)
+    await reports.sessions[s].task
+    assert reports.sessions[s].subscribed
+    assert reports.published(s, SimpleNamespace(request_id=3)) is None
+    assert reports.published(_Session(), SimpleNamespace(
+        request_id=3)) is None

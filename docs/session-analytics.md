@@ -95,9 +95,28 @@ follows the `reportRequest` in a client's reports on its own track
   is not a JSON map is ignored, with one DEBUG line per session.
 
 The relay reads only that member; the report goes to the collector as
-received. Once a client has accepted the relay's SUBSCRIBE, the relay's
-reports to it carry the relay's own request, `{"reportInterval": 2000}`
-from `--session-analytics-interval`.
+received.
+
+The relay's reports carry its own request for the client's: the
+`--collect-session-analytics-sets` (default every set a client reports:
+`session`, `requests`, `transport`, `outbound-track`, `inbound-track`,
+`subscription`, `media-source`, `inbound-media`, `playback`,
+`environment`) every `--session-analytics-interval`, as
+`{"metricSets": [...], "reportInterval": 2000}`, with no `connectionURI`.
+
+- `--collect-session-analytics publish` (the default): from the first
+  report on each session. The client PUBLISHes its own
+  `.session/analytics`, which the relay takes.
+- `--collect-session-analytics subscribe`: once the client has accepted
+  the relay's SUBSCRIBE to its track; before that, a request without
+  `connectionURI` would ask it to PUBLISH.
+
+The relay takes one such track per session, by PUBLISH or by SUBSCRIBE,
+never both. A PUBLISH that crosses the relay's SUBSCRIBE is taken and
+the SUBSCRIBE dropped; a second PUBLISH, or one while the relay's
+SUBSCRIBE holds the track, is refused. When the relay stops collecting
+from a session by PUBLISH (it drains), its next report asks `{}`, so the
+client ends its PUBLISH.
 
 In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest. A client serving
@@ -135,4 +154,4 @@ there is no flag.
 | 0 | as set or requested | as set |
 | 1 | 4x the interval | the relay's request asks for 4x `--session-analytics-interval` |
 | 2 | also the session set alone, whatever the client asks for; a longer requested interval still counts | as level 1 |
-| 3 | also at least 30 s apart | paused: REQUEST_UPDATE Forward State 0 on each collection, 1 again below level 3; a session that connects meanwhile is subscribed paused |
+| 3 | also at least 30 s apart | paused: REQUEST_UPDATE Forward State 0 on each collection, 1 again below level 3; a session that connects meanwhile is subscribed paused, a PUBLISH taken meanwhile answered paused, and reports a client sends on its PUBLISH while paused are dropped |
