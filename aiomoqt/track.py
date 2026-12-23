@@ -2113,8 +2113,8 @@ class PublishedTrack(Track):
             reason=reason or ("track ended" if final
                               else "subscription ended"),
         )
-        logger.info(f"Track: PUBLISH_DONE request_id={req_id} "
-                    f"streams={count}")
+        (logger.debug if self._quiet else logger.info)(
+            "Track: PUBLISH_DONE request_id=%s streams=%s", req_id, count)
         try:
             # d18 §10.11: PUBLISH_DONE rides the subscription's request
             # stream, FIN after; pre-d18 _send_reply routes to the

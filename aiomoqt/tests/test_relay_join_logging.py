@@ -1,8 +1,6 @@
-"""What aiomoqt-relay logs at INFO for one viewer's join, with session
-analytics both ways: setup complete with the viewer's address, one outcome
-per SUBSCRIBE (catalog, video, audio) and the close; at close also the
-relay's `.session/analytics` PUBLISH_DONE and, over WebTransport, one line
-per request stream the close ends. Raw QUIC and WebTransport."""
+"""A viewer's join at aiomoqt-relay logs 5 INFO lines: setup complete with
+its address, one outcome per SUBSCRIBE (catalog, video, audio) and its
+close, with session analytics both ways. Raw QUIC and WebTransport."""
 import asyncio
 import contextlib
 import re
@@ -21,9 +19,6 @@ from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 _NS = "join/log"
 _TRACKS = ("catalog", "video", "audio")
 _INFO = re.compile(r"^\S+ \S+ INFO : (.*)$")
-_ENDED = re.compile(r"MOQT: request \d+ cancelled by stream termination "
-                    r"\(stream \d+\)")
-_DONE = re.compile(r"Track: PUBLISH_DONE request_id=0 streams=\d+")
 
 
 @contextlib.asynccontextmanager
@@ -71,7 +66,7 @@ def _client_reports(c):
 
 @requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-async def test_relay_info_lines_for_one_viewer_join(tmp_path, use_quic):
+async def test_a_viewer_join_logs_five_relay_info_lines(tmp_path, use_quic):
     port, log = free_udp_port(), tmp_path / "relay.log"
     with Collector() as c:
         proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port",
@@ -123,8 +118,4 @@ async def test_relay_info_lines_for_one_viewer_join(tmp_path, use_quic):
     closes = [m for m in info if m.startswith("MOQT: ")
               and f"127.0.0.1:{viewer}" in m]
     assert len(closes) == 1, info
-    rest = [m for m in info if m not in setup + outcomes + closes]
-    ended = [m for m in rest if _ENDED.fullmatch(m)]
-    done = [m for m in rest if _DONE.fullmatch(m)]
-    assert len(ended) == (0 if use_quic else 5) and len(done) == 1, info
-    assert len(rest) == len(ended) + len(done), info
+    assert len(info) == 5, info

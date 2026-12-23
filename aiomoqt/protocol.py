@@ -462,6 +462,7 @@ class _MOQTSessionMixin:
     # drain(everything=True). resume() ends both.
     _turned_away = False
     _close_logged = False
+    _close_err: Optional[Tuple[Any, Any]] = None
     # Told of each control message received() and sent(), each request the
     # peer cancelled() or this end withdrew(), and the session closed().
     _observer: Any = None
@@ -1623,7 +1624,9 @@ class _MOQTSessionMixin:
         self._retire_published_alias(request_id)
         if not replies_pending:
             self._publish_done_handlers.pop(request_id, None)
-        logger.info(f"MOQT: request {request_id} cancelled by {why}")
+        # The close line covers requests the close ends.
+        (logger.debug if self._close_err is not None else logger.info)(
+            "MOQT: request %s cancelled by %s", request_id, why)
         if cb is not None:
             try:
                 cb(request_id)
@@ -7499,9 +7502,12 @@ class _MOQTSessionMixin:
 
     async def _handle_subscribe(self, msg: Subscribe) -> None:
         """Refuse a SUBSCRIBE no published track or app handler took."""
+        reason = "track does not exist"
+        logger.info("MOQT: refusing %s %s: %s", type(msg).__name__,
+                    msg.request_id, reason)
         self.subscribe_error(msg.request_id,
                              error_code=RequestErrorCode.DOES_NOT_EXIST,
-                             reason="track does not exist")
+                             reason=reason)
 
     async def _handle_publish_namespace(self, msg: PublishNamespace) -> None:
         self.publish_namespace_ok(msg)
