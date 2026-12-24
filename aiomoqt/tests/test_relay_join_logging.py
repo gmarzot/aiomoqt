@@ -111,7 +111,7 @@ async def test_a_viewer_join_logs_five_relay_info_lines(tmp_path, use_quic):
                              f"({kind}) from 127.0.0.1:")]
     assert len(setup) == 1, info
     viewer = setup[0].rsplit(":", 1)[1]
-    outcomes = [m for m in info if m.startswith("relay: subscribe ")]
+    outcomes = [m for m in info if m.startswith("RELAY: subscribe ")]
     assert sorted(m.split(" -> ")[0].rsplit("track=", 1)[1]
                   for m in outcomes) == [f"b'{n}'" for n in sorted(_TRACKS)]
     assert all(" -> SUBSCRIBE_OK " in m for m in outcomes), info

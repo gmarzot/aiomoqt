@@ -1968,7 +1968,7 @@ class _MOQTSessionMixin:
                         f"for draft-{self.negotiated_draft}")
             # Look up message class (version-aware for shared code points)
             message_class, handler = self._get_control_entry(msg_type)
-            control_log.debug("MOQT recv: control message: %s (%s bytes)",
+            control_log.debug("MOQT: control message in: %s (%s bytes)",
                               message_class.__name__, msg_len)
             # Deserialize message. Pass end_pos so trailing fields
             # without a wire-level length prefix (d16 Track Extensions
@@ -4902,7 +4902,7 @@ class _MOQTSessionMixin:
             return
         buf = msg.serialize(prof=self._profile)
         self._log_send(msg)
-        control_log.debug("MOQT send: control message, %s bytes", buf.tell())
+        control_log.debug("MOQT: control message out: %s bytes", buf.tell())
         self._quic.send_stream_data(
             stream_id=self._control_write_stream_id,
             data=buf.data,

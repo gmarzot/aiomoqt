@@ -367,12 +367,12 @@ async def test_peer_idle_timeout_notices_a_killed_peer_on_both_ends(
         probe = spawn("moq_fabric_probe", "--peer", f"127.0.0.1:{fport}",
                       "-p", 0, "--log-level", "info", log=plog)
         async with near:
-            await _until(lambda: rlog.read_text().count("fabric: connected")
+            await _until(lambda: rlog.read_text().count("MESH: connected")
                          == 2)
             await _until(lambda: near.connected())
             probe.kill()
             t0 = time.monotonic()
-            await _until(lambda: "fabric: closed" in rlog.read_text())
+            await _until(lambda: "MESH: closed" in rlog.read_text())
             assert time.monotonic() - t0 < 4.0
             (session,) = near.connected()
             proc.kill()

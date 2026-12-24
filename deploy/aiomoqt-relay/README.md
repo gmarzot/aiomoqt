@@ -256,21 +256,21 @@ one group instead of falling further behind. A subscriber's own delivery timeout
 
 `/private/` links the visitor reports and the relay logs. `/relay/logs/` tails the relay's
 `--log-dir` behind the same password. `relay.log` rotates itself at 10 MB and keeps four old
-files. `crash.log` gets a `relay: start` line at each start and the faulthandler dump of a native
+files. `crash.log` gets a `RELAY: start` line at each start and the faulthandler dump of a native
 crash or watchdog stall. It is not rotated, so trim it by hand if it grows.
 
 In the log viewer, Shift- or Ctrl-click on "Load earlier" loads the whole selected file (up to
 200,000 records). The counters count the restarts, errors, warnings and crash dumps shown; each click
 steps to an earlier one. Level "warnings and errors" or "errors" shows only those lines.
 
-Log level: the switch in the log viewer's toolbar toggles DEBUG and logs `relay: debug logging
-on/off`; `docker kill -s USR1 aiomoqt-relay` steps INFO, DEBUG, TRACE, INFO and logs `relay: log
+Log level: the switch in the log viewer's toolbar toggles DEBUG and logs `RELAY: debug logging
+on/off`; `docker kill -s USR1 aiomoqt-relay` steps INFO, DEBUG, TRACE, INFO and logs `RELAY: log
 level <LEVEL>`. The switch reaches the relay's `--control` socket (`status/control.sock`) through
 `/private/debug`, which needs the password and, for POST, an `X-Relay-Control: 1` header. Never
 send SIGUSR2: it stops the relay.
 
 Fanout: the switch beside it turns `--fanout` on or off in the running relay through
-`/private/fanout`, the same way, and logs `relay: fanout on` or `relay: fanout off, N fanouts
+`/private/fanout`, the same way, and logs `RELAY: fanout on` or `RELAY: fanout off, N fanouts
 ended`. Off moves every subscriber back to its own send lane at once; on applies from each subgroup
 that starts afterwards. A restart goes back to `fanout` in `relay.toml` (default off).
 

@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Log messages start with a capital subsystem tag and one colon (`RELAY:`, `MESH:` for any relay interconnect, `MOQT recv:`, `TRACK:`, `QUIC:`, `MEDIA:`, ...), namespaces print as `a/b/c` with `%XX` escapes (`aiomoqt.utils.logger.ns_text`), and moq-fabric's per-message `MESH send:` / `MESH recv:` lines are DEBUG.
 - Control messages crossing the wire (`MOQT send:`, `control message parsed:`) log at DEBUG, except a received GOAWAY: at INFO a session logs its setup, request outcomes and close. Setup complete names the peer's address, and aiomoqt-relay's separate `relay: session ... from` line is gone. Requests a session's close ends, and the relay's `.session/analytics` PUBLISH_DONE, log at DEBUG; a server's default refusal of an unknown track logs one INFO line.
 - aiomoqt-relay `--guard` checks a SUBSCRIBE, PUBLISH or namespace request against running per-address totals; it summed over every session from the address, about 0.3 ms a request with 500 sessions behind one address. Limits and decisions are unchanged.
 - aiomoqt-relay finds a departing session's subscriptions, send lanes and stopped streams on each track by the session; it went through every subscriber of every track, so each close or unsubscribe cost time in proportion to the audience.

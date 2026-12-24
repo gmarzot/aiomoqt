@@ -209,7 +209,7 @@ async def test_fetch_bytes_by_source_in_status(use_quic, relay_tables, caplog):
     assert totals["fetches"] == after["totals"]["fetches"] == 3
     # One INFO line per FETCH: objects, from cache, upstream, payload bytes.
     served = {m[1]: tuple(map(int, m.groups()[1:])) for m in (
-        re.search(r"track=b'(\w+)' served (\d+) object\(s\) .*: (\d+) from cache, "
+        re.search(r"track=(\w+) served (\d+) object\(s\) .*: (\d+) from cache, "
                   r"(\d+) upstream, (\d+) B", r.getMessage()) for r in caplog.records) if m}
     n, cached, upstream, size = served[_LIVE]
     assert n == cached > 0 and (upstream, size) == (0, cache_bytes), served

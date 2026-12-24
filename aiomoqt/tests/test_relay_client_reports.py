@@ -307,7 +307,7 @@ async def test_closing_sessions_leave_nothing(use_quic, monkeypatch, caplog):
     assert all(h.task.done() for h in held)
     ended = [r.getMessage() for r in caplog.records
              if "session analytics ended" in r.getMessage()]
-    assert len(ended) == 1 and ended[0].startswith("relay: session 3:")
+    assert len(ended) == 1 and ended[0].startswith("RELAY: session 3:")
 
 
 @requires_certs
@@ -471,7 +471,7 @@ async def test_a_bad_request_is_counted_and_collection_goes_on(monkeypatch,
     lines = [r for r in caplog.records
              if "reportRequest ignored" in r.getMessage()]
     assert len(lines) == 1 and lines[0].levelno == logging.DEBUG
-    assert lines[0].getMessage().startswith("relay: session 1:")
+    assert lines[0].getMessage().startswith("RELAY: session 1:")
 
 
 def test_the_scan_reads_only_the_request():

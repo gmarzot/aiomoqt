@@ -812,7 +812,7 @@ async def test_the_relay_sends_its_log_and_flushes_at_exit(tmp_path):
     logged = [line.split(": ", 1)[1] for line in
               (tmp_path / "logs/relay.log").read_text().splitlines()]
     bodies = [r["body"]["stringValue"] for r in lines]
-    assert bodies[-1] == "relay: exit"
+    assert bodies[-1] == "RELAY: exit"
     # Its first line is from before the export starts, and a query it shows
     # as `?...` is gone.
     assert [b.replace("[removed]", "...") for b in bodies] == logged[1:]

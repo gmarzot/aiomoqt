@@ -488,7 +488,7 @@ def test_close_kills_a_helper_that_does_not_exit(tmp_path, relay_log):
 
 def _helper_pids(log):
     return [int(p) for p in re.findall(
-        r"relay: records: helper pid (\d+) started", log.read_text())]
+        r"RELAY records: helper pid (\d+) started", log.read_text())]
 
 
 @requires_certs
@@ -531,5 +531,5 @@ async def test_the_relay_restarts_a_helper_that_dies(tmp_path):
     # Those the killed helper had not written are before the gap.
     assert lines[heads[1] - 1]["seq"] <= gap["after"]
     logs = [x["body"] for x in lines if x["type"] == "log"]
-    assert logs[-1] == "relay: exit"
+    assert logs[-1] == "RELAY: exit"
     assert "Traceback" not in log.read_text()

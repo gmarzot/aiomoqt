@@ -24,7 +24,7 @@ _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
 _DEBUG_ONLY = ("control write-uni", "control stream created",
                "version set from", "ignored unknown Setup Options")
-_WIRE = "control message parsed: "
+_WIRE = "MOQT recv: "
 _REFUSED = "MOQT: refusing Subscribe 0: track does not exist"
 
 
@@ -103,7 +103,7 @@ async def test_debug_logs_each_control_message_once_where_it_crosses(
     # Each message logs once on each side, and only there.
     assert _count(debug, "MOQT send: ") == _count(debug, _WIRE) == 4
     assert not [m for m in debug
-                if m.startswith(("MOQT event: handle", "MOQT receive:"))]
+                if m.startswith("MOQT: handle ")]
     parsed = [m for m in debug if _WIRE in m]
     assert all(m.count("(") == m.count(")") for m in parsed), parsed
 
@@ -128,7 +128,7 @@ async def test_a_quiet_peer_session_logs_nothing_below_warning(use_quic):
     assert info.count(_REFUSED) == 1
     # The server's view of the probe: its SETUP names probe/1.
     assert [m for m in debug.at(logging.DEBUG)
-            if m.startswith(f"MOQT event: {_WIRE}Setup(") and "probe/1" in m]
+            if m.startswith(f"{_WIRE}Setup(") and "probe/1" in m]
     assert _REFUSED in debug.at(logging.DEBUG)
 
 

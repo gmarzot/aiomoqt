@@ -860,8 +860,8 @@ async def test_loc_tracks_through_relays_lost_in_turn(
         await asyncio.sleep(1.0)
         relays.start(a)
         log = relays.tmp / f'relay{a}-{relays.starts}.log'
-        await _until(lambda: "track=b'audio'" in log.read_text()
-                     and "track=b'video'" in log.read_text(), 15,
+        await _until(lambda: "track=audio" in log.read_text()
+                     and "track=video" in log.read_text(), 15,
                      "pub_media back on relay A")
         want = 'feed' if mode == MERGE else 'standby'
         await _until(lambda: feeds.role(urls[a]) == want, 15,
