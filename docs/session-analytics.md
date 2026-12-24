@@ -76,9 +76,10 @@ Members the relay cannot measure as defined are absent.
   `responseTime` buckets, in seconds, end at 0.01, 0.025, 0.05, 0.1, 0.25,
   0.5, 1, 2.5 and 5. REQUEST_UPDATE is not counted, nor the relay's own
   SUBSCRIBE to a client's `.session` track.
-- `packetsSent` is absent: picoquic reports packet numbers used, some of
-  them skipped. So is `bytesDropped`, as the relay's count includes
-  overhead.
+- `packetsSent` and `packetsReceived` are aiopquic's packet counts for
+  the whole connection, absent before aiopquic 0.8.0rc7; a coalesced
+  handshake datagram counts once when sent, so the two differ by a few.
+  `bytesDropped` is absent, as the relay's count includes overhead.
 
 `sessionUid` is the random 64-bit integer the relay makes for each session
 and sends in its SETUP (an even-type Setup Option, SESSION_UID, provisional

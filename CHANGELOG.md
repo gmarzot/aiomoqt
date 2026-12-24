@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `transport` metric sets carry `packetsSent` and `packetsReceived`, the connection's packet counts from aiopquic's `path_quality()` (`packets_sent`, `packets_received`, aiopquic 0.8.0rc7 on), absent with older aiopquic.
 - aiomoqt-relay's records (`--records-file`) give each session that closes a final `sessions` row in the next sample, with `ended`, the close's `error_code` and `reason`, and its counters as read at the close (path figures as last read when the connection closed first).
 - aiomoqt-relay's records (`--records-file`) give each session's client reports dropped as too fast, too big and while paused (`reports_too_fast`, `reports_too_big`, `reports_paused`).
 - `pub_media --analytics` and `sub_media --analytics auto` report their session's `requests` sets (`requests:N:KIND:DIRECTION`); `sub_media` when the catalog's analytics entry asks for them, as `pub_media`'s does by default.
