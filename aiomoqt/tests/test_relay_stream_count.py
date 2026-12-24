@@ -38,7 +38,7 @@ async def _ended_once(session, name, how):
         assert await _until(lambda: len(sub.objects) >= 3)
         rt = relay._tracks[(relay._ns_tuple(_NS), name.encode())]
         d = rt.downstream[-1]
-        rt.downstream.remove(d)
+        rt._ds_remove(d)
         rt._end(d, SubscribeDoneCode.UPDATE_FAILED, None, "filter refused")
     assert await _until(lambda: track.end is not None, 10.0)
     (m, at), = done
