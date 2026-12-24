@@ -695,6 +695,39 @@ async def test_a_request_picks_the_sets():
                                                        "transport"]
 
 
+def _kinds(report):
+    """Set types, for sets check_report does not know."""
+    return [s["type"] for s in report["sets"]]
+
+
+_PLAYBACK = {"type": "playback", "id": "playback:1:2", "timestamp": 1000,
+             "sessionId": "session:1"}
+_INBOUND = {"type": "inbound-track", "id": "inbound-track:1:2",
+            "timestamp": 1000, "sessionId": "session:1"}
+
+
+async def test_a_request_gets_the_sets_it_names_and_no_others():
+    """Of what `sets` gives, only the types asked for, with the session
+    set always; without metricSets, all of a full report's."""
+    given = [_SUBSCRIPTION, _PLAYBACK, _INBOUND]
+    session = _fake_session(pq=_PQ, sets=given, full=True)
+    track = AnalyticsTrack(session)
+    assert _kinds(track.report(1)) == [
+        "session", "transport", "subscription", "playback", "inbound-track"]
+    for asked, want in (
+            (["playback"], ["session", "playback"]),
+            (["subscription"], ["session", "subscription"]),
+            (["transport", "inbound-track"],
+             ["session", "transport", "inbound-track"]),
+            (["session", "playback", "media-source"],
+             ["session", "playback"]),
+            (["environment"], ["session"])):
+        _take(session, {"metricSets": asked})
+        assert _kinds(track.report(2)) == want, asked
+    _take(session, {})
+    assert len(_kinds(track.report(3))) == 5
+
+
 async def test_a_request_lengthens_the_interval():
     session = _fake_session()
     track = AnalyticsTrack(session)
@@ -1263,6 +1296,32 @@ async def test_reports_keep_one_group_beside_the_metrics_track(draft,
         assert sum(lane.writer.stream_count for lane in lanes) == 1
         lanes = end._metrics_track._out.lanes
         assert sum(lane.writer.stream_count for lane in lanes) >= len(metrics)
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
+                                                           use_quic):
+    """Two viewers on one relay asking for different sets: each gets the
+    session set and those it names, nothing else."""
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.1,
+                       sets="full") as connect,
+                connect() as s1, connect() as s2):
+        connect.server.session_analytics.sets = (
+            lambda *_: [dict(_SUBSCRIPTION), dict(_PLAYBACK)])
+        viewers = [await _Viewer(s).follow() for s in (s1, s2)]
+        await asyncio.gather(*(v.next(1, 0.1) for v in viewers))
+        asked = (["playback"], ["transport", "subscription"])
+        for v, sets in zip(viewers, asked):
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": sets})
+        marks = [len(v.reports) for v in viewers]
+        # The first after the request may have been built before it.
+        await asyncio.gather(*(v.next(3, 0.1) for v in viewers))
+        got = [{tuple(_kinds(r)) for r in v.reports[k + 1:]}
+               for v, k in zip(viewers, marks)]
+        assert got == [{("session", "playback")},
+                       {("session", "transport", "subscription")}], got
 
 
 @requires_certs

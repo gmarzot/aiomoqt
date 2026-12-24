@@ -42,6 +42,10 @@ _DATAGRAM_HEADER = 26
 _encode = json.JSONEncoder(separators=(",", ":"), check_circular=False).encode
 
 
+# Sets a report builds itself; any other asked for comes from `sets`.
+_OWN_SETS = frozenset(("session", "transport"))
+
+
 @dataclass
 class SessionAnalytics:
     """What a server's `.session/analytics` track carries, and how."""
@@ -91,6 +95,8 @@ class AnalyticsTrack(MetricsTrack):
         self.sessions: Optional[SessionSets] = None
         self._transport = False
         self._more: Optional[Callable] = None
+        # The set types the peer's request names; None: all we give.
+        self._wanted: Optional[frozenset] = None
         # The peer's request last applied.
         self._request: Optional[Dict[str, Any]] = None
         self._apply(None)
@@ -107,9 +113,9 @@ class AnalyticsTrack(MetricsTrack):
         self._object = 0
 
     def _apply(self, request: Optional[Dict[str, Any]]) -> None:
-        """Follow the peer's report request: the `session` set and those
-        of `transport` and `subscription` it asks for, else
-        SessionAnalytics.full's; the longer of its interval and ours."""
+        """Follow the peer's report request: the `session` set, and of the
+        others only the types it names, else SessionAnalytics.full's; the
+        longer of its interval and ours."""
         serve = self._serve
         self._request = request
         asked = interval = None
@@ -118,14 +124,17 @@ class AnalyticsTrack(MetricsTrack):
             interval = request.get("reportInterval")
         if (asked.__class__ is list and asked
                 and all(name.__class__ is str for name in asked)):
-            transport = "transport" in asked
-            more = "subscription" in asked
+            wanted = frozenset(asked)
+            transport = "transport" in wanted
+            more = not wanted <= _OWN_SETS
         else:
+            wanted = None
             transport = more = serve.full
         if transport and self.sessions is None:
             self.sessions = SessionSets(self._served, self.n)
         self._transport = transport
         self._more = serve.sets if more else None
+        self._wanted = wanted
         self.interval = serve.interval
         if interval.__class__ is int and interval > 0:
             self.interval = max(serve.interval, interval / 1000)
@@ -236,7 +245,11 @@ class AnalyticsTrack(MetricsTrack):
                 own["sessionUid"] = self._uid
             sets = [own]
         if self._more is not None and not minimal:
-            sets += self._more(session, self.n, now_ms)
+            more = self._more(session, self.n, now_ms)
+            wanted = self._wanted
+            if wanted is not None:
+                more = [s for s in more if s["type"] in wanted]
+            sets += more
         if session._goaway_sent and own["state"] == "established":
             own["state"] = "draining"
         self._sets = len(sets)
