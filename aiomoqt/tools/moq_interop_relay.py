@@ -9282,9 +9282,10 @@ def _queued_payload(lane):
 
 def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
     """The `subscription` sets of session `n`'s own subscriptions, for its
-    `.session/analytics` track, with the members its --otlp reports carry:
-    from the live sample, stamped with its time, else read now from the
-    session's own table of what it is served. Counts nothing."""
+    `.session/analytics` track, with the members its --otlp reports carry
+    and the priority and group order in effect: from the live sample,
+    stamped with its time, else read now from the session's own table of
+    what it is served. Counts nothing."""
     sample = _live_sample()
     recs = None if sample is None else sample.by_session.get(id(session))
     if recs is None:
@@ -9301,7 +9302,12 @@ def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
         s = {"type": "subscription", "id": fixed[0], "timestamp": at,
              **fixed[1], "state": "active", "paused": not d.forward,
              "priority": d.priority}
-        order = _GROUP_ORDERS.get(d.group_order)
+        order = d.group_order
+        if not order:
+            # The publisher's, which its SUBSCRIBE_OK or PUBLISH carried.
+            track = _tracks.get(d.key)
+            order = None if track is None else track.default_order()
+        order = _GROUP_ORDERS.get(order)
         if order is not None:
             s["groupOrder"] = order
         _, members = _sub_members(d)

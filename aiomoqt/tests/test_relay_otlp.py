@@ -20,8 +20,8 @@ from aiomoqt.tools import relay_events
 from aiomoqt.tools.relay_events import (MAX_NAME, MAX_TEXT, READ_TEXT,
                                         RelayEvents, safe_name, safe_namespace)
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import (MOQTException, MOQTRequestError, SessionCloseCode,
-                           SetupParamType)
+from aiomoqt.types import (GroupOrder, MOQTException, MOQTRequestError,
+                           ParamType, SessionCloseCode, SetupParamType)
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import (get_log_level, set_log_handler,
                                   set_log_level)
@@ -406,6 +406,38 @@ async def test_a_paused_subscription(monkeypatch):
     assert paused["paused"] is True and paused["totalPauseTime"] >= 0.25
     assert resumed["paused"] is False
     assert resumed["totalPauseTime"] >= paused["totalPauseTime"]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_each_subscription_has_the_values_in_effect(use_quic,
+                                                          monkeypatch):
+    """Two subscriptions of one viewer: one asks for neither priority nor
+    group order, of a track its publisher sends Descending; the other at
+    priority 7, then 9 by REQUEST_UPDATE, of an Ascending one."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch, use_quic) as (events, connect), \
+                connect() as pub, connect() as sub:
+            for name, props in (("down", {0x22: int(GroupOrder.DESCENDING)}),
+                                ("up", None)):
+                await _Prod(pub, _NS, name, track_properties=props).publish()
+            await until_published(_NS, ["down", "up"])
+            down = await _sub(sub, "down", 1)
+            up = SubscribedTrack(sub, _NS, "up")
+            await up.subscribe(timeout=5.0, priority=7)
+            await events.report()
+            await sub.request_update(up.request_id, parameters={
+                ParamType.SUBSCRIBER_PRIORITY: 9}, wait_response=True)
+            await events.report()
+            await _until(lambda: len(c.reports()) == 2)
+
+    def in_effect(report, req):
+        s = _sets(c, report)[f"subscription:2:{req}"]
+        return s["priority"], s["groupOrder"]
+    assert in_effect(0, down.request_id) == (128, "descending")
+    assert in_effect(0, up.request_id) == (7, "ascending")
+    assert in_effect(1, down.request_id) == (128, "descending")
+    assert in_effect(1, up.request_id) == (9, "ascending")
 
 
 @requires_certs

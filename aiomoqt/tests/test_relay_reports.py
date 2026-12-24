@@ -18,7 +18,7 @@ from aiomoqt.tools import relay_events
 from aiomoqt.tools.relay_events import (REPORT_EVENT, REPORT_SCOPE,
                                         RelayEvents, RelayReports,
                                         reporter_id, track_names)
-from aiomoqt.types import ParamType, SubscribeDoneCode
+from aiomoqt.types import GroupOrder, ParamType, SubscribeDoneCode
 from aiomoqt.utils import otlp
 
 from aiomoqt.tests._otlp import Collector
@@ -228,6 +228,94 @@ def test_pause_time_and_a_goaway():
     assert sub["paused"] is True and sub["totalPauseTime"] >= 0.1
     o.sent(s, relay_events.GoAway(new_session_uri=""))
     assert _report(events)["session:1"]["state"] == "draining"
+
+
+def _in_effect(sets, n, req):
+    s = sets[f"subscription:{n}:{req}"]
+    return s.get("priority"), s.get("groupOrder")
+
+
+def test_the_priority_and_group_order_in_effect():
+    """A SUBSCRIBE's priority, else 128, until an update changes it; the
+    group order it asks for, else the publisher's its SUBSCRIBE_OK
+    carries: in the relay's own, as a Track Property."""
+    events = _events()
+    s, o = _session(events, 1)
+    descending = {0x22: int(GroupOrder.DESCENDING)}
+    for req, name, prio, order in ((4, b"a", None, 0), (6, b"b", 7, 1),
+                                   (8, b"c", 200, 2), (10, b"d", None, None)):
+        o.received(s, Subscribe(request_id=req, track_namespace=_NS,
+                                track_name=name, priority=prio,
+                                group_order=order, forward=1))
+        o.sent(s, SubscribeOk(
+            request_id=req, track_alias=req,
+            group_order=GroupOrder.ASCENDING,
+            track_extensions=None if name == b"d" else dict(descending)))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 4) == (128, "descending")
+    assert _in_effect(sets, 1, 6) == (7, "ascending")
+    assert _in_effect(sets, 1, 8) == (200, "descending")
+    assert _in_effect(sets, 1, 10) == (128, "ascending")
+    o.received(s, RequestUpdate(request_id=12, existing_request_id=4,
+                                parameters={ParamType.SUBSCRIBER_PRIORITY: 9}))
+    o.received(s, RequestUpdate(request_id=14, existing_request_id=6,
+                                parameters={ParamType.FORWARD: 1}))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 4) == (9, "descending")
+    assert _in_effect(sets, 1, 6) == (7, "ascending")
+    # The relay's SUBSCRIBE to a publisher: its decoded SUBSCRIBE_OK.
+    up, uo = _session(events, 2)
+    uo.sent(up, Subscribe(request_id=0, track_namespace=_NS,
+                          track_name=b"a", forward=1))
+    uo.received(up, SubscribeOk(request_id=0, track_alias=0,
+                                group_order=GroupOrder.DESCENDING))
+    assert _in_effect(_report(events), 2, 0) == (128, "descending")
+
+
+@pytest.mark.parametrize("draft", [16, 18, 22])
+def test_a_publishs_priority_and_group_order_in_effect(draft):
+    """A PUBLISH's subscription: from d20 the priority and order it
+    carries, from SUBSCRIBE_TRACKS when the relay offers one; before, its
+    PUBLISH_OK's; else 128 and the publisher's order."""
+    events = _events()
+    s, o = _session(events, 1)
+    s._profile = profile_for(draft)
+    d20 = draft >= 20
+    # The relay's offers to a viewer.
+    o.sent(s, Publish(request_id=1, track_namespace=_NS, track_name=b"a",
+                      track_alias=1, group_order=GroupOrder.ASCENDING,
+                      forward=1, parameters={
+                          ParamType.SUBSCRIBER_PRIORITY: 40,
+                          ParamType.GROUP_ORDER: 2} if d20 else {},
+                      track_extensions=None))
+    o.sent(s, Publish(request_id=3, track_namespace=_NS, track_name=b"b",
+                      track_alias=3, group_order=GroupOrder.ASCENDING,
+                      forward=1, parameters={},
+                      track_extensions={0x22: 2}))
+    if d20:
+        for req in (1, 3):
+            o.received(s, PublishOk(request_id=req))
+    else:
+        o.received(s, PublishOk(request_id=1, forward=1, priority=40,
+                                group_order=2))
+        o.received(s, PublishOk(request_id=3, forward=1))
+    # A publisher's to the relay, which answers Ascending at 128.
+    up, uo = _session(events, 2)
+    up._profile = profile_for(draft)
+    uo.received(up, Publish(request_id=1, track_namespace=_NS,
+                            track_name=b"a", track_alias=1,
+                            group_order=GroupOrder.DESCENDING, forward=1,
+                            parameters={}))
+    uo.sent(up, PublishOk(request_id=1) if d20 else PublishOk(
+        request_id=1, forward=1, priority=128, group_order=1))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 1) == (40, "descending")
+    assert _in_effect(sets, 1, 3) == (128, "descending")
+    assert _in_effect(sets, 2, 1) == (
+        128, "descending" if d20 else "ascending")
+    o.received(s, RequestUpdate(request_id=5, existing_request_id=3,
+                                parameters={ParamType.SUBSCRIBER_PRIORITY: 3}))
+    assert _in_effect(_report(events), 1, 3) == (3, "descending")
 
 
 def test_members_read_before_the_report_stamp_their_sets():

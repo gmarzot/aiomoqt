@@ -29,6 +29,7 @@ from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from aiomoqt.context import canonical_request_error
+from aiomoqt.delivery import default_group_order
 from aiomoqt.media.analytics import (EXT_PREFIX, REPORT_VERSION,
                                      SessionSets, label, metric_set)
 from aiomoqt.messages import (
@@ -38,9 +39,9 @@ from aiomoqt.messages import (
     SubscribeNamespace, SubscribeOk, SubscribeTracks, TrackStatus)
 from aiomoqt.messages.d18 import Setup as D18Setup
 from aiomoqt.messages.d20 import Setup as D20Setup
-from aiomoqt.types import (FetchType, ParamType, RequestErrorCode,
-                           SessionCloseCode, SetupParamType,
-                           SubscribeDoneCode)
+from aiomoqt.types import (FetchType, GroupOrder, ParamType,
+                           RequestErrorCode, SessionCloseCode,
+                           SetupParamType, SubscribeDoneCode)
 from aiomoqt.utils.logger import get_category_logger
 from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings, cut,
                                 resource_attributes, scrubber, severity,
@@ -262,7 +263,8 @@ class _Request:
         self.paused = False
         self.paused_at: Optional[float] = None
         self.paused_s = 0.0
-        # SUBSCRIBER_PRIORITY and group order (1 ascending, 2 descending).
+        # SUBSCRIBER_PRIORITY and group order (1 ascending, 2 descending)
+        # in effect.
         self.prio: Optional[int] = None
         self.order: Optional[int] = None
         # When the relay sent its first object.
@@ -272,6 +274,15 @@ class _Request:
     def sending(self) -> bool:
         """The relay sends its objects."""
         return self.rx == (self.event in _SUBSCRIBER_ASKS)
+
+
+def _publisher_order(msg: Any) -> int:
+    """The DEFAULT_PUBLISHER_GROUP_ORDER a PUBLISH or SUBSCRIBE_OK carries:
+    in group_order once decoded, in the Track Properties of one the relay
+    builds."""
+    if msg.group_order == GroupOrder.DESCENDING:
+        return int(GroupOrder.DESCENDING)
+    return default_group_order(msg.track_extensions)
 
 
 def _guarded(fn: Callable) -> Callable:
@@ -510,8 +521,18 @@ class _Observer:
         if event in _SUBSCRIPTIONS:
             p["forward"] = msg.forward is None or bool(msg.forward)
             r.paused = not p["forward"]
-            r.prio = p.get("priority")
-            order = getattr(msg, "group_order", None)
+            if event == "SUBSCRIBE":
+                r.prio = p["priority"]
+                order = msg.group_order
+            else:
+                # From d20 a PUBLISH may carry the subscription's;
+                # else 128 and the publisher's order.
+                params = msg.parameters or {}
+                prio = params.get(ParamType.SUBSCRIBER_PRIORITY)
+                r.prio = 128 if prio is None else prio
+                order = params.get(ParamType.GROUP_ORDER)
+                if order not in _ORDERS:
+                    order = _publisher_order(msg)
             r.order = order if order in _ORDERS else None
         if event == "PUBLISH":
             a["alias"] = msg.track_alias
@@ -683,8 +704,7 @@ class _Observer:
             if msg.group_order in _ORDERS:
                 r.order = msg.group_order
         elif type(msg) is SubscribeOk and r.order is None:
-            if msg.group_order in _ORDERS:
-                r.order = msg.group_order
+            r.order = _publisher_order(msg)
         if r.paused:
             r.paused_at = r.established
 
