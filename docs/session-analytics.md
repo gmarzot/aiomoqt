@@ -134,9 +134,13 @@ is refused. When the relay stops collecting from a session by PUBLISH
 ## A client's own track
 
 A client serving its own track (`MOQTClient.session_analytics`, a
-`SessionAnalytics`) leaves `relay` out of its reporter. If it follows the
-server's reports, with an object handler on its subscription to the
-server's `.session/analytics`, it answers their `reportRequest`:
+`SessionAnalytics`) leaves `relay` out of its reporter. Its `session` set
+also has `startedAt` (when MoQT setup completed) and `goawayCount`
+(GOAWAYs received); the relay's has neither here, as its `--otlp`
+reports carry them. A client sends no final sets when its session ends.
+If it follows the server's reports, with an object handler on its
+subscription to the server's `.session/analytics`, it answers their
+`reportRequest`:
 
 - its reports keep to the `metricSets` it has (`session`, `transport`
   and `requests`), and to the `reportInterval` when longer than its own;

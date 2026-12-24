@@ -216,7 +216,9 @@ def collector_auth(auth_info: Optional[Dict[str, Any]],
 def session_set(session, now_ms: int, setup_s: Optional[float] = None,
                 id_: str = 'S1', transport_id: str = 'T1', *,
                 role: Optional[str] = None,
-                session_uid: Optional[int] = None) -> Dict[str, Any]:
+                session_uid: Optional[int] = None,
+                lifetime: bool = False) -> Dict[str, Any]:
+    """`lifetime`: with `startedAt` and `goawayCount`."""
     draft = getattr(session, 'negotiated_draft', None)
     closed = getattr(session, '_close_err', None) is not None
     return metric_set(
@@ -225,7 +227,47 @@ def session_set(session, now_ms: int, setup_s: Optional[float] = None,
         binding='webtransport' if getattr(session, '_is_wt', False)
         else 'quic',
         state='closed' if closed else 'established', setupTime=setup_s,
-        sessionUid=None if session_uid is None else f'{session_uid:016x}')
+        sessionUid=None if session_uid is None else f'{session_uid:016x}',
+        **(lifetime_members(session) if lifetime else {}))
+
+
+def lifetime_members(session) -> Dict[str, Any]:
+    """A session set's `startedAt` (setup completed) and `goawayCount`
+    (GOAWAYs received), as the session counts them."""
+    return {'startedAt': getattr(session, 'started_at', None),
+            'goawayCount': getattr(session, 'goaways_received', None)}
+
+
+def histogram(values, bounds: Tuple[float, ...]) -> Dict[str, Any]:
+    """A histogram member of `values`, in seconds."""
+    counts = [0] * (len(bounds) + 1)
+    for v in values:
+        counts[bisect.bisect_left(bounds, v)] += 1
+    out: Dict[str, Any] = {'count': len(values),
+                           'sum': round(sum(values), 6)}
+    if values:
+        out['min'] = round(min(values), 6)
+        out['max'] = round(max(values), 6)
+    out['bounds'] = list(bounds)
+    out['counts'] = counts
+    return out
+
+
+# deliveryMode by the ways objects came or went: 1 datagram, 2 subgroup.
+DELIVERY_MODES = {1: 'datagram', 2: 'subgroup', 3: 'mixed'}
+# The longest `reason` a set carries, in characters.
+REASON_MAX = 128
+
+
+def reason_text(reason: Any) -> Optional[str]:
+    """A peer's reason phrase as a `reason` member: printable ASCII, at
+    most REASON_MAX characters; None when empty."""
+    if isinstance(reason, (bytes, bytearray, memoryview)):
+        reason = bytes(reason).decode('utf-8', 'replace')
+    if not reason:
+        return None
+    return ''.join(c if ' ' <= c <= '~' else '?'
+                   for c in str(reason)[:REASON_MAX])
 
 
 def _seconds(us) -> Optional[float]:
@@ -259,10 +301,13 @@ class SessionSets:
     """The `session` and `transport` sets of a reporter's session `n`:
     `session:N`, and `transport:N` until picoquic, which counts per
     path, starts the counters over on a new path: `transport:N:2` on.
-    The transport set's timestamp is when picoquic took its figures."""
+    The transport set's timestamp is when picoquic took its figures.
+    `lifetime`: the session set has `startedAt` and `goawayCount`."""
 
-    def __init__(self, session, n: int, setup_s: Optional[float] = None):
+    def __init__(self, session, n: int, setup_s: Optional[float] = None,
+                 *, lifetime: bool = True):
         self.session, self.n, self.setup_s = session, n, setup_s
+        self.lifetime = lifetime
         self.id = label('session', n)
         self._path = 1
         self._counters: tuple = ()
@@ -273,7 +318,8 @@ class SessionSets:
         return [session_set(s, now_ms, self.setup_s, id_=self.id,
                             transport_id=transport['id'],
                             role=session_role(s),
-                            session_uid=getattr(s, 'session_uid', None)),
+                            session_uid=getattr(s, 'session_uid', None),
+                            lifetime=self.lifetime),
                 transport]
 
     def _transport(self, now_ms: int) -> Dict[str, Any]:
@@ -365,7 +411,9 @@ class Rate:
 class InboundCounters:
     """Per track received since the counters were made, for
     `inbound-track` sets: distinct objects, their bytes, groups, repeats
-    of an object already counted, and the largest location."""
+    of an object already counted, the largest location, and the delivery
+    mode as each group's first object came: in a datagram (`subgroup`
+    None) or on a stream."""
 
     # Groups remembered to tell a repeat, and a new group from an old
     # one's late object.
@@ -375,17 +423,19 @@ class InboundCounters:
 
     def __init__(self):
         # name -> [objects, bytes, groups, repeats, largest group, its
-        # largest object, {group: [start, end, ...]}]: per group the
-        # sorted runs of object IDs seen, start to end - 1.
+        # largest object, {group: [start, end, ...]}, DELIVERY_MODES key]:
+        # per group the sorted runs of object IDs seen, start to end - 1.
         self._tracks: Dict[str, list] = {}
 
-    def record(self, name: str, group: int, obj: int, size: int) -> None:
+    def record(self, name: str, group: int, obj: int, size: int,
+               subgroup: Optional[int] = 0) -> None:
         t = self._tracks.get(name)
         if t is None:
-            t = self._tracks[name] = [0, 0, 0, 0, group, obj, {}]
+            t = self._tracks[name] = [0, 0, 0, 0, group, obj, {}, 0]
         runs = t[6].get(group)
         if runs is None:
             t[2] += 1
+            t[7] |= 1 if subgroup is None else 2
             recent = t[6]
             recent[group] = [obj, obj + 1]
             if len(recent) > self.RECENT:
@@ -434,7 +484,8 @@ class InboundCounters:
         if t is None:
             return {'objectsReceived': 0, 'bytesReceived': 0,
                     'groupsReceived': 0, 'duplicateCount': 0}
-        return {'objectsReceived': t[0], 'bytesReceived': t[1],
+        return {'deliveryMode': DELIVERY_MODES[t[7]],
+                'objectsReceived': t[0], 'bytesReceived': t[1],
                 'groupsReceived': t[2], 'duplicateCount': t[3],
                 'largestLocation': {'group': t[4], 'object': t[5]}}
 

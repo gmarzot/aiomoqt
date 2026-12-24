@@ -33,8 +33,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
-from .media.analytics import (REPORT_VERSION, SessionSets, new_reporter_id,
-                              request_sets)
+from .media.analytics import (REPORT_VERSION, SessionSets, lifetime_members,
+                              new_reporter_id, request_sets)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
 
@@ -180,7 +180,9 @@ class AnalyticsTrack(MetricsTrack):
             wanted = None
             transport = requests = more = serve.full
         if transport and self.sessions is None:
-            self.sessions = SessionSets(self._served, self.n)
+            # The relay's lifetime members are in its --otlp reports.
+            self.sessions = SessionSets(self._served, self.n,
+                                        lifetime=self._served._is_client)
         self._transport = transport
         self._requests = requests
         self._more = serve.sets if more else None
@@ -307,6 +309,9 @@ class AnalyticsTrack(MetricsTrack):
                              else "established")}
             if self._uid is not None:
                 own["sessionUid"] = self._uid
+            if session._is_client:
+                own.update((k, v) for k, v in lifetime_members(
+                    session).items() if v is not None)
             sets = [own]
         if self._requests and not minimal:
             sets += request_sets(session, self.n, now_ms)

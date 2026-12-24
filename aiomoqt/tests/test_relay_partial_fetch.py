@@ -166,12 +166,12 @@ class _Viewer:
                 (m.end_of_range, m.group_id, m.object_id)))
         cleanup = session._cleanup_stream
 
-        def spy(sid, code=0, reset_code=0):
+        def spy(sid, code=0, reset_code=0, **kw):
             parser = getattr(session._data_streams.get(sid), "parser", None)
             if isinstance(parser, FetchHeader) and code:
                 self.codes[parser.request_id] = canonical_stream_reset(
                     reset_code, session._profile)
-            return cleanup(sid, code, reset_code)
+            return cleanup(sid, code, reset_code, **kw)
         session._cleanup_stream = spy
 
     async def fetch(self, name, start, end, **kw):
@@ -635,10 +635,10 @@ async def test_a_subscription_is_not_told_a_cut_backfill_is_complete(
             # By stream: a reset may overtake the subgroup header.
             cleanup = s._cleanup_stream
 
-            def spy(sid, code=0, reset_code=0):
+            def spy(sid, code=0, reset_code=0, **kw):
                 if stream_is_unidirectional(sid):
                     ends.setdefault(sid, not code)
-                return cleanup(sid, code, reset_code)
+                return cleanup(sid, code, reset_code, **kw)
             s._cleanup_stream = spy
             kw = ({"location_filter": LocationFilter.absolute(*start)}
                   if draft >= 20 else

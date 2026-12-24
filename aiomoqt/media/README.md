@@ -225,12 +225,24 @@ Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
 `requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
 `outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
-the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role` and, when the server's SETUP gave one, `sessionUid`; the sets of a
-track carry its `namespace` and `trackName`.
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+track carry its `namespace` and `trackName`. No final sets go when a session ends.
+
+`outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
+went at more than one), `groupsSent`, `objectsDropped` (shed by the send lane or past the delivery
+timeout) and `streamsReset` (streams the publisher reset, not those answering the relay's
+STOP_SENDING). `subscription` has `paused`, `priority` and `groupOrder` in effect (`sub_media`
+sends no REQUEST_UPDATE), `responseTime` (none for a subscription taken from a PUBLISH),
+`firstObjectTime` and `totalPauseTime`; once its subscription has ended, its set is sent once more
+with `ended`, and with `errorCode` and `reason` when a PUBLISH_DONE ended it.
 
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
 which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY
-move), whose merge drops copies unseen. For an mpeg2ts track `objectsLost` counts the objects the in-order output passed over that
+move), whose merge drops copies unseen. Its `deliveryMode` is as each group's first object came.
+`streamsReset` counts the subgroup streams the publisher reset, and `groupsCompleted` the groups
+whose end came on subgroup streams that each began at their subgroup's first object (FIRST_OBJECT,
+draft 18 on) and ended with a FIN; both are left out through relay feeds, and `groupsCompleted`
+for a track with objects in datagrams. For an mpeg2ts track `objectsLost` counts the objects the in-order output passed over that
 the packaging shows exist, and `objectsLate` those of them that arrived after; a track subscribed
 again under its name goes on counting in the same set. With `--repair`, `subscription` has
 `repairRequestCount`, except through relay feeds, whose FETCHes are counted per track.

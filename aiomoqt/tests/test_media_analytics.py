@@ -18,6 +18,7 @@ import pytest
 
 from aiomoqt.cat import CatAuth
 from aiomoqt.client import MOQTClient
+from aiomoqt.delivery import StreamMapping, SubgroupDelivery
 from aiomoqt.media import analytics, msfts
 from aiomoqt.media.analytics import AnalyticsReporter
 from aiomoqt.media.catalog import Catalog
@@ -33,6 +34,7 @@ from aiomoqt.request_stats import RequestStats
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
+from aiomoqt.tests.test_fanout import _Session as _Recording
 from aiomoqt.tests.test_goaway_follow import net  # noqa: F401  (fixture)
 from aiomoqt.tests.test_media_sources import _PPS, _SPS, _mp4
 from aiomoqt.tests.test_pub_media_frindell import _argv
@@ -41,7 +43,8 @@ from aiomoqt.tests.test_pub_media_ts_timing import _ts, _units
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import (ReceiveTally, SubscribedTrack, TrackEnd,
+                           TrackEndKind)
 from aiomoqt.types import ParamType
 
 _PUB_SETS = {'session', 'transport', 'requests', 'outbound-track',
@@ -103,14 +106,30 @@ def test_inbound_counters_count_distinct_objects_and_repeats():
     for g, o in [(0, 0), (0, 1), (0, 1), (1, 0), (0, 0), (1, 0)]:
         c.record('v', g, o, 100)
     assert c.snapshot('v') == {
-        'objectsReceived': 3, 'bytesReceived': 300, 'groupsReceived': 2,
-        'duplicateCount': 3, 'largestLocation': {'group': 1, 'object': 0}}
+        'deliveryMode': 'subgroup', 'objectsReceived': 3,
+        'bytesReceived': 300, 'groupsReceived': 2, 'duplicateCount': 3,
+        'largestLocation': {'group': 1, 'object': 0}}
     # A track that starts over: its Locations are new again.
     c.restart('v')
     c.record('v', 0, 0, 100)
     assert c.snapshot('v')['objectsReceived'] == 4
     assert c.snapshot('none') == {'objectsReceived': 0, 'bytesReceived': 0,
                                   'groupsReceived': 0, 'duplicateCount': 0}
+
+
+def test_inbound_counters_delivery_mode_per_group():
+    """deliveryMode as each group's first object came: a datagram
+    (Subgroup ID None), on a stream, or both ways over the set's life."""
+    c = analytics.InboundCounters()
+    c.record('a', 0, 0, 10, None)
+    c.record('a', 1, 0, 10, None)
+    c.record('v', 0, 0, 10, 0)
+    c.record('v', 0, 1, 10, None)
+    assert c.snapshot('a')['deliveryMode'] == 'datagram'
+    assert c.snapshot('v')['deliveryMode'] == 'subgroup'
+    c.record('a', 2, 0, 10, 3)
+    assert c.snapshot('a')['deliveryMode'] == 'mixed'
+    assert 'deliveryMode' not in c.snapshot('none')
 
 
 def test_inbound_counters_out_of_order_and_a_group_that_never_ends():
@@ -266,6 +285,76 @@ def test_the_transport_set_time_on_the_real_clock():
     assert now - 300 < stamp <= now - 250
 
 
+def test_session_set_lifetime_members():
+    """startedAt and goawayCount as the session counts them, a measured
+    0 included; left out with lifetime=False, and where the session
+    keeps neither."""
+    s = _Session(started_at=1_797_800_000_123, goaways_received=0)
+    own = analytics.SessionSets(s, 1)(1000)[0]
+    assert (own['startedAt'], own['goawayCount']) == (1_797_800_000_123, 0)
+    s.goaways_received = 2
+    assert analytics.SessionSets(s, 1)(1000)[0]['goawayCount'] == 2
+    for own in (analytics.SessionSets(s, 1, lifetime=False)(1000)[0],
+                analytics.session_set(s, 1000),
+                analytics.SessionSets(_Session(), 1)(1000)[0]):
+        assert not {'startedAt', 'goawayCount'} & set(own)
+
+
+def test_receive_tally_streams_reset_and_groups_whole():
+    """A group is whole once its end came and each of its streams began
+    at its subgroup's first object and ended with a FIN; a peer's reset
+    is counted whatever the group."""
+    t = ReceiveTally()
+    t.opened(0, True)
+    t.ended(0, True, True, False)
+    # Two subgroups: decided when the last open one ends.
+    t.opened(1, True)
+    t.opened(1, True)
+    t.ended(1, True, True, False)
+    assert t.groups_completed == 1
+    t.ended(1, True, False, False)
+    assert t.groups_completed == 2
+    # Joined part-way (no FIRST_OBJECT), reset, or with no end: not whole.
+    t.opened(2, False)
+    t.ended(2, True, True, False)
+    t.opened(3, True)
+    t.ended(3, False, False, True)
+    t.opened(4, True)
+    t.ended(4, True, False, False)
+    # A stream bound before the tally: unknown, not counted.
+    t.ended(5, True, True, False)
+    assert (t.groups_completed, t.streams_reset) == (2, 1)
+    for g in range(6, 6 + ReceiveTally.RECENT + 1):
+        t.opened(g, True)
+    assert len(t._groups) == ReceiveTally.RECENT
+
+
+class _DgramSession(_Recording):
+    def datagram_max_payload(self):
+        return 1200
+
+    async def dgram_write_drain(self, data):
+        self.writes.append(('dgram', len(data), False))
+
+
+@pytest.mark.parametrize('mapping', list(StreamMapping))
+async def test_a_delivery_counts_groups_sent_and_streams_reset(mapping):
+    """groupsSent counts each group once, at its first object sent;
+    streamsReset the streams this end reset, a delivery timeout's
+    included."""
+    d = SubgroupDelivery(_DgramSession(), 1, mapping=mapping)
+    for g in range(3):
+        for o in range(3):
+            await d.write(g, o, b'x', group_start=o == 0)
+    assert (d.groups_sent, d.objects_sent, d.streams_reset) == (3, 9, 0)
+    d.reset_group()
+    resets = 0 if mapping is not StreamMapping.PER_GROUP else 1
+    assert d.streams_reset == resets
+    d.subgroup_timeout = 0.5
+    d._subgroups.expired = 2
+    assert d.streams_reset == resets + 2
+
+
 def _catalog_entry(**kw):
     entry = analytics.publish_track('b/analytics/%reporterId%').to_dict()
     entry.update(kw)
@@ -379,7 +468,8 @@ def test_sub_media_msfts_sets():
     assert it == {
         'type': 'inbound-track', 'id': 'inbound-track:2:program-1',
         'timestamp': 1000, 'namespace': ['c', 'f'], 'trackName': 'program-1',
-        'sessionId': 'session:2', 'objectsReceived': 3, 'bytesReceived': 3948,
+        'sessionId': 'session:2', 'deliveryMode': 'subgroup',
+        'objectsReceived': 3, 'bytesReceived': 3948,
         'groupsReceived': 3, 'duplicateCount': 1,
         'largestLocation': {'group': 2, 'object': 0},
         'objectsLost': 3, 'objectsLate': 2,
@@ -443,6 +533,89 @@ def test_sub_media_feed_subscription_has_no_repair_count():
     sets = {s['id']: s for s in m(1000)}
     assert 'repairRequestCount' not in sets['subscription:1:4']
     assert 'duplicateCount' not in sets['inbound-track:1:live']
+
+
+def _subscribed(rid, **kw):
+    """A SubscribedTrack's subscription state, as a stub."""
+    now = time.monotonic()
+    fields = dict(request_id=rid, end=None, publish_done=None, forward=1,
+                  subscriber_priority=128, group_order=1,
+                  subscribed_at=now - 0.6, established_at=now - 0.4,
+                  first_object_at=now - 0.3)
+    fields.update(kw)
+    return _Stub(**fields)
+
+
+def test_sub_media_subscription_members_and_its_final_set():
+    """The values in effect, response and first-object times and pause
+    time from the track; once ended by PUBLISH_DONE, one final set with
+    its code and reason, then none; the inbound-track set goes on."""
+    m, sub, track, session = _swap_metrics()
+    track.__dict__.update(_subscribed(6, subscriber_priority=3,
+                                      group_order=2).__dict__)
+    s = {x['id']: x for x in m(1000)}['subscription:1:6']
+    assert (s['state'], s['paused'], s['priority'], s['groupOrder'],
+            s['totalPauseTime']) == ('active', False, 3, 'descending', 0.0)
+    rt = s['responseTime']
+    assert rt['count'] == 1 and rt['counts'][4] == 1
+    assert rt['min'] == rt['max'] == rt['sum'] and 0.19 < rt['sum'] < 0.21
+    assert 0.09 < s['firstObjectTime'] < 0.11
+    assert 'ended' not in s and 'errorCode' not in s
+    track.end = TrackEnd(TrackEndKind.DONE, 0x4, 'too\x00 far behind')
+    final = {x['id']: x for x in m(2000)}['subscription:1:6']
+    assert (final['state'], final['ended'], final['errorCode'],
+            final['reason']) == ('error', True, 4, 'too? far behind')
+    after = {x['id'] for x in m(3000)}
+    assert 'subscription:1:6' not in after
+    assert 'inbound-track:1:live' in after
+
+
+def test_sub_media_subscription_members_not_measured_are_left_out():
+    """A subscription taken from a PUBLISH has no responseTime; paused
+    from the start, its pause time runs; one cancelled or closed with the
+    session has no errorCode; a stub without the state has none of it."""
+    m, sub, track, session = _swap_metrics()
+    track.__dict__.update(_subscribed(6, subscribed_at=None, forward=0,
+                                      first_object_at=None).__dict__)
+    s = {x['id']: x for x in m(1000)}['subscription:1:6']
+    assert s['paused'] is True and s['totalPauseTime'] >= 0.4
+    assert not {'responseTime', 'firstObjectTime'} & set(s)
+    track.end = TrackEnd(TrackEndKind.SESSION_CLOSED, 0x10, 'gone')
+    final = {x['id']: x for x in m(2000)}['subscription:1:6']
+    assert final['ended'] and final['state'] == 'error'
+    assert not {'errorCode', 'reason', 'totalPauseTime'} & set(final)
+    bare = {x['id']: x for x in _swap_metrics()[0](1000)}
+    assert set(bare['subscription:1:6']) == {
+        'type', 'id', 'timestamp', 'namespace', 'trackName', 'sessionId',
+        'trackId', 'requestId', 'state', 'repairRequestCount'}
+
+
+def test_sub_media_inbound_stream_counts():
+    """streamsReset and groupsCompleted from the subscription's tally,
+    counted from when the sets began and on across a new track object;
+    groupsCompleted only for groups that came on streams; neither
+    through relay feeds."""
+    m, sub, old, session = _swap_metrics()
+    # The counts when the sets began.
+    m._base['live'] = (old, {'reset': 1, 'completed': 5}, {})
+    old.streams_reset, old.groups_completed = 3, 9
+    m.inbound.record('live', 0, 0, 10, 0)
+    it = {x['id']: x for x in m(1000)}['inbound-track:1:live']
+    assert (it['streamsReset'], it['groupsCompleted']) == (2, 4)
+    sub.tracks['live'] = new = _Stub(
+        order=MediaOrder(), repair_s=0, namespace='c/f', session=session,
+        request_id=8, end=None, publish_done=None, streams_reset=1,
+        groups_completed=2)
+    it = {x['id']: x for x in m(2000)}['inbound-track:1:live']
+    assert (it['streamsReset'], it['groupsCompleted']) == (3, 6)
+    m.inbound.record('live', 1, 0, 10, None)
+    it = {x['id']: x for x in m(3000)}['inbound-track:1:live']
+    assert it['deliveryMode'] == 'mixed' and 'groupsCompleted' not in it
+    assert it['streamsReset'] == 3
+    new.groups_completed = None
+    m.sub.feeds = _Stub(feeds={0: _Stub(session=session, sub=new)})
+    it = {x['id']: x for x in m(4000)}['inbound-track:1:live']
+    assert not {'streamsReset', 'groupsCompleted'} & set(it)
 
 
 async def test_a_write_cut_short_never_repeats_a_sequence():
@@ -709,12 +882,20 @@ def test_sub_media_playback_only_with_simulate_player():
     assert 'framesDecoded' not in video and 'framesReceived' not in video
 
 
+def _delivery(sent=0, size=0, groups=0, shed=0, expired=0, resets=0,
+              mapping=StreamMapping.PER_GROUP, priority=128):
+    return _Stub(objects_sent=sent, bytes_sent=size, groups_sent=groups,
+                 streams_reset=resets, mapping=mapping, priority=priority,
+                 lane=_Stub(shed=shed, expired=expired))
+
+
 def test_pub_media_sets():
     """outbound-track counts this session's deliveries; media-source has
     the catalog's frame size and the frames sent, with or without
     --simulate-player."""
     session = _Session(stats={'bytes_sent': 10})
-    delivery = _Stub(objects_sent=40, bytes_sent=4000)
+    delivery = _delivery(40, 4000, groups=4, shed=3, expired=2, resets=1,
+                         priority=2)
     track = _Stub(namespace='p/q', subscriptions=[
         _Stub(session=session, delivery=delivery)])
     catalog = Catalog.from_dict({'version': 1, 'tracks': [
@@ -734,7 +915,9 @@ def test_pub_media_sets():
     assert plain['outbound-track:1:video'] == {
         'type': 'outbound-track', 'id': 'outbound-track:1:video',
         'timestamp': 1000, 'namespace': ['p', 'q'], 'trackName': 'video',
-        'sessionId': 'session:1', 'objectsSent': 40, 'bytesSent': 4000}
+        'sessionId': 'session:1', 'deliveryMode': 'subgroup', 'priority': 2,
+        'objectsSent': 40, 'bytesSent': 4000, 'groupsSent': 4,
+        'objectsDropped': 5, 'streamsReset': 1}
     assert plain['media-source:1:video'] == {
         'type': 'media-source', 'id': 'media-source:1:video',
         'timestamp': 1000, 'trackId': 'outbound-track:1:video',
@@ -749,7 +932,7 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     """An MSFTS PSI change removes a track whose deliveries were
     counted: its outbound-track set is left out, the rest goes on."""
     session = _Session(stats={})
-    delivery = _Stub(objects_sent=4, bytes_sent=400)
+    delivery = _delivery(4, 400)
     track = _Stub(namespace='p/q', subscriptions=[
         _Stub(session=session, delivery=delivery)])
     pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
@@ -760,6 +943,33 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     pub.tracks['live-program-1'] = _Stub(namespace='p/q', subscriptions=[])
     ids = {s['id'] for s in m(2000)}
     assert 'session:1' in ids and 'outbound-track:1:live' not in ids
+
+
+def test_pub_media_outbound_counts_over_deliveries():
+    """A delivery that goes keeps counting in the set; one that sent
+    nothing adds no mode or priority; deliveryMode is mixed, and priority
+    left out, once objects went both ways and at two priorities."""
+    session = _Session(stats={})
+    sub = _Stub(session=session, delivery=_delivery(
+        10, 1000, groups=2, shed=1, resets=1, priority=1))
+    pub = _Stub(tracks={'audio': _Stub(namespace='p/q', subscriptions=[sub])},
+                catalog_track=_Stub(catalog=None))
+    m = pub_media._PubMetrics(_Stub(session=session, setup_s=None), 1, pub,
+                              {})
+
+    def track(now):
+        return {s['id']: s for s in m(now)}['outbound-track:1:audio']
+    one = track(1000)
+    assert (one['deliveryMode'], one['priority']) == ('subgroup', 1)
+    sub.delivery = _delivery(priority=7, mapping=StreamMapping.DATAGRAM)
+    two = track(2000)
+    assert (two['deliveryMode'], two['priority'], two['objectsSent'],
+            two['groupsSent'], two['objectsDropped'],
+            two['streamsReset']) == ('subgroup', 1, 10, 2, 1, 1)
+    sub.delivery.objects_sent = sub.delivery.groups_sent = 5
+    three = track(3000)
+    assert three['deliveryMode'] == 'mixed' and 'priority' not in three
+    assert (three['objectsSent'], three['groupsSent']) == (15, 7)
 
 
 def _counted():
@@ -1274,6 +1484,49 @@ async def test_pub_media_mp4_source_sets_through_the_relay(
     for a in sets['audio']:
         assert set(a) == _SOURCE_KEYS
         assert a['bitrate'] == src.audio.avg_bitrate > 0
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
+                                                     tmp_path, use_quic):
+    """An mp4's video and audio, two tracks on each session: each
+    outbound-track, inbound-track and subscription set has its own
+    delivery mode, priority, groups and stream counts, settings in effect
+    and times; both session sets their start and GOAWAY count."""
+    clip = _encode(tmp_path / 'c.mp4', 'mp4')
+    port = _procs.free_udp_port()
+    watch, _ = await _run_both(monkeypatch, reporters, port, use_quic, 22,
+                               pub_extra=['--mp4', clip, '--loop'])
+    last = {r.role: {s['id']: s for s in watch.reports[r.reporter_id][-1][
+        'sets']} for r in reporters}
+    for sets in last.values():
+        own = sets['session:1']
+        assert own['startedAt'] <= own['timestamp'] and own['goawayCount'] == 0
+    pub, sub = last['publisher'], last['subscriber']
+    prios = set()
+    for name in ('video', 'audio'):
+        ot = pub[f'outbound-track:1:{name}']
+        assert ot['deliveryMode'] == 'subgroup', name
+        assert 0 < ot['groupsSent'] <= ot['objectsSent'], name
+        assert (ot['objectsDropped'], ot['streamsReset']) == (0, 0), name
+        prios.add(ot['priority'])
+        it = sub[f'inbound-track:1:{name}']
+        assert it['deliveryMode'] == 'subgroup', name
+        assert it['streamsReset'] == 0, name
+        assert 0 < it['groupsCompleted'] <= it['groupsReceived'], name
+    # Audio and video go at their own publisher priorities.
+    assert len(prios) == 2
+    subscriptions = [s for s in sub.values() if s['type'] == 'subscription']
+    assert sorted(s['trackId'] for s in subscriptions) == [
+        'inbound-track:1:audio', 'inbound-track:1:video']
+    assert len({s['requestId'] for s in subscriptions}) == 2
+    for s in subscriptions:
+        assert (s['state'], s['paused'], s['priority'], s['groupOrder'],
+                s['totalPauseTime']) == ('active', False, 128, 'ascending',
+                                         0.0)
+        assert s['responseTime']['count'] == 1
+        assert 0 <= s['firstObjectTime'] < 5
 
 
 @requires_certs

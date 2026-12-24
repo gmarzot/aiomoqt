@@ -454,12 +454,12 @@ def _reset_codes(session):
     codes = {}
     cleanup = session._cleanup_stream
 
-    def spy(sid, code=0, reset_code=0):
+    def spy(sid, code=0, reset_code=0, **kw):
         parser = getattr(session._data_streams.get(sid), "parser", None)
         if isinstance(parser, FetchHeader) and code:
             codes[parser.request_id] = canonical_stream_reset(
                 reset_code, session._profile)
-        return cleanup(sid, code, reset_code)
+        return cleanup(sid, code, reset_code, **kw)
     session._cleanup_stream = spy
     return codes
 

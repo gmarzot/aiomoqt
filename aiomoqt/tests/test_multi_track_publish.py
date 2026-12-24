@@ -1,6 +1,6 @@
 """Several PublishedTracks on one session: PUBLISH_OK, SUBSCRIBE and
-updates reach the track they address, and every SUBSCRIBE gets a
-terminal reply.
+updates reach the track they address, every SUBSCRIBE gets a terminal
+reply, and each track's stream counts at both ends are its own.
 """
 import asyncio
 import contextlib
@@ -13,12 +13,13 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import SendLane
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.server import MOQTServer
-from aiomoqt.track import PublishedTrack
+from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (
-    MOQTMessageType, MOQTRequestError, RequestErrorCode,
+    GroupOrder, MOQTMessageType, MOQTRequestError, RequestErrorCode,
 )
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._procs import free_udp_port
 
 pytestmark = requires_certs
 
@@ -446,3 +447,71 @@ async def test_lane_order_with_and_without_write_through(
         for group, oid in seen[alias]:
             by_group.setdefault(group, []).append(oid)
         assert by_group == {g: list(range(8)) for g in range(12)}
+
+
+class _Groups(PublishedTrack):
+    """Three groups of three objects, each group's last ending it; with
+    `cut`, group 1 is reset after its first object."""
+
+    cut = False
+
+    async def produce(self, out):
+        for group in range(3):
+            for oid in range(3):
+                await out.write(group, oid, bytes(self.object_size),
+                                group_start=oid == 0, end_of_group=oid == 2)
+                if self.cut and group == 1 and oid == 0:
+                    await asyncio.sleep(0.05)
+                    out.reset_group()
+                await asyncio.sleep(0.01)
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_each_tracks_stream_counts_and_subscription(draft, use_quic):
+    """Two tracks on one session, one with a group reset part-way: each
+    publisher delivery counts its own groups sent, streams reset and
+    objects dropped, and each SubscribedTrack its own streams reset,
+    groups received whole, values in effect and times."""
+    rx = _Receiver()
+    async with _loopback(free_udp_port(), draft, rx,
+                         use_quic=use_quic) as session:
+        whole = _Groups(session, namespace=_NS, trackname="whole",
+                        object_size=100)
+        cut = _Groups(session, namespace=_NS, trackname="cut",
+                      object_size=200)
+        cut.cut = True
+        for track in (whole, cut):
+            track.attach()
+        await session.publish_namespace(namespace=_NS, wait_response=True)
+        subs = {}
+        for name, kw in (("whole", {"priority": 5,
+                                    "group_order": GroupOrder.DESCENDING}),
+                         ("cut", {})):
+            sub = SubscribedTrack(rx.session, _NS, name,
+                                  on_object=lambda *a: None)
+            sub._quiet = True
+            await sub.subscribe(timeout=5, **kw)
+            subs[name] = sub
+        done = await _until(lambda: subs["whole"].groups_completed == 3
+                            and subs["cut"].groups_completed == 2
+                            and subs["cut"].streams_reset == 1)
+        got = {n: (s.groups_completed, s.streams_reset)
+               for n, s in subs.items()}
+        assert done, f"(groups whole, streams reset) per track: {got}"
+        await asyncio.sleep(0.1)
+        assert got == {"whole": (3, 0), "cut": (2, 1)}
+        for name, (prio, order) in (("whole", (5, 2)), ("cut", (128, 1))):
+            s = subs[name]
+            assert (s.forward, s.subscriber_priority, s.group_order) == (
+                1, prio, order), name
+            assert (s.subscribed_at <= s.established_at
+                    <= s.first_object_at), name
+        sent = {t.trackname: t.subscriptions[0].delivery
+                for t in (whole, cut)}
+        assert {n: (d.groups_sent, d.streams_reset, d.lane.shed,
+                    d.lane.expired) for n, d in sent.items()} == {
+            "whole": (3, 0, 0, 0), "cut": (3, 1, 2, 0)}
+        assert {d.objects_sent for d in sent.values()} == {9, 7}
