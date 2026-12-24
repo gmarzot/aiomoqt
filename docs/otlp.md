@@ -170,6 +170,9 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   values and `ended: true`, and then no more; so is a track the relay no
   longer holds. A session's last transport counters are those last read
   when its connection has none left.
+- A set's `timestamp` is when its members were read, which can be up to a
+  sample interval before the report's `generatedAt`: rates between two values
+  of a set are taken over their timestamps.
 - Members the relay does not measure are left out, never sent as 0. No set
   holds an address, and a close `reason` has its addresses removed.
 
