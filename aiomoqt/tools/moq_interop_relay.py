@@ -10103,8 +10103,9 @@ def _start_log_dir(log_dir: str) -> None:
 def _start_otlp(args) -> None:
     """--otlp: send the log and the sessions' events to a collector, and
     with --collect-session-analytics the clients' reports. With
-    --records-file the events and reports are records too; without --otlp
-    they are only records."""
+    --records-file the events and reports are records too, and each
+    session's close gives the sampler its final row; without --otlp they
+    are only records."""
     global _events, _client_reports
     from aiomoqt.tools.relay_events import RelayEvents
     from aiomoqt.utils import otlp
@@ -10121,6 +10122,7 @@ def _start_otlp(args) -> None:
         sys.exit(f"error: --otlp: {e}")
     if _records is not None:
         _records.open(_events.boot_id, _events.started, _events.resource)
+        _events.on_close = _relay_sampler().session_ended
     if args.collect_session_analytics:
         from aiomoqt.tools.relay_client_reports import ClientReports
         _client_reports = ClientReports(

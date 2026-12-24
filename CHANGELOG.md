@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay's records (`--records-file`) give each session that closes a final `sessions` row in the next sample, with `ended`, the close's `error_code` and `reason`, and its counters as read at the close (path figures as last read when the connection closed first).
+- aiomoqt-relay's records (`--records-file`) give each session's client reports dropped as too fast, too big and while paused (`reports_too_fast`, `reports_too_big`, `reports_paused`).
 - `transport` metric sets carry `packetsSent` and `packetsReceived`, the connection's packet counts from aiopquic's `path_quality()` (`packets_sent`, `packets_received`, aiopquic 0.8.0rc7 on), absent with older aiopquic.
 - aiomoqt-relay's `subscription` sets (`.session/analytics`, `--otlp`) carry the `priority` and `groupOrder` in effect, as draft-marzot-moq-client-analytics defines them: a subscription that asks for the publisher's group order has the one its SUBSCRIBE_OK or PUBLISH carries, which `.session/analytics` left out and `--otlp` could give as `ascending`, and one a PUBLISH makes without a priority has 128, which `--otlp` left out.
 - A metric set's `timestamp` is when its members were read, as draft-marzot-moq-client-analytics defines it, no longer the report's time: `transport` sets take the time of their path figures (aiopquic `path_quality()` `time_us`), and aiomoqt-relay's sets from its telemetry sample take the sample's. Rates between consecutive sets jumped with the figures' age (0.18 to 0.68 Mb/s for a steady 0.44 Mb/s).
