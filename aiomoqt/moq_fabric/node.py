@@ -41,6 +41,7 @@ from aiopquic.quic.events import (ConnectionTerminated, DatagramFrameReceived,
                                   StopSendingReceived, StreamReset)
 
 from aiomoqt.messages import ObjectStatus
+from aiomoqt.moq_fabric.channel import NodeChannels
 from aiomoqt.moq_fabric.hashing import (fresh_node_id, libstdcxx_hash,
                                      node_id_format,
                                      node_id_parse, track_hashes)
@@ -891,6 +892,9 @@ class FabricNode:
         # Session id -> configured metric (set_session_metric).
         self._session_metric: Dict[int, int] = {}
         self.transit: Optional[Transit] = Transit(self) if transit else None
+        # Channels this node opens or ends; a leaf refuses channels.
+        self.channels: Optional[NodeChannels] = (
+            NodeChannels(self) if transit else None)
         self._tasks: Set[asyncio.Task] = set()
         self._protocols: Dict[int, _PeerProtocol] = {}
         self._next_session = 1
@@ -965,6 +969,8 @@ class FabricNode:
         for session in list(self.sessions.values()):
             if session.state != "closed":
                 self._close_session(session, "node stopped")
+        if self.channels is not None:
+            self.channels.close()
         if self._own_engine and self._engine is not None:
             self._engine.close()
             self._engine = None
@@ -1096,6 +1102,7 @@ class FabricNode:
                          event: StopSendingReceived) -> None:
         if proto.session is not None and self.transit is not None:
             self.transit.stream_stopped(proto.session, event.stream_id)
+            self.channels.stopped(proto.session.id, event.stream_id)
 
     def _refuse_channel(self, session: PeerSession, stream_id: int) -> None:
         """This node serves no channels: the sender is told to stop."""
@@ -1262,6 +1269,8 @@ class FabricNode:
         for sub in subs:
             self._learned_subscribe(sub)
         self._session_metric.pop(session.id, None)
+        if self.channels is not None:
+            self.channels.session_closed(session.id)
         if not self._stopping:
             if self.transit is not None:
                 self.transit.session_closed(session, nodes)

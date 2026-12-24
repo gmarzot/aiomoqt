@@ -120,11 +120,19 @@ def _ring_full_once(session):
     real = quic.send_stream_data
     seen = set()
     loop = asyncio.get_running_loop()
+    ring = getattr(quic._transport, "tx_event_ring_drain_event", None)
+
+    def drained(stream_id):
+        quic.get_tx_data_drain_event(stream_id).set()
+        # A full TX event ring wakes on the connection's ring event,
+        # where aiopquic has one.
+        if ring is not None:
+            ring.set()
 
     def send(stream_id, data, end_stream=False, **kw):
         if stream_id % 4 == 3 and stream_id not in seen:
             seen.add(stream_id)
-            loop.call_later(0.005, quic.get_tx_data_drain_event(stream_id).set)
+            loop.call_later(0.005, drained, stream_id)
             raise BufferError("TX event ring full")
         return real(stream_id, data, end_stream=end_stream, **kw)
     quic.send_stream_data = send
