@@ -20,7 +20,8 @@ from aiomoqt.messages.namespace import (
 from aiomoqt.delivery import StreamMapping, SubgroupDelivery
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
-    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsTrack, SessionAnalytics,
+    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
+    SessionAnalytics,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -131,9 +132,9 @@ def _conforms(value, required, optional):
     assert all(rules[k](v) for k, v in value.items() if k in rules), value
 
 
-def check_report(report):
-    """`report` conforms to the drafts' CDDL and holds only the sets a
-    relay may send its peer about their session; returns them by type."""
+def check_shape(report):
+    """`report`, its request and its reporter conform to the drafts' CDDL;
+    its sets are not looked at."""
     _conforms(report, _REPORT, {"sequence": _uint,
                                 "guidance": lambda v: type(v) is dict,
                                 "reportRequest": lambda v: type(v) is dict})
@@ -143,6 +144,12 @@ def check_report(report):
         "relay": lambda v: v is True, "displayName": _text,
         "userId": _text, "client": lambda v: type(v) is dict,
         "location": lambda v: type(v) is dict})
+
+
+def check_report(report):
+    """`report` conforms to the drafts' CDDL and holds only the sets a
+    relay may send its peer about their session; returns them by type."""
+    check_shape(report)
     by_type = {"session": [], "transport": [], "subscription": []}
     for s in report["sets"]:
         _conforms(s, _SET_COMMON, {**_SET_OPTIONAL, **_CDDL[s["type"]]})
@@ -695,6 +702,39 @@ async def test_a_request_picks_the_sets():
                                                        "transport"]
 
 
+def _kinds(report):
+    """Set types, for sets check_report does not know."""
+    return [s["type"] for s in report["sets"]]
+
+
+_PLAYBACK = {"type": "playback", "id": "playback:1:2", "timestamp": 1000,
+             "sessionId": "session:1"}
+_INBOUND = {"type": "inbound-track", "id": "inbound-track:1:2",
+            "timestamp": 1000, "sessionId": "session:1"}
+
+
+async def test_a_request_gets_the_sets_it_names_and_no_others():
+    """Of what `sets` gives, only the types asked for, with the session
+    set always; without metricSets, all of a full report's."""
+    given = [_SUBSCRIPTION, _PLAYBACK, _INBOUND]
+    session = _fake_session(pq=_PQ, sets=given, full=True)
+    track = AnalyticsTrack(session)
+    assert _kinds(track.report(1)) == [
+        "session", "transport", "subscription", "playback", "inbound-track"]
+    for asked, want in (
+            (["playback"], ["session", "playback"]),
+            (["subscription"], ["session", "subscription"]),
+            (["transport", "inbound-track"],
+             ["session", "transport", "inbound-track"]),
+            (["session", "playback", "media-source"],
+             ["session", "playback"]),
+            (["environment"], ["session"])):
+        _take(session, {"metricSets": asked})
+        assert _kinds(track.report(2)) == want, asked
+    _take(session, {})
+    assert len(_kinds(track.report(3))) == 5
+
+
 async def test_a_request_lengthens_the_interval():
     session = _fake_session()
     track = AnalyticsTrack(session)
@@ -790,6 +830,31 @@ async def test_our_request_is_in_every_report():
         assert _types(report) == _ALL
     session.report_request = None
     assert "reportRequest" not in track.report(2)
+
+
+async def test_a_withdrawn_offer_carries_only_our_request():
+    """A client's PUBLISHed track, the server's request withdrawn: reports
+    without metric sets, with the client's request, at its own interval;
+    asked again, the sets asked for. The track the server subscribes to
+    keeps its sets."""
+    session = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION], full=True,
+                            _is_client=True)
+    mine = session.report_request = {"metricSets": ["session"],
+                                     "reportInterval": 3000}
+    offer, served = AnalyticsOffer(session), AnalyticsTrack(session)
+    asked = {"metricSets": ["transport"], "reportInterval": 4000}
+    _take(session, asked)
+    assert _types(offer.report(1)) == ["session", "transport"]
+    assert offer.interval == 4
+    _take(session, {})
+    for _ in range(2):
+        bare = json.loads(offer.payload())
+        check_shape(bare)
+        assert bare["sets"] == [] and bare["reportRequest"] == mine
+        assert offer.interval == REPORT_INTERVAL_S and offer._sets == 0
+    assert _types(served.report(2)) == _ALL
+    _take(session, asked)
+    assert _types(offer.report(3)) == ["session", "transport"]
 
 
 async def test_the_reporter_is_a_relay_only_as_the_server():
@@ -1263,6 +1328,32 @@ async def test_reports_keep_one_group_beside_the_metrics_track(draft,
         assert sum(lane.writer.stream_count for lane in lanes) == 1
         lanes = end._metrics_track._out.lanes
         assert sum(lane.writer.stream_count for lane in lanes) >= len(metrics)
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
+                                                           use_quic):
+    """Two viewers on one relay asking for different sets: each gets the
+    session set and those it names, nothing else."""
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.1,
+                       sets="full") as connect,
+                connect() as s1, connect() as s2):
+        connect.server.session_analytics.sets = (
+            lambda *_: [dict(_SUBSCRIPTION), dict(_PLAYBACK)])
+        viewers = [await _Viewer(s).follow() for s in (s1, s2)]
+        await asyncio.gather(*(v.next(1, 0.1) for v in viewers))
+        asked = (["playback"], ["transport", "subscription"])
+        for v, sets in zip(viewers, asked):
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": sets})
+        marks = [len(v.reports) for v in viewers]
+        # The first after the request may have been built before it.
+        await asyncio.gather(*(v.next(3, 0.1) for v in viewers))
+        got = [{tuple(_kinds(r)) for r in v.reports[k + 1:]}
+               for v, k in zip(viewers, marks)]
+        assert got == [{("session", "playback")},
+                       {("session", "transport", "subscription")}], got
 
 
 @requires_certs

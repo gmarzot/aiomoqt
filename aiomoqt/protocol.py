@@ -498,7 +498,8 @@ class _MOQTSessionMixin:
     # admission until it is refused or ends.
     _analytics_publish: Optional[int] = None
     # Client: our `.session/analytics` PUBLISHed at the server's request
-    # (an AnalyticsOffer) until withdrawn; once refused, not offered again.
+    # (an AnalyticsOffer), until withdrawn while report_request is None;
+    # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
     # Admission refused the session: its close line is DEBUG.
@@ -519,9 +520,8 @@ class _MOQTSessionMixin:
     _peer_addr: Optional[Tuple[str, int]] = None
     # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
     session_uid: Optional[int] = None
-    # Sent as `reportRequest` in each report on this end's
-    # `.session/analytics` track: the peer's reports this end asks for.
-    report_request: Optional[Dict[str, Any]] = None
+    # Behind the report_request property.
+    _report_request: Optional[Dict[str, Any]] = None
     # The peer's latest `reportRequest`, for this end's analytics track.
     peer_report_request: Optional[Dict[str, Any]] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
@@ -547,6 +547,21 @@ class _MOQTSessionMixin:
     def _remote_role(self) -> str:
         """The other end's role, for log lines and close reasons."""
         return "server" if self._is_client else "client"
+
+    @property
+    def report_request(self) -> Optional[Dict[str, Any]]:
+        """Sent as `reportRequest` in each report on this end's
+        `.session/analytics` track: the peer's reports this end asks for.
+        On a client, None ends our PUBLISH of the track once the server no
+        longer asks for it."""
+        return self._report_request
+
+    @report_request.setter
+    def report_request(self, request: Optional[Dict[str, Any]]) -> None:
+        self._report_request = request
+        if (request is None and self._analytics_offer is not None
+                and self.peer_report_request is None):
+            self._end_analytics_offer("our session analytics request cleared")
 
     def set_peer_report_request(self, request: Any) -> bool:
         """Take the peer's `reportRequest`; `{}` withdraws it. False, and
@@ -1340,19 +1355,29 @@ class _MOQTSessionMixin:
         """Follow the `reportRequest` in one of the server's reports."""
         from .session_analytics import NO_REQUEST, report_request
         request = report_request(bytes(payload))
+        before = self.peer_report_request
         if request is NO_REQUEST or not self.set_peer_report_request(request):
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
         if asked is None:
-            # {}: the server no longer asks.
-            if offer is not None:
-                self._analytics_offer = None
+            # {}: the server no longer asks. Our own request keeps the
+            # PUBLISH, its reports without metric sets.
+            if offer is None:
+                return
+            if self.report_request is None:
+                self._end_analytics_offer("session analytics request "
+                                          "withdrawn")
+            elif before is not None:
                 control_log.info("MOQT: session analytics request withdrawn, "
-                                 "ending our PUBLISH")
-                offer.end()
+                                 "our PUBLISH carries only our request")
             return
-        if (offer is not None or self._analytics_refused
+        if offer is not None:
+            if before is None:
+                control_log.info("MOQT: session analytics asked for again, "
+                                 "our PUBLISH carries them")
+            return
+        if (self._analytics_refused
                 or "connectionURI" in asked or "connectionUri" in asked
                 or self._moqt_session_closed.done()):
             return
@@ -1365,6 +1390,12 @@ class _MOQTSessionMixin:
         task = self._loop.create_task(offer.offer())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _end_analytics_offer(self, why: str) -> None:
+        """PUBLISH_DONE on our AnalyticsOffer."""
+        offer, self._analytics_offer = self._analytics_offer, None
+        control_log.info(f"MOQT: {why}, ending our PUBLISH")
+        offer.end()
 
     def _analytics_offer_refused(self, offer, error: Exception) -> None:
         if self._analytics_offer is offer:

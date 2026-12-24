@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- A client's `.session/analytics` PUBLISHed at the server's request outlives the server's `reportRequest: {}` while the client's own `report_request` is set: its reports carry that request and no metric sets until the server asks again, and setting `report_request` to None meanwhile ends it with PUBLISH_DONE. It ended on `{}` whatever the client asked.
+- A `.session/analytics` report that follows the peer's `reportRequest` carries its `session` set and, of the others, only the types `metricSets` names: any set the reporter has, where `subscription` used to bring every set `SessionAnalytics.sets` gives and other names none.
 - Control messages crossing the wire (`MOQT send:`, `control message parsed:`) log at DEBUG, except a received GOAWAY: at INFO a session logs its setup, request outcomes and close. Setup complete names the peer's address, and aiomoqt-relay's separate `relay: session ... from` line is gone. Requests a session's close ends, and the relay's `.session/analytics` PUBLISH_DONE, log at DEBUG; a server's default refusal of an unknown track logs one INFO line.
 - aiomoqt-relay `--guard` checks a SUBSCRIBE, PUBLISH or namespace request against running per-address totals; it summed over every session from the address, about 0.3 ms a request with 500 sessions behind one address. Limits and decisions are unchanged.
 - aiomoqt-relay finds a departing session's subscriptions, send lanes and stopped streams on each track by the session; it went through every subscriber of every track, so each close or unsubscribe cost time in proportion to the audience.
