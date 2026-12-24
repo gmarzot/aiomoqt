@@ -318,6 +318,14 @@ class Mp4VideoTrack(_TrackReader):
         dur = sum(c * delta for c, delta in self._stts)
         return round(total * self.timescale / dur, 2) if dur else None
 
+    @property
+    def key_frame_interval(self) -> Optional[float]:
+        """Mean seconds between sync samples: the track's duration over
+        their count."""
+        dur = sum(c * delta for c, delta in self._stts)
+        keys = len(self._sizes) if self._sync is None else len(self._sync)
+        return round(dur / self.timescale / keys, 3) if dur and keys else None
+
 
 def _read_descriptor(d: bytes, pos: int):
     """MPEG-4 descriptor: tag byte + 7-bit-continued length."""

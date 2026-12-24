@@ -990,6 +990,7 @@ class _LiveVideo:
             self.width, self.height = sps_dimensions(asm.sps)
         self.fps = None
         self.avg_bitrate = None
+        self.key_frame_interval: Optional[float] = None
 
 
 def _stdin():
@@ -2261,17 +2262,19 @@ class _PubMetrics:
     """--analytics: the publisher metric sets of the endpoint's session
     `n`, counted from when this is made: session, transport, and per
     media track outbound-track (what this session was sent) and
-    media-source (what the source gave). With `simulate`, the values
-    modelled from object counts and the catalog too: frames, key frames,
-    frame rate and frame size."""
+    media-source (what the source gives: the catalog entry's codec,
+    bitrate, frame size and rate, `sources`' members over those, and the
+    frames and key frames sent). With `simulate`, a frame rate modelled
+    from the object rate where the source gives none."""
 
     def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
-                 simulate: bool = False):
+                 simulate: bool = False,
+                 sources: Optional[Dict[str, dict]] = None):
         self.session, self.n = ep.session, n
         self.sessions = analytics.SessionSets(ep.session, n, ep.setup_s)
         self.pub, self.stats, self.simulate = pub, stats, simulate
+        self.sources = sources or {}
         self.sent = _RelaySent([ep])
-        self._rates: Dict[str, analytics.Rate] = {}
         self._frames: Dict[str, tuple] = {}
         # name -> (objects, groups) the source gave before this was made.
         self._base = {name: (st.objects, st.groups)
@@ -2294,40 +2297,69 @@ class _PubMetrics:
             entry = catalog.find(name) if catalog is not None else None
             if entry is None or name not in self.pub.tracks:
                 continue
-            rate = self._rates.setdefault(name, analytics.Rate())
             media = dict(
                 trackId=analytics.label('outbound-track', n, name),
-                kind=entry.role, codec=entry.codec,
-                bitrate=rate.take(st.bytes, now_ms))
-            video = (entry.role == 'video'
-                     and entry.packaging != PACKAGING_MPEG2TS)
-            if self.simulate and video:
+                kind=entry.role, codec=entry.codec, bitrate=entry.bitrate)
+            if entry.role == 'video':
+                media.update(frameWidth=entry.width, frameHeight=entry.height,
+                             framesPerSecond=entry.framerate)
+            # An mpeg2ts object is a run of packets, not a frame.
+            if entry.role == 'video' and entry.packaging != PACKAGING_MPEG2TS:
                 objects, groups = self._base.setdefault(name, (0, 0))
-                fps = None
-                last = self._frames.get(name)
-                if last is not None and now_ms > last[1]:
-                    fps = (st.objects - last[0]) * 1000 / (now_ms - last[1])
-                self._frames[name] = (st.objects, now_ms)
                 media.update(framesEncoded=st.objects - objects,
-                             keyFramesEncoded=st.groups - groups,
-                             framesPerSecond=fps, frameWidth=entry.width,
-                             frameHeight=entry.height)
+                             keyFramesEncoded=st.groups - groups)
+                if self.simulate and entry.framerate is None:
+                    media['framesPerSecond'] = self._object_rate(
+                        name, st, now_ms)
+            media.update(self.sources.get(name, ()))
             sets.append(analytics.metric_set(
                 'media-source', analytics.label('media-source', n, name),
                 now_ms, **media))
         return sets
 
+    def _object_rate(self, name: str, st: _TrackStats,
+                     now_ms: int) -> Optional[float]:
+        """Objects sent per second since the last call for `name`."""
+        last = self._frames.get(name)
+        self._frames[name] = (st.objects, now_ms)
+        if last is None or now_ms <= last[1]:
+            return None
+        return (st.objects - last[0]) * 1000 / (now_ms - last[1])
+
+
+def _source_members(args, videos: list,
+                    ingest: Optional[Ingest]) -> Dict[str, dict]:
+    """--analytics: media-source members a track's source gives beyond
+    its catalog entry, by track name: the video's key-frame interval, and
+    no bitrate where the catalog's stands in for one the source lacks."""
+    if ingest is not None:
+        return {t.name: {'bitrate': None} for t in ingest.tracks
+                if t.bitrate is None}
+    explicit = _as_list(getattr(args, 'catalog_bitrate', None))
+    out: Dict[str, dict] = {}
+    for i, v in enumerate(videos):
+        m = out[_video_name(i)] = {}
+        if v.key_frame_interval is not None:
+            m['keyFrameInterval'] = v.key_frame_interval
+        if (not getattr(args, 'ts', None) and i >= len(explicit)
+                and v.avg_bitrate is None):
+            m['bitrate'] = None
+    return out
+
 
 async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
-                           args) -> None:
+                           args, sources: Optional[Dict[str, dict]] = None
+                           ) -> None:
     """--analytics: report on the endpoint's session, as the same
-    reporter as on its sessions before."""
+    reporter as on its sessions before; `sources` as _PubMetrics takes
+    it."""
     if not args.analytics or ep.session is None:
         return
     ep.sessions += 1
     r = analytics.AnalyticsReporter(
         ep.session, _analytics_namespace(args), 'publisher',
-        _PubMetrics(ep, ep.sessions, pub, stats, args.simulate_player),
+        _PubMetrics(ep, ep.sessions, pub, stats, args.simulate_player,
+                    sources),
         track=args.analytics_track, interval_ms=args.analytics_interval,
         reporter_id=ep.reporter_id, sequence=ep.sequence,
         simulated=args.simulate_player)
@@ -2984,8 +3016,10 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
         videos, ts_audio = ts[3], ts[4]
         if args.ts_cadence is not None:
             ts[1].clock.hold()
+            c = args.ts_cadence
             for v in videos:
-                v.fps = args.ts_cadence.framerate
+                v.fps = c.framerate
+                v.key_frame_interval = round(float(c.gop / c.fps), 3)
         if ts_audio is None:
             args.no_audio = True
     video = videos[0] if videos else None
@@ -3019,6 +3053,7 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
     # Republished catalogs are this object, so the entry stays in them.
     if args.analytics and catalog is not None:
         catalog.publishTracks = [_analytics_track(args)]
+    sources = _source_members(args, videos, ingest)
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
                      if reader else ([], None))
@@ -3231,7 +3266,7 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
                 await pub.start(**start)
         print("  publishing...")
         for ep in up:
-            await _start_analytics(ep, pub, stats, args)
+            await _start_analytics(ep, pub, stats, args, sources)
         if events is not None:
             events.emit('ready', endpoints=ready)
             if args.timestamp_mapping:
@@ -3282,7 +3317,7 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
                         fut.result()
                         live[asyncio.ensure_future(ep.lost())] = ep
                         print(f"  reconnected: {ep.url} (draft-{ep.draft})")
-                        await _start_analytics(ep, pub, stats, args)
+                        await _start_analytics(ep, pub, stats, args, sources)
                         if events is not None:
                             events.emit('endpoint_up', url=ep.url,
                                         draft=ep.draft)
