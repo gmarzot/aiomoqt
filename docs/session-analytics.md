@@ -153,6 +153,17 @@ server's `.session/analytics`, it answers their `reportRequest`:
 That PUBLISH is the only one a client sends in `.session`; any other
 still raises ValueError.
 
+`pub_media` and `sub_media` do this with `--session-analytics` (off by
+default) on every session they open to a relay, reconnects, GOAWAY moves
+and `--ha` relays included. Beside the `session`, `transport` and
+`requests` sets, their reports carry the tool's own: `pub_media`'s
+`outbound-track` and `media-source`, `sub_media`'s `inbound-track`,
+`subscription` and `inbound-media`, as their `--analytics` reports do
+(`aiomoqt/media/README.md`) but without `--simulate-player` values, from
+when publishing starts or the catalog's tracks are subscribed. Each
+session is a reporter of its own, its set ids carrying N = 1. The catalog
+route (`--analytics`) is separate; both can be on.
+
 In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest.
 
