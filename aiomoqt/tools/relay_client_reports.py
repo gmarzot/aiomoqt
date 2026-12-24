@@ -36,6 +36,9 @@ FALLBACK_INTERVALS = 2
 
 # Largest report object handed on; larger ones are dropped and counted.
 MAX_REPORT_BYTES = 256 << 10
+# Reports on a PUBLISH taken back to back, one more each half interval
+# asked; a client's final sets often follow its last report closely.
+REPORT_BURST = 4
 
 
 class ReportSink(Protocol):
@@ -52,7 +55,7 @@ class _Collection:
 
     __slots__ = ("session_id", "session_uid", "request_id", "subscribed",
                  "published", "forward", "task", "timer", "stopped", "last",
-                 "dropped", "bad_requests", "too_fast")
+                 "tokens", "dropped", "bad_requests", "too_fast")
 
     def __init__(self, session_id: int, session_uid: Optional[int] = None):
         self.session_id = session_id
@@ -69,8 +72,9 @@ class _Collection:
         self.timer: Optional[asyncio.TimerHandle] = None
         # stop(): the relay's request is withdrawn.
         self.stopped = False
-        # When the last report on the PUBLISH was taken, on the clock.
+        # Reports on the PUBLISH that may come now, as of `last`.
         self.last = -math.inf
+        self.tokens = 0.0
         self.dropped = 0
         self.bad_requests = 0
         self.too_fast = 0
@@ -87,8 +91,9 @@ class ClientReports:
     for.
 
     Dropped and counted: `dropped`, objects over `max_bytes`; on a
-    PUBLISH, `too_fast`, reports less than half the interval the relay
-    asks for after the last, and `paused`, reports while `forward` is 0."""
+    PUBLISH, `too_fast`, reports past REPORT_BURST back to back and one
+    each half the interval the relay asks for, and `paused`, reports while
+    `forward` is 0."""
 
     def __init__(self, sink: ReportSink, max_bytes: int = MAX_REPORT_BYTES,
                  mode: str = PUBLISH,
@@ -304,10 +309,14 @@ class ClientReports:
                     self.paused += 1
                     return
                 now = clock()
-                if now - c.last < _min_gap(session):
+                tokens = min(REPORT_BURST, c.tokens
+                             + (now - c.last) / _min_gap(session))
+                c.last = now
+                if tokens < 1:
+                    c.tokens = tokens
                     self._too_fast(c)
                     return
-                c.last = now
+                c.tokens = tokens - 1
             elif c.published is not None:
                 # The client's PUBLISH holds the track.
                 return
@@ -345,8 +354,8 @@ class ClientReports:
         c.too_fast += 1
         if c.too_fast == 1:
             logger.info(f"relay: session {c.session_id}: session analytics "
-                        f"report dropped, under half the interval asked for "
-                        f"after the last")
+                        f"report dropped, more than one each half the "
+                        f"interval asked for")
 
     def _ended(self, session: Any, c: _Collection, why: str) -> None:
         if self.sessions.get(session) is c:
@@ -369,6 +378,5 @@ def _interval(session: Any) -> float:
 
 
 def _min_gap(session: Any) -> float:
-    """Seconds under which a report on a PUBLISH follows the last too
-    soon."""
+    """Seconds in which one more report on a PUBLISH may come."""
     return _interval(session) / 2

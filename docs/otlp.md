@@ -214,9 +214,10 @@ arrival. Attributes: `report.relay` (false),
 `--otlp-session-uid`, `session_uid`.
 
 - An object over 256 KiB is dropped, with one INFO line per session.
-- On a PUBLISH, a report that comes less than half the requested
-  `reportInterval` after the last one taken is dropped, with one INFO line
-  per session.
+- On a PUBLISH, up to 4 reports are taken back to back, then one more
+  each half the requested `reportInterval`; a report past that is dropped,
+  with one INFO line per session. A final report that closely follows the
+  last periodic one is taken.
 - The relay takes one PUBLISH of the track per session at a time; it goes
   to the collector only, never into the relay's tracks. A client that ends
   it may PUBLISH again. With `--auth-key`, a token must permit PUBLISH to

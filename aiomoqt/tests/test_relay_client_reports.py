@@ -23,9 +23,10 @@ from aiomoqt.session_analytics import (
     AnalyticsOffer, AnalyticsTrack, SessionAnalytics,
 )
 from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.tools import relay_client_reports
 from aiomoqt.tools.relay_client_reports import (
-    MAX_REPORT_BYTES, PUBLISH, PUBLISH_THEN_SUBSCRIBE, SUBSCRIBE,
-    ClientReports, _Collection,
+    MAX_REPORT_BYTES, PUBLISH, PUBLISH_THEN_SUBSCRIBE, REPORT_BURST,
+    SUBSCRIBE, ClientReports, _Collection,
 )
 from aiomoqt.tools.relay_events import RelayEvents
 from aiomoqt.track import PublishedTrack, SubscribedTrack
@@ -848,9 +849,9 @@ async def test_a_publish_is_refused_when_not_collecting(monkeypatch):
 async def test_reports_too_close_are_dropped_and_counted(use_quic,
                                                           monkeypatch,
                                                           caplog):
-    """Asked for one every 200 ms, a client sending every 20 ms has one in
-    at most each 100 ms taken; the others are counted, with one INFO line
-    per session."""
+    """Asked for one every 200 ms, a client sending every 20 ms has a burst
+    and then one each 100 ms taken; the others are counted, with one INFO
+    line per session."""
     _reserved_ok(monkeypatch)
     with Collector() as c, capture_log(caplog), _debug():
         async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
@@ -863,7 +864,7 @@ async def test_reports_too_close_are_dropped_and_counted(use_quic,
         records = _client_reports(c)
     assert 1 <= len(records) <= len(own.sent) - reports.too_fast
     lines = [r for r in caplog.records
-             if "under half the interval" in r.getMessage()]
+             if "one each half the interval" in r.getMessage()]
     assert len(lines) == 1 and lines[0].levelno == logging.INFO
 
 
@@ -997,26 +998,50 @@ async def test_publish_mode_asks_at_attach_and_takes_one_publish():
     assert not s.unsubscribed and not reports.sessions
 
 
-async def test_reports_closer_than_half_the_interval_are_dropped():
-    now = [0.0]
+def _publish_at(now, interval_ms=2000):
     sink = _Sink()
     reports = ClientReports(sink, mode=PUBLISH, clock=lambda: now[0])
     s = _Session()
-    s.report_request = {"metricSets": ["session"], "reportInterval": 2000}
+    s.report_request = {"metricSets": ["session"],
+                        "reportInterval": interval_ms}
     reports.attach(s, 1, None)
     on_object, _ = reports.published(s, SimpleNamespace(request_id=1))
-    for n, at in enumerate((0.0, 0.5, 1.0, 1.9, 2.0, 2.99)):
-        now[0] = at
+    return sink, reports, s, on_object
+
+
+async def test_reports_past_a_burst_are_dropped():
+    """Asked for one each 2 s: REPORT_BURST come back to back, then one
+    each second."""
+    now = [0.0]
+    sink, reports, s, on_object = _publish_at(now)
+    for n in range(REPORT_BURST + 1):
         on_object(_report(n))
     assert [b for b, _, _ in sink.got] == [_report(n).payload
-                                           for n in (0, 2, 4)]
-    assert reports.too_fast == reports.sessions[s].too_fast == 3
-    # Without an interval asked, half the default.
-    s.report_request = {}
-    for n, at in ((6, 3.0), (7, 3.5)):
+                                           for n in range(REPORT_BURST)]
+    assert reports.too_fast == reports.sessions[s].too_fast == 1
+    for n, at in ((10, 0.5), (11, 1.0), (12, 1.5), (13, 2.0)):
         now[0] = at
         on_object(_report(n))
-    assert sink.got[-1][0] == _report(6).payload and reports.too_fast == 4
+    assert [b for b, _, _ in sink.got][REPORT_BURST:] == [
+        _report(11).payload, _report(13).payload]
+    assert reports.too_fast == 3
+    # Without an interval asked, half the default.
+    s.report_request = {}
+    now[0] = 2.0 + relay_client_reports.REPORT_INTERVAL_S / 2
+    on_object(_report(14))
+    assert sink.got[-1][0] == _report(14).payload and reports.too_fast == 3
+
+
+async def test_a_final_report_just_after_a_periodic_one_is_taken():
+    """A client's final sets 50 ms after its periodic report are kept."""
+    now = [0.0]
+    sink, reports, s, on_object = _publish_at(now)
+    for n in range(4):
+        now[0] = 2.0 * n
+        on_object(_report(n))
+    now[0] += 0.05
+    on_object(_report(9))
+    assert sink.got[-1][0] == _report(9).payload and reports.too_fast == 0
 
 
 async def test_a_paused_publish_drops_what_the_client_sends():
