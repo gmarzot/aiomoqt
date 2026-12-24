@@ -66,8 +66,10 @@ the `media` extra),
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
 draft-marzot-moq-client-analytics Metric Reports on its session and asks subscribers for theirs;
 `sub_media --analytics auto` reports as the catalog asks (default `off`: a catalog alone does not
-turn it on; `--analytics-allow HOST` for a collector off the relay's host); `--simulate-player`
-adds modelled frames, frame size, jitter and playback, marked simulated; `aiomoqt.media.analytics`.
+turn it on; `--analytics-allow HOST` for a collector off the relay's host); `pub_media`'s
+media-source sets take bitrate, frame size and rate, key-frame interval and frame counts from the
+source; `--simulate-player` adds modelled frames, frame size, jitter and playback (`pub_media`: only
+a frame rate its source lacks), marked simulated; `aiomoqt.media.analytics`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
 that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
 `pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.

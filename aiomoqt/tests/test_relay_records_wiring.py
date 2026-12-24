@@ -292,7 +292,9 @@ async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path):
     assert any(b.startswith("relay: records: writing") for b in logs)
     (relay_row,) = rows([x for x in lines if x["type"] == "metrics"][0][
         "tables"]["relay"])
-    assert relay_row["resident_memory"] > 0
+    rss = relay_row["resident_memory"]
+    # Read from /proc; unknown (None) where there is none, as on macOS.
+    assert rss > 0 if os.path.exists("/proc/self/statm") else rss is None
     # The token in the client's path is in no record.
     assert "s3cret" not in path.read_text()
     assert stat.S_IMODE(os.stat(path).st_mode) & 0o007 == 0

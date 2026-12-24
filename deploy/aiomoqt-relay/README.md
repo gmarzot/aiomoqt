@@ -6,9 +6,10 @@ dashboard, and the G5 Broadcast and G5 Player test pages. The relay is open, wit
 | Service | Container | What it does |
 |---|---|---|
 | `relay` | `aiomoqt-relay` | `moq_interop_relay` on UDP 4443, raw QUIC and WebTransport, drafts 22/20/18/16, `--watchdog 30`, pauses a track upstream once no viewer has watched it for 60 s (`--pause-after`), writes `status/` and `relay-logs/` |
-| `web` | `relay-web` | nginx on 80/443: landing page, `/g5-broadcast/`, `/g5-player/`, `/relay/` dashboard, `/relay/platform/` and `/relay/logs/`, `/status/{status,platform}.json`, `/private/`, `/stats/` |
+| `web` | `relay-web` | nginx on 80/443: landing page, `/g5-broadcast/`, `/g5-player/`, `/relay/` dashboard, `/relay/platform/` and `/relay/logs/`, `/api/` and `/private/api/` from `dashboard-api`, `/private/`, `/stats/`, `/status/{status,platform}.json` (password) |
 | `goaccess` | `relay-goaccess` | updates the visitor reports in `stats/` every 5 minutes from new lines in `logs/`; no network |
-| `peers` | `relay-peers` | `peers.py`: samples `status/status.json` every 5 s into `peers/peers.db` (IPs, roles, namespaces and tracks published or subscribed; 90 days of detail, daily totals kept) and writes `stats/peers.json` every minute for `/private/peers/`; no network |
+| `peers` | `relay-peers` | `peers.py`: samples `status/status.json` every 5 s into `peers/peers.db` (IPs, roles, namespaces and tracks published or subscribed; 90 days of detail, daily totals kept) and writes `stats/peers.json` every minute; no network |
+| `dashboard-api` | `relay-dashboard-api` | `dashboard_api.py`: the pages' data from `status/` and `peers/peers.db`, read-only, on a unix socket nginx proxies (see "dashboard-api"); no network |
 
 Host: `ssh ubuntu@aiomoqt-relay.marzresearch.net` (OCI, Ubuntu 24.04 aarch64,
 Docker with Compose v2). The subnet's security list opens UDP 4433-4443 and TCP 80/443; the host's
@@ -53,7 +54,8 @@ rollback/                 per swap: the image it replaced (also tagged aiomoqt:r
                           relay.toml and compose.yml; rollback/last is the newest
 stats/                    GoAccess reports: index.html (visitors), crawlers.html; peers.json
 peers.py, peers/          the peer log collector and its SQLite database
-stats.htpasswd            the password for /private/, /stats/ and /relay/logs/
+dashboard_api.py          the pages' data service
+stats.htpasswd            the password for /private/, /stats/, /relay/logs/ and /status/
 build/                    relay image build context
 ```
 
@@ -66,7 +68,7 @@ Create `stats.htpasswd` before the first `up`. If it is missing, Docker creates 
 place and `/stats/` fails.
 
 ```sh
-tar -C deploy/aiomoqt-relay -cf - compose.yml nginx.conf relay.toml peers.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'mkdir -p ~/aiomoqt-relay && tar -C ~/aiomoqt-relay -xf -'
+tar -C deploy/aiomoqt-relay -cf - compose.yml nginx.conf relay.toml peers.py dashboard_api.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'mkdir -p ~/aiomoqt-relay && tar -C ~/aiomoqt-relay -xf -'
 ssh -t ubuntu@aiomoqt-relay.marzresearch.net
 cd ~/aiomoqt-relay && mkdir -p status relay-logs cores logs stats peers goaccess-db fabric
 # The relay, GoAccess and the peer log run with no capabilities, so root must own what they write.
@@ -116,8 +118,8 @@ directory:
 
 ```sh
 deploy/aiomoqt-relay/compare-live.sh    # run before and after
-tar -C deploy/aiomoqt-relay -cf - nginx.conf peers.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'tar -C ~/aiomoqt-relay -xf -'
-ssh ubuntu@aiomoqt-relay.marzresearch.net 'cd ~/aiomoqt-relay && docker compose restart web peers'
+tar -C deploy/aiomoqt-relay -cf - nginx.conf peers.py dashboard_api.py relay-swap.sh relay-rollback.sh site | ssh ubuntu@aiomoqt-relay.marzresearch.net 'tar -C ~/aiomoqt-relay -xf -'
+ssh ubuntu@aiomoqt-relay.marzresearch.net 'cd ~/aiomoqt-relay && docker compose restart web peers dashboard-api'
 ```
 
 ## Host tuning
@@ -141,8 +143,8 @@ so the host keeps other work from competing with them:
 
 - **The relay outranks everything else for CPU.** It runs its loop and three workers on all four CPUs
   (`cpuset: "0,1,2,3"`) at the top CPU weight (`cpu_shares: 262144`, cgroup `cpu.weight` 10000).
-  GoAccess and the peer log stay on CPU 0 at low weights, and SSH sessions (samplers, analysis,
-  apt) run in `user.slice` at weight 10, so admin work gets only what the relay leaves.
+  GoAccess, the peer log and dashboard-api stay on CPU 0 at low weights, and SSH sessions (samplers,
+  analysis, apt) run in `user.slice` at weight 10, so admin work gets only what the relay leaves.
   `host/relay-irq-affinity.sh` pins the NIC's queue interrupts to CPU 0, and
   `host/relay-irq-affinity.service` runs it at boot (irqbalance is off).
 
@@ -286,6 +288,33 @@ curl --unix-socket status/control.sock http://relay/drain
 curl --unix-socket status/control.sock -X DELETE http://relay/drain
 ```
 
+## dashboard-api
+
+`dashboard_api.py` serves what the pages draw, so they no longer fetch whole status files. It is
+Python's standard library only, on the unix socket `/run/dashboard-api/api.sock` in the
+`dashboard-api` volume, which nginx proxies. It reads `status/status.json`, `status/platform.json`
+and `peers/peers.db` (read-only) and parses each once per change; the Clients views are rebuilt at
+most once a minute, with `peers.py`'s chart code.
+
+| Route | What |
+|---|---|
+| `/api/relay` | header, gauges, tiles and namespaces; `?since=T` adds the samples after T |
+| `/api/tracks` | track rows, `?ns`, `?sort`, `?limit`, `?offset`; `?since=T` adds their samples |
+| `/api/platform` | host and relay-process detail; `?since=T` adds the samples after T |
+| `/api/relay/stream` | server-sent events every 2 s: the relay view and the tracks of `?ns`, with their last samples |
+| `/private/api/clients`, `/private/api/namespaces` | the Clients tables, `?q`, `?sort`, `?limit`, `?offset` |
+| `/private/api/days`, `/private/api/charts?range=short\|long` | the Clients tiles, days table and charts |
+| `/private/api/sessions/live` | live sessions with their addresses |
+
+Public routes carry no client addresses, session IDs or moq-fabric peers. Routes under
+`/private/api/` and the raw `/status/` files need the private password. If the service is down,
+the pages say so and the relay is unaffected. To try the pages against copies of the files:
+
+```sh
+python3 deploy/aiomoqt-relay/dashboard_api.py --port 8791 --static deploy/aiomoqt-relay/site \
+    --status-dir DIR --peers-db DIR/peers.db    # then http://127.0.0.1:8791/relay/
+```
+
 ## moq-fabric page
 
 `/private/fabric/` shows the relay's fabric node: its links with round-trip time, uptime and traffic
@@ -328,12 +357,14 @@ image that produced one (`docker image ls aiomoqt`) for `gdb`, and delete them b
 ## Checks, run on the host
 
 ```sh
-curl -s https://aiomoqt-relay.marzresearch.net/status/status.json | python3 -c 'import json,sys,time; s=json.load(sys.stdin); print(round(time.time()-s["generated"]), "s old,", s["totals"]["sessions"], "sessions")'
+curl -s https://aiomoqt-relay.marzresearch.net/api/relay | python3 -c 'import json,sys,time; s=json.load(sys.stdin); print(round(time.time()-s["generated"]), "s old,", s["totals"]["sessions"], "sessions")'
 docker run --rm --network host --entrypoint python aiomoqt:dev -c 'import asyncio; from aiomoqt.tools import moq_interop_relay as r; print(asyncio.run(r._self_probe("127.0.0.1", 4443, True, 18, 8.0)))'
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/stats/    # 401 without the password
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/peers/    # 401 without the password
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/moq-fabric    # 401 too
 curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/relay/logs/files/relay.log    # 401 too
+curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/status/status.json    # 401 too
+curl -s -o /dev/null -w '%{http_code}\n' https://aiomoqt-relay.marzresearch.net/private/api/days    # 401 too
 ```
 
 `docker logs aiomoqt-relay` shows a watchdog probe under `aiomoqt-watchdog/…` every 30 s. That is

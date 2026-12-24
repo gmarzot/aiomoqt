@@ -1,9 +1,13 @@
-// aiomoqt-relay clients: IPs, what they publish and subscribe, from /stats/peers.json.
-// Names come from clients: text only, never HTML.
+// aiomoqt-relay clients: IPs, what they publish and subscribe, from dashboard-api's
+// private routes. Names come from clients: text only, never HTML.
 'use strict';
 
 const {$, el, svgEl, none, fmt, niceMax, SERIES} = Dash;
-let report = null;
+const API = '/private/api';
+// The days route (tiles, days table, report time), charts by range, and the two tables' pages.
+let meta = null;
+let charts = {};
+const lists = {clients: null, namespaces: null};
 
 const when = (t) => none(t) ? '—' : new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
 const dayLabel = (t) => new Date(t * 1000).toLocaleDateString('en-US',
@@ -12,9 +16,10 @@ const dayEpoch = (d) => Date.parse(`${d}T00:00:00Z`) / 1000;
 
 const SHOWN = 3;
 const TOP_SHOWN = 15;
-// Rows drawn per table until "show all"; the filter still searches every row.
+// Rows asked for per table until "show all", which asks for up to ROWS_MAX.
 const ROWS_SHOWN = 200;
-const showAll = new Set();
+const ROWS_MAX = 10000;
+const limits = {clients: ROWS_SHOWN, namespaces: ROWS_SHOWN};
 
 // The first SHOWN namespaces, the rest of the sample behind a toggle.
 function nsList(side) {
@@ -35,15 +40,24 @@ function fill(id, rows, cols, emptyText) {
     : [el('tr', {}, el('td', {colspan: cols, class: 'empty'}, emptyText))]));
 }
 
-// Draws the first ROWS_SHOWN of `items`, then a row offering the rest.
-function fillCapped(id, items, cols, toRow, emptyText) {
-  const n = showAll.has(id) ? items.length : Math.min(items.length, ROWS_SHOWN);
-  const rows = items.slice(0, n).map(toRow);
-  if (n < items.length) {
-    const more = el('button', {type: 'button'}, `show all ${fmt.num(items.length)}`);
-    more.addEventListener('click', () => { showAll.add(id); renderTables(); });
-    rows.push(el('tr', {}, el('td', {colspan: cols, class: 'empty more'},
-      `Showing ${fmt.num(n)} of ${fmt.num(items.length)}. Filter to narrow, or `, more)));
+// Draws a page of rows, then a row offering the rest of the matches, up to ROWS_MAX.
+function fillCapped(id, kind, cols, toRow, emptyText) {
+  const page = lists[kind];
+  const rows = page.items.map(toRow);
+  if (page.items.length < page.matched) {
+    const line = [`Showing ${fmt.num(page.items.length)} of ${fmt.num(page.matched)}. Filter to narrow`];
+    if (limits[kind] < ROWS_MAX) {
+      const more = el('button', {type: 'button'},
+        page.matched > ROWS_MAX ? `show ${fmt.num(ROWS_MAX)}` : `show all ${fmt.num(page.matched)}`);
+      more.addEventListener('click', () => {
+        limits[kind] = ROWS_MAX;
+        loadTables().catch(unavailable);
+      });
+      line.push(', or ', more);
+    } else {
+      line.push('.');
+    }
+    rows.push(el('tr', {}, el('td', {colspan: cols, class: 'empty more'}, ...line)));
   }
   fill(id, rows, cols, emptyText);
 }
@@ -298,7 +312,7 @@ function barList(id, rows, emptyText) {
       el('span', {class: 'bl-sub'}, r.sub));
     row.addEventListener('click', () => {
       $('q').value = r.label;
-      renderTables();
+      loadTables().catch(unavailable);
       $(r.table).scrollIntoView({behavior: 'smooth', block: 'start'});
     });
     return el('li', {}, row);
@@ -306,27 +320,24 @@ function barList(id, rows, emptyText) {
 }
 
 function renderCharts() {
-  const c = report && report.charts;
+  const long = $('range').value === 'long';
+  const c = charts[long ? 'long' : 'short'];
   $('charts').hidden = !c;
   if (!c) return;
   const view = $('local').checked ? 'all' : 'ext';
-  const long = $('range').value === 'long';
+  // Short: the daily series cover the hourly ones' days.
   const H = c.hours, D = c.days;
   const dv = D[view];
-  const dt = D.day.map(dayEpoch);
-  // The short range's day bins: the last hour_days days.
-  const from = long ? 0 : Math.max(0, D.day.length - (report.hour_days || 14));
-  const cut = (a) => a.slice(from);
-  const dts = cut(dt);
+  const dts = D.day.map(dayEpoch);
   const unit = (fig, text) => { fig.querySelector('[data-unit]').textContent = text; };
 
   const ips = $('c-ips');
   if (long) {
     unit(ips, 'per day');
     timeChart(ips, dts, 86400, [
-      {name: 'all', values: cut(dv.ips), color: SERIES[0]},
-      {name: 'publishing', values: cut(dv.pub), color: SERIES[1]},
-      {name: 'subscribing', values: cut(dv.sub), color: SERIES[2]}]);
+      {name: 'all', values: dv.ips, color: SERIES[0]},
+      {name: 'publishing', values: dv.pub, color: SERIES[1]},
+      {name: 'subscribing', values: dv.sub, color: SERIES[2]}]);
   } else {
     unit(ips, 'per hour');
     timeChart(ips, H.t, 3600, [
@@ -337,21 +348,21 @@ function renderCharts() {
   const ses = $('c-sessions');
   if (long) {
     unit(ses, 'started per day');
-    timeChart(ses, dts, 86400, [{name: 'sessions', values: cut(dv.sessions), color: SERIES[0]}], {bars: true});
+    timeChart(ses, dts, 86400, [{name: 'sessions', values: dv.sessions, color: SERIES[0]}], {bars: true});
   } else {
     unit(ses, 'open in each hour');
     timeChart(ses, H.t, 3600, [{name: 'sessions', values: H[view].sessions, color: SERIES[0]}]);
   }
   timeChart($('c-new'), dts, 86400, [
-    {name: 'returning', values: cut(dv.ips).map((v, i) => v - cut(dv.new)[i]), color: SERIES[0]},
-    {name: 'new', values: cut(dv.new), color: SERIES[1]}], {bars: true, stacked: true});
+    {name: 'returning', values: dv.ips.map((v, i) => v - dv.new[i]), color: SERIES[0]},
+    {name: 'new', values: dv.new, color: SERIES[1]}], {bars: true, stacked: true});
   const data = $('c-data');
   const since = c.bytes_since ? ` · counted since ${when(c.bytes_since)} UTC` : '';
   if (long) {
     unit(data, `per day${since}`);
     timeChart(data, dts, 86400, [
-      {name: 'in, from clients', values: cut(dv.in), color: SERIES[0]},
-      {name: 'out, to clients', values: cut(dv.out), color: SERIES[1]}], {fmt: fmt.bytes});
+      {name: 'in, from clients', values: dv.in, color: SERIES[0]},
+      {name: 'out, to clients', values: dv.out, color: SERIES[1]}], {fmt: fmt.bytes});
   } else {
     unit(data, `per hour${since}`);
     timeChart(data, H.t, 3600, [
@@ -359,12 +370,12 @@ function renderCharts() {
       {name: 'out, to clients', values: H[view].out, color: SERIES[1]}], {fmt: fmt.bytes});
   }
   timeChart($('c-transport'), dts, 86400, [
-    {name: 'QUIC', values: cut(dv.quic), color: SERIES[0]},
-    {name: 'WebTransport', values: cut(dv.wt), color: SERIES[1]}], {bars: true, stacked: true});
+    {name: 'QUIC', values: dv.quic, color: SERIES[0]},
+    {name: 'WebTransport', values: dv.wt, color: SERIES[1]}], {bars: true, stacked: true});
   timeChart($('c-draft'), dts, 86400, ['d16', 'd18', 'd20', 'd22'].map((d, i) =>
-    ({name: d, values: cut(dv[d]), color: SERIES[i]})), {bars: true, stacked: true});
+    ({name: d, values: dv[d], color: SERIES[i]})), {bars: true, stacked: true});
 
-  const win = c.windows[long ? 'long' : 'short'];
+  const win = c.window;
   const hist = win.hist[view];
   histChart($('h-per-ip'), c.bins.per_ip, hist.per_ip, 'IPs');
   histChart($('h-length'), c.bins.length, hist.length, 'sessions');
@@ -393,17 +404,15 @@ function renderCharts() {
 }
 
 function renderTables() {
-  if (!report) return;
-  const q = $('q').value.trim().toLowerCase();
-  const hit = (...xs) => !q || xs.some((x) => String(x).toLowerCase().includes(q));
-  const nsOf = (side) => side.sample.map((s) => s.namespace);
-  fillCapped('t-ips', report.ips.filter((p) => hit(p.ip, ...nsOf(p.pub), ...nsOf(p.sub))), 8, (p) => el('tr', {},
+  if (!lists.clients || !lists.namespaces || !meta) return;
+  const q = $('q').value.trim();
+  fillCapped('t-ips', 'clients', 8, (p) => el('tr', {},
     cell([el('code', {}, p.ip), ...(p.local ? [localTag()] : [])]), cell(p.roles.join(' + ') || '—'),
     cell(fmt.num(p.sessions), {class: 'n'}), cell(when(p.first)), cell(when(p.last)),
     cell([p.transports.join(', '), p.drafts.length ? ` · d${p.drafts.join('/')}` : ''].join('') || '—'),
     cell(nsList(p.pub)), cell(nsList(p.sub))), q ? 'No match.' : 'No clients.');
 
-  fillCapped('t-namespaces', report.namespaces.filter((n) => hit(n.namespace, ...n.publishers, ...n.sub_sample)), 6,
+  fillCapped('t-namespaces', 'namespaces', 6,
     (n) => el('tr', {},
       cell(el('code', {}, n.namespace)),
       cell(n.publishers.length ? n.publishers.map((ip) => el('div', {}, el('code', {}, ip))) : '—'),
@@ -411,44 +420,63 @@ function renderTables() {
       cell(fmt.num(n.subscribers), {class: 'n', title: n.sub_sample.join('\n')}),
       cell(when(n.first)), cell(when(n.last))), q ? 'No match.' : 'No namespaces.');
 
-  const D = report.charts && report.charts.days;
-  const di = D ? new Map(D.day.map((d, i) => [d, i])) : new Map();
-  const at = (key, day) => { const i = di.get(day); return i === undefined ? null : D.all[key][i]; };
-  fill('t-days', report.days.slice(0, 90).map((d) => el('tr', {},
-    cell(d.day), cell(fmt.num(d.ips), {class: 'n'}), cell(fmt.num(at('new', d.day)), {class: 'n'}),
+  fill('t-days', meta.items.map((d) => el('tr', {},
+    cell(d.day), cell(fmt.num(d.ips), {class: 'n'}), cell(fmt.num(d.new), {class: 'n'}),
     cell(fmt.num(d.pub_ips), {class: 'n'}), cell(fmt.num(d.sub_ips), {class: 'n'}),
     cell(fmt.num(d.sessions), {class: 'n'}),
-    cell(`${fmt.num(at('quic', d.day))} / ${fmt.num(at('wt', d.day))}`, {class: 'n'}),
+    cell(`${fmt.num(d.quic)} / ${fmt.num(d.wt)}`, {class: 'n'}),
     cell(fmt.num(d.namespaces), {class: 'n'}),
-    cell(at('out', d.day) || at('in', d.day)
-      ? `${fmt.bytes(at('out', d.day))} / ${fmt.bytes(at('in', d.day))}` : '—', {class: 'n'}))),
+    cell(d.out || d.in ? `${fmt.bytes(d.out)} / ${fmt.bytes(d.in)}` : '—', {class: 'n'}))),
   9, 'No days.');
 }
 
 function render() {
-  if (!report) return;
-  const today = report.days[0] || {};
+  if (!meta) return;
+  const today = meta.items[0] || {};
   for (const [key, v] of [['ips', today.ips], ['pub_ips', today.pub_ips], ['sub_ips', today.sub_ips],
                           ['sessions', today.sessions], ['namespaces', today.namespaces],
-                          ['all', report.ip_count]]) {
+                          ['all', meta.ip_count]]) {
     document.querySelector(`.tile[data-key="${key}"] .value`).textContent = fmt.num(v);
   }
-  document.querySelector('.tile[data-key="all"] .sub').textContent = `${report.retain_days} days of detail`;
-  $('generated').textContent = `report ${when(report.generated)} UTC · sampled every ${report.interval_s} s`;
+  document.querySelector('.tile[data-key="all"] .sub').textContent = `${meta.retain_days} days of detail`;
+  $('generated').textContent = `report ${when(meta.generated)} UTC · sampled every ${meta.interval_s} s`;
   renderCharts();
   renderTables();
 }
 
+function unavailable(e) {
+  console.debug('clients data failed', e);
+  const banner = $('unavailable');
+  banner.textContent = `Client data unavailable: ${e.message}.`;
+  banner.hidden = false;
+}
+
+// A page of each table for the filter; an answer to an older filter is dropped.
+let asked = 0;
+async function loadTables() {
+  const n = ++asked;
+  const q = $('q').value.trim();
+  const url = (kind) => `${API}/${kind}?${new URLSearchParams({q, limit: limits[kind]})}`;
+  const [c, ns] = await Promise.all([Dash.get(url('clients')), Dash.get(url('namespaces'))]);
+  if (n !== asked) return;
+  lists.clients = c;
+  lists.namespaces = ns;
+  renderTables();
+}
+
+async function loadCharts() {
+  const range = $('range').value;
+  charts[range] = await Dash.get(`${API}/charts?range=${range}`);
+}
+
 async function load() {
   try {
-    const r = await fetch('/stats/peers.json', {cache: 'no-store'});
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    report = await r.json();
+    charts = {};
+    [meta] = await Promise.all([Dash.get(`${API}/days?limit=90`), loadCharts(), loadTables()]);
     $('unavailable').hidden = true;
     render();
   } catch (e) {
-    console.debug('clients report failed', e);
-    $('unavailable').hidden = report !== null;
+    unavailable(e);
   } finally {
     setTimeout(load, 60000);
   }
@@ -457,9 +485,13 @@ async function load() {
 let typing = null;
 $('q').addEventListener('input', () => {
   clearTimeout(typing);
-  typing = setTimeout(renderTables, 150);
+  typing = setTimeout(() => loadTables().catch(unavailable), 150);
 });
-for (const id of ['range', 'local', 'ip-metric']) $(id).addEventListener('change', renderCharts);
+$('range').addEventListener('change', () => {
+  if (charts[$('range').value]) return renderCharts();
+  loadCharts().then(renderCharts, unavailable);
+});
+for (const id of ['local', 'ip-metric']) $(id).addEventListener('change', renderCharts);
 let resizing = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizing);

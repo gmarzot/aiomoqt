@@ -17,20 +17,25 @@ import pytest
 
 from aiomoqt.cat import CatAuth
 from aiomoqt.client import MOQTClient
-from aiomoqt.media import analytics
+from aiomoqt.media import analytics, msfts
 from aiomoqt.media.analytics import AnalyticsReporter
 from aiomoqt.media.catalog import Catalog
 from aiomoqt.media.cmaf import CmafChunker
 from aiomoqt.media.loc import LocFrame
+from aiomoqt.media.mpegts import TsRates
 from aiomoqt.media import order as order_mod
 from aiomoqt.media.order import MediaOrder
+from aiomoqt.media.sources import AnnexBAssembler, Mp4Reader
 from aiomoqt.messages import RequestOk
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_goaway_follow import net  # noqa: F401  (fixture)
+from aiomoqt.tests.test_media_sources import _PPS, _SPS, _mp4
 from aiomoqt.tests.test_pub_media_frindell import _argv
+from aiomoqt.tests.test_pub_media_mtt import _encode
+from aiomoqt.tests.test_pub_media_ts_timing import _ts, _units
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
@@ -650,7 +655,8 @@ def test_sub_media_playback_only_with_simulate_player():
 
 def test_pub_media_sets():
     """outbound-track counts this session's deliveries; media-source has
-    frames and frame size only with --simulate-player."""
+    the catalog's frame size and the frames sent, with or without
+    --simulate-player."""
     session = _Session(stats={'bytes_sent': 10})
     delivery = _Stub(objects_sent=40, bytes_sent=4000)
     track = _Stub(namespace='p/q', subscriptions=[
@@ -676,7 +682,8 @@ def test_pub_media_sets():
     assert plain['media-source:1:video'] == {
         'type': 'media-source', 'id': 'media-source:1:video',
         'timestamp': 1000, 'trackId': 'outbound-track:1:video',
-        'kind': 'video', 'codec': 'avc1.64001f'}
+        'kind': 'video', 'codec': 'avc1.64001f', 'frameWidth': 640,
+        'frameHeight': 360, 'framesEncoded': 30, 'keyFramesEncoded': 1}
     ms = sets(True)['media-source:1:video']
     assert (ms['framesEncoded'], ms['keyFramesEncoded'], ms['frameWidth'],
             ms['frameHeight']) == (30, 1, 640, 360)
@@ -697,6 +704,176 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     pub.tracks['live-program-1'] = _Stub(namespace='p/q', subscriptions=[])
     ids = {s['id'] for s in m(2000)}
     assert 'session:1' in ids and 'outbound-track:1:live' not in ids
+
+
+_SOURCE_KEYS = {'type', 'id', 'timestamp', 'trackId', 'kind', 'codec',
+                'bitrate'}
+
+
+def _source_metrics(catalog, stats, simulate=False, sources=None):
+    """_PubMetrics of a publisher of `catalog` with no subscribers."""
+    pub = _Stub(tracks={n: _Stub(namespace='p/q', subscriptions=[])
+                        for n in stats},
+                catalog_track=_Stub(catalog=catalog, state=None))
+    return pub_media._PubMetrics(_Stub(session=_Session(), setup_s=None), 1,
+                                 pub, stats, simulate, sources)
+
+
+def _media_sources(m, now_ms):
+    return {s['id'].rsplit(':', 1)[1]: s for s in m(now_ms)
+            if s['type'] == 'media-source'}
+
+
+class _Feed:
+    """A media track for pub_media._send(), watched while `demand[0]`."""
+    timescale = None
+
+    def __init__(self):
+        self.demand = [0]
+
+    async def send_frame(self, payload, **kw):
+        pass
+
+
+async def test_pub_media_source_sets_from_an_mp4(monkeypatch, tmp_path):
+    """An mp4, nobody watching: its mean bitrate, frame size and rate and
+    key-frame interval, not marked simulated; frames counted once a
+    viewer takes them. Audio has no frame members."""
+    path = tmp_path / 'v.mp4'
+    path.write_bytes(_mp4())
+    src = Mp4Reader(str(path))
+    args = _pub(monkeypatch, '--mp4', str(path), '--analytics')
+    cat = pub_media._build_catalog(args, [src.video], None)
+    stats = {'video': pub_media._TrackStats(),
+             'audio': pub_media._TrackStats()}
+    m = _source_metrics(cat, stats, args.simulate_player,
+                        pub_media._source_members(args, [src.video], None))
+    track = _Feed()
+
+    async def one_pass():
+        for s in src.video.samples():
+            await pub_media._send(track, stats['video'], s.payload,
+                                  s.key_frame)
+    await one_pass()
+    sets = _media_sources(m, 1000)
+    assert src.video.avg_bitrate > 0
+    assert sets['video'] == {
+        'type': 'media-source', 'id': 'media-source:1:video',
+        'timestamp': 1000, 'trackId': 'outbound-track:1:video',
+        'kind': 'video', 'codec': src.video.codec_string,
+        'bitrate': src.video.avg_bitrate, 'frameWidth': 640,
+        'frameHeight': 360, 'framesPerSecond': 30.0,
+        'keyFrameInterval': 0.05, 'framesEncoded': 0, 'keyFramesEncoded': 0}
+    assert sets['audio'] == {
+        'type': 'media-source', 'id': 'media-source:1:audio',
+        'timestamp': 1000, 'trackId': 'outbound-track:1:audio',
+        'kind': 'audio', 'codec': 'pcm-s16',
+        'bitrate': cat.find('audio').bitrate}
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'publisher', m,
+                          simulated=args.simulate_player)
+    assert _SIM not in r.report(1500)['reporter']
+    track.demand[0] = 1
+    await one_pass()
+    await one_pass()
+    v = _media_sources(m, 2000)['video']
+    assert (v['framesEncoded'], v['keyFramesEncoded'], v['bitrate']) == (
+        6, 4, src.video.avg_bitrate)
+
+
+async def test_pub_media_source_sets_from_a_ts(monkeypatch, tmp_path):
+    """--ts: frame size from the SPS at once; bitrate and frame rate once
+    the TS path has measured them, left out before, never zero; no
+    key-frame interval without --ts-cadence. Audio: its bitrate only."""
+    ts = _encode(tmp_path / 'c.ts', 'mpegts', acodec='aac', seconds=4)
+    d, units = _units(ts)
+    args = _pub(monkeypatch, '--ts', ts, '--analytics')
+    video = pub_media._LiveVideo(d.video)
+    cat = pub_media._build_catalog(args, video, pub_media._LiveAudio(d))
+    stats = {'video': pub_media._TrackStats(),
+             'audio': pub_media._TrackStats()}
+    m = _source_metrics(cat, stats,
+                        sources=pub_media._source_members(args, [video],
+                                                          None))
+    sets = _media_sources(m, 1000)
+    assert sets['video'] == {
+        'type': 'media-source', 'id': 'media-source:1:video',
+        'timestamp': 1000, 'trackId': 'outbound-track:1:video',
+        'kind': 'video', 'codec': video.codec_string, 'frameWidth': 160,
+        'frameHeight': 96, 'framesEncoded': 0, 'keyFramesEncoded': 0}
+    assert set(sets['audio']) == _SOURCE_KEYS - {'bitrate'}
+    rates = TsRates()
+    for u in units:
+        rates.add(u)
+    await pub_media._apply_rates(rates, args, m.pub)
+    sets = _media_sources(m, 2000)
+    assert sets['video']['bitrate'] == rates.bps['video'] > 0
+    assert sets['video']['framesPerSecond'] == 30.0
+    assert 'keyFrameInterval' not in sets['video']
+    assert sets['audio']['bitrate'] == rates.bps['audio'] > 0
+    assert set(sets['audio']) == _SOURCE_KEYS
+
+
+@pytest.mark.parametrize('simulate', [False, True])
+def test_pub_media_source_set_of_an_mpeg2ts_track(simulate):
+    """An MSFTS track: the TS bitrate; its objects are packet runs, so no
+    frame members, with --simulate-player too."""
+    entry = msfts.catalog_track('live', mode=msfts.MODE_UNMODIFIED_PROGRAM,
+                                role='video', bitrate=4_000_000)
+    st = pub_media._TrackStats()
+    m = _source_metrics(Catalog(tracks=[entry]), {'live': st}, simulate)
+    for now in (1000, 2000):
+        st.objects, st.groups = st.objects + 40, st.groups + 1
+        ms = _media_sources(m, now)['live']
+    assert ms == {'type': 'media-source', 'id': 'media-source:1:live',
+                  'timestamp': 2000, 'trackId': 'outbound-track:1:live',
+                  'kind': 'video', 'bitrate': 4_000_000}
+
+
+@pytest.mark.parametrize('framerate', [None, 25.0])
+def test_pub_media_simulate_player_models_only_a_missing_frame_rate(
+        framerate):
+    """--simulate-player adds the object rate as the frame rate where the
+    source gives none, in reports marked simulated; a frame rate the
+    source gives stands, with or without it."""
+    entry = {'name': 'video', 'packaging': 'loc', 'role': 'video',
+             'codec': 'avc1.64001f'}
+    if framerate is not None:
+        entry['framerate'] = framerate
+    cat = Catalog.from_dict({'version': 1, 'tracks': [entry]})
+    for simulate in (False, True):
+        st = pub_media._TrackStats()
+        m = _source_metrics(cat, {'video': st}, simulate)
+        m(1000)
+        st.objects += 30
+        fps = _media_sources(m, 2000)['video'].get('framesPerSecond')
+        assert fps == (framerate or (30.0 if simulate else None))
+        r = AnalyticsReporter(None, 'a/%reporterId%', 'publisher', m,
+                              simulated=simulate)
+        assert r.report(3000)['reporter'].get(_SIM) is (simulate or None)
+
+
+@pytest.mark.parametrize('explicit', [[], ['--catalog-bitrate', '900000']])
+def test_pub_media_leaves_out_a_stand_in_bitrate(monkeypatch, explicit):
+    """--h264 (and --input) tracks whose source states no bitrate: the
+    catalog's stand-in is not the encoded bitrate, so none is sent; a
+    --catalog-bitrate is."""
+    sc = b'\x00\x00\x00\x01'
+    asm = AnnexBAssembler()
+    asm.feed(sc + _SPS + sc + _PPS + sc + b'\x65\x88\x84\x00\xff')
+    video = pub_media._LiveVideo(asm)
+    args = _pub(monkeypatch, '--h264', '-', '--analytics', *explicit)
+    cat = pub_media._build_catalog(args, [video], None)
+    assert cat.find('video').bitrate == (900_000 if explicit else 2_000_000)
+    m = _source_metrics(cat, {'video': pub_media._TrackStats()},
+                        sources=pub_media._source_members(args, [video],
+                                                          None))
+    v = _media_sources(m, 1000)['video']
+    assert v.get('bitrate') == (900_000 if explicit else None)
+    assert (v['frameWidth'], v['frameHeight']) == (640, 360)
+    ingest = _Stub(tracks=[_Stub(name='video', bitrate=None),
+                           _Stub(name='audio', bitrate=96_000)])
+    assert pub_media._source_members(args, [], ingest) == {
+        'video': {'bitrate': None}}
 
 
 # -- flags ---------------------------------------------------------------------
@@ -927,6 +1104,85 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
                 analytics.VIEWER_SETS)
         # PUBLISH_DONE when the tool exits.
         assert all(s.done for s in r.subscriptions)
+
+
+async def _publisher_reports(monkeypatch, reporters, use_quic, pub_extra,
+                             view=None):
+    """pub_media --analytics through the in-process relay at d22, nobody
+    on its media tracks until `view` is subscribed after two reports; the
+    publisher's media-source sets by track, report by report."""
+    port = _procs.free_udp_port()
+    url, ns = _url(port, use_quic), f'ms/{port}'
+    args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '5', '--stats',
+                 '0', '--pub-ns', '-N', ns, '--analytics-interval', '500',
+                 *pub_extra)
+    srv, handle = await _serve(port, use_quic, 22)
+    try:
+        async with _Watch(port, use_quic, 22) as watch:
+            pub = asyncio.ensure_future(pub_media.run(args))
+            await _until(lambda: reporters or pub.done(), 10)
+            assert reporters, 'pub_media started no reporter'
+            r = reporters[0]
+            await until_published(r.namespace, [r.trackname])
+            await watch.subscribe(r)
+            if view is not None:
+                await _until(lambda: len(watch.reports.get(
+                    r.reporter_id, [])) >= 2, 10)
+                await SubscribedTrack(watch.session, ns, view,
+                                      on_object=lambda *a: None
+                                      ).subscribe(timeout=5)
+            await asyncio.wait_for(pub, 20)
+    finally:
+        await _stop(srv, handle)
+    reports = _check_reports(watch, r, {'session', 'media-source'})
+    out = {}
+    for rep in reports:
+        for s in rep['sets']:
+            if s['type'] == 'media-source':
+                out.setdefault(s['id'].rsplit(':', 1)[1], []).append(s)
+    return out
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_pub_media_mp4_source_sets_through_the_relay(
+        monkeypatch, reporters, tmp_path, use_quic):
+    """An mp4's video and audio on one session: the source's bitrate,
+    frame size and rate and key-frame interval while nobody watches,
+    frames counted once a viewer subscribes; audio has no frame
+    members."""
+    clip = _encode(tmp_path / 'c.mp4', 'mp4')
+    src = Mp4Reader(clip)
+    sets = await _publisher_reports(monkeypatch, reporters, use_quic,
+                                    ['--mp4', clip, '--loop'], view='video')
+    assert abs(src.video.key_frame_interval - 1.0) < 0.05
+    for v in sets['video']:
+        assert (v['bitrate'], v['frameWidth'], v['frameHeight'],
+                v['framesPerSecond'], v['keyFrameInterval']) == (
+            src.video.avg_bitrate, 160, 96, 30.0,
+            src.video.key_frame_interval)
+    first, last = sets['video'][0], sets['video'][-1]
+    assert (first['framesEncoded'], first['keyFramesEncoded']) == (0, 0)
+    assert last['framesEncoded'] > 0 and last['keyFramesEncoded'] > 0
+    for a in sets['audio']:
+        assert set(a) == _SOURCE_KEYS
+        assert a['bitrate'] == src.audio.avg_bitrate > 0
+
+
+@requires_certs
+async def test_pub_media_ts_source_sets_through_the_relay(
+        monkeypatch, reporters, tmp_path):
+    """--ts with --ts-cadence, nobody watching: frame size from the SPS,
+    frame rate and key-frame interval from the cadence, and the bitrate
+    once the TS path has measured it, never zero."""
+    sets = await _publisher_reports(
+        monkeypatch, reporters, True,
+        ['--ts', _ts(tmp_path), '--ts-cadence', 'fps=30,gop=30'])
+    for v in sets['video']:
+        assert (v['frameWidth'], v['frameHeight'], v['framesPerSecond'],
+                v['keyFrameInterval']) == (160, 96, 30.0, 1.0)
+        assert v.get('bitrate', 1) > 0
+    assert sets['video'][-1]['bitrate'] > 0
 
 
 @requires_certs
