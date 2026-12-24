@@ -52,7 +52,8 @@ SESSIONS = Table("sessions", (
     ("sid", "q"), ("n", "q"), ("report_n", "q"), ("listed", "?"),
     ("since", "d"), ("transport", "s"), ("draft", "q"), ("addr", "s"),
     ("uid", "s"), ("relay_peer", "?"), ("namespaces", "q"),
-    ("subscribing", "q"), ("dgram_drops", "q"),
+    ("subscribing", "q"), ("dgram_drops", "q"), ("reports_too_fast", "q"),
+    ("reports_too_big", "q"), ("reports_paused", "q"),
     *((k, "q") for k in PATH_KEYS)))
 TRACKS = Table("tracks", (
     ("ident", "q"), ("namespace", "S"), ("name", "s"), ("created", "d"),
@@ -310,8 +311,9 @@ class Recorder:
         add = chunk.append
         for rec in sample.sessions.values():
             (sid, n, report_n, listed, since, transport, draft, a, uid,
-             relay_peer, namespaces, subscribing, drops) = rec[:13]
-            path = rec[13:]
+             relay_peer, namespaces, subscribing, drops, fast, big,
+             paused) = rec[:16]
+            path = rec[16:]
             if None in path:
                 path = [NI if v is None else v for v in path]
             add((sid, NI if n is None else n,
@@ -320,7 +322,9 @@ class Recorder:
                  NI if draft is None else draft, text(addr(a)),
                  text(f"{uid:016x}") if uids and uid is not None
                  else NULL_ID,
-                 relay_peer, namespaces, subscribing, drops, *path))
+                 relay_peer, namespaces, subscribing, drops,
+                 NI if fast is None else fast, NI if big is None else big,
+                 NI if paused is None else paused, *path))
             if len(chunk) == ROWS_PER_LOOK:
                 rows.extend(chunk)
                 chunk.clear()

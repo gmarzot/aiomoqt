@@ -12,6 +12,7 @@ import stat
 import struct
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -659,6 +660,9 @@ def _sample(fake_tables, monkeypatch):
 
 
 def test_a_sample_reads_back_as_tables(fake_tables, monkeypatch):
+    monkeypatch.setattr(relay, "_client_reports", SimpleNamespace(
+        drops=lambda s: (2, 1, 0) if relay._sessions[id(s)]["id"] == 1
+        else (None, None, None)))
     a, b, sample = _sample(fake_tables, monkeypatch)
     rec, out = _recorder(client_address="full")
     data, n = rec.metrics_now(sample, (123, 4.5, 2))
@@ -684,6 +688,10 @@ def test_a_sample_reads_back_as_tables(fake_tables, monkeypatch):
     assert (sa["rtt"], sb["rtt"], sa["cwin"], sa["lost"]) == (
         20_000, None, 1 << 40, 3)
     assert sa["uid"] is None and sb["uid"] is None
+    assert (sa["reports_too_fast"], sa["reports_too_big"],
+            sa["reports_paused"]) == (2, 1, 0)
+    assert (sb["reports_too_fast"], sb["reports_too_big"],
+            sb["reports_paused"]) == (None, None, None)
     tracks = t["tracks"]
     assert [(x["namespace"], x["name"]) for x in tracks] == [
         (["live", "show"], "video"), (["live", "show"], "au\\xffdio")]

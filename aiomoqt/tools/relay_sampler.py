@@ -38,6 +38,7 @@ FEED_KEYS = ("session", "addr", "serving", "won", "copies", "lag_ms")
 
 _new = tuple.__new__
 _NO_PATH = (None,) * len(PATH_KEYS)
+_NO_DROPS = (None, None, None)
 
 
 class SessionRec(NamedTuple):
@@ -56,6 +57,10 @@ class SessionRec(NamedTuple):
     namespaces: int = 0
     subscribing: int = 0            # SUBSCRIBEs in flight
     dgram_drops: int = 0
+    # Clients' reports dropped, None without a collection.
+    reports_too_fast: Optional[int] = None
+    reports_too_big: Optional[int] = None
+    reports_paused: Optional[int] = None
     # path_quality(), None where absent or not read.
     rtt: Optional[int] = None
     rtt_min: Optional[int] = None
@@ -388,13 +393,15 @@ class RelaySampler:
                 info["names"] = names
         path = (tuple(map(R._path_quality(sess).get, PATH_KEYS)) if paths
                 else _NO_PATH)
+        reports = R._client_reports
+        drops = _NO_DROPS if reports is None else reports.drops(sess)
         return _new(SessionRec, (
             sid, None if info is None else info["id"],
             R._report_session_id(sess), listed,
             None if info is None else info["since"], *names,
             getattr(sess, "session_uid", None), R._relay_peer(sess),
             R._session_namespaces(sess), R._subscribing[sid],
-            R._dgram_drops.get(sid, 0), *path))
+            R._dgram_drops.get(sid, 0), *drops, *path))
 
     def _met(self, s: Sample, sess, paths: bool) -> SessionRec:
         """`sess`'s record in `s`, made if the walk had not met it."""

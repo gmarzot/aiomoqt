@@ -108,7 +108,7 @@ without a new version. The relay's tables, from its sample of each tick:
 | Table | Rows | Notes |
 |---|---|---|
 | `relay` | one | the sample's relay and health records (`relay_sampler.RelayRec`, `HealthRec`), then `resident_memory`, `cpu_capacity`, `analytics_level` |
-| `sessions` | each session the sample met | `SessionRec`; `sid` keys it in this batch, `n` is the dashboard's number, `report_n` the events' `session`; `addr` as `--otlp-client-address` asks; `uid` only with `--otlp-session-uid`; path figures from picoquic |
+| `sessions` | each session the sample met | `SessionRec`; `sid` keys it in this batch, `n` is the dashboard's number, `report_n` the events' `session`; `addr` as `--otlp-client-address` asks; `uid` only with `--otlp-session-uid`; `reports_too_fast`, `reports_too_big`, `reports_paused`: the client's reports dropped so far by `--collect-session-analytics`, null without a collection; path figures from picoquic |
 | `tracks` | each track, then each gone from the table that still lives (`gone`) | `TrackRec`; `namespace` as fields; `owner` and `feed_sid` are `sid`s |
 | `subscriptions` | each downstream | `DownRec`; `track` is the row of its track |
 | `feeds` | each feed of a track with several | `track`, `session` (dashboard number), `addr`, `serving`, `won`, `copies`, `lag_ms` |

@@ -29,6 +29,7 @@ from aiomoqt.tools.relay_client_reports import (
     SUBSCRIBE, ClientReports, _Collection,
 )
 from aiomoqt.tools.relay_events import RelayEvents
+from aiomoqt.tools.relay_sampler import RelaySampler
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import MOQTRequestError, RequestErrorCode
 from aiomoqt.utils import otlp
@@ -861,6 +862,14 @@ async def test_reports_too_close_are_dropped_and_counted(use_quic,
             await _until(lambda: len(own.sent) >= 40)
             col = _publishing(connect, reports, a)
             assert col.too_fast == reports.too_fast > 0
+            sess = next(s for s, x in reports.sessions.items() if x is col)
+            # The in-process relay lists no sessions; list this one.
+            monkeypatch.setitem(relay._sessions, id(sess), {
+                "session": sess, "since": 0.0, "id": 1, "addr": None,
+                "ns": set()})
+            rec = RelaySampler(relay).take().sessions[id(sess)]
+            assert (rec.reports_too_fast, rec.reports_too_big,
+                    rec.reports_paused) == (col.too_fast, 0, 0)
         records = _client_reports(c)
     assert 1 <= len(records) <= len(own.sent) - reports.too_fast
     lines = [r for r in caplog.records
@@ -1070,10 +1079,34 @@ async def test_a_paused_publish_drops_what_the_client_sends():
     assert forward == 0 and reports.sessions[s].forward == 0
     on_object(_report())
     assert not sink.got and reports.paused == 1
+    assert reports.drops(s) == (0, 0, 1)
     reports.set_forward(1)
     assert s.updates == [(1, 1)]
     on_object(_report())
     assert len(sink.got) == 1
+
+
+async def test_drops_are_kept_for_each_session():
+    """Too fast, too big and paused, per session; None without a
+    collection."""
+    now = [0.0]
+    reports = ClientReports(_Sink(), max_bytes=64, mode=PUBLISH,
+                            clock=lambda: now[0])
+    a, b = _Session(), _Session()
+    reports.attach(a, 1, None)
+    reports.attach(b, 2, None)
+    on_a, _ = reports.published(a, SimpleNamespace(request_id=1))
+    on_b, _ = reports.published(b, SimpleNamespace(request_id=1))
+    for n in range(REPORT_BURST + 2):
+        on_a(_report(n))
+    on_b(SimpleNamespace(payload=b"x" * 65))
+    reports.set_forward(0)
+    on_b(_report())
+    assert reports.drops(a) == (2, 0, 0) and reports.drops(b) == (0, 1, 1)
+    assert reports.drops(_Session()) == (None, None, None)
+    reports.detach(a)
+    assert reports.drops(a) == (None, None, None)
+    assert reports.drops(b) == (0, 1, 1)
 
 
 async def test_stop_withdraws_the_request_for_a_publish_only():
