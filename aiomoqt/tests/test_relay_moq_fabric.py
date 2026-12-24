@@ -24,15 +24,17 @@ import time
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.messages import ObjectStatus, SubscribeDoneCode
-from aiomoqt.messages.data import SubgroupHeader
+from aiomoqt.messages import ObjectStatus, RequestOk, SubscribeDoneCode
+from aiomoqt.messages.data import FetchObject, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop, FabricNode, edge
+from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
                                    encoding_profile, inner_alias)
 from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import MOQTRequestError, RequestErrorCode
+from aiomoqt.track import (PublishedTrack, SubscribedTrack,
+                           _largest_object_param)
+from aiomoqt.types import MOQTMessageType, MOQTRequestError, RequestErrorCode
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -446,8 +448,9 @@ async def _fetch(session, name, start, end):
 @_TRANSPORTS
 async def test_a_fetch_only_the_fabric_could_serve_is_refused(
         draft, use_quic, caplog):
-    """The fabric serves no FETCH: a range the relay holds is served, any
-    other refused with NOT_SUPPORTED, watched or not."""
+    """The track's origin is a leaf node, which takes no channel session:
+    a range the relay holds is served, any other refused with
+    NOT_SUPPORTED, watched or not."""
     port = _PORT + 230 + (draft == 22) * 2 + (not use_quic)
     fport = _FABRIC_PORT + 230 + (draft == 22) * 2 + (not use_quic)
     async with _relay(port, use_quic, draft, fabric_port=fport) as (
@@ -483,6 +486,138 @@ async def test_a_fetch_only_the_fabric_could_serve_is_refused(
             # Announced by nobody.
             code, _ = await _fetch(s, "other", (0, 0), (0, 4))
             assert code == RequestErrorCode.DOES_NOT_EXIST
+    assert "handler failed" not in caplog.text
+
+
+class _Origin:
+    """A transit node announcing NAMES that answers FETCH and TRACK_STATUS
+    over channel sessions from 3 groups of 5 objects; `refuse` names
+    tracks it refuses."""
+
+    def __init__(self, fport, refuse=()):
+        self.node = FabricNode(label="origin", transit=True,
+                               peers=[("127.0.0.1", fport)],
+                               redial_interval=0.2)
+        self.peers = PeerSessions(self.node, {
+            MOQTMessageType.FETCH: self._fetch,
+            MOQTMessageType.TRACK_STATUS: self._status})
+        self.refuse = refuse
+        self.asked = []
+
+    async def _fetch(self, session, msg):
+        name = bytes(msg.track_name).decode()
+        self.asked.append(("fetch", name))
+        if name in self.refuse:
+            session.fetch_error(request_id=msg.request_id,
+                                error_code=RequestErrorCode.DOES_NOT_EXIST,
+                                reason="not here")
+            return
+        start = (msg.start_group, msg.start_object)
+        end = ((msg.end_group, msg.end_object - 1) if msg.end_object
+               else (msg.end_group, 4))
+        session.fetch_ok(request_id=msg.request_id, largest_group_id=2,
+                         largest_object_id=5)
+        await session.serve_fetch(msg.request_id, [
+            FetchObject(group_id=g, subgroup_id=0, object_id=o,
+                        publisher_priority=128, payload=_payload(name, g, o))
+            for g in range(3) for o in range(5) if start <= (g, o) <= end])
+
+    async def _status(self, session, msg):
+        self.asked.append(("status", bytes(msg.track_name).decode()))
+        session._send_reply(msg.request_id, RequestOk(
+            request_id=msg.request_id,
+            parameters=_largest_object_param(session, (2, 4)),
+            track_properties={}), fin=True)
+
+
+async def _track_status(session, name):
+    """TRACK_STATUS of `name`: its LARGEST_OBJECT, or the refusal's code."""
+    req = session.track_status(NS, name)
+    try:
+        ok = await session._await_response(req.request_id, timeout=8)
+    except MOQTRequestError as e:
+        return e.error_code
+    return relay._update_largest(ok)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_fetch_and_track_status_go_to_the_fabric_origin(draft, caplog):
+    case = 240 + (draft == 22)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, True, draft, fabric_port=fport) as (
+            fabric, connect):
+        origin = _Origin(fport, refuse=("audio",))
+        async with origin.node:
+            await _until(lambda: origin.node.connected()
+                         and fabric.node.connected())
+            for n in NAMES:
+                origin.node.publish(NS, n)
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            assert fabric.origins(NS_T, b"video") == [origin.node.node_id]
+            s = await connect()
+            assert await _fetch(s, "video", (0, 2), (2, 1)) == [
+                (g, o) for g in range(3) for o in range(5)
+                if (0, 2) <= (g, o) <= (2, 1)]
+            assert await _track_status(s, "video") == (2, 4)
+            # The origin's refusal is passed on.
+            code, reason = await _fetch(s, "audio", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST, reason
+            assert await _track_status(s, "video") == (2, 4)
+            # Announced by nobody: not asked.
+            asked = len(origin.asked)
+            code, _ = await _fetch(s, "other", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert len(origin.asked) == asked
+            # One session carries every request.
+            assert (fabric.peers.opened, origin.peers.served) == (1, 1)
+            assert fabric.report()["peer_sessions"]["opened"] == 1
+    assert "handler failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_relay_answers_a_fabric_nodes_fetch_and_track_status(
+        caplog):
+    port, fport = _PORT + 242, _FABRIC_PORT + 242
+    async with _relay(port, True, 18, fabric_port=fport) as (
+            fabric, connect):
+        pub = await connect()
+        t = PublishedTrack(pub, namespace=NS, trackname="video",
+                           object_size=300, group_size=5, rate=200)
+        await t.publish(announce_namespace=False, publish_track=True)
+        await until_published(NS, ("video",))
+        asker = FabricNode(label="asker", transit=True,
+                           peers=[("127.0.0.1", fport)],
+                           redial_interval=0.2)
+        peers = PeerSessions(asker)
+        async with asker:
+            await _until(lambda: any(a.name == b"video"
+                                     for a in asker.remote_announces()))
+            # A track only the asker originates.
+            asker.publish(NS, "mine")
+            await _until(lambda: fabric.covers(NS_T, b"mine"))
+            # A viewer brings the track into the relay's cache.
+            sub = SubscribedTrack(await connect(), NS, "video",
+                                  on_object=lambda *_a: None)
+            sub._quiet = True
+            await sub.subscribe(timeout=5.0)
+            track = relay._tracks[(NS_T, b"video")]
+            await _until(lambda: track.largest and track.largest[0] >= 4)
+            g = track.largest[0] - 2
+            s = await peers.session(fabric.node.node_id)
+            assert s is not None
+            assert await _fetch(s, "video", (g, 0), (g + 1, 4)) == [
+                (gg, o) for gg in (g, g + 1) for o in range(5)]
+            largest = await _track_status(s, "video")
+            assert largest is not None and largest >= (g + 1, 4)
+            # Not asked of the fabric again: not even of its origin.
+            code, _ = await _fetch(s, "mine", (0, 0), (0, 4))
+            assert code == RequestErrorCode.NOT_SUPPORTED
+            assert await _track_status(s, "mine") == int(
+                RequestErrorCode.DOES_NOT_EXIST)
+            assert (fabric.peers.served, fabric.peers.opened) == (1, 0)
+            peers.close()
     assert "handler failed" not in caplog.text
 
 
