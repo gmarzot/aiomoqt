@@ -212,7 +212,7 @@ async def test_a_relay_records_its_sessions_tracks_and_reports(
     # The helper's file against a thread's, of the same run.
     inline = tmp_path / "inline.jsonl" if runner == "process" else None
     async with _recording(tmp_path, monkeypatch,
-                          "--collect-session-analytics",
+                          "--collect-session-analytics", "subscribe",
                           "--otlp-session-uid", runner=runner,
                           tee=inline) as path:
         async with _clients(use_quic) as connect:
@@ -271,7 +271,8 @@ async def test_the_records_carry_what_otlp_sends(tmp_path, monkeypatch):
     _serving(monkeypatch)
     with Collector() as c:
         async with _recording(tmp_path, monkeypatch, "--otlp", c.url,
-                              "--collect-session-analytics") as path:
+                              "--collect-session-analytics",
+                              "subscribe") as path:
             async with _clients(True) as connect:
                 pub, viewer = await _two_tracks(connect)
                 with pytest.raises(MOQTRequestError):

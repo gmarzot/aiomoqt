@@ -29,8 +29,9 @@ def _entry(ns, uri=None):
         'isLive': True,
         'role': 'metrics',
         'mimeType': 'application/moq-analytics+json',
-        'metricSets': ['session', 'transport', 'inbound-track',
-                       'subscription', 'inbound-media', 'playback'],
+        'metricSets': ['session', 'requests', 'transport', 'outbound-track',
+                       'inbound-track', 'subscription', 'media-source',
+                       'inbound-media', 'playback', 'environment'],
         'reportInterval': 2000,
     }
     if uri is not None:
