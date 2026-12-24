@@ -94,7 +94,7 @@ _CDDL = {
         **dict.fromkeys((
             "bytesSent", "bytesReceived", "packetsSent", "packetsReceived",
             "packetsLost", "congestionWindow", "bytesInFlight",
-            "streamsOpened", "activeStreams", "datagramsSent",
+            "maxDatagramSize", "streamsOpened", "activeStreams", "datagramsSent",
             "datagramsReceived", "datagramsLost"), _uint)},
     "subscription": {
         "namespace": _texts, "trackName": _text, "sessionId": _text,
@@ -323,7 +323,7 @@ async def test_the_reporter_and_session_number():
 
 
 async def test_full_has_the_transport_and_the_sets_added():
-    pq = dict(_PQ)
+    pq = dict(_PQ, send_mtu=1440)
     added = []
     serve = SessionAnalytics(
         sets=lambda s, n, now: added.append((n, now)) or [_SUBSCRIPTION],
@@ -341,7 +341,8 @@ async def test_full_has_the_transport_and_the_sets_added():
         "sessionId": "session:1", "bytesSent": 5000, "bytesReceived": 700,
         "packetsLost": 3, "latestRtt": 0.021, "minRtt": 0.02,
         "smoothedRtt": 0.022, "rttVar": 0.0005, "congestionWindow": 30000,
-        "bytesInFlight": 1200, "availableBitrate": 2000000}]
+        "bytesInFlight": 1200, "availableBitrate": 2000000,
+        "maxDatagramSize": 1440}]
     assert sets["subscription"] == [_SUBSCRIPTION] and added == [(1, 1000)]
     # One path read a report.
     assert session.reads == [1]
@@ -560,6 +561,37 @@ async def test_a_request_lengthens_the_interval():
     assert 4 <= min(waits) and max(waits) <= 8
     track.sent, track._sets = 2, 200
     assert track._next_interval() == 8
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+async def test_the_load_level_slows_and_trims_reports(level):
+    """Read at each report: intervals x4 from level 1, at least 30 s at 3;
+    from 2 the session set alone, whatever the peer asks for, while its
+    longer interval still counts."""
+    serve = SessionAnalytics(sets=lambda *_: [dict(_SUBSCRIPTION)],
+                             full=True)
+    session = _fake_session(pq=_PQ, serve=serve)
+    track = AnalyticsTrack(session)
+    assert _types(track.report(1)) == _ALL
+    track.sent = 2
+    serve.scale, serve.floor, serve.minimal = relay.SESSION_REPORTS_AT[level]
+    reads = len(session.reads)
+    most = _ALL if level < 2 else ["session"]
+    for asked, want, waits in (
+            (None, most, (2, 8, 8, 30)),
+            ({"metricSets": _ALL, "reportInterval": 10000}, most,
+             (10, 40, 40, 40)),
+            ({"metricSets": ["session"], "reportInterval": 1000},
+             ["session"], (2, 8, 8, 30))):
+        if asked is not None:
+            _take(session, asked)
+        assert _types(track.report(2)) == want, asked
+        assert track._next_interval() == waits[level], asked
+    if level >= 2:
+        assert len(session.reads) == reads
+    serve.scale, serve.floor, serve.minimal = relay.SESSION_REPORTS_AT[0]
+    _take(session, {})
+    assert _types(track.report(3)) == _ALL and track._next_interval() == 2
 
 
 async def test_an_empty_request_withdraws_it():
@@ -921,6 +953,39 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
 
 @requires_certs
 @_TRANSPORTS
+async def test_forced_levels_slow_and_trim_two_viewers_reports(
+        monkeypatch, use_quic):
+    """Full reports every 0.1 s: at level 1 they come 4x apart, at 2 also
+    minimal, at 3 also at least the floor apart; at 0 as before."""
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_analytics_serves", [])
+    monkeypatch.setattr(relay, "SESSION_REPORTS_AT", (
+        (1.0, 0.0, False), (4.0, 0.0, False), (4.0, 0.0, True),
+        (4.0, 0.6, True)))
+    full = ["session", "transport"]
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.1,
+                       sets="full") as connect,
+                connect() as s1, connect() as s2):
+        viewers = [await _Viewer(s).follow() for s in (s1, s2)]
+        await asyncio.gather(*(v.next(2, 0.1) for v in viewers))
+        for level, gap, types in ((1, 400, full), (2, 400, ["session"]),
+                                  (3, 600, ["session"]), (0, 100, full)):
+            relay._set_analytics_level(level)
+            marks = [len(v.reports) for v in viewers]
+            await asyncio.gather(*(v.next(3, gap / 1000) for v in viewers))
+            # The first report may have been made before the change.
+            for v, k in zip(viewers, marks):
+                assert all([s["type"] for s in r["sets"]] == types
+                           for r in v.reports[k + 1:]), level
+                groups = v.groups[k + 1:]
+                gaps = [b - a for a, b in zip(groups, groups[1:])]
+                assert gaps and min(gaps) >= gap - 10, (level, gaps)
+                if not level:
+                    assert min(gaps) < 300, gaps
+
+
+@requires_certs
+@_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_a_closed_session_leaves_nothing(monkeypatch, draft, use_quic):
     async with _relay(monkeypatch, draft, use_quic) as connect:
@@ -1111,4 +1176,6 @@ async def test_the_session_uid_is_in_sessions_json_only(tmp_path):
         for where, text in texts.items():
             assert not _shown(text, uid), where
     origin_text = "".join(_files(origin_root).values())
-    assert "analytics" not in origin_text.replace("session_analytics", "")
+    assert "analytics" not in origin_text.replace(
+        "session_analytics", "").replace('"analytics_level"', "").replace(
+        '"analytics_trips"', "")

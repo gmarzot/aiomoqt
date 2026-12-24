@@ -380,6 +380,49 @@ async def test_a_clients_request_changes_its_reports_only(use_quic,
     assert not any("reportRequest" in r for r in viewers[refusing].reports)
 
 
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_level_3_pauses_collection_until_it_falls(use_quic,
+                                                        monkeypatch):
+    """With --session-analytics too: at level 3 the relay's REQUEST_UPDATE
+    forward=0 stops a serving client, and one that connects meanwhile
+    subscribes paused; from level 1 the relay asks for reports 4x apart.
+    Back at level 0 both send again."""
+    served = _serving(monkeypatch, count=10**6)
+    monkeypatch.setattr(relay, "_analytics_level", 0)
+    monkeypatch.setattr(relay, "_analytics_serves", [])
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True) as (
+                reports, connect):
+            async with connect(True) as a:
+                end_a = _end(connect, a)
+                await _until(lambda: len(served[a]) > 2
+                             and end_a.report_request is not None)
+                assert end_a.report_request == {"reportInterval": 2000}
+                relay._set_analytics_level(3)
+                assert end_a.report_request == {"reportInterval": 8000}
+                await _until(lambda: not a._analytics_track.ticking)
+                sent = len(served[a])
+                async with connect(True) as b:
+                    end_b = _end(connect, b)
+                    await _until(lambda: end_b in reports.sessions
+                                 and reports.sessions[end_b].forward == 0
+                                 and end_b.report_request is not None)
+                    assert end_b.report_request == {"reportInterval": 8000}
+                    # Ten report intervals.
+                    await asyncio.sleep(0.5)
+                    assert len(served[a]) == sent and not served[b]
+                    relay._set_analytics_level(0)
+                    assert end_a.report_request == end_b.report_request == {
+                        "reportInterval": 2000}
+                    await _until(lambda: len(served[a]) > sent + 2
+                                 and len(served[b]) > 2)
+                    assert {col.forward for col in
+                            reports.sessions.values()} == {1}
+                    await _until(lambda: {at["relay.session.id"] for at, _
+                                          in _client_reports(c)} == {1, 2})
+
+
 def _with_request(value):
     def edit(index, body):
         extra = value(index)

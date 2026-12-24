@@ -177,7 +177,7 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 | `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent` |
 | `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `sessionId`, `state`, `smoothedRtt` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above); ended, `errorCode` of a MoQT close and `reason` |
-| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate` |
+| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
 | `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsDropped`, `subscriptions`; with `--trace-subscribers` `objectsSent`, `bytesSent`, `largestLocation` |
 | `inbound-track` | `inbound-track:N:R`, one whose objects it receives | `namespace`, `trackName`, `sessionId`; `objectsReceived`, `bytesReceived` while the request feeds the track |
 | `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sends, `firstObjectTime`, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent`, `bytesSent`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR |
@@ -213,3 +213,15 @@ arrival. Attributes: `report.relay` (false),
 - The SUBSCRIBE has its events like any request the relay sends, a refusal
   a `SUBSCRIBE` with status `error`, and its `inbound-track` and
   `subscription` sets in the relay's own reports.
+
+## Under load
+
+While the relay is overloaded (loop lag, CPU, network thread lateness or
+delivery losses), its analytics steps down a level, 0 to 3
+(docs/session-analytics.md, "Under load"). Metric Reports come every
+2x `--otlp-stats-interval` at level 1 and 4x from level 2, still at
+wall-clock multiples. At level 3 they hold only the `relay`, `relay-track`
+and `relay-link` sets, without `queuedBytes`; the final sets of what ends
+then are not made, its events still are, and clients' reports stop. From
+level 1 the `relay` set has `net.marzresearch.aiomoqt.analyticsLevel`, so a
+gap in session or client data shows as degraded, not missing.

@@ -447,6 +447,49 @@ _events: Any = None
 # --collect-session-analytics: relay_client_reports.ClientReports; None when
 # off.
 _client_reports: Any = None
+# Analytics load guard, on with any analytics: a level (0-3) one higher
+# when any relay health input over the last ANALYTICS_WINDOW_S reaches its
+# high mark, one lower once every input has stayed under its low mark for
+# ANALYTICS_RECOVER_S; at most one step per ANALYTICS_STEP_S. An unknown
+# input counts as healthy. Input -> (high, low):
+ANALYTICS_MARKS = {
+    "loop_lag": (50.0, 20.0),     # event loop lag p99, ms
+    "main_cpu": (0.85, 0.70),     # share of the loop thread's time on CPU
+    "host_cpu": (0.90, 0.75),     # share of host CPU busy
+    "send_late": (5.0, 2.0),      # network threads' mean wake lateness, ms
+    # With --status-dir:
+    "dropped": (0.01, 0.002),     # share of objects dropped or expired
+    "shed": (0.01, 0.002),        # share of bytes shed
+    "stalled": (0.05, 0.01),      # share of subscriptions in delivery stall
+}
+_HEALTH_LABELS = {
+    "loop_lag": "loop lag p99 {:.0f} ms", "main_cpu": "main thread CPU {:.0%}",
+    "host_cpu": "host CPU {:.0%}", "send_late": "send late {:.1f} ms",
+    "dropped": "objects dropped {:.1%}", "shed": "bytes shed {:.1%}",
+    "stalled": "subscriptions stalled {:.1%}"}
+ANALYTICS_RECOVER_S = 30.0
+ANALYTICS_STEP_S = 5.0
+ANALYTICS_WINDOW_S = 5.0
+ANALYTICS_GUARD_TICK_S = 1.0
+ANALYTICS_TOP_LEVEL = 3
+# Per level, --session-analytics reports: (interval multiple, least
+# interval in seconds, minimal sets only).
+SESSION_REPORTS_AT = ((1.0, 0.0, False), (4.0, 0.0, False),
+                      (4.0, 0.0, True), (4.0, 30.0, True))
+# From level 1 the relay asks clients for reports this many times further
+# apart; from COLLECT_PAUSE_LEVEL collection is paused.
+COLLECT_SLOWER = 4
+COLLECT_PAUSE_LEVEL = 3
+_analytics_level = 0
+# The loop-lag timer status.json and the guard share; None while the guard
+# is off.
+_loop_lag: Any = None
+# The running _AnalyticsGuard; None while off.
+_analytics_guard: Any = None
+# --status-dir: the _Status writer; None when off.
+_status: Any = None
+# Weak references to each server's SessionAnalytics.
+_analytics_serves: list = []
 # --guard: per-address limits, None when off.
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
@@ -8471,12 +8514,17 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
-        server.session_analytics = SessionAnalytics(
+        serve = server.session_analytics = SessionAnalytics(
             sets=_subscription_sets, full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port),
             session_number=_analytics_session_number)
+        serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[
+            _analytics_level]
+        _analytics_serves[:] = [r for r in _analytics_serves
+                                if r() is not None]
+        _analytics_serves.append(weakref.ref(serve))
     if _client_reports is not None:
         server.register_session_handler(
             partial(_collect_reports, _client_reports))
@@ -8520,8 +8568,156 @@ def _request_reports(session) -> None:
     --session-analytics-interval. Not before: a request without
     connectionURI asks a client not yet subscribed to PUBLISH its track."""
     if _session_analytics:
-        session.report_request = {
-            "reportInterval": int(_session_analytics_interval * 1000)}
+        session.report_request = _report_request()
+
+
+def _report_request() -> dict:
+    """The relay's `reportRequest` at the analytics level."""
+    slower = COLLECT_SLOWER if _analytics_level else 1
+    return {"reportInterval": int(_session_analytics_interval * 1000
+                                  * slower)}
+
+
+class _AnalyticsGuard:
+    """Steps the analytics level from `lag`'s samples (a LoopLag) and the
+    other health inputs from inputs(), {name: value or None}, calling
+    apply(level) on each change. Nothing steps before a window of lag
+    samples is in."""
+
+    def __init__(self, lag: Any, apply, clock=time.monotonic,
+                 inputs=None) -> None:
+        self.lag = lag
+        self.apply = apply
+        self.clock = clock
+        self.inputs = inputs
+        self.level = 0
+        # Inputs at or over their high mark at the last tick.
+        self.trips: list[str] = []
+        self._stepped = -math.inf
+        # Since when every input has been low; None while one is not.
+        self._low_since: float | None = None
+
+    def p99_ms(self) -> float | None:
+        """The lag's p99 over the last ANALYTICS_WINDOW_S, None until that
+        many samples are in."""
+        n = max(1, round(ANALYTICS_WINDOW_S / self.lag.interval))
+        samples = self.lag.samples
+        if len(samples) < n:
+            return None
+        p99 = relay_status.percentile(
+            itertools.islice(reversed(samples), n), 99)
+        return p99 * 1000
+
+    def tick(self) -> None:
+        # Read every tick: windowed inputs fill during the warm-up.
+        others = self.inputs() if self.inputs is not None else {}
+        p99 = self.p99_ms()
+        if p99 is None:
+            return
+        values = {"loop_lag": p99, **others}
+        known = {k: v for k, v in values.items() if v is not None}
+        self.trips = [k for k, v in known.items()
+                      if v >= ANALYTICS_MARKS[k][0]]
+        now = self.clock()
+        if any(v >= ANALYTICS_MARKS[k][1] for k, v in known.items()):
+            self._low_since = None
+        elif self._low_since is None:
+            self._low_since = now
+        if now - self._stepped < ANALYTICS_STEP_S:
+            return
+        if self.trips and self.level < ANALYTICS_TOP_LEVEL:
+            self._step(self.level + 1, now, known, self.trips)
+        elif (self.level and self._low_since is not None
+              and now - self._low_since >= ANALYTICS_RECOVER_S):
+            self._step(self.level - 1, now, known, list(known))
+            # Each further step back needs its own low spell.
+            self._low_since = now
+
+    def _step(self, level: int, now: float, values: dict,
+              shown: list) -> None:
+        """Steps to `level`, logging the `shown` inputs' values."""
+        self.level = level
+        self._stepped = now
+        logger.info(f"relay: analytics level {level}, " + ", ".join(
+            _HEALTH_LABELS[k].format(values[k]) for k in shown))
+        self.apply(level)
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.sleep(ANALYTICS_GUARD_TICK_S)
+            try:
+                self.tick()
+            except Exception:
+                logger.warning("relay: analytics guard failed", exc_info=True)
+
+
+def _set_analytics_level(level: int) -> None:
+    """Apply analytics level `level` to session reports, the collection of
+    clients' reports and --otlp Metric Reports."""
+    global _analytics_level
+    was, _analytics_level = _analytics_level, level
+    for ref in _analytics_serves:
+        serve = ref()
+        if serve is not None:
+            serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[level]
+    if _events is not None:
+        _events.level = level
+    reports = _client_reports
+    if reports is None:
+        return
+    if _session_analytics and bool(was) != bool(level):
+        asked = _report_request()
+        for session in list(reports.sessions):
+            if session.report_request is not None:
+                session.report_request = asked
+    reports.set_forward(0 if level >= COLLECT_PAUSE_LEVEL else 1)
+
+
+class _RelayHealth:
+    """The guard's inputs besides loop lag, relay-wide, each over the last
+    ANALYTICS_WINDOW_S of calls; None where unknown. The delivery inputs
+    come from the --status-dir pass, host CPU from its HostSampler when it
+    runs."""
+
+    def __init__(self, clock=time.monotonic, cpu=time.thread_time) -> None:
+        self.clock, self.cpu = clock, cpu
+        n = round(ANALYTICS_WINDOW_S / ANALYTICS_GUARD_TICK_S) + 1
+        window = relay_status.RatioWindow
+        self.main_cpu, self.host_cpu, self.send_late = (
+            window(n), window(n), window(n))
+        self.dropped, self.shed = window(n), window(n)
+
+    def __call__(self) -> dict:
+        self.main_cpu.add(self.cpu(), self.clock())
+        status = _status
+        host = (relay_status.cpu_jiffies() if status is None
+                else status.host.cpu_jiffies())
+        if host is not None:
+            self.host_cpu.add(*host)
+        late = _late_totals(_listeners)
+        if late is not None:
+            self.send_late.add(late[1] / 1000, late[0])
+        out = {"main_cpu": self.main_cpu.ratio(),
+               "host_cpu": self.host_cpu.ratio(),
+               "send_late": self.send_late.ratio(),
+               "dropped": None, "shed": None, "stalled": None}
+        if status is not None:
+            sent, dropped, delivered, shed, stalled = status.delivery()
+            self.dropped.add(dropped, sent + dropped)
+            self.shed.add(shed, delivered + shed)
+            out.update(dropped=self.dropped.ratio(), shed=self.shed.ratio(),
+                       stalled=stalled)
+        return out
+
+
+def _start_analytics_guard() -> None:
+    """Start the loop-lag timer and the guard that reads it."""
+    global _loop_lag, _analytics_guard
+    _loop_lag = relay_status.LoopLag()
+    _background.add(asyncio.create_task(_loop_lag.run()))
+    _analytics_guard = _AnalyticsGuard(_loop_lag, _set_analytics_level,
+                                       inputs=_RelayHealth())
+    _background.add(asyncio.create_task(_analytics_guard.run()))
 
 
 # Tasks kept alive for the life of the process.
@@ -8675,6 +8871,16 @@ def transport_counters(handles) -> list:
                 continue
             out.append({k: counters.get(k) for k in TRANSPORT_COUNTERS})
     return out
+
+
+def _late_totals(handles) -> tuple | None:
+    """The network threads' wake checks and microseconds overdue, summed;
+    None without the counters."""
+    rows = transport_counters(handles)
+    checks = sum(r["loop_late_checks"] or 0 for r in rows)
+    if not checks:
+        return None
+    return checks, sum(r["loop_late_us"] or 0 for r in rows)
 
 
 def stream_backlog(handles) -> dict:
@@ -9014,7 +9220,9 @@ class _Status:
                                           "sessions.json")
         self.relay = relay
         self.host = relay_status.HostSampler(udp_port=relay.get("port"))
-        self.lag = relay_status.LoopLag()
+        # The guard's timer when it runs.
+        self.lag = (relay_status.LoopLag() if _loop_lag is None
+                    else _loop_lag)
         self.gc = relay_status.GcTimer.shared()
         self.gc_totals = relay_status.GcTotals()
         length = int(STATUS_HISTORY_S / STATUS_INTERVAL_S)
@@ -9035,11 +9243,15 @@ class _Status:
         self._delivered = 0
         self._drops = 0
         self._shed = 0
+        # Objects written to subscribers, and those dropped or expired.
+        self._objects_sent = self._objects_dropped = 0
+        self._stalled_share = None
         self._late_seen = (0, 0)
         self._last = None
 
     async def run(self) -> None:
-        _background.add(asyncio.create_task(self.lag.run()))
+        if self.lag is not _loop_lag:
+            _background.add(asyncio.create_task(self.lag.run()))
         loop = asyncio.get_running_loop()
         platform_due = sessions_due = 0.0
         while True:
@@ -9070,14 +9282,19 @@ class _Status:
     def _send_late_ms(self):
         """How overdue the network threads' next wakes were on average since
         the last call, None without the counters or a pass to judge."""
-        rows = transport_counters(self.handles)
-        checks = sum(r["loop_late_checks"] or 0 for r in rows)
-        late = sum(r["loop_late_us"] or 0 for r in rows)
+        checks, late = _late_totals(self.handles) or (0, 0)
         seen_checks, seen_late = self._late_seen
         self._late_seen = (checks, late)
         if checks <= seen_checks:
             return None
         return round((late - seen_late) / (checks - seen_checks) / 1000, 2)
+
+    def delivery(self) -> tuple:
+        """As of the last snapshot: objects sent, objects dropped or
+        expired, bytes delivered and bytes shed, all since the start; and
+        the share of subscriptions in delivery stall, None without any."""
+        return (self._objects_sent, self._objects_dropped, self._delivered,
+                self._shed, self._stalled_share)
 
     def snapshot(self, now: float, wall: float) -> dict:
         """Relay, totals, namespace, track and session tables, host
@@ -9105,17 +9322,27 @@ class _Status:
         ns_viewers: dict[tuple, set] = {}
         tracks, prev = [], {}
         queue_ms: list[float] = []
+        mono = time.monotonic()
+        stalled = 0
         for key, t in list(_tracks.items()):
             if _internal_ns(key[0]):
                 continue
-            p_in, p_out, p_drops, p_obj, p_grp, p_shed = self._track_prev.get(
-                id(t), (0, 0, 0, 0, 0, 0))
-            shed = t.shed_bytes()
+            (p_in, p_out, p_drops, p_obj, p_grp, p_shed, p_sent,
+             p_lost) = self._track_prev.get(id(t), (0,) * 8)
+            # t.shed_bytes(), with objects dropped and stalls in one pass.
+            shed, lost = t._shed_done, t._dropped_done
+            for ln in t._lanes:
+                shed += ln.shed_bytes
+                lost += ln.shed + ln.expired
+                if ln.stalled_s(mono):
+                    stalled += 1
             prev[id(t)] = (t._bytes_in, t._bytes_out, t._drops, t._objects_in,
-                           t._groups_in, shed)
+                           t._groups_in, shed, t._objects_out, lost)
             self._shed += shed - p_shed
             self._delivered += t._bytes_out - p_out
             self._drops += t._drops - p_drops
+            self._objects_sent += t._objects_out - p_sent
+            self._objects_dropped += lost - p_lost
             owner = _track_owner(t)
             if owner is not None:
                 pubs.add(id(owner))
@@ -9348,6 +9575,8 @@ class _Status:
             "admission": {"open": _admits_new_subscriber(),
                           "refused": _admission_refused},
         }
+        self._stalled_share = (stalled / totals["subscriptions"]
+                               if totals["subscriptions"] else None)
         self._subs_peak = max(self._subs_peak, totals["subscribers"])
         totals["subscribers_peak"] = self._subs_peak
         host = dict(self.host.static, **self.host.sample(now))
@@ -9378,6 +9607,9 @@ class _Status:
                           uptime_s=round(wall - self.relay["started"]),
                           fanout=_fanout_on()),
             "totals": totals,
+            "analytics_level": _analytics_level,
+            "analytics_trips": (list(_analytics_guard.trips)
+                                if _analytics_guard is not None else []),
             "namespaces": sorted(spaces.values(),
                                  key=lambda r: r["namespace"]),
             "tracks": sorted((r for _, r in tracks),
@@ -11227,7 +11459,7 @@ async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
     global _upstream_resubscribe
     global _active_rules, _fanout
-    global _draining, _drain_args
+    global _draining, _drain_args, _status
     args = parse_args()
     if args.collect_session_analytics and args.otlp is None:
         sys.exit("error: --collect-session-analytics needs --otlp")
@@ -11407,6 +11639,10 @@ async def main():
             args.stall_trace, logger, relay_status.GcTimer.shared(),
             prefix="relay: ").run()))
 
+    if (_session_analytics or _client_reports is not None
+            or (_events is not None and _events.reports is not None)):
+        _start_analytics_guard()
+
     if args.status_dir:
         os.makedirs(args.status_dir, exist_ok=True)
         status = _Status(os.path.join(args.status_dir, "status.json"), {
@@ -11425,6 +11661,7 @@ async def main():
                             "subscriptions": MAX_SUBSCRIPTIONS_PER_SESSION},
             "admission": {"max_subscribers": MAX_SUBSCRIBERS},
         }, handles)
+        _status = status
         _background.add(asyncio.create_task(status.run()))
 
     print(
