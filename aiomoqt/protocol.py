@@ -420,6 +420,45 @@ def _log_safe_reason(reason: Any) -> str:
         "ascii", "backslashreplace").decode()
 
 
+def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
+                transmit: bool, kind: Optional[str], local: Optional[str],
+                addr: Optional[Tuple[str, int]], before_setup: bool,
+                is_wt: bool, remote_role: str) -> str:
+    """A session's close line, from the state captured at close."""
+    if local:
+        label = local
+    elif code is None:
+        label = str(error_code)
+    else:
+        if kind == 'transport':
+            name = _transport_error_name(code)
+        elif kind == 'connection':
+            name = _H3_ERROR_NAMES.get(code)
+        else:
+            name = _H3_ERROR_NAMES.get(code) if is_wt else None
+            if name is None:
+                try:
+                    name = SessionCloseCode(code).name
+                except ValueError:
+                    pass
+        label = f"{name} (0x{code:x})" if name else f"0x{code:x}"
+    if transmit:
+        side, prep = "closing", "to"
+    elif code:
+        side, prep = f"{remote_role} closed", "from"
+    else:
+        side, prep = "connection closed", remote_role
+    msg = f"MOQT: {side}: {label}"
+    if addr:
+        host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
+        msg += f" {prep} {host}:{addr[1]}"
+    if before_setup:
+        msg += ", before MoQT setup"
+    if reason_phrase:
+        msg += f"; reason: {_log_safe_reason(reason_phrase)}"
+    return msg
+
+
 class _Lazy:
     """A log argument: fn(*args), rendered only if the record is written."""
     __slots__ = ("fn", "args")
@@ -3797,47 +3836,11 @@ class _MOQTSessionMixin:
         setup = getattr(self, '_moqt_session_setup', None)
         before_setup = setup is not None and not (
             setup.done() and not setup.cancelled() and setup.result())
+        # Values, not the session: a handler that keeps records would keep it alive.
         logger.log(level, "%s", _Lazy(
-            self._close_line, error_code, code, reason_phrase, transmit,
-            kind, local, self._peer_addr, before_setup))
-
-    def _close_line(self, error_code: Any, code: Optional[int],
-                    reason_phrase: str, transmit: bool, kind: Optional[str],
-                    local: Optional[str], addr: Optional[Tuple[str, int]],
-                    before_setup: bool) -> str:
-        """_log_close's line, from the state it captured."""
-        if local:
-            label = local
-        elif code is None:
-            label = str(error_code)
-        else:
-            if kind == 'transport':
-                name = _transport_error_name(code)
-            elif kind == 'connection':
-                name = _H3_ERROR_NAMES.get(code)
-            else:
-                name = _H3_ERROR_NAMES.get(code) if self._is_wt else None
-                if name is None:
-                    try:
-                        name = SessionCloseCode(code).name
-                    except ValueError:
-                        pass
-            label = f"{name} (0x{code:x})" if name else f"0x{code:x}"
-        if transmit:
-            side, prep = "closing", "to"
-        elif code:
-            side, prep = f"{self._remote_role} closed", "from"
-        else:
-            side, prep = "connection closed", self._remote_role
-        msg = f"MOQT: {side}: {label}"
-        if addr:
-            host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
-            msg += f" {prep} {host}:{addr[1]}"
-        if before_setup:
-            msg += ", before MoQT setup"
-        if reason_phrase:
-            msg += f"; reason: {_log_safe_reason(reason_phrase)}"
-        return msg
+            _close_line, error_code, code, reason_phrase, transmit, kind,
+            local, self._peer_addr, before_setup, self._is_wt,
+            self._remote_role))
 
     def _note_peer_address(self) -> None:
         """Keep the peer's address while the transport can report it."""
