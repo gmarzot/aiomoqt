@@ -94,7 +94,7 @@ _CDDL = {
         **dict.fromkeys((
             "bytesSent", "bytesReceived", "packetsSent", "packetsReceived",
             "packetsLost", "congestionWindow", "bytesInFlight",
-            "streamsOpened", "activeStreams", "datagramsSent",
+            "maxDatagramSize", "streamsOpened", "activeStreams", "datagramsSent",
             "datagramsReceived", "datagramsLost"), _uint)},
     "subscription": {
         "namespace": _texts, "trackName": _text, "sessionId": _text,
@@ -323,7 +323,7 @@ async def test_the_reporter_and_session_number():
 
 
 async def test_full_has_the_transport_and_the_sets_added():
-    pq = dict(_PQ)
+    pq = dict(_PQ, send_mtu=1440)
     added = []
     serve = SessionAnalytics(
         sets=lambda s, n, now: added.append((n, now)) or [_SUBSCRIPTION],
@@ -341,7 +341,8 @@ async def test_full_has_the_transport_and_the_sets_added():
         "sessionId": "session:1", "bytesSent": 5000, "bytesReceived": 700,
         "packetsLost": 3, "latestRtt": 0.021, "minRtt": 0.02,
         "smoothedRtt": 0.022, "rttVar": 0.0005, "congestionWindow": 30000,
-        "bytesInFlight": 1200, "availableBitrate": 2000000}]
+        "bytesInFlight": 1200, "availableBitrate": 2000000,
+        "maxDatagramSize": 1440}]
     assert sets["subscription"] == [_SUBSCRIPTION] and added == [(1, 1000)]
     # One path read a report.
     assert session.reads == [1]

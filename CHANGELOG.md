@@ -4,6 +4,7 @@
 
 - aiomoqt-relay's `PUBLISH_DONE` events (`--otlp`, `--records-file`) carry its Stream Count as `stream_count`.
 - aiomoqt-relay `--records-file PATH` writes its telemetry as JSON lines, one per record: the events `--otlp` sends, its log lines, clients' reports (`--collect-session-analytics` no longer needs `--otlp`) and each sample's metrics by session, track and subscription. The records' binary format, `aiomoqt.relay_records`, is in docs/dev/relay-records.md.
+- Transport metric sets carry the path's send MTU as `maxDatagramSize` (bytes of UDP payload), and the `.session` metrics snapshot as `send_mtu`, where aiopquic's `path_quality()` reports it.
 - `adaptive_bench` subs mode reports a delivery shortfall after two short worker reports in a row. With ticks shorter than the 1 s report (`-j` or `-R` under 1 s), one report read on two ticks counted as two, so a second without its group's I-frame stopped `--join-rate` and `--join-burst` runs at the base audience.
 - `adaptive_bench --join-rate R0` finds the most new sessions per second a relay sustains over a held audience: joiners leave and redial at R per second for `--join-rate-s` (30) seconds, each fetching the current group, and a rate counts when 99% reach a first object within `--join-bound`, confirmed three times.
 - `pub_bench` and `adaptive_bench` `--audio` send 10 audio objects per group, as `pub_media` does, or `--audio-frames-per-group N`; they sent one per group (`pub_bench` took the flag, `adaptive_bench` did not). With `-D` audio stays one per group.
