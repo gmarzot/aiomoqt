@@ -31,14 +31,20 @@ cache, its discovery replies nor `status.json`.
 
 ## Sending
 
-One JSON report per group, every `--session-analytics-interval`, only
-while the peer is subscribed at Forward State 1; the Group ID is
-`generatedAt`. The second report comes up to one interval later than that,
-so that sessions which subscribed together spread out, and past 100
-metric sets the interval grows in proportion. A pause or a new
-subscription does not bring the next report forward. Reports have
-publisher priority 255, and on streams are sent after media whatever their
-subscriber priority. While one is still unsent, the next is skipped.
+One JSON report every `--session-analytics-interval`, only while the peer
+is subscribed at Forward State 1. The second report comes up to one
+interval later than that, so that sessions which subscribed together
+spread out, and past 100 metric sets the interval grows in proportion. A
+pause or a new subscription does not bring the next report forward.
+Reports have publisher priority 255, and on streams are sent after media
+whatever their subscriber priority. While one is still unsent, the next
+is skipped.
+
+On streams a subscription's reports are the objects of one open group on
+one stream, Object IDs counting up from 0. A new group, on a new stream,
+starts after a pause, a new subscription, a stopped or reset stream, or a
+switch between datagrams and streams; its Group ID is the `generatedAt` of
+its first report. A report sent as a datagram is a group of its own.
 
 ## Report
 

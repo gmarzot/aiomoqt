@@ -1291,6 +1291,11 @@ class SubgroupDelivery:
         """Group ID of the open PER_GROUP stream, None when none is."""
         return None if self._header is None else self._header.group_id
 
+    def stopped(self, group_id: int) -> bool:
+        """True when `group_id`'s stream was stopped or reset, so that the
+        group's further objects are dropped."""
+        return group_id == self._stopped_group
+
     def reset_group(self, code: int = StreamResetCode.CANCELLED) -> None:
         """Reset the open group stream: the group is truncated, and a FIN
         would claim it complete. No-op when no stream is open."""
