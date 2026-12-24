@@ -1,8 +1,8 @@
 """aiomoqt-relay's records helper: the file it writes is the inline
-runner's; the hop keeps its framing through partial writes and drops what
-comes behind them; the relay restarts a helper that dies, after a gap and
-with a new stream, is never held up by one that stops reading, and stops
-its helper at exit."""
+runner's; the hop keeps its framing through partial writes, queues the
+batches behind them up to a bound and drops the rest; the relay restarts a
+helper that dies, after a gap and with a new stream, is never held up by
+one that stops reading, and stops its helper at exit."""
 import asyncio
 import json
 import logging
@@ -170,41 +170,71 @@ class _Proc:
 
 
 @pytest.mark.parametrize("cut", [1, 4, rr.RECORD_HEAD + 1, -1])
-def test_a_partial_write_keeps_its_remainder_and_the_framing(cut):
-    sock = _Sock()
-    runner = ProcessRunner([], spawn=lambda *a: (_Proc(), sock))
+def test_a_partial_write_keeps_its_rest_and_the_framing(cut):
     w = Writer()
     header = Writer.header(BOOT, 0.0)
-    b1, b2, b3, b4 = (_one_of_each(w) for _ in range(4))
+    b1, b2, b3, b4, b5, b6 = (_one_of_each(w) for _ in range(6))
+    size = len(b1[0])
+    sock = _Sock()
+    # Room for what is being sent and one batch behind it.
+    runner = ProcessRunner([], max_backlog=2 * size - 1,
+                           spawn=lambda *a: (_Proc(), sock))
     sock.room = 10
     runner.start(header)
     assert runner.pending == len(header) - 10
-    # Behind the header's rest: dropped.
     runner.put(*b1)
-    sock.room = 1 << 20
-    runner.poll()
-    assert runner.pending == 0
-    sent = sock.room = cut % len(b2[0])
+    assert runner.pending == len(header) - 10 + size
     runner.put(*b2)
-    assert runner.pending == len(b2[0]) - sent
+    sent = cut % size
+    sock.room = len(header) - 10 + size + sent
     runner.put(*b3)
-    sock.room = 1 << 20
+    assert runner.pending == size - sent
     runner.put(*b4)
+    runner.put(*b5)
+    assert runner.pending == 2 * size - sent
+    sock.room = 1 << 20
+    runner.put(*b6)
     assert runner.pending == 0
-    assert (runner.batches, runner.records) == (2, b2[1] + b4[1])
+    assert (runner.batches, runner.records) == (4, 4 * b1[1])
     assert (runner.dropped_batches, runner.dropped_records) == (
-        2, b1[1] + b3[1])
+        2, b2[1] + b5[1])
 
     reader = Reader()
     got = reader.feed(bytes(sock.got))
     reader.close()
     assert reader.bad == 0 and reader.skipped == 0
-    assert [r.kind for r in got] == ["stream", "gap", "event", "log",
-                                     "client-report", "metrics", "gap",
-                                     "event", "log", "client-report",
-                                     "metrics"]
-    assert got[1].body == {"after": 0, "missing": b1[1]}
-    assert got[6].body == {"after": b1[1] + b2[1], "missing": b3[1]}
+    batch = ["event", "log", "client-report", "metrics"]
+    assert [r.kind for r in got] == (["stream"] + batch + ["gap"]
+                                     + batch * 2 + ["gap"] + batch)
+    assert got[5].body == {"after": 5, "missing": 5}
+    assert got[14].body == {"after": 20, "missing": 5}
+
+
+def test_what_waits_when_the_helper_dies_is_dropped():
+    w = Writer()
+    b1, b2, b3 = (_one_of_each(w) for _ in range(3))
+    afters, socks, procs = [], [], []
+
+    def spawn(args, after, size):
+        afters.append(after)
+        socks.append(_Sock())
+        procs.append(_Proc())
+        socks[-1].room = 1 << 20
+        return procs[-1], socks[-1]
+    runner = ProcessRunner([], restart_s=(0.01, 0.01), spawn=spawn)
+    runner.start(Writer.header(BOOT, 0.0))
+    runner.put(*b1)
+    socks[0].room = 3
+    runner.put(*b2)
+    runner.put(*b3)
+    procs[0].code = -9
+    runner.poll()
+    assert runner.pending == 0 and socks[0].closed
+    assert (runner.batches, runner.dropped_batches) == (1, 2)
+    _wait(lambda: runner.poll() or runner.proc is not None)
+    # The new helper reads on from the last batch sent whole.
+    assert afters == [0, b1[1]]
+    runner.close(1)
 
 
 def test_a_helper_that_does_not_start_is_tried_again(relay_log):
@@ -362,7 +392,10 @@ async def test_a_helper_that_dies_is_restarted_after_a_gap(tmp_path,
 async def test_a_stopped_helper_never_holds_up_the_loop(tmp_path,
                                                         relay_log):
     path = tmp_path / "r.jsonl"
-    rec, runner = _recorder(path, socket_bytes=1 << 16)
+    size = len(_big(Writer(), 50_000)[0])
+    # Room for the batch being sent and one behind it.
+    rec, runner = _recorder(path, socket_bytes=1 << 16,
+                            max_backlog=2 * size - 1)
     task = asyncio.create_task(rec.run())
     lag = [0.0]
 
@@ -387,22 +420,54 @@ async def test_a_stopped_helper_never_holds_up_the_loop(tmp_path,
             puts.append(time.monotonic() - t0)
             await asyncio.sleep(0.05)
         ticker.cancel()
-        assert runner.pending and runner.batches == 0
-        assert runner.dropped_batches == 9
+        assert runner.pending > size and runner.batches == 0
+        assert runner.dropped_batches == 8
         assert max(puts) < 0.05 and lag[0] < 0.25, (puts, lag)
         assert "helper not keeping up" in relay_log.text
         os.kill(pid, signal.SIGCONT)
         await _until(lambda: not runner.pending)
         rec.put(_event("SESSION_END", 3))
-        await _until(lambda: runner.batches == 2)
+        await _until(lambda: runner.batches == 3)
     finally:
         task.cancel()
         rec.close(5)
     lines = _lines(path)
-    assert [x["type"] for x in lines] == ["stream", "metrics", "gap",
-                                          "event"]
+    assert [x["type"] for x in lines] == ["stream", "metrics", "metrics",
+                                          "gap", "event"]
     assert len(lines[1]["tables"]["big"]["rows"]) == 50_000
-    assert lines[2]["missing"] == 9 * 2
+    assert lines[3]["missing"] == 8 * 2
+
+
+async def test_small_batches_behind_a_big_one_all_arrive(tmp_path):
+    """A batch larger than the send buffer, then small ones put while it
+    goes: they wait behind it, none dropped; and close() sends what still
+    waits."""
+    path = tmp_path / "r.jsonl"
+    w = Writer()
+    runner = ProcessRunner(["--records-file", str(path)],
+                           socket_bytes=1 << 16)
+    runner.start(Writer.header(BOOT, 0.0))
+    await _until(lambda: not runner.pending)
+
+    def wave():
+        big = _big(w)
+        runner.put(*big)
+        runner.put(*_one_of_each(w))
+        # The socket took a part of the big one: the small one waits.
+        assert runner.pending > len(big[0]) // 2
+        for _ in range(19):
+            runner.put(*_one_of_each(w))
+    for _ in range(2):
+        wave()
+        await _until(lambda: not runner.pending)
+    wave()
+    runner.close(5)
+    assert runner.dropped_batches == 0 and runner.batches == 3 * 21
+    lines = _lines(path)
+    assert [x["type"] for x in lines].count("metrics") == 3 * 21
+    assert "gap" not in [x["type"] for x in lines]
+    seqs = [x["seq"] for x in lines[1:]]
+    assert seqs == sorted(seqs) and lines[-1]["seq"] == w.seq
 
 
 def test_close_kills_a_helper_that_does_not_exit(tmp_path, relay_log):

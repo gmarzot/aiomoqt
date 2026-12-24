@@ -169,10 +169,11 @@ The stream goes to the helper over a socket pair (AF_UNIX, SOCK_STREAM),
 the helper's end passed as a file descriptor: there is no path. The
 relay's end is non-blocking, with a 4 MiB send buffer asked for; the
 kernel may give less (Linux caps it at twice `net.core.wmem_max`). Each
-batch is sent as it is packed. What the socket does not take is sent
-first, when the socket has room or at the next flush; while it waits, new
-batches are dropped and counted. A batch is never cut, so the stream stays
-framed, and the loop never waits on the helper.
+batch is sent as it is packed. What the socket does not take waits, whole
+batches in order, and goes when the socket has room or at the next flush;
+a batch that would take what waits past 16 MiB is dropped and counted. A
+batch is never cut, so the stream stays framed, and the loop never waits
+on the helper.
 
 The helper reads until the relay closes its end, flushing its sinks every
 second, then flushes and closes them and exits 0; a stream it cannot read
@@ -181,13 +182,14 @@ that a Ctrl-C or a SIGTERM to the process group starts.
 
 The relay notices an exit on its 100 ms flush timer and starts another
 helper 1, 2, 4 ... 30 s later (1 s again after one that ran 30 s); records
-made meanwhile are dropped and counted. Each helper gets a stream of its
-own, header first, and reads on from the last record the relay sent whole,
-so those dropped in between read as one `gap`. Records a killed helper had
-read but not written are lost uncounted, before the gap. Each start, exit
-and restart is one INFO line. At exit the relay sends what is left for up
-to 2 s, closes its end, waits the rest of the 2 s for the helper to exit,
-and kills it then.
+made meanwhile, and those waiting when it died, are dropped and counted.
+Each helper gets a stream of its own, header first, and reads on from the
+last record the relay sent whole, so those dropped in between read as one
+`gap`. Records a killed helper had read but not written are lost
+uncounted, before the gap. Each start, exit and restart is one INFO line.
+At exit the relay sends what waits for up to 2 s, dropping what does not
+go, closes its end, waits the rest of the 2 s for the helper to exit, and
+kills it then.
 
 The `relay` table counts the hop: `records_sent` and
 `records_batches_sent` (sent whole to the helper, or queued for the

@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from aiomoqt.relay_records import Reader, RecordError, first_seq
@@ -28,6 +29,8 @@ logger = get_category_logger("relay")
 MODULE = "aiomoqt.tools.relay_observer"
 # Send buffer the relay asks for on its end; the kernel may give less.
 SOCKET_BYTES = 4 << 20
+# Bytes waiting for the helper past which a new batch is dropped.
+BACKLOG_BYTES = 16 << 20
 # Bytes the helper reads at a time.
 READ_BYTES = 1 << 18
 # First and longest wait before a restart; the first again after a helper
@@ -170,19 +173,23 @@ class ProcessRunner:
     settings). start() runs it and sends the stream header; put() hands it
     each batch; poll(), every FLUSH_S on the loop, notices its exit and
     restarts it 1, 2, 4 ... 30 s later. put() never blocks: what the socket
-    does not take of a batch is sent first, when the socket has room or at
-    the next put() or poll(); while that waits, and while no helper runs,
-    batches are dropped and counted. Each helper gets a stream of its own,
-    its reader told the last record sent, so records dropped in between
-    read as a gap. `batches` and `records` count those sent whole."""
+    does not take waits, whole batches in order, and goes when the socket
+    has room or at the next put() or poll(). A batch that would take the
+    bytes waiting past `max_backlog` is dropped and counted, as are those
+    put while no helper runs and those waiting when it dies. Each helper
+    gets a stream of its own, its reader told the last record sent, so
+    records dropped in between read as a gap. `batches` and `records`
+    count those sent whole."""
 
     def __init__(self, args: Sequence[str], *,
                  socket_bytes: int = SOCKET_BYTES,
+                 max_backlog: int = BACKLOG_BYTES,
                  restart_s: Tuple[float, float] = RESTART_S,
                  spawn: Callable[..., Tuple[Any, Any]] = start_helper,
                  log: logging.Logger = logger) -> None:
         self.args = list(args)
         self.socket_bytes = socket_bytes
+        self.max_backlog = max_backlog
         self.log = log
         self.batches = self.records = 0
         self.dropped_batches = self.dropped_records = 0
@@ -201,6 +208,10 @@ class ProcessRunner:
         self._left: Optional[memoryview] = None
         self._left_n = 0
         self._left_last = 0
+        # Batches behind it, each (data, records, last sequence number),
+        # and their bytes.
+        self._queue: deque = deque()
+        self._queued = 0
         # Last record of the last batch sent whole.
         self._sent_seq = 0
         self._loop: Any = None
@@ -211,28 +222,33 @@ class ProcessRunner:
 
     @property
     def pending(self) -> int:
-        """Bytes left to send of the header or a batch."""
-        return 0 if self._left is None else len(self._left)
+        """Bytes waiting to be sent."""
+        return self._queued + (0 if self._left is None else len(self._left))
 
     def start(self, header: bytes) -> None:
         self._header = header
         self._start()
 
     def put(self, data: bytes, records: int) -> None:
-        """Send a batch of `records` records, or drop it."""
+        """Send a batch of `records` records, queue it, or drop it."""
         if self._left is not None and self.sock is not None:
             self._send()
-        if self.sock is None or self._left is not None:
-            self._drop(records, self.sock is not None)
+        if self.sock is None:
+            self._drop(records, False)
             return
-        self._left = memoryview(data)
-        self._left_n = records
-        self._left_last = first_seq(data) + records - 1
-        self._send()
+        item = (memoryview(data), records, first_seq(data) + records - 1)
+        if self._left is None:
+            self._left, self._left_n, self._left_last = item
+            self._send()
+        elif self.pending + len(data) > self.max_backlog:
+            self._drop(records, True)
+        else:
+            self._queue.append(item)
+            self._queued += len(data)
 
     def poll(self) -> None:
         """Notice the helper's exit, restart it when its wait is over, and
-        send what is left."""
+        send what waits."""
         if self._closed:
             return
         proc = self.proc
@@ -256,9 +272,9 @@ class ProcessRunner:
                        f"{how}", logging.INFO)
 
     def close(self, timeout: float = STOP_S) -> None:
-        """Send what is left, for up to `timeout` seconds, close the
-        relay's end, and wait the rest of `timeout` for the helper to exit;
-        kill it then."""
+        """Send what waits, for up to `timeout` seconds, dropping what does
+        not go; close the relay's end, and wait the rest of `timeout` for
+        the helper to exit; kill it then."""
         if self._closed:
             return
         self._closed = True
@@ -267,16 +283,17 @@ class ProcessRunner:
         sock, self.sock = self.sock, None
         proc, self.proc = self.proc, None
         if sock is not None:
-            left, self._left = self._left, None
-            if left is not None and proc is not None and proc.poll() is None:
+            if proc is not None and proc.poll() is None:
                 try:
-                    sock.settimeout(max(0.0, deadline - time.monotonic()))
-                    sock.sendall(left)
+                    while self._left is not None:
+                        sock.settimeout(max(0.0,
+                                            deadline - time.monotonic()))
+                        sock.sendall(self._left)
+                        self._sent()
+                        self._next()
                 except OSError:
-                    if self._left_n:
-                        self._drop(self._left_n, False)
-                else:
-                    self._sent()
+                    pass
+            self._drop_waiting()
             sock.close()
         if proc is None:
             return
@@ -322,37 +339,54 @@ class ProcessRunner:
                             f"dropped until then")
 
     def _send(self) -> None:
-        left = self._left
-        try:
-            n = self.sock.send(left)
-        except (BlockingIOError, InterruptedError):
-            n = 0
-        except OSError:
-            self._lost()
-            return
-        if n < len(left):
-            self._left = left[n:]
-            self._watch()
-            return
-        self._left = None
+        """Send what waits, until the socket takes no more."""
+        while self._left is not None:
+            left = self._left
+            try:
+                n = self.sock.send(left)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                self._lost()
+                return
+            if n < len(left):
+                self._left = left[n:]
+                self._watch()
+                return
+            self._sent()
+            self._next()
         self._unwatch()
-        self._sent()
+        if self._slow:
+            self._slow = False
+            self.log.debug("relay: records: helper caught up")
 
     def _sent(self) -> None:
         if self._left_n:
             self.batches += 1
             self.records += self._left_n
             self._sent_seq = self._left_last
-        if self._slow:
-            self._slow = False
-            self.log.debug("relay: records: helper caught up")
 
-    def _lost(self) -> None:
-        """The helper's end is gone; what is left of a batch is dropped."""
-        self._unwatch()
+    def _next(self) -> None:
+        if self._queue:
+            self._left, self._left_n, self._left_last = self._queue.popleft()
+            self._queued -= len(self._left)
+        else:
+            self._left = None
+
+    def _drop_waiting(self) -> None:
+        """Drop what is left of a batch and the batches behind it."""
         if self._left is not None and self._left_n:
             self._drop(self._left_n, False)
+        for _, n, _ in self._queue:
+            self._drop(n, False)
+        self._queue.clear()
+        self._queued = 0
         self._left = None
+
+    def _lost(self) -> None:
+        """The helper's end is gone, and what waits for it with it."""
+        self._unwatch()
+        self._drop_waiting()
         self.sock.close()
         self.sock = None
 
