@@ -839,12 +839,56 @@ CAP_RETRY_MS = 1000
 ADMISSION_RETRY_MS = (5000, 15000)
 MAX_SUBSCRIBERS = 0
 _admission_refused = 0
+# Admission guards keeping per-address totals of the _Tally counts.
+_count_watchers: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+class _Tally(Counter):
+    """Counts by id(session) whose changes, through item assignment, del,
+    pop and clear, reach _count_watchers as count `index` of
+    _session_counts."""
+
+    def __init__(self, index: int) -> None:
+        super().__init__()
+        self.index = index
+
+    def _moved(self, sid: int, delta: int) -> None:
+        for guard in _count_watchers:
+            guard.count_changed(sid, self.index, delta)
+
+    def __setitem__(self, sid: int, n: int) -> None:
+        delta = n - dict.get(self, sid, 0)
+        dict.__setitem__(self, sid, n)
+        if delta and _count_watchers:
+            self._moved(sid, delta)
+
+    def __delitem__(self, elem: Any) -> None:
+        n = dict.pop(self, elem, 0)
+        if n and _count_watchers:
+            self._moved(elem, -n)
+
+    def pop(self, sid: int, *default: Any) -> Any:
+        if sid not in self:
+            return dict.pop(self, sid, *default)
+        n = dict.pop(self, sid)
+        if n and _count_watchers:
+            self._moved(sid, -n)
+        return n
+
+    def clear(self) -> None:
+        if _count_watchers:
+            for sid, n in list(self.items()):
+                if n:
+                    self._moved(sid, -n)
+        dict.clear(self)
+
+
 # id(session) -> its SUBSCRIBE handlers still running.
-_subscribing: Counter = Counter()
+_subscribing: Counter = _Tally(0)
 # id(session) -> downstream subscriptions it holds, and namespace requests;
 # the scans in _session_subscriptions/_session_namespaces correct them.
-_ds_held: Counter = Counter()
-_ns_held: Counter = Counter()
+_ds_held: Counter = _Tally(0)
+_ns_held: Counter = _Tally(1)
 # (id(session), cap) already warned about.
 _cap_warned: set = set()
 
@@ -4985,6 +5029,8 @@ def _ns_tuple(namespace):
 
 
 def _release(counter: Counter, session, n: int = 1) -> None:
+    if not n:
+        return
     left = counter[id(session)] - n
     if left > 0:
         counter[id(session)] = left
@@ -5030,6 +5076,13 @@ def _session_counts(session, exact: bool = False) -> tuple:
     """--guard: the session's (subscriptions, namespace requests)."""
     return (_session_subscriptions(session, exact),
             _session_namespaces(session, exact))
+
+
+def _watch_counts(guard) -> None:
+    """Keep `guard`'s per-address totals of _session_counts as they
+    change."""
+    _count_watchers.add(guard)
+    guard.watch_counts()
 
 
 def _subscriber_sessions() -> int:
@@ -5569,6 +5622,7 @@ async def _subscribe_publishers(entry):
                     logger.info(f"relay: no PUBLISH of {key} within "
                                 f"{PUBLISH_WAIT_S}s of the refusal")
             continue
+        _tell_admission(pub, "note_published")
         if entry.fut.done():
             # A crossing PUBLISH took over; the SUBSCRIBE was cancelled.
             if upstream.track_alias is not None:
@@ -5672,6 +5726,7 @@ async def _subscribe_standby(track, pub, again=False) -> bool:
         return False
     finally:
         track._joining.discard(id(pub))
+    _tell_admission(pub, "note_published")
     feed.bound = True
     rid = getattr(feed.sub, "request_id", None)
     feed.props = _track_properties(pub, _subscribe_ok_for(pub, rid))
@@ -6106,6 +6161,7 @@ def _add_publisher(track, session, msg, props) -> None:
     session.publish_ok(msg, forward=int(forward), priority=128,
                        group_order=GroupOrder.ASCENDING,
                        filter_type=FilterType.LATEST_OBJECT)
+    _tell_admission(session, "note_published")
     logger.info(f"relay: publish {track.key} alias={msg.track_alias} "
                 f"joins as a further publisher, PUBLISH_OK "
                 f"forward={int(forward)} -> {1 + len(track.standby)} "
@@ -6135,6 +6191,7 @@ def _answer_publish(track, forward=None) -> None:
         forward = bool(_forwarding(track) or _probing(track)
                        or _starts_active(track, msg))
     session._track_aliases[msg.track_alias] = msg.request_id
+    _tell_admission(session, "note_published")
     session.register_object_handler(msg.track_alias, track.on_object)
     session.register_stream_end_handler(msg.track_alias, track.on_stream_end)
     track.publish_alias = msg.track_alias
@@ -8114,14 +8171,14 @@ async def _on_fetch(session, msg):
     request stream terminated, or STOP_SENDING on its data stream): the
     upstream FETCH or the data stream write it waits on is then
     cancelled."""
-    _fetch_admission(session, "fetch_started")
+    _tell_admission(session, "fetch_started")
     task = asyncio.current_task()
     handlers = getattr(session, "_request_cancel_handlers", None)
     if task is None or handlers is None:
         try:
             await _serve_fetch_request(session, msg)
         finally:
-            _fetch_admission(session, "fetch_done")
+            _tell_admission(session, "fetch_done")
         return
     rid = msg.request_id
     gone = []
@@ -8139,11 +8196,11 @@ async def _on_fetch(session, msg):
     finally:
         if handlers.get(rid) is _cancelled:
             del handlers[rid]
-        _fetch_admission(session, "fetch_done")
+        _tell_admission(session, "fetch_done")
 
 
-def _fetch_admission(session, event: str) -> None:
-    """Tell the session's admission a FETCH started or ended."""
+def _tell_admission(session, event: str) -> None:
+    """Call the session's admission's `event`(session), if it has one."""
     note = getattr(getattr(getattr(session, "_session", None), "admission",
                            None), event, None)
     if note is not None:
@@ -8691,6 +8748,8 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     server.stream_scheduling = STREAM_SCHEDULING
     # Downstream tables are per session: one subscription to a track each.
     server._concurrent_subscribes = False
+    if getattr(admission, "counts", None) is _session_counts:
+        _watch_counts(admission)
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
