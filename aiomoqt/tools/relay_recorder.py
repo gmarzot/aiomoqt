@@ -7,6 +7,7 @@ loop let in every SLICE_S as the sample's walk does. Nothing is packed per
 object.
 """
 import asyncio
+import itertools
 import logging
 import math
 import time
@@ -53,7 +54,8 @@ SESSIONS = Table("sessions", (
     ("since", "d"), ("transport", "s"), ("draft", "q"), ("addr", "s"),
     ("uid", "s"), ("relay_peer", "?"), ("namespaces", "q"),
     ("subscribing", "q"), ("dgram_drops", "q"), ("reports_too_fast", "q"),
-    ("reports_too_big", "q"), ("reports_paused", "q"),
+    ("reports_too_big", "q"), ("reports_paused", "q"), ("ended", "?"),
+    ("error_code", "q"), ("reason", "s"),
     *((k, "q") for k in PATH_KEYS)))
 TRACKS = Table("tracks", (
     ("ident", "q"), ("namespace", "S"), ("name", "s"), ("created", "d"),
@@ -309,11 +311,16 @@ class Recorder:
         addr = self._addr
         chunk: List[tuple] = []
         add = chunk.append
-        for rec in sample.sessions.values():
+        ended = sample.ended
+        live: Any = sample.sessions.values()
+        if ended:
+            # A session's final row replaces its live one.
+            live = [r for r in live if r.sid not in ended]
+        for rec in itertools.chain(live, ended.values()):
             (sid, n, report_n, listed, since, transport, draft, a, uid,
              relay_peer, namespaces, subscribing, drops, fast, big,
-             paused) = rec[:16]
-            path = rec[16:]
+             paused, end, code, reason) = rec[:19]
+            path = rec[19:]
             if None in path:
                 path = [NI if v is None else v for v in path]
             add((sid, NI if n is None else n,
@@ -324,7 +331,9 @@ class Recorder:
                  else NULL_ID,
                  relay_peer, namespaces, subscribing, drops,
                  NI if fast is None else fast, NI if big is None else big,
-                 NI if paused is None else paused, *path))
+                 NI if paused is None else paused, end,
+                 NI if code is None else code,
+                 NULL_ID if reason is None else text(reason), *path))
             if len(chunk) == ROWS_PER_LOOK:
                 rows.extend(chunk)
                 chunk.clear()

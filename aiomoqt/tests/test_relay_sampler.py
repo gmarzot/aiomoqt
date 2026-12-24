@@ -367,6 +367,34 @@ async def test_a_track_gone_from_the_table_is_read_while_it_lives(
     assert not sampler.take().gone
 
 
+async def test_a_closing_session_gives_the_next_sample_one_final_record(
+        fake_tables, monkeypatch):
+    """Read at the close, handed over once by tick() or take(), apart from
+    `sessions`; none for the watchdog's or an unlisted session."""
+    monkeypatch.setattr(relay, "_client_reports", None)
+    monkeypatch.setattr(relay, "_path_quality",
+                        lambda s: {"rtt": 5, "bytes_sent": 100})
+    a, b = fake_tables(1, _fake_session()), fake_tables(2, _fake_session())
+    watchdog = fake_tables(3, _fake_session())
+    relay._sessions[id(watchdog)]["ns"].add((relay.WATCHDOG_NS, b"x"))
+    sampler = RelaySampler(relay)
+    sampler.session_ended(a, 3, "bye now")
+    sampler.session_ended(watchdog, 0, None)
+    sampler.session_ended(_fake_session(), 0, None)
+    ticked = await sampler.tick(full=True)
+    (rec,) = ticked.ended.values()
+    assert (rec.sid, rec.n, rec.listed, rec.ended) == (id(a), 1, True, True)
+    assert (rec.error_code, rec.reason, rec.rtt, rec.bytes_sent) == (
+        3, "bye now", 5, 100)
+    assert set(ticked.sessions) == {id(a), id(b)}
+    assert not any(r.ended or r.error_code or r.reason
+                   for r in ticked.sessions.values())
+    assert not sampler.take().ended
+    sampler.session_ended(b, 0, None)
+    assert list(sampler.take().ended) == [id(b)]
+    assert not sampler.take().ended
+
+
 def test_a_session_record_ends_with_the_path_figures_in_order():
     fields = relay_sampler.SessionRec._fields
     assert fields[-len(relay_sampler.PATH_KEYS):] == relay_sampler.PATH_KEYS
