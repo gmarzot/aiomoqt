@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay `--records-file` is written by a helper process the relay starts, and restarts 1 to 30 s after it exits; a helper that falls behind or dies costs records, counted in the records' `relay` table (`records_dropped`, `records_helper_restarts`, ...), never the relay's event loop. `--records-runner inline` writes it from a thread of the relay, as before.
 - `pub_media`'s `media-source` metric sets carry what the source gives, without `--simulate-player`: `bitrate` is the encoded bitrate (the mp4's mean, the measured TS rate or `--catalog-bitrate`), where it was the rate sent and read 0 while nobody watched; video adds `frameWidth`, `frameHeight`, `framesPerSecond`, `keyFrameInterval` (seconds, from the mp4's sync samples or `--ts-cadence`) and the frames and key frames sent (`framesEncoded`, `keyFramesEncoded`). A value the source does not give is left out. `--simulate-player` adds only a frame rate from the object rate where the source gives none.
 - `.session/analytics` reports on streams, the relay's and a client's, are the objects of one group on one stream per subscription, Object IDs counting up; each report opened and closed a stream of its own. A pause, a new subscription, a stopped or reset stream, or a switch between datagrams and streams starts a new group. Datagram reports and `.session` metrics are unchanged.
 - aiomoqt-relay's `PUBLISH_DONE` events (`--otlp`, `--records-file`) carry its Stream Count as `stream_count`.
