@@ -1044,6 +1044,22 @@ async def test_a_final_report_just_after_a_periodic_one_is_taken():
     assert sink.got[-1][0] == _report(9).payload and reports.too_fast == 0
 
 
+async def test_a_report_dropped_as_too_fast_still_has_its_request_taken():
+    """A withdrawal, sent once, counts though its report is dropped."""
+    now = [0.0]
+    sink, reports, s, on_object = _publish_at(now)
+    on_object(SimpleNamespace(payload=(
+        b'{"sequence":0,"reportRequest":{"metricSets":["transport"]},'
+        b'"sets":[]}')))
+    assert s.peer_report_request == {"metricSets": ["transport"]}
+    for n in range(1, REPORT_BURST):
+        on_object(_report(n))
+    on_object(SimpleNamespace(
+        payload=b'{"sequence":9,"reportRequest":{},"sets":[]}'))
+    assert reports.too_fast == 1 and len(sink.got) == REPORT_BURST
+    assert s.peer_report_request is None
+
+
 async def test_a_paused_publish_drops_what_the_client_sends():
     sink = _Sink()
     reports = ClientReports(sink, mode=PUBLISH)

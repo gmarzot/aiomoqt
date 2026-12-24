@@ -308,6 +308,20 @@ class ClientReports:
                 if not self.forward:
                     self.paused += 1
                     return
+            elif c.published is not None:
+                # The client's PUBLISH holds the track.
+                return
+            if len(body) > cap:
+                self._too_big(c, len(body))
+                return
+            if body.__class__ is not bytes:
+                body = bytes(body)
+            # Applied even from a report dropped below: a withdrawal is sent
+            # once.
+            request = report_request(body)
+            if request is not NO_REQUEST:
+                self._request(session, c, request)
+            if published:
                 now = clock()
                 tokens = min(REPORT_BURST, c.tokens
                              + (now - c.last) / _min_gap(session))
@@ -317,17 +331,6 @@ class ClientReports:
                     self._too_fast(c)
                     return
                 c.tokens = tokens - 1
-            elif c.published is not None:
-                # The client's PUBLISH holds the track.
-                return
-            if len(body) > cap:
-                self._too_big(c, len(body))
-                return
-            if body.__class__ is not bytes:
-                body = bytes(body)
-            request = report_request(body)
-            if request is not NO_REQUEST:
-                self._request(session, c, request)
             put(body, sid, session_uid)
         return on_object
 
