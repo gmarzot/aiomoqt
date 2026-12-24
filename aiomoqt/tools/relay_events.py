@@ -31,7 +31,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from aiomoqt.context import canonical_request_error
 from aiomoqt.delivery import default_group_order
 from aiomoqt.media.analytics import (EXT_PREFIX, REPORT_VERSION,
-                                     SessionSets, label, metric_set)
+                                     SessionSets, label, metric_set,
+                                     request_sets)
 from aiomoqt.messages import (
     ClientSetup, Fetch, FetchOk, GoAway, Publish, PublishNamespace,
     PublishNamespaceCancel, PublishNamespaceDone, PublishOk, RequestError,
@@ -784,9 +785,10 @@ class _Observer:
 
     def _report_end(self, session: Any, code: Optional[int],
                     reason: Any) -> None:
-        """Queue the final sets of the session, ahead of its
-        subscriptions'."""
-        s, transport = self._session_sets(session, int(time.time() * 1000))
+        """Queue the final sets of the session and its requests, ahead of
+        its subscriptions'."""
+        now_ms = int(time.time() * 1000)
+        s, transport = self._session_sets(session, now_ms)
         s["state"] = "closed"
         s["ended"] = True
         if code is not None:
@@ -799,7 +801,7 @@ class _Observer:
             transport = dict(self.transport)
         transport["ended"] = True
         self.events.reports.ended.setdefault(self.id, [])[0:0] = [
-            s, transport]
+            s, transport, *request_sets(session, self.id, now_ms, ended=True)]
 
     # -- records
 
@@ -1122,6 +1124,7 @@ class RelayEvents:
             try:
                 now_ms = int(time.time() * 1000)
                 group = _Group(o._session_sets(session, now_ms))
+                group.add(request_sets(session, o.id, now_ms))
                 for r in list(o.requests.values()):
                     if (r.event not in _SUBSCRIPTIONS or r.established is None
                             or r.key is None):

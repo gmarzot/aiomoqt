@@ -5,7 +5,8 @@ The server end of a session serves its peer Metric Reports
 in the reserved `.session` namespace, as MOQTPeer.session_analytics, a
 SessionAnalytics, sets out. The reporter is a relay. A report holds the
 `session` set with the session UID; a full one also the `transport` set
-(media.analytics.SessionSets) and the sets SessionAnalytics.sets adds. The
+(media.analytics.SessionSets), the `requests` sets of the session's
+`request_stats` and the sets SessionAnalytics.sets adds. The
 peer's report request (`session.peer_report_request`) picks among those
 and can lengthen the interval. Set ids carry the session's number N. The
 name is provisional.
@@ -32,7 +33,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
-from .media.analytics import REPORT_VERSION, SessionSets, new_reporter_id
+from .media.analytics import (REPORT_VERSION, SessionSets, new_reporter_id,
+                              request_sets)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
 
@@ -75,7 +77,7 @@ def report_request(body: bytes) -> Any:
 
 
 # Sets a report builds itself; any other asked for comes from `sets`.
-_OWN_SETS = frozenset(("session", "transport"))
+_OWN_SETS = frozenset(("session", "transport", "requests"))
 
 
 @dataclass
@@ -83,7 +85,8 @@ class SessionAnalytics:
     """What a server's `.session/analytics` track carries, and how."""
     # sets(session, n, now_ms): the sets a full report adds for session n.
     sets: Optional[Callable[[Any, int, int], List[Dict[str, Any]]]] = None
-    # The transport set and `sets` too; else the session set alone.
+    # The transport and requests sets and `sets` too; else the session set
+    # alone.
     full: bool = False
     interval: float = REPORT_INTERVAL_S
     # A report that fits a datagram goes as one, the rest on streams.
@@ -138,7 +141,7 @@ class AnalyticsTrack(MetricsTrack):
         # The session and transport sets from one path read, made on
         # first use.
         self.sessions: Optional[SessionSets] = None
-        self._transport = False
+        self._transport = self._requests = False
         self._more: Optional[Callable] = None
         # The set types the peer's request names; None: all we give.
         self._wanted: Optional[frozenset] = None
@@ -171,13 +174,15 @@ class AnalyticsTrack(MetricsTrack):
                 and all(name.__class__ is str for name in asked)):
             wanted = frozenset(asked)
             transport = "transport" in wanted
+            requests = "requests" in wanted
             more = not wanted <= _OWN_SETS
         else:
             wanted = None
-            transport = more = serve.full
+            transport = requests = more = serve.full
         if transport and self.sessions is None:
             self.sessions = SessionSets(self._served, self.n)
         self._transport = transport
+        self._requests = requests
         self._more = serve.sets if more else None
         self._wanted = wanted
         self.interval = serve.interval
@@ -303,6 +308,8 @@ class AnalyticsTrack(MetricsTrack):
             if self._uid is not None:
                 own["sessionUid"] = self._uid
             sets = [own]
+        if self._requests and not minimal:
+            sets += request_sets(session, self.n, now_ms)
         if self._more is not None and not minimal:
             more = self._more(session, self.n, now_ms)
             wanted = self._wanted

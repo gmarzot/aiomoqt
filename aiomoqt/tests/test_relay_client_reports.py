@@ -655,7 +655,10 @@ def _check_own(body, own):
     the client has."""
     report = json.loads(body)
     assert report["reporter"] == {"id": own.reporter_id}
-    assert [s["type"] for s in report["sets"]] == ["session", "transport"]
+    types = [s["type"] for s in report["sets"]]
+    assert types[:2] == ["session", "transport"]
+    # Its SUBSCRIBE to the relay's reports at least.
+    assert types[2:] and set(types[2:]) == {"requests"}, types
 
 
 @requires_certs
@@ -1000,8 +1003,9 @@ async def test_a_clients_own_request_keeps_its_publish(use_quic, monkeypatch):
             # The first may have been built before the request was read.
             for r in _reports_of(c, own_a, mark)[1:]:
                 assert r["reportRequest"] == ours
-                assert [s["type"] for s in r["sets"]] == [
-                    "session", "transport"]
+                types = [s["type"] for s in r["sets"]]
+                assert types[:2] == ["session", "transport"]
+                assert types[2:] and set(types[2:]) == {"requests"}
             end_a.report_request = {}
             await _until(lambda: a.peer_report_request is None)
             assert a._analytics_offer is offer
@@ -1010,7 +1014,9 @@ async def test_a_clients_own_request_keeps_its_publish(use_quic, monkeypatch):
             await _until(lambda: end_a._analytics_publish is None)
             assert reports.sessions[end_a].published is None
         got = _reports_of(c, own_a)
-    assert got and all(len(r["sets"]) in (0, 2) for r in got)
+    assert got and all(
+        not r["sets"] or {s["type"] for s in r["sets"]} == {
+            "session", "transport", "requests"} for r in got)
 
 
 # -- ClientReports alone ---------------------------------------------------
