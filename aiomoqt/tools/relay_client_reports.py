@@ -134,7 +134,7 @@ class ClientReports:
         try:
             session.request_update(rid, forward=self.forward)
         except Exception as e:
-            logger.debug(f"relay: session {c.session_id}: session analytics "
+            logger.debug(f"RELAY: session {c.session_id}: session analytics "
                          f"forward {self.forward} not sent: {e!r}")
             return
         c.forward = self.forward
@@ -167,7 +167,7 @@ class ClientReports:
                 or c.stopped or c.task is not None
                 or session._moqt_session_closed.done()):
             return
-        logger.debug(f"relay: session {c.session_id}: no session analytics "
+        logger.debug(f"RELAY: session {c.session_id}: no session analytics "
                      f"PUBLISH, subscribing")
         c.task = asyncio.ensure_future(self._subscribe(session, c))
 
@@ -210,7 +210,7 @@ class ClientReports:
             why = ("not collected" if c is None else "stopped"
                    if c.stopped else "the relay's SUBSCRIBE holds it")
             sid = "" if c is None else f"session {c.session_id}: "
-            logger.debug(f"relay: {sid}session analytics PUBLISH refused: "
+            logger.debug(f"RELAY: {sid}session analytics PUBLISH refused: "
                          f"{why}")
             return None
         if c.timer is not None:
@@ -341,14 +341,14 @@ class ClientReports:
         self.bad_requests += 1
         c.bad_requests += 1
         if c.bad_requests == 1:
-            logger.debug(f"relay: session {c.session_id}: session analytics "
+            logger.debug(f"RELAY: session {c.session_id}: session analytics "
                          f"reportRequest ignored: not a JSON map")
 
     def _too_big(self, c: _Collection, size: int) -> None:
         self.dropped += 1
         c.dropped += 1
         if c.dropped == 1:
-            logger.info(f"relay: session {c.session_id}: session analytics "
+            logger.info(f"RELAY: session {c.session_id}: session analytics "
                         f"object of {size} bytes dropped, over "
                         f"{self.max_bytes}")
 
@@ -356,7 +356,7 @@ class ClientReports:
         self.too_fast += 1
         c.too_fast += 1
         if c.too_fast == 1:
-            logger.info(f"relay: session {c.session_id}: session analytics "
+            logger.info(f"RELAY: session {c.session_id}: session analytics "
                         f"report dropped, more than one each half the "
                         f"interval asked for")
 
@@ -367,7 +367,7 @@ class ClientReports:
 
     @staticmethod
     def _log_end(c: _Collection, why: str) -> None:
-        logger.debug(f"relay: session {c.session_id}: session analytics "
+        logger.debug(f"RELAY: session {c.session_id}: session analytics "
                      f"ended: {why}")
 
 

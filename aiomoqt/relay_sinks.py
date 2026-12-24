@@ -61,7 +61,7 @@ class Sink:
 def _failed(sink: Sink, what: str, log: logging.Logger) -> None:
     sink.failures += 1
     log.log(logging.WARNING if sink.failures == 1 else logging.DEBUG,
-            f"relay: records: sink {sink.name}: {what} failed",
+            f"RELAY records: sink {sink.name}: {what} failed",
             exc_info=True)
 
 
@@ -145,7 +145,7 @@ class InlineRunner:
         for sink in self.sinks:
             sink.dropped += n
         if first:
-            self.log.warning(f"relay: records: queue full, {n} records "
+            self.log.warning(f"RELAY records: queue full, {n} records "
                              f"dropped")
 
     def poll(self) -> None:
@@ -165,7 +165,7 @@ class InlineRunner:
         self._wake.set()
         self._thread.join(timeout)
         if self._thread.is_alive():
-            self.log.warning(f"relay: records: stopped with {self.queued} "
+            self.log.warning(f"RELAY records: stopped with {self.queued} "
                              f"batches queued")
 
     # -- the thread
@@ -184,7 +184,7 @@ class InlineRunner:
         except RecordError as e:
             self.decode_errors += 1
             self.log.log(logging.WARNING if self.decode_errors == 1
-                         else logging.DEBUG, f"relay: records: {e}")
+                         else logging.DEBUG, f"RELAY records: {e}")
             self.reader.resync()
             return
         if records:

@@ -67,7 +67,7 @@ def observe(sock: socket.socket, sinks: Sequence[Sink], after: int = 0,
                 try:
                     records = reader.feed(view[:n])
                 except RecordError as e:
-                    log.warning(f"relay: records: helper: {e}")
+                    log.warning(f"RELAY records: helper: {e}")
                     code = 2
                     break
                 if records:
@@ -82,7 +82,7 @@ def observe(sock: socket.socket, sinks: Sequence[Sink], after: int = 0,
             try:
                 reader.close()
             except RecordError as e:
-                log.warning(f"relay: records: helper: stream ended: {e}")
+                log.warning(f"RELAY records: helper: stream ended: {e}")
     finally:
         for sink in sinks:
             call(sink, "flush", log)
@@ -268,7 +268,7 @@ class ProcessRunner:
         if self.sock is not None:
             self._lost()
         how = f"signal {-code}" if code < 0 else f"code {code}"
-        self._schedule(f"relay: records: helper pid {proc.pid} exited with "
+        self._schedule(f"RELAY records: helper pid {proc.pid} exited with "
                        f"{how}", logging.INFO)
 
     def close(self, timeout: float = STOP_S) -> None:
@@ -302,7 +302,7 @@ class ProcessRunner:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            self.log.warning(f"relay: records: helper pid {proc.pid} did "
+            self.log.warning(f"RELAY records: helper pid {proc.pid} did "
                              f"not exit within {timeout:g} s; killed")
 
     # -- internals
@@ -314,14 +314,14 @@ class ProcessRunner:
             self.proc, self.sock = self._spawn(self.args, self._sent_seq,
                                                self.socket_bytes)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
-            self._schedule(f"relay: records: helper did not start: {e}",
+            self._schedule(f"RELAY records: helper did not start: {e}",
                            logging.WARNING)
             return
         if self._ran:
             self.restarts += 1
         self._ran = True
         self._started = time.monotonic()
-        self.log.info(f"relay: records: helper pid {self.proc.pid} started"
+        self.log.info(f"RELAY records: helper pid {self.proc.pid} started"
                       + (f", restart {self.restarts}" if self.restarts
                          else ""))
         self._left = memoryview(self._header)
@@ -358,7 +358,7 @@ class ProcessRunner:
         self._unwatch()
         if self._slow:
             self._slow = False
-            self.log.debug("relay: records: helper caught up")
+            self.log.debug("RELAY records: helper caught up")
 
     def _sent(self) -> None:
         if self._left_n:
@@ -396,7 +396,7 @@ class ProcessRunner:
         if slow and not self._slow:
             self._slow = True
             self.log.log(logging.DEBUG if self._warned else logging.WARNING,
-                         "relay: records: helper not keeping up, records "
+                         "RELAY records: helper not keeping up, records "
                          "dropped")
             self._warned = True
 

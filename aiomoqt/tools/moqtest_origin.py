@@ -245,7 +245,7 @@ async def _serve_track(session, alias, request_id, p: TestParams):
     except asyncio.CancelledError:
         return
     except Exception:
-        logger.error("origin: track generation failed", exc_info=True)
+        logger.error("ORIGIN: track generation failed", exc_info=True)
         return
     session.subscribe_done(
         request_id=request_id,
@@ -336,7 +336,7 @@ async def _on_fetch(session, msg):
                      group_order=order)
     # §3.3.2: the publisher FINs the request stream only on the reject
     # path; on success the subscriber closes it once all data arrived.
-    logger.info(f"origin: FETCH fp={p.fp} window={fg}.{fo}..{lg} "
+    logger.info(f"ORIGIN: FETCH fp={p.fp} window={fg}.{fo}..{lg} "
                 f"order={int(order)}")
     objs = list(_fetch_objects(
         p, win, descending=(order == GroupOrder.DESCENDING)))
@@ -364,14 +364,14 @@ async def _on_subscribe(session, msg):
     try:
         p = parse_namespace(msg.track_namespace)
     except ValueError as e:
-        logger.info(f"origin: subscribe rejected: {e}")
+        logger.info(f"ORIGIN: subscribe rejected: {e}")
         session.subscribe_error(
             request_id=msg.request_id,
             error_code=RequestErrorCode.DOES_NOT_EXIST,
             reason=str(e))
         return
     ok = session.subscribe_ok(request_msg=msg)
-    logger.info(f"origin: serving fp={p.fp} groups="
+    logger.info(f"ORIGIN: serving fp={p.fp} groups="
                 f"{p.start_group}..{p.last_group} objects="
                 f"{p.start_object}..{p.last_object} alias={ok.track_alias}")
     task = asyncio.create_task(

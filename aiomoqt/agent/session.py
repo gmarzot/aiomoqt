@@ -327,7 +327,7 @@ class AgentSession:
             try:
                 self._session.publish_namespace_done(namespace=namespace)
             except Exception:
-                logger.debug(f"withdrawing {namespace} failed", exc_info=True)
+                logger.debug(f"AGENT: withdrawing {namespace} failed", exc_info=True)
         self._announces.clear()
 
     def stats(self) -> Dict[str, Any]:

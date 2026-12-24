@@ -155,7 +155,7 @@ def snapshot(session, rates: _Rates,
         try:
             app = source()
         except Exception:
-            logger.debug("session metrics source raised", exc_info=True)
+            logger.debug("ANALYTICS: session metrics source raised", exc_info=True)
             app = None
         if isinstance(app, dict):
             for k, v in app.items():

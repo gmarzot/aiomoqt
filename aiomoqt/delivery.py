@@ -469,7 +469,7 @@ class HeadTrace:
             elif now - opened < self.GIVE_UP_S:
                 loop.call_later(self.POLL_S, check)
             else:
-                data_log.info(f"head {self.name} g{group_id} to "
+                data_log.info(f"TRACK head: {self.name} g{group_id} to "
                               f"{_peer(session)}: {size} B not taken into "
                               f"packets within {self.GIVE_UP_S:g} s")
 
@@ -486,7 +486,7 @@ class HeadTrace:
                  + f".{int(wall * 1000) % 1000:03d}Z")
         pacing, rtt = after.get("pacing_rate"), after.get("rtt")
         data_log.info(
-            f"head {self.name} g{group_id} to {_peer(session)}: {size} B "
+            f"TRACK head: {self.name} g{group_id} to {_peer(session)}: {size} B "
             f"made {stamp}, stream open +{(opened - made) * 1e3:.1f} ms, "
             f"in packets +{(now - made) * 1e3:.1f} ms; cwin "
             f"{kb(before, 'cwin')}->{kb(after, 'cwin')} KB, in flight "
@@ -512,7 +512,7 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
     fn = getattr(getattr(session, "_quic", None), "stream_released", None)
     if fn is None and not _unenforced_logged:
         _unenforced_logged = True
-        logger.info("transport has no stream_released(): "
+        logger.info("TRACK: transport has no stream_released(): "
                     "SUBGROUP_DELIVERY_TIMEOUT is not enforced")
     return fn
 
@@ -864,7 +864,7 @@ class SubgroupTimer:
                 done = True
             if not done:
                 self.expired += 1
-                data_log.debug(f"stream {sid}: subgroup delivery timeout, "
+                data_log.debug(f"MOQT: stream {sid}: subgroup delivery timeout, "
                                f"reset")
                 self.session.stream_reset(sid,
                                           StreamResetCode.DELIVERY_TIMEOUT,
@@ -1494,7 +1494,7 @@ class SendLane:
     """
 
     log = logger
-    prefix = ""
+    prefix = "TRACK: "
     write_through = True
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
@@ -1954,13 +1954,13 @@ class SendLane:
         """A send raised. True resumes at the next group; False ends the
         lane."""
         if isinstance(error, DatagramTooLarge):
-            self.log.error(f"Fanout: {self._who()}: {error}")
+            self.log.error(f"TRACK: fanout {self._who()}: {error}")
             if self.on_fatal is not None:
                 self.on_fatal(error)
             return False
         if isinstance(error, asyncio.CancelledError):
             return False
-        self.log.warning(f"Fanout: {self._who()} write failed; resuming "
+        self.log.warning(f"TRACK: fanout {self._who()} write failed; resuming "
                          f"at the next group", exc_info=error)
         try:
             self.writer.reset_group()

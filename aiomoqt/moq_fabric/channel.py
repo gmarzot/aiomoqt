@@ -219,7 +219,7 @@ class NodeChannels:
                 NodeSet(session.next_sns_id(), priority, (node_id,)))
             session.send(MsgType.SNS_ADV, cs.sns)
             self.node._flush(self.node._protocols[session.id])
-            log.debug(f"fabric: {session.tag} channel sns {cs.sns.sns_id} "
+            log.debug(f"MESH: {session.tag} channel sns {cs.sns.sns_id} "
                       f"to {node_id_format(node_id)}")
         elif cs.timer is not None:
             cs.timer.cancel()

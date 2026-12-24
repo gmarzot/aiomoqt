@@ -32,7 +32,7 @@ from aiomoqt.moq_fabric.qmux import (ConnectionClose, MaxStreamData,
                                      TransportParameters, decode_preamble,
                                      encode_records, stream_frames)
 from aiomoqt.moq_fabric.session import log
-from aiomoqt.moq_fabric.wire import DataType
+from aiomoqt.moq_fabric.wire import ALPN, DataType
 from aiomoqt.protocol import MOQTPeer, MOQTSessionQuic
 from aiomoqt.types import SessionCloseCode, moqt_version_from_draft
 
@@ -173,7 +173,7 @@ class ChannelConnection:
         try:
             frames = self._reader.push(data) if data else []
         except QmuxError as e:
-            log.info(f"moq-fabric peering: {self.tag}: {e}")
+            log.info(f"MESH: {self.tag}: {e}")
             self._frames([ConnectionClose(
                 SessionCloseCode.PROTOCOL_VIOLATION, str(e))])
             self._terminate(SessionCloseCode.PROTOCOL_VIOLATION, str(e))
@@ -326,7 +326,7 @@ class ChannelConnection:
             ch = self.peering.node.channels.open(self.node_id,
                                                  DataType.FETCH_NEW_STREAM)
             if ch is None:
-                log.info(f"moq-fabric peering: {self.tag}: no route for "
+                log.info(f"MESH: {self.tag}: no route for "
                          f"stream {sid}")
                 self._event(StopSendingReceived(stream_id=sid, error_code=0))
                 st.queue.clear()
@@ -426,7 +426,7 @@ class ChannelConnection:
                 reason_phrase=reason))
 
     def _fail(self, why: str) -> None:
-        log.info(f"moq-fabric peering: {self.tag}: {why}")
+        log.info(f"MESH: {self.tag}: {why}")
         self._terminate(SessionCloseCode.INTERNAL_ERROR, why)
 
 
@@ -467,7 +467,7 @@ class PeerSessions:
             try:
                 got = decode_preamble(buf)
             except QmuxError as e:
-                log.info(f"moq-fabric peering: channel from "
+                log.info(f"MESH: channel from "
                          f"{node_id_format(ch.source)}: {e}")
                 ch.stop()
                 return
@@ -503,14 +503,14 @@ class PeerSessions:
                ) -> Optional[ChannelConnection]:
         draft = get_major_version(pre.moqt_version)
         if pre.scope != self.scope or draft not in SERVER_DRAFTS:
-            log.info(f"moq-fabric peering: session from "
+            log.info(f"MESH: session from "
                      f"{node_id_format(node_id)} in scope {pre.scope} "
                      f"draft {draft} refused")
             return None
         conn = ChannelConnection(self, node_id, False, pre.scope,
                                  pre.moqt_version)
         if not conn.open_control():
-            log.info(f"moq-fabric peering: no route back to "
+            log.info(f"MESH: no route back to "
                      f"{node_id_format(node_id)}")
             return None
         peer = ChannelPeer(draft, self.handlers,
@@ -519,7 +519,7 @@ class PeerSessions:
         conn.moqt.fabric_node = node_id
         self._sessions[(node_id, pre.scope, False)] = conn
         self.served += 1
-        log.info(f"moq-fabric peering: serving {conn.tag}")
+        log.info(f"MESH: serving {conn.tag} proto={ALPN}")
         return conn
 
     # -- sessions this node opens ----------------------------------------
@@ -547,7 +547,7 @@ class PeerSessions:
         conn = ChannelConnection(self, node_id, True, self.scope,
                                  moqt_version_from_draft(draft))
         if not conn.open_control():
-            log.info(f"moq-fabric peering: no route to "
+            log.info(f"MESH: no route to "
                      f"{node_id_format(node_id)}")
             return None
         peer = ChannelPeer(draft, None, node_id_format(node_id))
@@ -557,12 +557,12 @@ class PeerSessions:
         try:
             await conn.moqt.client_session_init(timeout=timeout)
         except Exception as e:
-            log.info(f"moq-fabric peering: {conn.tag}: setup failed: "
+            log.info(f"MESH: {conn.tag}: setup failed: "
                      f"{e!r}")
             conn.close(0, "setup failed")
             return None
         self.opened += 1
-        log.info(f"moq-fabric peering: opened {conn.tag}")
+        log.info(f"MESH: opened {conn.tag} proto={ALPN}")
         self._arm_idle()
         return conn.moqt
 
@@ -577,7 +577,7 @@ class PeerSessions:
         for key, conn in list(self._sessions.items()):
             if (key[2] and now - conn.last_used > CLIENT_IDLE_S
                     and conn.moqt._close_err is None):
-                log.debug(f"moq-fabric peering: {conn.tag} idle; closed")
+                log.debug(f"MESH: {conn.tag} idle; closed")
                 conn.moqt._close_session(0, "idle")
         if any(k[2] for k in self._sessions):
             self._arm_idle()

@@ -1795,7 +1795,7 @@ def _mp4_ladder(videos: list, audio, loop: bool, align: bool = False):
         return [], None
     period = min(t.presented_duration for t in lead)
     if loop and any(t.presented_duration != period for t in videos):
-        log.warning("--loop: video clips of %s s all loop on the shortest, "
+        log.warning("PUB: --loop: video clips of %s s all loop on the shortest, "
                     "%.3f s", ', '.join(f'{float(t.presented_duration):.3f}'
                                         for t in videos), period)
     passes = [_Mp4Pass(t, period, loop) for t in videos]
@@ -1831,7 +1831,7 @@ def _align_period(videos: List[_Mp4Pass],
     period = lead.period
     whole = period // unit * unit
     if not whole:
-        log.warning("--loop: the clip (%.3f s) is shorter than %.3f s, the "
+        log.warning("PUB: --loop: the clip (%.3f s) is shorter than %.3f s, the "
                     "least common multiple of the video group and audio "
                     "frame durations: loop seams carry OBJECT_TIMESTAMP",
                     period, unit)
@@ -1840,7 +1840,7 @@ def _align_period(videos: List[_Mp4Pass],
                   if p is not None and p.cadence), None)
     c = timed.cadence if timed is not None else None
     if c is not None and period - whole > Fraction(c.frame, c.timescale):
-        log.warning("--loop: period trimmed from %.3f to %.3f s, a multiple "
+        log.warning("PUB: --loop: period trimmed from %.3f to %.3f s, a multiple "
                     "of %.3f s, so every pass starts on the group and frame "
                     "grids", period, whole, unit)
     for p in (*videos, audio):
