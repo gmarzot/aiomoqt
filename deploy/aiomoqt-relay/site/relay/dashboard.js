@@ -1,5 +1,6 @@
 // aiomoqt-relay dashboard: relay status, namespaces and tracks, scoped to a
-// namespace, from /status/status.json. Uses Dash from common.js.
+// namespace, from dashboard-api's stream, or polled while it is unavailable.
+// Uses Dash from common.js.
 'use strict';
 
 const {OTHER, $, el, svgEl, none, fmt} = Dash;
@@ -16,7 +17,13 @@ const ORDER = [...NAMED.map(([, c]) => c), ...REST];
 let scope = new URLSearchParams(location.hash.slice(1)).get('ns');
 // Track id -> color; fixed once seen, so a track keeps it in every view.
 const colors = new Map();
+// The latest relay view; the relay's series and the scoped tracks with theirs
+// ({t, tracks: {id: {subscribers, in_bps, out_bps}}}), 10 min of each.
 let latest = null;
+const hist = {t: []};
+let rows = [];
+let thist = {t: []};
+const live = Dash.freshness();
 
 function colorOf(id) {
   if (!colors.has(id)) {
@@ -28,10 +35,16 @@ function colorOf(id) {
   return colors.get(id);
 }
 
-function setScope(ns) {
+// `user`: picked on the page, so kept in the URL.
+function setScope(ns, user = true) {
+  if (ns === scope) return;
   scope = ns;
-  history.replaceState(null, '', `#${new URLSearchParams({ns})}`);
-  if (latest) render(latest);
+  if (user) history.replaceState(null, '', `#${new URLSearchParams({ns})}`);
+  rows = [];
+  thist = {t: []};
+  if (latest) render();
+  refresh();
+  if (stream) openStream();
 }
 
 // -- header -------------------------------------------------------------------
@@ -89,16 +102,11 @@ const cacheSize = (b) => b >= 2 ** 30 ? `${+(b / 2 ** 30).toFixed(2)} GiB` : `${
 const ago = (s) => s < 120 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
 
 // Shallowest and deepest cache reach over watched video tracks, or null.
-function videoReach(tracks) {
-  const r = (tracks || []).filter((t) => /video/i.test(t.name) && t.subscribers > 0
-                                      && t.cache_bytes > 0 && !none(t.cache_seconds))
-    .map((t) => t.cache_seconds);
-  return r.length ? `watched video reach ${ago(Math.min(...r))}–${ago(Math.max(...r))}` : null;
-}
+const videoReach = (r) => r ? `watched video reach ${ago(r[0])}–${ago(r[1])}` : null;
 
 // The cache gauge's hover: FETCH hit over its span and since start, held of budget, video
 // reach, per-track bound, evictions.
-function cacheDetail(c, T, w, tracks) {
+function cacheDetail(c, T, w, reach) {
   const track = none(c.track_bytes) ? `${fmt.num(c.groups)} groups / ${Math.round(mib(c.bytes))} MiB`
     : `${Math.round(mib(c.track_bytes))} MiB` + (none(c.floor_s) ? '' : `, newest ${c.floor_s} s kept`);
   const span = none(w.min) ? 'since start' : `last ${w.min} min`;
@@ -112,7 +120,7 @@ function cacheDetail(c, T, w, tracks) {
   return [hit, since,
           `${none(T.cache_bytes) ? '—' : cacheFill(T.cache_bytes, c.budget)} held;`
             + ' at the budget it drops the oldest group of the least recently used track',
-          videoReach(tracks), `per track ${track}`, fmt.plural(T.cache_evictions, 'eviction')]
+          videoReach(reach), `per track ${track}`, fmt.plural(T.cache_evictions, 'eviction')]
     .filter(Boolean).join('\n');
 }
 
@@ -188,7 +196,7 @@ function renderGauges(s) {
   trackFetches(s);
   const w = fetchWindow(T);
   drawGauge($('gauge-cache'), w.hit, true);
-  fig.title = cacheDetail(c, T, w, s.tracks);
+  fig.title = cacheDetail(c, T, w, s.track_summary.video_reach);
 }
 
 // -- tiles ----------------------------------------------------------------------
@@ -227,45 +235,25 @@ function dropsPerMinute(h) {
   return buckets;
 }
 
-// Transport and draft counts of `list`: "2 wt · 1 quic", "d18: 2, d22: 1".
-function sessionMix(list) {
-  const count = (key) => {
-    const m = new Map();
-    for (const x of list) m.set(key(x), (m.get(key(x)) || 0) + 1);
-    return [...m];
-  };
-  return {
-    transports: count((x) => x.transport).map(([k, v]) => `${v} ${k}`).join(' · '),
-    drafts: count((x) => `d${x.draft}`).map(([k, v]) => `${k}: ${v}`).join(', '),
-  };
-}
+// A session mix's transports and drafts: "2 wt · 1 quic", "d18: 2, d22: 1".
+const mixText = (m) => `${Object.entries(m.transports).map(([k, v]) => `${v} ${k}`).join(' · ')}`
+  + `; by draft: ${Object.entries(m.drafts).map(([k, v]) => `d${k}: ${v}`).join(', ')}`;
 
-function renderTiles(s, fabric) {
-  const T = s.totals;
-  const sessions = s.sessions || [];
-  const pubList = sessions.filter((x) => (x.role || '').includes('pub'));
-  const subList = sessions.filter((x) => (x.role || '').includes('sub'));
-  const pubs = sessionMix(pubList), subs = sessionMix(subList);
-  const drops = dropsPerMinute(s.history);
-  const playable = s.namespaces.filter((r) => r.format && !fabric.has(r.namespace)).length;
-  const live = s.tracks.filter((r) => r.state === 'live').length;
+function renderTiles(s) {
+  const T = s.totals, pubs = s.sessions.pub, subs = s.sessions.sub, k = s.track_summary;
+  const drops = dropsPerMinute(hist);
+  const fabricNs = s.namespaces.filter((r) => r.fabric).length;
+  const playable = s.namespaces.filter((r) => r.format && !r.fabric).length;
   const viaFabric = (n) => n ? `${fmt.num(n)} via moq-fabric` : '';
-  const fabricTracks = s.tracks.filter((r) => fabric.has(r.namespace)).length;
-  const groups = s.tracks.reduce((n, r) => n + (r.groups_per_s || 0), 0);
-  // Delivered rates: each track's input rate times its subscribers.
-  const fanout = (k) => s.tracks.reduce((n, r) => n + (r[k] || 0) * (r.subscribers || 0), 0);
   setTile('publishers', fmt.num(T.publishers), 'publishing sessions',
-          pubList.length ? `${pubs.transports}; by draft: ${pubs.drafts}` : 'No publishing sessions');
-  // A viewer counts once; without totals.subscriptions, count sub-role sessions.
-  const subscriptions = T.subscriptions ?? T.subscribers;
-  const viewers = none(T.subscriptions) ? subList.length : T.subscribers;
-  setTile('subscribers', fmt.num(viewers),
-          `${fmt.plural(subscriptions, 'subscription')} · peak ${fmt.num(T.subscribers_peak)}`,
-          subList.length ? `${subs.transports}; by draft: ${subs.drafts}` : 'No subscribing sessions');
+          pubs.n ? mixText(pubs) : 'No publishing sessions');
+  setTile('subscribers', fmt.num(T.subscribers),
+          `${fmt.plural(T.subscriptions, 'subscription')} · peak ${fmt.num(T.subscribers_peak)}`,
+          subs.n ? mixText(subs) : 'No subscribing sessions');
   setTile('namespaces', fmt.num(T.namespaces),
-          [playable ? `${playable} playable` : '', viaFabric(fabric.size)].filter(Boolean).join(' · '),
+          [playable ? `${playable} playable` : '', viaFabric(fabricNs)].filter(Boolean).join(' · '),
           'Published here, and taken from other relays over moq-fabric');
-  setTile('tracks', fmt.num(T.tracks), [`${fmt.num(live)} live`, viaFabric(fabricTracks)].filter(Boolean).join(' · '));
+  setTile('tracks', fmt.num(T.tracks), [`${fmt.num(k.live)} live`, viaFabric(k.fabric)].filter(Boolean).join(' · '));
   setTile('rtt', fmt.ms(T.rtt_p50_ms), `p99 ${fmt.ms(T.rtt_p99_ms)}`);
   const lag = T.loop_lag_ms || {};
   setTile('lag', fmt.ms(lag.p99), `p50 ${fmt.ms(lag.p50)} · send late ${fmt.ms(T.send_late_ms)}`,
@@ -274,18 +262,16 @@ function renderTiles(s, fabric) {
           none(T.spurious_pct) ? 'delivery sessions' : `spurious ${fmt.pct(T.spurious_pct, 2)}`,
           'Packets lost toward viewers; spurious = declared lost, acknowledged later');
   setTile('drops', drops ? fmt.num(drops.reduce((a, b) => a + b, 0)) : '—',
-          `${fmt.num(T.drops)} since start · ${fmt.bytes(skipped(s.history))} skipped`,
+          `${fmt.num(T.drops)} since start · ${fmt.bytes(skipped(hist))} skipped`,
           'Subscribers dropped, bars per minute; data skipped for viewers too far behind, 10 min');
-  const groupsIn = none(T.groups_per_s) ? groups : T.groups_per_s;
-  const out = (k, rate) => (none(T[k]) ? fanout(rate) : T[k]);
-  setPair('groups', groupsIn, out('groups_out_per_s', 'groups_per_s'),
+  setPair('groups', T.groups_per_s, T.groups_out_per_s,
           'In = received from publishers; out = delivered to subscribers: each track\'s group rate times its subscribers');
-  setPair('objects', T.objects_in_per_s, out('objects_out_per_s', 'objects_per_s'),
+  setPair('objects', T.objects_in_per_s, T.objects_out_per_s,
           'In = received from publishers; out = delivered to subscribers: each track\'s object rate times its subscribers');
   setTile('ingress', fmt.bps(T.ingress_bps), `media ${fmt.bps(T.media_in_bps)}`);
   setTile('egress', fmt.bps(T.egress_bps), `media ${fmt.bps(T.media_out_bps)}`);
   for (const tile of document.querySelectorAll('.tile[data-spark]')) {
-    Dash.spark(tile, ...tile.dataset.spark.split(' ').map((k) => s.history[k] || []));
+    Dash.spark(tile, ...tile.dataset.spark.split(' ').map((key) => hist[key] || []));
   }
   Dash.bars(document.querySelector('.tile[data-key="drops"]'), drops || []);
 }
@@ -317,15 +303,9 @@ function viaOrigin(origin) {
   return m ? via(m[1], m[2]) : (origin ? `[${origin}]` : '');
 }
 
-// "addr [h3/wt draft-18]"; the address only when the relay reports it.
-const peer = (addr, label) => [addr, label].filter(Boolean).join(' ') || '—';
-
 function originCell(r) {
   const label = viaOrigin(r.origin);
-  const td = el('td', {}, r.origin_addr || '');
-  if (label) td.append(r.origin_addr ? ' ' : '', el('span', {class: 'via'}, label));
-  if (!r.origin_addr && !label) td.append('—');
-  return td;
+  return el('td', {}, label ? el('span', {class: 'via'}, label) : '—');
 }
 
 // The namespace, breakable after each "/" when the cell wraps.
@@ -333,15 +313,6 @@ function nsCode(ns) {
   const parts = ns.split('/');
   return el('code', {}, ...parts.flatMap((p, i) =>
     i < parts.length - 1 ? [`${p}/`, el('wbr', {})] : [p]));
-}
-
-// Namespaces with no publisher here whose every track comes over moq-fabric.
-function fabricOnly(s) {
-  const fed = new Set(((s.moq_fabric || {}).tracks || []).filter((t) => t.fabric && t.fabric !== 'none')
-    .map((t) => `${t.namespace}\x1f${t.name}`));
-  const all = new Map();
-  for (const r of s.tracks) all.set(r.namespace, (all.get(r.namespace) ?? true) && fed.has(r.id));
-  return new Set(s.namespaces.filter((r) => !r.announced && all.get(r.namespace)).map((r) => r.namespace));
 }
 
 // The fabric's namespaces as one line of totals; `more` after namespaces listed above it.
@@ -369,15 +340,11 @@ function renderNamespaces(rows, fabricRows, wtUrl) {
 
 // -- tracks: charts and table ---------------------------------------------------
 
-function scoped(tracks) {
-  return tracks.filter((r) => r.namespace === scope);
-}
-
-function seriesFor(s, tracks, field) {
+function seriesFor(tracks, field) {
   const series = [];
   let other = null;
   for (const r of tracks) {
-    const hist = (s.track_history || {})[r.id];
+    const hist = (thist.tracks || {})[r.id];
     if (!hist) continue;
     const color = colorOf(r.id);
     if (color) {
@@ -392,10 +359,10 @@ function seriesFor(s, tracks, field) {
   return series;
 }
 
-function renderTrackCharts(s, tracks) {
-  const t = s.history.t || [];
-  const subs = seriesFor(s, tracks, 'subscribers');
-  const egress = seriesFor(s, tracks, 'out_bps');
+function renderTrackCharts(tracks) {
+  const t = thist.t;
+  const subs = seriesFor(tracks, 'subscribers');
+  const egress = seriesFor(tracks, 'out_bps');
   Dash.legend($('legend-subs'), subs);
   Dash.legend($('legend-egress'), egress);
   Dash.chart($('chart-subs'), t, subs,
@@ -420,13 +387,13 @@ function trackDetail(r) {
     ...(none(T.cache_budget) ? [] : [
       `relay cache ${fmt.bytes(T.cache_bytes)} of ${fmt.bytes(T.cache_budget)} · `
         + fmt.plural(T.cache_evictions, 'eviction')]),
-    `from ${peer(r.origin_addr, viaOrigin(r.origin))} · RTT up ${fmt.ms(r.rtt_up_ms)}, down p50 ${fmt.ms(r.rtt_down_ms)}`,
+    `from ${viaOrigin(r.origin) || '—'} · RTT up ${fmt.ms(r.rtt_up_ms)}, down p50 ${fmt.ms(r.rtt_down_ms)}`,
   ];
   const subs = r.subscriber_list || [];
   if (subs.length) {
     lines.push('subscribers:');
     for (const x of subs.slice(0, 12)) {
-      lines.push(`  ${peer(x.addr, via(x.transport, x.draft))} · ${fmt.ms(x.rtt_ms)} · ${x.forward ? 'forwarding' : 'paused'}`
+      lines.push(`  ${via(x.transport, x.draft) || '—'} · ${fmt.ms(x.rtt_ms)} · ${x.forward ? 'forwarding' : 'paused'}`
         + (none(x.since) ? '' : ` · ${fmt.duration(now - x.since)}`));
     }
     if (r.subscribers > 12) lines.push(`  … ${fmt.num(r.subscribers - 12)} more`);
@@ -458,22 +425,106 @@ function renderTracks(tracks, format, folded) {
 
 // -- page -----------------------------------------------------------------------
 
-function render(s) {
-  latest = s;
+function render() {
+  const s = latest;
   const urls = relayUrls(s.relay);
   renderRelay(s, urls);
   renderGauges(s);
-  const fabric = fabricOnly(s);
-  renderTiles(s, fabric);
-  const here = s.namespaces.filter((r) => !fabric.has(r.namespace));
-  if (!here.some((r) => r.namespace === scope)) {
-    scope = here.length ? here[0].namespace : null;
+  renderTiles(s);
+  const here = s.namespaces.filter((r) => !r.fabric);
+  renderNamespaces(here, s.namespaces.filter((r) => r.fabric), urls.wt);
+  for (const r of rows) colorOf(r.id);
+  renderTrackCharts(rows);
+  renderTracks(rows, (here.find((r) => r.namespace === scope) || {}).format,
+               s.namespaces.some((r) => r.fabric));
+}
+
+// -- data -----------------------------------------------------------------------
+
+let stream = null;
+let streamFailed = -Infinity;
+// After the stream fails, polls for this long before trying it again.
+const STREAM_RETRY_MS = 30000;
+
+const lastT = (h) => (h.t.length ? h.t[h.t.length - 1] : 0);
+
+// A relay view: the scope moves to the first namespace when its own is gone.
+function accept(r) {
+  live.answer(r.generated);
+  latest = r;
+  const here = r.namespaces.filter((n) => !n.fabric);
+  if (!here.some((n) => n.namespace === scope)) setScope(here.length ? here[0].namespace : null, false);
+}
+
+// GETs what changed since the samples held: the first load, catching up after
+// a gap, and polling while the stream is unavailable.
+async function load() {
+  try {
+    const r = await Dash.get(`/api/relay?since=${lastT(hist)}`);
+    Dash.merge(hist, r.history, true);
+    accept(r);
+    if (scope !== null) {
+      const q = new URLSearchParams({ns: scope, limit: 500, since: lastT(thist)});
+      const t = await Dash.get(`/api/tracks?${q}`);
+      if (t.ns === scope) {
+        rows = t.items;
+        Dash.merge(thist, t.history, true);
+      }
+    }
+    render();
+  } catch (e) {
+    console.debug('dashboard update failed', e);
+    live.fail();
   }
-  renderNamespaces(here, s.namespaces.filter((r) => fabric.has(r.namespace)), urls.wt);
-  for (const r of s.tracks) colorOf(r.id);
-  const tracks = scoped(s.tracks);
-  renderTrackCharts(s, tracks);
-  renderTracks(tracks, (here.find((r) => r.namespace === scope) || {}).format, fabric.size > 0);
+}
+
+let busy = false, again = false;
+async function refresh() {
+  if (busy) {
+    again = true;
+    return;
+  }
+  busy = true;
+  try {
+    do {
+      again = false;
+      await load();
+    } while (again);
+  } finally {
+    busy = false;
+  }
+}
+
+// A stream event: the relay view and the scoped tracks, each with its last few samples.
+function onEvent(u) {
+  let gap = !hist.t.length || !Dash.merge(hist, u.relay.history);
+  accept(u.relay);
+  const t = u.tracks;
+  if (t && t.ns === scope) {
+    rows = t.items;
+    gap = !thist.t.length || !Dash.merge(thist, t.history) || gap;
+  }
+  render();
+  // A gap stays until filled: the next event retries it.
+  if (gap && !busy) refresh();
+}
+
+function openStream() {
+  if (stream) stream.close();
+  stream = null;
+  if (!window.EventSource) return;
+  const es = new EventSource(`/api/relay/stream${scope === null ? '' : `?${new URLSearchParams({ns: scope})}`}`);
+  stream = es;
+  es.onmessage = (ev) => { if (es === stream) onEvent(JSON.parse(ev.data)); };
+  es.addEventListener('ping', () => { if (es === stream) live.answer(); });
+  es.onerror = () => {
+    if (es !== stream) return;
+    live.fail();
+    if (es.readyState === EventSource.CLOSED) {
+      stream = null;
+      streamFailed = performance.now();
+    }
+  };
 }
 
 function toast(target, text) {
@@ -521,7 +572,12 @@ document.addEventListener('keydown', (ev) => {
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => latest && render(latest), 150);
+  resizeTimer = setTimeout(() => latest && render(), 150);
 });
 
-Dash.poll('/status/status.json', render, Dash.showFreshness);
+refresh().then(openStream);
+setInterval(() => {
+  if (stream || busy) return;
+  refresh();
+  if (performance.now() - streamFailed > STREAM_RETRY_MS) openStream();
+}, 2000);
