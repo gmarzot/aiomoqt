@@ -3541,7 +3541,9 @@ class _MOQTSessionMixin:
             self._note_peer_address()
             return
         elif isinstance(event, StopSendingReceived):
-            transport_log.debug(f"MOQT event: StopSendingReceived: stream {event.stream_id}")
+            if transport_log.isEnabledFor(logging.DEBUG):
+                transport_log.debug(f"MOQT event: StopSendingReceived: "
+                                    f"stream {event.stream_id}")
             # RFC 9000: STOP_SENDING from peer → reciprocal RESET_STREAM.
             self.stream_reset(event.stream_id, event.error_code)
             fetch_rid = (self._forget_served_fetch(event.stream_id)
@@ -3569,9 +3571,12 @@ class _MOQTSessionMixin:
                 event.stream_id, QuicErrorCode.APPLICATION_ERROR)
             return
         elif isinstance(event, StreamReset):
-            transport_log.debug(f"MOQT event: StreamReset: stream {event.stream_id}")
+            if transport_log.isEnabledFor(logging.DEBUG):
+                transport_log.debug(f"MOQT event: StreamReset: "
+                                    f"stream {event.stream_id}")
             sid = event.stream_id
-            if (stream_is_unidirectional(sid)
+            if (data_log.isEnabledFor(logging.DEBUG)
+                    and stream_is_unidirectional(sid)
                     and sid != self._d18_control_read_sid
                     and getattr(self._data_streams.get(sid), 'parser', None)
                     is None):
@@ -4604,7 +4609,9 @@ class _MOQTSessionMixin:
         """Send now, or queue for retry when the TX ring is full."""
         if self._tx_send(stream_id, kind, arg):
             return
-        transport_log.debug(f"stream({stream_id}): {kind} deferred: TX ring full")
+        if transport_log.isEnabledFor(logging.DEBUG):
+            transport_log.debug(f"stream({stream_id}): {kind} deferred: "
+                                "TX ring full")
         if self._tx_deferred is None:
             self._tx_deferred = {}
         self._tx_deferred[(stream_id, side)] = ((kind, arg), time.monotonic())

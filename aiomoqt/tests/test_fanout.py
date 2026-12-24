@@ -777,6 +777,28 @@ async def test_any_produce_track_fans_out_without_knowing():
     assert track._production.done()
 
 
+class _SentCounter(_Counter):
+    def __init__(self, session, n):
+        super().__init__(session, n)
+        self.sent = []
+
+    def _on_sent(self, group_id, object_id):
+        self.sent.append((group_id, object_id))
+
+
+@pytest.mark.asyncio
+async def test_only_a_track_overriding_on_sent_is_called_per_object():
+    a, b = _Session("a"), _Session("b")
+    plain = _Counter(a, 2)
+    await plain.generate(a, 1)
+    assert plain._out.on_sent is None
+    assert len(a.opened) == 2
+    hooked = _SentCounter(b, 2)
+    await hooked.generate(b, 1)
+    assert hooked._out.on_sent is not None
+    assert hooked.sent == [(0, 0), (1, 0)]
+
+
 @pytest.mark.asyncio
 async def test_forward_state_and_timeouts_reach_the_lane():
     a = _Session("a")

@@ -7731,13 +7731,14 @@ def _send_datagram(session, buf, alias, gid, oid) -> None:
     forwarding preference, never moving to a stream."""
     wire = buf.data
     limit = session.datagram_max_payload()
-    why = f"{len(wire)}B > {limit}B"
     if len(wire) <= limit:
         try:
             session.send_dgram_message(buf)
             return
         except (NotImplementedError, ValueError) as e:
             why = f"{len(wire)}B: {e}"
+    else:
+        why = f"{len(wire)}B > {limit}B"
     drops = _dgram_drops.get(id(session), 0) + 1
     _dgram_drops[id(session)] = drops
     if drops == 1:

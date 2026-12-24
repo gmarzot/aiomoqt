@@ -37,6 +37,7 @@
 - `pub_media --reconnect` keeps its transport at a GOAWAY's address, then tries the other, then the URL it was given; it kept to the address as named.
 - aiomoqt-relay dials the address an `--upstream` names in GOAWAY at once and moves its tracks there, fetching what the move skipped; it stayed until the session closed and then dialled the same URL. `aiomoqt.utils.url.goaway_urls()` gives the addresses.
 - A session drops datagrams that arrive after it has closed, as it does stream data; they were still parsed, delivered as objects, and logged as errors when malformed.
+- Less per-object work: aiomoqt-relay formats a datagram's drop reason only on a drop, `PublishedTrack` calls `_on_sent()` per object and peer only when a subclass overrides it, and stream resets and a full TX ring skip DEBUG formatting with DEBUG off.
 - aiomoqt-relay's PUBLISH_DONE counts only the streams of the subscription it ends: after an earlier one to the track on the same session it counted those too, and the subscriber waited 5 s for them before its track ended.
 - aiomoqt-relay's PUBLISH_DONE gives the draft's unknown Stream Count when it ends a subscription while opening a stream for it; the count could be one short, which a subscriber may take as a protocol violation.
 - A subgroup stream reset by a publisher or by aiomoqt-relay keeps its header (RESET_STREAM_AT, where the peer supports it): without it the subscriber could not count the stream, and learned of the track's end 5 s late.
