@@ -58,6 +58,7 @@ Members the relay cannot measure as defined are absent.
 |---|---|
 | `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`; with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
+| `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
 | `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
 
 - The transport counters are those of the connection's current path. On a
@@ -68,6 +69,13 @@ Members the relay cannot measure as defined are absent.
   queue, without the object being written. `queuedBytes` is absent past
   1,000 queued items.
 - Objects with a status, such as End of Group, count as objects.
+- A request counts once in `succeeded`, `failed` or `cancelled`; until
+  then, and if the session closes first, it is `active`. `failed` is a
+  REQUEST_ERROR, counted in `errorCodes` by its code, or a request its
+  receiver ended without a reply; `cancelled`, one its sender ended first.
+  `responseTime` buckets, in seconds, end at 0.01, 0.025, 0.05, 0.1, 0.25,
+  0.5, 1, 2.5 and 5. REQUEST_UPDATE is not counted, nor the relay's own
+  SUBSCRIBE to a client's `.session` track.
 - `packetsSent` is absent: picoquic reports packet numbers used, some of
   them skipped. So is `bytesDropped`, as the relay's count includes
   overhead.
@@ -85,8 +93,8 @@ With `--collect-session-analytics` too (see `docs/otlp.md`), the relay
 follows the `reportRequest` in a client's reports on its own track
 (draft-marzot-moq-client-analytics, "Report Requests"), for that session:
 
-- `metricSets`: the `session` set, and of `transport` and `subscription`
-  those named; other names are ignored. Without it, as
+- `metricSets`: the `session` set, and of `transport`, `requests` and
+  `subscription` those named; other names are ignored. Without it, as
   `--session-analytics-sets` sets.
 - `reportInterval` (ms): used when longer than
   `--session-analytics-interval`, never when shorter.
@@ -129,8 +137,8 @@ A client serving its own track (`MOQTClient.session_analytics`, a
 server's reports, with an object handler on its subscription to the
 server's `.session/analytics`, it answers their `reportRequest`:
 
-- its reports keep to the `metricSets` it has, and to the
-  `reportInterval` when longer than its own;
+- its reports keep to the `metricSets` it has (`session`, `transport`
+  and `requests`), and to the `reportInterval` when longer than its own;
 - asked without `connectionURI`, it PUBLISHes its track on the session
   (`session_analytics.AnalyticsOffer`), unless the server's SUBSCRIBE
   already takes it; a SUBSCRIBE that crosses the PUBLISH is served;

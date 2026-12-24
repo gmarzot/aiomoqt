@@ -10,8 +10,9 @@ ends it; end() sends PUBLISH_DONE.
 
 Set ids are the set type and a natural key, ':'-joined (label()). N
 counts the reporter's sessions from 1, and the sets of a session carry
-it: `session:N`, `transport:N`, `inbound-track:N:NAME`,
-`subscription:N:REQUEST_ID`. Members aiomoqt adds carry EXT_PREFIX.
+it: `session:N`, `transport:N`, `requests:N:KIND:DIRECTION`,
+`inbound-track:N:NAME`, `subscription:N:REQUEST_ID`. Members aiomoqt adds
+carry EXT_PREFIX.
 """
 from __future__ import annotations
 
@@ -303,6 +304,33 @@ class SessionSets:
             bytesInFlight=pq.get('bytes_in_transit'),
             availableBitrate=None if pacing is None else int(pacing) * 8,
             maxDatagramSize=pq.get('send_mtu'))
+
+
+def request_sets(session: Any, n: int, now_ms: int,
+                 ended: bool = False) -> List[Dict[str, Any]]:
+    """The `requests` sets of session `n`, one per kind and direction it
+    has had requests of, from its `request_stats`; none without them.
+    `ended`: the session's final sets."""
+    stats = getattr(session, 'request_stats', None)
+    if stats is None:
+        return []
+    sid = label('session', n)
+    out = []
+    for t in stats.tallies.values():
+        s: Dict[str, Any] = {
+            'type': 'requests',
+            'id': label('requests', n, t.kind, t.direction),
+            'timestamp': now_ms}
+        if ended:
+            s['ended'] = True
+        s.update(kind=t.kind, direction=t.direction, sessionId=sid,
+                 count=t.count, succeeded=t.succeeded, failed=t.failed,
+                 cancelled=t.cancelled, active=t.active,
+                 responseTime=t.response_time())
+        if t.error_codes:
+            s['errorCodes'] = t.error_pairs()
+        out.append(s)
+    return out
 
 
 def subscription_state(track) -> str:

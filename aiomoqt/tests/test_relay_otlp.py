@@ -21,7 +21,8 @@ from aiomoqt.tools.relay_events import (MAX_NAME, MAX_TEXT, READ_TEXT,
                                         RelayEvents, safe_name, safe_namespace)
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (GroupOrder, MOQTException, MOQTRequestError,
-                           ParamType, SessionCloseCode, SetupParamType)
+                           ParamType, RequestErrorCode, SessionCloseCode,
+                           SetupParamType)
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import (get_log_level, set_log_handler,
                                   set_log_level)
@@ -337,6 +338,16 @@ async def test_reports(monkeypatch):
         f"outbound-track:2:{sub_req}", sub_req, "active", False, 128, 0)
     assert 0 <= sent["firstObjectTime"] < 5
     assert sent["deliveryStallThreshold"] == 10 and "forward" not in sent
+    assert {s["id"] for s in sets.values() if s["type"] == "requests"} == {
+        "requests:1:publish:incoming", "requests:2:subscribe:incoming"}
+    for n, kind in ((1, "publish"), (2, "subscribe")):
+        rq = sets[f"requests:{n}:{kind}:incoming"]
+        assert (rq["kind"], rq["direction"], rq["sessionId"]) == (
+            kind, "incoming", f"session:{n}")
+        assert tuple(rq[k] for k in ("count", "succeeded", "failed",
+                                     "cancelled", "active")) == (1, 1, 0, 0, 0)
+        assert rq["responseTime"]["count"] == 1 and "errorCodes" not in rq
+        assert "ended" not in rq
     assert "127.0.0.1" not in json.dumps(c.reports())
     assert not [e for e, _ in c.events() if e.endswith("_STATS")]
 
@@ -352,6 +363,8 @@ async def test_reports_have_the_final_sets(monkeypatch):
             await until_published(_NS, ["video"])
             async with connect() as sub:
                 viewer = await _sub(sub, "video", 3)
+                with pytest.raises(MOQTRequestError):
+                    await sub.subscribe("otlp/none", "t", wait_response=True)
                 await events.report()
                 sub.unsubscribe(viewer.request_id)
                 await asyncio.sleep(0.2)
@@ -376,8 +389,15 @@ async def test_reports_have_the_final_sets(monkeypatch):
     assert (s["state"], s["ended"], s["errorCode"], s["reason"]) == (
         "closed", True, 3, "see [address]")
     assert closed["transport:2"]["ended"] is True
+    requests = "requests:2:subscribe:incoming"
+    assert "ended" not in left[requests]
+    final = closed[requests]
+    assert final["ended"] is True
+    assert tuple(final[k] for k in ("count", "succeeded", "failed",
+                                    "cancelled", "active")) == (2, 1, 1, 0, 0)
+    assert final["errorCodes"] == [[int(RequestErrorCode.DOES_NOT_EXIST), 1]]
     assert "session:2" not in _sets(c, 3)
-    for id_ in ("session:2", f"subscription:2:{req}"):
+    for id_ in ("session:2", f"subscription:2:{req}", requests):
         reported = [x for x in _every_set(c) if x["id"] == id_]
         assert [x.get("ended", False) for x in reported][-1] is True
         assert sum(x.get("ended", False) for x in reported) == 1

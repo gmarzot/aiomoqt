@@ -46,6 +46,7 @@ from .messages import (
 )
 from .messages.base import MOQTMalformedKVP, without_query
 from .messages.subscribe import SubscribeOk
+from .request_stats import RequestStats
 from .types import *
 from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTException,
                     MOQTMessageType, MOQTProtocolViolation, MOQTRequestError,
@@ -464,6 +465,8 @@ class _MOQTSessionMixin:
     # Told of each control message received() and sent(), each request the
     # peer cancelled() or this end withdrew(), and the session closed().
     _observer: Any = None
+    # The session's requests by kind and direction, for `requests` sets.
+    request_stats: Optional[RequestStats] = None
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
     # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
@@ -599,6 +602,7 @@ class _MOQTSessionMixin:
         self._moqt_session_setup: Future[bool] = self._loop.create_future()
         self._moqt_session_closed: Future[Tuple[int,str]] = self._loop.create_future()
         self._next_request_id = 0 if self._is_client else 1
+        self.request_stats = RequestStats(self._is_client)
         # Largest request id received from the peer (§10.1: the peer
         # increments by 2 per request). Arrival order across request
         # streams is not guaranteed: every id below the low-water mark
@@ -1764,6 +1768,8 @@ class _MOQTSessionMixin:
         PUBLISH_DONE handler stays for a PUBLISH_DONE still inbound."""
         if self._observer is not None:
             self._observer.cancelled(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.cancelled(request_id)
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
@@ -2047,6 +2053,8 @@ class _MOQTSessionMixin:
             control_log.info(f"MOQT event: control message parsed: {self._msgstr(msg)})")
             if self._observer is not None:
                 self._observer.received(self, msg)
+            if self.request_stats is not None:
+                self.request_stats.received(msg)
             refusal = (self._resolve_auth_token(msg)
                        or self._authorize_request(msg)
                        or (self._admit_request is not None
@@ -3782,6 +3790,8 @@ class _MOQTSessionMixin:
         if self._close_logged:
             return
         self._close_logged = True
+        if self.request_stats is not None:
+            self.request_stats.close()
         if self._observer is not None:
             self._observer.closed(self, error_code, reason_phrase, transmit,
                                   kind, local)
@@ -4862,6 +4872,8 @@ class _MOQTSessionMixin:
         """The one INFO line for a control message as it is written."""
         if self._observer is not None:
             self._observer.sent(self, msg)
+        if self.request_stats is not None:
+            self.request_stats.sent(msg)
         if not control_log.isEnabledFor(logging.INFO):
             return
         line = f"MOQT send: {self._msgstr(msg)}"
@@ -6434,6 +6446,8 @@ class _MOQTSessionMixin:
         our write half, STOP_SENDING the reply half. Returns None then."""
         if self._observer is not None:
             self._observer.withdrew(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         self._retire_alias(request_id)
         self._subscriptions.pop(request_id, None)
         self._release_track_later(request_id)
@@ -6714,6 +6728,8 @@ class _MOQTSessionMixin:
             return False
         if self._observer is not None:
             self._observer.withdrew(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         # A data stream that opens later is refused at admission.
         self._subscriptions.pop(request_id, None)
         if self._profile.control_uni_pair:
@@ -7206,6 +7222,8 @@ class _MOQTSessionMixin:
                 return None
             logger.info(f"MOQT: d18 namespace withdraw: reset request "
                         f"stream {stream_id} (request_id={request_id})")
+            if self.request_stats is not None:
+                self.request_stats.withdrew(request_id)
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
             self._bidi_streams.pop(request_id, None)
@@ -7555,6 +7573,8 @@ class _MOQTSessionMixin:
             return None
         logger.info(f"MOQT: unsubscribe namespace: reset request "
                     f"stream {stream_id} (request_id={request_id})")
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         self.stream_reset(stream_id, StreamResetCode.CANCELLED)
         self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
         self._bidi_streams.pop(request_id, None)
