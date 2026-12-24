@@ -182,6 +182,9 @@ def test_drop_session_forgets_only_its_streams(streams, live):
     before = _peer_open(track, other)
     track._lanes, track.downstream, track._ds_ver = [], [], 0
     track._stopped = {(id(peer), 10, 0), (id(other), 10, 0)}
+    track._ds_of = {}
+    track._stopped_of = {id(peer): {(id(peer), 10, 0)},
+                         id(other): {(id(other), 10, 0)}}
     track._sent_streams, track._tx_written, track._tx_born = {}, {}, {}
     track._fanout_hist = {}
     track._subgroup_timers = {}
@@ -191,6 +194,7 @@ def test_drop_session_forgets_only_its_streams(streams, live):
     assert _peer_open(track, peer) == {}
     assert id(peer) not in track._tx_streams
     assert track._stopped == {(id(other), 10, 0)}
+    assert track._stopped_of == {id(other): {(id(other), 10, 0)}}
     assert peer.resets == ([(sid, int(StreamResetCode.CANCELLED))
                             for sid in (19, 3, 7, 11, 15)] if live else [])
     assert _peer_open(track, other) == before

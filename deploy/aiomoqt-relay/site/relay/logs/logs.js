@@ -12,10 +12,10 @@
   const MAX_RECORDS = 20000;
   // Shift- or Ctrl-click on "Load earlier" loads the whole file under this cap.
   const MAX_RECORDS_ALL = 200000;
-  const LEVELS = {DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50};
+  const LEVELS = {TRACE: 5, DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50};
   // aiomoqt loggers: "… 20:14:09.826 INFO : msg"; others: "… 20:14:09,826 INFO name: msg".
-  const HEAD = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.,]\d{3}) (DEBUG|INFO|WARNING|ERROR|CRITICAL)(?: +(\S+))? *: /;
-  const START = /^relay: start /;
+  const HEAD = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.,]\d{3}) (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL)(?: +(\S+))? *: /;
+  const START = /^(relay|RELAY): start /;
   // faulthandler: a fatal signal, or the watchdog's stall dump.
   const CRASH = /^(Fatal Python error|Timeout \(\d+:\d\d:\d\d(\.\d+)?\)!)/;
   const decoder = new TextDecoder('utf-8');

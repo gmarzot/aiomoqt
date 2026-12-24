@@ -148,6 +148,9 @@ class InlineRunner:
             self.log.warning(f"relay: records: queue full, {n} records "
                              f"dropped")
 
+    def poll(self) -> None:
+        """Nothing to supervise: the thread lives as long as the runner."""
+
     @property
     def queued(self) -> int:
         """Batches waiting."""
@@ -267,6 +270,13 @@ class FileSink(Sink):
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
         self._file = os.fdopen(fd, "ab")
         self._size = os.fstat(fd).st_size
+        if self._size:
+            # A writer killed mid-line: start on a line of our own.
+            with open(self.path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    self._file.write(b"\n")
+                    self._size += 1
         return self._file
 
     def _rotate(self) -> None:

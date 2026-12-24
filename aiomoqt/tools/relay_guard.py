@@ -175,8 +175,8 @@ def _write_private(path: str, obj: dict) -> None:
 class _Entry:
     """One address in the ledger."""
     __slots__ = ("key", "live", "level", "last", "rlevel", "rlast",
-                 "fetches", "sessions", "hours", "started", "refused",
-                 "bytes_out", "bytes_in", "seen")
+                 "fetches", "sessions", "held", "hours", "started",
+                 "refused", "bytes_out", "bytes_in", "seen")
 
     def __init__(self, key: str, now: float, wall: float) -> None:
         self.key = key
@@ -186,6 +186,8 @@ class _Entry:
         self.rlast = now
         self.fetches = 0
         self.sessions: set = set()
+        # The sum of its sessions' _Sess.held.
+        self.held = [0, 0]
         # [hour, started, bytes out, bytes in, {reason: n}], 24 at most.
         self.hours: deque = deque()
         self.started = self.bytes_out = self.bytes_in = 0
@@ -195,20 +197,32 @@ class _Entry:
 
 class _Sess:
     """An admitted session counted against its address."""
-    __slots__ = ("session", "entry", "level", "last", "fetches")
+    __slots__ = ("session", "entry", "level", "last", "fetches", "held",
+                 "pub")
 
     def __init__(self, session: Any, entry: _Entry, now: float) -> None:
         self.session = session
         self.entry = entry
         self.level, self.last = float(REQUESTS_BURST), now
         self.fetches = 0
+        # (subscriptions + published tracks, namespace requests): the last
+        # read plus count_changed() since; pub, published tracks then.
+        self.held = [0, 0]
+        self.pub = 0
 
 
 class RelayGuard:
     """MOQTServer admission for the relay. `observe` records what it would
     refuse and refuses nothing; `on` refuses. `counts(session, exact)`
     gives the session's (subscriptions, namespace requests), counted
-    again when `exact`."""
+    again when `exact`.
+
+    After watch_counts() the caller reports every change of `counts` to
+    count_changed(), and each address's totals are kept as they change.
+    Published tracks are read at the session's SUBSCRIBE or PUBLISH, at
+    note_published() and each tick: a stale total is high, never low. A
+    total at its cap, or any while unwatched, is summed over the address's
+    sessions, then exactly."""
 
     def __init__(self, mode: str = "observe", access_file: Optional[str] = None,
                  *, max_connections: int = 4096, cache_bytes: int = 256 << 20,
@@ -239,6 +253,7 @@ class RelayGuard:
         self._mtime: Optional[tuple] = None
         self._ledger: "OrderedDict[str, _Entry]" = OrderedDict()
         self._sessions: Dict[int, _Sess] = {}
+        self._watched = False
         # Sessions an allow entry admitted uncounted, for later deny entries.
         self._allowed: Dict[int, Any] = {}
         # When the next entry's `until` passes.
@@ -285,6 +300,8 @@ class RelayGuard:
         e.started += 1
         st = self._sessions[id(session)] = _Sess(session, e, now)
         e.sessions.add(st)
+        if self.counts is not None:
+            self._read(st)
         return None
 
     def request_check(self, session: Any) -> Optional[Callable]:
@@ -319,28 +336,83 @@ class RelayGuard:
             return None
         if kind is Publish or kind is Subscribe:
             cap = self.subscriptions_cap
-            if (kind is Publish
-                    and self._held(0, (st,), cap) >= cap):
+            n = self._read(st)[0]
+            if (kind is Publish and n >= cap
+                    and self._read(st, True)[0] >= cap):
                 return self._refuse_request(e, "subscriptions", 0)
-            if self._held(0, e.sessions, cap * ADDR_FACTOR) >= cap * ADDR_FACTOR:
+            cap *= ADDR_FACTOR
+            if self._addr_held(e, 0, cap) >= cap:
                 return self._refuse_request(e, "subscriptions", 0)
         elif kind in (SubscribeNamespace, SubscribeTracks, PublishNamespace):
             cap = self.namespaces_cap * ADDR_FACTOR
-            if self._held(1, e.sessions, cap) >= cap:
+            if self._addr_held(e, 1, cap) >= cap:
                 return self._refuse_request(e, "namespaces", 0)
         return None
 
-    def _held(self, i: int, sessions: Iterable[_Sess], cap: int) -> int:
-        """The sessions' subscriptions and published tracks (i 0) or
-        namespace requests (i 1), counted again once they reach `cap`."""
-        n = 0
+    def _addr_held(self, e: _Entry, i: int, cap: int) -> int:
+        """The address's subscriptions and published tracks (i 0) or
+        namespace requests (i 1); at `cap`, or unwatched, summed over its
+        sessions, then exactly if still at it."""
+        n = e.held[i]
+        if n < cap and self._watched:
+            return n
         for exact in (False, True):
-            n = sum(self.counts(s.session, exact)[i]
-                    + (_published(s.session) if i == 0 else 0)
-                    for s in sessions)
+            n = self._recount(e, exact)[i]
             if n < cap:
                 break
         return n
+
+    def _recount(self, e: _Entry, exact: bool) -> list:
+        """Read each of the address's sessions again; its totals."""
+        n0 = n1 = 0
+        for st in e.sessions:
+            held = self._read(st, exact)
+            n0 += held[0]
+            n1 += held[1]
+        e.held[0], e.held[1] = n0, n1
+        return e.held
+
+    def _read(self, st: _Sess, exact: bool = False) -> list:
+        """The session's counts and published tracks read again into its
+        and its address's totals; st.held."""
+        c = self.counts(st.session, exact)
+        st.pub = pub = _published(st.session)
+        held, total = st.held, st.entry.held
+        d0, d1 = c[0] + pub - held[0], c[1] - held[1]
+        held[0] += d0
+        held[1] += d1
+        total[0] += d0
+        total[1] += d1
+        return held
+
+    def watch_counts(self) -> None:
+        """The caller reports every change of `counts` to count_changed()
+        from now on."""
+        self._watched = True
+        if self.counts is not None:
+            for e in {st.entry for st in self._sessions.values()}:
+                self._recount(e, False)
+
+    def count_changed(self, sid: int, i: int, delta: int) -> None:
+        """Count `i` of the session with id `sid` moved by `delta`."""
+        st = self._sessions.get(sid)
+        if st is not None:
+            st.held[i] += delta
+            st.entry.held[i] += delta
+
+    def note_published(self, session: Any) -> None:
+        """The relay took a track from the session."""
+        st = self._sessions.get(id(session))
+        if st is not None and self.counts is not None:
+            self._read(st)
+
+    def _reread_published(self) -> None:
+        for st in self._sessions.values():
+            pub = _published(st.session)
+            if pub != st.pub:
+                d, st.pub = pub - st.pub, pub
+                st.held[0] += d
+                st.entry.held[0] += d
 
     def fetch_started(self, session: Any) -> None:
         """The relay serves a FETCH of the session."""
@@ -365,6 +437,8 @@ class RelayGuard:
         e.live = max(0, e.live - 1)
         e.fetches = max(0, e.fetches - st.fetches)
         e.sessions.discard(st)
+        e.held[0] -= st.held[0]
+        e.held[1] -= st.held[1]
         e.seen = self.wall()
 
     def note_bytes(self, session: Any, sent: int, received: int) -> None:
@@ -624,6 +698,8 @@ class RelayGuard:
             self._next_expiry = self._expiry_after(wall)
             self.sweep()
         self.bound_held()
+        if self.counts is not None:
+            self._reread_published()
         if len(self._logged) > LEDGER_MAX:
             self._logged = {k: v for k, v in self._logged.items()
                             if wall - v[0] < LOG_EVERY_S}

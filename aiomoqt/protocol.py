@@ -74,7 +74,7 @@ from aiopquic.asyncio.webtransport import (
 
 if TYPE_CHECKING:
     from .delivery import FillPlace
-    from .session_analytics import SessionAnalytics
+    from .session_analytics import ReportCollector, SessionAnalytics
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -191,6 +191,9 @@ class MOQTPeer:
     # Serve each peer the `.session` analytics track (d18+) as this sets
     # out.
     session_analytics: Optional["SessionAnalytics"] = None
+    # Takes each peer's PUBLISH of its `.session/analytics` (d18+), one at
+    # a time per session; None refuses it as any other `.session` request.
+    session_analytics_collector: Optional["ReportCollector"] = None
 
     def __init__(self, libquicr_compat: bool = False,
                  tx_max_inflight_bytes: Optional[int] =
@@ -452,6 +455,13 @@ class _MOQTSessionMixin:
     # _ADMISSION_PENDING until admission decides on the session, None for
     # no check.
     _admit_request: Any = None
+    # Request ID of the peer's `.session/analytics` PUBLISH, from its
+    # admission until it is refused or ends.
+    _analytics_publish: Optional[int] = None
+    # Client: our `.session/analytics` PUBLISHed at the server's request
+    # (an AnalyticsOffer) until withdrawn; once refused, not offered again.
+    _analytics_offer: Any = None
+    _analytics_refused = False
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -1075,6 +1085,8 @@ class _MOQTSessionMixin:
 
     def _bind_object_handler(self, alias: int, callback: Callable) -> None:
         """Bind `callback` to the alias and replay its held objects."""
+        if self._reads_peer_reports(alias):
+            callback = self._reading_reports(callback)
         self._object_handlers[alias] = callback
         held = self._early_objects.pop(alias, None)
         if not held:
@@ -1216,6 +1228,120 @@ class _MOQTSessionMixin:
         return (self._profile.reserved_period_namespaces
                 and (tuple(ns), bytes(name or b"")) == ANALYTICS_NAME)
 
+    def _collects_analytics(self, ns, name) -> bool:
+        """True for the analytics track's name when this end's server
+        takes the peer's PUBLISH of it (d18+)."""
+        if getattr(getattr(self, '_session', None),
+                   'session_analytics_collector', None) is None:
+            return False
+        from .session_analytics import ANALYTICS_NAME
+        return (self._profile.reserved_period_namespaces
+                and (tuple(ns), bytes(name or b"")) == ANALYTICS_NAME)
+
+    async def _take_analytics_publish(self, msg: Publish) -> None:
+        """The peer's admitted PUBLISH of its `.session/analytics`: its
+        objects go to the collector's handler, outside the track tables,
+        or the PUBLISH is refused."""
+        rid = msg.request_id
+        collector = self._session.session_analytics_collector
+        taken = None
+        if collector is not None and self._analytics_publish == rid:
+            try:
+                taken = collector.published(self, msg)
+            except Exception:
+                logger.exception("session analytics collector failed")
+        if taken is None:
+            if self._analytics_publish == rid:
+                self._analytics_publish = None
+            self.subscribe_error(rid, RequestErrorCode.DOES_NOT_EXIST,
+                                 "session analytics not collected")
+            return
+        on_object, forward = taken
+        self.register_object_handler(msg.track_alias, on_object)
+        self.register_publish_done_handler(
+            rid, lambda done: self._analytics_publish_ended(
+                rid, f"PUBLISH_DONE {done.status_code}"))
+        self.register_request_cancel_handler(
+            rid, lambda _rid: self._analytics_publish_ended(rid, "reset"))
+        # Lowest subscriber priority: reports yield to the peer's media.
+        self.publish_ok(msg, forward=forward, priority=255)
+
+    def _analytics_publish_ended(self, rid: int, why: str) -> None:
+        if self._analytics_publish != rid:
+            return
+        self._analytics_publish = None
+        if why == "reset":
+            self._release_track_later(rid)
+        collector = self._session.session_analytics_collector
+        if collector is not None:
+            collector.unpublished(self, rid, why)
+
+    def _reads_peer_reports(self, alias: int) -> bool:
+        """True for the alias of our subscription to the server's
+        `.session/analytics` on a client that serves its own (d18+)."""
+        held = self._established_aliases
+        if (not held or getattr(getattr(self, '_session', None),
+                                'session_analytics', None) is None
+                or not self._is_client):
+            return False
+        from .session_analytics import ANALYTICS_NAME
+        entry = held.get(alias)
+        return entry is not None and entry[0] == ANALYTICS_NAME
+
+    def _reading_reports(self, callback: Callable) -> Callable:
+        """`callback`, after each report's request is taken."""
+        def on_object(msg, *args, **kw):
+            payload = msg.payload
+            if payload:
+                self._peer_report(payload)
+            return callback(msg, *args, **kw)
+        return on_object
+
+    def _peer_report(self, payload) -> None:
+        """Follow the `reportRequest` in one of the server's reports."""
+        from .session_analytics import NO_REQUEST, report_request
+        request = report_request(bytes(payload))
+        if request is NO_REQUEST or not self.set_peer_report_request(request):
+            return
+        asked = self.peer_report_request
+        offer = self._analytics_offer
+        if asked is None:
+            # {}: the server no longer asks.
+            if offer is not None:
+                self._analytics_offer = None
+                control_log.info("MOQT: session analytics request withdrawn, "
+                                 "ending our PUBLISH")
+                offer.end()
+            return
+        if (offer is not None or self._analytics_refused
+                or "connectionURI" in asked or "connectionUri" in asked
+                or self._moqt_session_closed.done()):
+            return
+        from .session_analytics import ANALYTICS_NAME, AnalyticsOffer
+        if (Subscribe, ANALYTICS_NAME) in self._peer_requests.values():
+            # The server's SUBSCRIBE takes the reports.
+            return
+        offer = self._analytics_offer = AnalyticsOffer(self)
+        control_log.info("MOQT: session analytics asked for, PUBLISHing them")
+        task = self._loop.create_task(offer.offer())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _analytics_offer_refused(self, offer, error: Exception) -> None:
+        if self._analytics_offer is offer:
+            self._analytics_offer = None
+        self._analytics_refused = True
+        control_log.info(f"MOQT: session analytics PUBLISH refused, not "
+                         f"offered again: {error}")
+
+    def _offers_analytics(self, namespace, name) -> bool:
+        """True for our AnalyticsOffer's PUBLISH, not yet sent."""
+        offer = self._analytics_offer
+        if offer is None or offer.request_id is not None:
+            return False
+        from .session_analytics import ANALYTICS_NAME
+        return (tuple(namespace), bytes(name)) == ANALYTICS_NAME
+
     def _served_track(self, key, create: bool = False):
         """The track serving full name `key`: a published one, else a
         session-level one, made on demand with `create`. Those stay out
@@ -1252,6 +1378,14 @@ class _MOQTSessionMixin:
     def _track_handler(self, msg, default=None) -> Optional[Callable]:
         """The published track's handler for a message addressed to it,
         else None. `default` is the session's own handler for `msg`."""
+        if isinstance(msg, (Publish, SubscribeDone)):
+            taken = self._analytics_publish
+            if taken is None or msg.request_id != taken:
+                return None
+            # The peer's `.session/analytics` PUBLISH, never the app's.
+            return (_MOQTSessionMixin._take_analytics_publish
+                    if isinstance(msg, Publish)
+                    else _MOQTSessionMixin._handle_subscribe_done)
         if isinstance(msg, Subscribe):
             track = self._served_track(
                 (tuple(msg.track_namespace), msg.track_name), create=True)
@@ -3748,7 +3882,7 @@ class _MOQTSessionMixin:
         self._pending_control_msgs.clear()
         self._uni_peek_stash.clear()
         self._published_tracks.clear()
-        for slot in ('_metrics_track', '_analytics_track'):
+        for slot in ('_metrics_track', '_analytics_track', '_analytics_offer'):
             track = getattr(self, slot, None)
             if track is not None:
                 track.close()
@@ -5280,15 +5414,23 @@ class _MOQTSessionMixin:
         kind = type(msg)
         key = None
         code = None
+        collected = (kind is Publish
+                     and self._collects_analytics(ns, msg.track_name))
         if (self.negotiated_draft >= 18 and ns
                 and ns[0] in (b".", b".session")
+                and not collected
                 and not (kind is Subscribe
                          and (self._serves_metrics(ns, msg.track_name)
                               or self._serves_analytics(
                                   ns, msg.track_name)))):
-            # The session-level tracks served are the only ones recognized.
+            # The session-level tracks served or collected are the only
+            # ones recognized.
             code = RequestErrorCode.DOES_NOT_EXIST
             reason = f"reserved namespace {ns[0].decode()}"
+        elif collected and self._analytics_publish is not None:
+            code = (RequestErrorCode.NOT_SUPPORTED if d20
+                    else RequestErrorCode.DUPLICATE_SUBSCRIPTION)
+            reason = "session analytics already published on this session"
         elif kind is Subscribe:
             key = (ns, bytes(msg.track_name or b""))
             # From d20 a session may hold several subscriptions to a track
@@ -5317,6 +5459,8 @@ class _MOQTSessionMixin:
         if code is None:
             if key is not None:
                 self._peer_requests[rid] = (kind, key)
+            if collected:
+                self._analytics_publish = rid
             if d20 and kind is SubscribeTracks:
                 params = msg.parameters or {}
                 self._subscribe_tracks_params[rid] = {
@@ -6963,7 +7107,9 @@ class _MOQTSessionMixin:
         FORWARD (1 when absent) overriding `forward` (§10.20.1).
         """
         namespace_tuple = self._make_namespace_tuple(namespace)
-        self._check_sendable_namespace(namespace_tuple)
+        track_name_bytes = track_name.encode() if isinstance(track_name, str) else track_name
+        if not self._offers_analytics(namespace_tuple, track_name_bytes):
+            self._check_sendable_namespace(namespace_tuple)
         carried = (self._subscribe_tracks_carry(namespace_tuple)
                    if self._subscribe_tracks_params else None)
         if carried is not None:
@@ -6975,7 +7121,6 @@ class _MOQTSessionMixin:
             parameters = {**(parameters or {}), **carried}
         request_id = self._allocate_request_id()
         track_alias = self._allocate_track_alias(request_id)
-        track_name_bytes = track_name.encode() if isinstance(track_name, str) else track_name
         message = Publish(
             request_id=request_id,
             track_namespace=namespace_tuple,

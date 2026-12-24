@@ -181,7 +181,7 @@ import json
 import logging
 import marshal
 import math
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
@@ -246,6 +246,7 @@ from aiomoqt.moq_fabric.inner import draft_encoding
 from aiomoqt.moq_fabric.report import node_type_text
 from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
 from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
+from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -451,6 +452,9 @@ _records: Any = None
 # --collect-session-analytics: relay_client_reports.ClientReports; None when
 # off.
 _client_reports: Any = None
+# --collect-session-analytics-sets: the metric sets the relay asks clients
+# for; None for every client set.
+_collect_sets: Any = None
 # Analytics load guard, on with any analytics: a level (0-3) one higher
 # when any relay health input over the last ANALYTICS_WINDOW_S reaches its
 # high mark, one lower once every input has stayed under its low mark for
@@ -835,12 +839,56 @@ CAP_RETRY_MS = 1000
 ADMISSION_RETRY_MS = (5000, 15000)
 MAX_SUBSCRIBERS = 0
 _admission_refused = 0
+# Admission guards keeping per-address totals of the _Tally counts.
+_count_watchers: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+class _Tally(Counter):
+    """Counts by id(session) whose changes, through item assignment, del,
+    pop and clear, reach _count_watchers as count `index` of
+    _session_counts."""
+
+    def __init__(self, index: int) -> None:
+        super().__init__()
+        self.index = index
+
+    def _moved(self, sid: int, delta: int) -> None:
+        for guard in _count_watchers:
+            guard.count_changed(sid, self.index, delta)
+
+    def __setitem__(self, sid: int, n: int) -> None:
+        delta = n - dict.get(self, sid, 0)
+        dict.__setitem__(self, sid, n)
+        if delta and _count_watchers:
+            self._moved(sid, delta)
+
+    def __delitem__(self, elem: Any) -> None:
+        n = dict.pop(self, elem, 0)
+        if n and _count_watchers:
+            self._moved(elem, -n)
+
+    def pop(self, sid: int, *default: Any) -> Any:
+        if sid not in self:
+            return dict.pop(self, sid, *default)
+        n = dict.pop(self, sid)
+        if n and _count_watchers:
+            self._moved(sid, -n)
+        return n
+
+    def clear(self) -> None:
+        if _count_watchers:
+            for sid, n in list(self.items()):
+                if n:
+                    self._moved(sid, -n)
+        dict.clear(self)
+
+
 # id(session) -> its SUBSCRIBE handlers still running.
-_subscribing: Counter = Counter()
+_subscribing: Counter = _Tally(0)
 # id(session) -> downstream subscriptions it holds, and namespace requests;
 # the scans in _session_subscriptions/_session_namespaces correct them.
-_ds_held: Counter = Counter()
-_ns_held: Counter = Counter()
+_ds_held: Counter = _Tally(0)
+_ns_held: Counter = _Tally(1)
 # (id(session), cap) already warned about.
 _cap_warned: set = set()
 
@@ -1065,6 +1113,9 @@ MAX_FILTER_RANGES = 16
 # Admits no object: a track the request's TRACK_PROPERTY_FILTERs exclude.
 _REJECT_ALL = RangeFilters(((D20ParamType.OBJECTID_FILTER, RangeFilter()),),)
 
+_ds_seq = itertools.count()
+_SEQ = attrgetter("seq")
+
 
 class _Downstream:
     """One downstream subscription to a relayed track."""
@@ -1075,13 +1126,15 @@ class _Downstream:
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
                  "reply_start", "key", "streams_before", "restart",
-                 "report_fixed")
+                 "report_fixed", "seq")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
         self.session = session
         self.alias = alias
         self.request_id = request_id
+        # Creation order; a track's `downstream` is sorted by it.
+        self.seq = next(_ds_seq)
         # The track's (namespace, name).
         self.key = None
         # SUBSCRIBER_PRIORITY (§5.1.1); 128 when omitted (§9.20.7).
@@ -1938,6 +1991,8 @@ def _free_some() -> None:
 
 # Send lanes still running, including those draining past their track.
 _lanes: set = set()
+# id(session) -> {lane: None}: the same lanes by session.
+_session_lanes: dict = {}
 # (time, n, lane): lane time checks, soonest first; stale once the lane's
 # _time_due differs.
 _lane_due: list = []
@@ -2161,6 +2216,7 @@ class _RelayLane(SendLane):
             self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         _lanes.add(self)
+        _session_lanes.setdefault(self._sid, {})[self] = None
         track._lanes.add(self)
 
     def _first_sent(self, item) -> None:
@@ -2323,6 +2379,11 @@ class _RelayLane(SendLane):
 
     def _exit(self) -> None:
         _lanes.discard(self)
+        mine = _session_lanes.get(self._sid)
+        if mine is not None:
+            mine.pop(self, None)
+            if not mine:
+                del _session_lanes[self._sid]
         self._time_due = None
         self.track._fanout_leave_session(self._sid, "lane ended")
         # stop() and the task's exit both land here: transfer once.
@@ -2569,6 +2630,8 @@ class _RelayedTrack(FanoutTrack):
         # Resumed after a pause: the next object sets complete_from.
         self._resync = False
         self.downstream: list[_Downstream] = []
+        # id(session) -> its entries in `downstream`, in join order.
+        self._ds_of: dict = {}
         # Send lanes still running, including those of subscribers that
         # have left `downstream` and are draining to their PUBLISH_DONE.
         self._lanes: set = set()
@@ -2601,6 +2664,8 @@ class _RelayedTrack(FanoutTrack):
         # (id(session), group, subgroup) whose stream the subscriber
         # stopped: its later objects are skipped, never reopened (§11.3.2).
         self._stopped = set()
+        # The same keys by id(session).
+        self._stopped_of: dict = {}
         self._finished = False
         # Closed: takes no objects and never restarts its drain.
         self._closed = False
@@ -3824,8 +3889,8 @@ class _RelayedTrack(FanoutTrack):
         return d
 
     def find(self, session, request_id):
-        return next((d for d in self.downstream if d.session is session
-                     and d.request_id == request_id), None)
+        return next((d for d in self._ds_of.get(id(session), ())
+                     if d.request_id == request_id), None)
 
     def set_priority(self, d, priority) -> None:
         """A REQUEST_UPDATE's SUBSCRIBER_PRIORITY for `d`."""
@@ -3835,21 +3900,41 @@ class _RelayedTrack(FanoutTrack):
 
     def _ds_append(self, d) -> None:
         self.downstream.append(d)
+        self._ds_of.setdefault(id(d.session), []).append(d)
         _ds_held[id(d.session)] += 1
 
+    def _ds_unlist(self, d) -> None:
+        """Take `d` out of `downstream`, found by bisecting on its seq."""
+        ds = self.downstream
+        i = bisect_left(ds, d.seq, key=_SEQ)
+        if i < len(ds) and ds[i] is d:
+            del ds[i]
+        else:
+            ds.remove(d)
+
     def _ds_remove(self, d) -> None:
-        self.downstream.remove(d)
+        self._ds_unlist(d)
+        mine = self._ds_of[id(d.session)]
+        mine.remove(d)
+        if not mine:
+            del self._ds_of[id(d.session)]
         _release(_ds_held, d.session)
 
     def _ds_clear(self) -> None:
         for d in self.downstream:
             _release(_ds_held, d.session)
         self.downstream.clear()
+        self._ds_of.clear()
 
-    def _ds_drop_session(self, session) -> None:
-        kept = [d for d in self.downstream if d.session is not session]
-        _release(_ds_held, session, len(self.downstream) - len(kept))
-        self.downstream = kept
+    def _ds_drop_session(self, session) -> bool:
+        """Remove the session's entries; False when it had none."""
+        mine = self._ds_of.pop(id(session), None)
+        if mine is None:
+            return False
+        for d in mine:
+            self._ds_unlist(d)
+        _release(_ds_held, session, len(mine))
+        return True
 
     def _hold_priority(self, d, release=False) -> None:
         """Tell d's session the subscriber priority it is sent under, or
@@ -3885,32 +3970,63 @@ class _RelayedTrack(FanoutTrack):
                                      else 128])
 
     def drop_session(self, session):
-        self._fanout_leave_session(id(session), "gone")
-        for lane in [lane for lane in self._lanes
-                     if lane.d.session is session]:
-            lane.stop()
-        for d in self.downstream:
-            if d.session is session:
-                # d22 §3.4.1: a cancelled subscription resets its fills.
-                for task in list(d.fills):
-                    task.cancel()
-                self._hold_priority(d, release=True)
-        self._ds_drop_session(session)
-        self._ds_ver += 1
+        """Forget the session's subscriptions, lanes and streams on this
+        track."""
+        sk = id(session)
+        self._fanout_leave_session(sk, "gone")
+        lanes = _session_lanes.get(sk)
+        if lanes:
+            for lane in [lane for lane in lanes if lane.track is self]:
+                lane.stop()
+        for d in self._ds_of.get(sk, ()):
+            # d22 §3.4.1: a cancelled subscription resets its fills.
+            for task in list(d.fills):
+                task.cancel()
+            self._hold_priority(d, release=True)
+        if self._ds_drop_session(session):
+            self._ds_ver += 1
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
-        sk = id(session)
         for group_key in self._tx_streams.pop(sk, ()):
             self._streams.pop((sk, *group_key), None)
-        self._stopped = {k for k in self._stopped if k[0] != sk}
+        mine = self._stopped_of.pop(sk, None)
+        if mine:
+            self._stopped.difference_update(mine)
         self._sent_streams.pop(sk, None)
-        t = self._subgroup_timers.pop(id(session), None)
+        t = self._subgroup_timers.pop(sk, None)
         if t is not None:
             t.cancel()
-        self._tx_written.pop(id(session), None)
-        self._tx_born.pop(id(session), None)
-        self._fanout_hist.pop(id(session), None)
+        self._tx_written.pop(sk, None)
+        self._tx_born.pop(sk, None)
+        self._fanout_hist.pop(sk, None)
+
+    def _stop(self, skey) -> None:
+        """The subscriber stopped stream `skey`: its later objects are
+        skipped."""
+        self._stopped.add(skey)
+        self._stopped_of.setdefault(skey[0], set()).add(skey)
+
+    def _unstop(self, sk, keys) -> None:
+        """Session `sk`'s streams of (group, subgroup) `keys` are written
+        again."""
+        mine = self._stopped_of.get(sk)
+        if mine is not None:
+            gone = [(sk, *k) for k in keys]
+            self._stopped.difference_update(gone)
+            mine.difference_update(gone)
+            if not mine:
+                del self._stopped_of[sk]
+
+    def _sweep_stopped(self, low) -> None:
+        """Forget the stopped streams of groups below `low`."""
+        self._stopped = {k for k in self._stopped if k[1] >= low}
+        for sk, mine in list(self._stopped_of.items()):
+            kept = {k for k in mine if k[1] >= low}
+            if kept:
+                self._stopped_of[sk] = kept
+            else:
+                del self._stopped_of[sk]
 
     def _end_due(self, k, n) -> None:
         n += self._ends_due.get(k, 0)
@@ -4198,7 +4314,7 @@ class _RelayedTrack(FanoutTrack):
             self._opened = {k for k in self._opened if k[0] >= low}
             self._backfilled = {k: v for k, v in self._backfilled.items()
                                 if k[0] >= low}
-            self._stopped = {k for k in self._stopped if k[1] >= low}
+            self._sweep_stopped(low)
             self._fanout_sweep(low)
         # Copies below the swept state cannot be told apart: dropped.
         self.merge.floor = max(first, self._state_floor)
@@ -4519,7 +4635,7 @@ class _RelayedTrack(FanoutTrack):
                 return None
         except MOQTStreamStopped:
             self._streams.pop(skey, None)
-            self._stopped.add(skey)
+            self._stop(skey)
             return None
         if nowait:
             header.advance(last)
@@ -4534,7 +4650,7 @@ class _RelayedTrack(FanoutTrack):
         except MOQTStreamStopped:
             # The session has reset the stream; the subscription goes on.
             self._streams.pop(skey, None)
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         self._wrote(session, skey, entry, end, ended)
         return True
@@ -4613,10 +4729,10 @@ class _RelayedTrack(FanoutTrack):
         except HopRetiring:
             # The SNS moved: this subgroup goes to the new hop only.
             self._count_tx(session, -len(initial))
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         except MOQTStreamStopped:
-            self._stopped.add(skey)
+            self._stop(skey)
             return True
         if lane is not None:
             lane.sid = stream_id
@@ -4850,7 +4966,8 @@ def _forget_session(session) -> None:
             del _announced[ns]
             _retract_namespace(ns)
     _fabric_changed()
-    for lane in [lane for lane in _lanes if lane.d.session is session]:
+    # Its lanes' tracks, those already dropped from _tracks included.
+    for lane in list(_session_lanes.get(id(session), ())):
         lane.track.drop_session(session)
     for key, track in list(_tracks.items()):
         track.drop_session(session)
@@ -4891,6 +5008,8 @@ def _ns_tuple(namespace):
 
 
 def _release(counter: Counter, session, n: int = 1) -> None:
+    if not n:
+        return
     left = counter[id(session)] - n
     if left > 0:
         counter[id(session)] = left
@@ -4936,6 +5055,13 @@ def _session_counts(session, exact: bool = False) -> tuple:
     """--guard: the session's (subscriptions, namespace requests)."""
     return (_session_subscriptions(session, exact),
             _session_namespaces(session, exact))
+
+
+def _watch_counts(guard) -> None:
+    """Keep `guard`'s per-address totals of _session_counts as they
+    change."""
+    _count_watchers.add(guard)
+    guard.watch_counts()
 
 
 def _subscriber_sessions() -> int:
@@ -5475,6 +5601,7 @@ async def _subscribe_publishers(entry):
                     logger.info(f"relay: no PUBLISH of {key} within "
                                 f"{PUBLISH_WAIT_S}s of the refusal")
             continue
+        _tell_admission(pub, "note_published")
         if entry.fut.done():
             # A crossing PUBLISH took over; the SUBSCRIBE was cancelled.
             if upstream.track_alias is not None:
@@ -5578,6 +5705,7 @@ async def _subscribe_standby(track, pub, again=False) -> bool:
         return False
     finally:
         track._joining.discard(id(pub))
+    _tell_admission(pub, "note_published")
     feed.bound = True
     rid = getattr(feed.sub, "request_id", None)
     feed.props = _track_properties(pub, _subscribe_ok_for(pub, rid))
@@ -6012,6 +6140,7 @@ def _add_publisher(track, session, msg, props) -> None:
     session.publish_ok(msg, forward=int(forward), priority=128,
                        group_order=GroupOrder.ASCENDING,
                        filter_type=FilterType.LATEST_OBJECT)
+    _tell_admission(session, "note_published")
     logger.info(f"relay: publish {track.key} alias={msg.track_alias} "
                 f"joins as a further publisher, PUBLISH_OK "
                 f"forward={int(forward)} -> {1 + len(track.standby)} "
@@ -6041,6 +6170,7 @@ def _answer_publish(track, forward=None) -> None:
         forward = bool(_forwarding(track) or _probing(track)
                        or _starts_active(track, msg))
     session._track_aliases[msg.track_alias] = msg.request_id
+    _tell_admission(session, "note_published")
     session.register_object_handler(msg.track_alias, track.on_object)
     session.register_stream_end_handler(msg.track_alias, track.on_stream_end)
     track.publish_alias = msg.track_alias
@@ -7359,13 +7489,30 @@ def parse_args(argv=None):
                              "reads it can send reports in the session's "
                              "name: only for a private collector. Default: "
                              "off")
-    parser.add_argument("--collect-session-analytics", action="store_true",
+    parser.add_argument("--collect-session-analytics", nargs="?",
+                        const="publish", default=None,
+                        choices=("publish", "subscribe",
+                                 "publish-then-subscribe"),
                         help="Experimental, d18+, needs --otlp or "
-                             "--records-file: SUBSCRIBE to each client "
-                             "session's .session/analytics and hand on "
-                             "each report it serves as received: one OTLP "
-                             "record, one --records-file record. Default: "
-                             "off")
+                             "--records-file: take each client session's "
+                             ".session/analytics and hand on each report "
+                             "as received: one OTLP record, one "
+                             "--records-file record. publish (given alone, "
+                             "or true in --config): the relay's "
+                             "--session-analytics reports ask each client "
+                             "for its reports, and it PUBLISHes them; needs "
+                             "--session-analytics. subscribe: the relay "
+                             "SUBSCRIBEs to each client's. "
+                             "publish-then-subscribe: publish, and the "
+                             "relay SUBSCRIBEs to a client that has not "
+                             "PUBLISHed two report intervals after the "
+                             "request. Default: off")
+    parser.add_argument("--collect-session-analytics-sets",
+                        type=_metric_sets, default=None, metavar="LIST",
+                        help="--collect-session-analytics: comma-separated "
+                             "metric set types the relay's request asks "
+                             "each client for. Default: every set a client "
+                             "reports")
     parser.add_argument("--records-file", type=str, default=None,
                         metavar="PATH",
                         help="Write the relay's telemetry records to PATH "
@@ -7376,6 +7523,13 @@ def parse_args(argv=None):
                              f"{RECORDS_FILE_BYTES >> 20} MB, "
                              f"{RECORDS_FILE_BACKUPS} kept; mode 0640. Off "
                              "by default.")
+    parser.add_argument("--records-runner", default="process",
+                        choices=("process", "inline"),
+                        help="--records-file: write the file from a helper "
+                             "process the relay starts and restarts, its "
+                             "records dropped and counted when it falls "
+                             "behind (process), or from a thread of the "
+                             "relay (inline). Default: process")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -7539,6 +7693,10 @@ def _config_value(action, value):
                            argparse._StoreConstAction)):
         if not isinstance(value, bool):
             raise TypeError(f"expected true or false, got {value!r}")
+        return action.const if value else action.default
+    if (isinstance(value, bool) and action.nargs == "?"
+            and action.choices is not None):
+        # A flag whose choice is optional: true is the flag given alone.
         return action.const if value else action.default
     if isinstance(action, argparse._AppendAction) or action.nargs in (
             "*", "+") or isinstance(action.nargs, int):
@@ -7807,9 +7965,27 @@ def _upstream_range(pub, msg):
                      "end_object"), legacy))
 
 
-async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False):
+async def _fetch_sessions(ns, track_name, fabric: bool):
+    """_fetch_sources(), then with `fabric` a session to each node that
+    originates the track in the fabric, opened when it is reached."""
+    for pub in _fetch_sources(ns, track_name):
+        yield pub
+    if fabric and _fabric is not None:
+        async for pub in _fabric.origin_sessions(ns, track_name):
+            yield pub
+
+
+def _from_fabric(session) -> bool:
+    """`session` is another node's, over moq-fabric node channels: what
+    it asks for is not asked of the fabric again."""
+    return getattr(session, "fabric_node", None) is not None
+
+
+async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False,
+                          fabric=False):
     """Ask the sources of the track in turn for the range `msg` asks, each
-    for what those before it left out. Returns the FETCH_OK, the objects
+    for what those before it left out; with `fabric`, the nodes that
+    originate it in the fabric last. Returns the FETCH_OK, the objects
     and None, or the _Cut while part is missing (the FETCH_OK None when
     nobody replied); (None, None, the last upstream refusal or None) when
     nobody serves it. `timeout` is each source's, or with `total` the
@@ -7818,7 +7994,7 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False):
             else track_name)
     ok = objs = cut = refusal = None
     deadline = time.monotonic() + timeout
-    for pub in _fetch_sources(ns, track_name):
+    async for pub in _fetch_sessions(ns, track_name, fabric):
         if cut and total:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
@@ -7860,6 +8036,8 @@ async def _fetch_one(pub, ns, name, msg, timeout):
     and None, or a _Cut when they stop short; (None, [], a _Cut) without
     a reply; (None, None, its refusal or None). A FETCH still open after
     `timeout` is cancelled."""
+    if _from_fabric(pub):
+        timeout = min(timeout, PEER_FETCH_TIMEOUT_S)
     rng = _upstream_range(pub, msg)
     if rng is None:
         logger.info(f"relay: upstream FETCH {ns}/{name}: "
@@ -7973,14 +8151,14 @@ async def _on_fetch(session, msg):
     request stream terminated, or STOP_SENDING on its data stream): the
     upstream FETCH or the data stream write it waits on is then
     cancelled."""
-    _fetch_admission(session, "fetch_started")
+    _tell_admission(session, "fetch_started")
     task = asyncio.current_task()
     handlers = getattr(session, "_request_cancel_handlers", None)
     if task is None or handlers is None:
         try:
             await _serve_fetch_request(session, msg)
         finally:
-            _fetch_admission(session, "fetch_done")
+            _tell_admission(session, "fetch_done")
         return
     rid = msg.request_id
     gone = []
@@ -7998,11 +8176,11 @@ async def _on_fetch(session, msg):
     finally:
         if handlers.get(rid) is _cancelled:
             del handlers[rid]
-        _fetch_admission(session, "fetch_done")
+        _tell_admission(session, "fetch_done")
 
 
-def _fetch_admission(session, event: str) -> None:
-    """Tell the session's admission a FETCH started or ended."""
+def _tell_admission(session, event: str) -> None:
+    """Call the session's admission's `event`(session), if it has one."""
     note = getattr(getattr(getattr(session, "_session", None), "admission",
                            None), event, None)
     if note is not None:
@@ -8097,8 +8275,11 @@ async def _serve_fetch_request(session, msg):
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
-        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name,
-                                                         up_msg)
+        if _from_fabric(session) or not _fabric_covers(ns, track_name):
+            got = await _fetch_upstream(ns, track_name, up_msg)
+        else:
+            got = await _fetch_upstream(ns, track_name, up_msg, fabric=True)
+        up_ok, upstream, refusal = got
         if upstream is not None and refusal:
             unknown, refusal = refusal
             if up_ok is None:
@@ -8409,6 +8590,13 @@ async def _on_track_status(session, msg):
     ns = _ns_tuple(msg.track_namespace)
     _watch_session(session, ns)
     track = _tracks.get((ns, msg.track_name))
+    if ((track is None or not _track_live(track))
+            and not _from_fabric(session)
+            and _fabric_covers(ns, msg.track_name)):
+        reply = await _fabric.track_status(ns, msg.track_name)
+        if reply is not None:
+            _relay_track_status(session, msg, reply)
+            return
     if track is None or not _track_live(track):
         logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
                     f"-> DOES_NOT_EXIST")
@@ -8429,6 +8617,30 @@ async def _on_track_status(session, msg):
     ok = RequestOk(request_id=msg.request_id, parameters=params,
                    track_properties=track.properties)
     session._send_reply(msg.request_id, ok, fin=True)
+
+
+def _relay_track_status(session, msg, reply) -> None:
+    """Answer TRACK_STATUS with a fabric origin's REQUEST_OK, or the
+    MOQTRequestError it refused with."""
+    ns = _ns_tuple(msg.track_namespace)
+    if isinstance(reply, MOQTRequestError):
+        code, reason = _upstream_refusal(reply, reply.profile)
+        logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
+                    f"-> {code.name} (fabric origin: {reason})")
+        session._send_reply(msg.request_id, RequestError(
+            request_id=msg.request_id,
+            error_code=request_error_code(code, session._profile),
+            retry_interval=0, reason=reason), fin=True)
+        return
+    largest = _update_largest(reply)
+    params = ({} if largest is None
+              else _largest_object_param(session, largest))
+    logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
+                f"-> OK largest={largest} (fabric origin)")
+    session._send_reply(msg.request_id, RequestOk(
+        request_id=msg.request_id, parameters=params,
+        track_properties=dict(getattr(reply, "track_properties", None)
+                              or {})), fin=True)
 
 
 def _answered(handler):
@@ -8516,6 +8728,8 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     server.stream_scheduling = STREAM_SCHEDULING
     # Downstream tables are per session: one subscription to a track each.
     server._concurrent_subscribes = False
+    if getattr(admission, "counts", None) is _session_counts:
+        _watch_counts(admission)
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
@@ -8533,6 +8747,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _client_reports is not None:
         server.register_session_handler(
             partial(_collect_reports, _client_reports))
+        server.session_analytics_collector = _client_reports
     server.register_handler(
         MOQTMessageType.PUBLISH_NAMESPACE, _answered(_on_publish_namespace))
     server.register_handler(
@@ -8568,19 +8783,34 @@ def _collect_reports(reports, session) -> None:
 
 
 def _request_reports(session) -> None:
-    """With --session-analytics, once the client accepted the relay's
-    SUBSCRIBE: the relay's reports ask for the client's every
-    --session-analytics-interval. Not before: a request without
-    connectionURI asks a client not yet subscribed to PUBLISH its track."""
+    """With --session-analytics, the relay's reports to `session` ask for
+    the client's from now on. In subscribe mode not before the client takes
+    the SUBSCRIBE or PUBLISHes: a request without connectionURI asks for a
+    PUBLISH."""
     if _session_analytics:
         session.report_request = _report_request()
 
 
 def _report_request() -> dict:
-    """The relay's `reportRequest` at the analytics level."""
+    """The relay's `reportRequest` at the analytics level: the
+    --collect-session-analytics-sets every --session-analytics-interval."""
+    sets = _collect_sets
+    if sets is None:
+        from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
-    return {"reportInterval": int(_session_analytics_interval * 1000
+    return {"metricSets": list(sets),
+            "reportInterval": int(_session_analytics_interval * 1000
                                   * slower)}
+
+
+def _metric_sets(text: str) -> tuple:
+    """--collect-session-analytics-sets: a comma-separated list of
+    metric set types."""
+    from aiomoqt.media.analytics import parse_sets
+    try:
+        return parse_sets(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
 
 
 class _AnalyticsGuard:
@@ -8673,7 +8903,8 @@ def _set_analytics_level(level: int) -> None:
     if _session_analytics and bool(was) != bool(level):
         asked = _report_request()
         for session in list(reports.sessions):
-            if session.report_request is not None:
+            # Not one withdrawn ({}) or not yet asked.
+            if session.report_request:
                 session.report_request = asked
     reports.set_forward(0 if level >= COLLECT_PAUSE_LEVEL else 1)
 
@@ -9877,8 +10108,9 @@ def _start_otlp(args) -> None:
         _records.open(_events.boot_id, _events.started, _events.resource)
     if args.collect_session_analytics:
         from aiomoqt.tools.relay_client_reports import ClientReports
-        _client_reports = ClientReports(_events,
-                                        on_subscribed=_request_reports)
+        _client_reports = ClientReports(
+            _events, mode=args.collect_session_analytics,
+            ask=_request_reports)
     if _events.exporter is None:
         return
     if args.otlp_log_level != "off":
@@ -9895,7 +10127,7 @@ def _start_otlp(args) -> None:
                 f"{args.otlp_client_address}, session_uid "
                 f"{'on' if args.otlp_session_uid else 'off'}, clients' "
                 f"session analytics "
-                f"{'on' if _client_reports is not None else 'off'}")
+                f"{'off' if _client_reports is None else _client_reports.mode}")
 
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
@@ -9905,10 +10137,12 @@ def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
 
 
 def _start_records(args) -> None:
-    """--records-file: the relay's records to a file sink, from a thread;
-    the log lines from --otlp-log-level up."""
+    """--records-file: the relay's records to a file sink, in a helper
+    process or a thread (--records-runner); the log lines from
+    --otlp-log-level up."""
     global _records, _cpus
     from aiomoqt.relay_sinks import FileSink, InlineRunner
+    from aiomoqt.tools.relay_observer import ProcessRunner
     from aiomoqt.tools.relay_recorder import Recorder
     path = args.records_file
     try:
@@ -9916,10 +10150,16 @@ def _start_records(args) -> None:
                          0o640))
     except OSError as e:
         sys.exit(f"error: --records-file {path}: {e.strerror or e}")
-    _records = Recorder(InlineRunner([FileSink(
-        path, RECORDS_FILE_BYTES, RECORDS_FILE_BACKUPS)]),
-        client_address=args.otlp_client_address,
-        session_uid=args.otlp_session_uid)
+    if args.records_runner == "inline":
+        runner = InlineRunner([FileSink(path, RECORDS_FILE_BYTES,
+                                        RECORDS_FILE_BACKUPS)])
+    else:
+        runner = ProcessRunner([
+            "--records-file", os.path.abspath(path),
+            "--file-bytes", str(RECORDS_FILE_BYTES),
+            "--file-backups", str(RECORDS_FILE_BACKUPS)])
+    _records = Recorder(runner, client_address=args.otlp_client_address,
+                        session_uid=args.otlp_session_uid)
     _cpus = _cpu_capacity()
     if args.otlp_log_level != "off":
         level = parse_level(args.otlp_log_level)
@@ -9929,7 +10169,9 @@ def _start_records(args) -> None:
     _relay_sampler().hooks.append(_record_sample)
     _background.add(asyncio.create_task(_records.run()))
     atexit.register(_stop_records)
-    logger.info(f"relay: records: writing {path}, log level "
+    where = ("a thread" if args.records_runner == "inline"
+             else "a helper process")
+    logger.info(f"relay: records: writing {path} from {where}, log level "
                 f"{args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
                 f"{'on' if args.otlp_session_uid else 'off'}")
@@ -10256,6 +10498,8 @@ FABRIC_WITHDRAW_GRACE_S = 3.0
 FABRIC_UNREACHABLE_CHECK_S = 1.0
 # Redial delay for a lost fabric peer.
 FABRIC_REDIAL_S = 2.0
+# Wait for a fabric origin's reply to FETCH or TRACK_STATUS.
+PEER_FETCH_TIMEOUT_S = 6.0
 # Fabric events kept for GET /moq-fabric/events, and the most one answer
 # carries.
 FABRIC_EVENTS = 10_000
@@ -10398,8 +10642,7 @@ class _Egress:
         another."""
         hop = self.hops.get(sid)
         if hop is not None and self.track is not None:
-            self.track._stopped.difference_update(
-                [(id(hop), *k) for k in subgroups])
+            self.track._unstop(id(hop), subgroups)
 
 
 class _Fabric:
@@ -10430,6 +10673,12 @@ class _Fabric:
         node.on_announce = self._on_announce
         node.on_subscribe = self._on_subscribe
         node.on_sns = self._on_sns
+        # MoQT sessions with other nodes over node channels: FETCH and
+        # TRACK_STATUS to the node that originates a track.
+        self.peers = (PeerSessions(node, {
+            MOQTMessageType.FETCH: _answered(_on_fetch),
+            MOQTMessageType.TRACK_STATUS: _answered(_on_track_status),
+        }) if node.channels is not None else None)
 
     async def start(self) -> None:
         await self.node.start()
@@ -10439,6 +10688,8 @@ class _Fabric:
         """node.stop() withdraws what this node originated and closes
         every session at once; then the hops close and the relay's
         fabric-fed tracks end downstream."""
+        if self.peers is not None:
+            self.peers.close()
         await self.node.stop()
         if self._check is not None:
             self._check.cancel()
@@ -10469,6 +10720,45 @@ class _Fabric:
         """Nodes in reach that announce the track or its namespace."""
         return len({ann.source for ann in self._covering(ns, name)
                     if ann.key not in self.unreachable})
+
+    def origins(self, ns: tuple, name) -> list:
+        """Nodes in reach that originate the track: those announcing it,
+        else those announcing the longest namespace covering it."""
+        anns = [a for a in self._covering(ns, name)
+                if a.key not in self.unreachable]
+        named = [a.source for a in anns if not a.is_namespace]
+        if named:
+            return list(dict.fromkeys(named))
+        longest = max((len(a.namespace) for a in anns), default=0)
+        return list(dict.fromkeys(a.source for a in anns
+                                  if len(a.namespace) == longest))
+
+    async def origin_sessions(self, ns: tuple, name):
+        """A MoQT session to each origin of the track that accepts one."""
+        if self.peers is None:
+            return
+        for node_id in self.origins(ns, name):
+            session = await self.peers.session(node_id)
+            if session is not None:
+                yield session
+
+    async def track_status(self, ns: tuple, name):
+        """The first origin's REQUEST_OK to TRACK_STATUS, else the last
+        MOQTRequestError an origin failed it with (its `profile` set), or
+        None without an origin session."""
+        refusal = None
+        async for session in self.origin_sessions(ns, name):
+            req = session.track_status(ns, name)
+            try:
+                return await session._await_response(
+                    req.request_id, timeout=PEER_FETCH_TIMEOUT_S)
+            except MOQTRequestError as e:
+                logger.info(f"relay: fabric track-status {_ns_str(ns)} "
+                            f"track={_name_str(name)} from "
+                            f"{node_id_format(session.fabric_node)}: {e}")
+                e.profile = session._profile
+                refusal = e
+        return refusal
 
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})
@@ -11005,6 +11295,8 @@ class _Fabric:
                            for s in subs],
             "transit": self._transit_rows(),
             "tracks": self._track_rows(),
+            "peer_sessions": (self.peers.sessions()
+                              if self.peers is not None else None),
         }
 
     def events(self, query: str) -> tuple:
@@ -11348,7 +11640,10 @@ class _Drain:
             self._all_gone()
 
     def _send_away(self, session, timeout: float) -> None:
-        """GOAWAY, unless it had one already: a session takes only one."""
+        """GOAWAY, unless it had one already: a session takes only one.
+        Collection by PUBLISH stops."""
+        if _client_reports is not None:
+            _client_reports.stop(session)
         try:
             session.drain()
             if not session._goaway_sent:
@@ -11502,12 +11797,14 @@ def _take_session_analytics(args) -> None:
     """--session-analytics and its settings, for _build_server."""
     global _session_analytics, _session_analytics_interval
     global _session_analytics_sets, _session_analytics_delivery
+    global _collect_sets
     if args.session_analytics_interval < 1:
         sys.exit("error: --session-analytics-interval must be at least 1")
     _session_analytics = args.session_analytics
     _session_analytics_interval = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
+    _collect_sets = args.collect_session_analytics_sets
 
 
 async def main():
@@ -11520,6 +11817,11 @@ async def main():
             and not args.records_file):
         sys.exit("error: --collect-session-analytics needs --otlp or "
                  "--records-file")
+    if (args.collect_session_analytics in ("publish", "publish-then-subscribe")
+            and not args.session_analytics):
+        sys.exit(f"error: --collect-session-analytics "
+                 f"{args.collect_session_analytics} needs --session-analytics, "
+                 f"whose reports ask for the clients'")
     _trace_subscribers = args.trace_subscribers
     _take_session_analytics(args)
     if args.fanout and not _has_fanout():
