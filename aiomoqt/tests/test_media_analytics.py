@@ -27,8 +27,9 @@ from aiomoqt.media.mpegts import TsRates
 from aiomoqt.media import order as order_mod
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.media.sources import AnnexBAssembler, Mp4Reader
-from aiomoqt.messages import RequestOk
+from aiomoqt.messages import Publish, RequestError, RequestOk, Subscribe
 from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.request_stats import RequestStats
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -43,9 +44,10 @@ from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import ParamType
 
-_PUB_SETS = {'session', 'transport', 'outbound-track', 'media-source'}
-_SUB_SETS = {'session', 'transport', 'inbound-track', 'subscription',
-             'inbound-media'}
+_PUB_SETS = {'session', 'transport', 'requests', 'outbound-track',
+             'media-source'}
+_SUB_SETS = {'session', 'transport', 'requests', 'inbound-track',
+             'subscription', 'inbound-media'}
 _SIM = 'net.marzresearch.aiomoqt.simulated'
 
 
@@ -743,6 +745,57 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     pub.tracks['live-program-1'] = _Stub(namespace='p/q', subscriptions=[])
     ids = {s['id'] for s in m(2000)}
     assert 'session:1' in ids and 'outbound-track:1:live' not in ids
+
+
+def _counted():
+    """A client's counts: a SUBSCRIBE refused, a PUBLISH taken."""
+    stats = RequestStats(is_client=True)
+    stats.sent(Subscribe(request_id=0, track_namespace=(b'p',),
+                         track_name=b't'))
+    stats.received(RequestError(request_id=0, error_code=0x10, reason=''))
+    stats.sent(Publish(request_id=2))
+    stats.received(RequestOk(request_id=2))
+    return stats
+
+
+def _requests(sets):
+    return {s['id']: s for s in sets if s['type'] == 'requests'}
+
+
+def test_both_builders_report_the_sessions_requests():
+    """pub_media's and sub_media's sets include their session's requests
+    sets, under its N; none for a session without counts."""
+    def pub(session):
+        return pub_media._PubMetrics(
+            _Stub(session=session, setup_s=None), 3,
+            _Stub(tracks={}, catalog_track=_Stub(catalog=None)), {})
+
+    def sub(session):
+        return sub_media._SubMetrics(
+            session, 3, None, _Stub(catalog=None, tracks={}, feeds=None,
+                                    namespace='c/f'),
+            _Stub(name=None, player=None))
+    for make in (pub, sub):
+        got = _requests(make(_Session(request_stats=_counted()))(1000))
+        assert set(got) == {'requests:3:subscribe:outgoing',
+                            'requests:3:publish:outgoing'}, make
+        refused = got['requests:3:subscribe:outgoing']
+        assert (refused['sessionId'], refused['timestamp'], refused['count'],
+                refused['failed'], refused['errorCodes']) == (
+            'session:3', 1000, 1, 1, [[0x10, 1]])
+        assert got['requests:3:publish:outgoing']['succeeded'] == 1
+        assert not _requests(make(_Session())(1000))
+        assert not _requests(make(_Session(
+            request_stats=RequestStats(True)))(1000))
+
+
+def test_requests_sets_only_when_asked_for():
+    sets = analytics.request_sets(_Session(request_stats=_counted()), 1, 5)
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                          lambda now: sets, metric_sets=('session',))
+    assert r.report(5)['sets'] == []
+    r.metric_sets = ('session', 'requests')
+    assert r.report(5)['sets'] == sets
 
 
 _SOURCE_KEYS = {'type', 'id', 'timestamp', 'trackId', 'kind', 'codec',

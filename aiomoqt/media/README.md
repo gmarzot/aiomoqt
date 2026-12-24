@@ -209,10 +209,11 @@ is opt-in: nothing is sent unless the flags ask for it.
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
 Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
-stats, as `.session/metrics`), and per media track `outbound-track` and `media-source`.
-`sub_media --analytics auto` follows the catalog's entry (a catalog that asks does not turn
-reporting on; the default is `off`): its interval (at least 500 ms), only the sets listed,
-`session`, `transport`, and per track `inbound-track`, `subscription` and `inbound-media`. A
+stats, as `.session/metrics`), `requests` (the session's requests by kind and direction), and per
+media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows the
+catalog's entry (a catalog that asks does not turn reporting on; the default is `off`): its
+interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests` (those of the
+media session), and per track `inbound-track`, `subscription` and `inbound-media`. A
 `connectionURI` gets a session of its own when it names the relay's host, or a host
 `--analytics-allow HOST` names (`*` for any), presenting `authInfo.cat` as its CAT (`base64:` and
 `hex:` decode, as token files do). Moved by its relay's GOAWAY, `sub_media` reports on the new
@@ -222,9 +223,9 @@ followed.
 
 Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
-`inbound-track:N:NAME`, `inbound-media:N:NAME`, `outbound-track:N:NAME`, `media-source:N:NAME`,
-`subscription:N:REQUEST_ID`, and `playback:1` for the run. Counters count from when their set
-starts. `session` carries `role` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+`requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
+`outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role` and, when the server's SETUP gave one, `sessionUid`; the sets of a
 track carry its `namespace` and `trackName`.
 
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
