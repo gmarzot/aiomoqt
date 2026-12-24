@@ -51,7 +51,7 @@ Members the relay cannot measure as defined are absent.
 | Set | Members |
 |---|---|
 | `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`; with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
-| `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate) |
+| `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority`, `groupOrder` if the peer asked for one; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
 
 - The transport counters are those of the connection's current path. On a
@@ -115,8 +115,8 @@ is relay-wide and taken over the last 5 s:
 | bytes shed, of those delivered or shed | 1% | 0.2% |
 | subscriptions in delivery stall | 5% | 1% |
 
-The last three come from the `--status-dir` pass and are not read without
-it. Analytics steps down one level when any input reaches its high mark, at
+All of them come from the relay's telemetry sample, taken every 2 s with or
+without `--status-dir`. Analytics steps down one level when any input reaches its high mark, at
 most one step every 5 s, and one level back once every input has stayed
 under its low mark for 30 s. An input not known yet counts as healthy. Each
 change is one INFO line naming the inputs that tripped it, with their

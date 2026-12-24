@@ -281,7 +281,8 @@ class SessionSets:
             rttVar=_seconds(rtt.get('rtt_variant')),
             congestionWindow=pq.get('cwin'),
             bytesInFlight=pq.get('bytes_in_transit'),
-            availableBitrate=None if pacing is None else int(pacing) * 8)
+            availableBitrate=None if pacing is None else int(pacing) * 8,
+            maxDatagramSize=pq.get('send_mtu'))
 
 
 def subscription_state(track) -> str:

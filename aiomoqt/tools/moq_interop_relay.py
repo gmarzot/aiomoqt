@@ -238,6 +238,7 @@ from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
                              request_error_code)
 from aiomoqt.tools import relay_status
 from aiomoqt.tools.relay_guard import MODES as GUARD_MODES, RelayGuard
+from aiomoqt.tools.relay_sampler import FEED_KEYS, RelaySampler
 from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              HopRetiring, node_id_format, parse_identity,
                              track_hashes)
@@ -457,7 +458,6 @@ ANALYTICS_MARKS = {
     "main_cpu": (0.85, 0.70),     # share of the loop thread's time on CPU
     "host_cpu": (0.90, 0.75),     # share of host CPU busy
     "send_late": (5.0, 2.0),      # network threads' mean wake lateness, ms
-    # With --status-dir:
     "dropped": (0.01, 0.002),     # share of objects dropped or expired
     "shed": (0.01, 0.002),        # share of bytes shed
     "stalled": (0.05, 0.01),      # share of subscriptions in delivery stall
@@ -488,6 +488,8 @@ _loop_lag: Any = None
 _analytics_guard: Any = None
 # --status-dir: the _Status writer; None when off.
 _status: Any = None
+# The telemetry sampler every output reads, made on first use.
+_sampler: Any = None
 # Weak references to each server's SessionAnalytics.
 _analytics_serves: list = []
 # --guard: per-address limits, None when off.
@@ -8673,14 +8675,27 @@ def _set_analytics_level(level: int) -> None:
     reports.set_forward(0 if level >= COLLECT_PAUSE_LEVEL else 1)
 
 
+def _relay_sampler() -> RelaySampler:
+    """The relay's telemetry sampler."""
+    global _sampler
+    if _sampler is None:
+        _sampler = RelaySampler(sys.modules[__name__])
+    return _sampler
+
+
+def _live_sample():
+    """The latest sample while the sampler runs, else None: the caller
+    reads the relay itself."""
+    return None if _sampler is None else _sampler.live()
+
+
 class _RelayHealth:
     """The guard's inputs besides loop lag, relay-wide, each over the last
-    ANALYTICS_WINDOW_S of calls; None where unknown. The delivery inputs
-    come from the --status-dir pass, host CPU from its HostSampler when it
-    runs."""
+    ANALYTICS_WINDOW_S of calls, from the health record of `sample()`, the
+    relay's current sample by default; None where unknown."""
 
-    def __init__(self, clock=time.monotonic, cpu=time.thread_time) -> None:
-        self.clock, self.cpu = clock, cpu
+    def __init__(self, sample=None) -> None:
+        self.sample = sample
         n = round(ANALYTICS_WINDOW_S / ANALYTICS_GUARD_TICK_S) + 1
         window = relay_status.RatioWindow
         self.main_cpu, self.host_cpu, self.send_late = (
@@ -8688,25 +8703,23 @@ class _RelayHealth:
         self.dropped, self.shed = window(n), window(n)
 
     def __call__(self) -> dict:
-        self.main_cpu.add(self.cpu(), self.clock())
-        status = _status
-        host = (relay_status.cpu_jiffies() if status is None
-                else status.host.cpu_jiffies())
-        if host is not None:
-            self.host_cpu.add(*host)
-        late = _late_totals(_listeners)
-        if late is not None:
-            self.send_late.add(late[1] / 1000, late[0])
+        h = (self.sample() if self.sample is not None
+             else _relay_sampler().current(full=False)).health
+        self.main_cpu.add(h.thread_cpu, h.t)
+        if h.host_busy is not None:
+            self.host_cpu.add(h.host_busy, h.host_total)
+        if h.late_checks is not None:
+            self.send_late.add(h.late_us / 1000, h.late_checks)
         out = {"main_cpu": self.main_cpu.ratio(),
                "host_cpu": self.host_cpu.ratio(),
                "send_late": self.send_late.ratio(),
                "dropped": None, "shed": None, "stalled": None}
-        if status is not None:
-            sent, dropped, delivered, shed, stalled = status.delivery()
-            self.dropped.add(dropped, sent + dropped)
-            self.shed.add(shed, delivered + shed)
+        if h.objects_sent is not None:
+            self.dropped.add(h.objects_dropped,
+                             h.objects_sent + h.objects_dropped)
+            self.shed.add(h.bytes_shed, h.bytes_delivered + h.bytes_shed)
             out.update(dropped=self.dropped.ratio(), shed=self.shed.ratio(),
-                       stalled=stalled)
+                       stalled=h.stalled)
         return out
 
 
@@ -9061,12 +9074,13 @@ def _track_owner(track):
         track.pending_publish[0] if track.pending_publish else None)
 
 
-def _track_state(track, flowing) -> str:
-    if track.finished:
+def _track_state(rec, flowing) -> str:
+    """A track record's state on the dashboard."""
+    if rec.finished:
         return "ended"
-    if track.pending_publish is not None:
+    if rec.held:
         return "held"
-    if track.paused:
+    if rec.paused:
         return "paused"
     return "live" if flowing else "idle"
 
@@ -9099,53 +9113,53 @@ def _cache_efficiency():
     return round(cache / total, 4) if total else None
 
 
-def _lane_delay_ms(lane, in_bps: float) -> float:
-    """What a lane and its streams hold, in time at the track's input rate."""
-    return round((lane.bytes + lane.tx_bytes) * 8000 / in_bps, 1)
+def _lane_delay_ms(d, in_bps: float) -> float:
+    """What a downstream's lane and streams hold, in time at the track's
+    input rate."""
+    return round((d.bytes + d.tx_bytes) * 8000 / in_bps, 1)
 
 
-async def _session_rows() -> list[dict]:
-    """sessions.json's rows: every session of status.json with its
-    session_uid, the namespaces it subscribes in and its lanes' totals."""
-    now = time.monotonic()
+async def _session_rows(sample=None) -> list[dict]:
+    """sessions.json's rows from `sample`, else the live one or one taken
+    now: every session of status.json with its session_uid, the namespaces
+    it subscribes in and its lanes' totals."""
+    if sample is None:
+        sample = _live_sample() or _relay_sampler().take()
     rows: dict[int, dict] = {}
     seen = 0
-    for info in list(_sessions.values()):
+    for rec in list(sample.sessions.values()):
         seen += 1
         if seen % SESSIONS_SLICE == 0:
             await asyncio.sleep(0)
-        s = info["session"]
-        if not _session_live(s) or _internal_session(info):
+        if not rec.listed:
             continue
-        row = rows[info["id"]] = {
-            "id": info["id"], "transport": _transport(s), "draft": _draft(s),
-            "since": info["since"], "watches": [], "lane_bytes": 0,
+        row = rows[rec.n] = {
+            "id": rec.n, "transport": rec.transport, "draft": rec.draft,
+            "since": rec.since, "watches": [], "lane_bytes": 0,
             "lane_objects": 0, "shed_objects": 0, "lane_expired": 0,
             "lane_stalls": 0, "lane_stalled_s": 0}
-        if s.session_uid is not None:
-            row["session_uid"] = f"{s.session_uid:016x}"
-    for key, t in list(_tracks.items()):
-        if _internal_ns(key[0]):
-            continue
-        ns = _ns_str(key[0])
-        for d in list(t.downstream):
+        if rec.uid is not None:
+            row["session_uid"] = f"{rec.uid:016x}"
+    subs = sample.subs
+    for t in list(sample.tracks.values()):
+        ns = t.names[0]
+        for d in subs[t.first:t.first + t.subscribers]:
             seen += 1
             if seen % SESSIONS_SLICE == 0:
                 await asyncio.sleep(0)
-            row = rows.get(_session_id(d.session))
+            row = rows.get(d.n)
             if row is None:
                 continue
             if ns not in row["watches"]:
                 row["watches"].append(ns)
-            lane = d.lane
-            if lane is None:
+            if not d.lane:
                 continue
-            row["lane_bytes"] += lane.bytes + lane.replay_bytes
-            row["lane_objects"] += lane.objects
-            row["shed_objects"] += lane.shed
-            row["lane_expired"] += lane.expired
-            row["lane_stalls"] += lane.stalls
-            stalled = int(lane.stalled_s(now))
+            row["lane_bytes"] += d.bytes + d.replay_bytes
+            row["lane_objects"] += d.objects
+            row["shed_objects"] += d.shed
+            row["lane_expired"] += d.expired
+            row["lane_stalls"] += d.stalls
+            stalled = int(d.stalled_s)
             if stalled > row["lane_stalled_s"]:
                 row["lane_stalled_s"] = stalled
     return list(rows.values())
@@ -9177,29 +9191,26 @@ def _queued_payload(lane):
 
 def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
     """The `subscription` sets of session `n`'s own subscriptions, for its
-    `.session/analytics` track, with the members its --otlp reports carry.
-    Reads state, counts nothing."""
+    `.session/analytics` track, with the members its --otlp reports carry:
+    from the live sample, else read from the session's own table of what
+    it is served. Counts nothing."""
+    sample = _live_sample()
+    recs = None if sample is None else sample.by_session.get(id(session))
+    if recs is None:
+        sampler = _relay_sampler()
+        recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n)
+                for d in list(session._prio_holders or ())
+                if d.__class__ is _Downstream]
     sets = []
-    # The session's own table of what it is served: no walk over the tracks.
-    for d in list(session._prio_holders or ()):
-        if d.__class__ is not _Downstream:
-            continue
-        fixed = d.report_fixed
-        if fixed is None:
-            ns, name = _text_name(d.key)
-            members = {"namespace": ns, "trackName": name,
-                       "sessionId": f"session:{n}",
-                       "requestId": d.request_id}
-            d.report_fixed = fixed = (
-                f"subscription:{n}:{d.request_id}",
-                {k: v for k, v in members.items() if v is not None})
+    for d in recs:
+        fixed = d.fixed
         s = {"type": "subscription", "id": fixed[0], "timestamp": now_ms,
              **fixed[1], "state": "active", "paused": not d.forward,
              "priority": d.priority}
         order = _GROUP_ORDERS.get(d.group_order)
         if order is not None:
             s["groupOrder"] = order
-        _, _, members = _report_members(session, d.request_id, d.key, True, d)
+        _, members = _sub_members(d)
         s.update((k, v) for k, v in members.items() if v is not None)
         sets.append(s)
     return sets
@@ -9248,36 +9259,39 @@ class _Status:
         self._stalled_share = None
         self._late_seen = (0, 0)
         self._last = None
+        self._platform_due = self._sessions_due = 0.0
 
     async def run(self) -> None:
+        """Drive the relay's sampler, writing after each sample."""
         if self.lag is not _loop_lag:
             _background.add(asyncio.create_task(self.lag.run()))
-        loop = asyncio.get_running_loop()
-        platform_due = sessions_due = 0.0
-        while True:
-            try:
-                now = loop.time()
-                _prune_catalogs()
-                # Written by a thread: a filesystem stall must not pause
-                # the loop.
+        sampler = _relay_sampler()
+        sampler.lag = self.lag
+        await sampler.run(self._write)
+
+    async def _write(self, sample) -> None:
+        try:
+            now = sample.t
+            _prune_catalogs()
+            # Written by a thread: a filesystem stall must not pause the
+            # loop.
+            await asyncio.to_thread(relay_status.write_json_atomic,
+                                    self.path,
+                                    self.snapshot(now, sample.wall, sample))
+            if now >= self._platform_due:
+                self._platform_due = now + PLATFORM_INTERVAL_S
                 await asyncio.to_thread(relay_status.write_json_atomic,
-                                        self.path,
-                                        self.snapshot(now, time.time()))
-                if now >= platform_due:
-                    platform_due = now + PLATFORM_INTERVAL_S
-                    await asyncio.to_thread(relay_status.write_json_atomic,
-                                            self.platform_path, self.platform)
-                if now >= sessions_due:
-                    sessions_due = now + SESSIONS_INTERVAL_S
-                    rows = await _session_rows()
-                    await asyncio.to_thread(
-                        relay_status.write_sessions, self.sessions_path,
-                        {"generated": time.time(),
-                         "started": self.relay["started"],
-                         "interval_s": SESSIONS_INTERVAL_S}, rows)
-            except Exception:
-                logger.warning("relay: status write failed", exc_info=True)
-            await asyncio.sleep(STATUS_INTERVAL_S)
+                                        self.platform_path, self.platform)
+            if now >= self._sessions_due:
+                self._sessions_due = now + SESSIONS_INTERVAL_S
+                rows = await _session_rows(sample)
+                await asyncio.to_thread(
+                    relay_status.write_sessions, self.sessions_path,
+                    {"generated": time.time(),
+                     "started": self.relay["started"],
+                     "interval_s": SESSIONS_INTERVAL_S}, rows)
+        except Exception:
+            logger.warning("relay: status write failed", exc_info=True)
 
     def _send_late_ms(self):
         """How overdue the network threads' next wakes were on average since
@@ -9296,10 +9310,14 @@ class _Status:
         return (self._objects_sent, self._objects_dropped, self._delivered,
                 self._shed, self._stalled_share)
 
-    def snapshot(self, now: float, wall: float) -> dict:
+    def snapshot(self, now: float, wall: float, sample=None) -> dict:
         """Relay, totals, namespace, track and session tables, host
-        metrics and history; rates are over the time since the last
-        snapshot, None on the first."""
+        metrics and history, from `sample`, else one taken now at `now`;
+        rates are over the time since the last snapshot, None on the
+        first."""
+        if sample is None:
+            sample = _relay_sampler().take(now, wall)
+        now, wall = sample.t, sample.wall
         dt = None if self._last is None else now - self._last
         self._last = now
 
@@ -9309,130 +9327,118 @@ class _Status:
         def per_s(delta):
             return round(delta / dt, 1) if dt else None
 
-        live = [i for i in list(_sessions.values())
-                if _session_live(i["session"]) and not _internal_session(i)]
-        pqs = {id(i["session"]): _path_quality(i["session"]) for i in live}
+        found = sample.sessions
+        subs_of = sample.subs
 
-        def rtt_ms(session):
-            pq = pqs.get(id(session))
-            rtt = (_path_quality(session) if pq is None else pq).get("rtt")
+        def rtt_ms(sid):
+            rec = found.get(sid)
+            rtt = None if rec is None else rec.rtt
             return rtt / 1000 if rtt else None
 
         pubs, subs = set(), set()
         ns_viewers: dict[tuple, set] = {}
         tracks, prev = [], {}
         queue_ms: list[float] = []
-        mono = time.monotonic()
         stalled = 0
-        for key, t in list(_tracks.items()):
-            if _internal_ns(key[0]):
-                continue
+        for t in sample.tracks.values():
+            key = t.key
             (p_in, p_out, p_drops, p_obj, p_grp, p_shed, p_sent,
-             p_lost) = self._track_prev.get(id(t), (0,) * 8)
-            # t.shed_bytes(), with objects dropped and stalls in one pass.
-            shed, lost = t._shed_done, t._dropped_done
-            for ln in t._lanes:
-                shed += ln.shed_bytes
-                lost += ln.shed + ln.expired
-                if ln.stalled_s(mono):
-                    stalled += 1
-            prev[id(t)] = (t._bytes_in, t._bytes_out, t._drops, t._objects_in,
-                           t._groups_in, shed, t._objects_out, lost)
+             p_lost) = self._track_prev.get(t.ident, (0,) * 8)
+            shed, lost = t.shed_bytes, t.lost
+            stalled += t.stalled
+            prev[t.ident] = (t.bytes_in, t.bytes_out, t.drops, t.objects_in,
+                             t.groups_in, shed, t.objects_out, lost)
             self._shed += shed - p_shed
-            self._delivered += t._bytes_out - p_out
-            self._drops += t._drops - p_drops
-            self._objects_sent += t._objects_out - p_sent
+            self._delivered += t.bytes_out - p_out
+            self._drops += t.drops - p_drops
+            self._objects_sent += t.objects_out - p_sent
             self._objects_dropped += lost - p_lost
-            owner = _track_owner(t)
+            downs = subs_of[t.first:t.first + t.subscribers]
+            owner = None if t.owner is None else found[t.owner]
             if owner is not None:
-                pubs.add(id(owner))
-            subs.update(id(d.session) for d in t.downstream)
-            ns_viewers.setdefault(key[0], set()).update(
-                id(d.session) for d in t.downstream)
-            up = rtt_ms(owner) if owner is not None else None
+                pubs.add(owner.sid)
+            subs.update(d.sid for d in downs)
+            ns_viewers.setdefault(key[0], set()).update(d.sid for d in downs)
+            up = rtt_ms(owner.sid) if owner is not None else None
             down = relay_status.percentile(
-                [r for r in (rtt_ms(d.session) for d in t.downstream) if r is not None], 50)
+                [r for r in (rtt_ms(d.sid) for d in downs) if r is not None], 50)
             listed = []
-            for d in t.downstream[:TRACK_SUBSCRIBERS_MAX]:
-                info = _sessions.get(id(d.session))
-                r = rtt_ms(d.session)
+            for d in downs[:TRACK_SUBSCRIBERS_MAX]:
+                sess = found[d.sid]
+                r = rtt_ms(d.sid)
                 listed.append({
-                    "session": info["id"] if info else None,
-                    "transport": _transport(d.session), "draft": _draft(d.session),
-                    "addr": relay_status.display_addr(_addr_of(d.session)),
+                    "session": d.n,
+                    "transport": sess.transport, "draft": sess.draft,
+                    "addr": sess.addr,
                     "rtt_ms": None if r is None else round(r, 1),
                     "forward": bool(d.forward),
-                    "lane_bytes": (lane.bytes + lane.replay_bytes
-                                   if (lane := d.lane) else 0),
-                    "lane_objects": lane.objects if lane else 0,
-                    "lane_tx_bytes": lane.tx_bytes if lane else 0,
-                    "shed_objects": lane.shed if lane else 0,
-                    "shed_episodes": lane.sheds if lane else 0,
-                    "lane_expired": lane.expired if lane else 0,
-                    "lane_stalled_s": (int(lane.stalled_s(time.monotonic()))
-                                       if lane else 0),
-                    "lane_stalls": lane.stalls if lane else 0,
-                    "since": info["since"] if info else None,
+                    "lane_bytes": d.bytes + d.replay_bytes,
+                    "lane_objects": d.objects,
+                    "lane_tx_bytes": d.tx_bytes,
+                    "shed_objects": d.shed,
+                    "shed_episodes": d.sheds,
+                    "lane_expired": d.expired,
+                    "lane_stalled_s": int(d.stalled_s),
+                    "lane_stalls": d.stalls,
+                    "since": sess.since,
                     **(_sent_fields(d) if _trace_subscribers else {})})
-            in_bps = bps(t._bytes_in - p_in)
+            in_bps = bps(t.bytes_in - p_in)
             if in_bps:
-                queue_ms.extend(_lane_delay_ms(d.lane, in_bps)
-                                for d in t.downstream
-                                if d.lane is not None and d.forward)
+                queue_ms.extend(_lane_delay_ms(d, in_bps)
+                                for d in downs if d.lane and d.forward)
+            ns_text, name_text = t.names[0], t.names[1]
             tracks.append((key, {
-                "id": "\x1f".join((_ns_str(key[0]), _name_str(key[1]))),
-                "namespace": _ns_str(key[0]), "name": _name_str(key[1]),
+                "id": "\x1f".join((ns_text, name_text)),
+                "namespace": ns_text, "name": name_text,
                 "subscriber_list": listed,
-                "subscribers": len(t.downstream),
-                "forwarding": sum(1 for d in t.downstream if d.forward),
-                "peak": t._peak_subs,
-                "in_bps": bps(t._bytes_in - p_in),
-                "out_bps": bps(t._bytes_out - p_out),
-                "bytes_in": t._bytes_in, "bytes_out": t._bytes_out,
-                "objects_in": t._objects_in, "objects_out": t._objects_out,
-                "fetches": t._fetches, "drops": t._drops,
+                "subscribers": t.subscribers,
+                "forwarding": t.forwarding,
+                "peak": t.peak,
+                "in_bps": bps(t.bytes_in - p_in),
+                "out_bps": bps(t.bytes_out - p_out),
+                "bytes_in": t.bytes_in, "bytes_out": t.bytes_out,
+                "objects_in": t.objects_in, "objects_out": t.objects_out,
+                "fetches": t.fetches, "drops": t.drops,
                 "shed_bytes": shed,
-                "fetch_cache_bytes": t._fetch_bytes["cache"],
-                "fetch_upstream_bytes": t._fetch_bytes["upstream"],
-                "groups_in": t._groups_in,
-                "groups_per_s": per_s(t._groups_in - p_grp),
-                "objects_per_s": per_s(t._objects_in - p_obj),
+                "fetch_cache_bytes": t.fetch_cache_bytes,
+                "fetch_upstream_bytes": t.fetch_upstream_bytes,
+                "groups_in": t.groups_in,
+                "groups_per_s": per_s(t.groups_in - p_grp),
+                "objects_per_s": per_s(t.objects_in - p_obj),
                 "rtt_up_ms": None if up is None else round(up, 1),
                 "rtt_down_ms": None if down is None else round(down, 1),
                 # One-way network estimate: half of each RTT; no queueing or buffering.
                 "latency_ms": (None if up is None or down is None
                                else round((up + down) / 2, 1)),
                 "largest": list(t.largest) if t.largest else None,
-                "cache_groups": len(t._cache.groups()),
-                "cache_seconds": t.cache_span_s(),
-                "cache_bytes": t._cache_bytes,
-                "state": _track_state(t, t._bytes_in > p_in),
+                "cache_groups": t.cache_groups,
+                "cache_seconds": t.cache_seconds,
+                "cache_bytes": t.cache_bytes,
+                "state": _track_state(t, t.bytes_in > p_in),
                 "active": t.active,
-                "feeds": _feed_rows(t),
-                "origin": (f"{_transport(owner)} d{_draft(owner)}"
+                "feeds": [dict(zip(FEED_KEYS, f)) for f in t.feeds],
+                "origin": (f"{owner.transport} d{owner.draft}"
                            if owner is not None else None),
-                "origin_addr": (relay_status.display_addr(_addr_of(owner))
-                                if owner is not None else None),
-                "origin_session": _session_id(owner),
+                "origin_addr": owner.addr if owner is not None else None,
+                "origin_session": owner.n if owner is not None else None,
                 "since": t.created,
             }))
         self._track_prev = prev
 
         spaces = {}
-        for ns in _status_namespaces():
-            holders = [s for s in _announced.get(ns, {}) if _session_live(s)]
-            pubs.update(id(s) for s in holders)
+        for space in sample.spaces:
+            ns, holders = space.ns, space.holders
+            pubs.update(holders)
+            last = found[holders[-1]] if holders else None
             spaces[ns] = {
-                "namespace": _ns_str(ns), "announced": bool(holders),
-                "origin": (f"{_transport(holders[-1])} d{_draft(holders[-1])}"
-                           if holders else None),
-                "origin_addr": (relay_status.display_addr(_addr_of(holders[-1]))
-                                if holders else None),
-                "origin_session": (_session_id(holders[-1]) if holders
-                                   else None),
+                "namespace": space.text, "announced": bool(holders),
+                "origin": (f"{last.transport} d{last.draft}"
+                           if last is not None else None),
+                "origin_addr": last.addr if last is not None else None,
+                "origin_session": last.n if last is not None else None,
                 "tracks": 0, "subscribers": len(ns_viewers.get(ns, ())),
                 "subscriptions": 0, "in_bps": 0, "out_bps": 0,
-                "bytes_out": 0, "format": _catalogs.get(ns),
+                "bytes_out": 0, "format": space.format,
             }
         for key, row in tracks:
             sp = spaces.get(key[0])
@@ -9453,69 +9459,65 @@ class _Status:
             sp["peak"] = self._ns_peak[ns]
 
         sessions, quic = [], {}
-        held_subs = Counter(id(d.session) for t in _tracks.values()
-                            for d in t.downstream)
-        held_subs.update(_subscribing)
+        held = sample.held
         tx = rx = sent = lost = spurious = 0
         rtts = []
-        for info in live:
-            s = info["session"]
-            pq = pqs[id(s)]
-            cur = (pq.get("bytes_sent", 0), pq.get("bytes_received", 0),
-                   pq.get("sent", 0), pq.get("lost", 0),
-                   pq.get("spurious_losses", 0))
-            at = pq.get("time_us")
-            last = self._quic_prev.get(id(s))
+        for pq in list(found.values()):
+            if not pq.listed:
+                continue
+            sid = pq.sid
+            cur = (pq.bytes_sent or 0, pq.bytes_received or 0, pq.sent or 0,
+                   pq.lost or 0, pq.spurious_losses or 0)
+            at = pq.time_us
+            last = self._quic_prev.get(sid)
             d = ([max(0, c - p) for c, p in zip(cur, last[0])]
                  if last is not None else [0, 0, 0, 0, 0])
-            if _guard is not None:
-                _guard.note_bytes(s, *(cur[:2] if last is None else d[:2]))
             rates, base = _session_rates(cur, at, last, dt)
-            quic[id(s)] = (cur, base, rates)
+            quic[sid] = (cur, base, rates)
             if rates is not None:
                 tx, rx = tx + rates[0], rx + rates[1]
             # Loss counts on delivery only: toward a publisher the relay sends
             # mostly ACK-only packets, which picoquic counts lost unacked, and
             # a session that also publishes can't split its count by direction.
-            delivery = id(s) in subs and id(s) not in pubs
+            delivery = sid in subs and sid not in pubs
             # Real loss excludes packets declared lost and acknowledged later.
             real = max(0, d[3] - d[4])
             if delivery:
                 sent, lost, spurious = sent + d[2], lost + real, spurious + d[4]
-            rtt = round(pq.get("rtt") / 1000, 2) if pq.get("rtt") else None
+            rtt = round(pq.rtt / 1000, 2) if pq.rtt else None
             if rtt is not None:
                 rtts.append(rtt)
             role = "+".join(r for r, ids in (("pub", pubs), ("sub", subs))
-                            if id(s) in ids)
+                            if sid in ids)
             sessions.append({
-                "id": info["id"], "transport": _transport(s), "draft": _draft(s),
-                "addr": relay_status.display_addr(_addr_of(s)),
-                "role": role or None, "since": info["since"],
+                "id": pq.n, "transport": pq.transport, "draft": pq.draft,
+                "addr": pq.addr,
+                "role": role or None, "since": pq.since,
                 "rtt_ms": round(rtt, 1) if rtt is not None else None,
-                "rtt_min_ms": (round(pq["rtt_min"] / 1000, 1)
-                               if pq.get("rtt_min") else None),
+                "rtt_min_ms": (round(pq.rtt_min / 1000, 1)
+                               if pq.rtt_min else None),
                 "tx_bps": rates[0] if rates is not None else None,
                 "rx_bps": rates[1] if rates is not None else None,
                 "loss_pct": (round(100 * real / d[2], 2)
                              if delivery and d[2] else None),
                 "spurious_pct": (round(100 * d[4] / d[2], 2)
                                  if delivery and d[2] else None),
-                "rtt_max_ms": (round(pq["rtt_max"] / 1000, 1)
-                               if pq.get("rtt_max") else None),
-                "cwin_bytes": pq.get("cwin"),
-                "in_transit_bytes": pq.get("bytes_in_transit"),
-                "pacing_bps": (round(pq["pacing_rate"] * 8)
-                               if pq.get("pacing_rate") else None),
+                "rtt_max_ms": (round(pq.rtt_max / 1000, 1)
+                               if pq.rtt_max else None),
+                "cwin_bytes": pq.cwin,
+                "in_transit_bytes": pq.bytes_in_transit,
+                "pacing_bps": (round(pq.pacing_rate * 8)
+                               if pq.pacing_rate else None),
                 # picoquic's raw count, ACK-only packets toward a publisher included.
-                "lost_packets": pq.get("lost"),
-                "timer_losses": pq.get("timer_losses"),
-                "spurious_losses": pq.get("spurious_losses"),
+                "lost_packets": pq.lost,
+                "timer_losses": pq.timer_losses,
+                "spurious_losses": pq.spurious_losses,
                 # The congestion controller's own report (aiopquic path_quality()).
-                "cc_state": pq.get("cc_state"),
-                "cc_param": pq.get("cc_param"),
-                "namespaces": _session_namespaces(s),
-                "subscriptions": held_subs[id(s)],
-                "dgram_drops": _dgram_drops.get(id(s), 0),
+                "cc_state": pq.cc_state,
+                "cc_param": pq.cc_param,
+                "namespaces": pq.namespaces,
+                "subscriptions": held.get(sid, 0) + pq.subscribing,
+                "dgram_drops": pq.dgram_drops,
             })
         self._quic_prev = quic
 
@@ -9525,6 +9527,7 @@ class _Status:
         gc_line, long_passes = self.gc.take()
         for p in long_passes:
             logger.warning(f"relay: {relay_status.format_gc_pass(*p)}")
+        rel = sample.relay
         totals = {
             "sessions": len(sessions),
             "by_draft": dict(Counter(f"d{s['draft']}" for s in sessions)),
@@ -9552,15 +9555,15 @@ class _Status:
             "efficiency": (max(0.0, 1 - media_in / media_out)
                            if media_out else None),
             "delivered_bytes": self._delivered, "drops": self._drops,
-            "shed_bytes": self._shed, "lane_bytes": _lane_bytes,
-            "fetches": _fetch_count,
-            "fetch_cache_bytes": _fetch_bytes["cache"],
-            "fetch_upstream_bytes": _fetch_bytes["upstream"],
-            "cache_efficiency": _cache_efficiency(),
+            "shed_bytes": self._shed, "lane_bytes": rel.lane_bytes,
+            "fetches": rel.fetches,
+            "fetch_cache_bytes": rel.fetch_cache_bytes,
+            "fetch_upstream_bytes": rel.fetch_upstream_bytes,
+            "cache_efficiency": rel.cache_efficiency,
             "cache_budget": CACHE_BUDGET_BYTES,
-            "cache_bytes": _budget.bytes,
-            "cache_evictions": _budget.evictions,
-            "cache_truncations": _budget.truncations,
+            "cache_bytes": rel.cache_bytes,
+            "cache_evictions": rel.cache_evictions,
+            "cache_truncations": rel.cache_truncations,
             "loss_pct": round(100 * lost / sent, 2) if sent else 0.0,
             "spurious_pct": round(100 * spurious / sent, 2) if sent else 0.0,
             "rtt_p50_ms": relay_status.percentile(rtts, 50),
@@ -9572,8 +9575,8 @@ class _Status:
             "queue_ms": {"p50": relay_status.percentile(queue_ms, 50),
                          "p90": relay_status.percentile(queue_ms, 90),
                          "max": max(queue_ms, default=None)},
-            "admission": {"open": _admits_new_subscriber(),
-                          "refused": _admission_refused},
+            "admission": {"open": rel.admission_open,
+                          "refused": rel.admission_refused},
         }
         self._stalled_share = (stalled / totals["subscriptions"]
                                if totals["subscriptions"] else None)
@@ -9931,42 +9934,55 @@ def _subscription_counters(session, request_id, key, sending, sub) -> tuple:
     return sub, out
 
 
+def _sub_members(d) -> tuple:
+    """The members of a downstream record's `outbound-track` and
+    `subscription` sets."""
+    dropped = d.shed + d.expired
+    track = {"objectsDropped": dropped, "objectsSent": d.sent_objects,
+             "bytesSent": d.sent_bytes}
+    subscription = {
+        "objectsDropped": dropped, "objectsExpired": d.expired,
+        "objectsSent": d.sent_objects, "bytesSent": d.sent_bytes,
+        "queuedObjects": d.objects, "queuedBytes": d.queued,
+        "deliveryStallCount": d.stalls,
+        "deliveryStallThreshold": LANE_STALL_S}
+    if _trace_subscribers and d.largest_sent is not None:
+        track["largestLocation"] = {"group": d.largest_sent[0],
+                                    "object": d.largest_sent[1]}
+    return track, subscription
+
+
 def _report_members(session, request_id, key, sending, sub) -> tuple:
     """For --otlp reports: the _Downstream of a subscription the relay
     sends (`sub` once known), and the members the relay measures of its
     `outbound-track` and `subscription` sets. Of one it receives, the
     track's counters for its `inbound-track` set, on the request that feeds
-    the track."""
+    the track. From the live sample; one it does not hold is read now."""
+    sample = _live_sample()
     if not sending:
+        rec = None if sample is None else sample.tracks.get(key)
+        if rec is not None:
+            if rec.feed_sid != id(session) or rec.feed_rid != request_id:
+                return None, {}, {}
+            return None, {"objectsReceived": rec.objects_in,
+                          "bytesReceived": rec.bytes_in}, {}
         track = _tracks.get(key)
         feed = None if track is None else _upstream_request(track)
         if feed is None or feed[0] is not session or feed[1] != request_id:
             return None, {}, {}
         return None, {"objectsReceived": track._objects_in,
                       "bytesReceived": track._bytes_in}, {}
-    if sub is None:
-        sub = next((d for d in session._prio_holders or ()
-                    if d.__class__ is _Downstream
-                    and d.request_id == request_id), None)
-    if sub is None:
-        return None, {}, {}
-    lane = sub.lane
-    shed, expired = (lane.shed, lane.expired) if lane else (0, 0)
-    t = _tracks.get(key)
-    objects, payload = (t.sent(sub) if t is not None
-                        else (sub.objects_sent, sub.bytes_sent))
-    track = {"objectsDropped": shed + expired, "objectsSent": objects,
-             "bytesSent": payload}
-    subscription = {
-        "objectsDropped": shed + expired, "objectsExpired": expired,
-        "objectsSent": objects, "bytesSent": payload,
-        "queuedObjects": lane.objects if lane else 0,
-        "queuedBytes": _queued_payload(lane) if lane else 0,
-        "deliveryStallCount": lane.stalls if lane else 0,
-        "deliveryStallThreshold": LANE_STALL_S}
-    if _trace_subscribers and sub.largest_sent is not None:
-        track["largestLocation"] = {"group": sub.largest_sent[0],
-                                    "object": sub.largest_sent[1]}
+    rec = (None if sample is None
+           else sample.index.get((id(session), request_id)))
+    if rec is None:
+        if sub is None:
+            sub = next((d for d in session._prio_holders or ()
+                        if d.__class__ is _Downstream
+                        and d.request_id == request_id), None)
+        if sub is None:
+            return None, {}, {}
+        rec = _relay_sampler().down(sub, _tracks.get(key), key, None)
+    track, subscription = _sub_members(rec)
     return sub, track, subscription
 
 
@@ -10008,17 +10024,17 @@ def _resident_memory():
 
 
 class _RelaySets:
-    """For --otlp reports: the members of the `relay` set the relay
-    measures, and its `relay-track` and `relay-link` sets, awaiting
-    `turn()` before each track. `served` maps a track's key to the
-    sessions it is sent to, other relays' aside, and `live_drops` to the
-    objects its live subscriptions dropped and expired. A track gone since the
-    last report is reported once more, ended, from the track if it is
-    still about, else as last reported; its payload counts stay in the
-    relay's."""
+    """For --otlp reports, from the live sample or one taken now: the
+    members of the `relay` set the relay measures, and its `relay-track`
+    and `relay-link` sets, awaiting `turn()` before each track. `served`
+    maps a track's key to the sessions it is sent to, other relays' aside,
+    and `live_drops` to the objects its live subscriptions dropped and
+    expired. A track gone since the last report is reported once more,
+    ended, from the track if it is still about, else as last reported; its
+    payload counts stay in the relay's."""
 
     def __init__(self):
-        # id(track) -> (weak reference to it, its set as last reported).
+        # Track ident -> (its creation time, its set as last reported).
         self.held: dict = {}
         # Payload bytes received and sent, and objects dropped and expired,
         # by tracks gone.
@@ -10028,32 +10044,34 @@ class _RelaySets:
 
     async def __call__(self, now_ms: int, served: dict, turn,
                        live_drops: dict) -> tuple:
+        sample = _live_sample() or _relay_sampler().take()
+        found = sample.sessions
         sets, held = [], {}
         bytes_in = bytes_out = subscriptions = dropped = expired = 0
         publishers = set()
-        for key, t in list(_tracks.items()):
+        for key, t in list(sample.tracks.items()):
             await turn()
-            if _internal_ns(key[0]):
-                continue
-            s = self._track_set(t, now_ms, len(served.get(key, ())),
+            s = self._track_set(t, found, now_ms, len(served.get(key, ())),
                                 live_drops.get(key, (0, 0)))
-            held[id(t)] = (weakref.ref(t), s)
+            held[t.ident] = (t.created, s)
             sets.append(s)
-            bytes_in += t._bytes_in
-            bytes_out += t._bytes_out
+            bytes_in += t.bytes_in
+            bytes_out += t.bytes_out
             dropped += s["objectsDropped"]
             expired += s["objectsExpired"]
-            subscriptions += len(t.downstream)
-            owner = _track_owner(t)
-            if owner is not None and not _relay_peer(owner):
-                publishers.add(id(owner))
-        for k, (ref, last) in list(self.held.items()):
+            subscriptions += t.subscribers
+            owner = None if t.owner is None else found.get(t.owner)
+            if owner is not None and not owner.relay_peer:
+                publishers.add(owner.sid)
+        for k, (created, last) in list(self.held.items()):
             await turn()
-            t = ref()
-            if t is not None and k in held and held[k][0]() is t:
+            now = held.get(k)
+            if now is not None and now[0] == created:
                 continue
-            final = (dict(last, subscribers=0) if t is None
-                     else self._track_set(t, now_ms, 0, (0, 0)))
+            t = sample.gone.get(k)
+            final = (dict(last, subscribers=0)
+                     if t is None or t.created != created
+                     else self._track_set(t, found, now_ms, 0, (0, 0)))
             final["ended"] = True
             self.gone_in += final.get("bytesReceived", 0)
             self.gone_out += final.get("bytesSent", 0)
@@ -10061,12 +10079,11 @@ class _RelaySets:
             self.gone_expired += final.get("objectsExpired", 0)
             sets.append(final)
         self.held = held
-        for ns, holders in list(_announced.items()):
+        for space in sample.spaces:
             await turn()
-            if not _internal_ns(ns):
-                publishers.update(id(s) for s in holders
-                                  if _session_live(s) and not _relay_peer(s))
-        sets.extend(self._links(now_ms))
+            publishers.update(sid for sid in space.holders
+                              if not found[sid].relay_peer)
+        sets.extend(self._links(sample.links, now_ms))
         return {
             "subscriptions": subscriptions, "publishers": len(publishers),
             "tracks": len(held), "bytesReceived": self.gone_in + bytes_in,
@@ -10078,63 +10095,48 @@ class _RelaySets:
             "residentMemory": _resident_memory()}, sets
 
     @staticmethod
-    def _track_set(t, now_ms: int, subscribers: int, live: tuple) -> dict:
-        """`live`: (objects dropped, of them expired) by the track's live
+    def _track_set(t, found: dict, now_ms: int, subscribers: int,
+                   live: tuple) -> dict:
+        """`t` a track record, `found` the sample's sessions; `live`:
+        (objects dropped, of them expired) by the track's live
         subscriptions; those of ended ones are the track's."""
         from aiomoqt.media.analytics import label, metric_set
-        from aiomoqt.tools.relay_events import track_names
-        ns, name = track_names(t.key)
-        owner = _track_owner(t)
+        ns, name = t.names[2], t.names[3]
         source = source_id = None
-        if _fabric_fed(t):
+        if t.fabric_fed:
             source = "relay"
-        elif owner is not None:
-            source = "relay" if _relay_peer(owner) else "publisher"
-            n = _report_session_id(owner)
+        elif t.owner is not None:
+            owner = found[t.owner]
+            source = "relay" if owner.relay_peer else "publisher"
+            n = owner.report_n
             source_id = None if n is None else label("session", n)
-        dropped = t._dropped_done + live[0]
-        expired = t._expired_done + live[1]
+        dropped = t.dropped_done + live[0]
+        expired = t.expired_done + live[1]
         # A track made again for the same name starts its counters over.
         return metric_set(
             "relay-track", label("relay-track", "/".join([*ns, name]),
                                  int(t.created * 1000)), now_ms,
             namespace=ns, trackName=name, source=source, sourceId=source_id,
-            subscribers=subscribers, objectsReceived=t._objects_in,
-            bytesReceived=t._bytes_in, objectsSent=t._objects_out,
-            bytesSent=t._bytes_out, objectsDropped=dropped,
+            subscribers=subscribers, objectsReceived=t.objects_in,
+            bytesReceived=t.bytes_in, objectsSent=t.objects_out,
+            bytesSent=t.bytes_out, objectsDropped=dropped,
             objectsExpired=expired)
 
     @staticmethod
-    def _links(now_ms: int) -> list:
+    def _links(links, now_ms: int) -> list:
         """One set per --upstream, and per moq-fabric session."""
         from aiomoqt.media.analytics import label, metric_set
         out = []
-        for k, url in enumerate(_upstream_urls, 1):
-            live = [s for s in _upstreams
-                    if _upstream_url.get(id(s)) == url and _session_live(s)]
-            s = live[-1] if live else None
-            n = rtt = None
-            if s is not None:
-                n = _report_session_id(s)
-                pq = s._path_stats()
-                if pq.get("rtt_sample"):
-                    rtt = pq["rtt"] / 1e6
-            out.append(metric_set(
-                "relay-link", label("relay-link", k), now_ms,
-                sessionId=None if n is None else label("session", n),
-                state="connected" if s is not None else "down",
-                smoothedRtt=rtt))
-        if _fabric is not None:
-            for row in _fabric.node.peer_table():
-                if row["session"] is None:
-                    continue
-                srtt = row["srtt_us"]
+        for ln in links:
+            if ln.kind == "upstream":
                 out.append(metric_set(
-                    "relay-link", label("relay-link", "fabric",
-                                        row["session"]), now_ms,
-                    state=row["status"] if row["status"] in (
-                        "connecting", "connected") else None,
-                    smoothedRtt=srtt / 1e6 if srtt else None))
+                    "relay-link", label("relay-link", ln.ref), now_ms,
+                    sessionId=None if ln.n is None else label("session", ln.n),
+                    state=ln.state, smoothedRtt=ln.rtt))
+            else:
+                out.append(metric_set(
+                    "relay-link", label("relay-link", "fabric", ln.ref),
+                    now_ms, state=ln.state, smoothedRtt=ln.rtt))
         return out
 
 
@@ -11663,6 +11665,8 @@ async def main():
         }, handles)
         _status = status
         _background.add(asyncio.create_task(status.run()))
+    elif _analytics_guard is not None:
+        _background.add(asyncio.create_task(_relay_sampler().run()))
 
     print(
         "=" * 64
