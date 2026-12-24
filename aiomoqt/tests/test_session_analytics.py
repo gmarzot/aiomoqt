@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import random
 import re
 import socket
 import weakref
@@ -25,10 +26,10 @@ from aiomoqt.session_analytics import (
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (
     STREAM_BAND_PADDING, GroupOrder, MOQTRequestError, MOQTStreamStopped,
-    RequestErrorCode,
+    ParamType, RequestErrorCode,
 )
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -439,6 +440,39 @@ async def test_the_subscription_sets(monkeypatch):
         full=True, number=lambda s: 3, sets=sets)).report(5))
 
 
+async def test_the_priority_and_group_order_in_effect(monkeypatch):
+    """128 without a SUBSCRIBER_PRIORITY, an update's once applied; the
+    group order asked for, else the publisher's from the track."""
+    session = _fake_session()
+    up, down = ((b"a",), b"up"), ((b"a",), b"down")
+    tracks = {}
+    for key, props in ((up, {}),
+                       (down, {0x22: int(GroupOrder.DESCENDING)})):
+        tracks[key] = relay._RelayedTrack(key)
+        tracks[key].properties = props
+    monkeypatch.setattr(relay, "_tracks", tracks)
+
+    def sub(rid, key, order=None, **kw):
+        d = relay._Downstream(session, rid, rid, **kw)
+        d.key, d.group_order = key, order
+        return d
+    subs = [sub(2, down), sub(4, up, priority=7),
+            sub(6, down, GroupOrder.ASCENDING, priority=200),
+            sub(8, up, GroupOrder.DESCENDING),
+            sub(10, ((b"a",), b"gone"))]
+    session._prio_holders = dict.fromkeys(subs, 0)
+
+    def in_effect():
+        return [(s["priority"], s.get("groupOrder"))
+                for s in relay._subscription_sets(session, 1, 5)]
+    assert in_effect() == [(128, "descending"), (7, "ascending"),
+                           (200, "ascending"), (128, "descending"),
+                           (128, None)]
+    tracks[down].set_priority(subs[0], 9)
+    tracks[up].set_priority(subs[1], None)
+    assert in_effect()[:2] == [(9, "descending"), (7, "ascending")]
+
+
 async def test_sent_counts_with_trace_subscribers(monkeypatch):
     monkeypatch.setattr(relay, "_trace_subscribers", True)
     session = _fake_session()
@@ -448,6 +482,28 @@ async def test_sent_counts_with_trace_subscribers(monkeypatch):
     (s,) = relay._subscription_sets(session, 1, 5)
     assert (s["objectsSent"], s["bytesSent"]) == (7, 700)
     assert s["objectsDropped"] == s["queuedObjects"] == 0
+
+
+async def test_subscription_sets_from_the_sample_have_its_time(monkeypatch):
+    """Read from the live sample: its wall time, never after the report's;
+    read at once: the report's."""
+    from aiomoqt.tools.relay_sampler import DownRec, Sample
+    session = _fake_session()
+    d = relay._Downstream(session, 2, 2)
+    d.key = ((b"a",), b"t")
+    session._prio_holders = {d: 0}
+    now = 1_797_800_002_000
+    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    sample = Sample(t=50.0, wall=1_797_800_000.25)
+    sample.by_session[id(session)] = [DownRec(
+        key=d.key, sid=id(session), n=1, request_id=2, objects=4,
+        fixed=("subscription:1:2", {"sessionId": "session:1",
+                                    "requestId": 2}))]
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+    (s,) = relay._subscription_sets(session, 1, now)
+    assert (s["timestamp"], s["queuedObjects"]) == (1_797_800_000_250, 4)
+    sample.wall = now / 1000 + 1
+    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
 
 
 async def test_pacing():
@@ -1202,6 +1258,87 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
             f"{session.session_uid:016x}")
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_transport_rates_over_the_set_times_hold(monkeypatch,
+                                                       use_quic):
+    """A publisher at a steady 400 kb/s of payload follows its session's
+    full reports while another reader refreshes the relay's path figures
+    at times of its own, as status.json and --otlp do: the rate between
+    consecutive transport sets, bytes over timestamps, stays near the
+    mean."""
+    async with (_relay(monkeypatch, 22, use_quic, sets="full") as connect,
+                connect() as pub, connect() as sub):
+        PublishedTrack(pub, namespace="rate/a", trackname="t",
+                       object_size=500, group_size=50, rate=100).attach()
+        await pub.publish_namespace(namespace="rate/a", wait_response=True)
+        await _Viewer(sub).watch("rate/a")
+        own = await _Viewer(pub).follow()
+        end = _server_side(connect, own)
+        pick = random.Random(7).uniform
+
+        async def other_reader():
+            while True:
+                await asyncio.sleep(pick(0.1, 1.5))
+                end._path_stats()
+        reader = asyncio.ensure_future(other_reader())
+        try:
+            await own.next(13)
+        finally:
+            reader.cancel()
+    # Past the first reports, which can hold the handshake's figures.
+    points = [(t["timestamp"], t["bytesReceived"]) for r in own.reports[2:]
+              for t in check_report(r)["transport"]]
+    (t0, b0), (t1, b1) = points[0], points[-1]
+    # Bits per ms: kb/s.
+    mean = (b1 - b0) * 8 / (t1 - t0)
+    # Over short spans one object more or less is a large share.
+    rates = [round((b - pb) * 8 / (t - pt)) for (pt, pb), (t, b)
+             in zip(points, points[1:]) if t - pt >= 600]
+    assert 380 < mean < 650 and len(rates) >= 4, (mean, rates)
+    assert all(0.7 * mean < r < 1.3 * mean for r in rates), (mean, rates)
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_each_subscription_has_the_values_in_effect(monkeypatch, draft,
+                                                          use_quic):
+    """Two subscriptions of one viewer: one asks for neither priority nor
+    group order, of a track its publisher sends Descending; the other at
+    priority 7, then 9 by REQUEST_UPDATE, of an Ascending one."""
+    async with (_relay(monkeypatch, draft, use_quic, interval=0.2,
+                       sets="full") as connect,
+                connect() as pub, connect() as session):
+        for name, props in (("down", {0x22: int(GroupOrder.DESCENDING)}),
+                            ("up", None)):
+            PublishedTrack(pub, namespace="order/a", trackname=name,
+                           object_size=100, group_size=10, rate=50,
+                           track_properties=props).attach()
+        await pub.publish_namespace(namespace="order/a", wait_response=True)
+        v = await _Viewer(session).follow()
+        down = SubscribedTrack(session, "order/a", "down",
+                               on_object=v._object)
+        await down.subscribe(timeout=5)
+        up = SubscribedTrack(session, "order/a", "up", on_object=v._object)
+        await up.subscribe(timeout=5, priority=7)
+
+        def in_effect(report):
+            return {s["requestId"]: (s["priority"], s.get("groupOrder"))
+                    for s in check_report(report)["subscription"]}
+        await v.next(2, 0.2)
+        assert in_effect(v.reports[-1]) == {
+            down.request_id: (128, "descending"),
+            up.request_id: (7, "ascending")}
+        await session.request_update(up.request_id, parameters={
+            ParamType.SUBSCRIBER_PRIORITY: 9}, wait_response=True)
+        await v.next(2, 0.2)
+        assert in_effect(v.reports[-1]) == {
+            down.request_id: (128, "descending"),
+            up.request_id: (9, "ascending")}
+        assert v.media > 0
 
 
 def _streams_served(connect, v):
