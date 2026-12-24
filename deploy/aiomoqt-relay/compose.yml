@@ -1,5 +1,5 @@
-# aiomoqt-relay: the relay, nginx for the pages and the relay's
-# status and logs, and GoAccess for the password-protected visitor report.
+# aiomoqt-relay: the relay, nginx for the pages and the relay's status and logs,
+# dashboard-api for the pages' data, and GoAccess for the password-protected visitor report.
 # Run from this directory; see README.md.
 name: aiomoqt-relay
 
@@ -85,6 +85,7 @@ services:
       - ./stats:/srv/stats:ro
       - ./stats.htpasswd:/etc/nginx/stats.htpasswd:ro
       - ./logs:/var/log/nginx/site
+      - dashboard-api:/run/dashboard-api:ro
       - /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net:/etc/letsencrypt/live/aiomoqt-relay.marzresearch.net:ro
       - /etc/letsencrypt/archive/aiomoqt-relay.marzresearch.net:/etc/letsencrypt/archive/aiomoqt-relay.marzresearch.net:ro
     logging:
@@ -165,3 +166,31 @@ services:
       - ./stats:/report
     logging:
       options: {max-size: "10m", max-file: "3"}
+
+  # The pages' data on a unix socket in the dashboard-api volume, which nginx proxies:
+  # status/ and the peer log read-only; imports peers.py for the Clients charts.
+  dashboard-api:
+    image: python:3.14-slim
+    container_name: relay-dashboard-api
+    restart: unless-stopped
+    network_mode: none
+    cpuset: "0"
+    cpu_shares: 64
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "/app/dashboard_api.py"]
+    volumes:
+      - ./dashboard_api.py:/app/dashboard_api.py:ro
+      - ./peers.py:/app/peers.py:ro
+      - ./status:/status:ro
+      - ./peers:/peers:ro
+      - dashboard-api:/run/dashboard-api
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  dashboard-api:

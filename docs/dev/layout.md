@@ -15,10 +15,11 @@ What lives where in the `aiomoqt` repository.
 | `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental), `agent/a2a/`: A2A over MoQT (alpha), both below |
 | `aiomoqt/session_metrics.py` | each end's view of a direct session on `(".session",)/metrics`, once a second (experimental, provisional name) |
 | `aiomoqt/session_analytics.py` | aiomoqt-relay's Metric Reports to each session about itself on `(".session",)/analytics` (experimental, provisional name) |
+| `aiomoqt/relay_records.py`, `relay_sinks.py` | aiomoqt-relay's telemetry records (`docs/dev/relay-records.md`) and the sinks that take them; no relay imports |
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |
 | `aiomoqt/media/` | MSF catalog (msf-02, reads msf-01), `broadcast.py` composer, LOC, CMAF, LOCMAF (0.4, reads 0.3) packaging, MPEG-TS packets as MSFTS (`msfts.py`, PCR playout and TS analysis in `tsplayout.py`, a TS file paced to its PCR in `tspacer.py`), Reed-Solomon FEC repair tracks for MSFTS (`fec.py`, experimental); ingest (PyAV, DASH, MPEG-TS, TS over UDP, TS over SRT via cymedia in `srt.py`) and synthetic sources; `abr.py` ABR ladder on cymedia |
-| `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`, `relay_events` (the relay's `--otlp` events); `scenarios/` for `load_sim` |
+| `aiomoqt/tools/` | CLI tools: pub/sub/loopback/adaptive benches, `pub_server`, `load_sim`, `pub_media` / `sub_media`, `abr_ingest`, `relay_probe`, `moq_interop_client`, `moq_interop_relay` (aiomoqt-relay), `moqtest_origin`, `relay_status`, `relay_events` (the relay's `--otlp` events), `relay_recorder` (its `--records-file` records); `scenarios/` for `load_sim` |
 | `aiomoqt/utils/` | CLI grid (`cli.py`), stats, URL parsing, logging, bench workers; `otlp.py` (OTLP/HTTP log exporter); `object_merge.py` (`ObjectMerge`: first copy of each object of a track several feeds carry, for the relay) |
 | `aiomoqt/examples/` | minimal pub, sub, join, server and agent examples; ship in the wheel |
 | `aiomoqt/versions.py` | `aiomoqt-versions`: aiomoqt, aiopquic, picoquic and picotls build info |

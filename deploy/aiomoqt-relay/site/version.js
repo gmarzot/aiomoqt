@@ -1,5 +1,5 @@
 // Fills [data-versions] with the relay's software and start time, [data-deployed] with its start time alone,
-// [data-pages-build] with the G5 pages' build.
+// [data-pages-build] with the G5 pages' build. Relay figures from dashboard-api's /api/relay.
 'use strict';
 
 (() => {
@@ -14,7 +14,7 @@
     }
   }
 
-  // "deployed: …", the relay's start time, from its platform.json.
+  // "deployed: …", the relay's start time.
   function deployedLine(body) {
     try {
       const { generated, relay } = JSON.parse(body);
@@ -24,7 +24,7 @@
     }
   }
 
-  // "aiomoqt … · aiopquic … · picoquic … · deployed: …" from the relay's platform.json.
+  // "aiomoqt … · aiopquic … · picoquic … · deployed: …".
   function relayLine(body) {
     try {
       const { generated, relay } = JSON.parse(body);
@@ -57,8 +57,8 @@
   }
 
   function render() {
-    fill('[data-versions]', '/status/platform.json', relayLine);
-    fill('[data-deployed]', '/status/platform.json', deployedLine);
+    fill('[data-versions]', '/api/relay', relayLine);
+    fill('[data-deployed]', '/api/relay', deployedLine);
     fill('[data-pages-build]', '/VERSION', pagesLine);
   }
 

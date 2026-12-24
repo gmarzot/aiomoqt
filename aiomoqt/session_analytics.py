@@ -11,10 +11,12 @@ and can lengthen the interval. Set ids carry the session's number N. The
 name is provisional.
 
 It runs as the metrics track does (session_metrics), with these
-differences: the Group ID is the report's `generatedAt`, streams sit below
-every media stream whatever the subscriber priority, reports keep their
-distance across a pause or a new subscription, and with `datagrams` a
-report that fits a datagram goes as one.
+differences: on streams a subscription's reports are the objects of one
+group, on one stream, until that stream cannot go on; a group's ID is its
+first report's `generatedAt`. Streams sit below every media stream
+whatever the subscriber priority, reports keep their distance across a
+pause or a new subscription, and with `datagrams` a report that fits a
+datagram goes as one, a group of its own.
 """
 import json
 import random
@@ -99,6 +101,10 @@ class AnalyticsTrack(MetricsTrack):
             self.mapping = StreamMapping.DATAGRAM
         self._group = -1
         self._sets = 0
+        # Group of the reports on streams, None to start a new one, and
+        # the Object ID of the last report in it.
+        self._stream_group: Optional[int] = None
+        self._object = 0
 
     def _apply(self, request: Optional[Dict[str, Any]]) -> None:
         """Follow the peer's report request: the `session` set and those
@@ -129,9 +135,17 @@ class AnalyticsTrack(MetricsTrack):
         subscriber priorities."""
 
     def _set_forward(self, sub, forward) -> None:
+        if forward is not None and bool(forward) != sub.forward:
+            # A pause resets the stream: reports resume in a new group.
+            self._stream_group = None
         super()._set_forward(sub, forward)
-        # A pause stops the timer at once.
-        self._kick.set()
+        # A pause unschedules the next report at once, a resume schedules it.
+        self._schedule()
+
+    def _add_delivery(self, sub) -> None:
+        super()._add_delivery(sub)
+        # A new delivery joins at the next group.
+        self._stream_group = None
 
     def _takes_object(self, out) -> bool:
         # One unsent report at a time: on a full link the next would only
@@ -141,6 +155,37 @@ class AnalyticsTrack(MetricsTrack):
 
     def _next_group(self) -> int:
         return self._group
+
+    async def _write_report(self, out, payload: bytes) -> None:
+        """On streams, the next object of the current group, or object 0
+        of a new one when that group cannot go on; as a datagram, a group
+        of its own."""
+        if self.mapping is StreamMapping.DATAGRAM:
+            self._stream_group = None
+            await super()._write_report(out, payload)
+            return
+        group = self._stream_group
+        if group is None or self._stream_lost(out, group):
+            self._stream_group, self._object = self._group, 0
+            await out.write(self._group, 0, payload, group_start=True)
+        else:
+            self._object += 1
+            await out.write(group, self._object, payload)
+
+    @staticmethod
+    def _stream_lost(out, group: int) -> bool:
+        """True when a lane taking objects would drop the next of `group`:
+        its stream was stopped or reset, or the lane skips the group."""
+        for lane in out.lanes:
+            if not lane.gate:
+                continue
+            floor = lane.floor
+            if floor is not None and floor > group:
+                return True
+            stopped = getattr(lane.writer, "stopped", None)
+            if stopped is not None and stopped(group):
+                return True
+        return False
 
     def _next_interval(self) -> float:
         serve = self._serve
@@ -159,8 +204,8 @@ class AnalyticsTrack(MetricsTrack):
 
     def _deliver(self, size: int) -> None:
         """Deliver the next report as a datagram if `size` bytes fit one,
-        else on a stream. Each report is a group: a peer given a new
-        delivery joins with it."""
+        else on a stream. A peer given a new delivery joins at a new
+        group."""
         if size + _DATAGRAM_HEADER <= self._datagram_max:
             mapping = StreamMapping.DATAGRAM
         else:
@@ -170,6 +215,8 @@ class AnalyticsTrack(MetricsTrack):
         self.mapping = mapping
         for sub in self._subs:
             if sub.delivery is not None:
+                # Its lane is idle: the open group ends whole, not reset.
+                sub.delivery.end_group()
                 self._add_delivery(sub)
 
     def report(self, now_ms: int) -> Dict[str, Any]:

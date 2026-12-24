@@ -130,6 +130,7 @@ failover or the end of a session has none.
 | `fetch_type`, `start`, `end`, `fetch_ms` | `FETCH` | `end` is the last Object plus one, Object 0 the whole group |
 | `end_reason` | ends, `FETCH` | `unsubscribed`, `cancelled`, `done`, `fin`, `reset`, `request_error`, `session_closed`, `shutdown`, or the PUBLISH_DONE status |
 | `age_ms` | ends | since the answer |
+| `stream_count` | `PUBLISH_DONE` | the Stream Count it carries: subgroup streams the publisher opened |
 | `namespace_msgs`, `namespace_done_msgs` | end of a namespace request | NAMESPACE and NAMESPACE_DONE sent |
 | `objects`, `bytes`, `groups` | `FETCH`, publisher's ends | payload received; with `--trace-subscribers`, `objects` and `bytes` sent on subscriber's ends too |
 | `subgroups`, `open_subgroups`, `bytes_queued`, `bytes_written` | subscriber's ends | streams opened and open; stream bytes given to the transport, and those it has taken from its buffer |
@@ -177,7 +178,7 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 | `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent` |
 | `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `sessionId`, `state`, `smoothedRtt` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above); ended, `errorCode` of a MoQT close and `reason` |
-| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate` |
+| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
 | `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsDropped`, `subscriptions`; with `--trace-subscribers` `objectsSent`, `bytesSent`, `largestLocation` |
 | `inbound-track` | `inbound-track:N:R`, one whose objects it receives | `namespace`, `trackName`, `sessionId`; `objectsReceived`, `bytesReceived` while the request feeds the track |
 | `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sends, `firstObjectTime`, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent`, `bytesSent`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR |

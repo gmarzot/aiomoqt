@@ -1,5 +1,5 @@
 // Shared by the relay dashboard pages: DOM and format helpers, line and
-// stacked-area charts with a crosshair tooltip, and the status poller.
+// stacked-area charts with a crosshair tooltip, and dashboard-api reads.
 // Names from status files come from publishers: text only, never HTML.
 'use strict';
 
@@ -12,6 +12,10 @@ const Dash = (() => {
   const WINDOW_S = 600;
   // No new snapshot for this long marks the page stale.
   const STALE_S = 30;
+  // No answer for this long marks the status service down.
+  const DOWN_S = 8;
+  // Samples further apart than this leave a gap to fill.
+  const GAP_S = 5;
 
   const $ = (id) => document.getElementById(id);
 
@@ -294,40 +298,119 @@ const Dash = (() => {
     });
   }
 
-  // -- polling --------------------------------------------------------------
+  // -- live data ------------------------------------------------------------
 
-  /** Fetch `url` every 2 s and render it; `freshness(stale, age)` after each. */
-  function poll(url, render, freshness) {
-    let generated = null, changedAt = 0, latest = null;
+  async function get(url) {
+    let r;
+    try {
+      r = await fetch(url, {cache: 'no-store'});
+    } catch {
+      throw new Error('the status service is not answering');
+    }
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      throw new Error(body.error || (r.status >= 502 ? 'the status service is not answering'
+        : `HTTP ${r.status}`));
+    }
+    return r.json();
+  }
+
+  /**
+   * Appends `delta`'s samples newer than those `into` holds and drops those older than the
+   * window. Both are {t: [...]} with series aligned with t, nested in objects at any depth.
+   * False if `delta` starts after a gap; with `reset`, `into` then restarts from `delta`.
+   */
+  function merge(into, delta, reset = false) {
+    const t = into.t, dt = (delta && delta.t) || [];
+    const last = t.length ? t[t.length - 1] : -Infinity;
+    const from = dt.findIndex((x) => x > last);
+    if (from < 0) return true;
+    if (from === 0 && t.length && dt[0] - last > GAP_S) {
+      if (!reset) return false;
+      for (const k of Object.keys(into)) delete into[k];
+      into.t = [];
+      return merge(into, delta);
+    }
+    const held = t.length, add = dt.length - from;
+    const append = (a, b) => {
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        if (a === into && k === 't') continue;
+        const x = b[k], y = a[k];
+        if (Array.isArray(x) || Array.isArray(y)) {
+          a[k] = y || new Array(held).fill(null);
+          a[k].push(...(x ? x.slice(from) : new Array(add).fill(null)));
+        } else if ((x && typeof x === 'object') || (y && typeof y === 'object')) {
+          a[k] = y || {};
+          append(a[k], x || {});
+        }
+      }
+    };
+    append(into, delta);
+    t.push(...dt.slice(from));
+    const drop = t.findIndex((x) => x >= t[t.length - 1] - WINDOW_S);
+    const trim = (a) => {
+      for (const v of Object.values(a)) {
+        if (Array.isArray(v)) v.splice(0, drop);
+        else if (v && typeof v === 'object') trim(v);
+      }
+    };
+    if (drop > 0) trim(into);
+    return true;
+  }
+
+  /**
+   * The unavailable banner and greyed panels: no answer for DOWN_S, or the relay's snapshot
+   * unchanged for STALE_S. answer(generated) on each answer, fail() on each failed request.
+   */
+  function freshness() {
+    const t0 = performance.now();
+    let answered = null, failed = false, changed = 0, generated = null;
+    const check = () => {
+      const now = performance.now();
+      const down = (answered === null && failed) || (now - (answered ?? t0)) / 1000 > DOWN_S;
+      const stale = !down && generated !== null && (now - changed) / 1000 > STALE_S;
+      const banner = $('unavailable');
+      banner.hidden = !down && !stale;
+      banner.textContent = down ? 'Status unavailable: the status service is not answering.'
+        : `Status unavailable: the relay has not reported in the last ${STALE_S} seconds.`;
+      document.body.classList.toggle('stale', (down || stale) && generated !== null);
+    };
+    setInterval(check, 2000);
+    return {
+      answer(gen) {
+        answered = performance.now();
+        failed = false;
+        if (gen !== undefined && gen !== generated) {
+          generated = gen;
+          changed = answered;
+        }
+        check();
+      },
+      fail() {
+        failed = true;
+        check();
+      },
+    };
+  }
+
+  /** GET `url()` every 2 s and pass the JSON to `render`. */
+  function poll(url, render) {
+    const live = freshness();
     const tick = async () => {
       try {
-        const r = await fetch(url, {cache: 'no-store'});
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const s = await r.json();
-        if (s.generated !== generated) {
-          generated = s.generated;
-          changedAt = performance.now();
-        }
-        latest = s;
+        const s = await get(url());
+        live.answer(s.generated);
         render(s);
       } catch (e) {
         console.debug('status poll failed', e);
+        live.fail();
       } finally {
-        const age = (performance.now() - changedAt) / 1000;
-        freshness(!latest || age > STALE_S, latest ? age : null);
         setTimeout(tick, 2000);
       }
     };
     tick();
-    return () => latest;
   }
 
-  /** The stale banner shared by both pages. */
-  function showFreshness(stale, age) {
-    $('unavailable').hidden = !stale;
-    document.body.classList.toggle('stale', stale && age !== null);
-  }
-
-  return {SERIES, OTHER, $, el, svgEl, none, fmt, niceMax, spark, bars, legend, chart, poll,
-          showFreshness};
+  return {SERIES, OTHER, $, el, svgEl, none, fmt, niceMax, spark, bars, legend, chart, get, merge,
+          freshness, poll};
 })();
