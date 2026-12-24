@@ -393,6 +393,9 @@ class _Observer:
             moqt = not cause and (kind is None
                                   or (kind == "connection" and not code))
             self._report_end(session, code if moqt else None, reason)
+        on_close = self.events.on_close
+        if on_close is not None:
+            on_close(session, code, why["reason"])
 
     # -- sessions
 
@@ -876,7 +879,10 @@ class RelayEvents:
     carry their time in ms as `timestamp`: their set's. `client_address` is
     "full", "prefix" or "none"; `session_uid` puts each session's
     SESSION_UID on its events and in its `session` set. `level`, the
-    relay's analytics level, spaces and trims the reports."""
+    relay's analytics level, spaces and trims the reports.
+    `on_close(session, code, reason)`, if set, is called at each observed
+    session's first close with its SESSION_END's `error_code` and
+    `reason`."""
 
     def __init__(self, to: Optional[Settings], *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
@@ -899,6 +905,8 @@ class RelayEvents:
         self.stopping = False
         # Session ID -> observer, until the session closes.
         self.sessions: Dict[int, _Observer] = {}
+        self.on_close: Optional[Callable[[Any, int, Optional[str]],
+                                         None]] = None
         self._failures = 0
         self.scrub = scrubber(client_address)
         resource = resource_attributes({

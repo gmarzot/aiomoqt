@@ -9,7 +9,9 @@ Records are tuples of plain numbers. Sessions are keyed by id(session), each
 record carrying the relay's session number (None for one it does not list,
 such as an upstream feed); subscriptions by (session, request ID) and tracks
 by track key. Text names are taken once per new id. Counters are as read:
-rates and deltas are taken against the previous sample.
+rates and deltas are taken against the previous sample. A listed session
+that closes gets one final record, read at its close, in the next sample's
+`ended`.
 """
 import asyncio
 import itertools
@@ -38,6 +40,8 @@ FEED_KEYS = ("session", "addr", "serving", "won", "copies", "lag_ms")
 
 _new = tuple.__new__
 _NO_PATH = (None,) * len(PATH_KEYS)
+_NO_DROPS = (None, None, None)
+_LIVE = (False, None, None)
 
 
 class SessionRec(NamedTuple):
@@ -56,6 +60,14 @@ class SessionRec(NamedTuple):
     namespaces: int = 0
     subscribing: int = 0            # SUBSCRIBEs in flight
     dgram_drops: int = 0
+    # Clients' reports dropped, None without a collection.
+    reports_too_fast: Optional[int] = None
+    reports_too_big: Optional[int] = None
+    reports_paused: Optional[int] = None
+    # A final record: the close's code and scrubbed reason.
+    ended: bool = False
+    error_code: Optional[int] = None
+    reason: Optional[str] = None
     # path_quality(), None where absent or not read.
     rtt: Optional[int] = None
     rtt_min: Optional[int] = None
@@ -72,6 +84,10 @@ class SessionRec(NamedTuple):
     time_us: Optional[int] = None
     cc_state: Optional[int] = None
     cc_param: Optional[int] = None
+
+
+# Where the path figures start in a SessionRec.
+_PATH_AT = len(SessionRec._fields) - len(PATH_KEYS)
 
 
 class DownRec(NamedTuple):
@@ -210,8 +226,8 @@ class Sample:
     """One tick's records."""
 
     __slots__ = ("seq", "t", "wall", "sessions", "tracks", "subs", "held",
-                 "index", "by_session", "spaces", "links", "gone", "relay",
-                 "health")
+                 "index", "by_session", "spaces", "links", "gone", "ended",
+                 "relay", "health")
 
     def __init__(self, t: float = 0.0, wall: float = 0.0) -> None:
         self.seq = 0
@@ -231,6 +247,9 @@ class Sample:
         self.links: List[LinkRec] = []
         # ident -> a track gone from the table that still lives.
         self.gone: Dict[int, TrackRec] = {}
+        # sid -> the final record of a session closed since the previous
+        # sample.
+        self.ended: Dict[int, SessionRec] = {}
         self.relay = RelayRec()
         self.health = HealthRec()
 
@@ -297,6 +316,8 @@ class RelaySampler:
         # sid -> (bytes sent, received) at the last path read, for --guard.
         self._bytes: Dict[int, tuple] = {}
         self._health: Optional[HealthRec] = None
+        # Final records for the next sample, by sid.
+        self._ended: Dict[int, SessionRec] = {}
         # Awaited with each sample run() takes, after `after`.
         self.hooks: List[Callable[[Sample], Awaitable[None]]] = []
 
@@ -375,7 +396,8 @@ class RelaySampler:
 
     # -- records --------------------------------------------------------
 
-    def _session(self, sess, info, listed: bool, paths: bool) -> SessionRec:
+    def _session(self, sess, info, listed: bool, paths: bool,
+                 end: tuple = _LIVE) -> SessionRec:
         R = self.relay
         sid = id(sess)
         names = None if info is None else info.get("names")
@@ -388,13 +410,33 @@ class RelaySampler:
                 info["names"] = names
         path = (tuple(map(R._path_quality(sess).get, PATH_KEYS)) if paths
                 else _NO_PATH)
+        reports = R._client_reports
+        drops = _NO_DROPS if reports is None else reports.drops(sess)
         return _new(SessionRec, (
             sid, None if info is None else info["id"],
             R._report_session_id(sess), listed,
             None if info is None else info["since"], *names,
             getattr(sess, "session_uid", None), R._relay_peer(sess),
             R._session_namespaces(sess), R._subscribing[sid],
-            R._dgram_drops.get(sid, 0), *path))
+            R._dgram_drops.get(sid, 0), *drops, *end, *path))
+
+    def session_ended(self, sess: Any, code: Optional[int],
+                      reason: Optional[str]) -> None:
+        """At `sess`'s first close, its final record for the next sample:
+        `code` and `reason` as its SESSION_END event has them, and path
+        figures as last read if the connection has none left. Nothing for
+        a session the relay does not list or the watchdog's."""
+        R = self.relay
+        info = R._sessions.get(id(sess))
+        if info is None or R._internal_session(info):
+            return
+        rec = self._session(sess, info, True, True, (True, code, reason))
+        last = (None if self.latest is None
+                else self.latest.sessions.get(id(sess)))
+        if last is not None and all(v is None for v in rec[_PATH_AT:]):
+            # The connection closed first: its figures as last read.
+            rec = _new(SessionRec, (*rec[:_PATH_AT], *last[_PATH_AT:]))
+        self._ended[id(sess)] = rec
 
     def _met(self, s: Sample, sess, paths: bool) -> SessionRec:
         """`sess`'s record in `s`, made if the walk had not met it."""
@@ -672,6 +714,8 @@ class RelaySampler:
             checks, late_us, late_ms, p99, top, tot[0], tot[1], tot[2],
             tot[3], stalled / subscriptions if subscriptions else None,
             dropped_share, shed_share))
+        if self._ended:
+            s.ended, self._ended = self._ended, {}
         self.seq += 1
         s.seq = self.seq
         self.latest = s
