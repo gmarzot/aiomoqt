@@ -167,7 +167,7 @@ class Ingress:
 class _In:
     """One ingress data stream."""
     __slots__ = ("stream_id", "buf", "header", "offset", "ingress", "outs",
-                 "stash", "fin", "dropped", "flow")
+                 "stash", "fin", "dropped", "flow", "local")
 
     def __init__(self, stream_id: int):
         self.stream_id = stream_id
@@ -183,6 +183,8 @@ class _In:
         self.dropped = False
         # Its hash's [streams, bytes] on the ingress.
         self.flow: Optional[List[int]] = None
+        # A node channel this node ends: its bytes go to node.channels.
+        self.local = False
 
 
 class Transit:
@@ -219,6 +221,7 @@ class Transit:
         self._hops: Dict[Key, Key] = {}
         self.channels = 0
         self.channels_refused = 0
+        self.channels_local = 0
 
     @property
     def node_id(self) -> int:
@@ -599,6 +602,11 @@ class Transit:
             self._stash_add(session, st, None, data)
             st.fin = fin
             return
+        if st.local:
+            if fin:
+                self._in.pop(key, None)
+            self.node.channels.data(session.id, stream_id, data, fin)
+            return
         ing = st.ingress
         if ing is not None:
             ing.bytes += len(data)
@@ -614,6 +622,16 @@ class Transit:
         hdr = st.header
         assert hdr is not None
         channel = isinstance(hdr, ChannelHeader)
+        if (channel and ing.local and not ing.withdrawn
+                and self.node.channels is not None):
+            key = (ing.session_id, stream_id)
+            if self.node.channels.inbound(ing.session_id, stream_id, hdr,
+                                          head[st.offset:], fin):
+                self.channels_local += 1
+                st.local = True
+                if fin:
+                    self._in.pop(key, None)
+                return
         st.ingress = ing
         flow = st.flow = ([0, 0] if isinstance(hdr, ChannelHeader)
                           else ing.hashes.setdefault(hdr.track, [0, 0]))
@@ -725,6 +743,10 @@ class Transit:
         if st.stash is not None:
             st.dropped = True
             self._in.pop(key, None)
+            return
+        if st.local:
+            self._in.pop(key, None)
+            self.node.channels.reset(session.id, stream_id, code)
             return
         self._end(st, stream_id, key, reset=code)
 

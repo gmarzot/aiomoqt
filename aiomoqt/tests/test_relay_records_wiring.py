@@ -1,19 +1,22 @@
 """aiomoqt-relay --records-file: a relay in this process records each
 sample's metrics, its events and clients' reports, per session and per
-track, over raw QUIC and WebTransport; a closing session's final row; its
-events, log lines and clients' reports are those --otlp sends; and the
-relay process writes the file from its start to its exit."""
+track, over raw QUIC and WebTransport, from its helper process as from a
+thread; a closing session's final row; its events, log lines and clients'
+reports are those --otlp sends; and the relay process writes the file from
+its start to its exit."""
 import asyncio
 import contextlib
 import json
 import logging
 import os
+import re
 import stat
 
 import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.relay_records import rows
+from aiomoqt.relay_sinks import FileSink, InlineRunner
 from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools.relay_sampler import PATH_KEYS, RelaySampler
@@ -31,6 +34,7 @@ from aiomoqt.tests.test_relay_status import _clear_relay
 _NS = "rec/live"
 _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
+_RUNNERS = pytest.mark.parametrize("runner", ["process", "inline"])
 
 
 def _lines(path):
@@ -52,14 +56,43 @@ async def _until(ready, timeout=15.0):
             await asyncio.sleep(0.05)
 
 
+class _Tee:
+    """Runners given the same stream; counters are the first's."""
+
+    def __init__(self, *runners):
+        self.runners = runners
+
+    def start(self, header):
+        for r in self.runners:
+            r.start(header)
+
+    def put(self, data, n):
+        for r in self.runners:
+            r.put(data, n)
+
+    def poll(self):
+        for r in self.runners:
+            r.poll()
+
+    def close(self, timeout=2.0):
+        for r in self.runners:
+            r.close(timeout)
+
+    def __getattr__(self, name):
+        return getattr(self.runners[0], name)
+
+
 @contextlib.asynccontextmanager
-async def _recording(tmp_path, monkeypatch, *flags, records=True):
-    """The relay's records to tmp_path/records.jsonl, started as main()
-    starts them with `flags`, and its sampler ticking; yields the path.
+async def _recording(tmp_path, monkeypatch, *flags, runner="process",
+                     tee=None, records=True):
+    """The relay's records to tmp_path/records.jsonl from `runner`, started
+    as main() starts them with `flags`, and its sampler ticking; yields the
+    path. With `tee` a path, the same stream goes to it from a thread too.
     Without `records`, only `flags` start. Leaves the relay's logging and
     tasks as it found them."""
     path = tmp_path / "records.jsonl"
-    args = relay.parse_args([*(("--records-file", str(path)) if records
+    args = relay.parse_args([*(("--records-file", str(path),
+                                "--records-runner", runner) if records
                                else ()),
                              "--otlp-stats-interval", "0", *flags])
     _clear_relay()
@@ -78,6 +111,9 @@ async def _recording(tmp_path, monkeypatch, *flags, records=True):
     set_log_level(logging.INFO)
     if records:
         relay._start_records(args)
+        if tee is not None:
+            relay._records.runner = _Tee(relay._records.runner,
+                                         InlineRunner([FileSink(str(tee))]))
     relay._start_otlp(args)
     ticking = asyncio.create_task(sampler.run())
     try:
@@ -174,13 +210,17 @@ def _found(lines, pub_uid, uid):
 
 
 @requires_certs
+@_RUNNERS
 @_TRANSPORTS
 async def test_a_relay_records_its_sessions_tracks_and_reports(
-        use_quic, tmp_path, monkeypatch):
+        use_quic, runner, tmp_path, monkeypatch):
     served = _serving(monkeypatch)
+    # The helper's file against a thread's, of the same run.
+    inline = tmp_path / "inline.jsonl" if runner == "process" else None
     async with _recording(tmp_path, monkeypatch,
                           "--collect-session-analytics", "subscribe",
-                          "--otlp-session-uid") as path:
+                          "--otlp-session-uid", runner=runner,
+                          tee=inline) as path:
         async with _clients(use_quic) as connect:
             pub, viewer = await _two_tracks(connect)
             uid, pub_uid = (f"{viewer.session_uid:016x}",
@@ -221,6 +261,13 @@ async def test_a_relay_records_its_sessions_tracks_and_reports(
     assert any(x["type"] == "log" and x["body"].startswith(
         "relay: records: writing") for x in lines)
     assert stat.S_IMODE(os.stat(path).st_mode) & 0o007 == 0
+    (relay_row,) = rows([x for x in lines if x["type"] == "metrics"][-1][
+        "tables"]["relay"])
+    assert relay_row["records_sent"] > 0 and relay_row["records_dropped"] == 0
+    assert relay_row["records_helper_restarts"] == (
+        0 if runner == "process" else None)
+    if inline is not None:
+        assert path.read_text() == inline.read_text()
 
 
 def _session_rows(lines):
@@ -359,9 +406,12 @@ async def test_the_records_carry_what_otlp_sends(tmp_path, monkeypatch):
 
 
 @requires_certs
-async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path):
+@_RUNNERS
+async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path,
+                                                               runner):
     path = tmp_path / "records.jsonl"
-    proc, port, log = _relay(tmp_path, "--records-file", path)
+    proc, port, log = _relay(tmp_path, "--records-file", path,
+                             "--records-runner", runner)
     try:
         await _visit(port)
         await _until(lambda: any(x["type"] == "metrics"
@@ -369,6 +419,13 @@ async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path):
     finally:
         stop(proc)
     assert proc.returncode == 0
+    helpers = re.findall(r"records: helper pid (\d+) started",
+                         log.read_text())
+    assert len(helpers) == (1 if runner == "process" else 0)
+    for pid in helpers:
+        # Exited with the relay, which reaped it.
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
     lines = _lines(path)
     head = lines[0]
     assert head["type"] == "stream" and head["version"] == 1
@@ -392,9 +449,16 @@ async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path):
     assert "Traceback" not in log.read_text()
 
 
-def test_the_flag_and_its_key(tmp_path):
-    assert relay.parse_args([]).records_file is None
+def test_the_flags_and_their_keys(tmp_path, capsys):
+    args = relay.parse_args([])
+    assert args.records_file is None and args.records_runner == "process"
     config = tmp_path / "relay.toml"
-    config.write_text('records-file = "/var/log/relay/records.jsonl"\n')
-    assert relay.parse_args(["--config", str(config)]).records_file == (
-        "/var/log/relay/records.jsonl")
+    config.write_text('records-file = "/var/log/relay/records.jsonl"\n'
+                      'records-runner = "inline"\n')
+    args = relay.parse_args(["--config", str(config)])
+    assert args.records_file == "/var/log/relay/records.jsonl"
+    assert args.records_runner == "inline"
+    config.write_text('records-runner = "fork"\n')
+    with pytest.raises(SystemExit):
+        relay.parse_args(["--config", str(config)])
+    assert "records-runner" in capsys.readouterr().err

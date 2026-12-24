@@ -246,6 +246,7 @@ from aiomoqt.moq_fabric.inner import draft_encoding
 from aiomoqt.moq_fabric.report import node_type_text
 from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
 from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
+from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt import __version__ as AIOMOQT_VERSION
@@ -7131,7 +7132,7 @@ def transport_settings(args) -> dict:
     """MOQTServer transport settings from the relay's flags."""
     return {"congestion_control_algorithm": args.cc_algo,
             "congestion_control_options": args.cc_options,
-            "packet_train_mode": args.pacing_trains,
+            "batching": args.batching,
             "max_connections": args.max_connections,
             "workers": args.workers,
             "stream_ring_cap": args.stream_ring_cap,
@@ -7417,6 +7418,13 @@ def parse_args(argv=None):
                              f"{RECORDS_FILE_BYTES >> 20} MB, "
                              f"{RECORDS_FILE_BACKUPS} kept; mode 0640. Off "
                              "by default.")
+    parser.add_argument("--records-runner", default="process",
+                        choices=("process", "inline"),
+                        help="--records-file: write the file from a helper "
+                             "process the relay starts and restarts, its "
+                             "records dropped and counted when it falls "
+                             "behind (process), or from a thread of the "
+                             "relay (inline). Default: process")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -7426,7 +7434,7 @@ def parse_args(argv=None):
                         help="Option string for the congestion controller, "
                              "e.g. Q0.02: bbr sends bursts of 20 ms of "
                              "pacing rate")
-    parser.add_argument("--pacing-trains", action="store_true",
+    parser.add_argument("--batching", action="store_true",
                         help="When pacing holds a connection back, send up "
                              "to 10 packets at once instead of one or two")
     parser.add_argument("--max-connections", type=int, default=4096,
@@ -7851,9 +7859,27 @@ def _upstream_range(pub, msg):
                      "end_object"), legacy))
 
 
-async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False):
+async def _fetch_sessions(ns, track_name, fabric: bool):
+    """_fetch_sources(), then with `fabric` a session to each node that
+    originates the track in the fabric, opened when it is reached."""
+    for pub in _fetch_sources(ns, track_name):
+        yield pub
+    if fabric and _fabric is not None:
+        async for pub in _fabric.origin_sessions(ns, track_name):
+            yield pub
+
+
+def _from_fabric(session) -> bool:
+    """`session` is another node's, over moq-fabric node channels: what
+    it asks for is not asked of the fabric again."""
+    return getattr(session, "fabric_node", None) is not None
+
+
+async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False,
+                          fabric=False):
     """Ask the sources of the track in turn for the range `msg` asks, each
-    for what those before it left out. Returns the FETCH_OK, the objects
+    for what those before it left out; with `fabric`, the nodes that
+    originate it in the fabric last. Returns the FETCH_OK, the objects
     and None, or the _Cut while part is missing (the FETCH_OK None when
     nobody replied); (None, None, the last upstream refusal or None) when
     nobody serves it. `timeout` is each source's, or with `total` the
@@ -7862,7 +7888,7 @@ async def _fetch_upstream(ns, track_name, msg, timeout=10.0, total=False):
             else track_name)
     ok = objs = cut = refusal = None
     deadline = time.monotonic() + timeout
-    for pub in _fetch_sources(ns, track_name):
+    async for pub in _fetch_sessions(ns, track_name, fabric):
         if cut and total:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
@@ -7904,6 +7930,8 @@ async def _fetch_one(pub, ns, name, msg, timeout):
     and None, or a _Cut when they stop short; (None, [], a _Cut) without
     a reply; (None, None, its refusal or None). A FETCH still open after
     `timeout` is cancelled."""
+    if _from_fabric(pub):
+        timeout = min(timeout, PEER_FETCH_TIMEOUT_S)
     rng = _upstream_range(pub, msg)
     if rng is None:
         logger.info(f"relay: upstream FETCH {ns}/{name}: "
@@ -8141,8 +8169,11 @@ async def _serve_fetch_request(session, msg):
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
-        up_ok, upstream, refusal = await _fetch_upstream(ns, track_name,
-                                                         up_msg)
+        if _from_fabric(session) or not _fabric_covers(ns, track_name):
+            got = await _fetch_upstream(ns, track_name, up_msg)
+        else:
+            got = await _fetch_upstream(ns, track_name, up_msg, fabric=True)
+        up_ok, upstream, refusal = got
         if upstream is not None and refusal:
             unknown, refusal = refusal
             if up_ok is None:
@@ -8453,6 +8484,13 @@ async def _on_track_status(session, msg):
     ns = _ns_tuple(msg.track_namespace)
     _watch_session(session, ns)
     track = _tracks.get((ns, msg.track_name))
+    if ((track is None or not _track_live(track))
+            and not _from_fabric(session)
+            and _fabric_covers(ns, msg.track_name)):
+        reply = await _fabric.track_status(ns, msg.track_name)
+        if reply is not None:
+            _relay_track_status(session, msg, reply)
+            return
     if track is None or not _track_live(track):
         logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
                     f"-> DOES_NOT_EXIST")
@@ -8473,6 +8511,30 @@ async def _on_track_status(session, msg):
     ok = RequestOk(request_id=msg.request_id, parameters=params,
                    track_properties=track.properties)
     session._send_reply(msg.request_id, ok, fin=True)
+
+
+def _relay_track_status(session, msg, reply) -> None:
+    """Answer TRACK_STATUS with a fabric origin's REQUEST_OK, or the
+    MOQTRequestError it refused with."""
+    ns = _ns_tuple(msg.track_namespace)
+    if isinstance(reply, MOQTRequestError):
+        code, reason = _upstream_refusal(reply, reply.profile)
+        logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
+                    f"-> {code.name} (fabric origin: {reason})")
+        session._send_reply(msg.request_id, RequestError(
+            request_id=msg.request_id,
+            error_code=request_error_code(code, session._profile),
+            retry_interval=0, reason=reason), fin=True)
+        return
+    largest = _update_largest(reply)
+    params = ({} if largest is None
+              else _largest_object_param(session, largest))
+    logger.info(f"relay: track-status ns={ns} track={msg.track_name} "
+                f"-> OK largest={largest} (fabric origin)")
+    session._send_reply(msg.request_id, RequestOk(
+        request_id=msg.request_id, parameters=params,
+        track_properties=dict(getattr(reply, "track_properties", None)
+                              or {})), fin=True)
 
 
 def _answered(handler):
@@ -9969,10 +10031,12 @@ def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
 
 
 def _start_records(args) -> None:
-    """--records-file: the relay's records to a file sink, from a thread;
-    the log lines from --otlp-log-level up."""
+    """--records-file: the relay's records to a file sink, in a helper
+    process or a thread (--records-runner); the log lines from
+    --otlp-log-level up."""
     global _records, _cpus
     from aiomoqt.relay_sinks import FileSink, InlineRunner
+    from aiomoqt.tools.relay_observer import ProcessRunner
     from aiomoqt.tools.relay_recorder import Recorder
     path = args.records_file
     try:
@@ -9980,10 +10044,16 @@ def _start_records(args) -> None:
                          0o640))
     except OSError as e:
         sys.exit(f"error: --records-file {path}: {e.strerror or e}")
-    _records = Recorder(InlineRunner([FileSink(
-        path, RECORDS_FILE_BYTES, RECORDS_FILE_BACKUPS)]),
-        client_address=args.otlp_client_address,
-        session_uid=args.otlp_session_uid)
+    if args.records_runner == "inline":
+        runner = InlineRunner([FileSink(path, RECORDS_FILE_BYTES,
+                                        RECORDS_FILE_BACKUPS)])
+    else:
+        runner = ProcessRunner([
+            "--records-file", os.path.abspath(path),
+            "--file-bytes", str(RECORDS_FILE_BYTES),
+            "--file-backups", str(RECORDS_FILE_BACKUPS)])
+    _records = Recorder(runner, client_address=args.otlp_client_address,
+                        session_uid=args.otlp_session_uid)
     _cpus = _cpu_capacity()
     if args.otlp_log_level != "off":
         level = parse_level(args.otlp_log_level)
@@ -9993,7 +10063,9 @@ def _start_records(args) -> None:
     _relay_sampler().hooks.append(_record_sample)
     _background.add(asyncio.create_task(_records.run()))
     atexit.register(_stop_records)
-    logger.info(f"relay: records: writing {path}, log level "
+    where = ("a thread" if args.records_runner == "inline"
+             else "a helper process")
+    logger.info(f"relay: records: writing {path} from {where}, log level "
                 f"{args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
                 f"{'on' if args.otlp_session_uid else 'off'}")
@@ -10320,6 +10392,8 @@ FABRIC_WITHDRAW_GRACE_S = 3.0
 FABRIC_UNREACHABLE_CHECK_S = 1.0
 # Redial delay for a lost fabric peer.
 FABRIC_REDIAL_S = 2.0
+# Wait for a fabric origin's reply to FETCH or TRACK_STATUS.
+PEER_FETCH_TIMEOUT_S = 6.0
 # Fabric events kept for GET /moq-fabric/events, and the most one answer
 # carries.
 FABRIC_EVENTS = 10_000
@@ -10494,6 +10568,12 @@ class _Fabric:
         node.on_announce = self._on_announce
         node.on_subscribe = self._on_subscribe
         node.on_sns = self._on_sns
+        # MoQT sessions with other nodes over node channels: FETCH and
+        # TRACK_STATUS to the node that originates a track.
+        self.peers = (PeerSessions(node, {
+            MOQTMessageType.FETCH: _answered(_on_fetch),
+            MOQTMessageType.TRACK_STATUS: _answered(_on_track_status),
+        }) if node.channels is not None else None)
 
     async def start(self) -> None:
         await self.node.start()
@@ -10503,6 +10583,8 @@ class _Fabric:
         """node.stop() withdraws what this node originated and closes
         every session at once; then the hops close and the relay's
         fabric-fed tracks end downstream."""
+        if self.peers is not None:
+            self.peers.close()
         await self.node.stop()
         if self._check is not None:
             self._check.cancel()
@@ -10533,6 +10615,45 @@ class _Fabric:
         """Nodes in reach that announce the track or its namespace."""
         return len({ann.source for ann in self._covering(ns, name)
                     if ann.key not in self.unreachable})
+
+    def origins(self, ns: tuple, name) -> list:
+        """Nodes in reach that originate the track: those announcing it,
+        else those announcing the longest namespace covering it."""
+        anns = [a for a in self._covering(ns, name)
+                if a.key not in self.unreachable]
+        named = [a.source for a in anns if not a.is_namespace]
+        if named:
+            return list(dict.fromkeys(named))
+        longest = max((len(a.namespace) for a in anns), default=0)
+        return list(dict.fromkeys(a.source for a in anns
+                                  if len(a.namespace) == longest))
+
+    async def origin_sessions(self, ns: tuple, name):
+        """A MoQT session to each origin of the track that accepts one."""
+        if self.peers is None:
+            return
+        for node_id in self.origins(ns, name):
+            session = await self.peers.session(node_id)
+            if session is not None:
+                yield session
+
+    async def track_status(self, ns: tuple, name):
+        """The first origin's REQUEST_OK to TRACK_STATUS, else the last
+        MOQTRequestError an origin failed it with (its `profile` set), or
+        None without an origin session."""
+        refusal = None
+        async for session in self.origin_sessions(ns, name):
+            req = session.track_status(ns, name)
+            try:
+                return await session._await_response(
+                    req.request_id, timeout=PEER_FETCH_TIMEOUT_S)
+            except MOQTRequestError as e:
+                logger.info(f"relay: fabric track-status {_ns_str(ns)} "
+                            f"track={_name_str(name)} from "
+                            f"{node_id_format(session.fabric_node)}: {e}")
+                e.profile = session._profile
+                refusal = e
+        return refusal
 
     def namespaces(self) -> list:
         return list({ann.namespace for ann in self.announced.values()})
@@ -11069,6 +11190,8 @@ class _Fabric:
                            for s in subs],
             "transit": self._transit_rows(),
             "tracks": self._track_rows(),
+            "peer_sessions": (self.peers.sessions()
+                              if self.peers is not None else None),
         }
 
     def events(self, query: str) -> tuple:

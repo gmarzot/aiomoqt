@@ -1,5 +1,6 @@
 """aiomoqt-relay --records-file: the relay's telemetry as records
-(aiomoqt.relay_records), handed to a runner.
+(aiomoqt.relay_records), handed to a runner: a helper process
+(relay_observer.ProcessRunner) or a thread (relay_sinks.InlineRunner).
 
 Events, log lines and clients' reports are appended as they happen and
 packed every FLUSH_S; each sample's metrics are packed after its tick, the
@@ -48,7 +49,9 @@ RELAY = Table("relay", (
     ("bytes_delivered", "q"), ("bytes_shed", "q"), ("stalled", "d"),
     ("dropped_share", "d"), ("shed_share", "d"),
     ("resident_memory", "q"), ("cpu_capacity", "d"),
-    ("analytics_level", "q")))
+    ("analytics_level", "q"), ("records_sent", "q"), ("records_dropped", "q"),
+    ("records_batches_sent", "q"), ("records_batches_dropped", "q"),
+    ("records_helper_restarts", "q")))
 SESSIONS = Table("sessions", (
     ("sid", "q"), ("n", "q"), ("report_n", "q"), ("listed", "?"),
     ("since", "d"), ("transport", "s"), ("draft", "q"), ("addr", "s"),
@@ -88,11 +91,16 @@ HOLDERS = Table("holders", (("namespace", "q"), ("sid", "q")))
 
 
 class Runner(Protocol):
-    """Where the records go: relay_sinks.InlineRunner."""
+    """Where the records go: relay_observer.ProcessRunner or
+    relay_sinks.InlineRunner. poll() is called every FLUSH_S on the loop.
+    Their counters, where they have them, are the relay table's records_*
+    columns."""
 
     def start(self, header: bytes) -> None: ...
 
     def put(self, data: bytes, records: int) -> None: ...
+
+    def poll(self) -> None: ...
 
     def close(self, timeout: float = ...) -> None: ...
 
@@ -217,10 +225,14 @@ class Recorder:
         return len(items)
 
     async def run(self) -> None:
-        """Every FLUSH_S, pack what is waiting, FLUSH_ITEMS a turn."""
+        """Every FLUSH_S, poll the runner and pack what is waiting,
+        FLUSH_ITEMS a turn."""
         while True:
             await asyncio.sleep(FLUSH_S)
             try:
+                poll = getattr(self.runner, "poll", None)
+                if poll is not None and self.opened and not self.closed:
+                    poll()
                 while self.flush(FLUSH_ITEMS):
                     await asyncio.sleep(0)
             except Exception:
@@ -238,13 +250,25 @@ class Recorder:
         if self.opened:
             self.runner.close(timeout)
 
+    def counters(self) -> Tuple[Optional[int], ...]:
+        """Records and batches the runner was given whole, records and
+        batches dropped (those waiting past MAX_PENDING with the runner's),
+        and helper restarts; None where the runner keeps no count."""
+        r = self.runner
+        dropped = getattr(r, "dropped_records", None)
+        return (getattr(r, "records", None),
+                self.dropped + (dropped or 0),
+                getattr(r, "batches", None),
+                getattr(r, "dropped_batches", None),
+                getattr(r, "restarts", None))
+
     # -- metrics
 
     async def metrics(self, sample: Any, extra: Tuple = (None, None, 0)
                       ) -> None:
         """The metrics of `sample` (relay_sampler.Sample), its relay row
-        ending with `extra`: resident memory, CPU capacity and analytics
-        level."""
+        ending with `extra` (resident memory, CPU capacity and analytics
+        level), then counters()."""
         if not self.opened or self.closed:
             return
         clock = time.monotonic
@@ -303,7 +327,7 @@ class Recorder:
         m = b.metrics(int(sample.wall * 1e9), sample.seq, sample.t)
         NI, NAN = NULL_INT, math.nan
         r = m.table(RELAY)
-        r.add((*sample.relay, *sample.health[1:], *extra))
+        r.add((*sample.relay, *sample.health[1:], *extra, *self.counters()))
         r.end()
 
         rows = m.table(SESSIONS)
