@@ -287,13 +287,15 @@ class SessionSets:
         # Without a sample the RTT members hold picoquic's initial values.
         rtt = pq if pq.get('rtt_sample') else {}
         pacing = pq.get('pacing_rate')
-        # picoquic's `sent` counts packet numbers, skipped ones included:
-        # no packetsSent.
+        # Packet counts, not picoquic's `sent` (packet numbers, skipped ones
+        # included); absent before aiopquic 0.8.0rc7.
         return metric_set(
             'transport', label('transport', self.n, *path),
             _taken_ms(pq, now_ms),
             sessionId=self.id, bytesSent=pq.get('bytes_sent'),
             bytesReceived=pq.get('bytes_received'),
+            packetsSent=pq.get('packets_sent'),
+            packetsReceived=pq.get('packets_received'),
             packetsLost=pq.get('lost'),
             latestRtt=_seconds(rtt.get('rtt_sample')),
             minRtt=_seconds(rtt.get('rtt_min')),

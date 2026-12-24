@@ -211,6 +211,21 @@ def test_session_sets_ids_role_uid_and_a_new_path():
     assert analytics.SessionSets(server, 1)(0)[0]['role'] == 'server'
 
 
+def test_the_transport_set_counts_packets_where_aiopquic_does():
+    """packetsSent and packetsReceived from aiopquic's packet counts, never
+    from `sent` (packet numbers); left out where there are none."""
+    s = _Session(stats={'bytes_sent': 900, 'bytes_received': 5000,
+                        'lost': 3, 'sent': 40, 'packets_sent': 31,
+                        'packets_received': 52})
+    transport = analytics.SessionSets(s, 1)(1000)[1]
+    assert (transport['packetsSent'], transport['packetsReceived'],
+            transport['packetsLost']) == (31, 52, 3)
+    s.stats = {'bytes_sent': 950, 'bytes_received': 5100, 'sent': 45}
+    transport = analytics.SessionSets(s, 1)(2000)[1]
+    assert 'packetsSent' not in transport
+    assert 'packetsReceived' not in transport
+
+
 def test_the_transport_set_is_stamped_when_picoquic_took_it(monkeypatch):
     """At picoquic's time of the path stats (`time_us`), on the wall clock;
     at the report time without one, and never later. The session set,

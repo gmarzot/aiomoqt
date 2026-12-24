@@ -68,9 +68,10 @@ Members the relay cannot measure as defined are absent.
   queue, without the object being written. `queuedBytes` is absent past
   1,000 queued items.
 - Objects with a status, such as End of Group, count as objects.
-- `packetsSent` is absent: picoquic reports packet numbers used, some of
-  them skipped. So is `bytesDropped`, as the relay's count includes
-  overhead.
+- `packetsSent` and `packetsReceived` are aiopquic's packet counts for
+  the whole connection, absent before aiopquic 0.8.0rc7; a coalesced
+  handshake datagram counts once when sent, so the two differ by a few.
+  `bytesDropped` is absent, as the relay's count includes overhead.
 
 `sessionUid` is the random 64-bit integer the relay makes for each session
 and sends in its SETUP (an even-type Setup Option, SESSION_UID, provisional
