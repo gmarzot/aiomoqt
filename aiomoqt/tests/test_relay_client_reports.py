@@ -18,7 +18,7 @@ import pytest
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.analytics import CLIENT_SETS
-from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.protocol import _MOQTSessionMixin, control_log
 from aiomoqt.session_analytics import (
     AnalyticsOffer, AnalyticsTrack, SessionAnalytics,
 )
@@ -40,7 +40,9 @@ from aiomoqt.tests._procs import ENV, REPO, free_udp_port
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_relay_forwarding import _reset_relay_state
 from aiomoqt.tests.test_relay_otlp import _NS, _Prod, _until, capture_log
-from aiomoqt.tests.test_session_analytics import _Viewer, check_report
+from aiomoqt.tests.test_session_analytics import (
+    _Viewer, check_report, check_shape,
+)
 
 # Reports each serving client sends.
 REPORTS = 5
@@ -934,6 +936,74 @@ async def test_a_drain_withdraws_the_request_and_the_client_ends(
     assert len(records) >= 2
 
 
+def _reports_of(c, own, start=0):
+    """The collector's reports from the client serving `own`, from the
+    `start`th client report on."""
+    reports = (json.loads(body) for _, body in _client_reports(c)[start:])
+    return [r for r in reports if r["reporter"]["id"] == own.reporter_id]
+
+
+def _bare(report):
+    """A report that only carries its request: no metric sets."""
+    check_shape(report)
+    return report["sets"] == [] and "reportRequest" in report
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_clients_own_request_keeps_its_publish(use_quic, monkeypatch):
+    """The relay withdraws its request from two clients that PUBLISHed
+    their reports. The one without a request of its own ends its PUBLISH;
+    the other's goes on, in reports without metric sets that carry its
+    request, which the relay still takes. Asked again, its reports carry
+    the sets asked for; withdrawn again and its request cleared, its
+    PUBLISH ends."""
+    own_a, own_b = _own(), _own()
+    mine, ours = {"metricSets": ["session"]}, {"metricSets": ["transport"]}
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(own_a) as a, connect(own_b) as b:
+            a.report_request = mine
+            for s in (a, b):
+                await _Viewer(s).follow()
+            end_a, end_b = _end(connect, a), _end(connect, b)
+            await _until(lambda: end_a._analytics_publish is not None
+                         and end_b._analytics_publish is not None
+                         and end_a.peer_report_request == mine)
+            offer = a._analytics_offer
+            for end in (end_a, end_b):
+                reports.stop(end)
+            await _until(lambda: end_b._analytics_publish is None
+                         and a.peer_report_request is None)
+            assert b._analytics_offer is None
+            mark = len(_client_reports(c))
+            await _until(lambda: any(map(_bare, _reports_of(c, own_a, mark))))
+            assert a._analytics_offer is offer
+            assert reports.sessions[end_a].published == offer.request_id
+            # The relay takes the request from reports without sets.
+            a.report_request = ours
+            await _until(lambda: end_a.peer_report_request == ours)
+            end_a.report_request = _asking(200)
+            await _until(lambda: a.peer_report_request == _asking(200))
+            mark = len(_client_reports(c))
+            await _until(lambda: len(_reports_of(c, own_a, mark)) >= 3)
+            # The first may have been built before the request was read.
+            for r in _reports_of(c, own_a, mark)[1:]:
+                assert r["reportRequest"] == ours
+                assert [s["type"] for s in r["sets"]] == [
+                    "session", "transport"]
+            end_a.report_request = {}
+            await _until(lambda: a.peer_report_request is None)
+            assert a._analytics_offer is offer
+            a.report_request = None
+            assert a._analytics_offer is None
+            await _until(lambda: end_a._analytics_publish is None)
+            assert reports.sessions[end_a].published is None
+        got = _reports_of(c, own_a)
+    assert got and all(len(r["sets"]) in (0, 2) for r in got)
+
+
 # -- ClientReports alone ---------------------------------------------------
 
 class _Sink:
@@ -1204,3 +1274,73 @@ def test_only_an_unsent_offer_passes_the_reserved_names():
     assert not s._offers_analytics((*ns, b"x"), b"analytics")
     s._analytics_offer.request_id = 4
     assert not s._offers_analytics(ns, b"analytics")
+
+
+class _Offer:
+    """What the session uses of its AnalyticsOffer."""
+
+    def __init__(self):
+        self.ended = 0
+
+    def end(self):
+        self.ended += 1
+
+
+def _asked_client(own=None):
+    """A client session that PUBLISHed its reports at the server's request,
+    its own request `own`."""
+    s = object.__new__(_MOQTSessionMixin)
+    s.report_request = own
+    s.peer_report_request = _asking(2000)
+    s._analytics_offer = _Offer()
+    return s
+
+
+_WITHDRAWN = b'{"reportRequest":{},"sets":[]}'
+_ASKED = json.dumps({"reportRequest": _asking(2000), "sets": []}).encode()
+
+
+def test_a_withdrawal_ends_the_offer_unless_it_carries_our_request(caplog):
+    """`{}` ends the PUBLISH of a client without a request of its own, and
+    keeps the other's until that request is cleared while the server's is
+    withdrawn; one INFO line each change."""
+    mine = {"metricSets": ["session"]}
+    control_log.addHandler(caplog.handler)
+    try:
+        with _debug():
+            plain = object.__new__(_MOQTSessionMixin)
+            plain._peer_report(_WITHDRAWN)
+            plain.report_request = None
+            s = _asked_client()
+            offer = s._analytics_offer
+            s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is None and offer.ended == 1
+            s = _asked_client(mine)
+            offer = s._analytics_offer
+            for _ in range(3):
+                s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is offer and s.peer_report_request is None
+            # `{}` of our own is a request carried.
+            s.report_request = {}
+            assert s._analytics_offer is offer
+            s._peer_report(_ASKED)
+            s._peer_report(_ASKED)
+            assert s.peer_report_request == _asking(2000)
+            # While the server asks, the PUBLISH is its.
+            s.report_request = None
+            assert s._analytics_offer is offer and not offer.ended
+            s.report_request = mine
+            s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is offer and not offer.ended
+            s.report_request = None
+            assert s._analytics_offer is None and offer.ended == 1
+    finally:
+        control_log.removeHandler(caplog.handler)
+    kept = "MOQT: session analytics request withdrawn, our PUBLISH carries " \
+           "only our request"
+    assert [r.getMessage() for r in caplog.records
+            if r.levelno == logging.INFO] == [
+        "MOQT: session analytics request withdrawn, ending our PUBLISH",
+        kept, "MOQT: session analytics asked for again, our PUBLISH carries "
+        "them", kept,
+        "MOQT: our session analytics request cleared, ending our PUBLISH"]
