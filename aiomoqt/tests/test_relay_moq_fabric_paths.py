@@ -850,7 +850,8 @@ async def _far_viewer(tmp_path, use_quic, mid, pm, rate, subgroups=1):
                                     publish_track=True)
                 await until_published(NS, NAMES)
                 for n in NAMES:
-                    await asyncio.to_thread(wait_for, log, f"{NS}/{n}", proc)
+                    await asyncio.to_thread(wait_for, log,
+                                            f"announces {NS} track={n}", proc)
                 mids = {n: _FarSink() for n in NAMES}
                 for n in NAMES:
                     mid.pull(NS, n, mids[n])
