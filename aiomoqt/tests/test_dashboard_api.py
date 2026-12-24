@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -209,9 +210,15 @@ async def request(sock, raw):
     return reader, writer, head.decode()
 
 
-async def test_http_and_stream(store, tmp_path):
+@pytest.fixture
+def sock():
+    # macOS caps AF_UNIX paths near 104 bytes; pytest's tmp_path is longer.
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        yield os.path.join(d, "api.sock")
+
+
+async def test_http_and_stream(store, tmp_path, sock):
     server = api.Server(store, static=None)
-    sock = str(tmp_path / "api.sock")
     srv = await asyncio.start_unix_server(server.handle, sock)
     try:
         r, w, head = await request(sock, b"GET /api/relay HTTP/1.1\r\nHost: x\r\n\r\n")
