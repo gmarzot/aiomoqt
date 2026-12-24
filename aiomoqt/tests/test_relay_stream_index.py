@@ -37,6 +37,7 @@ def streams():
     track = object.__new__(relay._RelayedTrack)
     track._streams = _OpenStreams()
     track._tx_streams = {}
+    track._tx_counts = {}
     track._subgroup_timers = {}
     track._datagrams = False
     track._fanout_members, track._fanouts = {}, {}

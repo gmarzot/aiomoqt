@@ -1807,10 +1807,11 @@ class _Playback:
 class _SubMetrics:
     """The subscriber metric sets of the reporter's session `n`, counted
     from when this is made: session, transport, and per track subscribed
-    inbound-track, subscription and inbound-media. With `simulate`, the
-    values modelled from object counts, the catalog and a playout model
-    too: frames, frame size and jitter, and playback, for an mpeg2ts
-    track played out on its PCR or from `playback` for other tracks."""
+    inbound-track, subscription and inbound-media; and the session's
+    requests since it began. With `simulate`, the values modelled from
+    object counts, the catalog and a playout model too: frames, frame
+    size and jitter, and playback, for an mpeg2ts track played out on its
+    PCR or from `playback` for other tracks."""
 
     def __init__(self, session, n: int, setup_s: Optional[float],
                  sub: MediaSubscriber, lane: _TsLane,
@@ -1869,6 +1870,7 @@ class _SubMetrics:
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
         sid, n, sub = self.sessions.id, self.n, self.sub
+        sets += analytics.request_sets(self.session, n, now_ms)
         catalog = sub.catalog
         lane, p = self.lane, self.lane.player
         sim = self.simulate

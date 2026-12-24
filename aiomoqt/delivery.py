@@ -1496,6 +1496,9 @@ class SendLane:
     log = logger
     prefix = ""
     write_through = True
+    # Index of an object item's payload: with one, the payload of objects
+    # shed or expired is counted in dropped_payload and expired_payload.
+    payload_at: Optional[int] = None
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1517,6 +1520,9 @@ class SendLane:
         self.shed_bytes = 0      # bytes shed, the transport's included
         self.sheds = 0           # shed episodes
         self.expired = 0         # objects past the delivery timeout (§8)
+        self.dropped_payload = 0  # payload of the objects shed or expired
+        self.expired_payload = 0  # of them expired
+        self.stall_time = 0.0    # seconds in stall episodes that ended
         # False while the peer's Forward State is 0 (§5.1): nothing is
         # sent, and the lane resumes at a later group.
         self.gate = True
@@ -1644,6 +1650,9 @@ class SendLane:
         if floor is not None and gid < floor:
             if cost and self.gate:
                 self.shed += 1
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
             return False
         bound = self.bound
         if live and bound:
@@ -1830,6 +1839,9 @@ class SendLane:
             if count and item[1]:
                 self.shed += 1
                 self.shed_bytes += item[1]
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
         self.items = kept
 
     def _skip(self, gid, count: bool = True) -> None:
@@ -1909,9 +1921,10 @@ class SendLane:
     def _exit(self) -> None:
         if self._stalled:
             self._stalled = False
+            stalled = time.monotonic() - self._moved_at
+            self.stall_time += stalled
             self.log.info(f"{self.prefix}lane ended stalled after "
-                          f"{time.monotonic() - self._moved_at:.0f}s: "
-                          f"{self._who()}")
+                          f"{stalled:.0f}s: {self._who()}")
 
     def _who(self) -> str:
         return (f"lane {self.name} alias="
@@ -1931,6 +1944,7 @@ class SendLane:
         if self.done != self._seen or not (self.busy or self.items):
             if self._stalled:
                 self._stalled = False
+                self.stall_time += now - self._moved_at
                 self.log.info(f"{self.prefix}lane resumed after "
                               f"{now - self._moved_at:.0f}s: {self._who()}")
             self._seen, self._moved_at = self.done, now
@@ -2055,6 +2069,11 @@ class SendLane:
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]
+                    at = self.payload_at
+                    if at is not None:
+                        n = len(item[at] or b"")
+                        self.dropped_payload += n
+                        self.expired_payload += n
                     if (writer.expire(gid, True)
                             if item[7] is SUBGROUP_START
                             else writer.expire(gid)):

@@ -15,6 +15,7 @@ What lives where in the `aiomoqt` repository.
 | `aiomoqt/agent/` | declarative, JSON-round-tripping specs and `AgentSession` / `Reader` / `Writer`; `agent/mcp/`: MCP over MoQT (experimental), `agent/a2a/`: A2A over MoQT (alpha), both below |
 | `aiomoqt/session_metrics.py` | each end's view of a direct session on `(".session",)/metrics`, once a second (experimental, provisional name) |
 | `aiomoqt/session_analytics.py` | aiomoqt-relay's Metric Reports to each session about itself on `(".session",)/analytics` (experimental, provisional name) |
+| `aiomoqt/request_stats.py` | `RequestStats`: each session's requests by kind and direction, for `requests` metric sets |
 | `aiomoqt/relay_records.py`, `relay_sinks.py` | aiomoqt-relay's telemetry records (`docs/dev/relay-records.md`) and the sinks that take them; no relay imports |
 | `aiomoqt/cat.py` | CAT credentials in the format moqx verifies: mint, verify, grants |
 | `aiomoqt/types.py`, `context.py` | draft numbers, error codes, `DraftProfile`, `profile_for()` |

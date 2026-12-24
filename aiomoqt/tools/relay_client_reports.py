@@ -10,12 +10,15 @@ mode the relay SUBSCRIBEs; publish-then-subscribe asks, and SUBSCRIBEs if
 no PUBLISH has come FALLBACK_INTERVALS report intervals later. A PUBLISH
 that crosses a pending SUBSCRIBE, or follows the fallback one, is taken
 and the SUBSCRIBE dropped. It keeps nothing per report and parses only a
-report's `reportRequest`, which it hands to the session: formatting,
-batching and sending are the sink's. set_forward(0) pauses every
-collection with REQUEST_UPDATE, and 1 resumes.
+report's `reportRequest`, which it hands to the session, and the reporter
+id of the session's first report that has one: formatting, batching and
+sending are the sink's. set_forward(0) pauses every collection with
+REQUEST_UPDATE, and 1 resumes.
 """
 import asyncio
+import json
 import math
+import re
 import time
 from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
@@ -39,6 +42,31 @@ MAX_REPORT_BYTES = 256 << 10
 # Reports on a PUBLISH taken back to back, one more each half interval
 # asked; a client's final sets often follow its last report closely.
 REPORT_BURST = 4
+_NO_DROPS = (None, None, None)
+# Longest reporter id taken.
+MAX_REPORTER_ID = 256
+_REPORTER_KEY = b'"reporter"'
+_TO_VALUE = re.compile(rb"[ \t\r\n]*:[ \t\r\n]*")
+_decode = json.JSONDecoder().raw_decode
+
+
+def reporter_id(body: bytes) -> Optional[str]:
+    """The `id` of a report's `reporter`, read without parsing the rest;
+    None without one, or past MAX_REPORTER_ID characters."""
+    at = body.find(_REPORTER_KEY)
+    if at < 0:
+        return None
+    to = _TO_VALUE.match(body, at + len(_REPORTER_KEY))
+    if to is None:
+        return None
+    try:
+        value = _decode(body[to.end():].decode("utf-8", "replace"))[0]
+    except ValueError:
+        return None
+    rid = value.get("id") if isinstance(value, dict) else None
+    if isinstance(rid, str) and 0 < len(rid) <= MAX_REPORTER_ID:
+        return rid
+    return None
 
 
 class ReportSink(Protocol):
@@ -55,7 +83,8 @@ class _Collection:
 
     __slots__ = ("session_id", "session_uid", "request_id", "subscribed",
                  "published", "forward", "task", "timer", "stopped", "last",
-                 "tokens", "dropped", "bad_requests", "too_fast")
+                 "tokens", "dropped", "bad_requests", "too_fast", "paused",
+                 "reporter_id")
 
     def __init__(self, session_id: int, session_uid: Optional[int] = None):
         self.session_id = session_id
@@ -78,6 +107,9 @@ class _Collection:
         self.dropped = 0
         self.bad_requests = 0
         self.too_fast = 0
+        self.paused = 0
+        # The client's reporter id, from its first report that has one.
+        self.reporter_id: Optional[str] = None
 
 
 class ClientReports:
@@ -93,7 +125,7 @@ class ClientReports:
     Dropped and counted: `dropped`, objects over `max_bytes`; on a
     PUBLISH, `too_fast`, reports past REPORT_BURST back to back and one
     each half the interval the relay asks for, and `paused`, reports while
-    `forward` is 0."""
+    `forward` is 0; each also per session, in `drops(session)`."""
 
     def __init__(self, sink: ReportSink, max_bytes: int = MAX_REPORT_BYTES,
                  mode: str = PUBLISH,
@@ -123,6 +155,21 @@ class ClientReports:
         self.forward = forward
         for session, c in list(self.sessions.items()):
             self._update(session, c)
+
+    def drops(self, session: Any) -> Tuple[Optional[int], Optional[int],
+                                           Optional[int]]:
+        """`session`'s reports dropped as too fast, too big and paused; all
+        None while it has no collection."""
+        c = self.sessions.get(session)
+        if c is None:
+            return _NO_DROPS
+        return c.too_fast, c.dropped, c.paused
+
+    def reporter_id(self, session: Any) -> Optional[str]:
+        """The reporter id of the client's reports on `session`; None
+        before one is read, or without a collection."""
+        c = self.sessions.get(session)
+        return None if c is None else c.reporter_id
 
     def _update(self, session: Any, c: _Collection) -> None:
         """REQUEST_UPDATE the track taken to `forward`."""
@@ -307,6 +354,7 @@ class ClientReports:
             if published:
                 if not self.forward:
                     self.paused += 1
+                    c.paused += 1
                     return
             elif c.published is not None:
                 # The client's PUBLISH holds the track.
@@ -316,6 +364,8 @@ class ClientReports:
                 return
             if body.__class__ is not bytes:
                 body = bytes(body)
+            if c.reporter_id is None:
+                c.reporter_id = reporter_id(body)
             # Applied even from a report dropped below: a withdrawal is sent
             # once.
             request = report_request(body)

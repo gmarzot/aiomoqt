@@ -176,7 +176,8 @@ async def test_outputs_from_the_live_sample_match_a_read_at_once(
         use_quic, tables, tmp_path, monkeypatch):
     """status.json, sessions.json, the report members and relay-wide sets
     and the `.session/analytics` subscription sets: the same from a
-    sample as read at once from the same state."""
+    sample as read at once from the same state, the report members from
+    the sample with its time."""
     monkeypatch.setattr(relay, "_session_analytics", True)
     monkeypatch.setattr(relay, "_session_analytics_sets", "full")
     async with _two_tracks(use_quic, follow=True) as r:
@@ -184,19 +185,28 @@ async def test_outputs_from_the_live_sample_match_a_read_at_once(
         ends = [r.end_of(v) for v in r.viewers]
         pub = r.end_of(r.pub)
 
+        def untimed(members, stamps):
+            for m in members:
+                if "timestamp" in m:
+                    stamps.add(m.pop("timestamp"))
+            return members
+
         async def outputs():
             out = {"sets": [], "members": [], "inbound": []}
+            stamps = set()
             for end in ends:
                 n = relay._analytics_session_number(end)
                 out["sets"].append(relay._subscription_sets(end, n, 5))
                 for d in list(end._prio_holders):
                     if d.__class__ is relay._Downstream:
-                        out["members"].append(relay._report_members(
-                            end, d.request_id, d.key, True, None)[1:])
+                        out["members"].append(untimed(relay._report_members(
+                            end, d.request_id, d.key, True, None)[1:],
+                            stamps))
             for key, t in relay._tracks.items():
                 rid = relay._upstream_request(t)[1]
-                out["inbound"].append(relay._report_members(
-                    pub, rid, key, False, None))
+                sub, *members = relay._report_members(pub, rid, key, False,
+                                                      None)
+                out["inbound"].append((sub, *untimed(members, stamps)))
 
             async def turn():
                 pass
@@ -213,18 +223,19 @@ async def test_outputs_from_the_live_sample_match_a_read_at_once(
             out["totals"] = {k: v for k, v in snap["totals"].items()
                              if k not in ("loop_lag_ms", "gc", "gc_totals",
                                           "send_late_ms")}
-            return out
+            return out, stamps
         sample = relay._relay_sampler().take()
         assert sample.by_session[id(ends[0])]
         monkeypatch.setattr(relay, "_live_sample", lambda: sample)
         real_take = relay._relay_sampler().take
         monkeypatch.setattr(relay._relay_sampler(), "take",
                             lambda *a, **kw: sample)
-        from_sample = await outputs()
+        from_sample, sampled = await outputs()
         monkeypatch.setattr(relay, "_live_sample", lambda: None)
         monkeypatch.setattr(relay._relay_sampler(), "take", real_take)
-        read = await outputs()
+        read, read_at = await outputs()
     assert from_sample["sets"][0] and from_sample["members"]
+    assert sampled == {int(sample.wall * 1000)} and not read_at
     for k in read:
         assert from_sample[k] == read[k], k
 
@@ -367,6 +378,34 @@ async def test_a_track_gone_from_the_table_is_read_while_it_lives(
     assert not sampler.take().gone
 
 
+async def test_a_closing_session_gives_the_next_sample_one_final_record(
+        fake_tables, monkeypatch):
+    """Read at the close, handed over once by tick() or take(), apart from
+    `sessions`; none for the watchdog's or an unlisted session."""
+    monkeypatch.setattr(relay, "_client_reports", None)
+    monkeypatch.setattr(relay, "_path_quality",
+                        lambda s: {"rtt": 5, "bytes_sent": 100})
+    a, b = fake_tables(1, _fake_session()), fake_tables(2, _fake_session())
+    watchdog = fake_tables(3, _fake_session())
+    relay._sessions[id(watchdog)]["ns"].add((relay.WATCHDOG_NS, b"x"))
+    sampler = RelaySampler(relay)
+    sampler.session_ended(a, 3, "bye now")
+    sampler.session_ended(watchdog, 0, None)
+    sampler.session_ended(_fake_session(), 0, None)
+    ticked = await sampler.tick(full=True)
+    (rec,) = ticked.ended.values()
+    assert (rec.sid, rec.n, rec.listed, rec.ended) == (id(a), 1, True, True)
+    assert (rec.error_code, rec.reason, rec.rtt, rec.bytes_sent) == (
+        3, "bye now", 5, 100)
+    assert set(ticked.sessions) == {id(a), id(b)}
+    assert not any(r.ended or r.error_code or r.reason
+                   for r in ticked.sessions.values())
+    assert not sampler.take().ended
+    sampler.session_ended(b, 0, None)
+    assert list(sampler.take().ended) == [id(b)]
+    assert not sampler.take().ended
+
+
 def test_a_session_record_ends_with_the_path_figures_in_order():
     fields = relay_sampler.SessionRec._fields
     assert fields[-len(relay_sampler.PATH_KEYS):] == relay_sampler.PATH_KEYS
@@ -392,3 +431,40 @@ async def test_the_guard_is_given_each_sessions_bytes_since_the_last_read(
     assert noted == []
     sampler.take()
     assert noted == [(a, 500, 60), (b, 0, 0)]
+
+
+async def test_a_link_counts_the_payload_over_it(fake_tables, monkeypatch):
+    """An --upstream link: payload of the tracks it feeds, from tick to
+    tick, and of what lanes on its session sent, ended ones included; the
+    latter is the tracks' payload to other relays."""
+    up = fake_tables(1, _fake_session())
+    up._path_stats = lambda: {}
+    viewer = fake_tables(2, _fake_session())
+    monkeypatch.setattr(relay, "_upstream_urls", ["moqt://origin"])
+    monkeypatch.setattr(relay, "_upstream_url", {id(up): "moqt://origin"})
+    monkeypatch.setattr(relay, "_upstreams", [up])
+    monkeypatch.setattr(relay, "_link_out_done", {("upstream", 1): 40})
+    monkeypatch.setattr(relay, "_fabric", None)
+    fed = relay._tracks[((b"a",), b"fed")] = _track()
+    fed.upstream, fed._bytes_in, fed.publish_msg = up, 1000, None
+    to_link = _lane(link=("upstream", 1))
+    to_link.d = SimpleNamespace(session=up)
+    to_viewer = _lane()
+    to_viewer.d = SimpleNamespace(session=viewer)
+    sent = relay._tracks[((b"a",), b"sent")] = _track()
+    sent._lanes, sent._relay_out_done = (to_link, to_viewer), 60
+    sent.sent = lambda d: (3, 300 if d is to_link.d else 900)
+    sampler = RelaySampler(relay)
+    s = sampler.take()
+    (link,) = s.links
+    assert (link.bytes_sent, link.bytes_received) == (340, 1000)
+    assert s.tracks[((b"a",), b"sent")].relay_bytes_out == 360
+    fed._bytes_in = 1500
+    (link,) = sampler.take().links
+    assert (link.bytes_sent, link.bytes_received) == (340, 1500)
+    (out,) = relay._RelaySets._links([link], 5)
+    assert (out["bytesSent"], out["bytesReceived"]) == (340, 1500)
+    # Fed by another source now: what follows is not the link's.
+    fed.upstream, fed._bytes_in = viewer, 2000
+    (link,) = sampler.take().links
+    assert link.bytes_received == 1500

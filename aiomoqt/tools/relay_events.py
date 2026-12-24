@@ -13,6 +13,7 @@ A session's `_observer` feeds them from its control messages. Nothing runs
 per object: the counters are those the relay keeps anyway.
 """
 import asyncio
+import bisect
 import contextlib
 import copy
 import functools
@@ -29,8 +30,10 @@ from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from aiomoqt.context import canonical_request_error
+from aiomoqt.delivery import default_group_order
 from aiomoqt.media.analytics import (EXT_PREFIX, REPORT_VERSION,
-                                     SessionSets, label, metric_set)
+                                     SessionSets, label, metric_set,
+                                     request_sets)
 from aiomoqt.messages import (
     ClientSetup, Fetch, FetchOk, GoAway, Publish, PublishNamespace,
     PublishNamespaceCancel, PublishNamespaceDone, PublishOk, RequestError,
@@ -38,9 +41,10 @@ from aiomoqt.messages import (
     SubscribeNamespace, SubscribeOk, SubscribeTracks, TrackStatus)
 from aiomoqt.messages.d18 import Setup as D18Setup
 from aiomoqt.messages.d20 import Setup as D20Setup
-from aiomoqt.types import (FetchType, ParamType, RequestErrorCode,
-                           SessionCloseCode, SetupParamType,
-                           SubscribeDoneCode)
+from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
+from aiomoqt.types import (FetchType, GroupOrder, ParamType,
+                           RequestErrorCode, SessionCloseCode,
+                           SetupParamType, SubscribeDoneCode)
 from aiomoqt.utils.logger import get_category_logger
 from aiomoqt.utils.otlp import (LogExporter, LogHandler, Record, Settings, cut,
                                 resource_attributes, scrubber, severity,
@@ -262,7 +266,8 @@ class _Request:
         self.paused = False
         self.paused_at: Optional[float] = None
         self.paused_s = 0.0
-        # SUBSCRIBER_PRIORITY and group order (1 ascending, 2 descending).
+        # SUBSCRIBER_PRIORITY and group order (1 ascending, 2 descending)
+        # in effect.
         self.prio: Optional[int] = None
         self.order: Optional[int] = None
         # When the relay sent its first object.
@@ -272,6 +277,15 @@ class _Request:
     def sending(self) -> bool:
         """The relay sends its objects."""
         return self.rx == (self.event in _SUBSCRIBER_ASKS)
+
+
+def _publisher_order(msg: Any) -> int:
+    """The DEFAULT_PUBLISHER_GROUP_ORDER a PUBLISH or SUBSCRIBE_OK carries:
+    in group_order once decoded, in the Track Properties of one the relay
+    builds."""
+    if msg.group_order == GroupOrder.DESCENDING:
+        return int(GroupOrder.DESCENDING)
+    return default_group_order(msg.track_extensions)
 
 
 def _guarded(fn: Callable) -> Callable:
@@ -315,6 +329,8 @@ class _Observer:
         self.sets: Optional[SessionSets] = None
         self.transport: Optional[Dict[str, Any]] = None
         self.close_error = False
+        # The client's reporter id, once read from its reports.
+        self.peer_id: Optional[str] = None
 
     # -- from the session
 
@@ -381,6 +397,9 @@ class _Observer:
             moqt = not cause and (kind is None
                                   or (kind == "connection" and not code))
             self._report_end(session, code if moqt else None, reason)
+        on_close = self.events.on_close
+        if on_close is not None:
+            on_close(session, code, why["reason"])
 
     # -- sessions
 
@@ -510,8 +529,18 @@ class _Observer:
         if event in _SUBSCRIPTIONS:
             p["forward"] = msg.forward is None or bool(msg.forward)
             r.paused = not p["forward"]
-            r.prio = p.get("priority")
-            order = getattr(msg, "group_order", None)
+            if event == "SUBSCRIBE":
+                r.prio = p["priority"]
+                order = msg.group_order
+            else:
+                # From d20 a PUBLISH may carry the subscription's;
+                # else 128 and the publisher's order.
+                params = msg.parameters or {}
+                prio = params.get(ParamType.SUBSCRIBER_PRIORITY)
+                r.prio = 128 if prio is None else prio
+                order = params.get(ParamType.GROUP_ORDER)
+                if order not in _ORDERS:
+                    order = _publisher_order(msg)
             r.order = order if order in _ORDERS else None
         if event == "PUBLISH":
             a["alias"] = msg.track_alias
@@ -683,8 +712,7 @@ class _Observer:
             if msg.group_order in _ORDERS:
                 r.order = msg.group_order
         elif type(msg) is SubscribeOk and r.order is None:
-            if msg.group_order in _ORDERS:
-                r.order = msg.group_order
+            r.order = _publisher_order(msg)
         if r.paused:
             r.paused_at = r.established
 
@@ -701,6 +729,10 @@ class _Observer:
         if self.started_ms is not None:
             s["startedAt"] = self.started_ms
         s["goawayCount"] = self.goaways
+        if self.peer_id is None and self.events.peer_reporter_id is not None:
+            self.peer_id = self.events.peer_reporter_id(session)
+        if self.peer_id is not None:
+            s["peerReporterId"] = self.peer_id
         if "bytesSent" in transport:
             self.transport = transport
         return [s, transport]
@@ -710,12 +742,15 @@ class _Observer:
                            ) -> List[Dict[str, Any]]:
         """A subscription's `outbound-track` or `inbound-track` set and its
         `subscription` set; ended with `end`, (state, error code,
-        reason)."""
+        reason). Each is stamped with its measured members' time, and the
+        pause time is taken at the subscription set's."""
         n = self.id
         kind = "outbound-track" if r.sending else "inbound-track"
         track_id = label(kind, n, r.req)
         r.sub, track, sub = self.events.members(session, r.req, r.key,
                                                 r.sending, r.sub)
+        track_at = min(now_ms, track.pop("timestamp", now_ms))
+        sub_at = min(now_ms, sub.pop("timestamp", now_ms))
         ns, name = track_names(r.key)
         where = {"namespace": ns, "trackName": name,
                  "sessionId": label("session", n)}
@@ -723,16 +758,20 @@ class _Observer:
             track = {**track, "subscriptions": 0 if end else 1}
         paused_s = r.paused_s
         if r.paused_at is not None:
-            paused_s += time.monotonic() - r.paused_at
+            paused_s += max(0.0, time.monotonic() - (now_ms - sub_at) / 1000
+                            - r.paused_at)
         first = (None if r.first_at is None or r.established is None
                  else round(max(r.first_at - r.established, 0.0), 6))
-        out = [metric_set(kind, track_id, now_ms, **where, **track),
+        # Only of a request the relay sent.
+        response = (None if r.rx or r.established is None
+                    else _response_time(r.established - r.started))
+        out = [metric_set(kind, track_id, track_at, **where, **track),
                metric_set("subscription", label("subscription", n, r.req),
-                          now_ms, **where, trackId=track_id, requestId=r.req,
+                          sub_at, **where, trackId=track_id, requestId=r.req,
                           state="active" if end is None else end[0],
                           paused=r.paused, priority=r.prio,
                           groupOrder=_ORDERS.get(r.order),
-                          firstObjectTime=first,
+                          responseTime=response, firstObjectTime=first,
                           totalPauseTime=round(paused_s, 3), **sub)]
         if end is not None:
             for s in out:
@@ -757,9 +796,10 @@ class _Observer:
 
     def _report_end(self, session: Any, code: Optional[int],
                     reason: Any) -> None:
-        """Queue the final sets of the session, ahead of its
-        subscriptions'."""
-        s, transport = self._session_sets(session, int(time.time() * 1000))
+        """Queue the final sets of the session and its requests, ahead of
+        its subscriptions'."""
+        now_ms = int(time.time() * 1000)
+        s, transport = self._session_sets(session, now_ms)
         s["state"] = "closed"
         s["ended"] = True
         if code is not None:
@@ -772,7 +812,7 @@ class _Observer:
             transport = dict(self.transport)
         transport["ended"] = True
         self.events.reports.ended.setdefault(self.id, [])[0:0] = [
-            s, transport]
+            s, transport, *request_sets(session, self.id, now_ms, ended=True)]
 
     # -- records
 
@@ -821,6 +861,15 @@ class _Observer:
             **attributes}, r)
 
 
+def _response_time(seconds: float) -> Dict[str, Any]:
+    """A responseTime histogram of one response."""
+    t = round(max(seconds, 0.0), 6)
+    counts = [0] * (len(RESPONSE_TIME_BOUNDS) + 1)
+    counts[bisect.bisect_left(RESPONSE_TIME_BOUNDS, t)] = 1
+    return {"count": 1, "sum": t, "min": t, "max": t,
+            "bounds": list(RESPONSE_TIME_BOUNDS), "counts": counts}
+
+
 def _no_members(session: Any, request_id: int, key: Any, sending: bool,
                 sub: Any) -> tuple:
     return sub, {}, {}
@@ -845,11 +894,16 @@ class RelayEvents:
     turn, dropped)` returns the members of the `relay` set the relay
     measures and its other relay-wide sets; `served` maps a track's key to
     the sessions it is sent to, other relays' aside, `dropped` to the
-    objects its live subscriptions dropped and of them expired, and
-    `turn()` is awaited between its steps. `client_address` is "full",
-    "prefix" or "none"; `session_uid` puts each session's SESSION_UID on
-    its events and in its `session` set. `level`, the relay's analytics
-    level, spaces and trims the reports."""
+    objects its live subscriptions dropped and of them expired, then their
+    payload bytes, and `turn()` is awaited between its steps. Members read
+    before the report carry their time in ms as `timestamp`: their set's.
+    `client_address` is "full", "prefix" or "none"; `session_uid` puts each
+    session's SESSION_UID on its events and in its `session` set. `level`,
+    the relay's analytics level, spaces and trims the reports.
+    `on_close(session, code, reason)`, if set, is called at each observed
+    session's first close with its SESSION_END's `error_code` and
+    `reason`. `peer_reporter_id(session)`, if set, gives the reporter id
+    of the client's own reports on a session, None before one is read."""
 
     def __init__(self, to: Optional[Settings], *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
@@ -872,6 +926,10 @@ class RelayEvents:
         self.stopping = False
         # Session ID -> observer, until the session closes.
         self.sessions: Dict[int, _Observer] = {}
+        self.on_close: Optional[Callable[[Any, int, Optional[str]],
+                                         None]] = None
+        self.peer_reporter_id: Optional[Callable[[Any],
+                                                 Optional[str]]] = None
         self._failures = 0
         self.scrub = scrubber(client_address)
         resource = resource_attributes({
@@ -888,6 +946,9 @@ class RelayEvents:
             to, resource, scope="aiomoqt.relay", version=version, log=logger,
             scrub=self.scrub)
         self.name = str(resource["service.instance.id"])
+        # Where the operator says the relay runs, if it does.
+        region = resource.get("cloud.region")
+        self.region = None if region is None else str(region)
         # No address of any kind goes in a report.
         self.report_scrub = scrubber("none")
         self.reports = (RelayReports(self.exporter, reporter_id(
@@ -1089,6 +1150,7 @@ class RelayEvents:
             try:
                 now_ms = int(time.time() * 1000)
                 group = _Group(o._session_sets(session, now_ms))
+                group.add(request_sets(session, o.id, now_ms))
                 for r in list(o.requests.values()):
                     if (r.event not in _SUBSCRIPTIONS or r.established is None
                             or r.key is None):
@@ -1106,9 +1168,11 @@ class RelayEvents:
                         served.setdefault(r.key, set()).add(o.id)
                         viewers.add(o.id)
                     if "objectsDropped" in sub:
-                        n = dropped.setdefault(r.key, [0, 0])
+                        n = dropped.setdefault(r.key, [0, 0, 0, 0])
                         n[0] += sub["objectsDropped"]
                         n[1] += sub.get("objectsExpired", 0)
+                        n[2] += sub.get("bytesDropped", 0)
+                        n[3] += sub.get("bytesExpired", 0)
                     if queued is not None and "queuedObjects" in sub:
                         q = sub.get("queuedBytes")
                         queued = None if q is None else queued + q
@@ -1139,10 +1203,12 @@ class RelayEvents:
             members, relay_sets = {}, []
         await self.turn()
         relay = _Group((metric_set(
-            "relay", "relay:1", now_ms, name=self.name,
+            "relay", "relay:1", min(now_ms, members.pop("timestamp", now_ms)),
+            name=self.name,
             software=f"{SERVICE_NAME} {self.version}",
-            startedAt=int(self.started * 1000), sessions=sessions,
-            subscribers=len(viewers), queuedBytes=queued, **members,
+            region=self.region, startedAt=int(self.started * 1000),
+            sessions=sessions, subscribers=len(viewers), queuedBytes=queued,
+            **members,
             **{LEVEL_MEMBER: self.level or None}),))
         for x in relay_sets:
             await self.turn()

@@ -109,11 +109,11 @@ without a new version. The relay's tables, from its sample of each tick:
 | Table | Rows | Notes |
 |---|---|---|
 | `relay` | one | the sample's relay and health records (`relay_sampler.RelayRec`, `HealthRec`), then `resident_memory`, `cpu_capacity`, `analytics_level`, and the records' own counters (below) |
-| `sessions` | each session the sample met | `SessionRec`; `sid` keys it in this batch, `n` is the dashboard's number, `report_n` the events' `session`; `addr` as `--otlp-client-address` asks; `uid` only with `--otlp-session-uid`; path figures from picoquic |
+| `sessions` | each session the sample met, then a final row for each listed session closed since the previous sample | `SessionRec`; `sid` keys it in this batch, `n` is the dashboard's number, `report_n` the events' `session`; `addr` as `--otlp-client-address` asks; `uid` only with `--otlp-session-uid`; `reports_too_fast`, `reports_too_big`, `reports_paused`: the client's reports dropped so far by `--collect-session-analytics`, null without a collection; `ended` true on a final row, read at the session's first close, with its `SESSION_END`'s `error_code` and `reason`, which are null on other rows; path figures from picoquic; on a final row whose connection closed first (the peer's close, an idle timeout), those of the previous sample, as its `time_us` shows |
 | `tracks` | each track, then each gone from the table that still lives (`gone`) | `TrackRec`; `namespace` as fields; `owner` and `feed_sid` are `sid`s |
 | `subscriptions` | each downstream | `DownRec`; `track` is the row of its track |
 | `feeds` | each feed of a track with several | `track`, `session` (dashboard number), `addr`, `serving`, `won`, `copies`, `lag_ms` |
-| `links` | each `--upstream` and moq-fabric session | `kind`, `ref`, `n`, `state`, `rtt` (s) |
+| `links` | each `--upstream` and moq-fabric session | `kind`, `ref`, `n`, `state`, `rtt` (s), `bytes_sent`, `bytes_received` (object payload; null for a moq-fabric session) |
 | `namespaces` | each namespace on the dashboard | `namespace`, `format` |
 | `holders` | each live announcer of a namespace | `namespace` (row), `sid` |
 
