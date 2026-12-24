@@ -243,7 +243,7 @@ def test_d16_setup_send_log_names_the_draft(caplog):
     lg = protocol.control_log
     prev = lg.level
     lg.addHandler(caplog.handler)
-    lg.setLevel(logging.INFO)
+    lg.setLevel(logging.DEBUG)
     try:
         s = _session(16, is_client=False)
         s.send_control_message = s._log_send

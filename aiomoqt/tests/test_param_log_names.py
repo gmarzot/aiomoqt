@@ -50,9 +50,9 @@ def test_session_renders_at_its_draft():
     fake = SimpleNamespace(_profile=profile_for(18))
     msg = Subscribe(request_id=0, track_namespace=(b"ns",), track_name=b"t",
                     parameters={0x04: 7})
-    text = _MOQTSessionMixin._msgstr(fake, msg)
+    text = str(_MOQTSessionMixin._msgstr(fake, msg))
     assert "RENDEZVOUS_TIMEOUT=7" in text
-    assert _MOQTSessionMixin._msgstr(fake, None) == "None"
+    assert str(_MOQTSessionMixin._msgstr(fake, None)) == "None"
 
 
 @pytest.mark.parametrize("path", ["/live?token=secret", b"/live?token=secret"])

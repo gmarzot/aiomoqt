@@ -255,7 +255,7 @@ from aiomoqt.subgroup_fanout import (DATAGRAMS, FANOUT_MIN, FanoutTrack,
                                      available as _has_fanout, object_data)
 from aiomoqt.utils.certs import (SERVER_KEY_NAMES, find_cert, find_key,
                                  server_cert_dirs)
-from aiomoqt.utils.logger import (get_category_logger, get_log_level,
+from aiomoqt.utils.logger import (TRACE, get_category_logger, get_log_level,
                                   parse_level, set_log_handler,
                                   set_log_level, step_log_level)
 from aiomoqt.utils.buffer import Buffer, BufferReadError
@@ -4877,8 +4877,7 @@ def _watch_session(session, ns=None) -> None:
     if info is None:
         info = _sessions[id(session)] = {
             "session": session, "since": time.time(), "ns": set(),
-            "addr": None, "id": _new_session_id(session)}
-        _background.add(asyncio.create_task(_log_peer(session, info)))
+            "addr": _peer_address(session), "id": _new_session_id(session)}
     if ns is not None:
         info["ns"].add(tuple(ns))
     if session in _watched:
@@ -4921,26 +4920,6 @@ def _addr_of(session):
     if addr and info is not None:
         info["addr"] = addr
     return addr
-
-
-async def _log_peer(session, info) -> None:
-    """Log a new session's full address once the transport reports it."""
-    try:
-        for _ in range(50):
-            addr = info.get("addr") or _peer_address(session)
-            if addr:
-                info["addr"] = addr
-                host, port = addr[0], addr[1]
-                if ":" in host:
-                    host = f"[{host}]"
-                logger.info(f"relay: session {_transport(session)} "
-                            f"d{_draft(session)} from {host}:{port}")
-                return
-            if not _session_live(session):
-                return
-            await asyncio.sleep(0.1)
-    finally:
-        _background.discard(asyncio.current_task())
 
 
 def _supersede_namespace(ns: tuple, session) -> None:
@@ -7158,9 +7137,9 @@ async def _relay_subscribe(session, msg):
     rendezvous_s = _rendezvous_s(session, msg)
     wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
-        logger.info(f"relay: subscribe ns={ns} track={msg.track_name} "
-                    f"held up to {wait_s:.3f}s for a publisher"
-                    + ("" if rendezvous_s else " (startup hold)"))
+        logger.debug("relay: subscribe ns=%s track=%s held up to %.3fs for "
+                     "a publisher%s", ns, msg.track_name, wait_s,
+                     "" if rendezvous_s else " (startup hold)")
         key = (ns, msg.track_name)
         wants = msg.forward is None or bool(msg.forward)
         _held_forwards.setdefault(key, []).append(wants)
@@ -7889,21 +7868,22 @@ def _send_datagram(session, buf, alias, gid, oid) -> None:
     forwarding preference, never moving to a stream."""
     wire = buf.data
     limit = session.datagram_max_payload()
-    why = f"{len(wire)}B > {limit}B"
     if len(wire) <= limit:
         try:
             session.send_dgram_message(buf)
             return
         except (NotImplementedError, ValueError) as e:
             why = f"{len(wire)}B: {e}"
+    else:
+        why = f"{len(wire)}B > {limit}B"
     drops = _dgram_drops.get(id(session), 0) + 1
     _dgram_drops[id(session)] = drops
     if drops == 1:
         logger.warning(f"relay: dropping datagram objects that do not fit "
                        f"this session (alias={alias}, {why})")
-    elif logger.isEnabledFor(logging.DEBUG):
-        logger.debug(f"relay: datagram object {gid}.{oid} alias={alias} "
-                     f"dropped ({why})")
+    else:
+        logger.log(TRACE, "relay: datagram object %s.%s alias=%s dropped (%s)",
+                   gid, oid, alias, why)
 
 
 # (id(session), request_id) -> objects collected from an upstream FETCH.

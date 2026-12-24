@@ -420,6 +420,57 @@ def _log_safe_reason(reason: Any) -> str:
         "ascii", "backslashreplace").decode()
 
 
+def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
+                transmit: bool, kind: Optional[str], local: Optional[str],
+                addr: Optional[Tuple[str, int]], before_setup: bool,
+                is_wt: bool, remote_role: str) -> str:
+    """A session's close line, from the state captured at close."""
+    if local:
+        label = local
+    elif code is None:
+        label = str(error_code)
+    else:
+        if kind == 'transport':
+            name = _transport_error_name(code)
+        elif kind == 'connection':
+            name = _H3_ERROR_NAMES.get(code)
+        else:
+            name = _H3_ERROR_NAMES.get(code) if is_wt else None
+            if name is None:
+                try:
+                    name = SessionCloseCode(code).name
+                except ValueError:
+                    pass
+        label = f"{name} (0x{code:x})" if name else f"0x{code:x}"
+    if transmit:
+        side, prep = "closing", "to"
+    elif code:
+        side, prep = f"{remote_role} closed", "from"
+    else:
+        side, prep = "connection closed", remote_role
+    msg = f"MOQT: {side}: {label}"
+    if addr:
+        host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
+        msg += f" {prep} {host}:{addr[1]}"
+    if before_setup:
+        msg += ", before MoQT setup"
+    if reason_phrase:
+        msg += f"; reason: {_log_safe_reason(reason_phrase)}"
+    return msg
+
+
+class _Lazy:
+    """A log argument: fn(*args), rendered only if the record is written."""
+    __slots__ = ("fn", "args")
+
+    def __init__(self, fn: Callable[..., str], *args: Any) -> None:
+        self.fn = fn
+        self.args = args
+
+    def __str__(self) -> str:
+        return self.fn(*self.args)
+
+
 class _MOQTSessionMixin:
     """MoQT session methods. Mix with an aiopquic transport base —
     QuicConnectionProtocol for raw QUIC, WebTransportSession (via
@@ -460,6 +511,7 @@ class _MOQTSessionMixin:
     # drain(everything=True). resume() ends both.
     _turned_away = False
     _close_logged = False
+    _close_err: Optional[Tuple[Any, Any]] = None
     # Told of each control message received() and sent(), each request the
     # peer cancelled() or this end withdrew(), and the session closed().
     _observer: Any = None
@@ -1154,8 +1206,9 @@ class _MOQTSessionMixin:
 
     def _early_object_dropped(self, alias: int, why: str) -> None:
         self._early_objects_dropped += 1
-        data_log.log(TRACE, f"MOQT: dropped early object for track_alias={alias} "
-                            f"({why}; {self._early_objects_dropped} dropped)")
+        data_log.log(TRACE, "MOQT: dropped early object for track_alias=%s "
+                            "(%s; %s dropped)", alias, why,
+                     self._early_objects_dropped)
 
     def _latch_track_priority(self, track_alias: int,
                               track_extensions) -> None:
@@ -1744,7 +1797,9 @@ class _MOQTSessionMixin:
         self._retire_published_alias(request_id)
         if not replies_pending:
             self._publish_done_handlers.pop(request_id, None)
-        logger.info(f"MOQT: request {request_id} cancelled by {why}")
+        # The close line covers requests the close ends.
+        (logger.debug if self._close_err is not None else logger.info)(
+            "MOQT: request %s cancelled by %s", request_id, why)
         if cb is not None:
             try:
                 cb(request_id)
@@ -1924,7 +1979,8 @@ class _MOQTSessionMixin:
                         f"for draft-{self.negotiated_draft}")
             # Look up message class (version-aware for shared code points)
             message_class, handler = self._get_control_entry(msg_type)
-            control_log.debug(f"MOQT event: control message: {message_class.__name__} ({msg_len} bytes)")
+            control_log.debug("MOQT event: control message: %s (%s bytes)",
+                              message_class.__name__, msg_len)
             # Deserialize message. Pass end_pos so trailing fields
             # without a wire-level length prefix (d16 Track Extensions
             # in PUBLISH / SUBSCRIBE_OK / FETCH_OK) know where to stop
@@ -2013,7 +2069,9 @@ class _MOQTSessionMixin:
                     and self._quiet_peer(msg)):
                 self._log_quiet = True
                 self._quiet_token = quiet_session.set(True)
-            control_log.info(f"MOQT event: control message parsed: {self._msgstr(msg)})")
+            # A received GOAWAY has no other INFO line.
+            (control_log.info if isinstance(msg, GoAway) else control_log.debug)(
+                "MOQT event: control message parsed: %s", self._msgstr(msg))
             if self._observer is not None:
                 self._observer.received(self, msg)
             refusal = (self._resolve_auth_token(msg)
@@ -2027,7 +2085,8 @@ class _MOQTSessionMixin:
 
             # Schedule handler if one exists
             if handler is not None:
-                control_log.debug(f"MOQT event: creating handler task: {getattr(handler, '__name__', repr(handler))}")
+                control_log.debug("MOQT event: creating handler task: %s",
+                                  getattr(handler, "__name__", handler))
                 coro = (self._unless_gone(handler, msg)
                         if request_id is None
                         and isinstance(msg, self._REQUEST_OPENERS)
@@ -3666,9 +3725,8 @@ class _MOQTSessionMixin:
                         f"first 32B: "
                         f"0x{msg_buf.data_slice(0, min(msg_buf.capacity, 32)).hex()}")
                 else:
-                    data_log.log(TRACE,
-                        f"MOQT: datagram parse failed "
-                        f"(#{self._dgram_parse_errors}): {e}")
+                    data_log.log(TRACE, "MOQT: datagram parse failed "
+                                 "(#%s): %s", self._dgram_parse_errors, e)
             return
         elif isinstance(event, HandshakeCompleted):
             logger.debug("QUIC: handshake complete")
@@ -3721,7 +3779,7 @@ class _MOQTSessionMixin:
                 reset_code=int(event.error_code or 0))
             return
 
-        if logger.isEnabledFor(logging.DEBUG):
+        if transport_log.isEnabledFor(logging.DEBUG):
             transport_log.debug(f"QUIC event: event not handled({class_name(event)})")
 
     def _fail_pending(self, reason: str, code: int = 0) -> None:
@@ -3760,55 +3818,29 @@ class _MOQTSessionMixin:
             code = None
         if transmit or code:
             local = None
-        if local:
-            label = local
-        elif code is None:
-            label = str(error_code)
-        else:
-            if kind == 'transport':
-                name = _transport_error_name(code)
-            elif kind == 'connection':
-                name = _H3_ERROR_NAMES.get(code)
-            else:
-                name = _H3_ERROR_NAMES.get(code) if self._is_wt else None
-                if name is None:
-                    try:
-                        name = SessionCloseCode(code).name
-                    except ValueError:
-                        pass
-            label = f"{name} (0x{code:x})" if name else f"0x{code:x}"
-        if transmit:
-            side, prep = "closing", "to"
-        elif code:
-            side, prep = f"{self._remote_role} closed", "from"
-        else:
-            side, prep = "connection closed", self._remote_role
-        msg = f"MOQT: {side}: {label}"
-        self._note_peer_address()
-        addr = self._peer_addr
-        if addr:
-            host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
-            msg += f" {prep} {host}:{addr[1]}"
-        setup = getattr(self, '_moqt_session_setup', None)
-        if setup is not None and not (setup.done() and not setup.cancelled()
-                                      and setup.result()):
-            msg += ", before MoQT setup"
-        if reason_phrase:
-            msg += f"; reason: {_log_safe_reason(reason_phrase)}"
         if self._admission_refused:
-            logger.debug(msg)
+            level = logging.DEBUG
         elif local:
-            (logger.info if local == "idle timeout" else logger.warning)(msg)
+            level = logging.INFO if local == "idle timeout" else logging.WARNING
         elif code == 0 or (self._is_wt and kind != 'transport'
                            and code == _H3_NO_ERROR):
-            logger.info(msg)
+            level = logging.INFO
         elif transmit and kind is None and code == SessionCloseCode.GOAWAY_TIMEOUT:
-            logger.info(msg)  # an orderly shutdown
+            level = logging.INFO  # an orderly shutdown
         elif (transmit and (kind is not None or code == SessionCloseCode.INTERNAL_ERROR
                             or code not in _SESSION_CLOSE_CODES)):
-            logger.error(msg)
+            level = logging.ERROR
         else:
-            logger.warning(msg)
+            level = logging.WARNING
+        self._note_peer_address()
+        setup = getattr(self, '_moqt_session_setup', None)
+        before_setup = setup is not None and not (
+            setup.done() and not setup.cancelled() and setup.result())
+        # Values, not the session: a handler that keeps records would keep it alive.
+        logger.log(level, "%s", _Lazy(
+            _close_line, error_code, code, reason_phrase, transmit, kind,
+            local, self._peer_addr, before_setup, self._is_wt,
+            self._remote_role))
 
     def _note_peer_address(self) -> None:
         """Keep the peer's address while the transport can report it."""
@@ -4820,23 +4852,23 @@ class _MOQTSessionMixin:
             f"refusing to send {name} (type 0x{int(msg.type):02x}): "
             f"not defined by draft-{draft}")
 
-    def _msgstr(self, msg) -> str:
-        """A message rendered for logs, parameters named at this session's draft."""
+    def _msgstr(self, msg) -> Any:
+        """A log argument for a message, rendered when written, parameters
+        named at this session's draft."""
         describe = getattr(msg, 'describe', None)
         if describe is None:
-            return str(msg)
-        return describe(getattr(self, '_profile', None))
+            return msg
+        return _Lazy(describe, getattr(self, '_profile', None))
 
     def _log_send(self, msg: MOQTMessage) -> None:
-        """The one INFO line for a control message as it is written."""
+        """The DEBUG line for a control message as it is written."""
         if self._observer is not None:
             self._observer.sent(self, msg)
-        if not control_log.isEnabledFor(logging.INFO):
-            return
-        line = f"MOQT send: {self._msgstr(msg)}"
         if isinstance(msg, (Setup, ClientSetup, ServerSetup)):
-            line += f" draft-{self.negotiated_draft}"
-        control_log.info(line)
+            control_log.debug("MOQT send: %s draft-%s", self._msgstr(msg),
+                              self.negotiated_draft)
+        else:
+            control_log.debug("MOQT send: %s", self._msgstr(msg))
 
     def send_control_message(self, msg: MOQTMessage) -> None:
         """Serialize and send a MoQT control message on the control
@@ -4881,7 +4913,7 @@ class _MOQTSessionMixin:
             return
         buf = msg.serialize(prof=self._profile)
         self._log_send(msg)
-        control_log.debug(f"QUIC send: control message: {buf.tell()} bytes")
+        control_log.debug("QUIC send: control message: %s bytes", buf.tell())
         self._quic.send_stream_data(
             stream_id=self._control_write_stream_id,
             data=buf.data,
@@ -5162,9 +5194,15 @@ class _MOQTSessionMixin:
 
     def _on_setup_complete(self) -> None:
         cn = self._peer_cn()
+        self._note_peer_address()
+        addr = self._peer_addr
+        peer = ""
+        if addr:
+            host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
+            peer = f" from {host}:{addr[1]}"
         logger.info(f"MOQT session: setup complete: "
                     f"draft-{self.negotiated_draft} "
-                    f"({'WT' if self._is_wt else 'raw QUIC'})"
+                    f"({'WT' if self._is_wt else 'raw QUIC'}){peer}"
                     f"{f' peer CN={cn}' if cn else ''}")
         self._sched = self.stream_scheduling
         band = self.data_stream_band(128)
@@ -7548,8 +7586,6 @@ class _MOQTSessionMixin:
             self._control_msg_overrides[alias] = handler
 
     async def _handle_server_setup(self, msg: ServerSetup) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
-
         if not self._is_client:
             error = "MOQT event: received SERVER_SETUP message as server"
             control_log.debug(error)
@@ -7581,7 +7617,6 @@ class _MOQTSessionMixin:
             self._moqt_session_setup.set_result(True)
 
     async def _handle_client_setup(self, msg: ClientSetup) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # Send SERVER_SETUP in response
         if self._is_client:
             error = "MOQT event: received CLIENT_SETUP message as client"
@@ -7615,18 +7650,18 @@ class _MOQTSessionMixin:
 
     async def _handle_subscribe(self, msg: Subscribe) -> None:
         """Refuse a SUBSCRIBE no published track or app handler took."""
-        control_log.debug(f"MOQT receive: {self._msgstr(msg)}")
+        reason = "track does not exist"
+        logger.info("MOQT: refusing %s %s: %s", type(msg).__name__,
+                    msg.request_id, reason)
         self.subscribe_error(msg.request_id,
                              error_code=RequestErrorCode.DOES_NOT_EXIST,
-                             reason="track does not exist")
+                             reason=reason)
 
     async def _handle_publish_namespace(self, msg: PublishNamespace) -> None:
-        control_log.debug(f"MOQT receive: {self._msgstr(msg)}")
         self.publish_namespace_ok(msg)
         # Handle subscription update
 
     async def _handle_subscribe_ok(self, msg: SubscribeOk) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         if msg.request_id in self._subscriptions:
             self._subscriptions[msg.request_id].append(msg)
         # The publisher's alias assignment is authoritative — SUBSCRIBE
@@ -7638,7 +7673,6 @@ class _MOQTSessionMixin:
         self._resolve_request(msg.request_id, msg)
 
     async def _handle_publish_namespace_done(self, msg: PublishNamespaceDone) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # Publisher is releasing the namespace — for subscribers whose
         # only interest is this namespace, that's a clean end-of-track
         # signal. Close the session so bench tools exit promptly
@@ -7647,15 +7681,14 @@ class _MOQTSessionMixin:
                             "publisher namespace done")
 
     async def _handle_publish_namespace_cancel(self, msg: PublishNamespaceCancel) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # Handle announcement cancellation
+        pass
 
     async def _handle_unsubscribe(self, msg: Unsubscribe) -> None:
         """Publisher-side: subscriber wants out. Retire the alias we
         issued and notify the owner, which owns the data streams.
         Receive-side state is keyed by the peer's aliases, a different
         number space, and is left alone."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         self._subscriptions.pop(msg.request_id, None)
         # d18 has no UNSUBSCRIBE; there the same news arrives as a
         # terminated request stream. Both reach the owner the same way.
@@ -7859,7 +7892,6 @@ class _MOQTSessionMixin:
     async def _handle_max_request_id(self, msg: MaxSubscribeId) -> None:
         """§9.5: the peer raised the ceiling on our request ids; it
         MUST only increase."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         new = int(msg.request_id)
         if (self._peer_request_limit is not None
                 and new <= self._peer_request_limit):
@@ -7870,11 +7902,10 @@ class _MOQTSessionMixin:
         self._requests_blocked_sent = False
 
     async def _handle_subscribes_blocked(self, msg: SubscribesBlocked) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # Handle subscribes blocked notification
+        pass
 
     async def _handle_track_status(self, msg: TrackStatus) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # §10.14: the receiver MUST answer with exactly one
         # TRACK_STATUS_OK or REQUEST_ERROR. A session with no track
         # knowledge answers honestly rather than hanging the peer;
@@ -7888,7 +7919,6 @@ class _MOQTSessionMixin:
         self._send_reply(msg.request_id, err, fin=True)
 
     async def _handle_goaway(self, msg: GoAway) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # §10.4: only a server may carry a New Session URI. One GOAWAY per
         # stream is enforced in _on_control_data.
         if not self._is_client and msg.new_session_uri:
@@ -7903,7 +7933,6 @@ class _MOQTSessionMixin:
         return msg.request_id not in self._peer_requests
 
     async def _handle_subscribe_namespace(self, msg: SubscribeNamespace) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         if self._cancelled_unhandled(msg):
             return
         stream_id = self._bidi_streams.get(msg.request_id)
@@ -7928,7 +7957,6 @@ class _MOQTSessionMixin:
         attached track under the prefix, then each one attached while it
         stays open. An app that registers its own handler for this type
         answers instead."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         if self._cancelled_unhandled(msg):
             return
         self.subscribe_tracks_ok(msg)
@@ -7978,7 +8006,6 @@ class _MOQTSessionMixin:
         """PUBLISH_SKIPPED (PUBLISH_BLOCKED at d18): the peer will send no
         PUBLISH for a track under our SUBSCRIBE_TRACKS, so SUBSCRIBE to it
         explicitly (d22 §3.6.3)."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         entry = (None if msg.request_id is None
                  else (self._tracks_requests or {}).get(msg.request_id))
         if entry is None:
@@ -8014,7 +8041,6 @@ class _MOQTSessionMixin:
                              f"{e}")
 
     async def _handle_publish(self, msg: Publish) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         route = (self._publish_route(msg.track_namespace)
                  if self._publish_routes else None)
         if route is None:
@@ -8040,7 +8066,6 @@ class _MOQTSessionMixin:
         REQUEST_OK on the request's stream, so nothing else resolves
         the sender's future — without this an awaited publish() waits
         out its whole timeout on an offer that was accepted."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         self._resolve_request(msg.request_id, msg)
 
     async def _handle_fetch(self, msg: Fetch) -> None:
@@ -8050,7 +8075,6 @@ class _MOQTSessionMixin:
         (INVALID_JOINING_REQUEST_ID, §10.12.2); a standalone one is
         refused NOT_SUPPORTED. Override via register_handler(FETCH, ...)
         to serve others (see serve_fetch())."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         if _is_joining(msg.fetch_type):
             code, reason = (RequestErrorCode.INVALID_JOINING_REQUEST_ID,
                             "no such subscription")
@@ -8063,18 +8087,15 @@ class _MOQTSessionMixin:
     async def _handle_fetch_cancel(self, msg: FetchCancel) -> None:
         """d16 FETCH_CANCEL for a fetch we serve: reset its stream
         and tell the request's owner."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         self._notify_request_cancelled(msg.request_id, "FETCH_CANCEL")
 
     async def _handle_fetch_ok(self, msg: FetchOk) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         self._resolve_request(msg.request_id, msg)
         self._fetch_answered(msg.request_id, error=False)
 
     # Data handlers need full update - stream reader in progress
     async def _handle_subgroup_header(self, msg: SubgroupHeader, buf: Buffer) -> None:
         """Handle subgroup header message."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         # Process subgroup header -
         if self._track_aliases.get(msg.track_alias) is None:
             logger.warning(f"MOQT: unrecognized track alias: {msg.track_alias}")
@@ -8084,11 +8105,9 @@ class _MOQTSessionMixin:
         inline in _moqt_handle_data_stream — unknown request_ids are
         rejected at the stream level via STOP_SENDING. Kept here for
         registry completeness so user overrides can hook in."""
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         return
 
     async def _handle_request_ok(self, msg: RequestOk) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         status = msg.request_id in self._track_status_requests
         self._track_status_requests.discard(msg.request_id)
         if msg.track_properties and not status:
@@ -8100,7 +8119,6 @@ class _MOQTSessionMixin:
         self._resolve_request(msg.request_id, msg)
 
     async def _handle_request_error(self, msg: RequestError) -> None:
-        control_log.debug(f"MOQT event: handle {self._msgstr(msg)}")
         self._track_status_requests.discard(msg.request_id)
         self._resolve_request(msg.request_id, msg)
         self._fetch_answered(msg.request_id, error=True)
@@ -8113,15 +8131,13 @@ class _MOQTSessionMixin:
                 f"Redirect names a track for a {kind[0].__name__}")
 
     async def _handle_namespace(self, msg) -> None:
-        control_log.debug(f"MOQT event: handle Namespace: {self._msgstr(msg)}")
         self._queue_announcement(self._namespace_announcements, msg,
                                  "NAMESPACE")
 
     async def _handle_namespace_done(self, msg) -> None:
-        control_log.debug(f"MOQT event: handle NamespaceDone: {self._msgstr(msg)}")
+        pass
 
     async def _handle_request_update(self, msg: RequestUpdate) -> None:
-        control_log.debug(f"MOQT event: handle RequestUpdate: {self._msgstr(msg)}")
         d20 = self._profile.param_table >= 20
         existing = msg.existing_request_id
         held = self._peer_requests.get(existing)
@@ -8153,7 +8169,6 @@ class _MOQTSessionMixin:
         sends its own SETUP on its control write-uni (the client at
         session init, the server on binding the control read-uni). On
         receipt of the peer's SETUP the session is established."""
-        control_log.debug(f"MOQT event: handle d18 Setup: {self._msgstr(msg)}")
         # One SETUP per direction (§10.3). The flag is set synchronously
         # at first entry, closing the reentry window two pipelined SETUP
         # handler tasks would otherwise share while the server's
@@ -8208,7 +8223,6 @@ class _MOQTSessionMixin:
     async def _handle_publish_state_notify(self, msg) -> None:
         """PUBLISH_STATE_NOTIFY (d20 §10.10) is informative and never
         answered; register_handler() takes it to act on it."""
-        control_log.debug(f"MOQT receive: {self._msgstr(msg)}")
 
     # MoQT message classes for serialize/deserialize, message handler methods (unbound)
     # Each draft's table is built once at class-definition time and is

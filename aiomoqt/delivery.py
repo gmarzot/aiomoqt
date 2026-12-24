@@ -1740,7 +1740,7 @@ class SendLane:
     def _expires(self, item) -> bool:
         """`item` is past the deadline: drop it (§8), else the peer is too
         far behind."""
-        if not self.may_expire:
+        if not self.may_expire and not self._too_far:
             self._too_far_behind(
                 f"{time.monotonic() - item[3]:.2f} s behind (limit "
                 f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "

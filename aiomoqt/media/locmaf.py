@@ -1332,6 +1332,6 @@ class LocmafTrackSubscriber(LocTrackSubscriber):
             return self.decoder.push(group_id, msg.object_id, msg.payload)
         except LocmafMalformed as e:
             self.objects_rejected += 1
-            logger.log(TRACE, f"LOCMAF {self.trackname}: g{group_id} "
-                              f"o{msg.object_id} rejected: {e}")
+            logger.log(TRACE, "LOCMAF %s: g%s o%s rejected: %s",
+                       self.trackname, group_id, msg.object_id, e)
             return None
