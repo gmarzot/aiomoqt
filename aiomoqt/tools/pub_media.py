@@ -2264,8 +2264,9 @@ class _PubMetrics:
     media track outbound-track (what this session was sent) and
     media-source (what the source gives: the catalog entry's codec,
     bitrate, frame size and rate, `sources`' members over those, and the
-    frames and key frames sent). With `simulate`, a frame rate modelled
-    from the object rate where the source gives none."""
+    frames and key frames sent); and the session's requests since it
+    began. With `simulate`, a frame rate modelled from the object rate
+    where the source gives none."""
 
     def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
                  simulate: bool = False,
@@ -2283,6 +2284,7 @@ class _PubMetrics:
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
         sid, n = self.sessions.id, self.n
+        sets += analytics.request_sets(self.session, n, now_ms)
         for name, row in self.sent.take(self.pub.tracks).items():
             track = self.pub.tracks.get(name)
             if track is None:

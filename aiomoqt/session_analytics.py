@@ -5,7 +5,8 @@ The server end of a session serves its peer Metric Reports
 in the reserved `.session` namespace, as MOQTPeer.session_analytics, a
 SessionAnalytics, sets out. The reporter is a relay. A report holds the
 `session` set with the session UID; a full one also the `transport` set
-(media.analytics.SessionSets) and the sets SessionAnalytics.sets adds. The
+(media.analytics.SessionSets), the `requests` sets of the session's
+`request_stats` and the sets SessionAnalytics.sets adds. The
 peer's report request (`session.peer_report_request`) picks among those
 and can lengthen the interval. Set ids carry the session's number N. The
 name is provisional.
@@ -32,7 +33,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
-from .media.analytics import REPORT_VERSION, SessionSets, new_reporter_id
+from .media.analytics import (REPORT_VERSION, SessionSets, new_reporter_id,
+                              request_sets)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
 
@@ -74,12 +76,17 @@ def report_request(body: bytes) -> Any:
         return None
 
 
+# Sets a report builds itself; any other asked for comes from `sets`.
+_OWN_SETS = frozenset(("session", "transport", "requests"))
+
+
 @dataclass
 class SessionAnalytics:
     """What a server's `.session/analytics` track carries, and how."""
     # sets(session, n, now_ms): the sets a full report adds for session n.
     sets: Optional[Callable[[Any, int, int], List[Dict[str, Any]]]] = None
-    # The transport set and `sets` too; else the session set alone.
+    # The transport and requests sets and `sets` too; else the session set
+    # alone.
     full: bool = False
     interval: float = REPORT_INTERVAL_S
     # A report that fits a datagram goes as one, the rest on streams.
@@ -134,8 +141,10 @@ class AnalyticsTrack(MetricsTrack):
         # The session and transport sets from one path read, made on
         # first use.
         self.sessions: Optional[SessionSets] = None
-        self._transport = False
+        self._transport = self._requests = False
         self._more: Optional[Callable] = None
+        # The set types the peer's request names; None: all we give.
+        self._wanted: Optional[frozenset] = None
         # The peer's request last applied.
         self._request: Optional[Dict[str, Any]] = None
         self._apply(None)
@@ -152,9 +161,9 @@ class AnalyticsTrack(MetricsTrack):
         self._object = 0
 
     def _apply(self, request: Optional[Dict[str, Any]]) -> None:
-        """Follow the peer's report request: the `session` set and those
-        of `transport` and `subscription` it asks for, else
-        SessionAnalytics.full's; the longer of its interval and ours."""
+        """Follow the peer's report request: the `session` set, and of the
+        others only the types it names, else SessionAnalytics.full's; the
+        longer of its interval and ours."""
         serve = self._serve
         self._request = request
         asked = interval = None
@@ -163,14 +172,19 @@ class AnalyticsTrack(MetricsTrack):
             interval = request.get("reportInterval")
         if (asked.__class__ is list and asked
                 and all(name.__class__ is str for name in asked)):
-            transport = "transport" in asked
-            more = "subscription" in asked
+            wanted = frozenset(asked)
+            transport = "transport" in wanted
+            requests = "requests" in wanted
+            more = not wanted <= _OWN_SETS
         else:
-            transport = more = serve.full
+            wanted = None
+            transport = requests = more = serve.full
         if transport and self.sessions is None:
             self.sessions = SessionSets(self._served, self.n)
         self._transport = transport
+        self._requests = requests
         self._more = serve.sets if more else None
+        self._wanted = wanted
         self.interval = serve.interval
         if interval.__class__ is int and interval > 0:
             self.interval = max(serve.interval, interval / 1000)
@@ -268,6 +282,20 @@ class AnalyticsTrack(MetricsTrack):
         session = self._served
         if session.peer_report_request is not self._request:
             self._apply(session.peer_report_request)
+        sets = self._measure(session, now_ms)
+        self._sets = len(sets)
+        self._group = max(now_ms, self._group + 1)
+        report = {"version": REPORT_VERSION, "reporter": self.reporter,
+                  "generatedAt": now_ms, "sequence": self.sent}
+        # Every report is complete, so each carries the request.
+        if session.report_request is not None:
+            report["reportRequest"] = session.report_request
+        report["sets"] = sets
+        return report
+
+    def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
+        """The report's metric sets, as the peer's request last applied
+        picks them."""
         minimal = self._serve.minimal
         if self._transport and not minimal:
             # One path read for both sets.
@@ -280,25 +308,31 @@ class AnalyticsTrack(MetricsTrack):
             if self._uid is not None:
                 own["sessionUid"] = self._uid
             sets = [own]
+        if self._requests and not minimal:
+            sets += request_sets(session, self.n, now_ms)
         if self._more is not None and not minimal:
-            sets += self._more(session, self.n, now_ms)
+            more = self._more(session, self.n, now_ms)
+            wanted = self._wanted
+            if wanted is not None:
+                more = [s for s in more if s["type"] in wanted]
+            sets += more
         if session._goaway_sent and own["state"] == "established":
             own["state"] = "draining"
-        self._sets = len(sets)
-        self._group = max(now_ms, self._group + 1)
-        report = {"version": REPORT_VERSION, "reporter": self.reporter,
-                  "generatedAt": now_ms, "sequence": self.sent}
-        # Every report is complete, so each carries the request.
-        if session.report_request is not None:
-            report["reportRequest"] = session.report_request
-        report["sets"] = sets
-        return report
+        return sets
 
 
 class AnalyticsOffer(AnalyticsTrack):
     """A client's own `.session/analytics`, PUBLISHed to the server that
     asked for its reports. Not routed by name: the server's SUBSCRIBEs go
-    to the served AnalyticsTrack."""
+    to the served AnalyticsTrack. Once the server withdraws its request,
+    it goes on only to carry the client's own (`report_request`), in
+    reports without metric sets."""
+
+    def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
+        # Made only once asked: no request now is a withdrawn one.
+        if self._request is None:
+            return []
+        return super()._measure(session, now_ms)
 
     def attach(self, session: Any = None) -> None:
         """Replies and updates reach it by request; SUBSCRIBEs do not."""

@@ -20,7 +20,8 @@ from aiomoqt.tools import relay_events
 from aiomoqt.tools.relay_events import (MAX_NAME, MAX_TEXT, READ_TEXT,
                                         RelayEvents, safe_name, safe_namespace)
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import (MOQTException, MOQTRequestError, SessionCloseCode,
+from aiomoqt.types import (GroupOrder, MOQTException, MOQTRequestError,
+                           ParamType, RequestErrorCode, SessionCloseCode,
                            SetupParamType)
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import (get_log_level, set_log_handler,
@@ -337,6 +338,16 @@ async def test_reports(monkeypatch):
         f"outbound-track:2:{sub_req}", sub_req, "active", False, 128, 0)
     assert 0 <= sent["firstObjectTime"] < 5
     assert sent["deliveryStallThreshold"] == 10 and "forward" not in sent
+    assert {s["id"] for s in sets.values() if s["type"] == "requests"} == {
+        "requests:1:publish:incoming", "requests:2:subscribe:incoming"}
+    for n, kind in ((1, "publish"), (2, "subscribe")):
+        rq = sets[f"requests:{n}:{kind}:incoming"]
+        assert (rq["kind"], rq["direction"], rq["sessionId"]) == (
+            kind, "incoming", f"session:{n}")
+        assert tuple(rq[k] for k in ("count", "succeeded", "failed",
+                                     "cancelled", "active")) == (1, 1, 0, 0, 0)
+        assert rq["responseTime"]["count"] == 1 and "errorCodes" not in rq
+        assert "ended" not in rq
     assert "127.0.0.1" not in json.dumps(c.reports())
     assert not [e for e, _ in c.events() if e.endswith("_STATS")]
 
@@ -352,6 +363,8 @@ async def test_reports_have_the_final_sets(monkeypatch):
             await until_published(_NS, ["video"])
             async with connect() as sub:
                 viewer = await _sub(sub, "video", 3)
+                with pytest.raises(MOQTRequestError):
+                    await sub.subscribe("otlp/none", "t", wait_response=True)
                 await events.report()
                 sub.unsubscribe(viewer.request_id)
                 await asyncio.sleep(0.2)
@@ -376,8 +389,15 @@ async def test_reports_have_the_final_sets(monkeypatch):
     assert (s["state"], s["ended"], s["errorCode"], s["reason"]) == (
         "closed", True, 3, "see [address]")
     assert closed["transport:2"]["ended"] is True
+    requests = "requests:2:subscribe:incoming"
+    assert "ended" not in left[requests]
+    final = closed[requests]
+    assert final["ended"] is True
+    assert tuple(final[k] for k in ("count", "succeeded", "failed",
+                                    "cancelled", "active")) == (2, 1, 1, 0, 0)
+    assert final["errorCodes"] == [[int(RequestErrorCode.DOES_NOT_EXIST), 1]]
     assert "session:2" not in _sets(c, 3)
-    for id_ in ("session:2", f"subscription:2:{req}"):
+    for id_ in ("session:2", f"subscription:2:{req}", requests):
         reported = [x for x in _every_set(c) if x["id"] == id_]
         assert [x.get("ended", False) for x in reported][-1] is True
         assert sum(x.get("ended", False) for x in reported) == 1
@@ -406,6 +426,38 @@ async def test_a_paused_subscription(monkeypatch):
     assert paused["paused"] is True and paused["totalPauseTime"] >= 0.25
     assert resumed["paused"] is False
     assert resumed["totalPauseTime"] >= paused["totalPauseTime"]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_each_subscription_has_the_values_in_effect(use_quic,
+                                                          monkeypatch):
+    """Two subscriptions of one viewer: one asks for neither priority nor
+    group order, of a track its publisher sends Descending; the other at
+    priority 7, then 9 by REQUEST_UPDATE, of an Ascending one."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch, use_quic) as (events, connect), \
+                connect() as pub, connect() as sub:
+            for name, props in (("down", {0x22: int(GroupOrder.DESCENDING)}),
+                                ("up", None)):
+                await _Prod(pub, _NS, name, track_properties=props).publish()
+            await until_published(_NS, ["down", "up"])
+            down = await _sub(sub, "down", 1)
+            up = SubscribedTrack(sub, _NS, "up")
+            await up.subscribe(timeout=5.0, priority=7)
+            await events.report()
+            await sub.request_update(up.request_id, parameters={
+                ParamType.SUBSCRIBER_PRIORITY: 9}, wait_response=True)
+            await events.report()
+            await _until(lambda: len(c.reports()) == 2)
+
+    def in_effect(report, req):
+        s = _sets(c, report)[f"subscription:2:{req}"]
+        return s["priority"], s["groupOrder"]
+    assert in_effect(0, down.request_id) == (128, "descending")
+    assert in_effect(0, up.request_id) == (7, "ascending")
+    assert in_effect(1, down.request_id) == (128, "descending")
+    assert in_effect(1, up.request_id) == (9, "ascending")
 
 
 @requires_certs
