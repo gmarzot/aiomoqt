@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import random
 import re
 import socket
 import weakref
@@ -24,7 +25,7 @@ from aiomoqt.session_analytics import (
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import (
     STREAM_BAND_PADDING, GroupOrder, MOQTRequestError, MOQTStreamStopped,
     RequestErrorCode,
@@ -441,6 +442,28 @@ async def test_sent_counts_with_trace_subscribers(monkeypatch):
     (s,) = relay._subscription_sets(session, 1, 5)
     assert (s["objectsSent"], s["bytesSent"]) == (7, 700)
     assert s["objectsDropped"] == s["queuedObjects"] == 0
+
+
+async def test_subscription_sets_from_the_sample_have_its_time(monkeypatch):
+    """Read from the live sample: its wall time, never after the report's;
+    read at once: the report's."""
+    from aiomoqt.tools.relay_sampler import DownRec, Sample
+    session = _fake_session()
+    d = relay._Downstream(session, 2, 2)
+    d.key = ((b"a",), b"t")
+    session._prio_holders = {d: 0}
+    now = 1_797_800_002_000
+    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    sample = Sample(t=50.0, wall=1_797_800_000.25)
+    sample.by_session[id(session)] = [DownRec(
+        key=d.key, sid=id(session), n=1, request_id=2, objects=4,
+        fixed=("subscription:1:2", {"sessionId": "session:1",
+                                    "requestId": 2}))]
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+    (s,) = relay._subscription_sets(session, 1, now)
+    assert (s["timestamp"], s["queuedObjects"]) == (1_797_800_000_250, 4)
+    sample.wall = now / 1000 + 1
+    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
 
 
 async def test_pacing():
@@ -1137,6 +1160,47 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
             f"{session.session_uid:016x}")
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_transport_rates_over_the_set_times_hold(monkeypatch,
+                                                       use_quic):
+    """A publisher at a steady 400 kb/s of payload follows its session's
+    full reports while another reader refreshes the relay's path figures
+    at times of its own, as status.json and --otlp do: the rate between
+    consecutive transport sets, bytes over timestamps, stays near the
+    mean."""
+    async with (_relay(monkeypatch, 22, use_quic, sets="full") as connect,
+                connect() as pub, connect() as sub):
+        PublishedTrack(pub, namespace="rate/a", trackname="t",
+                       object_size=500, group_size=50, rate=100).attach()
+        await pub.publish_namespace(namespace="rate/a", wait_response=True)
+        await _Viewer(sub).watch("rate/a")
+        own = await _Viewer(pub).follow()
+        end = _server_side(connect, own)
+        pick = random.Random(7).uniform
+
+        async def other_reader():
+            while True:
+                await asyncio.sleep(pick(0.1, 1.5))
+                end._path_stats()
+        reader = asyncio.ensure_future(other_reader())
+        try:
+            await own.next(13)
+        finally:
+            reader.cancel()
+    # Past the first reports, which can hold the handshake's figures.
+    points = [(t["timestamp"], t["bytesReceived"]) for r in own.reports[2:]
+              for t in check_report(r)["transport"]]
+    (t0, b0), (t1, b1) = points[0], points[-1]
+    # Bits per ms: kb/s.
+    mean = (b1 - b0) * 8 / (t1 - t0)
+    # Over short spans one object more or less is a large share.
+    rates = [round((b - pb) * 8 / (t - pt)) for (pt, pb), (t, b)
+             in zip(points, points[1:]) if t - pt >= 600]
+    assert 380 < mean < 650 and len(rates) >= 4, (mean, rates)
+    assert all(0.7 * mean < r < 1.3 * mean for r in rates), (mean, rates)
 
 
 def _streams_served(connect, v):

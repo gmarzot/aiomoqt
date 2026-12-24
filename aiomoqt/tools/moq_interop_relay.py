@@ -8774,6 +8774,12 @@ def _live_sample():
     return None if _sampler is None else _sampler.live()
 
 
+def _sample_ms(sample, now_ms: int) -> int:
+    """A metric set's timestamp for members read from `sample`: its wall
+    time in ms, never after `now_ms`."""
+    return min(now_ms, int(sample.wall * 1000))
+
+
 class _RelayHealth:
     """The guard's inputs besides loop lag, relay-wide, each over the last
     ANALYTICS_WINDOW_S of calls, from the health record of `sample()`, the
@@ -9277,8 +9283,8 @@ def _queued_payload(lane):
 def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
     """The `subscription` sets of session `n`'s own subscriptions, for its
     `.session/analytics` track, with the members its --otlp reports carry:
-    from the live sample, else read from the session's own table of what
-    it is served. Counts nothing."""
+    from the live sample, stamped with its time, else read now from the
+    session's own table of what it is served. Counts nothing."""
     sample = _live_sample()
     recs = None if sample is None else sample.by_session.get(id(session))
     if recs is None:
@@ -9286,10 +9292,13 @@ def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
         recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n)
                 for d in list(session._prio_holders or ())
                 if d.__class__ is _Downstream]
+        at = now_ms
+    else:
+        at = _sample_ms(sample, now_ms)
     sets = []
     for d in recs:
         fixed = d.fixed
-        s = {"type": "subscription", "id": fixed[0], "timestamp": now_ms,
+        s = {"type": "subscription", "id": fixed[0], "timestamp": at,
              **fixed[1], "state": "active", "paused": not d.forward,
              "priority": d.priority}
         order = _GROUP_ORDERS.get(d.group_order)
@@ -10102,7 +10111,8 @@ def _report_members(session, request_id, key, sending, sub) -> tuple:
     sends (`sub` once known), and the members the relay measures of its
     `outbound-track` and `subscription` sets. Of one it receives, the
     track's counters for its `inbound-track` set, on the request that feeds
-    the track. From the live sample; one it does not hold is read now."""
+    the track. From the live sample, with its time in ms as `timestamp` in
+    each members dict; one it does not hold is read now, without."""
     sample = _live_sample()
     if not sending:
         rec = None if sample is None else sample.tracks.get(key)
@@ -10110,7 +10120,8 @@ def _report_members(session, request_id, key, sending, sub) -> tuple:
             if rec.feed_sid != id(session) or rec.feed_rid != request_id:
                 return None, {}, {}
             return None, {"objectsReceived": rec.objects_in,
-                          "bytesReceived": rec.bytes_in}, {}
+                          "bytesReceived": rec.bytes_in,
+                          "timestamp": int(sample.wall * 1000)}, {}
         track = _tracks.get(key)
         feed = None if track is None else _upstream_request(track)
         if feed is None or feed[0] is not session or feed[1] != request_id:
@@ -10127,7 +10138,9 @@ def _report_members(session, request_id, key, sending, sub) -> tuple:
         if sub is None:
             return None, {}, {}
         rec = _relay_sampler().down(sub, _tracks.get(key), key, None)
+        return (sub, *_sub_members(rec))
     track, subscription = _sub_members(rec)
+    track["timestamp"] = subscription["timestamp"] = int(sample.wall * 1000)
     return sub, track, subscription
 
 
@@ -10170,10 +10183,11 @@ def _resident_memory():
 
 class _RelaySets:
     """For --otlp reports, from the live sample or one taken now: the
-    members of the `relay` set the relay measures, and its `relay-track`
-    and `relay-link` sets, awaiting `turn()` before each track. `served`
-    maps a track's key to the sessions it is sent to, other relays' aside,
-    and `live_drops` to the objects its live subscriptions dropped and
+    members of the `relay` set the relay measures, the sample's time in ms
+    as `timestamp`, and its `relay-track` and `relay-link` sets, stamped
+    with it, awaiting `turn()` before each track. `served` maps a track's
+    key to the sessions it is sent to, other relays' aside, and
+    `live_drops` to the objects its live subscriptions dropped and
     expired. A track gone since the last report is reported once more,
     ended, from the track if it is still about, else as last reported; its
     payload counts stay in the relay's."""
@@ -10190,13 +10204,14 @@ class _RelaySets:
     async def __call__(self, now_ms: int, served: dict, turn,
                        live_drops: dict) -> tuple:
         sample = _live_sample() or _relay_sampler().take()
+        at = _sample_ms(sample, now_ms)
         found = sample.sessions
         sets, held = [], {}
         bytes_in = bytes_out = subscriptions = dropped = expired = 0
         publishers = set()
         for key, t in list(sample.tracks.items()):
             await turn()
-            s = self._track_set(t, found, now_ms, len(served.get(key, ())),
+            s = self._track_set(t, found, at, len(served.get(key, ())),
                                 live_drops.get(key, (0, 0)))
             held[t.ident] = (t.created, s)
             sets.append(s)
@@ -10216,7 +10231,7 @@ class _RelaySets:
             t = sample.gone.get(k)
             final = (dict(last, subscribers=0)
                      if t is None or t.created != created
-                     else self._track_set(t, found, now_ms, 0, (0, 0)))
+                     else self._track_set(t, found, at, 0, (0, 0)))
             final["ended"] = True
             self.gone_in += final.get("bytesReceived", 0)
             self.gone_out += final.get("bytesSent", 0)
@@ -10228,14 +10243,15 @@ class _RelaySets:
             await turn()
             publishers.update(sid for sid in space.holders
                               if not found[sid].relay_peer)
-        sets.extend(self._links(sample.links, now_ms))
+        sets.extend(self._links(sample.links, at))
         return {
+            "timestamp": at,
             "subscriptions": subscriptions, "publishers": len(publishers),
             "tracks": len(held), "bytesReceived": self.gone_in + bytes_in,
             "bytesSent": self.gone_out + bytes_out,
             "objectsDropped": self.gone_dropped + dropped,
             "objectsExpired": self.gone_expired + expired,
-            "totalCpuTime": round(time.process_time(), 3),
+            "totalCpuTime": round(sample.health.process_cpu, 3),
             "cpuCapacity": self.cpus,
             "residentMemory": _resident_memory()}, sets
 

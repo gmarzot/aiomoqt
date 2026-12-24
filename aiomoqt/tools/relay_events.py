@@ -710,12 +710,15 @@ class _Observer:
                            ) -> List[Dict[str, Any]]:
         """A subscription's `outbound-track` or `inbound-track` set and its
         `subscription` set; ended with `end`, (state, error code,
-        reason)."""
+        reason). Each is stamped with its measured members' time, and the
+        pause time is taken at the subscription set's."""
         n = self.id
         kind = "outbound-track" if r.sending else "inbound-track"
         track_id = label(kind, n, r.req)
         r.sub, track, sub = self.events.members(session, r.req, r.key,
                                                 r.sending, r.sub)
+        track_at = min(now_ms, track.pop("timestamp", now_ms))
+        sub_at = min(now_ms, sub.pop("timestamp", now_ms))
         ns, name = track_names(r.key)
         where = {"namespace": ns, "trackName": name,
                  "sessionId": label("session", n)}
@@ -723,12 +726,13 @@ class _Observer:
             track = {**track, "subscriptions": 0 if end else 1}
         paused_s = r.paused_s
         if r.paused_at is not None:
-            paused_s += time.monotonic() - r.paused_at
+            paused_s += max(0.0, time.monotonic() - (now_ms - sub_at) / 1000
+                            - r.paused_at)
         first = (None if r.first_at is None or r.established is None
                  else round(max(r.first_at - r.established, 0.0), 6))
-        out = [metric_set(kind, track_id, now_ms, **where, **track),
+        out = [metric_set(kind, track_id, track_at, **where, **track),
                metric_set("subscription", label("subscription", n, r.req),
-                          now_ms, **where, trackId=track_id, requestId=r.req,
+                          sub_at, **where, trackId=track_id, requestId=r.req,
                           state="active" if end is None else end[0],
                           paused=r.paused, priority=r.prio,
                           groupOrder=_ORDERS.get(r.order),
@@ -846,10 +850,11 @@ class RelayEvents:
     measures and its other relay-wide sets; `served` maps a track's key to
     the sessions it is sent to, other relays' aside, `dropped` to the
     objects its live subscriptions dropped and of them expired, and
-    `turn()` is awaited between its steps. `client_address` is "full",
-    "prefix" or "none"; `session_uid` puts each session's SESSION_UID on
-    its events and in its `session` set. `level`, the relay's analytics
-    level, spaces and trims the reports."""
+    `turn()` is awaited between its steps. Members read before the report
+    carry their time in ms as `timestamp`: their set's. `client_address` is
+    "full", "prefix" or "none"; `session_uid` puts each session's
+    SESSION_UID on its events and in its `session` set. `level`, the
+    relay's analytics level, spaces and trims the reports."""
 
     def __init__(self, to: Optional[Settings], *, port: int, version: str,
                  ids: Iterator[int], counters: Callable,
@@ -1139,7 +1144,8 @@ class RelayEvents:
             members, relay_sets = {}, []
         await self.turn()
         relay = _Group((metric_set(
-            "relay", "relay:1", now_ms, name=self.name,
+            "relay", "relay:1", min(now_ms, members.pop("timestamp", now_ms)),
+            name=self.name,
             software=f"{SERVICE_NAME} {self.version}",
             startedAt=int(self.started * 1000), sessions=sessions,
             subscribers=len(viewers), queuedBytes=queued, **members,

@@ -230,6 +230,51 @@ def test_pause_time_and_a_goaway():
     assert _report(events)["session:1"]["state"] == "draining"
 
 
+def test_members_read_before_the_report_stamp_their_sets():
+    """Members that carry their time (those from the relay's sample) stamp
+    their sets with it, never later than the report, and the pause time
+    is taken then; the other sets have the report's time."""
+    at = [int(time.time() * 1000) - 1500]
+
+    def members(session, request_id, key, sending, sub):
+        sub, track, measured = _members(session, request_id, key, sending,
+                                        sub)
+        stamp = {"timestamp": at[0]}
+        return (sub, {**track, **stamp},
+                {**measured, **stamp} if measured else {})
+
+    async def relay_sets(now_ms, served, turn, dropped):
+        relay, sets = await _relay_sets(at[0], served, turn, dropped)
+        return {**relay, "timestamp": at[0]}, sets
+    events = _events(members=members, relay_sets=relay_sets)
+    s, o = _session(events, 1)
+    _subscribe(s, 4, forward=0)
+    o.requests[4].paused_at -= 10
+    up, _ = _session(events, 2)
+    up._is_client = True
+    up._observer.received(up, Publish(request_id=1, track_namespace=_NS,
+                                      track_name=b"video", track_alias=9,
+                                      group_order=2, forward=1))
+    up._observer.sent(up, PublishOk(request_id=1, forward=1, priority=7))
+    sampled = ("relay:1", "relay-track:live/show/video", "outbound-track:1:4",
+               "subscription:1:4", "inbound-track:2:1")
+    live = ("session:1", "transport:1", "session:2", "subscription:2:1")
+    before = int(time.time() * 1000)
+    sets = _report(events)
+    after = int(time.time() * 1000)
+    assert {i: sets[i]["timestamp"] for i in sampled} == dict.fromkeys(
+        sampled, at[0])
+    assert all(before <= sets[i]["timestamp"] <= after for i in live)
+    assert 8.3 < sets["subscription:1:4"]["totalPauseTime"] <= 8.51
+    at[0] = after + 60_000
+    before = int(time.time() * 1000)
+    sets = _report(events)
+    after = int(time.time() * 1000)
+    # The stub's relay-track set is its own.
+    assert all(before <= sets[i]["timestamp"] <= after
+               for i in sampled + live if not i.startswith("relay-track"))
+
+
 def test_a_subscription_that_ends_is_reported_once_more():
     events = _events()
     s, o = _session(events, 1)
@@ -505,6 +550,33 @@ def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
     assert out[-1]["ended"] is True and members["bytesReceived"] == 2000
     # A track gone keeps its drops in the relay's.
     assert (members["objectsDropped"], members["objectsExpired"]) == (14, 5)
+
+
+def test_the_relay_wide_sets_have_the_samples_time(monkeypatch):
+    """Stamped with the sample's wall time, never after the report's, with
+    the sample's CPU time."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import (HealthRec, LinkRec, Sample,
+                                             TrackRec, names_of)
+    key = (_NS, b"t")
+    sample = Sample(t=50.0, wall=1_797_800_000.25)
+    sample.tracks = {key: TrackRec(key=key, ident=1, names=names_of(key),
+                                   created=1_797_799_000.0)}
+    sample.links = [LinkRec(ref=1, state="established")]
+    sample.health = HealthRec(process_cpu=12.3456)
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+
+    async def turn():
+        pass
+    members, sets = asyncio.run(relay._RelaySets()(1_797_800_002_000, {},
+                                                   turn, {}))
+    assert (members["timestamp"], members["totalCpuTime"]) == (
+        1_797_800_000_250, 12.346)
+    assert [s["timestamp"] for s in sets] == [1_797_800_000_250] * 2
+    members, sets = asyncio.run(relay._RelaySets()(1_797_800_000_000, {},
+                                                   turn, {}))
+    assert {members["timestamp"], *(s["timestamp"] for s in sets)} == {
+        1_797_800_000_000}
 
 
 def test_no_first_object_time_for_datagrams(monkeypatch):

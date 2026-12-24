@@ -12,6 +12,7 @@ import math
 import re
 import signal
 import struct
+import time
 
 import pytest
 
@@ -208,6 +209,44 @@ def test_session_sets_ids_role_uid_and_a_new_path():
     assert sets(3000)[1]['id'] == 'transport:3:2'
     server = _Session(_is_client=False)
     assert analytics.SessionSets(server, 1)(0)[0]['role'] == 'server'
+
+
+def test_the_transport_set_is_stamped_when_picoquic_took_it(monkeypatch):
+    """At picoquic's time of the path stats (`time_us`), on the wall clock;
+    at the report time without one, and never later. The session set,
+    which takes nothing from them, at the report time."""
+    now = 1_797_800_000_000
+    mono_us = 7_000_000_000
+    monkeypatch.setattr(analytics, '_WALL_QUIC_TIME', False)
+    monkeypatch.setattr(time, 'clock_gettime_ns',
+                        lambda clock: mono_us * 1000, raising=False)
+    monkeypatch.setattr(time, 'CLOCK_MONOTONIC', 1, raising=False)
+    s = _Session(stats={'bytes_sent': 900, 'bytes_received': 5000,
+                        'lost': 0, 'time_us': mono_us - 1_500_000})
+    sets = analytics.SessionSets(s, 1)
+    session, transport = sets(now)
+    assert (session['timestamp'], transport['timestamp']) == (now, now - 1500)
+    for at in (None, 0, mono_us + 2_000_000):
+        s.stats = dict(s.stats, time_us=at)
+        assert sets(now)[1]['timestamp'] == now
+    s.stats = {}
+    assert sets(now)[1]['timestamp'] == now
+    # Windows: picoquic's time is wall-clock µs.
+    monkeypatch.setattr(analytics, '_WALL_QUIC_TIME', True)
+    s.stats = {'bytes_sent': 900, 'time_us': (now - 700) * 1000}
+    assert sets(now)[1]['timestamp'] == now - 700
+    s.stats['time_us'] = (now + 50) * 1000
+    assert sets(now)[1]['timestamp'] == now
+
+
+def test_the_transport_set_time_on_the_real_clock():
+    if analytics._WALL_QUIC_TIME:
+        pytest.skip('POSIX clock')
+    now = int(time.time() * 1000)
+    at = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - 250_000
+    s = _Session(stats={'bytes_sent': 1, 'time_us': at})
+    stamp = analytics.SessionSets(s, 1)(now)[1]['timestamp']
+    assert now - 300 < stamp <= now - 250
 
 
 def _catalog_entry(**kw):

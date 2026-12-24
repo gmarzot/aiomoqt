@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import secrets
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -229,6 +230,22 @@ def _seconds(us) -> Optional[float]:
     return None if us is None else us / 1e6
 
 
+# picoquic's clock: wall time on Windows, CLOCK_MONOTONIC elsewhere.
+_WALL_QUIC_TIME = sys.platform == 'win32'
+
+
+def _taken_ms(pq: Dict[str, Any], now_ms: int) -> int:
+    """When picoquic took the path stats `pq` (their `time_us`), in ms
+    since the epoch; `now_ms` without one, and never later."""
+    at = pq.get('time_us')
+    if not at:
+        return now_ms
+    if _WALL_QUIC_TIME:
+        return min(now_ms, at // 1000)
+    age_us = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - at
+    return now_ms - max(0, age_us) // 1000
+
+
 def session_role(session) -> Optional[str]:
     """`client` or `server`: this end's role in `session`."""
     is_client = getattr(session, '_is_client', None)
@@ -239,7 +256,8 @@ def session_role(session) -> Optional[str]:
 class SessionSets:
     """The `session` and `transport` sets of a reporter's session `n`:
     `session:N`, and `transport:N` until picoquic, which counts per
-    path, starts the counters over on a new path: `transport:N:2` on."""
+    path, starts the counters over on a new path: `transport:N:2` on.
+    The transport set's timestamp is when picoquic took its figures."""
 
     def __init__(self, session, n: int, setup_s: Optional[float] = None):
         self.session, self.n, self.setup_s = session, n, setup_s
@@ -271,7 +289,8 @@ class SessionSets:
         # picoquic's `sent` counts packet numbers, skipped ones included:
         # no packetsSent.
         return metric_set(
-            'transport', label('transport', self.n, *path), now_ms,
+            'transport', label('transport', self.n, *path),
+            _taken_ms(pq, now_ms),
             sessionId=self.id, bytesSent=pq.get('bytes_sent'),
             bytesReceived=pq.get('bytes_received'),
             packetsLost=pq.get('lost'),
