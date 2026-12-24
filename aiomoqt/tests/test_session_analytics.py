@@ -21,7 +21,7 @@ from aiomoqt.delivery import StreamMapping
 from aiomoqt.session_analytics import (
     ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsTrack, SessionAnalytics,
 )
-from aiomoqt.session_metrics import METRICS_NAME
+from aiomoqt.session_metrics import METRICS_NAME, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import (
@@ -467,6 +467,70 @@ async def test_one_unsent_report_at_a_time():
         out = SimpleNamespace(lanes=[SimpleNamespace(
             idle=idle, writer=SimpleNamespace(tx_queued=lambda h=held: h))])
         assert track._takes_object(out) is takes
+
+
+class _Due:
+    """A track as its ReportScheduler drives it, `interval` apart."""
+
+    def __init__(self, sched, interval):
+        self.sched, self.interval = sched, interval
+        self._report_epoch = 0
+        self.at = []
+
+    async def _report_due(self):
+        now = asyncio.get_running_loop().time()
+        self.at.append(now)
+        self._report_epoch += 1
+        self.sched.add(self, now + self.interval)
+
+
+def _tasks_of(sched):
+    return [t for t in asyncio.all_tasks()
+            if t.get_coro().__qualname__ == "ReportScheduler._run"]
+
+
+async def test_one_scheduler_keeps_each_tracks_cadence():
+    sched = ReportScheduler()
+    loop = asyncio.get_running_loop()
+    tracks = [_Due(sched, i) for i in (0.05, 0.08, 0.13)]
+    for t in tracks:
+        sched.add(t, loop.time())
+    try:
+        await asyncio.sleep(0.7)
+        assert _tasks_of(sched) == [sched._task]
+    finally:
+        sched._task.cancel()
+    for t in tracks:
+        gaps = sorted(b - a for a, b in zip(t.at, t.at[1:]))
+        assert len(gaps) >= 3, t.interval
+        assert gaps[0] >= t.interval - 0.002, (t.interval, gaps)
+        assert gaps[len(gaps) // 2] < 1.5 * t.interval + 0.01, (
+            t.interval, gaps)
+
+
+async def test_the_scheduler_wakes_early_and_skips_replaced_entries():
+    sched = ReportScheduler()
+    loop = asyncio.get_running_loop()
+    late, early = _Due(sched, 0.5), _Due(sched, 0.5)
+    sched.add(late, loop.time() + 0.4)
+    await asyncio.sleep(0.01)
+    # Sleeping until the later one is due, it wakes for an earlier one.
+    sched.add(early, loop.time() + 0.05)
+    await asyncio.sleep(0.15)
+    assert len(early.at) == 1 and not late.at
+    # Rescheduled sooner, the old entry no longer counts.
+    late._report_epoch += 1
+    sched.add(late, loop.time())
+    await asyncio.sleep(0.02)
+    assert len(late.at) == 1
+    # An entry holds no track, and the task ends with the last entry.
+    gone = weakref.ref(early)
+    del early
+    gc.collect()
+    assert gone() is None
+    late._report_epoch += 1
+    await asyncio.sleep(0.6)
+    assert sched._task.done() and not sched._heap
 
 
 @pytest.mark.parametrize("limit", [0, 1200])
@@ -949,6 +1013,49 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
             f"{session.session_uid:016x}")
         groups = v.groups + again.groups
         assert all(b - a >= 990 for a, b in zip(groups, groups[1:]))
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_one_scheduler_serves_viewers_at_their_own_intervals(
+        monkeypatch, use_quic):
+    """Three viewers on one server's scheduler: their reports spread out,
+    follow each viewer's requested interval, and stop and come back with
+    its Forward State while the others go on."""
+    asked = (200, 300, 500)
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.1) as connect,
+                connect() as s1, connect() as s2, connect() as s3):
+        viewers = [await _Viewer(s).follow() for s in (s1, s2, s3)]
+        await asyncio.gather(*(v.next(2, 0.1) for v in viewers))
+        sched = connect.server._report_scheduler
+        assert _tasks_of(sched) == [sched._task]
+        # The second report of each comes up to an interval late.
+        seconds = [v.groups[1] - v.groups[0] for v in viewers]
+        assert all(90 <= g <= 230 for g in seconds), seconds
+        assert len(set(seconds)) > 1, seconds
+        ends = [_server_side(connect, v) for v in viewers]
+        for end, ms in zip(ends, asked):
+            assert end._analytics_track._peer is connect.server
+            end.set_peer_report_request({"reportInterval": ms})
+        marks = [len(v.reports) for v in viewers]
+        await asyncio.gather(*(v.next(4, ms / 1000)
+                               for v, ms in zip(viewers, asked)))
+        for v, k, ms in zip(viewers, marks, asked):
+            # The first after the request may have been due before it.
+            gaps = sorted(b - a for a, b in zip(v.groups[k + 1:],
+                                                v.groups[k + 2:]))
+            assert gaps and gaps[0] >= ms - 10, (ms, gaps)
+            assert gaps[len(gaps) // 2] < 1.5 * ms, (ms, gaps)
+        held, rid = ends[0]._analytics_track, viewers[0].track.request_id
+        await s1.request_update(rid, forward=0, wait_response=True)
+        await _until(lambda: not held.ticking, 0.5)
+        sent, others = held.sent, [e._analytics_track.sent for e in ends[1:]]
+        await asyncio.sleep(1.1)
+        assert held.sent == sent
+        assert all(e._analytics_track.sent > n
+                   for e, n in zip(ends[1:], others))
+        await s1.request_update(rid, forward=1, wait_response=True)
+        await _until(lambda: held.sent > sent, 0.5)
 
 
 @requires_certs

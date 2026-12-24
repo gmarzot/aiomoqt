@@ -266,7 +266,8 @@ def _lane(**kw):
     stalled = kw.pop("stalled", 0)
     return SimpleNamespace(**{
         "bytes": 0, "replay_bytes": 0, "objects": 0, "shed": 0, "expired": 0,
-        "stalls": 0, "stalled_s": lambda now: stalled, **kw})
+        "stalls": 0, "stalled_s": lambda now: stalled, "tx_bytes": 0,
+        "sheds": 0, "shed_bytes": 0, "items": (), **kw})
 
 
 def _fake_session(uid=None, closed=False, wt=False):
@@ -289,9 +290,24 @@ def tables(monkeypatch):
     return add
 
 
+class _Track(SimpleNamespace):
+    """A track as the relay's sampler reads it."""
+
+
 def _track(*subs):
-    return SimpleNamespace(downstream=[
-        SimpleNamespace(session=s, lane=lane) for s, lane in subs])
+    return _Track(
+        downstream=[SimpleNamespace(
+            session=s, lane=lane, request_id=0, forward=True, priority=128,
+            group_order=None, objects_sent=0, bytes_sent=0,
+            largest_sent=None, report_fixed=None) for s, lane in subs],
+        _lanes=(), _shed_done=0, _dropped_done=0, _expired_done=0,
+        _bytes_in=0, _bytes_out=0, _objects_in=0, _objects_out=0,
+        _groups_in=0, _drops=0, created=0.0, finished=False,
+        pending_publish=None, paused=False, active=False, upstream=None,
+        _peak_subs=0, _fetches=0, _fetch_bytes={"cache": 0, "upstream": 0},
+        largest=None, _cache=SimpleNamespace(groups=lambda: ()),
+        cache_span_s=lambda: 0.0, _cache_bytes=0,
+        merge=SimpleNamespace(multi=False), sent=lambda d: (0, 0))
 
 
 async def test_session_rows(tables, monkeypatch):

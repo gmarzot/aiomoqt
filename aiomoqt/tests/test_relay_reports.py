@@ -466,26 +466,18 @@ def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
     """A turn of the loop before each track; a track's subscribers come
     from the sessions' pass, never from a walk over its subscriptions."""
     from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import Sample, TrackRec, names_of
 
-    class Viewers(list):
-        def __iter__(self):
-            raise AssertionError("walked")
+    def track(i):
+        key = (_NS, b"t%d" % i)
+        return TrackRec(key=key, ident=i, names=names_of(key),
+                        created=1797800000.0 + i, subscribers=3000,
+                        objects_in=10, objects_out=10, bytes_in=1000,
+                        bytes_out=1000, dropped_done=5, expired_done=2)
 
-    class Track:
-        def __init__(self, i):
-            self.key = (_NS, b"t%d" % i)
-            self.created = 1797800000.0 + i
-            self.downstream = Viewers([None] * 3000)
-            self._objects_in = self._objects_out = 10
-            self._bytes_in = self._bytes_out = 1000
-            self._dropped_done, self._expired_done = 5, 2
-
-    tracks = {t.key: t for t in map(Track, range(2))}
-    for name, value in (("_tracks", tracks), ("_announced", {}),
-                        ("_upstream_urls", []), ("_fabric", None),
-                        ("_track_owner", lambda t: None),
-                        ("_fabric_fed", lambda t: False)):
-        monkeypatch.setattr(relay, name, value)
+    sample = Sample()
+    tracks = sample.tracks = {t.key: t for t in map(track, range(2))}
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
     built, between = [], [0]
     sets = relay._RelaySets()
     track_set = sets._track_set
