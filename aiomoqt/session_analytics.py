@@ -277,6 +277,20 @@ class AnalyticsTrack(MetricsTrack):
         session = self._served
         if session.peer_report_request is not self._request:
             self._apply(session.peer_report_request)
+        sets = self._measure(session, now_ms)
+        self._sets = len(sets)
+        self._group = max(now_ms, self._group + 1)
+        report = {"version": REPORT_VERSION, "reporter": self.reporter,
+                  "generatedAt": now_ms, "sequence": self.sent}
+        # Every report is complete, so each carries the request.
+        if session.report_request is not None:
+            report["reportRequest"] = session.report_request
+        report["sets"] = sets
+        return report
+
+    def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
+        """The report's metric sets, as the peer's request last applied
+        picks them."""
         minimal = self._serve.minimal
         if self._transport and not minimal:
             # One path read for both sets.
@@ -297,21 +311,21 @@ class AnalyticsTrack(MetricsTrack):
             sets += more
         if session._goaway_sent and own["state"] == "established":
             own["state"] = "draining"
-        self._sets = len(sets)
-        self._group = max(now_ms, self._group + 1)
-        report = {"version": REPORT_VERSION, "reporter": self.reporter,
-                  "generatedAt": now_ms, "sequence": self.sent}
-        # Every report is complete, so each carries the request.
-        if session.report_request is not None:
-            report["reportRequest"] = session.report_request
-        report["sets"] = sets
-        return report
+        return sets
 
 
 class AnalyticsOffer(AnalyticsTrack):
     """A client's own `.session/analytics`, PUBLISHed to the server that
     asked for its reports. Not routed by name: the server's SUBSCRIBEs go
-    to the served AnalyticsTrack."""
+    to the served AnalyticsTrack. Once the server withdraws its request,
+    it goes on only to carry the client's own (`report_request`), in
+    reports without metric sets."""
+
+    def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
+        # Made only once asked: no request now is a withdrawn one.
+        if self._request is None:
+            return []
+        return super()._measure(session, now_ms)
 
     def attach(self, session: Any = None) -> None:
         """Replies and updates reach it by request; SUBSCRIBEs do not."""

@@ -20,7 +20,8 @@ from aiomoqt.messages.namespace import (
 from aiomoqt.delivery import StreamMapping, SubgroupDelivery
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
-    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsTrack, SessionAnalytics,
+    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
+    SessionAnalytics,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -131,9 +132,9 @@ def _conforms(value, required, optional):
     assert all(rules[k](v) for k, v in value.items() if k in rules), value
 
 
-def check_report(report):
-    """`report` conforms to the drafts' CDDL and holds only the sets a
-    relay may send its peer about their session; returns them by type."""
+def check_shape(report):
+    """`report`, its request and its reporter conform to the drafts' CDDL;
+    its sets are not looked at."""
     _conforms(report, _REPORT, {"sequence": _uint,
                                 "guidance": lambda v: type(v) is dict,
                                 "reportRequest": lambda v: type(v) is dict})
@@ -143,6 +144,12 @@ def check_report(report):
         "relay": lambda v: v is True, "displayName": _text,
         "userId": _text, "client": lambda v: type(v) is dict,
         "location": lambda v: type(v) is dict})
+
+
+def check_report(report):
+    """`report` conforms to the drafts' CDDL and holds only the sets a
+    relay may send its peer about their session; returns them by type."""
+    check_shape(report)
     by_type = {"session": [], "transport": [], "subscription": []}
     for s in report["sets"]:
         _conforms(s, _SET_COMMON, {**_SET_OPTIONAL, **_CDDL[s["type"]]})
@@ -823,6 +830,31 @@ async def test_our_request_is_in_every_report():
         assert _types(report) == _ALL
     session.report_request = None
     assert "reportRequest" not in track.report(2)
+
+
+async def test_a_withdrawn_offer_carries_only_our_request():
+    """A client's PUBLISHed track, the server's request withdrawn: reports
+    without metric sets, with the client's request, at its own interval;
+    asked again, the sets asked for. The track the server subscribes to
+    keeps its sets."""
+    session = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION], full=True,
+                            _is_client=True)
+    mine = session.report_request = {"metricSets": ["session"],
+                                     "reportInterval": 3000}
+    offer, served = AnalyticsOffer(session), AnalyticsTrack(session)
+    asked = {"metricSets": ["transport"], "reportInterval": 4000}
+    _take(session, asked)
+    assert _types(offer.report(1)) == ["session", "transport"]
+    assert offer.interval == 4
+    _take(session, {})
+    for _ in range(2):
+        bare = json.loads(offer.payload())
+        check_shape(bare)
+        assert bare["sets"] == [] and bare["reportRequest"] == mine
+        assert offer.interval == REPORT_INTERVAL_S and offer._sets == 0
+    assert _types(served.report(2)) == _ALL
+    _take(session, asked)
+    assert _types(offer.report(3)) == ["session", "transport"]
 
 
 async def test_the_reporter_is_a_relay_only_as_the_server():

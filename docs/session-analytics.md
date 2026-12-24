@@ -134,7 +134,10 @@ server's `.session/analytics`, it answers their `reportRequest`:
 - asked without `connectionURI`, it PUBLISHes its track on the session
   (`session_analytics.AnalyticsOffer`), unless the server's SUBSCRIBE
   already takes it; a SUBSCRIBE that crosses the PUBLISH is served;
-- `{}` ends that PUBLISH with PUBLISH_DONE;
+- `{}` ends that PUBLISH with PUBLISH_DONE, unless the client's own
+  `report_request` is set: the PUBLISH then carries only that request, with
+  no metric sets, until the server asks again or `report_request` is set
+  to None;
 - a refused PUBLISH is not offered again on the session; a request with
   a `connectionURI` is not answered.
 
