@@ -374,6 +374,11 @@ class Batch:
         return b"".join((head, strings, memoryview(buf)[:self.used])), count
 
 
+def first_seq(batch: bytes) -> int:
+    """The sequence number of a finished batch's first record."""
+    return _Q.unpack_from(batch, _SEQ_AT)[0]
+
+
 def _header_value(v: Any) -> bytes:
     if v is None:
         return _U8.pack(V_NULL)

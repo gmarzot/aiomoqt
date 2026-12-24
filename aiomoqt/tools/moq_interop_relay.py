@@ -7397,6 +7397,13 @@ def parse_args(argv=None):
                              f"{RECORDS_FILE_BYTES >> 20} MB, "
                              f"{RECORDS_FILE_BACKUPS} kept; mode 0640. Off "
                              "by default.")
+    parser.add_argument("--records-runner", default="process",
+                        choices=("process", "inline"),
+                        help="--records-file: write the file from a helper "
+                             "process the relay starts and restarts, its "
+                             "records dropped and counted when it falls "
+                             "behind (process), or from a thread of the "
+                             "relay (inline). Default: process")
     parser.add_argument("--cc-algo", type=str, default="bbr",
                         help="Congestion control (bbr | bbr1 | c4 | cubic | "
                              "dcubic | fast | newreno | prague). Default: "
@@ -9925,10 +9932,12 @@ def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
 
 
 def _start_records(args) -> None:
-    """--records-file: the relay's records to a file sink, from a thread;
-    the log lines from --otlp-log-level up."""
+    """--records-file: the relay's records to a file sink, in a helper
+    process or a thread (--records-runner); the log lines from
+    --otlp-log-level up."""
     global _records, _cpus
     from aiomoqt.relay_sinks import FileSink, InlineRunner
+    from aiomoqt.tools.relay_observer import ProcessRunner
     from aiomoqt.tools.relay_recorder import Recorder
     path = args.records_file
     try:
@@ -9936,10 +9945,16 @@ def _start_records(args) -> None:
                          0o640))
     except OSError as e:
         sys.exit(f"error: --records-file {path}: {e.strerror or e}")
-    _records = Recorder(InlineRunner([FileSink(
-        path, RECORDS_FILE_BYTES, RECORDS_FILE_BACKUPS)]),
-        client_address=args.otlp_client_address,
-        session_uid=args.otlp_session_uid)
+    if args.records_runner == "inline":
+        runner = InlineRunner([FileSink(path, RECORDS_FILE_BYTES,
+                                        RECORDS_FILE_BACKUPS)])
+    else:
+        runner = ProcessRunner([
+            "--records-file", os.path.abspath(path),
+            "--file-bytes", str(RECORDS_FILE_BYTES),
+            "--file-backups", str(RECORDS_FILE_BACKUPS)])
+    _records = Recorder(runner, client_address=args.otlp_client_address,
+                        session_uid=args.otlp_session_uid)
     _cpus = _cpu_capacity()
     if args.otlp_log_level != "off":
         level = parse_level(args.otlp_log_level)
@@ -9949,7 +9964,9 @@ def _start_records(args) -> None:
     _relay_sampler().hooks.append(_record_sample)
     _background.add(asyncio.create_task(_records.run()))
     atexit.register(_stop_records)
-    logger.info(f"relay: records: writing {path}, log level "
+    where = ("a thread" if args.records_runner == "inline"
+             else "a helper process")
+    logger.info(f"relay: records: writing {path} from {where}, log level "
                 f"{args.otlp_log_level}, client addresses "
                 f"{args.otlp_client_address}, session_uid "
                 f"{'on' if args.otlp_session_uid else 'off'}")

@@ -613,7 +613,9 @@ def test_the_tables_name_the_sample_fields():
         return [c for c, _ in table.columns]
     assert names(relay_recorder.RELAY) == [
         *RelayRec._fields, *HealthRec._fields[1:], "resident_memory",
-        "cpu_capacity", "analytics_level"]
+        "cpu_capacity", "analytics_level", "records_sent", "records_dropped",
+        "records_batches_sent", "records_batches_dropped",
+        "records_helper_restarts"]
     assert names(relay_recorder.SESSIONS) == list(SessionRec._fields)
     track = set(TrackRec._fields) - {"key", "names", "first", "largest",
                                       "feeds"}

@@ -3,7 +3,8 @@
 The relay's telemetry as one binary stream: the contract between the relay
 and any reader. `aiomoqt/relay_records.py` writes and reads it and imports
 nothing of the relay; `aiomoqt/relay_sinks.py` holds the sinks.
-`--records-file PATH` writes it, decoded, as JSON lines.
+`--records-file PATH` writes it, decoded, as JSON lines, from a helper
+process (below).
 
 ## Stream
 
@@ -107,7 +108,7 @@ without a new version. The relay's tables, from its sample of each tick:
 
 | Table | Rows | Notes |
 |---|---|---|
-| `relay` | one | the sample's relay and health records (`relay_sampler.RelayRec`, `HealthRec`), then `resident_memory`, `cpu_capacity`, `analytics_level` |
+| `relay` | one | the sample's relay and health records (`relay_sampler.RelayRec`, `HealthRec`), then `resident_memory`, `cpu_capacity`, `analytics_level`, and the records' own counters (below) |
 | `sessions` | each session the sample met | `SessionRec`; `sid` keys it in this batch, `n` is the dashboard's number, `report_n` the events' `session`; `addr` as `--otlp-client-address` asks; `uid` only with `--otlp-session-uid`; path figures from picoquic |
 | `tracks` | each track, then each gone from the table that still lives (`gone`) | `TrackRec`; `namespace` as fields; `owner` and `feed_sid` are `sid`s |
 | `subscriptions` | each downstream | `DownRec`; `track` is the row of its track |
@@ -156,3 +157,40 @@ and clients' reports (`--collect-session-analytics`) are appended as they
 happen and packed every 100 ms, 512 a batch; the metrics are packed after
 each sample's tick, letting the loop in every 0.5 ms as the tick does. The
 status files and `--otlp` are as they were.
+
+## The helper process
+
+With `--records-runner process`, the default, the relay starts
+`python -m aiomoqt.tools.relay_observer` at nice 19 and the sinks run
+there; `inline` runs them in a thread of the relay (`InlineRunner`), for
+tests and small setups. `--otlp` keeps its own thread either way.
+
+The stream goes to the helper over a socket pair (AF_UNIX, SOCK_STREAM),
+the helper's end passed as a file descriptor: there is no path. The
+relay's end is non-blocking, with a 4 MiB send buffer asked for; the
+kernel may give less (Linux caps it at twice `net.core.wmem_max`). Each
+batch is sent as it is packed. What the socket does not take is sent
+first, when the socket has room or at the next flush; while it waits, new
+batches are dropped and counted. A batch is never cut, so the stream stays
+framed, and the loop never waits on the helper.
+
+The helper reads until the relay closes its end, flushing its sinks every
+second, then flushes and closes them and exits 0; a stream it cannot read
+on makes it exit 2. It ignores SIGINT and SIGTERM, so it records the drain
+that a Ctrl-C or a SIGTERM to the process group starts.
+
+The relay notices an exit on its 100 ms flush timer and starts another
+helper 1, 2, 4 ... 30 s later (1 s again after one that ran 30 s); records
+made meanwhile are dropped and counted. Each helper gets a stream of its
+own, header first, and reads on from the last record the relay sent whole,
+so those dropped in between read as one `gap`. Records a killed helper had
+read but not written are lost uncounted, before the gap. Each start, exit
+and restart is one INFO line. At exit the relay sends what is left for up
+to 2 s, closes its end, waits the rest of the 2 s for the helper to exit,
+and kills it then.
+
+The `relay` table counts the hop: `records_sent` and
+`records_batches_sent` (sent whole to the helper, or queued for the
+thread), `records_dropped` (with those dropped waiting to be packed) and
+`records_batches_dropped`, and `records_helper_restarts` (null with
+`inline`). A sample's row counts up to the batch before its own.
