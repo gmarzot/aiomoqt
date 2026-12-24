@@ -17,17 +17,26 @@ first report's `generatedAt`. Streams sit below every media stream
 whatever the subscriber priority, reports keep their distance across a
 pause or a new subscription, and with `datagrams` a report that fits a
 datagram goes as one, a group of its own.
+
+A server with a ReportCollector (MOQTPeer.session_analytics_collector)
+takes each peer's PUBLISH of its own `.session/analytics`. A client that
+serves the track and follows the server's reports PUBLISHes it, as an
+AnalyticsOffer, when they ask for its reports without a connectionURI.
 """
 import json
+import logging
 import random
+import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
 from .media.analytics import REPORT_VERSION, SessionSets, new_reporter_id
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
-from .types import STREAM_BAND_PADDING
+from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
+
+logger = logging.getLogger(__name__)
 
 # Provisional Full Track Name.
 ANALYTICS_NAME: FullTrackName = (SESSION_NAMESPACE, b"analytics")
@@ -40,6 +49,29 @@ SETS_PER_INTERVAL = 100
 _DATAGRAM_HEADER = 26
 
 _encode = json.JSONEncoder(separators=(",", ":"), check_circular=False).encode
+
+_REQUEST_KEY = b'"reportRequest"'
+# From the end of the key to its value.
+_TO_VALUE = re.compile(rb"[ \t\r\n]*:[ \t\r\n]*")
+_decode = json.JSONDecoder().raw_decode
+# report_request(): the report asks nothing.
+NO_REQUEST = object()
+
+
+def report_request(body: bytes) -> Any:
+    """The value of a report's `reportRequest`, read without parsing the
+    rest: NO_REQUEST when it has none, None when it does not parse."""
+    at = body.find(_REQUEST_KEY)
+    if at < 0:
+        return NO_REQUEST
+    to = _TO_VALUE.match(body, at + len(_REQUEST_KEY))
+    if to is None:
+        # Not a key.
+        return NO_REQUEST
+    try:
+        return _decode(body[to.end():].decode())[0]
+    except ValueError:
+        return None
 
 
 # Sets a report builds itself; any other asked for comes from `sets`.
@@ -66,6 +98,19 @@ class SessionAnalytics:
     scale: float = 1.0
     floor: float = 0.0
     minimal: bool = False
+
+
+class ReportCollector(Protocol):
+    """Takes a peer's PUBLISH of its `.session/analytics`, at most one at a
+    time per session. Called on the event loop."""
+
+    def published(self, session: Any,
+                  msg: Any) -> Optional[Tuple[Callable, int]]:
+        """(object handler, Forward State) to accept `session`'s PUBLISH
+        `msg`; None refuses it."""
+
+    def unpublished(self, session: Any, request_id: int, why: str) -> None:
+        """The accepted PUBLISH ended: PUBLISH_DONE or a reset."""
 
 
 class AnalyticsTrack(MetricsTrack):
@@ -261,3 +306,30 @@ class AnalyticsTrack(MetricsTrack):
             report["reportRequest"] = session.report_request
         report["sets"] = sets
         return report
+
+
+class AnalyticsOffer(AnalyticsTrack):
+    """A client's own `.session/analytics`, PUBLISHed to the server that
+    asked for its reports. Not routed by name: the server's SUBSCRIBEs go
+    to the served AnalyticsTrack."""
+
+    def attach(self, session: Any = None) -> None:
+        """Replies and updates reach it by request; SUBSCRIBEs do not."""
+
+    async def offer(self) -> None:
+        """PUBLISH; the session hears of a refusal."""
+        session = self._served
+        try:
+            await self.publish()
+            await self.answered(session, timeout=OFFER_ANSWER_S)
+        except MOQTRequestError as e:
+            if e.error_code == RequestErrorCode.TIMEOUT and e.response is None:
+                logger.debug(f"session analytics PUBLISH unanswered: {e}")
+                return
+            session._analytics_offer_refused(self, e)
+        except Exception as e:
+            session._analytics_offer_refused(self, e)
+
+
+# How long an AnalyticsOffer waits for the server's answer.
+OFFER_ANSWER_S = 30.0

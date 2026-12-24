@@ -1075,6 +1075,7 @@ async def test_the_status_pass_totals_drops_and_stalls(relay_tables,
 
 
 def test_a_level_reaches_every_analytics_part(monkeypatch):
+    from aiomoqt.media.analytics import CLIENT_SETS
     from aiomoqt.session_analytics import SessionAnalytics
     from aiomoqt.tools.relay_client_reports import ClientReports, _Collection
     serves = [SessionAnalytics(), SessionAnalytics()]
@@ -1093,6 +1094,7 @@ def test_a_level_reaches_every_analytics_part(monkeypatch):
     monkeypatch.setattr(relay, "_client_reports", reports)
     monkeypatch.setattr(relay, "_session_analytics", True)
     monkeypatch.setattr(relay, "_session_analytics_interval", 2.0)
+    monkeypatch.setattr(relay, "_collect_sets", None)
     for level, interval, forward in ((1, 8000, 1), (2, 8000, 1),
                                      (3, 8000, 0), (0, 2000, 1)):
         relay._set_analytics_level(level)
@@ -1100,7 +1102,8 @@ def test_a_level_reaches_every_analytics_part(monkeypatch):
         for s in serves:
             assert (s.scale, s.floor, s.minimal) == (
                 relay.SESSION_REPORTS_AT[level])
-        assert accepted.report_request == {"reportInterval": interval}
+        assert accepted.report_request == {
+            "metricSets": list(CLIENT_SETS), "reportInterval": interval}
         assert waiting.report_request is None
         assert reports.forward == forward
     assert relay.SESSION_REPORTS_AT[0] == (1.0, 0.0, False)

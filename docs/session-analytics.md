@@ -95,14 +95,54 @@ follows the `reportRequest` in a client's reports on its own track
   is not a JSON map is ignored, with one DEBUG line per session.
 
 The relay reads only that member; the report goes to the collector as
-received. Once a client has accepted the relay's SUBSCRIBE, the relay's
-reports to it carry the relay's own request, `{"reportInterval": 2000}`
-from `--session-analytics-interval`.
+received.
+
+The relay's reports carry its own request for the client's: the
+`--collect-session-analytics-sets` (default every set a client reports:
+`session`, `requests`, `transport`, `outbound-track`, `inbound-track`,
+`subscription`, `media-source`, `inbound-media`, `playback`,
+`environment`) every `--session-analytics-interval`, as
+`{"metricSets": [...], "reportInterval": 2000}`, with no `connectionURI`.
+
+- `--collect-session-analytics publish` (the default): from the first
+  report on each session. The client PUBLISHes its own
+  `.session/analytics`, which the relay takes.
+- `--collect-session-analytics subscribe`: once the client has accepted
+  the relay's SUBSCRIBE to its track; before that, a request without
+  `connectionURI` would ask it to PUBLISH.
+- `--collect-session-analytics publish-then-subscribe`: as `publish`, and
+  the relay SUBSCRIBEs to a client that has not PUBLISHed two report
+  intervals after the request, such as one that serves its track but
+  does not follow the relay's reports.
+
+The relay takes one such track per session, by PUBLISH or by SUBSCRIBE,
+never both. A PUBLISH that crosses the relay's SUBSCRIBE, or follows its
+`publish-then-subscribe` SUBSCRIBE, is taken and the SUBSCRIBE dropped;
+a second PUBLISH, or one while a `subscribe` SUBSCRIBE holds the track,
+is refused. When the relay stops collecting from a session by PUBLISH
+(it drains), its next report asks `{}`, so the client ends its PUBLISH.
+
+## A client's own track
+
+A client serving its own track (`MOQTClient.session_analytics`, a
+`SessionAnalytics`) leaves `relay` out of its reporter. If it follows the
+server's reports, with an object handler on its subscription to the
+server's `.session/analytics`, it answers their `reportRequest`:
+
+- its reports keep to the `metricSets` it has, and to the
+  `reportInterval` when longer than its own;
+- asked without `connectionURI`, it PUBLISHes its track on the session
+  (`session_analytics.AnalyticsOffer`), unless the server's SUBSCRIBE
+  already takes it; a SUBSCRIBE that crosses the PUBLISH is served;
+- `{}` ends that PUBLISH with PUBLISH_DONE;
+- a refused PUBLISH is not offered again on the session; a request with
+  a `connectionURI` is not answered.
+
+That PUBLISH is the only one a client sends in `.session`; any other
+still raises ValueError.
 
 In code, `session.report_request` is what a session's own reports ask
-for and `session.peer_report_request` the peer's latest. A client serving
-its own track (`MOQTClient.session_analytics`) leaves `relay` out of its
-reporter.
+for and `session.peer_report_request` the peer's latest.
 
 ## Under load
 
@@ -135,4 +175,4 @@ there is no flag.
 | 0 | as set or requested | as set |
 | 1 | 4x the interval | the relay's request asks for 4x `--session-analytics-interval` |
 | 2 | also the session set alone, whatever the client asks for; a longer requested interval still counts | as level 1 |
-| 3 | also at least 30 s apart | paused: REQUEST_UPDATE Forward State 0 on each collection, 1 again below level 3; a session that connects meanwhile is subscribed paused |
+| 3 | also at least 30 s apart | paused: REQUEST_UPDATE Forward State 0 on each collection, 1 again below level 3; a session that connects meanwhile is subscribed paused, a PUBLISH taken meanwhile answered paused, and reports a client sends on its PUBLISH while paused are dropped |

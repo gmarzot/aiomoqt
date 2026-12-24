@@ -15,7 +15,8 @@ package beyond aiomoqt's own.
 | `--otlp-stats-interval SEC` | 5 | time between Metric Reports; 0 sends none |
 | `--otlp-client-address` | `prefix` | `full`, `prefix` (the /24 or /48) or `none` |
 | `--otlp-session-uid` | off | adds `session_uid` to every event, and `sessionUid` to the reports' `session` sets |
-| `--collect-session-analytics` | off | experimental, d18+: sends each client's own session reports too; see [Clients' reports](#clients-reports) |
+| `--collect-session-analytics [publish\|subscribe\|publish-then-subscribe]` | off | experimental, d18+: sends each client's own session reports too, which the client PUBLISHes on the relay's request (`publish`, given alone or `true` in `--config`; needs `--session-analytics`), the relay SUBSCRIBEs to (`subscribe`), or either: the relay SUBSCRIBEs when no PUBLISH has come two report intervals after its request (`publish-then-subscribe`); see [Clients' reports](#clients-reports) |
+| `--collect-session-analytics-sets LIST` | every client set | the metric sets the relay's request asks each client for, comma-separated |
 
 Standard environment variables, each also as `OTEL_EXPORTER_OTLP_LOGS_*`:
 
@@ -198,10 +199,14 @@ the subscription's own queue.
 
 ### Clients' reports
 
-With `--collect-session-analytics` the relay SUBSCRIBEs to `.session/analytics`
-on each client session of draft 18 or later (not on `--upstream` or
-moq-fabric sessions), and sends each report object it receives as one record,
-in the same scope and with the same event name. The body is the report as
+With `--collect-session-analytics` the relay takes `.session/analytics` from
+each client session of draft 18 or later (not from `--upstream` or moq-fabric
+sessions), and sends each report object it receives as one record, in the
+same scope and with the same event name. In `publish` mode, the default, its
+`--session-analytics` reports ask each client for its reports and the client
+PUBLISHes them; in `subscribe` mode the relay SUBSCRIBEs to them; in
+`publish-then-subscribe` mode it SUBSCRIBEs to a client that has not
+PUBLISHed in time (docs/session-analytics.md, "Report requests"). The body is the report as
 received, bytes that are not UTF-8 replaced, never cut or scrubbed; the relay
 reads only its `reportRequest` (docs/session-analytics.md). The time is its
 arrival. Attributes: `report.relay` (false),
@@ -209,11 +214,20 @@ arrival. Attributes: `report.relay` (false),
 `--otlp-session-uid`, `session_uid`.
 
 - An object over 256 KiB is dropped, with one INFO line per session.
-- A client that refuses the SUBSCRIBE, or ends the track, is not asked again
-  on that session; the session goes on.
-- The SUBSCRIBE has its events like any request the relay sends, a refusal
-  a `SUBSCRIBE` with status `error`, and its `inbound-track` and
-  `subscription` sets in the relay's own reports.
+- On a PUBLISH, up to 4 reports are taken back to back, then one more
+  each half the requested `reportInterval`; a report past that is dropped,
+  with one INFO line per session, its `reportRequest` still applied. A
+  final report that closely follows the last periodic one is taken.
+- The relay takes one PUBLISH of the track per session at a time; it goes
+  to the collector only, never into the relay's tracks. A client that ends
+  it may PUBLISH again. With `--auth-key`, a token must permit PUBLISH to
+  the track, as to any other.
+- In `subscribe` mode, a client that refuses the SUBSCRIBE, or ends the
+  track, is not asked again on that session; the session goes on. In the
+  other modes a PUBLISH may still come.
+- The SUBSCRIBE or PUBLISH has its events like any request, a refused
+  SUBSCRIBE a `SUBSCRIBE` with status `error`. The SUBSCRIBE has its
+  `inbound-track` and `subscription` sets in the relay's own reports.
 
 ## Under load
 

@@ -901,6 +901,20 @@ def test_pub_media_flags(monkeypatch):
         'metricSets': ['transport', 'playback'], 'reportInterval': 750}
 
 
+def test_pub_media_asks_for_every_client_set(monkeypatch):
+    """By default, environment included; the relay's set is no client's."""
+    assert analytics.VIEWER_SETS == analytics.CLIENT_SETS == (
+        'session', 'requests', 'transport', 'outbound-track', 'inbound-track',
+        'subscription', 'media-source', 'inbound-media', 'playback',
+        'environment')
+    assert set(analytics.METRIC_SETS) - set(analytics.CLIENT_SETS) == {
+        'relay'}
+    entry = pub_media._analytics_track(_pub(monkeypatch, '--analytics'))
+    assert entry.to_dict()['metricSets'] == list(analytics.CLIENT_SETS)
+    a = _pub(monkeypatch, '--analytics-sets', 'environment,session')
+    assert a.analytics_sets == ('environment', 'session')
+
+
 @pytest.mark.parametrize('argv,error', [
     (['--analytics-namespace', '{ns}/analytics'],
      '--analytics-namespace: must contain %reporterId%'),

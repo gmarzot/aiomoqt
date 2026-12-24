@@ -800,7 +800,8 @@ def add_analytics_request(p):
     p.add_argument('--analytics-sets', type=str, default=None,
                    metavar='LIST',
                    help='Comma-separated metric set types subscribers are '
-                        f'asked for (default: {",".join(a.VIEWER_SETS)}); '
+                        'asked for; each sends those it has (default: every '
+                        f'client set, {",".join(a.VIEWER_SETS)}); '
                         'implies --analytics')
     _add_simulate_player(p)
 

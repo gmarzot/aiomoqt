@@ -811,6 +811,19 @@ def test_served_reports_outlast_their_session():
     assert workers.served_reports(state) == 5
 
 
+def test_served_reports_count_those_published_on_request():
+    state = workers.new_slot_state(workers.new_join_tally())
+    first, second = SimpleNamespace(sent=2), SimpleNamespace(sent=4)
+    state['session'] = SimpleNamespace(_analytics_track=None,
+                                       _analytics_offer=first)
+    assert workers.served_reports(state) == 2
+    # Withdrawn and asked again: a new offer, the old one's count kept.
+    state['session']._analytics_offer = second
+    assert workers.served_reports(state) == 6
+    workers._end_served(state)
+    assert workers.served_reports(state) == 6
+
+
 @pytest.mark.parametrize('serve', [0, 2.0])
 async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch, serve):
     async def supervisor(config, relay, stop_ev, stats, state, delay, shared):

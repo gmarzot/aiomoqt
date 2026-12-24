@@ -93,7 +93,11 @@ d18 and later, direct sessions only: relays refuse `.session` requests. The name
 
 aiomoqt-relay answers one `.session` SUBSCRIBE, with `--session-analytics` (experimental, off by default,
 d18 and later): `(".session",)/analytics`, JSON Metric Reports about the subscribing session only. Read it
-with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `docs/session-analytics.md`.
+with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `--collect-session-analytics`
+(`publish` by default) those reports ask the client for its own, and the relay takes one PUBLISH of
+`(".session",)/analytics` per session (`MOQTPeer.session_analytics_collector`); any other `.session` PUBLISH
+is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
+asked; it sends no other `.session` PUBLISH. See `docs/session-analytics.md`.
 
 ## Session UID
 
