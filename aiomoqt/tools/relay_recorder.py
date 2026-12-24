@@ -40,7 +40,7 @@ RELAY = Table("relay", (
     ("fetch_upstream_bytes", "q"), ("cache_efficiency", "d"),
     ("cache_bytes", "q"), ("cache_evictions", "q"),
     ("cache_truncations", "q"), ("admission_open", "?"),
-    ("admission_refused", "q"),
+    ("admission_refused", "q"), ("cache_hits", "q"), ("cache_misses", "q"),
     ("thread_cpu", "d"), ("process_cpu", "d"), ("main_cpu", "d"),
     ("proc_cpu", "d"), ("host_busy", "q"), ("host_total", "q"),
     ("host_cpu", "d"), ("late_checks", "q"), ("late_us", "q"),
@@ -65,7 +65,12 @@ TRACKS = Table("tracks", (
     ("bytes_in", "q"), ("bytes_out", "q"), ("objects_in", "q"),
     ("objects_out", "q"), ("groups_in", "q"), ("drops", "q"),
     ("shed_bytes", "q"), ("lost", "q"), ("dropped_done", "q"),
-    ("expired_done", "q"), ("stalled", "q"), ("subscribers", "q"),
+    ("expired_done", "q"), ("dropped_payload_done", "q"),
+    ("expired_payload_done", "q"), ("relay_bytes_out", "q"),
+    ("groups_seen", "q"), ("groups_done", "q"), ("resets_in", "q"),
+    ("duplicates", "q"), ("repairs", "q"), ("streamed", "?"),
+    ("datagrams", "?"), ("cache_payload", "q"), ("stalled", "q"),
+    ("subscribers", "q"),
     ("forwarding", "q"), ("owner", "q"), ("fabric_fed", "?"),
     ("feed_sid", "q"), ("feed_rid", "q"), ("finished", "?"), ("held", "?"),
     ("paused", "?"), ("active", "?"), ("peak", "q"), ("fetches", "q"),
@@ -80,12 +85,16 @@ SUBSCRIPTIONS = Table("subscriptions", (
     ("stalls", "q"), ("stalled_s", "d"), ("shed_bytes", "q"),
     ("queued", "q"), ("sent_objects", "q"), ("sent_bytes", "q"),
     ("objects_sent", "q"), ("bytes_sent", "q"), ("largest_group", "q"),
-    ("largest_object", "q")))
+    ("largest_object", "q"), ("dropped_payload", "q"),
+    ("expired_payload", "q"), ("stall_time", "d"), ("groups_sent", "q"),
+    ("streams_reset", "q"), ("publisher_priority", "q"),
+    ("datagrams", "?")))
 FEEDS = Table("feeds", (
     ("track", "q"), ("session", "q"), ("addr", "s"), ("serving", "?"),
     ("won", "q"), ("copies", "q"), ("lag_ms", "d")))
 LINKS = Table("links", (
-    ("kind", "s"), ("ref", "q"), ("n", "q"), ("state", "s"), ("rtt", "d")))
+    ("kind", "s"), ("ref", "q"), ("n", "q"), ("state", "s"), ("rtt", "d"),
+    ("bytes_sent", "q"), ("bytes_received", "q")))
 NAMESPACES = Table("namespaces", (("namespace", "S"), ("format", "s")))
 HOLDERS = Table("holders", (("namespace", "q"), ("sid", "q")))
 
@@ -375,7 +384,11 @@ class Recorder:
                 t.ident, s.list_id(t.key[0], t.names[2]), text(t.names[3]),
                 t.created, t.bytes_in, t.bytes_out, t.objects_in,
                 t.objects_out, t.groups_in, t.drops, t.shed_bytes, t.lost,
-                t.dropped_done, t.expired_done, t.stalled, t.subscribers,
+                t.dropped_done, t.expired_done, t.dropped_payload_done,
+                t.expired_payload_done, t.relay_bytes_out, t.groups_seen,
+                t.groups_done, t.resets_in, t.duplicates, t.repairs,
+                t.streamed, t.datagrams, t.cache_payload, t.stalled,
+                t.subscribers,
                 t.forwarding, NI if t.owner is None else t.owner,
                 t.fabric_fed, NI if t.feed_sid is None else t.feed_sid,
                 NI if t.feed_rid is None else t.feed_rid, t.finished,
@@ -397,14 +410,19 @@ class Recorder:
                 (_, sid, n, rid, forward, prio, order, lane, nbytes, replay,
                  tx, objects, shed, sheds, expired, stalls, stalled_s,
                  shed_bytes, queued, sent_objects, sent_bytes, objects_sent,
-                 bytes_sent, largest, _) = subs[j]
+                 bytes_sent, largest, dropped_payload, expired_payload,
+                 stall_time, groups_sent, streams_reset, pub_prio, dgrams,
+                 _) = subs[j]
                 add((ti, sid, NI if n is None else n, rid, forward, prio,
                      NI if order is None else order, lane, nbytes, replay,
                      tx, objects, shed, sheds, expired, stalls, stalled_s,
                      shed_bytes, NI if queued is None else queued,
                      sent_objects, sent_bytes, objects_sent, bytes_sent,
                      NI if largest is None else largest[0],
-                     NI if largest is None else largest[1]))
+                     NI if largest is None else largest[1],
+                     dropped_payload, expired_payload, stall_time,
+                     groups_sent, streams_reset,
+                     NI if pub_prio is None else pub_prio, dgrams))
                 if len(chunk) == ROWS_PER_LOOK:
                     rows.extend(chunk)
                     chunk.clear()
@@ -423,7 +441,8 @@ class Recorder:
         rows = m.table(LINKS)
         for ln in sample.links:
             ref = ln.ref if isinstance(ln.ref, int) else None
-            rows.add((text(ln.kind), ref, ln.n, text(ln.state), ln.rtt))
+            rows.add((text(ln.kind), ref, ln.n, text(ln.state), ln.rtt,
+                      ln.bytes_sent, ln.bytes_received))
         rows.end()
 
         rows = m.table(NAMESPACES)

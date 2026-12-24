@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay's `--otlp` reports and `.session/analytics` subscription sets carry draft members they lacked (docs/otlp.md): cache, drop and relay-link payload counts, groups, resets, duplicates and delivery mode per track, stall time, `region` and `peerReporterId`.
 - `transport` metric sets carry `packetsSent` and `packetsReceived`, the connection's packet counts from aiopquic's `path_quality()` (`packets_sent`, `packets_received`, aiopquic 0.8.0rc7 on), absent with older aiopquic.
 - aiomoqt-relay's records (`--records-file`) give each session that closes a final `sessions` row in the next sample, with `ended`, the close's `error_code` and `reason`, and its counters as read at the close (path figures as last read when the connection closed first).
 - aiomoqt-relay's records (`--records-file`) give each session's client reports dropped as too fast, too big and while paused (`reports_too_fast`, `reports_too_big`, `reports_paused`).

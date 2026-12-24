@@ -267,7 +267,8 @@ def _lane(**kw):
     return SimpleNamespace(**{
         "bytes": 0, "replay_bytes": 0, "objects": 0, "shed": 0, "expired": 0,
         "stalls": 0, "stalled_s": lambda now: stalled, "tx_bytes": 0,
-        "sheds": 0, "shed_bytes": 0, "items": (), **kw})
+        "sheds": 0, "shed_bytes": 0, "items": (), "dropped_payload": 0,
+        "expired_payload": 0, "stall_time": 0.0, "link": None, **kw})
 
 
 def _fake_session(uid=None, closed=False, wt=False):
@@ -299,15 +300,19 @@ def _track(*subs):
         downstream=[SimpleNamespace(
             session=s, lane=lane, request_id=0, forward=True, priority=128,
             group_order=None, objects_sent=0, bytes_sent=0,
-            largest_sent=None, report_fixed=None) for s, lane in subs],
+            largest_sent=None, report_fixed=None, tx_before=(0, 0))
+            for s, lane in subs],
         _lanes=(), _shed_done=0, _dropped_done=0, _expired_done=0,
+        _dropped_payload_done=0, _expired_payload_done=0, _relay_out_done=0,
         _bytes_in=0, _bytes_out=0, _objects_in=0, _objects_out=0,
-        _groups_in=0, _drops=0, created=0.0, finished=False,
+        _groups_in=0, _groups_seen=0, _groups_done=0, _resets_in=0,
+        _copies_done=0, _repairs=0, _streamed=False, _datagrams=False,
+        _prio_in=None, _tx_counts={}, _drops=0, created=0.0, finished=False,
         pending_publish=None, paused=False, active=False, upstream=None,
         _peak_subs=0, _fetches=0, _fetch_bytes={"cache": 0, "upstream": 0},
-        largest=None, _cache=SimpleNamespace(groups=lambda: ()),
+        largest=None, _cache=SimpleNamespace(groups=lambda: (), payload=0),
         cache_span_s=lambda: 0.0, _cache_bytes=0,
-        merge=SimpleNamespace(multi=False), sent=lambda d: (0, 0))
+        merge=SimpleNamespace(multi=False, copies=0), sent=lambda d: (0, 0))
 
 
 async def test_session_rows(tables, monkeypatch):

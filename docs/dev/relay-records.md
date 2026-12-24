@@ -113,7 +113,7 @@ without a new version. The relay's tables, from its sample of each tick:
 | `tracks` | each track, then each gone from the table that still lives (`gone`) | `TrackRec`; `namespace` as fields; `owner` and `feed_sid` are `sid`s |
 | `subscriptions` | each downstream | `DownRec`; `track` is the row of its track |
 | `feeds` | each feed of a track with several | `track`, `session` (dashboard number), `addr`, `serving`, `won`, `copies`, `lag_ms` |
-| `links` | each `--upstream` and moq-fabric session | `kind`, `ref`, `n`, `state`, `rtt` (s) |
+| `links` | each `--upstream` and moq-fabric session | `kind`, `ref`, `n`, `state`, `rtt` (s), `bytes_sent`, `bytes_received` (object payload; null for a moq-fabric session) |
 | `namespaces` | each namespace on the dashboard | `namespace`, `format` |
 | `holders` | each live announcer of a namespace | `namespace` (row), `sid` |
 

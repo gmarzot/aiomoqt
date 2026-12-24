@@ -120,6 +120,18 @@ class DownRec(NamedTuple):
     objects_sent: int = 0
     bytes_sent: int = 0
     largest_sent: Optional[tuple] = None
+    # Payload of the objects dropped, and of them expired; seconds in
+    # stalls that ended.
+    dropped_payload: int = 0
+    expired_payload: int = 0
+    stall_time: float = 0.0
+    # Groups with a subgroup stream opened to it, and streams reset.
+    groups_sent: int = 0
+    streams_reset: int = 0
+    # The track's publisher priority, None for several or with datagrams;
+    # whether any of its objects arrived as datagrams.
+    publisher_priority: Optional[int] = None
+    datagrams: bool = False
     # Its `.session/analytics` set id and fixed members.
     fixed: Optional[tuple] = None
 
@@ -141,6 +153,18 @@ class TrackRec(NamedTuple):
     lost: int = 0                   # objects dropped or expired, likewise
     dropped_done: int = 0
     expired_done: int = 0
+    # Payload of the objects ended lanes dropped, and of them expired.
+    dropped_payload_done: int = 0
+    expired_payload_done: int = 0
+    relay_bytes_out: int = 0        # payload sent to other relays
+    groups_seen: int = 0            # distinct groups received
+    groups_done: int = 0            # received from Object 0 to their end
+    resets_in: int = 0              # upstream streams reset
+    duplicates: int = 0             # copies of objects taken
+    repairs: int = 0                # gap FETCHes after a failover
+    streamed: bool = False          # objects arrived on subgroup streams
+    datagrams: bool = False         # and as datagrams
+    cache_payload: int = 0
     stalled: int = 0                # lanes in a delivery stall
     first: int = 0
     subscribers: int = 0
@@ -181,6 +205,9 @@ class LinkRec(NamedTuple):
     n: Optional[int] = None
     state: Optional[str] = None
     rtt: Optional[float] = None     # seconds
+    # Payload sent over it, and received (--upstream only).
+    bytes_sent: int = 0
+    bytes_received: Optional[int] = None
 
 
 class RelayRec(NamedTuple):
@@ -194,6 +221,10 @@ class RelayRec(NamedTuple):
     cache_truncations: int = 0
     admission_open: bool = True
     admission_refused: int = 0
+    # Objects, status objects aside, served from the cache (FETCH, fill,
+    # replay), and from upstream.
+    cache_hits: int = 0
+    cache_misses: int = 0
 
 
 class HealthRec(NamedTuple):
@@ -309,8 +340,14 @@ class RelaySampler:
         # reference, key[, when it went]).
         self._seen: Dict[int, Any] = {}
         self._gone: Dict[int, tuple] = {}
-        # ident -> (bytes out, objects out, lost, shed bytes) last tick.
+        # ident -> (bytes out, objects out, lost, shed bytes, bytes in)
+        # last tick.
         self._prev: Dict[int, tuple] = {}
+        # Relay-link key -> payload received over it, by the tracks it fed
+        # from tick to tick; and this tick's payload sent over it by lanes
+        # still running.
+        self._link_rx: Dict[Any, int] = {}
+        self._link_tx: Dict[Any, int] = {}
         # Objects sent, dropped or expired, bytes delivered and shed.
         self._totals = [0, 0, 0, 0]
         # sid -> (bytes sent, received) at the last path read, for --guard.
@@ -391,6 +428,7 @@ class RelaySampler:
                      reports or analytics or records, status)
 
     def _begin(self, now, wall) -> Sample:
+        self._link_tx = {}
         return Sample(self.clock() if now is None else now,
                       time.time() if wall is None else wall)
 
@@ -468,13 +506,25 @@ class RelaySampler:
                     else (d.objects_sent, d.bytes_sent))
         else:
             sent = (0, 0)
+        groups = resets = 0
+        prio, dgrams = None, False
+        if t is not None:
+            c = t._tx_counts.get(id(d.session))
+            if c is not None:
+                before = d.tx_before
+                groups = max(0, c[0] - before[0])
+                resets = max(0, c[1] - before[1])
+            dgrams = t._datagrams
+            if not dgrams and t._prio_in != -1:
+                prio = t._prio_in
         lane = d.lane
         if lane is None:
             return _new(DownRec, (
                 key, id(d.session), n, d.request_id, d.forward, d.priority,
                 d.group_order, False, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0 if queued else None, sent[0], sent[1], d.objects_sent,
-                d.bytes_sent, d.largest_sent, fixed))
+                d.bytes_sent, d.largest_sent, 0, 0, 0.0, groups, resets,
+                prio, dgrams, fixed))
         return _new(DownRec, (
             key, id(d.session), n, d.request_id, d.forward, d.priority,
             d.group_order, True, lane.bytes, lane.replay_bytes,
@@ -483,21 +533,35 @@ class RelaySampler:
             lane.stalled_s(time.monotonic() if now is None else now),
             lane.shed_bytes,
             self.relay._queued_payload(lane) if queued else None, sent[0],
-            sent[1], d.objects_sent, d.bytes_sent, d.largest_sent, fixed))
+            sent[1], d.objects_sent, d.bytes_sent, d.largest_sent,
+            lane.dropped_payload, lane.expired_payload, lane.stall_time,
+            groups, resets, prio, dgrams, fixed))
 
     def _track(self, s: Sample, t, key, names, first: int, count: int,
-               forwarding: int, want: _Want, now: float) -> TrackRec:
+               forwarding: int, want: _Want, now: float,
+               gone: bool = False) -> TrackRec:
         R = self.relay
         shed, lost, stalled = t._shed_done, t._dropped_done, 0
+        relay_out = t._relay_out_done
+        link_tx = self._link_tx
         for ln in t._lanes:
             shed += ln.shed_bytes
             lost += ln.shed + ln.expired
             if ln.stalled_s(now):
                 stalled += 1
+            if ln.link is not None and ln.d is not None:
+                b = t.sent(ln.d)[1]
+                relay_out += b
+                link_tx[ln.link] = link_tx.get(ln.link, 0) + b
         owner = R._track_owner(t)
         osid = None
         if owner is not None:
             osid = self._met(s, owner, want.paths).sid
+            link = None if gone else R._link_of(owner)
+            if link is not None:
+                p = self._prev.get(id(t))
+                self._link_rx[link] = (self._link_rx.get(link, 0)
+                                       + t._bytes_in - (p[4] if p else 0))
         fed = feed_sid = feed_rid = None
         if want.reports:
             fed = R._fabric_fed(t)
@@ -512,13 +576,17 @@ class RelaySampler:
                       tuple(tuple(r[k] for k in FEED_KEYS)
                             for r in R._feed_rows(t)))
         else:
-            detail = (0, 0, 0, 0, None, 0, 0.0, 0, ())
+            detail = (0, 0, 0, 0, t.largest, 0, 0.0, 0, ())
         return _new(TrackRec, (
             key, id(t), names, t.created, t._bytes_in, t._bytes_out,
             t._objects_in, t._objects_out, t._groups_in, t._drops, shed, lost,
-            t._dropped_done, t._expired_done, stalled, first, count,
-            forwarding, osid, bool(fed), feed_sid, feed_rid, t.finished,
-            t.pending_publish is not None, t.paused, t.active, *detail))
+            t._dropped_done, t._expired_done, t._dropped_payload_done,
+            t._expired_payload_done, relay_out, t._groups_seen,
+            t._groups_done, t._resets_in, t._copies_done + t.merge.copies,
+            t._repairs, t._streamed, t._datagrams, t._cache.payload, stalled,
+            first, count, forwarding, osid, bool(fed), feed_sid, feed_rid,
+            t.finished, t.pending_publish is not None, t.paused, t.active,
+            *detail))
 
     # -- the walk -------------------------------------------------------
 
@@ -598,23 +666,27 @@ class RelaySampler:
                                          R._catalogs.get(ns))))
         yield
         if seen is not None:
-            s.links = self._links()
             self._gone_tracks(s, seen, want)
+            s.links = self._links()
             self._seen = seen
         budget = R._budget
         fetched = R._fetch_bytes
         cap = R.MAX_SUBSCRIBERS
         admits = (not cap or len({d.sid for d in subs}.union(R._subscribing))
                   < cap)
+        objects = R._fetch_objects
         s.relay = _new(RelayRec, (
             R._lane_bytes, R._fetch_count, fetched["cache"],
             fetched["upstream"], R._cache_efficiency(), budget.bytes,
             budget.evictions, budget.truncations, admits,
-            R._admission_refused))
+            R._admission_refused, objects["cache"] + R._replayed,
+            objects["upstream"]))
 
     def _links(self) -> List[LinkRec]:
+        """After the tracks' walk, which counts their payload by link."""
         R = self.relay
         out = []
+        done, tx = R._link_out_done, self._link_tx
         for k, url in enumerate(R._upstream_urls, 1):
             live = [x for x in R._upstreams
                     if R._upstream_url.get(id(x)) == url
@@ -626,19 +698,24 @@ class RelaySampler:
                 pq = x._path_stats()
                 if pq.get("rtt_sample"):
                     rtt = pq["rtt"] / 1e6
+            key = ("upstream", k)
             out.append(_new(LinkRec, (
                 "upstream", k, n,
-                "connected" if x is not None else "down", rtt)))
+                "connected" if x is not None else "down", rtt,
+                done.get(key, 0) + tx.get(key, 0),
+                self._link_rx.get(key, 0))))
         if R._fabric is not None:
             for row in R._fabric.node.peer_table():
                 if row["session"] is None:
                     continue
                 srtt = row["srtt_us"]
+                key = ("fabric", row["session"])
                 out.append(_new(LinkRec, (
                     "fabric", row["session"], None,
                     row["status"] if row["status"] in (
                         "connecting", "connected") else None,
-                    srtt / 1e6 if srtt else None)))
+                    srtt / 1e6 if srtt else None,
+                    done.get(key, 0) + tx.get(key, 0), None)))
         return out
 
     def _gone_tracks(self, s: Sample, seen: dict, want: _Want) -> None:
@@ -654,7 +731,7 @@ class RelaySampler:
                 del gone[ident]
                 continue
             s.gone[ident] = self._track(s, t, key, names_of(key), len(s.subs),
-                                        0, 0, want, time.monotonic())
+                                        0, 0, want, time.monotonic(), True)
 
     # -- the health record ----------------------------------------------
 
@@ -667,7 +744,7 @@ class RelaySampler:
         for rec in s.tracks.values():
             p = prev.get(rec.ident, zero)
             cur[rec.ident] = (rec.bytes_out, rec.objects_out, rec.lost,
-                              rec.shed_bytes)
+                              rec.shed_bytes, rec.bytes_in)
             tot[0] += rec.objects_out - p[1]
             tot[1] += rec.lost - p[2]
             tot[2] += rec.bytes_out - p[0]
