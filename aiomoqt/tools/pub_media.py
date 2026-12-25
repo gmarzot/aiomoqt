@@ -115,11 +115,12 @@ from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
+from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.timing import MediaTimestamps, round_us
-from aiomoqt.utils.workers import apply_compat
+from aiomoqt.utils.workers import apply_compat, follow_session_analytics
 from aiomoqt.utils.url import (
     goaway_host_allowed, goaway_targets, local_address, parse_relay_url,
     url_origin,
@@ -483,6 +484,7 @@ def parse_args():
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
     _cli.add_session_metrics(parser)
+    _cli.add_session_analytics(parser)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
     _cli.add_msf_version(parser)
@@ -2283,8 +2285,13 @@ class _PubMetrics:
 
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
+        sets += analytics.request_sets(self.session, self.n, now_ms)
+        return sets + self.media_sets(now_ms)
+
+    def media_sets(self, now_ms: int) -> list:
+        """The outbound-track and media-source sets."""
+        sets = []
         sid, n = self.sessions.id, self.n
-        sets += analytics.request_sets(self.session, n, now_ms)
         for name, row in self.sent.take(self.pub.tracks).items():
             track = self.pub.tracks.get(name)
             if track is None:
@@ -2375,6 +2382,40 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
     print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
 
 
+class _Served(NamedTuple):
+    """The endpoint _PubMetrics reads, for one session."""
+    session: Any
+    setup_s: Optional[float]
+
+
+class _ServedSets:
+    """--session-analytics: SessionAnalytics.sets for one session of
+    `ep`, its outbound-track and media-source sets once the run publishes
+    (`ep.media`); modelled values are left out, as these reports cannot
+    be marked simulated."""
+
+    def __init__(self, ep: '_Endpoint'):
+        self.ep = ep
+        self.metrics: Optional[_PubMetrics] = None
+        self._failed = False
+
+    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+        media = self.ep.media
+        if media is None or self._failed:
+            return []
+        try:
+            if self.metrics is None:
+                pub, stats, sources = media
+                self.metrics = _PubMetrics(_Served(session, None), n, pub,
+                                           stats, sources=sources)
+            return self.metrics.media_sets(now_ms)
+        except Exception:
+            # The session's own sets go on without these.
+            self._failed = True
+            log.exception("session analytics: media sets failed")
+            return []
+
+
 class _Dialled(NamedTuple):
     """A session _Endpoint.dial() set up, not yet in use."""
     url: str
@@ -2413,6 +2454,10 @@ class _Endpoint:
         self.reporter_id = analytics.new_reporter_id()
         self.sessions = 0
         self.sequence = 0
+        # --session-analytics: (pub, stats, sources) once publishing, and
+        # the SUBSCRIBE to the relay's reports.
+        self.media: Optional[tuple] = None
+        self._follow: Optional[asyncio.Task] = None
         # --reconnect: the next redial's delay, and when the session was
         # set up.
         self.retry_s = 1.0
@@ -2452,6 +2497,10 @@ class _Endpoint:
             session_metrics=args.session_metrics,
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
+        if args.session_analytics:
+            # A reporter per session: a track numbers its reports from 0.
+            client.session_analytics = SessionAnalytics(
+                sets=_ServedSets(self), full=True)
         stack = contextlib.AsyncExitStack()
         t0 = time.monotonic()
 
@@ -2482,6 +2531,10 @@ class _Endpoint:
         if args.session_metrics:
             self._metrics = asyncio.ensure_future(
                 self._follow_metrics(session))
+        if args.session_analytics:
+            # Its reports carry the relay's report request.
+            self._follow = asyncio.ensure_future(
+                follow_session_analytics(session, {'reports_rx': 0}))
         if self.draft is None:
             self.draft = getattr(session, 'negotiated_draft', None)
         if args.reconnect:
@@ -2534,10 +2587,10 @@ class _Endpoint:
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
-        for task in (self._metrics, self._offer):
+        for task in (self._metrics, self._offer, self._follow):
             if task is not None:
                 task.cancel()
-        self._metrics = self._offer = None
+        self._metrics = self._offer = self._follow = None
         if self.analytics is not None:
             self.sequence = self.analytics.sequence
             self.analytics.close()
@@ -3267,6 +3320,8 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
             if args.pub_both:
                 await pub.start(**start)
         print("  publishing...")
+        for ep in endpoints:
+            ep.media = (pub, stats, sources)
         for ep in up:
             await _start_analytics(ep, pub, stats, args, sources)
         if events is not None:
