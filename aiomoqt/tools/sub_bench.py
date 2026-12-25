@@ -39,6 +39,8 @@ from aiomoqt.utils.url import parse_relay_url
 
 logger = get_logger(__name__)
 
+_RENDEZVOUS_TIMEOUT = 0x04  # d18+ SUBSCRIBE parameter
+
 
 class BenchReporter:
     """Console view over the shared TrackStats accounting.
@@ -138,6 +140,7 @@ class BenchReporter:
             print(f"  Jitter:      {s['jitter_ms']:.2f} ms")
             print(f"  Lost:        {s['lost']} ({s['loss_pct']:.2f}%)")
             print(f"  Out-of-order:   {s['ooo']}")
+            print(f"  Duplicates:     {s['dups']}")
         check = self.payload_check
         if check is not None:
             every = f", every {check.every}" if check.every > 1 else ""
@@ -161,10 +164,11 @@ The URL scheme selects the transport:
 examples:
   moq-sub-bench moqt://relay.example.com:4433
   moq-sub-bench https://relay.example.com/moq -t 60 -i 10
+  moq-sub-bench moqt://relay.example.com -T live --rendezvous-timeout 10
 """)
     _cli.add_endpoint(parser)
     _cli.add_identity(parser)
-    _cli.add_run(parser, duration=0)   # 0 = run until publisher closes
+    _cli.add_run(parser)
     _cli.add_interval(parser)
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
@@ -175,9 +179,15 @@ examples:
         '--auth-token', type=str, default=None,
         help='Send this token as AUTH_TOKEN parameter on SUBSCRIBE '
              '(required by some relays)')
+    _cli.add_rendezvous(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
-    return parser.parse_args()
+    args = parser.parse_args()
+    _cli.check_rendezvous(parser, args)
+    if args.rendezvous_timeout is not None and args.trackname is None:
+        parser.error('--rendezvous-timeout needs -T: without it the track '
+                     'is discovered, with no SUBSCRIBE to carry it')
+    return args
 
 
 def print_banner(relay, args):
@@ -188,10 +198,12 @@ def print_banner(relay, args):
     print(f"  transport:   {relay.transport_name}")
     print(f"  namespace:   {args.namespace}")
     print(f"  trackname:   {args.trackname or '(auto-discover)'}")
-    print(f"  duration:    {args.duration}s")
+    print(f"  duration:    {_cli.duration_label(args.duration)}")
     print(f"  interval:    {args.interval}s")
     if args.verify_payload:
         print(f"  payload:     checked (every {args.verify_payload})")
+    if args.rendezvous_timeout is not None:
+        print(f"  rendezvous:  {args.rendezvous_timeout:g}s")
     print(f"  cpu:         {cpu_summary()}")
     print("─" * 56)
 
@@ -227,16 +239,27 @@ async def run(args):
     try:
         print("  Connecting...")
         async with contextlib.AsyncExitStack() as stack:
-            # -t bounds connecting as well as receiving.
+            limit = _cli.setup_timeout(args)
             try:
-                async with asyncio.timeout(args.duration or None):
+                async with asyncio.timeout(limit):
                     session = await stack.enter_async_context(
                         client.connect())
             except TimeoutError:
-                raise ConnectionError(f"no session within {args.duration}s")
+                raise ConnectionError(f"no session within {limit}s")
+            rendezvous_ms = _cli.rendezvous_ms(args)
+            # A held SUBSCRIBE may take the whole rendezvous time.
+            sub_limit = limit + (rendezvous_ms or 0) / 1000
             try:
-                async with asyncio.timeout(args.duration or None):
+                async with asyncio.timeout(sub_limit):
                     await session.client_session_init()
+                    params = {}
+                    if rendezvous_ms is not None:
+                        if session.negotiated_draft >= 18:
+                            params[_RENDEZVOUS_TIMEOUT] = rendezvous_ms
+                        else:
+                            print("  rendezvous:  not sent, needs draft 18 "
+                                  f"(negotiated draft-"
+                                  f"{session.negotiated_draft})")
                     track = SubscribedTrack(
                         session,
                         namespace=args.namespace,
@@ -247,7 +270,7 @@ async def run(args):
                         timestamp_errors=args.timestamp_errors,
                     )
                     stats.stats.timing = track.timing
-                    await track.subscribe()
+                    await track.subscribe(parameters=params)
                 print(f"  Subscribed to '{track.fqtn}', receiving...\n")
                 stats.start()
 
@@ -265,7 +288,7 @@ async def run(args):
                 session.close(
                     e.error_code, e.reason_phrase)
             except TimeoutError:
-                print(f"  Error: no subscription within {args.duration}s")
+                print(f"  Error: no subscription within {sub_limit:g}s")
             except Exception as e:
                 print(f"  Error: {e}")
     except Exception as e:
@@ -288,7 +311,7 @@ async def run(args):
 def cli():
     """Console entry point (moq-sub-bench)."""
     try:
-        sys.exit(asyncio.run(run(parse_args())))
+        sys.exit(_cli.run(run(parse_args())))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 

@@ -2,9 +2,9 @@
 """
 MOQ relay probe — determines relay liveness and supported draft versions.
 
-Each endpoint URL is probed once per draft (14, 16, 18 by default; use
+Each endpoint URL is probed once per draft (16, 18, 20, 22 by default; use
 --draft to narrow), over the transport its scheme selects:
-  - moqt:// URLs: raw QUIC (moqt-NN / moq-00 ALPN)
+  - moqt:// URLs: raw QUIC (moqt-NN ALPN)
   - https:// URLs: H3/WebTransport (WT-Protocol)
 
 Each probe does a proper CLIENT_SETUP/SERVER_SETUP handshake and clean close.
@@ -46,7 +46,7 @@ from aiomoqt.types import (
     parse_draft_spec,
 )
 from aiomoqt.utils.cli import (add_help, add_logging, apply_logging,
-                               endpoint_url)
+                               endpoint_url, run)
 from aiomoqt.utils.url import parse_relay_url
 
 logging.basicConfig(
@@ -70,14 +70,13 @@ OUTPUT_FILE = os.getenv("OUTPUT_FILE", "/output/relay-status.json")
 # it per relay.
 VERIFY_TLS = True
 
-# Draft versions to probe, oldest first — d14 bare WT CONNECT must
-# run before d16 (which sends wt-available-protocols) to avoid
-# relay state issues on sequential probes to the same endpoint.
+# Draft versions to probe, oldest first.
 DRAFT_PROBES = [
     # Draft numbers (the public MoQTClient supported_drafts form).
-    ("draft-14", 14),
     ("draft-16", 16),
     ("draft-18", 18),
+    ("draft-20", 20),
+    ("draft-22", 22),
 ]
 
 # Set from --draft to probe a single draft instead of the full DRAFT_PROBES
@@ -169,10 +168,10 @@ async def probe_endpoint(url, verify_tls=True):
             drafts.append(negotiated)
             arrow = ("" if draft_name == f"draft-{negotiated}"
                      else f" -> draft-{negotiated}")
-            logger.info(f"  {url} [{transport}] {draft_name}{arrow}: LIVE"
+            logger.info(f"PROBE: {url} [{transport}] {draft_name}{arrow}: LIVE"
                         f" (alpn={r['alpn']})")
         else:
-            logger.info(f"  {url} [{transport}] {draft_name}: {r['error']}")
+            logger.info(f"PROBE: {url} [{transport}] {draft_name}: {r['error']}")
 
     latency_ms = round((time.monotonic() - t0) * 1000)
     any_live = any(r["live"] for r in results)
@@ -244,11 +243,11 @@ async def probe_all(relays, last_probed, cached_results):
             to_probe.append(relay)
         else:
             remaining = int(interval - elapsed)
-            logger.debug(f"Skipping {rid}: next probe in {remaining}s")
+            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining}s")
             skipped.append(relay)
 
     if to_probe:
-        logger.info(f"Probing {len(to_probe)} relays "
+        logger.info(f"PROBE: probing {len(to_probe)} relays "
                      f"({len(skipped)} skipped)...")
         tasks = [probe_relay(relay) for relay in to_probe]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -263,7 +262,7 @@ async def probe_all(relays, last_probed, cached_results):
             else:
                 cached_results[rid] = result
     else:
-        logger.debug("All relays within their probe interval, skipping")
+        logger.debug("PROBE: all relays within their probe interval, skipping")
 
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -275,7 +274,7 @@ async def probe_all(relays, last_probed, cached_results):
             report["relays"][rid] = cached_results[rid]
 
     up = sum(1 for r in report["relays"].values() if r.get("live"))
-    logger.info(f"Done: {up}/{len(relays)} live")
+    logger.info(f"PROBE: done: {up}/{len(relays)} live")
     return report
 
 
@@ -285,7 +284,7 @@ async def run_loop():
     if relays_path.exists():
         relays = json.loads(relays_path.read_text())
     else:
-        logger.warning(f"No relays file at {RELAYS_FILE}, using defaults")
+        logger.warning(f"PROBE: no relays file at {RELAYS_FILE}, using defaults")
         relays = [
             {"id": "openmoq", "name": "OpenMoQ", "endpoints": [
                 {"url": "moqt://moqx-000.ci.openmoq.org:4433"},
@@ -294,9 +293,6 @@ async def run_loop():
             {"id": "moxygen", "name": "Moxygen/Meta", "interval": 120,
              "endpoints": [
                 {"url": "moqt://fb.mvfst.net:9448"},
-            ]},
-            {"id": "cloudflare", "name": "Cloudflare", "endpoints": [
-                {"url": "moqt://draft-14.cloudflare.mediaoverquic.com:443"},
             ]},
         ]
 
@@ -311,12 +307,12 @@ async def run_loop():
         tmp = out.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, indent=2))
         tmp.rename(out)
-        logger.info(f"Wrote {out}")
+        logger.info(f"PROBE: wrote {out}")
 
         if PROBE_INTERVAL <= 0:
             break  # interval 0 = probe once and exit
 
-        logger.info(f"Next probe in {PROBE_INTERVAL}s")
+        logger.info(f"PROBE: next probe in {PROBE_INTERVAL}s")
         await asyncio.sleep(PROBE_INTERVAL)
 
 
@@ -359,8 +355,8 @@ def parse_args(argv=None):
         help="draft(s) to probe: a single draft (--draft 18) or a list "
              "(--draft 18,16). By default each listed draft is probed "
              "INDIVIDUALLY, in order; with --offer the whole list is offered "
-             "in ONE session. Default (no --draft) probes 14, 16, 18 each; "
-             "20 and 22 are probed only when named.")
+             "in ONE session. Default (no --draft) probes 16, 18, 20 "
+             "and 22 each.")
     p.add_argument(
         "--offer", action="store_true", default=False,
         help="with a multi-draft --draft, offer the whole list in ONE "
@@ -471,7 +467,7 @@ def _cli():
         args, default=logging.CRITICAL if args.url else logging.INFO)
     if args.url:
         # Single-URL mode: skip the relays-file / output-file machinery.
-        rc = asyncio.run(_probe_single_url(
+        rc = run(_probe_single_url(
             args.url, args.timeout, debug=level <= logging.DEBUG,
             verify_tls=VERIFY_TLS))
         raise SystemExit(rc)
@@ -482,7 +478,7 @@ def _cli():
     OUTPUT_FILE = args.output_file
     PROBE_TIMEOUT = args.timeout
     PROBE_INTERVAL = args.interval
-    asyncio.run(run_loop())
+    run(run_loop())
 
 
 if __name__ == "__main__":

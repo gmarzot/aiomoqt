@@ -83,7 +83,8 @@ class TrackAnalysis:
     """One track's accounting. `cushion_ms` is the playout margin over
     the fastest recent delivery, and also the settle horizon: a missing
     object still absent after it is lost, and one that turns up later
-    reverses that loss."""
+    reverses that loss. `intervals` False: interval() is never called,
+    so no samples are kept for it."""
 
     _COUNTERS = ('objects', 'bytes', 'groups', 'lost', 'lost_groups',
                  'reorders', 'dups', 'late', 'underruns', 'stall_us',
@@ -91,8 +92,10 @@ class TrackAnalysis:
 
     def __init__(self, name: str, role: Optional[str] = None,
                  timescale: Optional[int] = None, cmaf: bool = False,
-                 cushion_ms: float = DEFAULT_CUSHION_MS):
+                 cushion_ms: float = DEFAULT_CUSHION_MS,
+                 intervals: bool = True):
         self.name = name
+        self.intervals = intervals
         self.role = role
         self.timescale = timescale     # CMAF media timescale (tfdt units)
         self.cmaf = cmaf
@@ -122,6 +125,9 @@ class TrackAnalysis:
         self.reset_codes: Dict[int, int] = {}
         self.pre_anchor = 0
         self.late = 0
+        self.on_time = 0                # arrived by their deadline
+        # When the first object played out is due: playout starts.
+        self.first_due: Optional[int] = None
         self.underruns = 0
         self.stall_us = 0
         self.ended = False
@@ -219,7 +225,8 @@ class TrackAnalysis:
             lat = (recv_us - m_us) / 1000
             self._lat.add(lat)
             self._lat_sum += lat
-            self._iv_lat.append(lat)
+            if self.intervals:
+                self._iv_lat.append(lat)
             self.lat_max = lat if self.lat_max is None else max(
                 self.lat_max, lat)
             if self.lat_min is None or lat < self.lat_min:
@@ -451,6 +458,7 @@ class TrackAnalysis:
                 self.pre_anchor += 1
                 return
             self._keyed = True
+            self.first_due = recv_us + self._cushion_us
         transit = recv_us - m_us
         q = self._base
         while q and q[-1][1] >= transit:
@@ -462,7 +470,8 @@ class TrackAnalysis:
         if self._max_m is not None:
             buf = max(0, self._max_m + target - recv_us) / 1000
             self._buf.add(buf)
-            self._iv_buf.append(buf)
+            if self.intervals:
+                self._iv_buf.append(buf)
             self.buf_min = buf if self.buf_min is None else min(
                 self.buf_min, buf)
         deadline = m_us + target
@@ -475,12 +484,28 @@ class TrackAnalysis:
                 else:
                     self.stall_us += max(0, recv_us - self._stall_end)
                 self._stall_end = max(self._stall_end, recv_us)
+        else:
+            self.on_time += 1
         self._max_m = m_us if self._max_m is None else max(self._max_m,
                                                            m_us)
         self._arrivals.append((recv_us, self._max_m))
         while (len(self._arrivals) > 1
                and self._arrivals[0][0] < recv_us - _ARRIVAL_KEEP_US):
             self._arrivals.popleft()
+
+    def target_us(self) -> Optional[int]:
+        """The latency the playout holds, from the publisher's timestamp to
+        render: fastest recent transit plus the cushion; None before it
+        has one."""
+        return self._base[0][1] + self._cushion_us if self._base else None
+
+    def buffer_us(self, now_us: int) -> Optional[int]:
+        """Media buffered ahead of the playout position at `now_us`;
+        None before playout starts."""
+        if self._max_m is None:
+            return None
+        return max(0, self._max_m + self._base[0][1] + self._cushion_us
+                   - now_us)
 
     def _newer_by(self, m_us: int, t_us: int) -> bool:
         """Had an object newer than m_us arrived by t_us?"""
@@ -604,12 +629,14 @@ class MediaAnalysis:
     """All tracks of one subscription plus cross-track delivery skew:
     median latency of the first video track minus that of the first
     audio track, when both carry wall-clock timestamps. `cushion_ms`
-    overrides every track's catalog targetLatency."""
+    overrides every track's catalog targetLatency. `intervals` False:
+    interval() is never called."""
 
     def __init__(self, cushion_ms: Optional[float] = None,
                  timing_of: Optional[Callable[[str], Optional[TrackTiming]]]
-                 = None):
+                 = None, intervals: bool = True):
         self.cushion_ms = cushion_ms
+        self.intervals = intervals
         # Track name -> its subscriber's timing context.
         self.timing_of = timing_of
         self.tracks: Dict[str, TrackAnalysis] = {}
@@ -623,7 +650,8 @@ class MediaAnalysis:
                   ) -> TrackAnalysis:
         cushion = (self.cushion_ms if self.cushion_ms is not None
                    else target_latency_ms or DEFAULT_CUSHION_MS)
-        t = TrackAnalysis(name, role, timescale, cmaf, cushion)
+        t = TrackAnalysis(name, role, timescale, cmaf, cushion,
+                          self.intervals)
         self.tracks[name] = t
         return t
 
@@ -692,7 +720,7 @@ class MediaAnalysis:
         if wall_clock_us(cap, None, recv_us) is None:
             if t.ts_implausible == 0:
                 logger.warning(
-                    f"{t.name}: computed capture time {cap / 1e6:.0f} s "
+                    f"STATS: {t.name}: computed capture time {cap / 1e6:.0f} s "
                     f"since 1970 is not within a day of now; latency not "
                     f"reported (media time, or a draft or encoding mismatch "
                     f"through a relay?)")

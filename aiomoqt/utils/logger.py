@@ -13,6 +13,7 @@ Category loggers cut across modules (names are stable):
   aiomoqt.fetch      FETCH streams and their objects
   aiomoqt.transport  QUIC/WebTransport events, stream ops, ALPN
   aiomoqt.relay      aiomoqt-relay (moq_interop_relay)
+  aiomoqt.moq_fabric moq-fabric sessions
 
 Everything else logs to its module logger (aiomoqt.protocol, ...).
 
@@ -23,11 +24,12 @@ The AIOMOQT_LOG environment variable takes a spec; tools take
 """
 import logging
 import os
+import re
 import sys
 import warnings
 from contextvars import ContextVar
 from logging import getLevelName
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 TRACE = 5
 if getLevelName(TRACE) == f"Level {TRACE}":
@@ -42,7 +44,7 @@ LEVELS: Dict[str, int] = {
 }
 
 CATEGORIES: Tuple[str, ...] = ("control", "data", "fetch", "transport",
-                               "relay")
+                               "relay", "moq_fabric")
 
 ENV_VAR = "AIOMOQT_LOG"
 
@@ -223,7 +225,7 @@ def get_logger(name: str, level: Optional[int] = None) -> logging.Logger:
 
     level = _effective(name)
     logger.setLevel(level)
-    logger.debug(f"setLevel: level:{getLevelName(level)} name: {name} ")
+    logger.debug(f"LOG: setLevel: level:{getLevelName(level)} name: {name} ")
 
     return logger
 
@@ -259,3 +261,58 @@ def class_name(obj: Any) -> str:
         return obj.__name__
     else:
         return obj.__class__.__name__
+
+
+class Lazy:
+    """A log argument: fn(*args), rendered only if the record is written.
+    Its args are kept with the record: pass values, not objects whose
+    lifetime matters."""
+    __slots__ = ("fn", "args")
+
+    def __init__(self, fn: Callable[..., str], *args: Any) -> None:
+        self.fn = fn
+        self.args = args
+
+    def __str__(self) -> str:
+        return self.fn(*self.args)
+
+
+# Namespace fields and track names in log lines: printable text as is; %, /,
+# whitespace, control characters and bytes that are not UTF-8 as %XX.
+_PLAIN = re.compile(rb"[!-$&-.0-~]*")
+_ESCAPE = re.compile(r"[%/\s\x00-\x1f\x7f-\x9f]")
+
+
+def name_text(field: Any) -> str:
+    """A namespace field or track name for a log line, read back by
+    splitting on "/" and %XX-decoding."""
+    if isinstance(field, str):
+        field = field.encode()
+    elif not isinstance(field, (bytes, bytearray, memoryview)):
+        return str(field)
+    field = bytes(field)
+    if _PLAIN.fullmatch(field):
+        return field.decode("ascii")
+    try:
+        text = field.decode()
+    except UnicodeDecodeError:
+        return "".join(chr(b) if 0x21 <= b < 0x7f and b not in (0x25, 0x2f)
+                       else f"%{b:02X}" for b in field)
+    return _ESCAPE.sub(lambda m: "".join(f"%{b:02X}" for b in m.group().encode()),
+                       text)
+
+
+def ns_text(ns: Any) -> str:
+    """A namespace for a log line: its fields' name_text() joined by "/"."""
+    if isinstance(ns, (bytes, str)):
+        return name_text(ns)
+    return "/".join(name_text(f) for f in ns)
+
+
+def track_text(key: Any) -> str:
+    """A (namespace, name) track key for a log line: "<ns> track=<name>"."""
+    try:
+        ns, name = key
+    except (TypeError, ValueError):
+        return str(key)
+    return f"{ns_text(ns)} track={name_text(name)}"

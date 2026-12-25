@@ -5,7 +5,7 @@ Covers the pull-model datagram publish path (PublishedTrack
 forwarding=DATAGRAM → dgram_write_drain → aiopquic record ring →
 prepare_datagram) and its guards:
 
-- delivery e2e per draft (d14/16/18), objects arrive via
+- delivery e2e per draft (d16/18), objects arrive via
   on_object_received with correct ids, payloads, and end-of-group bits
 - oversize object_size refused at publish() (frames cannot fragment)
 - concurrent stream + datagram tracks on one connection, both
@@ -16,13 +16,16 @@ transport layer: aiopquic tests/test_loopback.py
 test_datagram_backpressure.
 """
 import asyncio
+import logging
 
 import pytest
+from aiopquic.quic.events import DatagramFrameReceived
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import ForwardingPreference, MOQTMessageType
+from aiomoqt.types import (ForwardingPreference, MOQTMessageType,
+                           SessionCloseCode)
 from aiomoqt.messages.data import ObjectDatagram
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -94,7 +97,7 @@ async def _collect(session, want, timeout=5.0):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("draft", [14, 16, 18])
+@pytest.mark.parametrize("draft", [16, 18])
 async def test_datagram_track_e2e(draft):
     port = _BASE_PORT + draft
     moqt = _server(port, draft=draft)
@@ -373,5 +376,76 @@ async def test_malformed_datagram_does_not_kill_session():
                 f"{session._close_err}")
             # ...and the parse failure was counted, not swallowed.
             assert session._dgram_parse_errors >= 0
+    finally:
+        server.close()
+
+
+@_TRANSPORTS
+async def test_a_datagram_that_closes_the_session_logs_one_line(
+        use_quic, caplog):
+    """A KVP value length past 2^16-1 closes the session (PROTOCOL_VIOLATION):
+    the close line is the only one at WARNING or above. Draft 16, whose
+    4-byte varint is written here."""
+    port = _BASE_PORT + 38 + (not use_quic)
+
+    async def _on_subscribe(session, msg):
+        session.subscribe_ok(request_msg=msg, content_exists=0)
+
+    moqt = _server(port, draft=16, use_quic=use_quic)
+    moqt.register_handler(MOQTMessageType.SUBSCRIBE, _on_subscribe)
+    server = await moqt.serve()
+    try:
+        async with _client(port, draft=16,
+                           use_quic=use_quic).connect() as session:
+            await session.client_session_init()
+            ok = await session.subscribe("bad/ns", "t", wait_response=True)
+            buf = ObjectDatagram(track_alias=ok.track_alias, group_id=0,
+                                 object_id=0, extensions={0x21: b"v"},
+                                 payload=b"p").serialize(
+                                     prof=session._profile)
+            raw = bytes(buf.data_slice(0, buf.tell()))
+            # The value length, one byte, becomes 2^20 (4-byte varint).
+            at = raw.rindex(b"\x01v")
+            raw = raw[:at] + b"\x80\x10\x00\x00" + raw[at + 1:]
+            caplog.clear()
+            caplog.set_level(logging.INFO)
+            session.quic_event_received(DatagramFrameReceived(data=raw))
+            assert session._close_err[0] == SessionCloseCode.PROTOCOL_VIOLATION
+            loud = [r.getMessage() for r in caplog.records
+                    if r.levelno >= logging.WARNING]
+            assert len(loud) == 1 and "closing: PROTOCOL_VIOLATION" in loud[0]
+            assert "over 2^16-1" in loud[0], loud
+    finally:
+        server.close()
+
+
+@_TRANSPORTS
+async def test_datagrams_after_close_are_not_parsed(use_quic):
+    """What is still queued when a session closes is dropped, good or
+    malformed: no object, no error logged."""
+    port = _BASE_PORT + 36 + (not use_quic)
+
+    async def _on_subscribe(session, msg):
+        session.subscribe_ok(request_msg=msg, content_exists=0)
+
+    moqt = _server(port, use_quic=use_quic)
+    moqt.register_handler(MOQTMessageType.SUBSCRIBE, _on_subscribe)
+    server = await moqt.serve()
+    try:
+        async with _client(port, use_quic=use_quic).connect() as session:
+            await session.client_session_init()
+            got = []
+            session.on_object_received = lambda m, *a: got.append(m)
+            ok = await session.subscribe("late/ns", "t", wait_response=True)
+            buf = ObjectDatagram(track_alias=ok.track_alias, group_id=0,
+                                 object_id=0, payload=b"late"
+                                 ).serialize(prof=session._profile)
+            good = bytes(buf.data_slice(0, buf.tell()))
+            session.quic_event_received(DatagramFrameReceived(data=good))
+            assert len(got) == 1
+            session._close_session(SessionCloseCode.NO_ERROR, "done")
+            for data in (good, good[:2]):
+                session.quic_event_received(DatagramFrameReceived(data=data))
+            assert len(got) == 1 and session._dgram_parse_errors == 0
     finally:
         server.close()

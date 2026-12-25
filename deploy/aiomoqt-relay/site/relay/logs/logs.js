@@ -12,10 +12,10 @@
   const MAX_RECORDS = 20000;
   // Shift- or Ctrl-click on "Load earlier" loads the whole file under this cap.
   const MAX_RECORDS_ALL = 200000;
-  const LEVELS = {DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50};
+  const LEVELS = {TRACE: 5, DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50};
   // aiomoqt loggers: "… 20:14:09.826 INFO : msg"; others: "… 20:14:09,826 INFO name: msg".
-  const HEAD = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.,]\d{3}) (DEBUG|INFO|WARNING|ERROR|CRITICAL)(?: +(\S+))? *: /;
-  const START = /^relay: start /;
+  const HEAD = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.,]\d{3}) (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL)(?: +(\S+))? *: /;
+  const START = /^(relay|RELAY): start /;
   // faulthandler: a fatal signal, or the watchdog's stall dump.
   const CRASH = /^(Fatal Python error|Timeout \(\d+:\d\d:\d\d(\.\d+)?\)!)/;
   const decoder = new TextDecoder('utf-8');
@@ -51,6 +51,7 @@
       r.lines[0] = line.text.slice(m[0].length);
       if (START.test(r.lines[0])) r.kind = 'start';
       else if (r.level >= 40) r.kind = 'error';
+      else if (r.level === 30) r.kind = 'warning';
       return r;
     }
     if (START.test(line.text)) return Object.assign(r, {level: 20, kind: 'start'});
@@ -298,7 +299,7 @@
         + (state.polled ? `, read ${new Date(state.polled).toISOString().slice(11, 19)} UTC` : '');
     $('status').textContent = s;
     $('status').classList.toggle('bad', !!state.error);
-    for (const kind of ['start', 'error', 'crash']) {
+    for (const kind of ['start', 'error', 'warning', 'crash']) {
       const n = shown.filter((r) => r.kind === kind).length;
       const b = $(`jump-${kind === 'start' ? 'restart' : kind}`);
       b.querySelector('b').textContent = fmt.num(n);
@@ -391,6 +392,7 @@
     $('earlier').addEventListener('click', loadEarlier);
     $('jump-restart').addEventListener('click', () => jump('start'));
     $('jump-error').addEventListener('click', () => jump('error'));
+    $('jump-warning').addEventListener('click', () => jump('warning'));
     $('jump-crash').addEventListener('click', () => jump('crash'));
     loadList();
     setInterval(loadList, LIST_MS);

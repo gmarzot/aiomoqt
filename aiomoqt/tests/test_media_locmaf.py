@@ -1,6 +1,6 @@
 """LOCMAF end to end: pub_media --packaging locmaf through the interop
 relay into sub_media, over raw QUIC and WebTransport, both tracks on one
-session. Optional peer runs against a local moqlivemock build (set
+session, under MSF-02 with LOCMAF 0.4 and MSF-01 with LOCMAF 0.3. Optional peer runs against a local moqlivemock build (set
 MOQLIVEMOCK_DIR to its checkout, with bin/mlmpub and bin/mlmsub) skip
 without it."""
 import asyncio
@@ -99,12 +99,19 @@ def _argv(monkeypatch, tool, *argv):
     return (pub_media if tool == 'pub_media' else sub_media).parse_args()
 
 
+_VERSIONS = [('draft-02', '0.4'), ('draft-01', '0.3')]
+
+
+@pytest.mark.parametrize('msf,locmaf', _VERSIONS,
+                         ids=[f'{m}-{v}' for m, v in _VERSIONS])
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
-                                                capsys, use_quic):
+                                                capsys, use_quic, msf,
+                                                locmaf):
     av = pytest.importorskip('av')
     ns = 'locmaf/e2e'
-    port = _BASE_PORT + (0 if use_quic else 1)
+    port = (_BASE_PORT + (0 if use_quic else 1)
+            + (2 if msf == 'draft-01' else 0))
     url = f"{'moqt' if use_quic else 'https'}://localhost:{port}/"
     published = []
 
@@ -121,10 +128,11 @@ async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
     pub_args = _argv(monkeypatch, 'pub_media', url, '-N', ns, '--mp4', clip,
                      '--packaging', 'locmaf', '--pub-ns', '-k', '--draft',
                      '18', '-t', str(_SECONDS), '--stats', '0',
-                     '--catalog-interval', '0.5')
+                     '--catalog-interval', '0.5', '--msf-version', msf,
+                     '--locmaf-version', locmaf)
     sub_args = _argv(monkeypatch, 'sub_media', url, '-N', ns, '--packaging',
                      'locmaf', '--out', str(tmp_path), '-k', '--draft', '18',
-                     '-t', '2')
+                     '-t', '2', '--show-catalog')
     pub = asyncio.create_task(pub_media.run(pub_args))
     try:
         for _ in range(200):
@@ -141,18 +149,24 @@ async def test_pub_media_locmaf_through_a_relay(clip, tmp_path, monkeypatch,
         relay._announced.clear()
         relay._tracks.clear()
 
-    summary = _summary(capsys.readouterr().err)
+    err = capsys.readouterr().err
+    summary = _summary(err)
+    assert f'"version": "{msf}"' in err
+    signal = ('"packagingMetadata": "version=0.4"' if locmaf == '0.4'
+              else '"locmafVersion": "0.3"')
+    assert err.count(signal) >= 2, err
     assert set(summary) == {'video', 'audio'}
     for name, (frames, rejected) in summary.items():
         assert frames > 0 and rejected == 0, (name, frames, rejected)
     assert {t.trackname for t in published} == {'video', 'audio'}
     assert all(t.raw_fallbacks == 0 for t in published)
+    assert {t.encoder.ctx.version for t in published} == {locmaf}
 
     source = _source_samples(clip)
     for name in ('video', 'audio'):
         data = (tmp_path / f'{name}.mp4').read_bytes()
         init, chunks = _chunks(data)
-        ctx = TrackContext.from_init(init)
+        ctx = TrackContext.from_init(init, locmaf)
         assert len(chunks) == summary[name][0]
         for chunk in chunks:
             eff = parse_chunk(chunk, ctx)
@@ -178,11 +192,10 @@ _KID = '00112233445566778899aabbccddeeff'
 
 
 async def _connect(port, tries=50):
-    """A d14 raw-QUIC session to a local peer, retried while it starts.
-    d14: moqtransport 0.10.0 parses a d16 FETCH with the d14 layout."""
+    """A d16 raw-QUIC session to a local peer, retried while it starts."""
     for _ in range(tries):
         client = MOQTClient('localhost', port, path='/', use_quic=True,
-                            verify_tls=False, supported_drafts=14)
+                            verify_tls=False, supported_drafts=16)
         ctx = client.connect()
         try:
             session = await ctx.__aenter__()
@@ -194,6 +207,8 @@ async def _connect(port, tries=50):
 
 
 @requires_mlm
+@pytest.mark.xfail(reason='moqlivemock v0.13.0 (moqtransport 0.10.0) parses a '
+                          'd16 FETCH with the d14 layout')
 @pytest.mark.parametrize('namespace', ['cmsf\\/clear', 'cmsf\\/eccp-cbcs'],
                          ids=['clear', 'cbcs'])
 async def test_moqlivemock_locmaf_twins_rebuild_their_cmaf_chunks(
@@ -246,18 +261,20 @@ async def test_moqlivemock_locmaf_twins_rebuild_their_cmaf_chunks(
 
 
 @requires_mlm
+@pytest.mark.xfail(reason='moqlivemock v0.13.0 (moqtransport 0.10.0) stops '
+                          'after one object at d16')
 async def test_mlmsub_plays_pub_media_locmaf(clip, tmp_path, monkeypatch):
     """mlmsub (Eyevinn's LOCMAF receiver) muxes pub_media's LOCMAF into a
-    playable mp4. d14: moqtransport 0.10.0 stops after one object at d16."""
+    playable mp4."""
     av = pytest.importorskip('av')
     port = _BASE_PORT + 30
     relay._announced.clear()
     relay._tracks.clear()
     handle = await relay._build_server('localhost', port, CERT, KEY,
-                                       use_quic=True, draft=14).serve()
+                                       use_quic=True, draft=16).serve()
     pub_args = _argv(monkeypatch, 'pub_media', f'moqt://localhost:{port}/',
                      '-N', 'locmafpeer', '--mp4', clip, '--packaging',
-                     'locmaf', '--pub-ns', '-k', '--draft', '14', '-t',
+                     'locmaf', '--pub-ns', '-k', '--draft', '16', '-t',
                      str(_SECONDS), '--stats', '0', '--catalog-interval', '0.5')
     pub = asyncio.create_task(pub_media.run(pub_args))
     mux = tmp_path / 'mux.mp4'
@@ -268,7 +285,7 @@ async def test_mlmsub_plays_pub_media_locmaf(clip, tmp_path, monkeypatch):
             await asyncio.sleep(0.05)
         proc = await asyncio.create_subprocess_exec(
             os.path.join(_MLM_BIN, 'mlmsub'), '-addr', f'localhost:{port}',
-            '-draft', '14', '-namespace', 'locmafpeer', '-catalog-mode',
+            '-draft', '16', '-namespace', 'locmafpeer', '-catalog-mode',
             'subscribe', '-videoname', 'video', '-audioname', 'audio',
             '-muxout', str(mux), '-duration', str(_SECONDS + 2),
             cwd=tmp_path, stdout=asyncio.subprocess.DEVNULL,

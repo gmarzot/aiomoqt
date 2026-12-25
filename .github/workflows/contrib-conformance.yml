@@ -16,7 +16,7 @@ name: Contribution conformance
 
 on:
   push:
-    branches: [gmarzot-0.14.0]
+    branches: [gmarzot-0.15.0]
   pull_request:
     types: [labeled]
   workflow_dispatch:
@@ -57,6 +57,8 @@ jobs:
 
       - name: Install runner build and runtime dependencies
         run: |
+          # Microsoft's apt source is not needed, and its 403s fail the update.
+          sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ libsqlite3-dev libssl-dev jq

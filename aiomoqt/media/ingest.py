@@ -323,7 +323,7 @@ def _select(container, rendition: str, audio: bool):
         if s.codec_context.name in _VIDEO_CODECS:
             videos.append(s)
         else:
-            logger.warning("ingest: skipping %s video stream %d",
+            logger.warning("INGEST: skipping %s video stream %d",
                            s.codec_context.name, s.index)
     videos.sort(key=_rank, reverse=True)
     if rendition == 'best':
@@ -541,7 +541,7 @@ class Ingest:
             if t - first > _PRIME_LIMIT:
                 break
         for track in [x for x in self.tracks if x.init is None]:
-            logger.warning("ingest: no %s data from %s; track dropped",
+            logger.warning("INGEST: no %s data from %s; track dropped",
                            track.name, self.url)
             self.tracks.remove(track)
             track.stream.discard = self._av.stream.Discard.all

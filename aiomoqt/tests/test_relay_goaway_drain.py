@@ -1,7 +1,7 @@
 """aiomoqt-relay stops by draining: GOAWAY to every session, with
 --goaway-uri as the New Session URI, a wait of up to --drain-timeout (5 s
 with a URI, 2 s without) for sessions to leave, GOAWAY_TIMEOUT for the rest, then exit. pub_media
---reconnect follows a GOAWAY at once, to the URI when given."""
+--reconnect leaves before the GOAWAY Timeout, for the URI when given."""
 import asyncio
 import contextlib
 import logging
@@ -55,7 +55,7 @@ def close_lines(caplog):
     propagate)."""
     lg = logging.getLogger("aiomoqt.protocol")
     lg.addHandler(caplog.handler)
-    sides = ("MOQT: peer closed:", "MOQT: connection closed:")
+    sides = ("MOQT: server closed:", "MOQT: connection closed:")
     with caplog.at_level(logging.INFO, logger="aiomoqt.protocol"):
         yield lambda: [r.getMessage() for r in caplog.records
                        if r.getMessage().startswith(sides)]
@@ -131,8 +131,8 @@ async def test_drain_sends_goaway_and_times_out(use_quic, draft,
     assert _DRAIN_S <= elapsed < _DRAIN_S + 1.5, elapsed
     assert sub._close_err[0] == SessionCloseCode.GOAWAY_TIMEOUT, sub._close_err
     text = caplog.text
-    assert "relay: SIGTERM: draining 2 sessions, GOAWAY to " + uri in text
-    assert "relay: drain timed out, 1 sessions left" in text
+    assert "RELAY: SIGTERM: draining 2 sessions, GOAWAY to " + uri in text
+    assert "RELAY: drain timed out, 1 sessions left" in text
 
 
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
@@ -159,9 +159,9 @@ async def test_drain_ends_when_sessions_leave(use_quic, relay_tables,
     assert got, "no objects before the drain"
     assert uris == ["", ""]
     assert elapsed < 1.0, elapsed
-    assert ("relay: SIGINT: draining 2 sessions, GOAWAY to this address"
+    assert ("RELAY: SIGINT: draining 2 sessions, GOAWAY to this address"
             in caplog.text)
-    assert "relay: drained, all sessions gone" in caplog.text
+    assert "RELAY: drained, all sessions gone" in caplog.text
 
 
 # -- the relay process ----------------------------------------------------------
@@ -197,9 +197,9 @@ async def test_relay_process_drains_on_sigterm(tmp_path, transport,
     assert [m.timeout for m in seen] == [2000, 2000], out
     assert rc == 0, out
     assert 2.0 <= elapsed < 4.0, elapsed
-    assert f"relay: SIGTERM: draining 2 sessions, GOAWAY to {uri}" in out
-    assert "relay: drain timed out, 2 sessions left" in out
-    assert "relay: exit" in out
+    assert f"RELAY: SIGTERM: draining 2 sessions, GOAWAY to {uri}" in out
+    assert "RELAY: drain timed out, 2 sessions left" in out
+    assert "RELAY: exit" in out
     assert "Traceback" not in out, out
 
 
@@ -264,13 +264,13 @@ async def test_relay_process_default_drain_wait(tmp_path, transport, uri,
     reason = "relay shutting down" if uri else "relay restarting"
     assert holder._close_err == (SessionCloseCode.GOAWAY_TIMEOUT, reason), \
         holder._close_err
-    assert any(line.startswith("MOQT: peer closed: GOAWAY_TIMEOUT (0x")
+    assert any(line.startswith("MOQT: server closed: GOAWAY_TIMEOUT (0x")
                and line.endswith(f"; reason: {reason}")
                for line in close_lines()), close_lines()
     assert rc == 0, out
     assert "draining 1 sessions, GOAWAY to " in out, out
     assert f"up to {wait:g}s" in out, out
-    assert "relay: drain timed out, 1 sessions left" in out
+    assert "RELAY: drain timed out, 1 sessions left" in out
     assert "Traceback" not in out, out
 
 
@@ -299,8 +299,8 @@ async def test_relay_process_second_signal_exits_at_once(tmp_path,
     out = log.read_text(errors="replace")
     assert rc == 0, out
     assert elapsed < 3.0, elapsed
-    assert "relay: SIGINT again, exiting now" in out
-    assert "relay: exit" in out
+    assert "RELAY: SIGINT again, exiting now" in out
+    assert "RELAY: exit" in out
     assert "Traceback" not in out, out
 
 
@@ -339,7 +339,7 @@ async def test_relay_process_refuses_newcomers_until_exit(
             seen = []
             holder.on_goaway = lambda msg, rid: seen.append(msg)
             proc.send_signal(signal.SIGTERM)
-            await asyncio.to_thread(wait_for, log, "relay: drain timed out",
+            await asyncio.to_thread(wait_for, log, "RELAY: drain timed out",
                                     proc, 5)
             elapsed, setup = await _dial_refused(port, transport == "quic",
                                                  draft)
@@ -355,8 +355,8 @@ async def test_relay_process_refuses_newcomers_until_exit(
     assert not setup, out
     assert elapsed < 0.5, (elapsed, out)
     assert rc == 0, out
-    after = out[out.index("relay: SIGTERM: draining"):]
-    assert "relay: refusing new connections" in out, out
+    after = out[out.index("RELAY: SIGTERM: draining"):]
+    assert "RELAY: refusing new connections" in out, out
     assert "setup complete" not in after, out
     assert "stream data after close" not in out, out
     assert " ERROR " not in out, out
@@ -413,7 +413,7 @@ async def test_relay_process_refuses_connections_while_draining(
     else:
         assert isinstance(exc, WebTransportError), repr(exc)
         assert "before READY" in str(exc), repr(exc)
-    assert any(line.startswith("MOQT: peer closed: CONNECTION_REFUSED (0x2)")
+    assert any(line.startswith("MOQT: server closed: CONNECTION_REFUSED (0x2)")
                for line in refused), refused
     assert not any("UNAUTHORIZED" in line for line in refused), refused
     assert elapsed < 0.5, (elapsed, out)
@@ -423,9 +423,9 @@ async def test_relay_process_refuses_connections_while_draining(
     assert holder._close_err[0] == SessionCloseCode.GOAWAY_TIMEOUT, \
         holder._close_err
     assert rc == 0, out
-    assert out.index("relay: refusing new connections") < out.index(
-        "relay: SIGTERM: draining 1 sessions"), out
-    assert "relay: drain timed out, 1 sessions left" in out
+    assert out.index("RELAY: refusing new connections") < out.index(
+        "RELAY: SIGTERM: draining 1 sessions"), out
+    assert "RELAY: drain timed out, 1 sessions left" in out
     assert "Traceback" not in out, out
 
 
@@ -509,17 +509,21 @@ async def test_client_setup_cancellation_still_propagates():
 
 
 @pytest.mark.parametrize("exc, closed, error", [
-    (WebTransportError("WT session closed"), True, False),
-    (ConnectionError("WT session closed"), False, True),
-    (ValueError("boom"), True, True),
+    (WebTransportError("WT session closed"), "session", False),
+    (ConnectionError("WT session closed"), "wt", False),
+    (ConnectionError("connection closed"), "quic", False),
+    (ConnectionError("WT session closed"), None, True),
+    (ValueError("boom"), "session", True),
 ])
 async def test_control_task_ended_by_close_logs_no_error(exc, closed, error,
                                                          caplog):
     caplog.set_level(logging.DEBUG)
     loop = asyncio.get_running_loop()
-    session = types.SimpleNamespace(_tasks=set(),
-                                    _moqt_session_closed=loop.create_future())
-    if closed:
+    session = types.SimpleNamespace(
+        _tasks=set(), _moqt_session_closed=loop.create_future(),
+        session_closed=closed == "wt",
+        _quic=types.SimpleNamespace(closed=closed == "quic"))
+    if closed == "session":
         session._moqt_session_closed.set_result((0, "refused"))
 
     async def fail():
@@ -590,8 +594,8 @@ async def test_pub_media_reconnects_on_goaway(
             pub.cancel()
         for s, h in servers:
             await _stop(s, h)
-    # pub_media left at the GOAWAY instead of waiting out the drain.
-    assert drained < 1.0, drained
+    # pub_media left before the drain's deadline: nothing was closed on it.
+    assert drained < 2.0 - pub_media._GOAWAY_MARGIN_S / 2, drained
     for track in ("video", "audio"):
         assert _groups(first, track) and _groups(second, track), track
     events = [e for e in _pub_events(capsys.readouterr().out)
@@ -603,5 +607,5 @@ async def test_pub_media_reconnects_on_goaway(
     assert up and up[-1]["url"] == (next_url if migrate else url), events
     if migrate:
         assert [e["event"] for e in events] == [
-            "ready", "endpoint_lost", "endpoint_up", "done"], events
+            "ready", "goaway", "endpoint_lost", "endpoint_up", "done"], events
     assert events[-1]["reason"] == "duration"

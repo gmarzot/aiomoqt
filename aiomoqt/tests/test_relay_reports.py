@@ -1,0 +1,744 @@
+"""aiomoqt-relay --otlp Metric Reports: the sets and members built from a
+session's messages and a stub of the relay's state, the final sets of what
+ended, the parts of a large sample, and their OTLP records."""
+import asyncio
+import itertools
+import json
+import logging
+import time
+import types
+
+import pytest
+
+from aiomoqt.context import canonical_request_error, profile_for
+from aiomoqt.messages import (PublishOk, RequestError, RequestUpdate,
+                              Subscribe, SubscribeDone, SubscribeOk)
+from aiomoqt.messages.publish import Publish
+from aiomoqt.tools import relay_events
+from aiomoqt.tools.relay_events import (REPORT_EVENT, REPORT_SCOPE,
+                                        RelayEvents, RelayReports,
+                                        reporter_id, track_names)
+from aiomoqt.types import GroupOrder, ParamType, SubscribeDoneCode
+from aiomoqt.utils import otlp
+
+from aiomoqt.tests._otlp import Collector
+
+_NS = (b"live", b"show")
+
+
+class _Session:
+    """What the observer and the session sets read of a session."""
+
+    def __init__(self):
+        self.negotiated_draft = 22
+        self._is_wt = False
+        self._is_client = False
+        self._close_err = None
+        self._log_quiet = False
+        self._profile = profile_for(22)
+        self.session_uid = 0x0123456789ABCDEF
+        self._observer = None
+        self._peer_addr = ("203.0.113.7", 4433)
+        self.stats = {"bytes_sent": 9000, "bytes_received": 700, "lost": 2,
+                      "rtt_sample": 21000, "rtt": 25000, "rtt_min": 15000,
+                      "rtt_variant": 4000, "cwin": 64000,
+                      "bytes_in_transit": 1200}
+
+    def _path_stats(self):
+        return dict(self.stats)
+
+    def _note_peer_address(self):
+        pass
+
+
+def _members(session, request_id, key, sending, sub):
+    """The relay's counters, as a stub."""
+    if sending:
+        return "d", {"objectsDropped": 3}, {
+            "objectsDropped": 3, "objectsExpired": 1, "queuedObjects": 2,
+            "queuedBytes": 200, "deliveryStallCount": 0,
+            "deliveryStallThreshold": 10.0}
+    return None, {"objectsReceived": 40, "bytesReceived": 4000}, {}
+
+
+async def _relay_sets(now_ms, served, turn, dropped):
+    return {"tracks": 1, "bytesReceived": 4000}, [relay_events.metric_set(
+        "relay-track", "relay-track:live/show/video", now_ms,
+        namespace=["live", "show"], trackName="video", objectsReceived=40,
+        subscribers=len(served.get((_NS, b"video"), ())))]
+
+
+def _events(**kw):
+    kw.setdefault("members", _members)
+    kw.setdefault("relay_sets", _relay_sets)
+    return RelayEvents(otlp.settings("http://127.0.0.1:9", {}), port=4443,
+                       version="0.15.0", ids=itertools.count(1),
+                       counters=lambda *a: (None, {}), **kw)
+
+
+def _session(events, n):
+    """A session set up, observed as session `n`."""
+    s = _Session()
+    o = relay_events._Observer(events, s, n, {"session": n})
+    s._observer = o
+    events.sessions[n] = o
+    o.ready = True
+    o.started_ms = 1_797_800_000_000 + n
+    o.setup_s = 0.21
+    return s, o
+
+
+def _subscribe(s, req, forward=1, name=b"video"):
+    """A viewer's SUBSCRIBE, and the relay's SUBSCRIBE_OK."""
+    o = s._observer
+    o.received(s, Subscribe(request_id=req, track_namespace=_NS,
+                            track_name=name, priority=64, group_order=0,
+                            forward=forward))
+    o.sent(s, SubscribeOk(request_id=req, track_alias=req, group_order=1))
+
+
+def _reports(events):
+    """(attributes, report) of each report queued on the exporter."""
+    return [(r.attributes, json.loads(r.body))
+            for r, _ in events.exporter._queue if r.scope == REPORT_SCOPE]
+
+
+def _sets(events):
+    return {s["id"]: s for _, r in _reports(events) for s in r["sets"]}
+
+
+def _report(events):
+    events.exporter._queue.clear()
+    asyncio.run(events.report())
+    return _sets(events)
+
+
+def test_reporter_id():
+    assert reporter_id("edge-1.example.com", "3f9a2b7c") == (
+        "edge-1.example.com.3f9a2b7c")
+    assert reporter_id("host:4443", "3f9a2b7c") == "host_4443.3f9a2b7c"
+    long = reporter_id("x" * 100, "3f9a2b7c")
+    assert len(long) == 64 and long.endswith(".3f9a2b7c")
+    events = _events()
+    assert events.reports.reporter_id == reporter_id(
+        events.name, events.boot_id[:8])
+    assert len(events.reports.reporter_id) <= 64
+
+
+def test_track_names():
+    assert track_names(((b"a", "é".encode()), b"\xff")) == (
+        ["a", "é"], "\\xff")
+
+
+def test_no_reports_at_interval_0():
+    assert _events(interval=0).reports is None
+
+
+def test_the_sets_of_a_relay_and_its_sessions():
+    events = _events()
+    s, o = _session(events, 1)
+    _subscribe(s, 4)
+    events.first_object(s, 4)
+    up, _ = _session(events, 2)
+    up._is_client = True
+    up._observer.received(up, Publish(request_id=1, track_namespace=_NS,
+                                      track_name=b"video", track_alias=9,
+                                      group_order=2, forward=1))
+    up._observer.sent(up, PublishOk(request_id=1, forward=1, priority=7))
+    sets = _report(events)
+    (attributes, report), = _reports(events)
+    assert attributes == {
+        "reporter.id": events.reports.reporter_id, "report.relay": True,
+        "report.version": "draft-00", "report.sequence": 0, "report.part": 1,
+        "report.parts": 1}
+    assert report["reporter"] == {"id": events.reports.reporter_id,
+                                  "relay": True}
+    relay = sets["relay:1"]
+    assert (relay["name"], relay["software"], relay["sessions"],
+            relay["subscribers"], relay["queuedBytes"], relay["tracks"],
+            relay["bytesReceived"]) == (
+        events.name, "aiomoqt-relay 0.15.0", 2, 1, 200, 1, 4000)
+    assert sets["relay-track:live/show/video"]["subscribers"] == 1
+    assert relay["startedAt"] == int(events.started * 1000)
+    assert report["sets"][0]["id"] == "relay:1"
+    assert report["sets"][1]["id"] == "relay-track:live/show/video"
+    session = sets["session:1"]
+    assert session == {
+        "type": "session", "id": "session:1",
+        "timestamp": session["timestamp"], "role": "server",
+        "transportId": "transport:1", "version": "draft-22",
+        "binding": "quic", "state": "established", "setupTime": 0.21,
+        "startedAt": 1_797_800_000_001, "goawayCount": 0}
+    assert sets["session:2"]["role"] == "client"
+    transport = sets["transport:1"]
+    assert (transport["bytesSent"], transport["smoothedRtt"],
+            transport["sessionId"]) == (9000, 0.025, "session:1")
+    outbound = sets["outbound-track:1:4"]
+    assert outbound == {
+        "type": "outbound-track", "id": "outbound-track:1:4",
+        "timestamp": outbound["timestamp"], "namespace": ["live", "show"],
+        "trackName": "video", "sessionId": "session:1",
+        "objectsDropped": 3, "subscriptions": 1}
+    sub = sets["subscription:1:4"]
+    assert 0 <= sub.pop("firstObjectTime") < 1
+    assert sub == {
+        "type": "subscription", "id": "subscription:1:4",
+        "timestamp": sub["timestamp"], "namespace": ["live", "show"],
+        "trackName": "video", "sessionId": "session:1",
+        "trackId": "outbound-track:1:4", "requestId": 4, "state": "active",
+        "paused": False, "priority": 64, "groupOrder": "ascending",
+        "totalPauseTime": 0.0, "objectsDropped": 3, "objectsExpired": 1,
+        "queuedObjects": 2, "queuedBytes": 200, "deliveryStallCount": 0,
+        "deliveryStallThreshold": 10.0}
+    inbound = sets["inbound-track:2:1"]
+    assert (inbound["objectsReceived"], inbound["bytesReceived"]) == (
+        40, 4000)
+    received = sets["subscription:2:1"]
+    assert (received["trackId"], received["priority"],
+            received["groupOrder"], received["paused"]) == (
+        "inbound-track:2:1", 7, "descending", False)
+    assert "firstObjectTime" not in received
+    assert "203.0.113" not in json.dumps(report)
+    assert "sessionUid" not in session
+
+
+def test_session_uid_only_when_asked_for():
+    events = _events(session_uid=True)
+    s, _ = _session(events, 1)
+    assert _report(events)["session:1"]["sessionUid"] == "0123456789abcdef"
+
+
+def test_pause_time_and_a_goaway():
+    events = _events()
+    s, o = _session(events, 1)
+    _subscribe(s, 4, forward=0)
+    assert _report(events)["subscription:1:4"]["paused"] is True
+    time.sleep(0.05)
+    o.received(s, RequestUpdate(request_id=6, existing_request_id=4,
+                                parameters={ParamType.FORWARD: 1,
+                                            ParamType.SUBSCRIBER_PRIORITY: 9}))
+    time.sleep(0.05)
+    sub = _report(events)["subscription:1:4"]
+    assert sub["paused"] is False and sub["priority"] == 9
+    assert 0.05 <= sub["totalPauseTime"] < 0.5
+    o.received(s, RequestUpdate(request_id=8, existing_request_id=4,
+                                parameters={ParamType.FORWARD: 0}))
+    time.sleep(0.05)
+    sub = _report(events)["subscription:1:4"]
+    assert sub["paused"] is True and sub["totalPauseTime"] >= 0.1
+    o.sent(s, relay_events.GoAway(new_session_uri=""))
+    assert _report(events)["session:1"]["state"] == "draining"
+
+
+def _in_effect(sets, n, req):
+    s = sets[f"subscription:{n}:{req}"]
+    return s.get("priority"), s.get("groupOrder")
+
+
+def test_the_priority_and_group_order_in_effect():
+    """A SUBSCRIBE's priority, else 128, until an update changes it; the
+    group order it asks for, else the publisher's its SUBSCRIBE_OK
+    carries: in the relay's own, as a Track Property."""
+    events = _events()
+    s, o = _session(events, 1)
+    descending = {0x22: int(GroupOrder.DESCENDING)}
+    for req, name, prio, order in ((4, b"a", None, 0), (6, b"b", 7, 1),
+                                   (8, b"c", 200, 2), (10, b"d", None, None)):
+        o.received(s, Subscribe(request_id=req, track_namespace=_NS,
+                                track_name=name, priority=prio,
+                                group_order=order, forward=1))
+        o.sent(s, SubscribeOk(
+            request_id=req, track_alias=req,
+            group_order=GroupOrder.ASCENDING,
+            track_extensions=None if name == b"d" else dict(descending)))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 4) == (128, "descending")
+    assert _in_effect(sets, 1, 6) == (7, "ascending")
+    assert _in_effect(sets, 1, 8) == (200, "descending")
+    assert _in_effect(sets, 1, 10) == (128, "ascending")
+    o.received(s, RequestUpdate(request_id=12, existing_request_id=4,
+                                parameters={ParamType.SUBSCRIBER_PRIORITY: 9}))
+    o.received(s, RequestUpdate(request_id=14, existing_request_id=6,
+                                parameters={ParamType.FORWARD: 1}))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 4) == (9, "descending")
+    assert _in_effect(sets, 1, 6) == (7, "ascending")
+    # The relay's SUBSCRIBE to a publisher: its decoded SUBSCRIBE_OK.
+    up, uo = _session(events, 2)
+    uo.sent(up, Subscribe(request_id=0, track_namespace=_NS,
+                          track_name=b"a", forward=1))
+    uo.received(up, SubscribeOk(request_id=0, track_alias=0,
+                                group_order=GroupOrder.DESCENDING))
+    assert _in_effect(_report(events), 2, 0) == (128, "descending")
+
+
+@pytest.mark.parametrize("draft", [16, 18, 22])
+def test_a_publishs_priority_and_group_order_in_effect(draft):
+    """A PUBLISH's subscription: from d20 the priority and order it
+    carries, from SUBSCRIBE_TRACKS when the relay offers one; before, its
+    PUBLISH_OK's; else 128 and the publisher's order."""
+    events = _events()
+    s, o = _session(events, 1)
+    s._profile = profile_for(draft)
+    d20 = draft >= 20
+    # The relay's offers to a viewer.
+    o.sent(s, Publish(request_id=1, track_namespace=_NS, track_name=b"a",
+                      track_alias=1, group_order=GroupOrder.ASCENDING,
+                      forward=1, parameters={
+                          ParamType.SUBSCRIBER_PRIORITY: 40,
+                          ParamType.GROUP_ORDER: 2} if d20 else {},
+                      track_extensions=None))
+    o.sent(s, Publish(request_id=3, track_namespace=_NS, track_name=b"b",
+                      track_alias=3, group_order=GroupOrder.ASCENDING,
+                      forward=1, parameters={},
+                      track_extensions={0x22: 2}))
+    if d20:
+        for req in (1, 3):
+            o.received(s, PublishOk(request_id=req))
+    else:
+        o.received(s, PublishOk(request_id=1, forward=1, priority=40,
+                                group_order=2))
+        o.received(s, PublishOk(request_id=3, forward=1))
+    # A publisher's to the relay, which answers Ascending at 128.
+    up, uo = _session(events, 2)
+    up._profile = profile_for(draft)
+    uo.received(up, Publish(request_id=1, track_namespace=_NS,
+                            track_name=b"a", track_alias=1,
+                            group_order=GroupOrder.DESCENDING, forward=1,
+                            parameters={}))
+    uo.sent(up, PublishOk(request_id=1) if d20 else PublishOk(
+        request_id=1, forward=1, priority=128, group_order=1))
+    sets = _report(events)
+    assert _in_effect(sets, 1, 1) == (40, "descending")
+    assert _in_effect(sets, 1, 3) == (128, "descending")
+    assert _in_effect(sets, 2, 1) == (
+        128, "descending" if d20 else "ascending")
+    o.received(s, RequestUpdate(request_id=5, existing_request_id=3,
+                                parameters={ParamType.SUBSCRIBER_PRIORITY: 3}))
+    assert _in_effect(_report(events), 1, 3) == (3, "descending")
+
+
+def test_members_read_before_the_report_stamp_their_sets():
+    """Members that carry their time (those from the relay's sample) stamp
+    their sets with it, never later than the report, and the pause time
+    is taken then; the other sets have the report's time."""
+    at = [int(time.time() * 1000) - 1500]
+
+    def members(session, request_id, key, sending, sub):
+        sub, track, measured = _members(session, request_id, key, sending,
+                                        sub)
+        stamp = {"timestamp": at[0]}
+        return (sub, {**track, **stamp},
+                {**measured, **stamp} if measured else {})
+
+    async def relay_sets(now_ms, served, turn, dropped):
+        relay, sets = await _relay_sets(at[0], served, turn, dropped)
+        return {**relay, "timestamp": at[0]}, sets
+    events = _events(members=members, relay_sets=relay_sets)
+    s, o = _session(events, 1)
+    _subscribe(s, 4, forward=0)
+    o.requests[4].paused_at -= 10
+    up, _ = _session(events, 2)
+    up._is_client = True
+    up._observer.received(up, Publish(request_id=1, track_namespace=_NS,
+                                      track_name=b"video", track_alias=9,
+                                      group_order=2, forward=1))
+    up._observer.sent(up, PublishOk(request_id=1, forward=1, priority=7))
+    sampled = ("relay:1", "relay-track:live/show/video", "outbound-track:1:4",
+               "subscription:1:4", "inbound-track:2:1")
+    live = ("session:1", "transport:1", "session:2", "subscription:2:1")
+    before = int(time.time() * 1000)
+    sets = _report(events)
+    after = int(time.time() * 1000)
+    assert {i: sets[i]["timestamp"] for i in sampled} == dict.fromkeys(
+        sampled, at[0])
+    assert all(before <= sets[i]["timestamp"] <= after for i in live)
+    assert 8.3 < sets["subscription:1:4"]["totalPauseTime"] <= 8.51
+    at[0] = after + 60_000
+    before = int(time.time() * 1000)
+    sets = _report(events)
+    after = int(time.time() * 1000)
+    # The stub's relay-track set is its own.
+    assert all(before <= sets[i]["timestamp"] <= after
+               for i in sampled + live if not i.startswith("relay-track"))
+
+
+def test_a_subscription_that_ends_is_reported_once_more():
+    events = _events()
+    s, o = _session(events, 1)
+    for req in (4, 6, 8):
+        _subscribe(s, req, name=b"t%d" % req)
+    _report(events)
+    o.sent(s, SubscribeDone(request_id=4,
+                            status_code=SubscribeDoneCode.TOO_FAR_BEHIND,
+                            reason="slow from 203.0.113.7"))
+    o.cancelled(s, 6)
+    o.sent(s, RequestError(request_id=8, error_code=0x10, reason="gone"))
+    sets = _report(events)
+    behind = sets["subscription:1:4"]
+    assert (behind["ended"], behind["state"], behind["errorCode"],
+            behind["reason"]) == (True, "error", 5, "slow from [address]")
+    assert sets["outbound-track:1:4"]["ended"] is True
+    assert sets["outbound-track:1:4"]["subscriptions"] == 0
+    left = sets["subscription:1:6"]
+    assert (left["ended"], left["state"]) == (True, "done")
+    assert "errorCode" not in left and "reason" not in left
+    refused = sets["subscription:1:8"]
+    assert (refused["state"], refused["errorCode"], refused["reason"]) == (
+        "error", canonical_request_error(0x10, s._profile), "gone")
+    assert "ended" not in sets["session:1"]
+    assert not [i for i in _report(events) if i.endswith((":4", ":6", ":8"))]
+
+
+@pytest.mark.parametrize("code, reason, state", [
+    (0, "", "done"), (3, "bad 198.51.100.4", "error")])
+def test_a_session_that_ends_is_reported_once_more(code, reason, state):
+    events = _events()
+    s, o = _session(events, 1)
+    _subscribe(s, 4)
+    _report(events)
+    s.stats = {}
+    o.closed(s, code, reason, False, None, None)
+    sets = _report(events)
+    (_, report), = _reports(events)
+    ids = [x["id"] for x in report["sets"]]
+    assert ids[2:] == ["session:1", "transport:1", "outbound-track:1:4",
+                       "subscription:1:4"]
+    session = sets["session:1"]
+    assert (session["state"], session["ended"], session["errorCode"]) == (
+        "closed", True, code)
+    assert session.get("reason") == (reason.replace("198.51.100.4",
+                                                    "[address]") or None)
+    transport = sets["transport:1"]
+    assert transport["ended"] is True and transport["bytesSent"] == 9000
+    assert sets["subscription:1:4"]["state"] == state
+    assert sets["relay:1"]["sessions"] == 0
+    assert set(_report(events)) == {"relay:1", "relay-track:live/show/video"}
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+def test_the_analytics_level_spaces_and_trims_reports(level, monkeypatch):
+    """Intervals x2 at level 1, x4 from 2; at 3 only the relay-wide sets,
+    their counts kept; the level in the relay set from 1."""
+    events = _events()
+    events.level = level
+    s, o = _session(events, 1)
+    _subscribe(s, 4)
+    up, _ = _session(events, 2)
+    up._is_client = True
+    up._observer.received(up, Publish(request_id=1, track_namespace=_NS,
+                                      track_name=b"video", track_alias=9,
+                                      group_order=2, forward=1))
+    up._observer.sent(up, PublishOk(request_id=1, forward=1))
+    sets = _report(events)
+    relay = sets["relay:1"]
+    assert relay.get(relay_events.LEVEL_MEMBER) == (level or None)
+    assert relay_events.LEVEL_MEMBER == (
+        "net.marzresearch.aiomoqt.analyticsLevel")
+    assert (relay["sessions"], relay["subscribers"], relay["tracks"]) == (
+        2, 1, 1)
+    assert sets["relay-track:live/show/video"]["subscribers"] == 1
+    detail = {"session:1", "transport:1", "outbound-track:1:4",
+              "subscription:1:4", "session:2", "inbound-track:2:1",
+              "subscription:2:1"}
+    if level < 3:
+        assert detail <= set(sets) and relay["queuedBytes"] == 200
+    else:
+        assert set(sets) == {"relay:1", "relay-track:live/show/video"}
+        assert "queuedBytes" not in relay
+    waits = []
+
+    async def sleep(wait):
+        waits.append(wait)
+        raise _Stop
+    monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
+        sleep=sleep))
+    monkeypatch.setattr(relay_events, "time", types.SimpleNamespace(
+        time=lambda: 1000.0))
+    with pytest.raises(_Stop):
+        events.run().send(None)
+    assert waits == [events.interval * (1, 2, 4, 4)[level]]
+
+
+def test_at_level_3_no_final_sets_are_made_and_those_queued_go(monkeypatch):
+    events = _events()
+    s, o = _session(events, 1)
+    for req in (4, 6):
+        _subscribe(s, req, name=b"t%d" % req)
+    _report(events)
+    o.cancelled(s, 4)
+    events.level = 3
+    o.cancelled(s, 6)
+    o.closed(s, 0, "", False, None, None)
+    sets = _report(events)
+    assert sets["subscription:1:4"]["ended"] is True
+    assert not {"subscription:1:6", "session:1"} & set(sets)
+    assert not events.reports.ended
+    events.level = 0
+    assert set(_report(events)) == {"relay:1", "relay-track:live/show/video"}
+
+
+def test_a_transport_close_has_no_error_code():
+    events = _events()
+    s, o = _session(events, 1)
+    o.closed(s, 0, "", False, None, "idle timeout")
+    session = _report(events)["session:1"]
+    assert session["ended"] is True and "errorCode" not in session
+
+
+def test_a_session_not_set_up_is_not_reported():
+    events = _events()
+    s, o = _session(events, 1)
+    o.ready = False
+    assert "session:1" not in _report(events)
+    o.closed(s, 0, "", False, None, None)
+    assert "session:1" not in _report(events)
+
+
+def test_parts():
+    """The relay-wide sets in the first part only; a session's sets whole
+    in one; a group too large alone has a part of its own."""
+    r = RelayReports(None, "r.00000000", limit=1000)
+    relay = ["r" * 300]
+    sets = [["a" * 200, "b" * 200], ["c" * 300], ["d" * 1500], ["e" * 10]]
+    groups = [(g, sum(len(f) + 1 for f in g)) for g in sets]
+    assert asyncio.run(r.parts(relay, groups)) == [
+        [relay, sets[0]], [sets[1]], [sets[2]], [sets[3]]]
+    assert asyncio.run(r.parts(relay, [])) == [[relay]]
+    assert asyncio.run(r.parts([], groups[1:2])) == [[[], sets[1]]]
+
+
+def test_a_large_sample_in_parts(monkeypatch):
+    events = _events()
+    monkeypatch.setattr(events.reports, "limit", 3000)
+    # The observers hold their sessions weakly.
+    sessions = [_session(events, n)[0] for n in range(1, 13)]
+    for n, s in enumerate(sessions, 1):
+        for req in range(0, 2 * n, 2):
+            _subscribe(s, req)
+    _report(events)
+    _report(events)
+    reports = _reports(events)
+    first = [a for a, _ in reports]
+    parts = first[0]["report.parts"]
+    assert parts > 3 and len(reports) == parts
+    assert [a["report.part"] for a in first] == list(range(1, parts + 1))
+    assert [a["report.sequence"] for a in first] == list(
+        range(parts, 2 * parts))
+    assert len({r["generatedAt"] for _, r in reports}) == 1
+    where = {}
+    for i, (_, r) in enumerate(reports):
+        assert r["sequence"] == first[i]["report.sequence"]
+        assert len(json.dumps(r, separators=(",", ":"))) <= 3000 or len(
+            {s.get("sessionId", s["id"]) for s in r["sets"]}) == 1
+        for s in r["sets"]:
+            n = (s["id"] if s["type"] == "session" else s.get("sessionId"))
+            where.setdefault(n, set()).add(i)
+            if s["type"] in ("relay", "relay-track"):
+                assert i == 0
+    assert all(len(found) == 1 for found in where.values())
+    assert len([n for n in where if n]) == 12
+
+
+class _Slices:
+    """Counts the event loop turns a report gives back, and the most sets
+    encoded between two: SWEEP_SLICE_S below 0 has it yield at every
+    chance."""
+
+    def __init__(self, monkeypatch):
+        self.work = self.most = self.turns = 0
+        monkeypatch.setattr(relay_events, "SWEEP_SLICE_S", -1.0)
+        monkeypatch.setattr(relay_events, "asyncio", types.SimpleNamespace(
+            sleep=self.sleep))
+        monkeypatch.setattr(relay_events, "json", types.SimpleNamespace(
+            dumps=self.dumps))
+
+    def dumps(self, *args, **kw):
+        self.work += 1
+        self.most = max(self.most, self.work)
+        return json.dumps(*args, **kw)
+
+    async def sleep(self, delay):
+        self.turns += 1
+        self.work = 0
+        await asyncio.sleep(delay)
+
+
+def test_a_session_with_many_subscriptions_is_built_in_slices(monkeypatch):
+    """At most one subscription's two sets, or one relay-wide set, are
+    encoded between two turns of the loop, and parts are sent a turn
+    apart; the session's sets still go in one part."""
+    async def relay_sets(now_ms, served, turn, dropped):
+        return {}, [relay_events.metric_set(
+            "relay-track", f"relay-track:{i}", now_ms, namespace=["n"],
+            trackName=str(i)) for i in range(300)]
+    events = _events(relay_sets=relay_sets)
+    events.reports.limit = 20_000
+    s, o = _session(events, 1)
+    for req in range(0, 2000, 2):
+        _subscribe(s, req)
+    viewers = [_session(events, n)[0] for n in range(2, 40)]
+    for v in viewers:
+        _subscribe(v, 0)
+    slices = _Slices(monkeypatch)
+    _report(events)
+    reports = _reports(events)
+    assert slices.most == 2 and slices.turns > 1000 + 300 + len(reports)
+    big, = [r for _, r in reports if any(
+        x["id"] == "subscription:1:1998" for x in r["sets"])]
+    assert len([x for x in big["sets"] if x["type"] == "subscription"]
+               ) == 1000
+    assert len(reports) > 2
+
+
+def test_the_relay_wide_sets_are_built_in_slices(monkeypatch):
+    """A turn of the loop before each track; a track's subscribers come
+    from the sessions' pass, never from a walk over its subscriptions."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import Sample, TrackRec, names_of
+
+    def track(i):
+        key = (_NS, b"t%d" % i)
+        return TrackRec(key=key, ident=i, names=names_of(key),
+                        created=1797800000.0 + i, subscribers=3000,
+                        objects_in=10, objects_out=10, bytes_in=1000,
+                        bytes_out=1000, dropped_done=5, expired_done=2)
+
+    sample = Sample()
+    tracks = sample.tracks = {t.key: t for t in map(track, range(2))}
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+    built, between = [], [0]
+    sets = relay._RelaySets()
+    track_set = sets._track_set
+
+    def counted(*args):
+        between[0] += 1
+        built.append(between[0])
+        return track_set(*args)
+
+    async def turn():
+        between[0] = 0
+    monkeypatch.setattr(sets, "_track_set", counted)
+    served = {(_NS, b"t0"): set(range(3000))}
+    live = {(_NS, b"t0"): [4, 1]}
+    members, out = asyncio.run(sets(1, served, turn, live))
+    assert max(built) == 1 and len(built) == 2
+    assert [x["subscribers"] for x in out] == [3000, 0]
+    assert (members["subscriptions"], members["tracks"]) == (6000, 2)
+    # Lanes ended, and those live.
+    assert [(x["objectsDropped"], x["objectsExpired"]) for x in out] == [
+        (9, 3), (5, 2)]
+    assert (members["objectsDropped"], members["objectsExpired"]) == (14, 5)
+    del tracks[(_NS, b"t1")]
+    members, out = asyncio.run(sets(2, served, turn, live))
+    assert out[-1]["ended"] is True and members["bytesReceived"] == 2000
+    # A track gone keeps its drops in the relay's.
+    assert (members["objectsDropped"], members["objectsExpired"]) == (14, 5)
+
+
+def test_the_relay_wide_sets_have_the_samples_time(monkeypatch):
+    """Stamped with the sample's wall time, never after the report's, with
+    the sample's CPU time."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import (HealthRec, LinkRec, Sample,
+                                             TrackRec, names_of)
+    key = (_NS, b"t")
+    sample = Sample(t=50.0, wall=1_797_800_000.25)
+    sample.tracks = {key: TrackRec(key=key, ident=1, names=names_of(key),
+                                   created=1_797_799_000.0)}
+    sample.links = [LinkRec(ref=1, state="established")]
+    sample.health = HealthRec(process_cpu=12.3456)
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+
+    async def turn():
+        pass
+    members, sets = asyncio.run(relay._RelaySets()(1_797_800_002_000, {},
+                                                   turn, {}))
+    assert (members["timestamp"], members["totalCpuTime"]) == (
+        1_797_800_000_250, 12.346)
+    assert [s["timestamp"] for s in sets] == [1_797_800_000_250] * 2
+    members, sets = asyncio.run(relay._RelaySets()(1_797_800_000_000, {},
+                                                   turn, {}))
+    assert {members["timestamp"], *(s["timestamp"] for s in sets)} == {
+        1_797_800_000_000}
+
+
+def test_no_first_object_time_for_datagrams(monkeypatch):
+    """A fanout can send a datagram past the lane, so none is noted."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    seen = []
+    monkeypatch.setattr(relay, "_events", types.SimpleNamespace(
+        first_object=lambda session, request_id: seen.append(request_id)))
+
+    def lane(datagram_fanout=None):
+        x = relay._RelayLane.__new__(relay._RelayLane)
+        x.track = types.SimpleNamespace(_fanout_dg=datagram_fanout)
+        x.d = types.SimpleNamespace(session=None, request_id=4)
+        x.on_sent = x._first_sent
+        return x
+
+    def item(oid, shape):
+        return (0, 1, True, None, 0, oid, b"x", None, 0, None, shape, None)
+    stream = (True, False, False)
+    for x, first in ((lane(), item(0, ("DGRAM", False))),
+                     (lane(object()), item(0, stream))):
+        x._first_sent(item(None, None))
+        assert x.on_sent is not None
+        x._first_sent(first)
+        assert x.on_sent is None
+    assert seen == []
+    lane()._first_sent(item(0, stream))
+    assert seen == [4]
+
+
+def test_report_records_are_sent_whole():
+    """Scope, event name and attributes; the body as built, past 2 KB, and
+    not scrubbed, unlike a log line."""
+    with Collector() as c:
+        async def relay_sets(now_ms, served, turn, dropped):
+            return {}, [relay_events.metric_set(
+                "relay-track", f"relay-track:{i}", now_ms,
+                namespace=["203.0.113.7"], trackName="token=x" * 20)
+                for i in range(30)]
+        events = RelayEvents(otlp.settings(c.url, {}), port=1, version="v",
+                             ids=itertools.count(1), counters=None,
+                             relay_sets=relay_sets)
+        events.exporter._flush_s = 0.05
+        events.exporter.start()
+        asyncio.run(events.report())
+        events.exporter.put(otlp.Record(
+            1, otlp.severity(logging.INFO), {}, body="from 203.0.113.7"))
+        events.exporter.close(5)
+        report, = [r for r in c.records() if r["scope"] == REPORT_SCOPE]
+        line, = c.lines()
+    body = report["body"]["stringValue"]
+    built = json.loads(body)
+    assert len(body.encode()) > 4096 and "203.0.113.7" in body
+    assert body == json.dumps(built, separators=(",", ":"))
+    assert report["eventName"] == REPORT_EVENT
+    assert report["timeUnixNano"] == str(built["generatedAt"] * 1_000_000)
+    assert report["attributes"] == {
+        "reporter.id": built["reporter"]["id"], "report.relay": True,
+        "report.version": "draft-00", "report.sequence": 0,
+        "report.part": 1, "report.parts": 1}
+    assert line["body"]["stringValue"] == "from 203.0.113.0/24"
+
+
+def test_an_ended_lanes_drops_stay_with_its_track():
+    """A lane's dropped and expired objects move to its track once, at
+    stop() or its task's exit, whichever comes first."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    lane = object.__new__(relay._RelayLane)
+    track = types.SimpleNamespace(
+        _lanes={lane}, _shed_done=0, _dropped_done=0, _expired_done=0,
+        _fanout_leave_session=lambda *a: None)
+    lane.track, lane._sid, lane._time_due, lane._stalled = track, 1, None, False
+    lane.shed, lane.expired, lane.shed_bytes = 3, 2, 300
+    relay._RelayLane._exit(lane)
+    relay._RelayLane._exit(lane)
+    assert (track._dropped_done, track._expired_done,
+            track._shed_done) == (5, 2, 300)

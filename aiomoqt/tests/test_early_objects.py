@@ -14,6 +14,7 @@ from aiomoqt.messages import SubgroupHeader
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.server import MOQTServer
 from aiomoqt.types import MOQTMessageType
+from aiomoqt.utils.timing import OBJECT_TIMESTAMP
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
@@ -83,6 +84,20 @@ def test_held_objects_replay_before_the_stream_end():
                       ("obj", 2, 2, b"c"), ("end", 2, True)]
     assert s._early_objects == {} and s._early_objects_count == 0
     assert s._early_objects_bytes == 0 and s._early_objects_dropped == 0
+
+
+def test_held_objects_with_timing_properties_replay_to_the_timing_check():
+    s = _stub()
+    hdr = SubgroupHeader(track_alias=7, group_id=0, subgroup_id=0,
+                         extensions_present=True, prof=s._profile)
+    s._on_stream_data(3, bytes(hdr.serialize().data), False)
+    s._on_stream_data(3, bytes(hdr.next_object(payload=b"a").data), False)
+    s._on_stream_data(3, bytes(hdr.next_object(
+        payload=b"b", extensions={OBJECT_TIMESTAMP: 7}).data), True)
+    plain, checked = [], []
+    s._timing_watch[7] = lambda obj, *_: checked.append(obj.object_id)
+    s.register_object_handler(7, lambda obj, *_: plain.append(obj.object_id))
+    assert plain == [0] and checked == [1]
 
 
 def test_held_objects_are_bounded_by_count():

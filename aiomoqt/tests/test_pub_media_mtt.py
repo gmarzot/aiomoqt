@@ -65,9 +65,10 @@ def _encode(path, fmt, *, vcodec='libx264', acodec='libopus',
     return str(path)
 
 
-def _paced_fifo(tmp_path, data: bytes, seconds: float) -> str:
+def _paced_fifo(tmp_path, data: bytes, seconds: float, go=None) -> str:
     """A FIFO fed with `data` spread over `seconds`, as a live encoder
-    feeds pub_media --ts."""
+    feeds pub_media --ts; with `go`, from when that threading.Event is
+    set."""
     path = str(tmp_path / 'live.ts')
     os.mkfifo(path)
 
@@ -76,6 +77,8 @@ def _paced_fifo(tmp_path, data: bytes, seconds: float) -> str:
         chunks = [data[i:i + step] for i in range(0, len(data), step)]
         try:
             with open(path, 'wb', buffering=0) as fh:
+                if go is not None:
+                    go.wait(30)
                 t0 = time.monotonic()
                 for k, chunk in enumerate(chunks):
                     delay = t0 + seconds * k / len(chunks) - time.monotonic()
@@ -187,8 +190,8 @@ async def test_opus_reaches_analyze_at_50_objects_per_second(
     audio = rows['audio']
     assert int(audio['objects']) > 20, audio
     assert 30 <= float(audio['obj_rate']) <= 70, audio
-    # LOCMAF audio defaults to ~1 s groups.
-    assert float(audio['gop_p50']) == (50 if packaging == 'locmaf' else 1)
+    # Audio defaults to 10 frames per group, LOCMAF to ~1 s.
+    assert float(audio['gop_p50']) == (50 if packaging == 'locmaf' else 10)
     assert int(rows['video']['objects']) > 0
 
 
@@ -348,6 +351,44 @@ async def test_audio_frames_per_group(tmp_path, monkeypatch, arrivals,
     assert all(max(objs) < per_group for objs in groups.values())
 
 
+@pytest.mark.parametrize('argv,per_group', [
+    (['--mp4', 'x.mp4'], 10),
+    (['--mp4', 'x.mp4', '--packaging', 'cmaf'], 10),
+    (['--mp4', 'x.mp4', '--packaging', 'locmaf'], 50),
+    (['-D'], 1),
+    (['--mp4', 'x.mp4', '--audio-frames-per-group', '1'], 1),
+])
+def test_audio_frames_per_group_default(monkeypatch, argv, per_group):
+    args = _pub_args(monkeypatch, *argv)
+    assert pub_media._audio_per_group(args, 20_000) == per_group
+
+
+@requires_certs
+@pytest.mark.parametrize('packaging,use_quic', [
+    ('loc', True), ('loc', False), ('cmaf', True), ('cmaf', False)])
+async def test_default_audio_groups_deliver_every_frame(
+        tmp_path, monkeypatch, arrivals, packaging, use_quic):
+    port = (_BASE_PORT + 84 + 2 * (packaging == 'cmaf') + (not use_quic))
+    clip = _encode(tmp_path / 'o.mp4', 'mp4', layout='stereo')
+    rows = await _analyze(
+        monkeypatch, tmp_path, port,
+        ['--mp4', clip, '--loop', '--packaging', packaging],
+        use_quic=use_quic)
+    audio = rows['audio']
+    assert float(audio['gop_p50']) == 10, audio
+    assert 30 <= float(audio['obj_rate']) <= 70, audio
+    groups = {}
+    for g, sg, o in _subgroups(arrivals, 'audio'):
+        assert sg == 0
+        groups.setdefault(g, []).append(o)
+    ids = sorted(groups)
+    assert len(ids) >= 5, groups
+    assert ids == list(range(ids[0], ids[-1] + 1)), ids
+    # The join and the end may cut a group; every one between is whole.
+    for g in ids[1:-1]:
+        assert sorted(groups[g]) == list(range(10)), (g, groups[g])
+
+
 @requires_certs
 @pytest.mark.parametrize('source,use_quic', [('ts', True), ('tone', False)])
 async def test_audio_subgroup_per_object_in_groups_of_n(
@@ -439,9 +480,11 @@ def publish_dones(monkeypatch):
     seen = []
     orig = PublishedTrack._send_publish_done
 
-    def record(self, session, status_code=0x2, final=True, reason=None):
+    def record(self, session, status_code=0x2, final=True, reason=None,
+               sub=None):
         seen.append((self.trackname, int(status_code), reason))
-        return orig(self, session, status_code, final, reason=reason)
+        return orig(self, session, status_code, final, reason=reason,
+                    sub=sub)
     monkeypatch.setattr(PublishedTrack, '_send_publish_done', record)
     return seen
 

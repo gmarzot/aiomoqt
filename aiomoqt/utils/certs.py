@@ -131,5 +131,5 @@ def ensure_self_signed() -> Tuple[str, str]:
     if not (os.path.exists(cert) and os.path.exists(key)):
         os.makedirs(d, mode=0o700, exist_ok=True)
         generate_self_signed(cert, key)
-        logger.info(f"generated a self-signed localhost cert: {cert}")
+        logger.info(f"TLS: generated a self-signed localhost cert: {cert}")
     return cert, key

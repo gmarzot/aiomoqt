@@ -1,5 +1,6 @@
 // aiomoqt-relay dashboard: relay status, namespaces and tracks, scoped to a
-// namespace, from /status/status.json. Uses Dash from common.js.
+// namespace, from dashboard-api's stream, or polled while it is unavailable.
+// Uses Dash from common.js.
 'use strict';
 
 const {OTHER, $, el, svgEl, none, fmt} = Dash;
@@ -16,7 +17,13 @@ const ORDER = [...NAMED.map(([, c]) => c), ...REST];
 let scope = new URLSearchParams(location.hash.slice(1)).get('ns');
 // Track id -> color; fixed once seen, so a track keeps it in every view.
 const colors = new Map();
+// The latest relay view; the relay's series and the scoped tracks with theirs
+// ({t, tracks: {id: {subscribers, in_bps, out_bps}}}), 10 min of each.
 let latest = null;
+const hist = {t: []};
+let rows = [];
+let thist = {t: []};
+const live = Dash.freshness();
 
 function colorOf(id) {
   if (!colors.has(id)) {
@@ -28,10 +35,16 @@ function colorOf(id) {
   return colors.get(id);
 }
 
-function setScope(ns) {
+// `user`: picked on the page, so kept in the URL.
+function setScope(ns, user = true) {
+  if (ns === scope) return;
   scope = ns;
-  history.replaceState(null, '', `#${new URLSearchParams({ns})}`);
-  if (latest) render(latest);
+  if (user) history.replaceState(null, '', `#${new URLSearchParams({ns})}`);
+  rows = [];
+  thist = {t: []};
+  if (latest) render();
+  refresh();
+  if (stream) openStream();
 }
 
 // -- header -------------------------------------------------------------------
@@ -42,6 +55,75 @@ function relayUrls(relay) {
           quic: `moqt://${host}:${relay.quic_port || relay.port}`};
 }
 
+const mib = (b) => b / 2 ** 20;
+
+// FETCH totals from each new snapshot over the last WIN_S, for the cache gauge.
+const WIN_S = 600;
+const fetchWin = [];
+
+function trackFetches(s) {
+  const T = s.totals || {};
+  const p = {t: s.generated, r: (s.relay || {}).started, n: T.fetches || 0,
+             c: T.fetch_cache_bytes || 0, u: T.fetch_upstream_bytes || 0, k: 0};
+  let last = fetchWin[fetchWin.length - 1];
+  if (last && p.t === last.t) return;
+  if (last && (p.r !== last.r || p.t < last.t)) fetchWin.length = 0;  // relay restarted
+  last = fetchWin[fetchWin.length - 1];
+  // Count rises: on older relays T.fetches sums open tracks only and falls when one ends.
+  if (last) p.k = last.k + Math.max(0, p.n - last.n);
+  fetchWin.push(p);
+  while (fetchWin.length > 1 && p.t - fetchWin[0].t > WIN_S) fetchWin.shift();
+}
+
+// FETCH hit % of bytes, FETCH count and bytes from cache over the window when it saw a
+// FETCH, with its span in minutes; otherwise since start, with min null.
+function fetchWindow(T) {
+  const a = fetchWin[0], b = fetchWin[fetchWin.length - 1];
+  if (a && b.t - a.t >= 60) {
+    const c = b.c - a.c, all = c + b.u - a.u, n = b.k - a.k;
+    if (n > 0 || all > 0) {
+      return {hit: all > 0 ? 100 * c / all : null, n, bytes: c, min: Math.round((b.t - a.t) / 60)};
+    }
+  }
+  return {hit: none(T.cache_efficiency) ? null : 100 * T.cache_efficiency,
+          n: T.fetches || 0, bytes: T.fetch_cache_bytes || 0, min: null};
+}
+
+// Cache held of its budget: GiB from 1 GiB, MiB below.
+function cacheFill(held, budget) {
+  const g = (b) => +(b / 2 ** 30).toFixed(2);
+  return budget >= 2 ** 30 ? `${(held / 2 ** 30).toFixed(1)}/${g(budget)} GiB`
+    : `${Math.round(mib(held))}/${Math.round(mib(budget))} MiB`;
+}
+
+// Cache budget: GiB from 1 GiB, MiB below.
+const cacheSize = (b) => b >= 2 ** 30 ? `${+(b / 2 ** 30).toFixed(2)} GiB` : `${Math.round(mib(b))} MiB`;
+
+const ago = (s) => s < 120 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
+
+// Shallowest and deepest cache reach over watched video tracks, or null.
+const videoReach = (r) => r ? `watched video reach ${ago(r[0])}–${ago(r[1])}` : null;
+
+// The cache gauge's hover: FETCH hit over its span and since start, held of budget, video
+// reach, per-track bound, evictions.
+function cacheDetail(c, T, w, reach) {
+  const track = none(c.track_bytes) ? `${fmt.num(c.groups)} groups / ${Math.round(mib(c.bytes))} MiB`
+    : `${Math.round(mib(c.track_bytes))} MiB` + (none(c.floor_s) ? '' : `, newest ${c.floor_s} s kept`);
+  const span = none(w.min) ? 'since start' : `last ${w.min} min`;
+  const hit = !w.n && none(w.hit) ? 'no FETCH yet'
+    : `${span}: ${fmt.plural(w.n, 'fetch', 'fetches')}, ${fmt.bytes(w.bytes)} from cache`
+      + (none(w.hit) ? '' : `, ${Math.round(w.hit)}% of their bytes`);
+  const since = none(w.min) || none(T.cache_efficiency) ? null
+    : `since start: ${fmt.plural(T.fetches, 'fetch', 'fetches')}, ${Math.round(100 * T.cache_efficiency)}%`
+      + ` from cache (${fmt.bytes(T.fetch_cache_bytes)}`
+      + ` of ${fmt.bytes((T.fetch_cache_bytes || 0) + (T.fetch_upstream_bytes || 0))})`;
+  return [hit, since,
+          `${none(T.cache_bytes) ? '—' : cacheFill(T.cache_bytes, c.budget)} held;`
+            + ' at the budget it drops the oldest group of the least recently used track',
+          videoReach(reach), `per track ${track}`, fmt.plural(T.cache_evictions, 'eviction')]
+    .filter(Boolean).join('\n');
+}
+
 function renderRelay(s, urls) {
   const r = s.relay, v = r.versions || {}, h = s.host || {};
   $('hostname').textContent = location.hostname;
@@ -49,16 +131,22 @@ function renderRelay(s, urls) {
   $('url-quic').textContent = urls.quic;
   $('drafts').textContent = (r.drafts || []).join(', ');
   const badge = $('badge-version');
-  badge.textContent = v.aiomoqt ? `aiomoqt ${v.aiomoqt}` : 'aiomoqt-relay';
-  badge.title = [['aiopquic', v.aiopquic], ['picoquic', v.picoquic], ['Python', v.python]]
-    .filter(([, x]) => x).map(([k, x]) => `${k} ${x}`).join(' · ');
+  badge.textContent = v.aiomoqt ? `v${v.aiomoqt}` : 'aiomoqt-relay';
+  badge.title = [v.aiomoqt ? `aiomoqt ${v.aiomoqt}` : null,
+                 none(r.workers) ? null : fmt.plural(r.workers, 'picoquic worker'),
+                 none(r.fanout) ? null : `fanout ${r.fanout ? 'on' : 'off'}`,
+                 none((r.cache || {}).budget) ? null : `${cacheSize(r.cache.budget)} cache`,
+                 ...[['aiopquic', v.aiopquic], ['picoquic', v.picoquic], ['Python', v.python]]
+                   .filter(([, x]) => x).map(([k, x]) => `${k} ${x}`)]
+    .filter(Boolean).join(' · ');
   $('uptime').textContent = fmt.uptime(r.uptime_s)
     + (r.watchdog_s ? ` · watchdog ${r.watchdog_s}s` : '');
   $('date').textContent = fmt.date(s.generated);
-  $('hw').textContent = [h.arch, h.cores && `${h.cores} vCPU`,
-                         h.mem_total && `${(h.mem_total / 2 ** 30).toFixed(0)} GiB RAM`]
-    .filter(Boolean).join(' · ') || '—';
-  $('cpu-model').textContent = h.cpu_model || '—';
+  const hw = [h.cpu_model || h.arch, h.cores && `${h.cores} vCPU`,
+              h.mem_total && `${(h.mem_total / 2 ** 30).toFixed(0)} GiB`].filter(Boolean);
+  // Lines break only between items.
+  const items = hw.flatMap((t, i) => [...(i ? [' · '] : []), el('span', {class: 'nw'}, t)]);
+  $('hw').replaceChildren(...(items.length ? items : ['—']));
   $('os').textContent = h.os || '—';
 }
 
@@ -76,31 +164,39 @@ function arc(r, f0, f1) {
   return `M${polar(r, a0)}A${r},${r} 0 ${large} 1 ${polar(r, a1)}`;
 }
 
-const level = (pct) => pct >= 90 ? 'high' : pct >= 70 ? 'warn-level' : 'ok';
+const level = (pct) => pct >= 90 ? 'high' : pct >= 75 ? 'warn-level' : 'ok';
 
-// `bands`: amber and red past 70% and 90%; without, high is good and stays green.
-function drawGauge(svg, pct, bands = true) {
-  const tone = (v) => bands ? level(v) : 'ok';
-  svg.replaceChildren(svgEl('path', {class: 'g-track', d: arc(G.r, 0, 1)}));
-  if (bands) {
-    svg.append(svgEl('path', {class: 'g-tick warn-level', d: arc(G.tick, 0.7, 0.9)}),
-               svgEl('path', {class: 'g-tick high', d: arc(G.tick, 0.9, 1)}));
-  }
-  const text = svgEl('text', {class: `g-value ${none(pct) ? '' : tone(pct)}`, x: G.cx,
+// Amber and red past 75% and 90%; `plain`: no bands, always green.
+function drawGauge(svg, pct, plain = false) {
+  const lv = plain ? () => 'ok' : level;
+  svg.replaceChildren(svgEl('path', {class: 'g-track', d: arc(G.r, 0, 1)}),
+                      ...(plain ? [] : [
+                        svgEl('path', {class: 'g-tick warn-level', d: arc(G.tick, 0.75, 0.9)}),
+                        svgEl('path', {class: 'g-tick high', d: arc(G.tick, 0.9, 1)})]));
+  const text = svgEl('text', {class: `g-value ${none(pct) ? '' : lv(pct)}`, x: G.cx,
                               y: G.cy + 8, 'text-anchor': 'middle', stroke: 'none'});
   text.textContent = none(pct) ? '—' : `${Math.round(pct)}%`;
   if (!none(pct)) {
     const f = Math.min(Math.max(pct, 0), 100) / 100;
-    svg.append(svgEl('path', {class: `g-arc ${tone(pct)}`, d: arc(G.r, 0, Math.max(f, 0.004))}));
+    svg.append(svgEl('path', {class: `g-arc ${lv(pct)}`, d: arc(G.r, 0, Math.max(f, 0.004))}));
   }
   svg.append(text);
 }
 
-function renderGauges(h) {
+// Cache: share of FETCH bytes served from it; FETCH count and bytes on hover.
+function renderGauges(s) {
+  const h = s.host || {}, T = s.totals || {}, c = s.relay.cache;
   const pct = (used, total) => (none(used) || !total) ? null : 100 * used / total;
   drawGauge($('gauge-cpu'), h.cpu);
   drawGauge($('gauge-ram'), pct(h.mem_used, h.mem_total));
   drawGauge($('gauge-disk'), pct(h.disk_used, h.disk_total));
+  const fig = $('fig-cache');
+  fig.hidden = !c || none(c.budget);
+  if (fig.hidden) return;
+  trackFetches(s);
+  const w = fetchWindow(T);
+  drawGauge($('gauge-cache'), w.hit, true);
+  fig.title = cacheDetail(c, T, w, s.track_summary.video_reach);
 }
 
 // -- tiles ----------------------------------------------------------------------
@@ -120,6 +216,12 @@ function setPair(key, rateIn, rateOut, title) {
            el('span', {}, el('i', {class: 'key-area s0'}), 'out')], title);
 }
 
+// Bytes skipped over the 10-minute history.
+function skipped(h) {
+  const d = (h.shed_bytes || []).filter(v => !none(v));
+  return d.length ? Math.max(d[d.length - 1] - d[0], 0) : 0;
+}
+
 // New drops per minute over the 10-minute history, oldest first; null without drops history.
 function dropsPerMinute(h) {
   const t = h.t || [], d = h.drops;
@@ -133,59 +235,43 @@ function dropsPerMinute(h) {
   return buckets;
 }
 
-// Transport and draft counts of `list`: "2 wt · 1 quic", "d18: 2, d22: 1".
-function sessionMix(list) {
-  const count = (key) => {
-    const m = new Map();
-    for (const x of list) m.set(key(x), (m.get(key(x)) || 0) + 1);
-    return [...m];
-  };
-  return {
-    transports: count((x) => x.transport).map(([k, v]) => `${v} ${k}`).join(' · '),
-    drafts: count((x) => `d${x.draft}`).map(([k, v]) => `${k}: ${v}`).join(', '),
-  };
-}
+// A session mix's transports and drafts: "2 wt · 1 quic", "d18: 2, d22: 1".
+const mixText = (m) => `${Object.entries(m.transports).map(([k, v]) => `${v} ${k}`).join(' · ')}`
+  + `; by draft: ${Object.entries(m.drafts).map(([k, v]) => `d${k}: ${v}`).join(', ')}`;
 
 function renderTiles(s) {
-  const T = s.totals;
-  const sessions = s.sessions || [];
-  const pubList = sessions.filter((x) => (x.role || '').includes('pub'));
-  const subList = sessions.filter((x) => (x.role || '').includes('sub'));
-  const pubs = sessionMix(pubList), subs = sessionMix(subList);
-  const drops = dropsPerMinute(s.history);
-  const playable = s.namespaces.filter((r) => r.format).length;
-  const live = s.tracks.filter((r) => r.state === 'live').length;
-  const groups = s.tracks.reduce((n, r) => n + (r.groups_per_s || 0), 0);
-  // Delivered rates: each track's input rate times its subscribers.
-  const fanout = (k) => s.tracks.reduce((n, r) => n + (r[k] || 0) * (r.subscribers || 0), 0);
+  const T = s.totals, pubs = s.sessions.pub, subs = s.sessions.sub, k = s.track_summary;
+  const drops = dropsPerMinute(hist);
+  const fabricNs = s.namespaces.filter((r) => r.fabric).length;
+  const playable = s.namespaces.filter((r) => r.format && !r.fabric).length;
+  const viaFabric = (n) => n ? `${fmt.num(n)} via moq-fabric` : '';
   setTile('publishers', fmt.num(T.publishers), 'publishing sessions',
-          pubList.length ? `${pubs.transports}; by draft: ${pubs.drafts}` : 'No publishing sessions');
-  // A viewer counts once; without totals.subscriptions, count sub-role sessions.
-  const subscriptions = T.subscriptions ?? T.subscribers;
-  const viewers = none(T.subscriptions) ? subList.length : T.subscribers;
-  setTile('subscribers', fmt.num(viewers),
-          `${fmt.plural(subscriptions, 'subscription')} · peak ${fmt.num(T.subscribers_peak)}`,
-          subList.length ? `${subs.transports}; by draft: ${subs.drafts}` : 'No subscribing sessions');
-  setTile('namespaces', fmt.num(T.namespaces), playable ? `${playable} playable` : '');
-  setTile('tracks', fmt.num(T.tracks), `${fmt.num(live)} live`);
+          pubs.n ? mixText(pubs) : 'No publishing sessions');
+  setTile('subscribers', fmt.num(T.subscribers),
+          `${fmt.plural(T.subscriptions, 'subscription')} · peak ${fmt.num(T.subscribers_peak)}`,
+          subs.n ? mixText(subs) : 'No subscribing sessions');
+  setTile('namespaces', fmt.num(T.namespaces),
+          [playable ? `${playable} playable` : '', viaFabric(fabricNs)].filter(Boolean).join(' · '),
+          'Published here, and taken from other relays over moq-fabric');
+  setTile('tracks', fmt.num(T.tracks), [`${fmt.num(k.live)} live`, viaFabric(k.fabric)].filter(Boolean).join(' · '));
   setTile('rtt', fmt.ms(T.rtt_p50_ms), `p99 ${fmt.ms(T.rtt_p99_ms)}`);
   const lag = T.loop_lag_ms || {};
-  setTile('lag', fmt.ms(lag.p99), `p50 ${fmt.ms(lag.p50)}`);
+  setTile('lag', fmt.ms(lag.p99), `p50 ${fmt.ms(lag.p50)} · send late ${fmt.ms(T.send_late_ms)}`,
+          'Python loop lag; send late = how overdue the network thread\'s next wake was');
   setTile('loss', fmt.pct(T.loss_pct, 2),
           none(T.spurious_pct) ? 'delivery sessions' : `spurious ${fmt.pct(T.spurious_pct, 2)}`,
           'Packets lost toward viewers; spurious = declared lost, acknowledged later');
   setTile('drops', drops ? fmt.num(drops.reduce((a, b) => a + b, 0)) : '—',
-          `${fmt.num(T.drops)} since start`, 'Subscribers dropped; bars per minute');
-  const groupsIn = none(T.groups_per_s) ? groups : T.groups_per_s;
-  const out = (k, rate) => (none(T[k]) ? fanout(rate) : T[k]);
-  setPair('groups', groupsIn, out('groups_out_per_s', 'groups_per_s'),
+          `${fmt.num(T.drops)} since start · ${fmt.bytes(skipped(hist))} skipped`,
+          'Subscribers dropped, bars per minute; data skipped for viewers too far behind, 10 min');
+  setPair('groups', T.groups_per_s, T.groups_out_per_s,
           'In = received from publishers; out = delivered to subscribers: each track\'s group rate times its subscribers');
-  setPair('objects', T.objects_in_per_s, out('objects_out_per_s', 'objects_per_s'),
+  setPair('objects', T.objects_in_per_s, T.objects_out_per_s,
           'In = received from publishers; out = delivered to subscribers: each track\'s object rate times its subscribers');
   setTile('ingress', fmt.bps(T.ingress_bps), `media ${fmt.bps(T.media_in_bps)}`);
   setTile('egress', fmt.bps(T.egress_bps), `media ${fmt.bps(T.media_out_bps)}`);
   for (const tile of document.querySelectorAll('.tile[data-spark]')) {
-    Dash.spark(tile, ...tile.dataset.spark.split(' ').map((k) => s.history[k] || []));
+    Dash.spark(tile, ...tile.dataset.spark.split(' ').map((key) => hist[key] || []));
   }
   Dash.bars(document.querySelector('.tile[data-key="drops"]'), drops || []);
 }
@@ -217,15 +303,9 @@ function viaOrigin(origin) {
   return m ? via(m[1], m[2]) : (origin ? `[${origin}]` : '');
 }
 
-// "addr [h3/wt draft-18]"; the address only when the relay reports it.
-const peer = (addr, label) => [addr, label].filter(Boolean).join(' ') || '—';
-
 function originCell(r) {
   const label = viaOrigin(r.origin);
-  const td = el('td', {}, r.origin_addr || '');
-  if (label) td.append(r.origin_addr ? ' ' : '', el('span', {class: 'via'}, label));
-  if (!r.origin_addr && !label) td.append('—');
-  return td;
+  return el('td', {}, label ? el('span', {class: 'via'}, label) : '—');
 }
 
 // The namespace, breakable after each "/" when the cell wraps.
@@ -235,7 +315,16 @@ function nsCode(ns) {
     i < parts.length - 1 ? [`${p}/`, el('wbr', {})] : [p]));
 }
 
-function renderNamespaces(rows, wtUrl) {
+// The fabric's namespaces as one line of totals; `more` after namespaces listed above it.
+function fabricRow(rows, more) {
+  const sum = (k) => rows.reduce((n, r) => n + (r[k] || 0), 0);
+  return el('tr', {class: 'fold', title: 'Namespaces this relay takes from other relays over moq-fabric'},
+    el('td', {}, `${fmt.num(rows.length)}${more ? ' more' : ''} via moq-fabric`), el('td', {}),
+    num(fmt.num(sum('tracks'))), num(fmt.num(sum('subscribers'))), el('td', {}),
+    inOut(sum('in_bps'), sum('out_bps')), el('td', {}));
+}
+
+function renderNamespaces(rows, fabricRows, wtUrl) {
   fill($('t-namespaces'), rows.map((r) => {
     const tr = el('tr', {class: `pick${r.namespace === scope ? ' selected' : ''}`, tabindex: '0',
                          title: `${fmt.bytes(r.bytes_out)} delivered`},
@@ -246,20 +335,16 @@ function renderNamespaces(rows, wtUrl) {
       el('td', {class: 'n'}, r.format ? playLink(r.namespace, wtUrl) : ''));
     tr.dataset.ns = r.namespace;
     return tr;
-  }), 7, 'No namespaces.');
+  }).concat(fabricRows.length ? [fabricRow(fabricRows, rows.length > 0)] : []), 7, 'No namespaces.');
 }
 
 // -- tracks: charts and table ---------------------------------------------------
 
-function scoped(tracks) {
-  return tracks.filter((r) => r.namespace === scope);
-}
-
-function seriesFor(s, tracks, field) {
+function seriesFor(tracks, field) {
   const series = [];
   let other = null;
   for (const r of tracks) {
-    const hist = (s.track_history || {})[r.id];
+    const hist = (thist.tracks || {})[r.id];
     if (!hist) continue;
     const color = colorOf(r.id);
     if (color) {
@@ -274,10 +359,10 @@ function seriesFor(s, tracks, field) {
   return series;
 }
 
-function renderTrackCharts(s, tracks) {
-  const t = s.history.t || [];
-  const subs = seriesFor(s, tracks, 'subscribers');
-  const egress = seriesFor(s, tracks, 'out_bps');
+function renderTrackCharts(tracks) {
+  const t = thist.t;
+  const subs = seriesFor(tracks, 'subscribers');
+  const egress = seriesFor(tracks, 'out_bps');
   Dash.legend($('legend-subs'), subs);
   Dash.legend($('legend-egress'), egress);
   Dash.chart($('chart-subs'), t, subs,
@@ -296,18 +381,19 @@ function trackDetail(r) {
     `${r.namespace} / ${r.name}`,
     `peak ${fmt.num(r.peak)} subscribers · ${fmt.bytes(r.bytes_out)} delivered · `
       + `${fmt.plural(r.fetches, 'fetch', 'fetches')} · ${fmt.plural(r.drops, 'drop')}`,
-    `cache ${fmt.num(r.cache_groups)} groups, ${fmt.bytes(r.cache_bytes)}`
+    `cache ${none(r.cache_seconds) ? '' : r.cache_seconds.toFixed(1) + ' s, '}`
+      + `${fmt.num(r.cache_groups)} groups, ${fmt.bytes(r.cache_bytes)}`
       + (r.largest ? ` · largest ${r.largest[0]} · ${r.largest[1]}` : ''),
     ...(none(T.cache_budget) ? [] : [
       `relay cache ${fmt.bytes(T.cache_bytes)} of ${fmt.bytes(T.cache_budget)} · `
         + fmt.plural(T.cache_evictions, 'eviction')]),
-    `from ${peer(r.origin_addr, viaOrigin(r.origin))} · RTT up ${fmt.ms(r.rtt_up_ms)}, down p50 ${fmt.ms(r.rtt_down_ms)}`,
+    `from ${viaOrigin(r.origin) || '—'} · RTT up ${fmt.ms(r.rtt_up_ms)}, down p50 ${fmt.ms(r.rtt_down_ms)}`,
   ];
   const subs = r.subscriber_list || [];
   if (subs.length) {
     lines.push('subscribers:');
     for (const x of subs.slice(0, 12)) {
-      lines.push(`  ${peer(x.addr, via(x.transport, x.draft))} · ${fmt.ms(x.rtt_ms)} · ${x.forward ? 'forwarding' : 'paused'}`
+      lines.push(`  ${via(x.transport, x.draft) || '—'} · ${fmt.ms(x.rtt_ms)} · ${x.forward ? 'forwarding' : 'paused'}`
         + (none(x.since) ? '' : ` · ${fmt.duration(now - x.since)}`));
     }
     if (r.subscribers > 12) lines.push(`  … ${fmt.num(r.subscribers - 12)} more`);
@@ -330,28 +416,115 @@ function trackRow(r, format) {
     el('td', {}, el('span', {class: `state state-${state}`}, state)));
 }
 
-function renderTracks(tracks, format) {
+function renderTracks(tracks, format, folded) {
   $('tracks-scope').textContent = scope || '';
   fill($('t-tracks'), tracks.map((r) => trackRow(r, format)), TRACK_COLS,
-       scope === null ? 'No namespaces.' : 'No tracks in this namespace.');
+       scope !== null ? 'No tracks in this namespace.'
+         : folded ? 'No namespaces published here.' : 'No namespaces.');
 }
 
 // -- page -----------------------------------------------------------------------
 
-function render(s) {
-  latest = s;
+function render() {
+  const s = latest;
   const urls = relayUrls(s.relay);
   renderRelay(s, urls);
-  renderGauges(s.host || {});
+  renderGauges(s);
   renderTiles(s);
-  if (!s.namespaces.some((r) => r.namespace === scope)) {
-    scope = s.namespaces.length ? s.namespaces[0].namespace : null;
+  const here = s.namespaces.filter((r) => !r.fabric);
+  renderNamespaces(here, s.namespaces.filter((r) => r.fabric), urls.wt);
+  for (const r of rows) colorOf(r.id);
+  renderTrackCharts(rows);
+  renderTracks(rows, (here.find((r) => r.namespace === scope) || {}).format,
+               s.namespaces.some((r) => r.fabric));
+}
+
+// -- data -----------------------------------------------------------------------
+
+let stream = null;
+let streamFailed = -Infinity;
+// After the stream fails, polls for this long before trying it again.
+const STREAM_RETRY_MS = 30000;
+
+const lastT = (h) => (h.t.length ? h.t[h.t.length - 1] : 0);
+
+// A relay view: the scope moves to the first namespace when its own is gone.
+function accept(r) {
+  live.answer(r.generated);
+  latest = r;
+  const here = r.namespaces.filter((n) => !n.fabric);
+  if (!here.some((n) => n.namespace === scope)) setScope(here.length ? here[0].namespace : null, false);
+}
+
+// GETs what changed since the samples held: the first load, catching up after
+// a gap, and polling while the stream is unavailable.
+async function load() {
+  try {
+    const r = await Dash.get(`/api/relay?since=${lastT(hist)}`);
+    Dash.merge(hist, r.history, true);
+    accept(r);
+    if (scope !== null) {
+      const q = new URLSearchParams({ns: scope, limit: 500, since: lastT(thist)});
+      const t = await Dash.get(`/api/tracks?${q}`);
+      if (t.ns === scope) {
+        rows = t.items;
+        Dash.merge(thist, t.history, true);
+      }
+    }
+    render();
+  } catch (e) {
+    console.debug('dashboard update failed', e);
+    live.fail();
   }
-  renderNamespaces(s.namespaces, urls.wt);
-  for (const r of s.tracks) colorOf(r.id);
-  const tracks = scoped(s.tracks);
-  renderTrackCharts(s, tracks);
-  renderTracks(tracks, (s.namespaces.find((r) => r.namespace === scope) || {}).format);
+}
+
+let busy = false, again = false;
+async function refresh() {
+  if (busy) {
+    again = true;
+    return;
+  }
+  busy = true;
+  try {
+    do {
+      again = false;
+      await load();
+    } while (again);
+  } finally {
+    busy = false;
+  }
+}
+
+// A stream event: the relay view and the scoped tracks, each with its last few samples.
+function onEvent(u) {
+  let gap = !hist.t.length || !Dash.merge(hist, u.relay.history);
+  accept(u.relay);
+  const t = u.tracks;
+  if (t && t.ns === scope) {
+    rows = t.items;
+    gap = !thist.t.length || !Dash.merge(thist, t.history) || gap;
+  }
+  render();
+  // A gap stays until filled: the next event retries it.
+  if (gap && !busy) refresh();
+}
+
+function openStream() {
+  if (stream) stream.close();
+  stream = null;
+  if (!window.EventSource) return;
+  const es = new EventSource(`/api/relay/stream${scope === null ? '' : `?${new URLSearchParams({ns: scope})}`}`);
+  stream = es;
+  es.onmessage = (ev) => { if (es === stream) onEvent(JSON.parse(ev.data)); };
+  es.addEventListener('ping', () => { if (es === stream) live.answer(); });
+  es.onerror = () => {
+    if (es !== stream) return;
+    live.fail();
+    if (es.readyState === EventSource.CLOSED) {
+      stream = null;
+      streamFailed = performance.now();
+    }
+  };
 }
 
 function toast(target, text) {
@@ -399,7 +572,12 @@ document.addEventListener('keydown', (ev) => {
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => latest && render(latest), 150);
+  resizeTimer = setTimeout(() => latest && render(), 150);
 });
 
-Dash.poll('/status/status.json', render, Dash.showFreshness);
+refresh().then(openStream);
+setInterval(() => {
+  if (stream || busy) return;
+  refresh();
+  if (performance.now() - streamFailed > STREAM_RETRY_MS) openStream();
+}, 2000);

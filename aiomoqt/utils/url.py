@@ -1,18 +1,27 @@
 """MoQT URL parsing utility.
 
 Scheme determines transport:
-  moqt://host:port           -> raw QUIC (ALPN: moq-00)
+  moqt://host:port           -> raw QUIC (ALPN: moqt-NN)
   https://host:port/path     -> H3/WebTransport
 
 Default ports: moqt:// -> 443, https:// -> 443
 """
+import ipaddress
+import re
 from dataclasses import dataclass
-from typing import Optional
-from urllib.parse import urlparse
+from typing import List, Optional, Tuple
+from urllib.parse import urlparse, urlsplit
 
+from aiomoqt.utils.logger import get_category_logger
+
+_logger = get_category_logger("control")
 
 MOQT_DEFAULT_PORT = 443
 HTTPS_DEFAULT_PORT = 443
+# New Session URI (§10.4).
+GOAWAY_URI_MAX = 8192
+# Of a moqt URI (§6.1.1): not sent to the server.
+_FRAGMENT = re.compile(r"[a-z0-9-]+:.*")
 
 
 def normalize_wt_path(path: Optional[str]) -> Optional[str]:
@@ -125,3 +134,129 @@ def parse_relay_url(url: str, force_quic: bool = False,
         )
     else:
         raise ValueError(f"unsupported scheme: {scheme}:// (use moqt:// or https://)")
+
+
+def goaway_uri_fault(uri) -> Optional[str]:
+    """What a New Session URI must be and `uri` is not; None when it is fine,
+    or empty."""
+    if not isinstance(uri, str):
+        return "a string"
+    if not uri:
+        return None
+    if len(uri) > GOAWAY_URI_MAX or not uri.isascii() or not uri.isprintable() \
+            or " " in uri:
+        return f"at most {GOAWAY_URI_MAX} printable ASCII characters"
+    try:
+        u = urlsplit(uri)
+        host, _port = u.hostname, u.port
+    except ValueError as e:
+        return f"a valid URI ({e})"
+    if u.scheme not in ("moqt", "https") or not host:
+        return "a moqt:// or https:// URI with a host"
+    if "@" in u.netloc:
+        return "a URI without credentials"
+    if "#" in uri and not (u.scheme == "moqt"
+                           and _FRAGMENT.fullmatch(u.fragment)):
+        return "a URI without a fragment, or moqt:// with #type:value"
+    return None
+
+
+def goaway_urls(uri: Optional[str], url: str,
+                used: Optional[str] = None) -> List[str]:
+    """Where to go on after a GOAWAY, in the order to try: its New Session
+    URI, then `url`. A moqt:// URI is tried over the transport of `used`, the
+    session's address (default `url`), then over the other; an https:// one
+    over WebTransport. A fragment is dropped, any other URI logged and left
+    out."""
+    urls = []
+    fault = goaway_uri_fault(uri or "")
+    if fault:
+        _logger.warning(f"MOQT: GOAWAY: New Session URI {uri!r} not used: "
+                       f"it must be {fault}")
+    elif uri:
+        scheme, _, rest = uri.partition("#")[0].partition("://")
+        schemes = ["https"]
+        if scheme.lower() == "moqt":
+            schemes.insert(0 if parse_relay_url(used or url).use_quic else 1,
+                           "moqt")
+        urls = [f"{s}://{rest}" for s in schemes]
+    if url not in urls:
+        urls.append(url)
+    return urls
+
+
+def goaway_targets(uri: Optional[str], used: str) -> List[str]:
+    """The addresses a GOAWAY's New Session URI names, in goaway_urls()
+    order for a session at `used`; none when it names no host."""
+    return [u for u in goaway_urls(uri, "", used) if u]
+
+
+def _host(host: str) -> str:
+    return host.strip("[]").rstrip(".").lower()
+
+
+def _ip(host: str):
+    try:
+        return ipaddress.ip_address(_host(host).split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def parse_goaway_follow(value: str) -> Optional[Tuple[str, ...]]:
+    """--goaway-follow: None for `any` host, () for `none`, else the hosts
+    a GOAWAY may name, each exact or `*.domain` for any name under it."""
+    word = value.strip().lower()
+    if word == "any":
+        return None
+    if word == "none":
+        return ()
+    hosts = []
+    for item in value.split(","):
+        host = _host(item.strip())
+        wild = host.startswith("*.")
+        rest = host[2:] if wild else host
+        if (not rest or "*" in rest or any(c.isspace() for c in rest)
+                or "/" in rest or rest in ("any", "none")
+                or (wild and _ip(rest) is not None)):
+            raise ValueError(f"not a host or *.domain: {item.strip()!r}")
+        hosts.append(host)
+    return tuple(hosts)
+
+
+def goaway_host_allowed(host: str,
+                        follow: Optional[Tuple[str, ...]]) -> bool:
+    """True when --goaway-follow `follow` lets a GOAWAY send us to `host`:
+    any host for None; case and a final dot aside, an exact match, or a
+    name under a `*.domain` entry. An IP address matches only itself."""
+    if follow is None:
+        return True
+    name, ip = _host(host), _ip(host)
+    for entry in follow:
+        if ip is not None:
+            if _ip(entry) == ip:
+                return True
+        elif entry.startswith("*."):
+            if name.endswith(entry[1:]):
+                return True
+        elif name == entry:
+            return True
+    return False
+
+
+def local_address(host: str) -> Optional[bool]:
+    """For an IP address, True when it is loopback, private, link-local or
+    unspecified; None for a name."""
+    ip = _ip(host)
+    if ip is None:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return (ip.is_loopback or ip.is_private or ip.is_link_local
+            or ip.is_unspecified)
+
+
+def url_origin(url: str) -> str:
+    """scheme://host:port of a relay URL, without path or query."""
+    relay = parse_relay_url(url)
+    host = f"[{relay.host}]" if ":" in relay.host else relay.host
+    scheme = "moqt" if relay.use_quic else "https"
+    return f"{scheme}://{host}:{relay.port}"
