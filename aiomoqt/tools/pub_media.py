@@ -2023,19 +2023,40 @@ class _TrackStats:
         return out
 
 
+def _delivery_counts(d) -> list:
+    """What a delivery sent: [objects, bytes, groups, objects dropped
+    (shed or past the delivery timeout), streams reset, delivery modes
+    (analytics.DELIVERY_MODES bits), {publisher priorities}]; the last
+    two only once it sent an object."""
+    lane, sent = d.lane, d.objects_sent
+    return [sent, d.bytes_sent, d.groups_sent,
+            0 if lane is None else lane.shed + lane.expired,
+            d.streams_reset,
+            (1 if d.mapping is StreamMapping.DATAGRAM else 2) if sent else 0,
+            {d.priority} if sent else set()]
+
+
+def _add_counts(acc: list, counts: list) -> None:
+    for i in range(5):
+        acc[i] += counts[i]
+    acc[5] |= counts[5]
+    acc[6] |= counts[6]
+
+
 class _RelaySent:
-    """Objects and bytes each relay (index = URL position) was sent per
-    track, summed over its sessions, so a reconnect counts on."""
+    """What each relay (index = URL position) was sent per track, as
+    _delivery_counts() counts it, summed over its sessions, so a
+    reconnect counts on."""
 
     def __init__(self, endpoints):
         self.endpoints = endpoints
-        # (track name, relay) -> [objects, bytes] of deliveries now gone.
-        self._gone: Dict[tuple, List[int]] = {}
+        # (track name, relay) -> counts of deliveries now gone.
+        self._gone: Dict[tuple, list] = {}
         # id(delivery) -> ((track name, relay), delivery)
         self._live: Dict[int, tuple] = {}
 
-    def take(self, tracks: dict) -> Dict[str, List[List[int]]]:
-        """Per track name, [objects, bytes] per relay."""
+    def counts(self, tracks: dict) -> Dict[tuple, list]:
+        """Per (track name, relay), its deliveries' counts."""
         live = {}
         for i, ep in enumerate(self.endpoints):
             if ep.session is None:
@@ -2047,18 +2068,23 @@ class _RelaySent:
                         live[id(d)] = ((name, i), d)
         for k, (key, d) in self._live.items():
             if k not in live:
-                acc = self._gone.setdefault(key, [0, 0])
-                acc[0] += d.objects_sent
-                acc[1] += d.bytes_sent
+                _add_counts(self._gone.setdefault(
+                    key, [0, 0, 0, 0, 0, 0, set()]), _delivery_counts(d))
         self._live = live
+        out = {key: [*acc[:6], set(acc[6])]
+               for key, acc in self._gone.items()}
+        for key, d in live.values():
+            _add_counts(out.setdefault(key, [0, 0, 0, 0, 0, 0, set()]),
+                        _delivery_counts(d))
+        return out
+
+    def take(self, tracks: dict) -> Dict[str, List[List[int]]]:
+        """Per track name, [objects, bytes] per relay."""
         out: Dict[str, List[List[int]]] = {}
-        counts = list(self._gone.items())
-        counts += [(key, (d.objects_sent, d.bytes_sent))
-                   for key, d in live.values()]
-        for (name, i), (objects, size) in counts:
+        for (name, i), c in self.counts(tracks).items():
             row = out.setdefault(name, [[0, 0] for _ in self.endpoints])
-            row[i][0] += objects
-            row[i][1] += size
+            row[i][0] += c[0]
+            row[i][1] += c[1]
         return out
 
 
@@ -2285,15 +2311,19 @@ class _PubMetrics:
         sets = self.sessions(now_ms)
         sid, n = self.sessions.id, self.n
         sets += analytics.request_sets(self.session, n, now_ms)
-        for name, row in self.sent.take(self.pub.tracks).items():
+        for (name, _), c in self.sent.counts(self.pub.tracks).items():
             track = self.pub.tracks.get(name)
             if track is None:
                 continue
             sets.append(analytics.metric_set(
                 'outbound-track', analytics.label('outbound-track', n, name),
                 now_ms, namespace=track.namespace.split('/'),
-                trackName=name, sessionId=sid, objectsSent=row[0][0],
-                bytesSent=row[0][1]))
+                trackName=name, sessionId=sid,
+                deliveryMode=analytics.DELIVERY_MODES.get(c[5]),
+                # Left out once objects went at more than one.
+                priority=next(iter(c[6])) if len(c[6]) == 1 else None,
+                objectsSent=c[0], bytesSent=c[1], groupsSent=c[2],
+                objectsDropped=c[3], streamsReset=c[4]))
         catalog = self.pub.catalog_track.catalog
         for name, st in list(self.stats.items()):
             entry = catalog.find(name) if catalog is not None else None

@@ -1024,6 +1024,22 @@ async def test_the_reporter_is_a_relay_only_as_the_server():
     check_report(client.report(1))
 
 
+@pytest.mark.parametrize("full", [False, True])
+async def test_a_clients_session_set_has_its_lifetime_members(full):
+    """A client's own track: startedAt and goawayCount in its session
+    set, minimal or full. The relay's has neither: its --otlp reports
+    carry them."""
+    lifetime = {"started_at": 1_797_800_000_123, "goaways_received": 1}
+    client = AnalyticsTrack(_fake_session(full=full, _is_client=True,
+                                          **lifetime))
+    report = client.report(1)
+    check_report(report)
+    own = _own(report)
+    assert (own["startedAt"], own["goawayCount"]) == (1_797_800_000_123, 1)
+    relay = AnalyticsTrack(_fake_session(full=full, **lifetime))
+    assert not {"startedAt", "goawayCount"} & set(_own(relay.report(1)))
+
+
 # -- through the relay --------------------------------------------------
 
 def _clear():

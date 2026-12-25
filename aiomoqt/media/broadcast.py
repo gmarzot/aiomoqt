@@ -1808,6 +1808,7 @@ class MsftsFeeds:
         sub.request_id, sub.track_alias = track.request_id, track.track_alias
         sub.timing, sub.timing_error = track.timing, track.timing_error
         sub.state = track.state
+        sub._carry(track)
         self.merge.carried_by(key)
         f.session, f.sub = session, sub
         f.ups = 1

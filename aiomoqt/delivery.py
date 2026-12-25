@@ -908,6 +908,12 @@ class SubgroupDelivery:
         self.largest: Optional[tuple] = None
         self.objects_sent = 0
         self.bytes_sent = 0
+        # Groups with an object sent, counted at the group's first; groups
+        # are taken to ascend.
+        self.groups_sent = 0
+        self._group_sent: Optional[int] = None
+        # Streams this end reset; see streams_reset.
+        self._resets = 0
         # passes(group_id, object_id): the peer's subscription filter
         # (§5.1.2); objects it excludes are not sent. None admits all.
         self.passes: Optional[Callable[[int, int], bool]] = None
@@ -953,6 +959,14 @@ class SubgroupDelivery:
                 return
             self._subgroups = SubgroupTimer(self.session)
         self._subgroups.timeout = value or None
+
+    @property
+    def streams_reset(self) -> int:
+        """Streams of this delivery this end reset: shed or cut groups and
+        SUBGROUP_DELIVERY_TIMEOUT, not those answering the peer's
+        STOP_SENDING."""
+        timer = self._subgroups
+        return self._resets + (0 if timer is None else timer.expired)
 
     @property
     def _prof(self):
@@ -1099,6 +1113,9 @@ class SubgroupDelivery:
                 if len(data) > limit:
                     raise DatagramTooLarge(len(data), limit)
                 await self.session.dgram_write_drain(data)
+                if group_id != self._group_sent:
+                    self._group_sent = group_id
+                    self.groups_sent += 1
             elif self.mapping is StreamMapping.PER_OBJECT:
                 # One stream per object ⇒ one subgroup per object (a subgroup
                 # owns exactly one stream); the object keeps its decode-order
@@ -1123,6 +1140,9 @@ class SubgroupDelivery:
                         end_stream=True, chain=self.chain,
                         order=live_rank(group_id))
                 self.stream_count += 1
+                if group_id != self._group_sent:
+                    self._group_sent = group_id
+                    self.groups_sent += 1
                 if lane is not None:
                     lane.sid, lane.parked = sid, "object"
                 self._ended(sid, hdr)
@@ -1175,10 +1195,14 @@ class SubgroupDelivery:
                     if lane is not None:
                         lane.sid = sid
                     if self._epoch != epoch:
+                        self._resets += 1
                         self.session.stream_reset(
                             sid, StreamResetCode.CANCELLED,
                             reliable_size=_header_len(hdr))
                         return False
+                    if group_id != self._group_sent:
+                        self._group_sent = group_id
+                        self.groups_sent += 1
                     if group_start and self.head_trace is not None:
                         self.head_trace.opened(self.session, group_id, sid,
                                                len(first))
@@ -1302,6 +1326,7 @@ class SubgroupDelivery:
         self._epoch += 1
         if self._stream_id is None:
             return
+        self._resets += 1
         self.session.stream_reset(self._stream_id, code,
                                   reliable_size=_header_len(self._header))
         self._stream_id = None
@@ -1442,6 +1467,7 @@ class SubgroupDelivery:
                 if hdr.group_id < floor:
                     del tx[sid]
                     if used(sid):
+                        self._resets += 1
                         self.session.stream_reset(
                             sid, StreamResetCode.CANCELLED,
                             reliable_size=_header_len(hdr))

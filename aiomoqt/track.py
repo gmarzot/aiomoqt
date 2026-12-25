@@ -33,8 +33,8 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from .types import (
     FetchType, MOQTRequestError, MOQTStreamStopped, ParamType, FilterType,
-    ForwardingPreference, GroupOrder, LOC_TIMESTAMP, ObjectStatus,
-    RequestErrorCode, StreamResetCode, SubscribeDoneCode,
+    ForwardingPreference, GroupOrder, LOC_TIMESTAMP, MOQT_DEFAULT_PRIORITY,
+    ObjectStatus, RequestErrorCode, StreamResetCode, SubscribeDoneCode,
     SCHEDULING, STREAM_BAND_PADDING, to_stream_priority,
 )
 from .delivery import (
@@ -174,6 +174,65 @@ class TrackEnd:
         return (self.kind is TrackEndKind.DONE
                 and self.code in (SubscribeDoneCode.TRACK_ENDED,
                                   SubscribeDoneCode.SUBSCRIPTION_ENDED))
+
+
+class ReceiveTally:
+    """A received track's subgroup streams as the session binds and ends
+    them: those the publisher reset, and groups received whole. A group
+    is whole once its end has come (an END_OF_GROUP object, or a FIN with
+    the END_OF_GROUP bit) and each of its streams seen began at its
+    subgroup's first object (FIRST_OBJECT) and ended with a FIN; decided
+    as its last open stream ends. A subgroup that never arrives is not
+    seen."""
+
+    __slots__ = ('streams_reset', 'groups_completed', '_groups')
+
+    # Groups followed at once; past it the oldest is dropped, uncounted.
+    RECENT = 64
+
+    def __init__(self):
+        self.streams_reset = 0
+        self.groups_completed = 0
+        # group -> [open streams, not whole, end seen]
+        self._groups: Dict[int, list] = {}
+
+    def opened(self, group: int, first_object: bool) -> None:
+        g = self._groups.get(group)
+        if g is None:
+            g = self._groups[group] = [0, False, False]
+            if len(self._groups) > self.RECENT:
+                del self._groups[next(iter(self._groups))]
+        g[0] += 1
+        if not first_object:
+            g[1] = True
+
+    def ended(self, group: int, clean: bool, group_end: bool,
+              reset: bool) -> None:
+        if reset:
+            self.streams_reset += 1
+        g = self._groups.get(group)
+        if g is None:
+            return
+        g[0] -= 1
+        if not clean:
+            g[1] = True
+        if group_end:
+            g[2] = True
+        if g[0] <= 0 and g[2]:
+            del self._groups[group]
+            if not g[1]:
+                self.groups_completed += 1
+
+
+_ORDERS = (GroupOrder.ASCENDING, GroupOrder.DESCENDING)
+
+
+def publisher_group_order(msg) -> int:
+    """The publisher's group order a SUBSCRIBE_OK or PUBLISH gives: its
+    group_order once decoded, else its Track Properties'."""
+    if getattr(msg, 'group_order', None) == GroupOrder.DESCENDING:
+        return int(GroupOrder.DESCENDING)
+    return default_group_order(getattr(msg, 'track_extensions', None))
 
 
 class Track:
@@ -2590,6 +2649,63 @@ class SubscribedTrack(Track):
         self._resubscribed_at: Optional[float] = None
         self._resubscribe_wait = 0.0
         self._resubscribing: Optional[asyncio.Task] = None
+        # The latest subscription as subscribe() made it (a REQUEST_UPDATE
+        # is not followed): its Forward State, subscriber priority and
+        # group order (1 ascending, 2 descending) in effect.
+        self.forward: Optional[int] = None
+        self.subscriber_priority: Optional[int] = None
+        self.group_order: Optional[int] = None
+        # Monotonic s: its SUBSCRIBE sent (None for one taken from a
+        # PUBLISH), the reply that established it, its first object.
+        self.subscribed_at: Optional[float] = None
+        self.established_at: Optional[float] = None
+        self.first_object_at: Optional[float] = None
+        # Its subgroup streams, as the session ends them.
+        self.receive_tally: Optional[ReceiveTally] = None
+
+    @property
+    def streams_reset(self) -> Optional[int]:
+        """Subgroup streams the publisher reset; None before the track
+        alias is known."""
+        tally = self.receive_tally
+        return None if tally is None else tally.streams_reset
+
+    @property
+    def groups_completed(self) -> Optional[int]:
+        """Groups received whole, as ReceiveTally tells them on subgroup
+        streams; None before the track alias is known and at drafts
+        without the FIRST_OBJECT bit."""
+        tally = self.receive_tally
+        if tally is None or not self.session._profile.subgroup_type_mask & 0x40:
+            return None
+        return tally.groups_completed
+
+    def _established(self, alias: Optional[int], order: int) -> None:
+        """The reply that established the subscription on `alias` has
+        come, its group order `order`."""
+        self.established_at = time.monotonic()
+        self.first_object_at = None
+        self.group_order = order
+        if alias is None:
+            return
+        if self.receive_tally is None:
+            self.receive_tally = ReceiveTally()
+        self.session._tally_streams(alias, self.receive_tally)
+        self.session._on_first_object(alias, self._took_first_object)
+
+    def _took_first_object(self) -> None:
+        self.first_object_at = time.monotonic()
+
+    def _carry(self, other: "SubscribedTrack") -> None:
+        """Go on with `other`'s subscription on the same session: its
+        settings, times and tally."""
+        for name in ('forward', 'subscriber_priority', 'group_order',
+                     'subscribed_at', 'established_at', 'first_object_at',
+                     'receive_tally'):
+            setattr(self, name, getattr(other, name))
+        if self.first_object_at is None and self.track_alias is not None:
+            self.session._on_first_object(self.track_alias,
+                                          self._took_first_object)
 
     def take_track_properties(self, msg) -> None:
         """Keep the Track Properties of a SUBSCRIBE_OK, PUBLISH or
@@ -2716,6 +2832,21 @@ class SubscribedTrack(Track):
             params = dict(parameters or {})
             if self.auth_token is not None:
                 params[ParamType.AUTH_TOKEN] = self.auth_token
+            self.forward = forward
+            self.subscriber_priority = (MOQT_DEFAULT_PRIORITY
+                                        if priority is None else priority)
+            asked = group_order if group_order in _ORDERS else None
+
+            def sent(request_id: int) -> None:
+                self.subscribed_at = time.monotonic()
+                if on_sent is not None:
+                    on_sent(request_id)
+
+            def replied(msg) -> None:
+                self._established(getattr(msg, 'track_alias', None),
+                                  int(asked) if asked is not None
+                                  else publisher_group_order(msg))
+                self.take_track_properties(msg)
             ok = await self.session.subscribe(
                 namespace=self.namespace,
                 track_name=self.trackname,
@@ -2730,11 +2861,11 @@ class SubscribedTrack(Track):
                 wait_response=True,
                 on_object=self.on_object,
                 location_filter=location_filter,
-                on_reply=self.take_track_properties,
+                on_reply=replied,
                 # Registered before SUBSCRIBE goes out: a PUBLISH_DONE
                 # can be parsed before this await resumes.
                 on_done=self._publish_done_handler(),
-                on_sent=on_sent,
+                on_sent=sent,
             )
             if getattr(ok, 'request_id', None) is not None:
                 self.request_id = ok.request_id
@@ -2826,6 +2957,19 @@ class SubscribedTrack(Track):
 
         self.largest = _reported_largest(pub_msg)
         self.take_track_properties(pub_msg)
+        # In effect once PUBLISH_OK goes: its default priority, and its
+        # group order (ascending) where it carries one, else the PUBLISH's.
+        self.forward = forward
+        self.subscriber_priority = MOQT_DEFAULT_PRIORITY
+        self.subscribed_at = None
+        if self.session._profile.publish_ok_expires_only:
+            order = (pub_msg.parameters or {}).get(ParamType.GROUP_ORDER)
+            if order not in _ORDERS:
+                order = publisher_group_order(pub_msg)
+        else:
+            order = GroupOrder.ASCENDING
+        # Before the handler is bound: it replays objects already here.
+        self._established(getattr(pub_msg, 'track_alias', None), int(order))
         # Register track_alias so incoming data streams pass admission.
         if hasattr(pub_msg, 'track_alias'):
             self.track_alias = pub_msg.track_alias

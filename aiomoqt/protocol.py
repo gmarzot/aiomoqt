@@ -529,6 +529,16 @@ class _MOQTSessionMixin:
     peer_report_request: Optional[Dict[str, Any]] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
     goaway_received: Optional['GoAway'] = None
+    # GOAWAY messages received, on the control stream and request streams.
+    goaways_received = 0
+    # When MoQT setup completed, ms since the epoch.
+    started_at: Optional[int] = None
+    # Track alias -> callback() at the first object delivered to its
+    # handler; see _on_first_object().
+    _first_object_hooks: Optional[Dict[int, Callable]] = None
+    # Track alias -> the tally its subgroup streams are counted in; see
+    # _tally_streams().
+    _rx_tallies: Optional[Dict[int, Any]] = None
     # Called as on_goaway(msg, request_id) for each GOAWAY received:
     # request_id None for the session, else the request to migrate. May be
     # a coroutine function.
@@ -1145,6 +1155,9 @@ class _MOQTSessionMixin:
         """Bind `callback` to the alias and replay its held objects."""
         if self._reads_peer_reports(alias):
             callback = self._reading_reports(callback)
+        hooks = self._first_object_hooks
+        if hooks and alias in hooks:
+            callback = self._noting_first(alias, callback)
         self._object_handlers[alias] = callback
         held = self._early_objects.pop(alias, None)
         if not held:
@@ -1166,6 +1179,40 @@ class _MOQTSessionMixin:
             except Exception:
                 logger.warning("object handler raised on replay",
                                exc_info=True)
+
+    def _on_first_object(self, alias: int, callback: Callable) -> None:
+        """Call callback() as the first object of received track `alias`
+        reaches its handler, held objects included; the handler then
+        takes the rest directly."""
+        if self._first_object_hooks is None:
+            self._first_object_hooks = {}
+        self._first_object_hooks[alias] = callback
+        bound = self._object_handlers.get(alias)
+        if bound is not None:
+            self._object_handlers[alias] = self._noting_first(alias, bound)
+
+    def _noting_first(self, alias: int, callback: Callable) -> Callable:
+        def first(*args):
+            hooks = self._first_object_hooks
+            hook = hooks.pop(alias, None) if hooks else None
+            if self._object_handlers.get(alias) is first:
+                self._object_handlers[alias] = callback
+            if hook is not None:
+                try:
+                    hook()
+                except Exception:
+                    logger.debug("first-object hook raised", exc_info=True)
+            callback(*args)
+        return first
+
+    def _tally_streams(self, alias: int, tally: Any) -> None:
+        """Count the subgroup streams of received track `alias` in
+        `tally`: tally.opened(group, first_object) as one is bound, and
+        tally.ended(group, clean, group_end, reset) as it ends, `reset`
+        when the peer reset it."""
+        if self._rx_tallies is None:
+            self._rx_tallies = {}
+        self._rx_tallies[alias] = tally
 
     # Per-session hold bounds for early objects; the count exceeds
     # EARLY_STREAM_END_MAX since one video group can.
@@ -2249,13 +2296,15 @@ class _MOQTSessionMixin:
 
     def _cleanup_stream(self, stream_id: int,
                         error_code: int = QuicErrorCode.NO_ERROR,
-                        reset_code: int = 0) -> None:
+                        reset_code: int = 0, *, group_end: bool = False,
+                        peer_reset: bool = False) -> None:
         """Per-uni-stream end-of-life. Replaces the per-task done
         callback now that there is no per-stream task — every place
         that used to cancel a task or push a FIN sentinel calls this
         directly. Tombstones the stream so late chunks are dropped,
         resolves any fetch-completion future, and unbinds the
-        reverse-map entry."""
+        reverse-map entry. `group_end`: it ended at an END_OF_GROUP
+        object; `peer_reset`: the peer reset it."""
         state = self._data_streams.pop(stream_id, None)
         self._control_chains.pop(stream_id, None)
         self._uni_peek_stash.pop(stream_id, None)
@@ -2271,12 +2320,16 @@ class _MOQTSessionMixin:
             if (error_code == QuicErrorCode.NO_ERROR
                     and state.object_id is not None
                     and getattr(state.parser, 'end_of_group', False)):
+                group_end = True
                 self._set_group_bound(
                     alias, group_id, state.object_id + 1,
                     f"stream {stream_id} ended with the END_OF_GROUP bit "
                     f"after object {group_id}.{state.object_id}")
             cb = self._stream_end_handlers.get(alias)
             clean = error_code == QuicErrorCode.NO_ERROR
+            tally = self._rx_tallies.get(alias) if self._rx_tallies else None
+            if tally is not None:
+                tally.ended(group_id, clean, group_end, peer_reset)
             if cb:
                 try:
                     cb(group_id, subgroup_id, clean=clean,
@@ -2658,7 +2711,9 @@ class _MOQTSessionMixin:
                 if terminal:
                     self._note_object_bound(alias, state.group_id,
                                             msg_obj.object_id, msg_obj.status)
-                    self._cleanup_stream(stream_id)
+                    self._cleanup_stream(
+                        stream_id, group_end=(msg_obj.status
+                                              == ObjectStatus.END_OF_GROUP))
                     return
             elif isinstance(msg_obj, SubgroupHeader):
                 if state.group_id is not None:
@@ -2982,6 +3037,7 @@ class _MOQTSessionMixin:
         whose later end then neither unbinds it nor reports the subgroup
         ended."""
         key = (header.track_alias, header.group_id, header.subgroup_id)
+        tally = self._rx_tallies.get(key[0]) if self._rx_tallies else None
         existing = self._subgroup_stream_by_key.get(key)
         if existing is not None and existing != stream_id:
             data_log.debug(f"MOQT stream({stream_id}): reopens {key}, "
@@ -2990,10 +3046,14 @@ class _MOQTSessionMixin:
             if old is not None:
                 old.key = None
                 self._count_ended(self._track_aliases.get(key[0]))
+                if tally is not None:
+                    tally.ended(key[1], False, False, False)
         self._subgroup_stream_by_key[key] = stream_id
         state = self._data_streams.get(stream_id)
         if state is not None:
             state.key = ('subgroup', key)
+            if tally is not None:
+                tally.opened(key[1], header.first_object)
 
     def _moqt_handle_data_stream(self, stream_id: int, buf: Buffer, len: int) -> MOQTMessage:
         """Process incoming data messages (not control messages).
@@ -3395,6 +3455,7 @@ class _MOQTSessionMixin:
 
     def _report_goaway(self, msg: 'GoAway',
                        request_id: Optional[int]) -> None:
+        self.goaways_received += 1
         cb = self.on_goaway
         if cb is None:
             return
@@ -3815,7 +3876,7 @@ class _MOQTSessionMixin:
             self._on_request_stream_terminated(event.stream_id)
             self._cleanup_stream(
                 event.stream_id, QuicErrorCode.APPLICATION_ERROR,
-                reset_code=int(event.error_code or 0))
+                reset_code=int(event.error_code or 0), peer_reset=True)
             return
 
         if transport_log.isEnabledFor(logging.DEBUG):
@@ -3936,6 +3997,7 @@ class _MOQTSessionMixin:
         for alias in list(self._receiving or ()):
             self._received(alias)
         self._ended_streams = None
+        self._first_object_hooks = self._rx_tallies = None
         # Callbacks are mostly bound methods of tracks that hold this
         # session: dropped here, a closed session is freed without a GC pass.
         for name in ("_request_cancel_handlers", "_timing_watch",
@@ -5236,6 +5298,7 @@ class _MOQTSessionMixin:
             cb()
 
     def _on_setup_complete(self) -> None:
+        self.started_at = int(time.time() * 1000)
         cn = self._peer_cn()
         self._note_peer_address()
         addr = self._peer_addr
@@ -7884,6 +7947,9 @@ class _MOQTSessionMixin:
         self._early_stream_ends.pop(track_alias, None)
         self._discard_early_objects(track_alias)
         self._forget_track_bounds(track_alias)
+        for table in (self._first_object_hooks, self._rx_tallies):
+            if table:
+                table.pop(track_alias, None)
 
     def _extend_request_credit(self, rid: int) -> None:
         """Raise our MAX_REQUEST_ID before the peer reaches it (§9.5),
