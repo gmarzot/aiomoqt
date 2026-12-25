@@ -1,8 +1,9 @@
 """aiomoqt-relay --records-file: a relay in this process records each
 sample's metrics, its events and clients' reports, per session and per
 track, over raw QUIC and WebTransport, from its helper process as from a
-thread; its events, log lines and clients' reports are those --otlp sends;
-and the relay process writes the file from its start to its exit."""
+thread; a closing session's final row; its events, log lines and clients'
+reports are those --otlp sends; and the relay process writes the file from
+its start to its exit."""
 import asyncio
 import contextlib
 import json
@@ -18,8 +19,9 @@ from aiomoqt.relay_records import rows
 from aiomoqt.relay_sinks import FileSink, InlineRunner
 from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.tools.relay_sampler import PATH_KEYS, RelaySampler
 from aiomoqt.track import PublishedTrack, SubscribedTrack
-from aiomoqt.types import MOQTRequestError
+from aiomoqt.types import MOQTRequestError, SessionCloseCode
 from aiomoqt.utils.logger import get_log_level, set_log_handler, set_log_level
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -82,14 +84,16 @@ class _Tee:
 
 @contextlib.asynccontextmanager
 async def _recording(tmp_path, monkeypatch, *flags, runner="process",
-                     tee=None):
+                     tee=None, records=True):
     """The relay's records to tmp_path/records.jsonl from `runner`, started
     as main() starts them with `flags`, and its sampler ticking; yields the
     path. With `tee` a path, the same stream goes to it from a thread too.
-    Leaves the relay's logging and tasks as it found them."""
+    Without `records`, only `flags` start. Leaves the relay's logging and
+    tasks as it found them."""
     path = tmp_path / "records.jsonl"
-    args = relay.parse_args(["--records-file", str(path),
-                             "--records-runner", runner,
+    args = relay.parse_args([*(("--records-file", str(path),
+                                "--records-runner", runner) if records
+                               else ()),
                              "--otlp-stats-interval", "0", *flags])
     _clear_relay()
     for name in ("_events", "_records", "_client_reports"):
@@ -97,6 +101,7 @@ async def _recording(tmp_path, monkeypatch, *flags, runner="process",
     monkeypatch.setattr(relay, "STATUS_INTERVAL_S", 0.2)
     sampler = relay._relay_sampler()
     monkeypatch.setattr(sampler, "hooks", [])
+    monkeypatch.setattr(sampler, "_ended", {})
     background = set(relay._background)
     shown = relay.logger.handlers[0]
     # As in the relay process: the handler each start chains is the first.
@@ -104,10 +109,11 @@ async def _recording(tmp_path, monkeypatch, *flags, runner="process",
     root = list(logging.getLogger().handlers)
     level = get_log_level()
     set_log_level(logging.INFO)
-    relay._start_records(args)
-    if tee is not None:
-        relay._records.runner = _Tee(relay._records.runner,
-                                     InlineRunner([FileSink(str(tee))]))
+    if records:
+        relay._start_records(args)
+        if tee is not None:
+            relay._records.runner = _Tee(relay._records.runner,
+                                         InlineRunner([FileSink(str(tee))]))
     relay._start_otlp(args)
     ticking = asyncio.create_task(sampler.run())
     try:
@@ -262,6 +268,92 @@ async def test_a_relay_records_its_sessions_tracks_and_reports(
         0 if runner == "process" else None)
     if inline is not None:
         assert path.read_text() == inline.read_text()
+
+
+def _session_rows(lines):
+    """The sessions rows of each metrics record."""
+    return [rows(x["tables"]["sessions"]) for x in lines
+            if x["type"] == "metrics"]
+
+
+def _of(table, uid):
+    return [r for r in table if r["uid"] == uid]
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("closer", ["client", "relay"])
+async def test_a_closing_session_gets_one_final_row(use_quic, closer,
+                                                    tmp_path, monkeypatch):
+    """The sample after the viewer's close has its final row, ended with
+    the close's code, reason and counters; the publisher's row stays live
+    and the viewer has no row after it."""
+    _serving(monkeypatch, big=(0,))
+    async with _recording(tmp_path, monkeypatch,
+                          "--collect-session-analytics", "subscribe",
+                          "--otlp-session-uid") as path:
+        async with _clients(use_quic) as connect:
+            pub, viewer = await _two_tracks(connect)
+            uid, pub_uid = (f"{viewer.session_uid:016x}",
+                            f"{pub.session_uid:016x}")
+            # Listed live with its first report dropped as too big.
+            await _until(lambda: any(
+                r["reports_too_big"] == 1
+                for t in _session_rows(_lines(path)) for r in _of(t, uid)))
+            if closer == "client":
+                viewer.close(SessionCloseCode.PROTOCOL_VIOLATION, "bye now")
+            else:
+                (end,) = [i["session"] for i in relay._sessions.values()
+                          if i["session"].session_uid == viewer.session_uid]
+                end.close(SessionCloseCode.PROTOCOL_VIOLATION, "bye now")
+            await _until(lambda: any(
+                r["ended"] for t in _session_rows(_lines(path))
+                for r in _of(t, uid)))
+            n = len(_session_rows(_lines(path)))
+            await _until(lambda: len(_session_rows(_lines(path))) >= n + 2)
+    tables = _session_rows(_lines(path))
+    at = next(i for i, t in enumerate(tables)
+              if any(r["ended"] for r in _of(t, uid)))
+    (final,) = _of(tables[at], uid)
+    (live,) = _of(tables[at - 1], uid)
+    for t in tables[:at]:
+        for r in _of(t, uid) + _of(t, pub_uid):
+            assert (r["ended"], r["error_code"], r["reason"]) == (
+                False, None, None)
+    assert (final["error_code"], final["reason"]) == (3, "bye now")
+    assert final["listed"] is True
+    for k in ("n", "report_n", "since", "transport", "draft", "addr",
+              "namespaces", "dgram_drops"):
+        assert final[k] == live[k], k
+    assert (final["reports_too_fast"], final["reports_too_big"],
+            final["reports_paused"]) == (0, 1, 0)
+    if closer == "relay":
+        assert final["rtt"] > 0
+        assert final["bytes_received"] >= live["bytes_received"] > 0
+    else:
+        # None left after the peer's close: those of the previous sample.
+        assert final["rtt"] > 0
+        assert all(final[k] == live[k] for k in PATH_KEYS)
+    (other,) = _of(tables[at], pub_uid)
+    assert (other["ended"], other["error_code"], other["reason"]) == (
+        False, None, None)
+    assert all(not _of(t, uid) and _of(t, pub_uid) for t in tables[at + 1:])
+
+
+@requires_certs
+async def test_without_records_a_close_builds_no_row(tmp_path, monkeypatch):
+    built = []
+    monkeypatch.setattr(RelaySampler, "session_ended",
+                        lambda self, *a: built.append(a))
+    with Collector() as c:
+        async with _recording(tmp_path, monkeypatch, "--otlp", c.url,
+                              records=False):
+            assert relay._events.on_close is None
+            async with _clients(True) as connect:
+                _, viewer = await _two_tracks(connect)
+                viewer.close(SessionCloseCode.PROTOCOL_VIOLATION, "bye now")
+                await _until(lambda: c.events("SESSION_END"))
+    assert not built and not relay._relay_sampler()._ended
 
 
 @requires_certs

@@ -46,6 +46,7 @@ from .messages import (
 )
 from .messages.base import MOQTMalformedKVP, without_query
 from .messages.subscribe import SubscribeOk
+from .request_stats import RequestStats
 from .types import *
 from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTException,
                     MOQTMessageType, MOQTProtocolViolation, MOQTRequestError,
@@ -487,7 +488,8 @@ class _MOQTSessionMixin:
     # admission until it is refused or ends.
     _analytics_publish: Optional[int] = None
     # Client: our `.session/analytics` PUBLISHed at the server's request
-    # (an AnalyticsOffer) until withdrawn; once refused, not offered again.
+    # (an AnalyticsOffer), until withdrawn while report_request is None;
+    # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
     # Admission refused the session: its close line is DEBUG.
@@ -504,13 +506,14 @@ class _MOQTSessionMixin:
     # Told of each control message received() and sent(), each request the
     # peer cancelled() or this end withdrew(), and the session closed().
     _observer: Any = None
+    # The session's requests by kind and direction, for `requests` sets.
+    request_stats: Optional[RequestStats] = None
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
     # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
     session_uid: Optional[int] = None
-    # Sent as `reportRequest` in each report on this end's
-    # `.session/analytics` track: the peer's reports this end asks for.
-    report_request: Optional[Dict[str, Any]] = None
+    # Behind the report_request property.
+    _report_request: Optional[Dict[str, Any]] = None
     # The peer's latest `reportRequest`, for this end's analytics track.
     peer_report_request: Optional[Dict[str, Any]] = None
     # The peer's control-stream GOAWAY: no new request is sent after it.
@@ -536,6 +539,21 @@ class _MOQTSessionMixin:
     def _remote_role(self) -> str:
         """The other end's role, for log lines and close reasons."""
         return "server" if self._is_client else "client"
+
+    @property
+    def report_request(self) -> Optional[Dict[str, Any]]:
+        """Sent as `reportRequest` in each report on this end's
+        `.session/analytics` track: the peer's reports this end asks for.
+        On a client, None ends our PUBLISH of the track once the server no
+        longer asks for it."""
+        return self._report_request
+
+    @report_request.setter
+    def report_request(self, request: Optional[Dict[str, Any]]) -> None:
+        self._report_request = request
+        if (request is None and self._analytics_offer is not None
+                and self.peer_report_request is None):
+            self._end_analytics_offer("our session analytics request cleared")
 
     def set_peer_report_request(self, request: Any) -> bool:
         """Take the peer's `reportRequest`; `{}` withdraws it. False, and
@@ -625,6 +643,7 @@ class _MOQTSessionMixin:
         self._moqt_session_setup: Future[bool] = self._loop.create_future()
         self._moqt_session_closed: Future[Tuple[int,str]] = self._loop.create_future()
         self._next_request_id = 0 if self._is_client else 1
+        self.request_stats = RequestStats(self._is_client)
         # Largest request id received from the peer (§10.1: the peer
         # increments by 2 per request). Arrival order across request
         # streams is not guaranteed: every id below the low-water mark
@@ -1329,19 +1348,29 @@ class _MOQTSessionMixin:
         """Follow the `reportRequest` in one of the server's reports."""
         from .session_analytics import NO_REQUEST, report_request
         request = report_request(bytes(payload))
+        before = self.peer_report_request
         if request is NO_REQUEST or not self.set_peer_report_request(request):
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
         if asked is None:
-            # {}: the server no longer asks.
-            if offer is not None:
-                self._analytics_offer = None
+            # {}: the server no longer asks. Our own request keeps the
+            # PUBLISH, its reports without metric sets.
+            if offer is None:
+                return
+            if self.report_request is None:
+                self._end_analytics_offer("session analytics request "
+                                          "withdrawn")
+            elif before is not None:
                 control_log.info("MOQT: session analytics request withdrawn, "
-                                 "ending our PUBLISH")
-                offer.end()
+                                 "our PUBLISH carries only our request")
             return
-        if (offer is not None or self._analytics_refused
+        if offer is not None:
+            if before is None:
+                control_log.info("MOQT: session analytics asked for again, "
+                                 "our PUBLISH carries them")
+            return
+        if (self._analytics_refused
                 or "connectionURI" in asked or "connectionUri" in asked
                 or self._moqt_session_closed.done()):
             return
@@ -1354,6 +1383,12 @@ class _MOQTSessionMixin:
         task = self._loop.create_task(offer.offer())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _end_analytics_offer(self, why: str) -> None:
+        """PUBLISH_DONE on our AnalyticsOffer."""
+        offer, self._analytics_offer = self._analytics_offer, None
+        control_log.info(f"MOQT: {why}, ending our PUBLISH")
+        offer.end()
 
     def _analytics_offer_refused(self, offer, error: Exception) -> None:
         if self._analytics_offer is offer:
@@ -1775,6 +1810,8 @@ class _MOQTSessionMixin:
         PUBLISH_DONE handler stays for a PUBLISH_DONE still inbound."""
         if self._observer is not None:
             self._observer.cancelled(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.cancelled(request_id)
         self._note_request_gone(request_id)
         if self._unanswered_peer_requests:
             self._unanswered_peer_requests.discard(request_id)
@@ -2063,6 +2100,8 @@ class _MOQTSessionMixin:
                 "MOQT recv: %s", self._msgstr(msg))
             if self._observer is not None:
                 self._observer.received(self, msg)
+            if self.request_stats is not None:
+                self.request_stats.received(msg)
             refusal = (self._resolve_auth_token(msg)
                        or self._authorize_request(msg)
                        or (self._admit_request is not None
@@ -3798,6 +3837,8 @@ class _MOQTSessionMixin:
         if self._close_logged:
             return
         self._close_logged = True
+        if self.request_stats is not None:
+            self.request_stats.close()
         if self._observer is not None:
             self._observer.closed(self, error_code, reason_phrase, transmit,
                                   kind, local)
@@ -4853,6 +4894,8 @@ class _MOQTSessionMixin:
         """The DEBUG line for a control message as it is written."""
         if self._observer is not None:
             self._observer.sent(self, msg)
+        if self.request_stats is not None:
+            self.request_stats.sent(msg)
         if isinstance(msg, (Setup, ClientSetup, ServerSetup)):
             control_log.debug("MOQT send: %s draft-%s", self._msgstr(msg),
                               self.negotiated_draft)
@@ -6430,6 +6473,8 @@ class _MOQTSessionMixin:
         our write half, STOP_SENDING the reply half. Returns None then."""
         if self._observer is not None:
             self._observer.withdrew(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         self._retire_alias(request_id)
         self._subscriptions.pop(request_id, None)
         self._release_track_later(request_id)
@@ -6710,6 +6755,8 @@ class _MOQTSessionMixin:
             return False
         if self._observer is not None:
             self._observer.withdrew(self, request_id)
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         # A data stream that opens later is refused at admission.
         self._subscriptions.pop(request_id, None)
         if self._profile.control_uni_pair:
@@ -7202,6 +7249,8 @@ class _MOQTSessionMixin:
                 return None
             logger.info(f"MOQT: d18 namespace withdraw: reset request "
                         f"stream {stream_id} (request_id={request_id})")
+            if self.request_stats is not None:
+                self.request_stats.withdrew(request_id)
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
             self._bidi_streams.pop(request_id, None)
@@ -7551,6 +7600,8 @@ class _MOQTSessionMixin:
             return None
         logger.info(f"MOQT: unsubscribe namespace: reset request "
                     f"stream {stream_id} (request_id={request_id})")
+        if self.request_stats is not None:
+            self.request_stats.withdrew(request_id)
         self.stream_reset(stream_id, StreamResetCode.CANCELLED)
         self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
         self._bidi_streams.pop(request_id, None)

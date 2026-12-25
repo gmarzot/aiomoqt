@@ -167,9 +167,12 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   sets together in one. A session whose sets alone take more has a part of
   its own.
 - A session or subscription that ends is reported once more with its final
-  values and `ended: true`, and then no more; so is a track the relay no
-  longer holds. A session's last transport counters are those last read
-  when its connection has none left.
+  values and `ended: true`, and then no more, a session with its `requests`
+  sets; so is a track the relay no longer holds. A session's last transport
+  counters are those last read when its connection has none left.
+- A set's `timestamp` is when its members were read, which can be up to a
+  sample interval before the report's `generatedAt`: rates between two values
+  of a set are taken over their timestamps.
 - Members the relay does not measure are left out, never sent as 0. No set
   holds an address, and a close `reason` has its addresses removed.
 
@@ -179,9 +182,10 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 | `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent` |
 | `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `sessionId`, `state`, `smoothedRtt` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above); ended, `errorCode` of a MoQT close and `reason` |
-| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
+| `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsSent`, `packetsReceived` (aiopquic 0.8.0rc7 on), `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
 | `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsDropped`, `subscriptions`; with `--trace-subscribers` `objectsSent`, `bytesSent`, `largestLocation` |
 | `inbound-track` | `inbound-track:N:R`, one whose objects it receives | `namespace`, `trackName`, `sessionId`; `objectsReceived`, `bytesReceived` while the request feeds the track |
+| `requests` | `requests:N:KIND:DIRECTION`, one per request kind and direction the session has had | `kind`, `direction`, `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes`, as in `.session/analytics` (docs/session-analytics.md); ended, the counts at the close, requests unanswered then `active` |
 | `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sends, `firstObjectTime`, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent`, `bytesSent`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR |
 
 Not measured, so never sent: the `relay` set's `region`, `cacheHits`,
@@ -189,13 +193,14 @@ Not measured, so never sent: the `relay` set's `region`, `cacheHits`,
 `objectsDropped` and `objectsExpired` (the cache and the send lanes count
 memory, not payload, and a lane that ends takes its counts with it); the
 same of `relay-track`, and its `subscriberBytesSent`; `relay-link`'s
-`peer`, `bytesSent` and `bytesReceived`; `requests` sets;
-`peerReporterId`; `outbound-track`'s `deliveryMode`, `priority`,
-`groupsSent` and `streamsReset`; `inbound-track`'s `groupsReceived` and
-the members a player measures; `subscription`'s `responseTime`,
-`repairRequestCount` and `totalDeliveryStallTime`, and `firstObjectTime`
-where the relay receives, or sends datagrams, which a fanout can send past
-the subscription's own queue.
+`peer`, `bytesSent` and `bytesReceived`; `requests` sets without a
+`sessionId`, over all sessions; `peerReporterId`; `outbound-track`'s
+`deliveryMode`, `priority`, `groupsSent` and `streamsReset`;
+`inbound-track`'s `groupsReceived` and the members a player measures;
+`subscription`'s `responseTime`, `repairRequestCount` and
+`totalDeliveryStallTime`, and `firstObjectTime` where the relay receives,
+or sends datagrams, which a fanout can send past the subscription's own
+queue.
 
 ### Clients' reports
 

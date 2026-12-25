@@ -18,7 +18,7 @@ import pytest
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.analytics import CLIENT_SETS
-from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.protocol import _MOQTSessionMixin, control_log
 from aiomoqt.session_analytics import (
     AnalyticsOffer, AnalyticsTrack, SessionAnalytics,
 )
@@ -29,6 +29,7 @@ from aiomoqt.tools.relay_client_reports import (
     SUBSCRIBE, ClientReports, _Collection,
 )
 from aiomoqt.tools.relay_events import RelayEvents
+from aiomoqt.tools.relay_sampler import RelaySampler
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import MOQTRequestError, RequestErrorCode
 from aiomoqt.utils import otlp
@@ -40,7 +41,9 @@ from aiomoqt.tests._procs import ENV, REPO, free_udp_port
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_relay_forwarding import _reset_relay_state
 from aiomoqt.tests.test_relay_otlp import _NS, _Prod, _until, capture_log
-from aiomoqt.tests.test_session_analytics import _Viewer, check_report
+from aiomoqt.tests.test_session_analytics import (
+    _Viewer, check_report, check_shape,
+)
 
 # Reports each serving client sends.
 REPORTS = 5
@@ -652,7 +655,10 @@ def _check_own(body, own):
     the client has."""
     report = json.loads(body)
     assert report["reporter"] == {"id": own.reporter_id}
-    assert [s["type"] for s in report["sets"]] == ["session", "transport"]
+    types = [s["type"] for s in report["sets"]]
+    assert types[:2] == ["session", "transport"]
+    # Its SUBSCRIBE to the relay's reports at least.
+    assert types[2:] and set(types[2:]) == {"requests"}, types
 
 
 @requires_certs
@@ -861,6 +867,14 @@ async def test_reports_too_close_are_dropped_and_counted(use_quic,
             await _until(lambda: len(own.sent) >= 40)
             col = _publishing(connect, reports, a)
             assert col.too_fast == reports.too_fast > 0
+            sess = next(s for s, x in reports.sessions.items() if x is col)
+            # The in-process relay lists no sessions; list this one.
+            monkeypatch.setitem(relay._sessions, id(sess), {
+                "session": sess, "since": 0.0, "id": 1, "addr": None,
+                "ns": set()})
+            rec = RelaySampler(relay).take().sessions[id(sess)]
+            assert (rec.reports_too_fast, rec.reports_too_big,
+                    rec.reports_paused) == (col.too_fast, 0, 0)
         records = _client_reports(c)
     assert 1 <= len(records) <= len(own.sent) - reports.too_fast
     lines = [r for r in caplog.records
@@ -932,6 +946,77 @@ async def test_a_drain_withdraws_the_request_and_the_client_ends(
                 connect.server.accept_sessions()
         records = _client_reports(c)
     assert len(records) >= 2
+
+
+def _reports_of(c, own, start=0):
+    """The collector's reports from the client serving `own`, from the
+    `start`th client report on."""
+    reports = (json.loads(body) for _, body in _client_reports(c)[start:])
+    return [r for r in reports if r["reporter"]["id"] == own.reporter_id]
+
+
+def _bare(report):
+    """A report that only carries its request: no metric sets."""
+    check_shape(report)
+    return report["sets"] == [] and "reportRequest" in report
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_clients_own_request_keeps_its_publish(use_quic, monkeypatch):
+    """The relay withdraws its request from two clients that PUBLISHed
+    their reports. The one without a request of its own ends its PUBLISH;
+    the other's goes on, in reports without metric sets that carry its
+    request, which the relay still takes. Asked again, its reports carry
+    the sets asked for; withdrawn again and its request cleared, its
+    PUBLISH ends."""
+    own_a, own_b = _own(), _own()
+    mine, ours = {"metricSets": ["session"]}, {"metricSets": ["transport"]}
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (reports, connect), \
+                connect(own_a) as a, connect(own_b) as b:
+            a.report_request = mine
+            for s in (a, b):
+                await _Viewer(s).follow()
+            end_a, end_b = _end(connect, a), _end(connect, b)
+            await _until(lambda: end_a._analytics_publish is not None
+                         and end_b._analytics_publish is not None
+                         and end_a.peer_report_request == mine)
+            offer = a._analytics_offer
+            for end in (end_a, end_b):
+                reports.stop(end)
+            await _until(lambda: end_b._analytics_publish is None
+                         and a.peer_report_request is None)
+            assert b._analytics_offer is None
+            mark = len(_client_reports(c))
+            await _until(lambda: any(map(_bare, _reports_of(c, own_a, mark))))
+            assert a._analytics_offer is offer
+            assert reports.sessions[end_a].published == offer.request_id
+            # The relay takes the request from reports without sets.
+            a.report_request = ours
+            await _until(lambda: end_a.peer_report_request == ours)
+            end_a.report_request = _asking(200)
+            await _until(lambda: a.peer_report_request == _asking(200))
+            mark = len(_client_reports(c))
+            await _until(lambda: len(_reports_of(c, own_a, mark)) >= 3)
+            # The first may have been built before the request was read.
+            for r in _reports_of(c, own_a, mark)[1:]:
+                assert r["reportRequest"] == ours
+                types = [s["type"] for s in r["sets"]]
+                assert types[:2] == ["session", "transport"]
+                assert types[2:] and set(types[2:]) == {"requests"}
+            end_a.report_request = {}
+            await _until(lambda: a.peer_report_request is None)
+            assert a._analytics_offer is offer
+            a.report_request = None
+            assert a._analytics_offer is None
+            await _until(lambda: end_a._analytics_publish is None)
+            assert reports.sessions[end_a].published is None
+        got = _reports_of(c, own_a)
+    assert got and all(
+        not r["sets"] or {s["type"] for s in r["sets"]} == {
+            "session", "transport", "requests"} for r in got)
 
 
 # -- ClientReports alone ---------------------------------------------------
@@ -1070,10 +1155,34 @@ async def test_a_paused_publish_drops_what_the_client_sends():
     assert forward == 0 and reports.sessions[s].forward == 0
     on_object(_report())
     assert not sink.got and reports.paused == 1
+    assert reports.drops(s) == (0, 0, 1)
     reports.set_forward(1)
     assert s.updates == [(1, 1)]
     on_object(_report())
     assert len(sink.got) == 1
+
+
+async def test_drops_are_kept_for_each_session():
+    """Too fast, too big and paused, per session; None without a
+    collection."""
+    now = [0.0]
+    reports = ClientReports(_Sink(), max_bytes=64, mode=PUBLISH,
+                            clock=lambda: now[0])
+    a, b = _Session(), _Session()
+    reports.attach(a, 1, None)
+    reports.attach(b, 2, None)
+    on_a, _ = reports.published(a, SimpleNamespace(request_id=1))
+    on_b, _ = reports.published(b, SimpleNamespace(request_id=1))
+    for n in range(REPORT_BURST + 2):
+        on_a(_report(n))
+    on_b(SimpleNamespace(payload=b"x" * 65))
+    reports.set_forward(0)
+    on_b(_report())
+    assert reports.drops(a) == (2, 0, 0) and reports.drops(b) == (0, 1, 1)
+    assert reports.drops(_Session()) == (None, None, None)
+    reports.detach(a)
+    assert reports.drops(a) == (None, None, None)
+    assert reports.drops(b) == (0, 1, 1)
 
 
 async def test_stop_withdraws_the_request_for_a_publish_only():
@@ -1204,3 +1313,73 @@ def test_only_an_unsent_offer_passes_the_reserved_names():
     assert not s._offers_analytics((*ns, b"x"), b"analytics")
     s._analytics_offer.request_id = 4
     assert not s._offers_analytics(ns, b"analytics")
+
+
+class _Offer:
+    """What the session uses of its AnalyticsOffer."""
+
+    def __init__(self):
+        self.ended = 0
+
+    def end(self):
+        self.ended += 1
+
+
+def _asked_client(own=None):
+    """A client session that PUBLISHed its reports at the server's request,
+    its own request `own`."""
+    s = object.__new__(_MOQTSessionMixin)
+    s.report_request = own
+    s.peer_report_request = _asking(2000)
+    s._analytics_offer = _Offer()
+    return s
+
+
+_WITHDRAWN = b'{"reportRequest":{},"sets":[]}'
+_ASKED = json.dumps({"reportRequest": _asking(2000), "sets": []}).encode()
+
+
+def test_a_withdrawal_ends_the_offer_unless_it_carries_our_request(caplog):
+    """`{}` ends the PUBLISH of a client without a request of its own, and
+    keeps the other's until that request is cleared while the server's is
+    withdrawn; one INFO line each change."""
+    mine = {"metricSets": ["session"]}
+    control_log.addHandler(caplog.handler)
+    try:
+        with _debug():
+            plain = object.__new__(_MOQTSessionMixin)
+            plain._peer_report(_WITHDRAWN)
+            plain.report_request = None
+            s = _asked_client()
+            offer = s._analytics_offer
+            s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is None and offer.ended == 1
+            s = _asked_client(mine)
+            offer = s._analytics_offer
+            for _ in range(3):
+                s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is offer and s.peer_report_request is None
+            # `{}` of our own is a request carried.
+            s.report_request = {}
+            assert s._analytics_offer is offer
+            s._peer_report(_ASKED)
+            s._peer_report(_ASKED)
+            assert s.peer_report_request == _asking(2000)
+            # While the server asks, the PUBLISH is its.
+            s.report_request = None
+            assert s._analytics_offer is offer and not offer.ended
+            s.report_request = mine
+            s._peer_report(_WITHDRAWN)
+            assert s._analytics_offer is offer and not offer.ended
+            s.report_request = None
+            assert s._analytics_offer is None and offer.ended == 1
+    finally:
+        control_log.removeHandler(caplog.handler)
+    kept = "MOQT: session analytics request withdrawn, our PUBLISH carries " \
+           "only our request"
+    assert [r.getMessage() for r in caplog.records
+            if r.levelno == logging.INFO] == [
+        "MOQT: session analytics request withdrawn, ending our PUBLISH",
+        kept, "MOQT: session analytics asked for again, our PUBLISH carries "
+        "them", kept,
+        "MOQT: our session analytics request cleared, ending our PUBLISH"]

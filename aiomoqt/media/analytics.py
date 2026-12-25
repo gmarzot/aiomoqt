@@ -10,8 +10,9 @@ ends it; end() sends PUBLISH_DONE.
 
 Set ids are the set type and a natural key, ':'-joined (label()). N
 counts the reporter's sessions from 1, and the sets of a session carry
-it: `session:N`, `transport:N`, `inbound-track:N:NAME`,
-`subscription:N:REQUEST_ID`. Members aiomoqt adds carry EXT_PREFIX.
+it: `session:N`, `transport:N`, `requests:N:KIND:DIRECTION`,
+`inbound-track:N:NAME`, `subscription:N:REQUEST_ID`. Members aiomoqt adds
+carry EXT_PREFIX.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import json
 import logging
 import math
 import secrets
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -230,6 +232,22 @@ def _seconds(us) -> Optional[float]:
     return None if us is None else us / 1e6
 
 
+# picoquic's clock: wall time on Windows, CLOCK_MONOTONIC elsewhere.
+_WALL_QUIC_TIME = sys.platform == 'win32'
+
+
+def _taken_ms(pq: Dict[str, Any], now_ms: int) -> int:
+    """When picoquic took the path stats `pq` (their `time_us`), in ms
+    since the epoch; `now_ms` without one, and never later."""
+    at = pq.get('time_us')
+    if not at:
+        return now_ms
+    if _WALL_QUIC_TIME:
+        return min(now_ms, at // 1000)
+    age_us = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - at
+    return now_ms - max(0, age_us) // 1000
+
+
 def session_role(session) -> Optional[str]:
     """`client` or `server`: this end's role in `session`."""
     is_client = getattr(session, '_is_client', None)
@@ -240,7 +258,8 @@ def session_role(session) -> Optional[str]:
 class SessionSets:
     """The `session` and `transport` sets of a reporter's session `n`:
     `session:N`, and `transport:N` until picoquic, which counts per
-    path, starts the counters over on a new path: `transport:N:2` on."""
+    path, starts the counters over on a new path: `transport:N:2` on.
+    The transport set's timestamp is when picoquic took its figures."""
 
     def __init__(self, session, n: int, setup_s: Optional[float] = None):
         self.session, self.n, self.setup_s = session, n, setup_s
@@ -269,12 +288,15 @@ class SessionSets:
         # Without a sample the RTT members hold picoquic's initial values.
         rtt = pq if pq.get('rtt_sample') else {}
         pacing = pq.get('pacing_rate')
-        # picoquic's `sent` counts packet numbers, skipped ones included:
-        # no packetsSent.
+        # Packet counts, not picoquic's `sent` (packet numbers, skipped ones
+        # included); absent before aiopquic 0.8.0rc7.
         return metric_set(
-            'transport', label('transport', self.n, *path), now_ms,
+            'transport', label('transport', self.n, *path),
+            _taken_ms(pq, now_ms),
             sessionId=self.id, bytesSent=pq.get('bytes_sent'),
             bytesReceived=pq.get('bytes_received'),
+            packetsSent=pq.get('packets_sent'),
+            packetsReceived=pq.get('packets_received'),
             packetsLost=pq.get('lost'),
             latestRtt=_seconds(rtt.get('rtt_sample')),
             minRtt=_seconds(rtt.get('rtt_min')),
@@ -284,6 +306,33 @@ class SessionSets:
             bytesInFlight=pq.get('bytes_in_transit'),
             availableBitrate=None if pacing is None else int(pacing) * 8,
             maxDatagramSize=pq.get('send_mtu'))
+
+
+def request_sets(session: Any, n: int, now_ms: int,
+                 ended: bool = False) -> List[Dict[str, Any]]:
+    """The `requests` sets of session `n`, one per kind and direction it
+    has had requests of, from its `request_stats`; none without them.
+    `ended`: the session's final sets."""
+    stats = getattr(session, 'request_stats', None)
+    if stats is None:
+        return []
+    sid = label('session', n)
+    out = []
+    for t in stats.tallies.values():
+        s: Dict[str, Any] = {
+            'type': 'requests',
+            'id': label('requests', n, t.kind, t.direction),
+            'timestamp': now_ms}
+        if ended:
+            s['ended'] = True
+        s.update(kind=t.kind, direction=t.direction, sessionId=sid,
+                 count=t.count, succeeded=t.succeeded, failed=t.failed,
+                 cancelled=t.cancelled, active=t.active,
+                 responseTime=t.response_time())
+        if t.error_codes:
+            s['errorCodes'] = t.error_pairs()
+        out.append(s)
+    return out
 
 
 def subscription_state(track) -> str:

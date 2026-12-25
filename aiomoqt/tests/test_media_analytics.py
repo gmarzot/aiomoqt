@@ -12,6 +12,7 @@ import math
 import re
 import signal
 import struct
+import time
 
 import pytest
 
@@ -26,10 +27,13 @@ from aiomoqt.media.mpegts import TsRates
 from aiomoqt.media import order as order_mod
 from aiomoqt.media.order import MediaOrder
 from aiomoqt.media.sources import AnnexBAssembler, Mp4Reader
-from aiomoqt.messages import RequestOk
+from aiomoqt.messages import Publish, RequestError, RequestOk, Subscribe
 from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.request_stats import RequestStats
+from aiomoqt.session_analytics import AnalyticsTrack
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._otlp import Collector
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_goaway_follow import net  # noqa: F401  (fixture)
 from aiomoqt.tests.test_media_sources import _PPS, _SPS, _mp4
@@ -37,14 +41,17 @@ from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import _encode
 from aiomoqt.tests.test_pub_media_ts_timing import _ts, _units
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
+from aiomoqt.tests.test_relay_client_reports import _client_reports, _relay
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
+from aiomoqt.tools.relay_client_reports import PUBLISH
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import ParamType
 
-_PUB_SETS = {'session', 'transport', 'outbound-track', 'media-source'}
-_SUB_SETS = {'session', 'transport', 'inbound-track', 'subscription',
-             'inbound-media'}
+_PUB_SETS = {'session', 'transport', 'requests', 'outbound-track',
+             'media-source'}
+_SUB_SETS = {'session', 'transport', 'requests', 'inbound-track',
+             'subscription', 'inbound-media'}
 _SIM = 'net.marzresearch.aiomoqt.simulated'
 
 
@@ -208,6 +215,59 @@ def test_session_sets_ids_role_uid_and_a_new_path():
     assert sets(3000)[1]['id'] == 'transport:3:2'
     server = _Session(_is_client=False)
     assert analytics.SessionSets(server, 1)(0)[0]['role'] == 'server'
+
+
+def test_the_transport_set_counts_packets_where_aiopquic_does():
+    """packetsSent and packetsReceived from aiopquic's packet counts, never
+    from `sent` (packet numbers); left out where there are none."""
+    s = _Session(stats={'bytes_sent': 900, 'bytes_received': 5000,
+                        'lost': 3, 'sent': 40, 'packets_sent': 31,
+                        'packets_received': 52})
+    transport = analytics.SessionSets(s, 1)(1000)[1]
+    assert (transport['packetsSent'], transport['packetsReceived'],
+            transport['packetsLost']) == (31, 52, 3)
+    s.stats = {'bytes_sent': 950, 'bytes_received': 5100, 'sent': 45}
+    transport = analytics.SessionSets(s, 1)(2000)[1]
+    assert 'packetsSent' not in transport
+    assert 'packetsReceived' not in transport
+
+
+def test_the_transport_set_is_stamped_when_picoquic_took_it(monkeypatch):
+    """At picoquic's time of the path stats (`time_us`), on the wall clock;
+    at the report time without one, and never later. The session set,
+    which takes nothing from them, at the report time."""
+    now = 1_797_800_000_000
+    mono_us = 7_000_000_000
+    monkeypatch.setattr(analytics, '_WALL_QUIC_TIME', False)
+    monkeypatch.setattr(time, 'clock_gettime_ns',
+                        lambda clock: mono_us * 1000, raising=False)
+    monkeypatch.setattr(time, 'CLOCK_MONOTONIC', 1, raising=False)
+    s = _Session(stats={'bytes_sent': 900, 'bytes_received': 5000,
+                        'lost': 0, 'time_us': mono_us - 1_500_000})
+    sets = analytics.SessionSets(s, 1)
+    session, transport = sets(now)
+    assert (session['timestamp'], transport['timestamp']) == (now, now - 1500)
+    for at in (None, 0, mono_us + 2_000_000):
+        s.stats = dict(s.stats, time_us=at)
+        assert sets(now)[1]['timestamp'] == now
+    s.stats = {}
+    assert sets(now)[1]['timestamp'] == now
+    # Windows: picoquic's time is wall-clock µs.
+    monkeypatch.setattr(analytics, '_WALL_QUIC_TIME', True)
+    s.stats = {'bytes_sent': 900, 'time_us': (now - 700) * 1000}
+    assert sets(now)[1]['timestamp'] == now - 700
+    s.stats['time_us'] = (now + 50) * 1000
+    assert sets(now)[1]['timestamp'] == now
+
+
+def test_the_transport_set_time_on_the_real_clock():
+    if analytics._WALL_QUIC_TIME:
+        pytest.skip('POSIX clock')
+    now = int(time.time() * 1000)
+    at = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - 250_000
+    s = _Session(stats={'bytes_sent': 1, 'time_us': at})
+    stamp = analytics.SessionSets(s, 1)(now)[1]['timestamp']
+    assert now - 300 < stamp <= now - 250
 
 
 def _catalog_entry(**kw):
@@ -706,6 +766,57 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     assert 'session:1' in ids and 'outbound-track:1:live' not in ids
 
 
+def _counted():
+    """A client's counts: a SUBSCRIBE refused, a PUBLISH taken."""
+    stats = RequestStats(is_client=True)
+    stats.sent(Subscribe(request_id=0, track_namespace=(b'p',),
+                         track_name=b't'))
+    stats.received(RequestError(request_id=0, error_code=0x10, reason=''))
+    stats.sent(Publish(request_id=2))
+    stats.received(RequestOk(request_id=2))
+    return stats
+
+
+def _requests(sets):
+    return {s['id']: s for s in sets if s['type'] == 'requests'}
+
+
+def test_both_builders_report_the_sessions_requests():
+    """pub_media's and sub_media's sets include their session's requests
+    sets, under its N; none for a session without counts."""
+    def pub(session):
+        return pub_media._PubMetrics(
+            _Stub(session=session, setup_s=None), 3,
+            _Stub(tracks={}, catalog_track=_Stub(catalog=None)), {})
+
+    def sub(session):
+        return sub_media._SubMetrics(
+            session, 3, None, _Stub(catalog=None, tracks={}, feeds=None,
+                                    namespace='c/f'),
+            _Stub(name=None, player=None))
+    for make in (pub, sub):
+        got = _requests(make(_Session(request_stats=_counted()))(1000))
+        assert set(got) == {'requests:3:subscribe:outgoing',
+                            'requests:3:publish:outgoing'}, make
+        refused = got['requests:3:subscribe:outgoing']
+        assert (refused['sessionId'], refused['timestamp'], refused['count'],
+                refused['failed'], refused['errorCodes']) == (
+            'session:3', 1000, 1, 1, [[0x10, 1]])
+        assert got['requests:3:publish:outgoing']['succeeded'] == 1
+        assert not _requests(make(_Session())(1000))
+        assert not _requests(make(_Session(
+            request_stats=RequestStats(True)))(1000))
+
+
+def test_requests_sets_only_when_asked_for():
+    sets = analytics.request_sets(_Session(request_stats=_counted()), 1, 5)
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                          lambda now: sets, metric_sets=('session',))
+    assert r.report(5)['sets'] == []
+    r.metric_sets = ('session', 'requests')
+    assert r.report(5)['sets'] == sets
+
+
 _SOURCE_KEYS = {'type', 'id', 'timestamp', 'trackId', 'kind', 'codec',
                 'bitrate'}
 
@@ -886,6 +997,8 @@ def _pub(monkeypatch, *argv):
 def test_pub_media_flags(monkeypatch):
     a = _pub(monkeypatch)
     assert not a.analytics and not a.simulate_player
+    assert not a.session_analytics
+    assert _pub(monkeypatch, '--session-analytics').session_analytics
     assert _pub(monkeypatch, '--simulate-player').simulate_player
     assert (a.analytics_namespace, a.analytics_track, a.analytics_interval,
             a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'analytics', 2000,
@@ -935,7 +1048,13 @@ def test_sub_media_flags(monkeypatch, capsys):
     a = _argv(monkeypatch, 'sub_media', url)
     # Opt-in: a catalog that asks does not turn reporting on.
     assert a.analytics == 'off' and a.analytics_allow is None
-    assert not a.simulate_player
+    assert not a.simulate_player and not a.session_analytics
+    a = _argv(monkeypatch, 'sub_media', url, '--session-analytics',
+              '--analytics', 'auto')
+    assert a.session_analytics and a.analytics == 'auto'
+    with pytest.raises(SystemExit):
+        _argv(monkeypatch, 'sub_media', '-Q', '--session-analytics')
+    assert 'not with -Q/-W' in capsys.readouterr().err
     a = _argv(monkeypatch, 'sub_media', url, '--analytics', 'auto',
               '--analytics-allow', 'c.example', '--analytics-allow', '*',
               '--simulate-player')
@@ -1393,3 +1512,73 @@ async def test_reports_go_on_across_a_goaway_move(net, monkeypatch,  # noqa: F81
     ids = {s['id'] for s in new[0]['sets']}
     assert {'session:2', 'transport:2', 'inbound-track:2:audio'} <= ids, ids
     assert not [i for i in ids if i.split(':')[1] == '1'], ids
+
+
+# -- .session/analytics (--session-analytics) ----------------------------------
+
+_SERVED_PUB = {'session', 'transport', 'requests', 'outbound-track',
+               'media-source'}
+_SERVED_SUB = {'session', 'transport', 'requests', 'inbound-track',
+               'subscription', 'inbound-media'}
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic, flag', [
+    (True, True), (False, True), (True, False)],
+    ids=['quic', 'wt', 'quic-off'])
+async def test_session_analytics_reach_the_relays_collector(
+        monkeypatch, use_quic, flag):
+    """pub_media and sub_media --session-analytics PUBLISH their
+    `.session/analytics` at the request in the relay's reports
+    (--collect-session-analytics publish), with their own sets beside the
+    session's; without the flag the relay gets nothing from them."""
+    monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
+    extra = ['--session-analytics'] if flag else []
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.5) as (_, connect):
+            port = connect.server.port
+            url = f"{'moqt' if use_quic else 'https'}://127.0.0.1:{port}/"
+            ns = f'sa/{port}'
+            # The relay would pick d16, which has no `.session` tracks.
+            pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
+                             '22', '-t', '6', '--stats', '0', '--pub-ns',
+                             '-N', ns, *extra)
+            sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
+                             '22', '-N', ns, '--analyze', '-t', '4', '-i',
+                             '1', *extra)
+            pub = asyncio.ensure_future(pub_media.run(pub_args))
+            try:
+                await _until(lambda: relay._announced or pub.done(), 10)
+                sub = asyncio.ensure_future(sub_media.run(sub_args))
+                assert await asyncio.wait_for(sub, 20) == 0
+                await asyncio.wait_for(pub, 20)
+            finally:
+                if not pub.done():
+                    pub.cancel()
+                    await asyncio.gather(pub, return_exceptions=True)
+        records = _client_reports(c)
+    if not flag:
+        assert records == []
+        return
+    by_session = {}
+    for at, body in records:
+        report = json.loads(body)
+        assert 'relay' not in report['reporter']
+        by_session.setdefault(at['relay.session.id'], []).append(report)
+    assert len(by_session) == 2, by_session.keys()
+    kinds, sets = {}, {}
+    for got in by_session.values():
+        types = set().union(*({s['type'] for s in r['sets']} for r in got))
+        kind = 'pub' if 'media-source' in types else 'sub'
+        kinds[kind] = types
+        sets[kind] = {s['id']: s for r in got for s in r['sets']}
+        assert all(r['reporter']['id'] == got[0]['reporter']['id']
+                   for r in got)
+    assert _SERVED_PUB <= kinds['pub'], kinds
+    assert _SERVED_SUB <= kinds['sub'], kinds
+    assert not {'inbound-track', 'inbound-media'} & kinds['pub']
+    assert not {'outbound-track', 'media-source', 'playback'} & kinds['sub']
+    assert sets['pub']['media-source:1:audio']['codec'] == 'pcm-s16'
+    assert sets['pub']['outbound-track:1:audio']['namespace'] == ['sa', str(port)]
+    assert sets['sub']['inbound-track:1:audio']['objectsReceived'] > 0

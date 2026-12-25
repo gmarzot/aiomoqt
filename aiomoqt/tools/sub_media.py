@@ -120,6 +120,7 @@ from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
@@ -153,6 +154,7 @@ from aiomoqt.utils.timing import (
     SOURCE_FRINDELL, TimestampMalformed, capture_time_us,
 )
 from aiomoqt.utils.url import goaway_urls, parse_relay_url
+from aiomoqt.utils.workers import follow_session_analytics
 
 logger = get_logger(__name__)
 
@@ -342,6 +344,7 @@ def parse_args():
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
     _cli.add_session_metrics(parser)
+    _cli.add_session_analytics(parser)
     _cli.add_analytics_reporting(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
@@ -375,6 +378,9 @@ def parse_args():
     if args.listen and args.discover:
         parser.error('--discover asks a relay; with -Q/-W the publisher '
                      'announces -N')
+    if args.listen and args.session_analytics:
+        parser.error('--session-analytics is for sessions to a relay: not '
+                     'with -Q/-W')
     if args.analyze and args.pipe:
         parser.error('--analyze writes no media; drop --pipe')
     if args.report and not args.analyze:
@@ -1297,7 +1303,7 @@ def _client(args, url, draft=None):
     """(relay, MOQTClient) for `url`; `draft` pins a redial to the draft
     the first session negotiated."""
     relay = parse_relay_url(url)
-    return relay, MOQTClient(
+    client = MOQTClient(
         relay.host, relay.port, path=relay.path,
         use_quic=relay.use_quic, verify_tls=not args.insecure,
         supported_drafts=args.draft if draft is None else [draft],
@@ -1305,6 +1311,19 @@ def _client(args, url, draft=None):
         session_metrics=args.session_metrics,
         **_cli.transport_kwargs(args),
     )
+    served = getattr(args, 'served_sets', None)
+    if served is not None:
+        # A reporter per session: a track numbers its reports from 0.
+        client.session_analytics = SessionAnalytics(sets=served, full=True)
+    return relay, client
+
+
+def _session_up(args, session) -> None:
+    """A relay session set up: with --session-analytics, follow the
+    relay's reports, which carry its report request."""
+    served = getattr(args, 'served_sets', None)
+    if served is not None:
+        served.follow(session)
 
 
 @contextlib.asynccontextmanager
@@ -1313,6 +1332,7 @@ async def _dial(args):
     _status(f"  relay: {relay}  namespace: {args.namespace}")
     async with client.connect() as session:
         await session.client_session_init()
+        _session_up(args, session)
         yield session
 
 
@@ -1347,6 +1367,7 @@ async def _open(args, stack, urls, draft):
             first = first or e
             continue
         stack.push_async_exit(own)
+        _session_up(args, session)
         return url, session
     assert first is not None
     raise first
@@ -1807,10 +1828,11 @@ class _Playback:
 class _SubMetrics:
     """The subscriber metric sets of the reporter's session `n`, counted
     from when this is made: session, transport, and per track subscribed
-    inbound-track, subscription and inbound-media. With `simulate`, the
-    values modelled from object counts, the catalog and a playout model
-    too: frames, frame size and jitter, and playback, for an mpeg2ts
-    track played out on its PCR or from `playback` for other tracks."""
+    inbound-track, subscription and inbound-media; and the session's
+    requests since it began. With `simulate`, the values modelled from
+    object counts, the catalog and a playout model too: frames, frame
+    size and jitter, and playback, for an mpeg2ts track played out on its
+    PCR or from `playback` for other tracks."""
 
     def __init__(self, session, n: int, setup_s: Optional[float],
                  sub: MediaSubscriber, lane: _TsLane,
@@ -1868,6 +1890,12 @@ class _SubMetrics:
 
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
+        sets += analytics.request_sets(self.session, self.n, now_ms)
+        return sets + self.media_sets(now_ms)
+
+    def media_sets(self, now_ms: int) -> list:
+        """The sets of the tracks subscribed, and playback."""
+        sets = []
         sid, n, sub = self.sessions.id, self.n, self.sub
         catalog = sub.catalog
         lane, p = self.lane, self.lane.player
@@ -1955,6 +1983,53 @@ class _SubMetrics:
                 **pb.members(now_ms * 1000, ended=bool(
                     catalog is not None and catalog.isComplete))))
         return sets
+
+
+class _ServedSets:
+    """--session-analytics: SessionAnalytics.sets for each relay session,
+    its inbound-track, subscription and inbound-media sets once the
+    subscriber has its tracks (start()). Each session counts the objects
+    received as --analytics does, merged across relays; modelled values
+    are left out, as these reports cannot be marked simulated."""
+
+    def __init__(self):
+        self.sub: Optional[MediaSubscriber] = None
+        self.lane: Optional[_TsLane] = None
+        self._metrics: Dict[Any, _SubMetrics] = {}
+        self._tasks: set = set()
+        self._failed = False
+
+    def start(self, sub: MediaSubscriber, lane: _TsLane) -> None:
+        self.sub, self.lane = sub, lane
+
+    def follow(self, session) -> None:
+        """SUBSCRIBE to `session`'s relay reports."""
+        task = asyncio.ensure_future(
+            follow_session_analytics(session, {'reports_rx': 0}))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def record(self, name: str, group: int, obj: int, size: int) -> None:
+        for m in self._metrics.values():
+            m.inbound.record(name, group, obj, size)
+
+    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+        if self.sub is None or self._failed:
+            return []
+        try:
+            m = self._metrics.get(session)
+            if m is None:
+                self._metrics = {
+                    s: v for s, v in self._metrics.items()
+                    if getattr(s, '_close_err', None) is None}
+                m = self._metrics[session] = _SubMetrics(
+                    session, n, None, self.sub, self.lane)
+            return m.media_sets(now_ms)
+        except Exception:
+            # The session's own sets go on without these.
+            self._failed = True
+            logger.exception("SUB: session analytics viewer sets failed")
+            return []
 
 
 def _track_counts(track) -> Dict[str, int]:
@@ -2055,14 +2130,20 @@ async def run(args):
     reporter_id = analytics.new_reporter_id()
     sessions = 1
     reporting = None
+    served = args.served_sets = (_ServedSets() if args.session_analytics
+                                 else None)
     complete = asyncio.Event()
     last_rx = [0.0]
 
     def _rx(name, msg, _recv_us, group_id, _subgroup_id, frame):
         last_rx[0] = time.monotonic()
-        if frame is not None and counting is not None:
+        if frame is None:
+            return
+        if counting is not None:
             counting.record(name, group_id, msg.object_id,
                             len(frame.payload))
+        if served is not None:
+            served.record(name, group_id, msg.object_id, len(frame.payload))
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -2272,6 +2353,8 @@ async def run(args):
         if args.session_metrics:
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
             metrics.start()
+        if served is not None:
+            served.start(sub, lane)
         if args.analytics == 'auto':
             collect = _SubMetrics(session, sessions,
                                   setup_s if session is dialed else None,

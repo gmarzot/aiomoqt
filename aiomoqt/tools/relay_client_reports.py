@@ -39,6 +39,7 @@ MAX_REPORT_BYTES = 256 << 10
 # Reports on a PUBLISH taken back to back, one more each half interval
 # asked; a client's final sets often follow its last report closely.
 REPORT_BURST = 4
+_NO_DROPS = (None, None, None)
 
 
 class ReportSink(Protocol):
@@ -55,7 +56,7 @@ class _Collection:
 
     __slots__ = ("session_id", "session_uid", "request_id", "subscribed",
                  "published", "forward", "task", "timer", "stopped", "last",
-                 "tokens", "dropped", "bad_requests", "too_fast")
+                 "tokens", "dropped", "bad_requests", "too_fast", "paused")
 
     def __init__(self, session_id: int, session_uid: Optional[int] = None):
         self.session_id = session_id
@@ -78,6 +79,7 @@ class _Collection:
         self.dropped = 0
         self.bad_requests = 0
         self.too_fast = 0
+        self.paused = 0
 
 
 class ClientReports:
@@ -93,7 +95,7 @@ class ClientReports:
     Dropped and counted: `dropped`, objects over `max_bytes`; on a
     PUBLISH, `too_fast`, reports past REPORT_BURST back to back and one
     each half the interval the relay asks for, and `paused`, reports while
-    `forward` is 0."""
+    `forward` is 0; each also per session, in `drops(session)`."""
 
     def __init__(self, sink: ReportSink, max_bytes: int = MAX_REPORT_BYTES,
                  mode: str = PUBLISH,
@@ -123,6 +125,15 @@ class ClientReports:
         self.forward = forward
         for session, c in list(self.sessions.items()):
             self._update(session, c)
+
+    def drops(self, session: Any) -> Tuple[Optional[int], Optional[int],
+                                           Optional[int]]:
+        """`session`'s reports dropped as too fast, too big and paused; all
+        None while it has no collection."""
+        c = self.sessions.get(session)
+        if c is None:
+            return _NO_DROPS
+        return c.too_fast, c.dropped, c.paused
 
     def _update(self, session: Any, c: _Collection) -> None:
         """REQUEST_UPDATE the track taken to `forward`."""
@@ -307,6 +318,7 @@ class ClientReports:
             if published:
                 if not self.forward:
                     self.paused += 1
+                    c.paused += 1
                     return
             elif c.published is not None:
                 # The client's PUBLISH holds the track.
