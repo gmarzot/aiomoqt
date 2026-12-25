@@ -737,7 +737,7 @@ class TsPackager:
 
     def _log_step(self, step: str, at: Optional[Tuple[int, int]]) -> None:
         where = "before the first group" if at is None else f"at {at[0]}.{at[1]}"
-        logger.info(f"msfts: {self.name or 'track'}: source PCR step "
+        logger.info(f"MSFTS: {self.name or 'track'}: source PCR step "
                     f"{step} {where}")
 
     def _discard(self) -> None:
@@ -751,7 +751,7 @@ class TsPackager:
         self._prefix_in += 1
         if self._prefix_in == _RAP_WARN_PACKETS and not self._warned:
             self._warned = True
-            logger.warning(f"msfts: no random access point in "
+            logger.warning(f"MSFTS: no random access point in "
                            f"{_RAP_WARN_PACKETS} packets; nothing sent")
         if not self.lead:
             return
@@ -1313,7 +1313,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                     ok.request_id, joining_start=0,
                     fetch_type=FetchType.RELATIVE_JOINING)
             except Exception as e:
-                logger.warning(f"msfts: {self.trackname}: joining FETCH "
+                logger.warning(f"MSFTS: {self.trackname}: joining FETCH "
                                f"not sent: {e}")
                 self._fill_over = True
                 self._fill_failed()
@@ -1334,7 +1334,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             try:
                 await reply
             except MOQTRequestError as e:
-                logger.info(f"msfts: {self.trackname}: joining FETCH "
+                logger.info(f"MSFTS: {self.trackname}: joining FETCH "
                             f"refused: {e}")
                 ok = False
             except Exception:
@@ -1351,7 +1351,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._fill_rid = None
         end = self._fill_end
         self._end_fill()
-        logger.info(f"msfts: {self.trackname}: fill to "
+        logger.info(f"MSFTS: {self.trackname}: fill to "
                     f"{end[0] if end else '?'}.{end[1] if end else '?'} "
                     f"{'done' if ok else 'failed'} in "
                     f"{(_loop_time() - t0) * 1000:.0f} ms: {self.filled} "
@@ -1378,7 +1378,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         cancel = getattr(self.session, 'cancel_fetch', None)
         if rid is not None and cancel is not None:
             cancel(rid)
-        logger.info(f"msfts: {self.trackname}: fill given up after "
+        logger.info(f"MSFTS: {self.trackname}: fill given up after "
                     f"{self.filled} objects")
         self._end_fill()
 
@@ -1618,7 +1618,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._skip_logged = {g for g in self._skip_logged if g > group - 8}
         self._skip_logged.add(group)
         rtt = _srtt_s(session)
-        logger.debug(f"msfts: {self.trackname}: no repair from group "
+        logger.debug(f"MSFTS: {self.trackname}: no repair from group "
                      f"{group}: {left * 1000:.0f} ms left, smoothed RTT "
                      f"{'?' if rtt is None else f'{rtt * 1000:.0f}'} ms")
 
@@ -1634,7 +1634,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                 end_group=last_group, end_object=end_object,
                 on_object=partial(self._on_fetch_object, session))
         except Exception as e:
-            logger.warning(f"msfts: {self.trackname}: repair of groups "
+            logger.warning(f"MSFTS: {self.trackname}: repair of groups "
                            f"{first_group}-{last_group} not sent: {e}")
             return False
         self.repairs += 1
@@ -1720,7 +1720,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         except MsftsError as e:
             self.objects_rejected += 1
             if self.objects_rejected <= 3:
-                logger.warning(f"msfts: {self.trackname}: object "
+                logger.warning(f"MSFTS: {self.trackname}: object "
                                f"{group_id}.{msg.object_id} rejected: {e}")
             self._dropped(group_id, msg.object_id, 'rejected')
             now = _loop_time()
@@ -1857,7 +1857,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._stalls = {k for k in self._stalls if k[0] > g - 8}
             self._stalls.add((g, first))
             if self._repair(g, first, g, end_object=end):
-                logger.info(f"msfts: {self.trackname}: no object "
+                logger.info(f"MSFTS: {self.trackname}: no object "
                             f"{g}.{first} in {self.order.span / 2:g} s; "
                             f"fetching it")
             self._release([])
@@ -1867,7 +1867,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             self._skip_group = released[0][0]
             why = ("past its deadline" if self.order.budget_s
                    else f"in {self.order.hold_s:g} s")
-            logger.warning(f"msfts: {self.trackname}: no end of the open "
+            logger.warning(f"MSFTS: {self.trackname}: no end of the open "
                            f"group {why}; skipped ahead")
         self._release(released)
 

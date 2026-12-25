@@ -457,7 +457,7 @@ class LogExporter:
         with self._lock:
             left = len(self._queue)
         if left or self._thread.is_alive():
-            self.log.warning(f"otlp: stopped with {left} records queued")
+            self.log.warning(f"OTLP: stopped with {left} records queued")
 
     # -- the thread
 
@@ -519,7 +519,7 @@ class LogExporter:
                     self._warn("the queue was full")
                 elif self._failing:
                     self._failing = False
-                    self.log.info(f"otlp: {self.to.url} takes records again, "
+                    self.log.info(f"OTLP: {self.to.url} takes records again, "
                                   f"{self.dropped} dropped so far")
                 return
             wait = (CLOSE_RETRY_S if self._closing.is_set()
@@ -653,7 +653,7 @@ class LogExporter:
         new = self.dropped - self._warned_drops
         self._warned_at, self._warned_drops = now, self.dropped
         self._failing = True
-        self.log.warning(f"otlp: {self.to.url}: {why}; {new} records dropped "
+        self.log.warning(f"OTLP: {self.to.url}: {why}; {new} records dropped "
                          f"since the last warning, {len(self._queue)} queued")
 
 

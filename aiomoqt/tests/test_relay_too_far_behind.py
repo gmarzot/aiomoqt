@@ -329,7 +329,7 @@ async def test_a_slow_viewer_loses_its_subscription_not_objects(
     _contiguous(audio)
     warned = [r.getMessage() for r in caplog.records
               if "no delivery timeout: ending it" in r.getMessage()]
-    assert len(warned) == 1 and "/video request" in warned[0], warned
+    assert len(warned) == 1 and "track=video request" in warned[0], warned
 
 
 @requires_certs

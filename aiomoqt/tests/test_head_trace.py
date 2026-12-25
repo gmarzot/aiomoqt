@@ -20,7 +20,7 @@ _TRACED = ("video", "video_1")
 _UNTRACED = "audio"
 _MIN_GROUPS = 3
 _LINE = re.compile(
-    r"head (\S+) g(\d+) to \S+: (\d+) B made \S+, stream open \+([\d.]+) ms, "
+    r"TRACK head: (\S+) g(\d+) to \S+: (\d+) B made \S+, stream open \+([\d.]+) ms, "
     r"in packets \+([\d.]+) ms; cwin (\d+)->(\d+) KB, in flight (\d+)->(\d+) KB")
 
 

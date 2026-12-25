@@ -65,13 +65,13 @@ def test_relay_log_rotates_and_mirrors_stderr(log_dir):
               if isinstance(h, QueueHandler)]
     assert len(queued) == 1
 
-    relay.logger.info(f"relay: start {relay._versions_line()} pid "
+    relay.logger.info(f"RELAY: start {relay._versions_line()} pid "
                       f"{os.getpid()}")
     logging.getLogger("other.lib").warning("from the root")
     relay._stop_log_listener()
     text = (path / "relay.log").read_text()
     # aiomoqt's own format, and the root's for everything else.
-    assert re.search(r"^\S+ \S+\.\d{3} INFO : relay: start aiomoqt \S+ "
+    assert re.search(r"^\S+ \S+\.\d{3} INFO : RELAY: start aiomoqt \S+ "
                      r"aiopquic \S+ pid \d+$", text, re.M), text
     assert re.search(r"^\S+ \S+ WARNING other\.lib: from the root$",
                      text, re.M), text
@@ -147,7 +147,7 @@ def test_crash_log_start_line_precedes_faulthandler(log_dir, monkeypatch):
     relay._start_log_dir(str(path))
     assert len(enabled) == 1 and enabled[0]["file"] is relay._crash_file
     assert re.fullmatch(
-        r"earlier run\nrelay: start \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
+        r"earlier run\nRELAY: start \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
         r"pid \d+ aiomoqt \S+ aiopquic \S+\n", seen[0]), seen[0]
 
 

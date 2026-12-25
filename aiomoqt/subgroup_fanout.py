@@ -182,7 +182,7 @@ class FanoutTrack:
     `_tx_born`."""
 
     log = logger
-    prefix = ""
+    prefix = "TRACK: "
 
     def __init__(self):
         # id(session) -> bytes written to its streams of the track.

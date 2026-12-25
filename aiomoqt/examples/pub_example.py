@@ -144,7 +144,7 @@ async def main(host: str, port: int, path: str, namespace: str, trackname: str,
 
             await wait_cond_timeout(track.wait_closed(), timeout=duration)
         except Exception as e:
-            logger.error(f"MOQT session exception: {e}")
+            logger.error(f"MOQT app: session exception: {e}")
 
     logger.info(f"MOQT app: publish session closed: {class_name(client)}")
 

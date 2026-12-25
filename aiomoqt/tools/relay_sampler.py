@@ -374,7 +374,7 @@ class RelaySampler:
                     for hook in self.hooks:
                         await hook(sample)
                 except Exception:
-                    logger.warning("relay: telemetry sample failed",
+                    logger.warning("RELAY: telemetry sample failed",
                                    exc_info=True)
                 await asyncio.sleep(self.relay.STATUS_INTERVAL_S)
         finally:

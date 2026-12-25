@@ -1307,7 +1307,7 @@ class LocmafTrackPublisher(LocTrackPublisher):
         try:
             return self.encoder.encode(payload, self._group_state, object_id)
         except LocmafSourceError as e:
-            logger.warning(f"LOCMAF {self.trackname}: frame dropped: {e}")
+            logger.warning(f"LOCMAF: {self.trackname}: frame dropped: {e}")
             return None
 
 
@@ -1332,6 +1332,6 @@ class LocmafTrackSubscriber(LocTrackSubscriber):
             return self.decoder.push(group_id, msg.object_id, msg.payload)
         except LocmafMalformed as e:
             self.objects_rejected += 1
-            logger.log(TRACE, "LOCMAF %s: g%s o%s rejected: %s",
+            logger.log(TRACE, "LOCMAF: %s: g%s o%s rejected: %s",
                        self.trackname, group_id, msg.object_id, e)
             return None

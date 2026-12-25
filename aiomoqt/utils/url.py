@@ -171,7 +171,7 @@ def goaway_urls(uri: Optional[str], url: str,
     urls = []
     fault = goaway_uri_fault(uri or "")
     if fault:
-        _logger.warning(f"GOAWAY: New Session URI {uri!r} not used: "
+        _logger.warning(f"MOQT: GOAWAY: New Session URI {uri!r} not used: "
                        f"it must be {fault}")
     elif uri:
         scheme, _, rest = uri.partition("#")[0].partition("://")

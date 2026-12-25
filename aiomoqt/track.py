@@ -734,7 +734,7 @@ class PublishedTrack(Track):
         try:
             session.publish_namespace_done(namespace=self.namespace)
         except Exception:
-            logger.debug("namespace withdraw failed at teardown",
+            logger.debug("TRACK: namespace withdraw failed at teardown",
                          exc_info=True)
 
     def __init__(self, session, namespace: str, trackname: str = 'track',
@@ -1396,20 +1396,20 @@ class PublishedTrack(Track):
                 wait_response=True,
             )
             sub.state = TrackState.ANNOUNCED
-            logger.info(f"Track: announced namespace '{self.namespace}'")
+            logger.info(f"TRACK: announced namespace '{self.namespace}'")
 
         if publish_track and (sub.subscribe_request_id in sub.subscribers
                               or sess._peer_subscribed(self)):
             # §5.1: one publisher-role subscription per track; the peer's
             # SUBSCRIBE already serves it.
-            logger.info(f"Track: {self.fqtn} already subscribed by the "
+            logger.info(f"TRACK: {self.fqtn} already subscribed by the "
                         f"peer, no PUBLISH")
             publish_track = False
 
         if publish_track and sess._publishing(
                 sess._track_key(self.namespace, self.trackname)):
             # One PUBLISH per track per session, here or from SUBSCRIBE_TRACKS.
-            logger.info(f"Track: {self.fqtn} already PUBLISHed on this "
+            logger.info(f"TRACK: {self.fqtn} already PUBLISHed on this "
                         f"session")
             publish_track = False
 
@@ -1433,7 +1433,7 @@ class PublishedTrack(Track):
             sub.forward = bool(forward)
             sub.state = TrackState.PUBLISHED
             sub.answer = sess._loop.create_future()
-            logger.info(f"Track: published {self.fqtn} "
+            logger.info(f"TRACK: published {self.fqtn} "
                          f"alias={sub.track_alias} forward={forward}")
             if getattr(sess, 'negotiated_draft', 0) >= 18:
                 # d18 answers PUBLISH with REQUEST_OK (0x07) on the
@@ -1482,17 +1482,17 @@ class PublishedTrack(Track):
             # that sends a late REQUEST_UPDATE/SUBSCRIBE after our
             # PUBLISH_DONE would otherwise pull us into "publish after
             # publishDone".
-            logger.info(f"Track: {trigger} after PUBLISH_DONE — ignored")
+            logger.info(f"TRACK: {trigger} after PUBLISH_DONE — ignored")
             return
         if sub.generating:
             if self._lane_stopped(sub):
-                logger.warning(f"Track: {self.fqtn} alias={sub.track_alias} "
+                logger.warning(f"TRACK: {self.fqtn} alias={sub.track_alias} "
                                f"lane had stopped; replaced on {trigger}")
                 self._add_delivery(sub)
                 return
-            logger.info(f"Track: ignoring duplicate {trigger}")
+            logger.info(f"TRACK: ignoring duplicate {trigger}")
             return
-        logger.debug("Track: subscriber arrived via %s, alias=%s", trigger,
+        logger.debug("TRACK: subscriber arrived via %s, alias=%s", trigger,
                      sub.track_alias)
         sub.state = TrackState.SUBSCRIBED
         self._subscriber_event.set()
@@ -1515,7 +1515,7 @@ class PublishedTrack(Track):
             return
         forward = bool(forward)
         if forward != sub.forward:
-            logger.info(f"Track: forward state -> {int(forward)}")
+            logger.info(f"TRACK: forward state -> {int(forward)}")
         sub.forward = forward
         self._cut_streams(sub)
 
@@ -1548,7 +1548,7 @@ class PublishedTrack(Track):
         not already running (no-op if optimistic publish already kicked
         off the generator); forward=0 pauses object emission."""
         sub = self._sub_of(session, msg.request_id)
-        logger.info(f"Track: PUBLISH_OK: forward={msg.forward}")
+        logger.info(f"TRACK: PUBLISH_OK: forward={msg.forward}")
         _answered(sub)
         if self._held_by_subscribe(sub, msg.request_id):
             return
@@ -1587,7 +1587,7 @@ class PublishedTrack(Track):
         try:
             reply = await sub.session._await_response(request_id)
         except MOQTRequestError as e:
-            logger.info(f"Track: PUBLISH rejected: {e}")
+            logger.info(f"TRACK: PUBLISH rejected: {e}")
             if e.response is not None:
                 sub.session._unbind_request(request_id)
             _answered(sub, e)
@@ -1607,7 +1607,7 @@ class PublishedTrack(Track):
         # resumes a hop later) and is the newer Forward State.
         if sub.updated_request == request_id:
             forward = None
-        logger.info(f"Track: PUBLISH_OK (REQUEST_OK): forward={forward}")
+        logger.info(f"TRACK: PUBLISH_OK (REQUEST_OK): forward={forward}")
         params = getattr(reply, 'parameters', None)
         self._take_timeouts(sub, params, sub.session._profile)
         self._set_priority(sub, request_id, (params or {}).get(
@@ -1624,7 +1624,7 @@ class PublishedTrack(Track):
         held = (sub.subscribe_request_id in sub.subscribers
                 and sub.subscribe_request_id != request_id)
         if held:
-            logger.info(f"Track: reply to PUBLISH {request_id} ignored: "
+            logger.info(f"TRACK: reply to PUBLISH {request_id} ignored: "
                         f"SUBSCRIBE {sub.subscribe_request_id} holds the "
                         f"subscription")
         return held
@@ -1632,7 +1632,7 @@ class PublishedTrack(Track):
     async def _on_request_update(self, session, msg: RequestUpdate):
         """REQUEST_UPDATE — subscriber changes forward state."""
         sub = self._sub_of(session, msg.existing_request_id)
-        logger.info(f"Track: REQUEST_UPDATE: {msg}")
+        logger.info(f"TRACK: REQUEST_UPDATE: {msg}")
         self._take_timeouts(sub, msg.parameters, session._profile)
         priority = (msg.parameters or {}).get(ParamType.SUBSCRIBER_PRIORITY)
         if priority is not None:
@@ -1750,7 +1750,7 @@ class PublishedTrack(Track):
                 session.stream_write(stream_id, header)
                 session.stream_reset(stream_id, StreamResetCode.INTERNAL_ERROR,
                                      reliable_size=len(header))
-                logger.info(f"Track: fill for request {msg.request_id} "
+                logger.info(f"TRACK: fill for request {msg.request_id} "
                             f"failed: no object history")
                 return
             fill = msg.parameters[D20ParamType.FILL_PARAMETERS]
@@ -1791,7 +1791,7 @@ class PublishedTrack(Track):
         except asyncio.CancelledError:
             pass  # serve_fetch reset the stream
         except Exception:
-            logger.warning(f"Track: fill for request {msg.request_id} "
+            logger.warning(f"TRACK: fill for request {msg.request_id} "
                            f"failed", exc_info=True)
 
     async def _on_fetch_update(self, session, msg) -> None:
@@ -1914,11 +1914,11 @@ class PublishedTrack(Track):
                                  f"d{session.negotiated_draft}")
         except Exception as e:
             if not isinstance(e, FetchRefused):
-                logger.warning(f"Track: FETCH {rid}: fetch_range() failed",
+                logger.warning(f"TRACK: FETCH {rid}: fetch_range() failed",
                                exc_info=True)
                 e = FetchRefused(RequestErrorCode.INTERNAL_ERROR,
                                  "internal error")
-            logger.info(f"Track: FETCH {rid} refused: {e.reason}")
+            logger.info(f"TRACK: FETCH {rid} refused: {e.reason}")
             session.fetch_error(request_id=rid, error_code=e.code,
                                 reason=e.reason)
             return
@@ -1972,7 +1972,7 @@ class PublishedTrack(Track):
                 place.served()
             session._request_cancel_handlers.pop(rid, None)
             session._unbind_request(rid)
-        logger.info(f"Track: FETCH {rid} served {len(objects)} object(s) "
+        logger.info(f"TRACK: FETCH {rid} served {len(objects)} object(s) "
                     f"{start}..{last}")
 
     @staticmethod
@@ -1995,10 +1995,10 @@ class PublishedTrack(Track):
         for task in list(sub.fills):
             task.cancel()
         if sub.subscribers:
-            logger.info(f"Track: subscriber {request_id} left, "
+            logger.info(f"TRACK: subscriber {request_id} left, "
                         f"{len(sub.subscribers)} still subscribed")
             return
-        logger.info("Track: last subscriber left — idling")
+        logger.info("TRACK: last subscriber left — idling")
         self._stop_producing(sub)
 
     def _stop_producing(self, sub=None) -> None:
@@ -2114,7 +2114,7 @@ class PublishedTrack(Track):
                               else "subscription ended"),
         )
         (logger.debug if self._quiet else logger.info)(
-            "Track: PUBLISH_DONE request_id=%s streams=%s", req_id, count)
+            "TRACK: PUBLISH_DONE request_id=%s streams=%s", req_id, count)
         try:
             # d18 §10.11: PUBLISH_DONE rides the subscription's request
             # stream, FIN after; pre-d18 _send_reply routes to the
@@ -2163,7 +2163,7 @@ class PublishedTrack(Track):
             self._check_datagram_fit()
             if self.num_subgroups > 1:
                 logger.warning(
-                    "Track: num_subgroups ignored for datagram delivery "
+                    "TRACK: num_subgroups ignored for datagram delivery "
                     "(no streams to parallelize)")
         self._pad = pad
         self._spawn_producers(session, track_alias, pad)
@@ -2189,7 +2189,7 @@ class PublishedTrack(Track):
         # Retrieve the exception: a write racing the session close raises.
         self._tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
-            logger.debug(f"Track: {self.fqtn} producer ended: "
+            logger.debug(f"TRACK: {self.fqtn} producer ended: "
                          f"{task.exception()!r}")
 
     def _spawn_producers(self, session, track_alias: int,
@@ -2347,7 +2347,7 @@ class PublishedTrack(Track):
         except asyncio.CancelledError:
             dur = time.monotonic() - start_time
             logger.info(
-                f"Track: datagram generation ended: {self._total_sent} "
+                f"TRACK: datagram generation ended: {self._total_sent} "
                 f"objects, {self._total_bytes} bytes in {dur:.1f}s")
 
     async def _generate_subgroup(self, session, subgroup_id: int,
@@ -2498,7 +2498,7 @@ class PublishedTrack(Track):
                       f"{self._total_groups} groups, "
                       f"{fmt_rate(obj_s)}, "
                       f"{fmt_bps(bps)} ({dur:.1f}s)")
-            logger.info(f"Track: subgroup {subgroup_id} "
+            logger.info(f"TRACK: subgroup {subgroup_id} "
                         f"sent {local_sent} objects")
             if isinstance(e, asyncio.CancelledError):
                 raise
@@ -2748,7 +2748,7 @@ class SubscribedTrack(Track):
                         self.track_alias, self._handler())
             self.state = TrackState.SUBSCRIBED
             self._check_track_timing()
-            logger.info(f"Track: subscribed (direct) to {self.fqtn}")
+            logger.info(f"TRACK: subscribed (direct) to {self.fqtn}")
             return
 
         # Namespace-based discovery. Two shapes:
@@ -2794,7 +2794,7 @@ class SubscribedTrack(Track):
             )
             full_ns = '/'.join(
                 part for part in (self.namespace, *suffix) if part)
-            logger.info(f"Track: d18 namespace discovered: {full_ns}")
+            logger.info(f"TRACK: d18 namespace discovered: {full_ns}")
             self.namespace = full_ns
             # The reply races the PUBLISH that answers it; a refusal ends
             # discovery at once.
@@ -2835,14 +2835,14 @@ class SubscribedTrack(Track):
                 self.session.register_object_handler(
                     self.track_alias, self._handler())
 
-        logger.info(f"Track: PUBLISH_OK {self.fqtn} "
+        logger.info(f"TRACK: PUBLISH_OK {self.fqtn} "
                     f"alias={self.track_alias} forward={forward}")
         self.session.publish_ok(pub_msg, forward=forward)
 
         self._watch_done(pub_msg.request_id)
         self.state = TrackState.SUBSCRIBED
         self._check_track_timing()
-        logger.info(f"Track: subscribed to {self.fqtn}")
+        logger.info(f"TRACK: subscribed to {self.fqtn}")
 
     async def _await_discovery(self, timeout: float,
                                trackname: Optional[str],
@@ -2900,7 +2900,7 @@ class SubscribedTrack(Track):
     def _check_track_timing(self) -> None:
         if self.timing_error is None:
             return
-        logger.warning(f"Track: {self.fqtn}: malformed timing properties: "
+        logger.warning(f"TRACK: {self.fqtn}: malformed timing properties: "
                        f"{self.timing_error}")
         if self.timestamp_errors == 'cancel':
             self._cancel_malformed(self.timing_error)
@@ -2949,14 +2949,14 @@ class SubscribedTrack(Track):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.info(f"Track: {self.fqtn}: subscribing again after "
+            logger.info(f"TRACK: {self.fqtn}: subscribing again after "
                         f"TOO_FAR_BEHIND failed: {e}")
             self.publish_done = done
             self._take_done(done)
             return
         self.resubscribes += 1
         self._resubscribed_at = loop.time()
-        logger.info(f"Track: {self.fqtn} subscribed again at the live edge "
+        logger.info(f"TRACK: {self.fqtn} subscribed again at the live edge "
                     f"after TOO_FAR_BEHIND ({self.resubscribes}, waited "
                     f"{self._resubscribe_wait:g} s)")
 
@@ -3016,7 +3016,7 @@ class SubscribedTrack(Track):
             self._ended(TrackEnd(TrackEndKind.SESSION_CLOSED,
                                  None if code is None else int(code),
                                  None if reason is None else str(reason)))
-            logger.info(f"Track: {self.fqtn} ended by session close "
+            logger.info(f"TRACK: {self.fqtn} ended by session close "
                         f"(code={code} reason={reason!r})")
         return self.end
 
@@ -3280,7 +3280,7 @@ class VideoTrack(PublishedTrack):
                       f"{self._total_groups} GOPs, "
                       f"{fmt_rate(obj_s)}, "
                       f"{fmt_bps(bps)} ({dur:.1f}s)")
-            logger.info(f"VideoTrack: subgroup {subgroup_id} "
+            logger.info(f"TRACK: subgroup {subgroup_id} "
                         f"sent {local_sent} objects")
             if isinstance(e, asyncio.CancelledError):
                 raise

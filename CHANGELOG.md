@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Log messages start with a capital subsystem tag and one colon (`RELAY:`, `MESH:` for any relay interconnect, `MOQT recv:`, `TRACK:`, `QUIC:`, `MEDIA:`, ...), namespaces print as `a/b/c` with `%XX` escapes (`aiomoqt.utils.logger.ns_text`), and moq-fabric's per-message `MESH send:` / `MESH recv:` lines are DEBUG.
 - `pub_media` and `sub_media --session-analytics` serve their `.session/analytics` (d18+, off by default) on each relay session and answer aiomoqt-relay's request for it (`--collect-session-analytics`), with their `outbound-track` and `media-source`, or `inbound-track`, `subscription` and `inbound-media` sets; they sent the relay nothing by that route.
 - `pub_media --analytics` and `sub_media --analytics auto` report their session's `requests` sets (`requests:N:KIND:DIRECTION`); `sub_media` when the catalog's analytics entry asks for them, as `pub_media`'s does by default.
 - Each session counts its requests by kind and direction (`session.request_stats`), and aiomoqt-relay's `.session/analytics` (full, or asked for), its `--otlp` reports and a client's own `.session/analytics` (`MOQTClient.session_analytics`) carry them as draft-marzot-moq-client-analytics `requests` sets: `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime` and `errorCodes`.

@@ -258,7 +258,7 @@ async def _accept(args, stack: contextlib.AsyncExitStack):
         if ns == args.namespace and not found.done():
             found.set_result(session)
         elif ns != args.namespace:
-            logger.info(f"abr_ingest: ignoring announced '{ns}'")
+            logger.info(f"ABR: ignoring announced '{ns}'")
 
     server = MOQTServer(
         host=args.bind, port=args.port, certificate=args.cert,
@@ -538,11 +538,11 @@ class _Ingest:
             return True
         if self._first_key is None:
             self._first_key = now
-            logger.info(f"abr_ingest: waiting up to {_FPS_WAIT_S:g} s for "
+            logger.info(f"ABR: waiting up to {_FPS_WAIT_S:g} s for "
                         f"a framerate for '{self.video_name}'")
         if now - self._first_key < _FPS_WAIT_S * 1e9:
             return False
-        logger.warning(f"abr_ingest: catalog gives no framerate for "
+        logger.warning(f"ABR: catalog gives no framerate for "
                        f"'{self.video_name}'; assuming {_FALLBACK_FPS:g}")
         return True
 
@@ -576,7 +576,7 @@ class _Ingest:
         if not changed:
             return
         out.generatedAt = int(time.time() * 1000)
-        logger.info(f"abr_ingest: '{p.namespace}' catalog republished: "
+        logger.info(f"ABR: '{p.namespace}' catalog republished: "
                     f"{', '.join(changed)}")
         task = asyncio.ensure_future(
             p.pub.catalog_track.publish_catalog(out))
@@ -699,7 +699,7 @@ class _Ingest:
                                 entry.codec or src.codec_string,
                                 src.timescale, None)
             if pkg is None or pkg.codec is None:
-                logger.warning(f"abr_ingest: '{name}' ({entry.codec}) left "
+                logger.warning(f"ABR: '{name}' ({entry.codec}) left "
                                f"out of '{p.namespace}': no CMAF header for it")
                 p.left_out.add(name)
                 continue

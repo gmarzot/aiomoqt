@@ -418,9 +418,9 @@ async def test_without_a_deadline_only_viewers_with_a_timeout_join(
         monkeypatch.setattr(relay, "_lag_limit", lag)
         relay._set_fanout(True)
     lines = [r.getMessage() for r in caplog.records
-             if r.getMessage().startswith("relay: fanout on")]
+             if r.getMessage().startswith("RELAY: fanout on")]
     assert len(lines) == 2 and "--lag-limit 0" in lines[0], lines
-    assert lines[1] == "relay: fanout on", lines
+    assert lines[1] == "RELAY: fanout on", lines
 
 
 async def test_subgroups_that_never_end_leave_no_fanout_state(fake_relay):

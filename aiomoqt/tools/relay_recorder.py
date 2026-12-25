@@ -181,13 +181,13 @@ class Recorder:
         first = not self.dropped
         self.dropped += n
         if first:
-            logger.warning(f"relay: records: {n} records dropped, over "
+            logger.warning(f"RELAY records: {n} records dropped, over "
                            f"{MAX_PENDING} waiting")
 
     def _failure(self, what: str) -> None:
         self.failed += 1
         logger.log(logging.WARNING if self.failed == 1 else logging.DEBUG,
-                   f"relay: records: {what} failed", exc_info=True)
+                   f"RELAY records: {what} failed", exc_info=True)
 
     def _hand_on(self, batch: Batch) -> None:
         data, n = batch.finish()

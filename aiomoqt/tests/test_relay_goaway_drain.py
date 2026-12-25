@@ -131,8 +131,8 @@ async def test_drain_sends_goaway_and_times_out(use_quic, draft,
     assert _DRAIN_S <= elapsed < _DRAIN_S + 1.5, elapsed
     assert sub._close_err[0] == SessionCloseCode.GOAWAY_TIMEOUT, sub._close_err
     text = caplog.text
-    assert "relay: SIGTERM: draining 2 sessions, GOAWAY to " + uri in text
-    assert "relay: drain timed out, 1 sessions left" in text
+    assert "RELAY: SIGTERM: draining 2 sessions, GOAWAY to " + uri in text
+    assert "RELAY: drain timed out, 1 sessions left" in text
 
 
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
@@ -159,9 +159,9 @@ async def test_drain_ends_when_sessions_leave(use_quic, relay_tables,
     assert got, "no objects before the drain"
     assert uris == ["", ""]
     assert elapsed < 1.0, elapsed
-    assert ("relay: SIGINT: draining 2 sessions, GOAWAY to this address"
+    assert ("RELAY: SIGINT: draining 2 sessions, GOAWAY to this address"
             in caplog.text)
-    assert "relay: drained, all sessions gone" in caplog.text
+    assert "RELAY: drained, all sessions gone" in caplog.text
 
 
 # -- the relay process ----------------------------------------------------------
@@ -197,9 +197,9 @@ async def test_relay_process_drains_on_sigterm(tmp_path, transport,
     assert [m.timeout for m in seen] == [2000, 2000], out
     assert rc == 0, out
     assert 2.0 <= elapsed < 4.0, elapsed
-    assert f"relay: SIGTERM: draining 2 sessions, GOAWAY to {uri}" in out
-    assert "relay: drain timed out, 2 sessions left" in out
-    assert "relay: exit" in out
+    assert f"RELAY: SIGTERM: draining 2 sessions, GOAWAY to {uri}" in out
+    assert "RELAY: drain timed out, 2 sessions left" in out
+    assert "RELAY: exit" in out
     assert "Traceback" not in out, out
 
 
@@ -270,7 +270,7 @@ async def test_relay_process_default_drain_wait(tmp_path, transport, uri,
     assert rc == 0, out
     assert "draining 1 sessions, GOAWAY to " in out, out
     assert f"up to {wait:g}s" in out, out
-    assert "relay: drain timed out, 1 sessions left" in out
+    assert "RELAY: drain timed out, 1 sessions left" in out
     assert "Traceback" not in out, out
 
 
@@ -299,8 +299,8 @@ async def test_relay_process_second_signal_exits_at_once(tmp_path,
     out = log.read_text(errors="replace")
     assert rc == 0, out
     assert elapsed < 3.0, elapsed
-    assert "relay: SIGINT again, exiting now" in out
-    assert "relay: exit" in out
+    assert "RELAY: SIGINT again, exiting now" in out
+    assert "RELAY: exit" in out
     assert "Traceback" not in out, out
 
 
@@ -339,7 +339,7 @@ async def test_relay_process_refuses_newcomers_until_exit(
             seen = []
             holder.on_goaway = lambda msg, rid: seen.append(msg)
             proc.send_signal(signal.SIGTERM)
-            await asyncio.to_thread(wait_for, log, "relay: drain timed out",
+            await asyncio.to_thread(wait_for, log, "RELAY: drain timed out",
                                     proc, 5)
             elapsed, setup = await _dial_refused(port, transport == "quic",
                                                  draft)
@@ -355,8 +355,8 @@ async def test_relay_process_refuses_newcomers_until_exit(
     assert not setup, out
     assert elapsed < 0.5, (elapsed, out)
     assert rc == 0, out
-    after = out[out.index("relay: SIGTERM: draining"):]
-    assert "relay: refusing new connections" in out, out
+    after = out[out.index("RELAY: SIGTERM: draining"):]
+    assert "RELAY: refusing new connections" in out, out
     assert "setup complete" not in after, out
     assert "stream data after close" not in out, out
     assert " ERROR " not in out, out
@@ -423,9 +423,9 @@ async def test_relay_process_refuses_connections_while_draining(
     assert holder._close_err[0] == SessionCloseCode.GOAWAY_TIMEOUT, \
         holder._close_err
     assert rc == 0, out
-    assert out.index("relay: refusing new connections") < out.index(
-        "relay: SIGTERM: draining 1 sessions"), out
-    assert "relay: drain timed out, 1 sessions left" in out
+    assert out.index("RELAY: refusing new connections") < out.index(
+        "RELAY: SIGTERM: draining 1 sessions"), out
+    assert "RELAY: drain timed out, 1 sessions left" in out
     assert "Traceback" not in out, out
 
 

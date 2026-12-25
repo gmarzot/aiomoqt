@@ -1058,7 +1058,7 @@ class RelayEvents:
         """Log the exception being handled, the first as a warning."""
         self._failures += 1
         logger.log(logging.WARNING if self._failures == 1 else logging.DEBUG,
-                   "relay: otlp: an event failed", exc_info=True)
+                   "RELAY otlp: an event failed", exc_info=True)
 
     async def run(self) -> None:
         """Report at each wall-clock multiple of the interval, times

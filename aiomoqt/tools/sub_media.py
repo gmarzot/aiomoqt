@@ -1728,14 +1728,14 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
             await closed
             feeds.down(_PUBLISHER)
             _status("  publisher lost: waiting for it to return")
-            logger.info("sub_media: publisher session closed; listening")
+            logger.info("SUB: publisher session closed; listening")
             session, closed = await publisher(False)
             feeds.up(_PUBLISHER, session)
             if on_up is not None:
                 on_up(session)
             _status(f"  publisher back: draft-{session.negotiated_draft} "
                     f"(reconnect {feeds.rejoins})")
-            logger.info(f"sub_media: publisher reconnect {feeds.rejoins}: "
+            logger.info(f"SUB: publisher reconnect {feeds.rejoins}: "
                         f"draft-{session.negotiated_draft}")
 
     server.register_session_handler(on_session)
@@ -2028,7 +2028,7 @@ class _ServedSets:
         except Exception:
             # The session's own sets go on without these.
             self._failed = True
-            logger.exception("session analytics: viewer sets failed")
+            logger.exception("SUB: session analytics viewer sets failed")
             return []
 
 

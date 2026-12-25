@@ -43,7 +43,7 @@ async def test_a_reset_before_the_header_is_logged(caplog):
                     await asyncio.sleep(0.02)
             await asyncio.sleep(0.3)
         lines = [r.getMessage() for r in caplog.records if _LINE in r.getMessage()]
-        assert lines == [f"stream({bare}): reset (code "
+        assert lines == [f"MOQT stream({bare}): reset (code "
                          f"{int(StreamResetCode.CANCELLED)}) before its "
                          f"subgroup header"], lines
     finally:

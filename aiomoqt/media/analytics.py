@@ -488,7 +488,7 @@ class AnalyticsReporter(PublishedTrack):
     async def start(self) -> None:
         """PUBLISH at Forward State 0; reports start when the peer
         forwards. Stops, sending nothing, when the session closes."""
-        logger.info(f"analytics: {self.role} {self.reporter_id} reports "
+        logger.info(f"ANALYTICS: {self.role} {self.reporter_id} reports "
                     f"on {self.fqtn} every {self.interval * 1000:g} ms")
         await self.publish(forward=0)
         self._closer = asyncio.ensure_future(self._close_with_session())
@@ -510,7 +510,7 @@ class AnalyticsReporter(PublishedTrack):
                 payload = json.dumps(self.report(now_ms),
                                      separators=(',', ':')).encode()
             except Exception:
-                logger.warning("analytics: collecting metric sets failed",
+                logger.warning("ANALYTICS: collecting metric sets failed",
                                exc_info=True)
                 payload = None
             if payload is not None:
@@ -535,7 +535,7 @@ class AnalyticsReporter(PublishedTrack):
 
     def _note_paused(self, paused: bool) -> bool:
         if paused != self._paused and self._paused is not None:
-            logger.info(f"analytics: {self.fqtn} "
+            logger.info(f"ANALYTICS: {self.fqtn} "
                         + ("paused (Forward State 0)" if paused
                            else "resumed"))
         self._paused = paused
@@ -564,7 +564,7 @@ class AnalyticsReporter(PublishedTrack):
             self.refused = MOQTRequestError(
                 getattr(reply, 'error_code', 0),
                 getattr(reply, 'reason', ''), response=reply)
-            logger.info(f"analytics: {self.fqtn} refused, not reporting: "
+            logger.info(f"ANALYTICS: {self.fqtn} refused, not reporting: "
                         f"{self.refused}")
             self.close()
 

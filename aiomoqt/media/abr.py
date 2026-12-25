@@ -376,7 +376,7 @@ class SourceInput:
         self.ended: asyncio.Future = asyncio.get_running_loop().create_future()
         self._audio = a.codec if a is not None and a.codec in ('aac', 'opus') else None
         if a is not None and self._audio is None:
-            logger.warning(f"SourceInput: {src.url}: {a.codec} audio left out")
+            logger.warning(f"ABR: {src.url}: {a.codec} audio left out")
         self._adts = self._audio == 'aac' and not a.extradata
         if self._audio == 'aac' and a.extradata:
             self._set_audio(a.extradata, *asc_info(a.extradata)[:2])

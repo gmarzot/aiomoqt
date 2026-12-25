@@ -892,7 +892,7 @@ def guard(monkeypatch, caplog):
 
 def _level_lines(caplog):
     return [r for r in caplog.records
-            if r.getMessage().startswith("relay: analytics level")]
+            if r.getMessage().startswith("RELAY: analytics level")]
 
 
 def test_the_guard_steps_down_once_per_step_time(guard, caplog):
@@ -902,7 +902,7 @@ def test_the_guard_steps_down_once_per_step_time(guard, caplog):
     assert guard.run_for(80, 20) == [] and guard.level == 3
     lines = _level_lines(caplog)
     assert [r.getMessage() for r in lines] == [
-        f"relay: analytics level {n}, loop lag p99 80 ms" for n in (1, 2, 3)]
+        f"RELAY: analytics level {n}, loop lag p99 80 ms" for n in (1, 2, 3)]
     assert {r.levelno for r in lines} == {logging.INFO}
 
 
@@ -918,7 +918,7 @@ def test_the_guard_steps_back_after_each_low_spell(guard, caplog):
     assert guard.run_for(5, 100) == [(50, 2), (80, 1), (110, 0)]
     assert len(_level_lines(caplog)) == 6
     assert _level_lines(caplog)[-1].getMessage() == (
-        "relay: analytics level 0, loop lag p99 5 ms")
+        "RELAY: analytics level 0, loop lag p99 5 ms")
 
 
 def test_lag_over_the_low_mark_starts_the_spell_again(guard):
@@ -949,13 +949,13 @@ def test_each_input_alone_steps_the_guard_down_and_back(guard, caplog, name):
     assert guard.run_for(5, 10) == [(5, 1), (10, 2)]
     assert guard.trips == [name]
     assert [r.getMessage() for r in _level_lines(caplog)] == [
-        f"relay: analytics level {n}, {_SHOWN[name]}" for n in (1, 2)]
+        f"RELAY: analytics level {n}, {_SHOWN[name]}" for n in (1, 2)]
     guard.values[name] = _BETWEEN[name]
     assert guard.run_for(5, 60) == [] and guard.trips == []
     guard.values[name] = _UNDER[name]
     assert guard.run_for(5, 61) == [(101, 1), (131, 0)]
     back = _level_lines(caplog)[-1].getMessage()
-    assert back.startswith("relay: analytics level 0, loop lag p99 5 ms, ")
+    assert back.startswith("RELAY: analytics level 0, loop lag p99 5 ms, ")
     assert back.count(", ") == 2, back
 
 
@@ -976,7 +976,7 @@ def test_the_line_names_each_input_over_its_mark(guard, caplog):
     assert guard.run_for(80, 5) == [(5, 1)]
     assert guard.trips == ["loop_lag", "main_cpu", "send_late"]
     assert _level_lines(caplog)[-1].getMessage() == (
-        "relay: analytics level 1, loop lag p99 80 ms, main thread CPU 95%, "
+        "RELAY: analytics level 1, loop lag p99 80 ms, main thread CPU 95%, "
         "send late 8.0 ms")
 
 

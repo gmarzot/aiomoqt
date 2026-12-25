@@ -357,7 +357,7 @@ class MOQTMessage:
                     except Exception:
                         head = "<unavailable>"
                     logger.error(
-                        "MOQT framer desync: ext_len=%d at pos=%d "
+                        "MOQT wire: framer desync: ext_len=%d at pos=%d "
                         "(cap=%d) head_hex=%s",
                         exts_len, pos_before, cap, head,
                     )
@@ -441,7 +441,7 @@ class MOQTMessage:
                         f"parsed_kvps={len(exts)})"
                     )
                 logger.error(
-                    "MOQT wire non-compliance tolerated: truncated "
+                    "MOQT wire: non-compliance tolerated: truncated "
                     "trailing extensions block "
                     "(kvp_start=%d tell=%d exts_end=%d) — "
                     "returned %d KVPs; enabled by "
@@ -460,7 +460,7 @@ class MOQTMessage:
                 except Exception:
                     head = "<unavailable>"
                 logger.warning(
-                    "MOQT extensions decode overrun: pos=%d exts_end=%d "
+                    "MOQT wire: extensions decode overrun: pos=%d exts_end=%d "
                     "kvp_start=%d ext_id=0x%x head_hex=%s",
                     buf.tell(), exts_end, kvp_start, ext_id, head,
                 )
@@ -829,11 +829,11 @@ class MOQTMessage:
         MOQTMessage._prefixed_location_count += 1
         if MOQTMessage._prefixed_location_count == 1:
             logger.warning(
-                f"peer writes param 0x{param_type:x} Location with a "
+                f"MOQT wire: peer writes param 0x{param_type:x} Location with a "
                 f"Length prefix; §10.2 defines two bare varints — "
                 f"accepting (further occurrences at debug)")
         else:
-            logger.debug(f"Length-prefixed Location param 0x{param_type:x}")
+            logger.debug(f"MOQT wire: Length-prefixed Location param 0x{param_type:x}")
 
     @staticmethod
     def _pull_location_param(buf: Buffer, *, prof: DraftProfile,

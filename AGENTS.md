@@ -49,7 +49,8 @@ working tree.
   tools and examples (`test_cli_grid.py`). Entry points use `cli.run`, not `asyncio.run`.
 - Logging: INFO is one line per session event; DEBUG's volume does not grow with object count;
   per-object output is TRACE, behind `isEnabledFor(TRACE)` on hot paths. Use the category
-  loggers (`aiomoqt.control`, `.data`, `.fetch`, `.transport`, `.relay`, `.moq_fabric`).
+  loggers (`aiomoqt.control`, `.data`, `.fetch`, `.transport`, `.relay`, `.moq_fabric`); a message
+  starts with its capital tag and one colon (`RELAY:`, `MESH send:`, `MOQT recv:`; see conventions).
 - ruff must pass. Never run `ruff format` across existing files.
 - Keep externally-callable defs annotated (`py.typed` ships).
 - One short CHANGELOG line per user-visible change; commits `area: short imperative summary`;
