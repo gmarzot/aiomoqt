@@ -157,7 +157,7 @@ async def test_each_session_reports_its_own_client_identity(use_quic, pki):
         issuer = dict(r[0] for r in first.peer_certificate()["issuer"])
         assert issuer["commonName"] == "ca"
     setup = [m for m in records.at(logging.INFO)
-             if "setup complete" in m and "peer CN=" in m]
+             if "MOQT session: set up" in m and "peer CN=" in m]
     assert sorted(m.rsplit("peer CN=", 1)[1] for m in setup) == [
         "alice", "bob"], setup
 

@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Log lines read `LEVEL: TAG[ qualifier]: message` (`INFO:`, no padding): the message starts with what happened, tracks print as `<namespace> track=<name>` instead of byte tuples, and aiomoqt-relay's GC warnings are `RELAY gc:`.
 - `--mtu-max BYTES` (session grid, pub_server) and `mtu_max=` on `MOQTClient` / `MOQTServer` set the largest IP packet (aiopquic `QuicConfiguration.mtu_max`); both ends must set it, above 1536 needs an aiopquic built for jumbo packets, and an aiopquic without `mtu_max` refuses a set value at startup.
 - Log messages start with a capital subsystem tag and one colon (`RELAY:`, `MESH:` for any relay interconnect, `MOQT recv:`, `TRACK:`, `QUIC:`, `MEDIA:`, ...), namespaces print as `a/b/c` with `%XX` escapes (`aiomoqt.utils.logger.ns_text`), and moq-fabric's per-message `MESH send:` / `MESH recv:` lines are DEBUG.
 - `pub_media` and `sub_media --session-analytics` serve their `.session/analytics` (d18+, off by default) on each relay session and answer aiomoqt-relay's request for it (`--collect-session-analytics`), with their `outbound-track` and `media-source`, or `inbound-track`, `subscription` and `inbound-media` sets; they sent the relay nothing by that route.

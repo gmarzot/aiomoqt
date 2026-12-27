@@ -48,7 +48,7 @@ async def main(args):
         congestion_control_algorithm=args.cc_algo,
     )
 
-    logger.info(f"MOQT server: starting session: {server}")
+    logger.info(f"MOQT server: starting {server}")
     try:
         # run until closed
         if args.quic and args.wt:

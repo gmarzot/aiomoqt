@@ -71,7 +71,7 @@ def test_relay_log_rotates_and_mirrors_stderr(log_dir):
     relay._stop_log_listener()
     text = (path / "relay.log").read_text()
     # aiomoqt's own format, and the root's for everything else.
-    assert re.search(r"^\S+ \S+\.\d{3} INFO : RELAY: start aiomoqt \S+ "
+    assert re.search(r"^\S+ \S+\.\d{3} INFO: RELAY: start aiomoqt \S+ "
                      r"aiopquic \S+ pid \d+$", text, re.M), text
     assert re.search(r"^\S+ \S+ WARNING other\.lib: from the root$",
                      text, re.M), text

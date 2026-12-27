@@ -1422,7 +1422,7 @@ def test_gc_timer_counts_a_forced_collection():
     assert 0 <= line["max_ms"] <= line["total_ms"]
     gen2 = [p for p in long if p[1] == 2]
     assert gen2, long
-    assert relay_status.format_gc_pass(*gen2[-1]).startswith("GC gen2 pass ")
+    assert relay_status.format_gc_pass(*gen2[-1]).startswith("gen2 pass ")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"),

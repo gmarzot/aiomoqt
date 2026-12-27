@@ -54,7 +54,8 @@ from .messages.params import (
 from .messages.fetch import _is_joining
 from .utils.buffer import Buffer, BufferReadError
 from .utils.format import fmt_bps, fmt_rate
-from .utils.logger import TRACE, get_category_logger, get_logger
+from .utils.logger import (
+    TRACE, get_category_logger, get_logger, name_text, ns_text)
 from .utils.payload import counted
 from .utils.timing import (
     TimestampMalformed, TimestampWriter, TrackTiming, check_object,
@@ -219,6 +220,17 @@ class Track:
     def fqtn(self) -> str:
         """Fully qualified track name; trackname may be None pre-discovery."""
         return f"{self.namespace}/{self.trackname or '*'}"
+
+    @property
+    def _log_name(self) -> str:
+        """The track as log lines name it: "<namespace> track=<name>"."""
+        ns = self.namespace
+        if isinstance(ns, str):
+            from .protocol import _MOQTSessionMixin
+            ns = _MOQTSessionMixin._make_namespace_tuple(ns)
+        name = self.trackname
+        return (f"{ns_text(ns)} "
+                f"track={'*' if name is None else name_text(name)}")
 
     def __repr__(self):
         return f"{self.__class__.__name__}({self.fqtn}, state={self.state.name})"
@@ -1402,14 +1414,14 @@ class PublishedTrack(Track):
                               or sess._peer_subscribed(self)):
             # §5.1: one publisher-role subscription per track; the peer's
             # SUBSCRIBE already serves it.
-            logger.info(f"TRACK: {self.fqtn} already subscribed by the "
+            logger.info(f"TRACK: {self._log_name} already subscribed by the "
                         f"peer, no PUBLISH")
             publish_track = False
 
         if publish_track and sess._publishing(
                 sess._track_key(self.namespace, self.trackname)):
             # One PUBLISH per track per session, here or from SUBSCRIBE_TRACKS.
-            logger.info(f"TRACK: {self.fqtn} already PUBLISHed on this "
+            logger.info(f"TRACK: {self._log_name} already PUBLISHed on this "
                         f"session")
             publish_track = False
 
@@ -1433,7 +1445,7 @@ class PublishedTrack(Track):
             sub.forward = bool(forward)
             sub.state = TrackState.PUBLISHED
             sub.answer = sess._loop.create_future()
-            logger.info(f"TRACK: published {self.fqtn} "
+            logger.info(f"TRACK: published {self._log_name} "
                          f"alias={sub.track_alias} forward={forward}")
             if getattr(sess, 'negotiated_draft', 0) >= 18:
                 # d18 answers PUBLISH with REQUEST_OK (0x07) on the
@@ -1486,7 +1498,7 @@ class PublishedTrack(Track):
             return
         if sub.generating:
             if self._lane_stopped(sub):
-                logger.warning(f"TRACK: {self.fqtn} alias={sub.track_alias} "
+                logger.warning(f"TRACK: {self._log_name} alias={sub.track_alias} "
                                f"lane had stopped; replaced on {trigger}")
                 self._add_delivery(sub)
                 return
@@ -1548,7 +1560,7 @@ class PublishedTrack(Track):
         not already running (no-op if optimistic publish already kicked
         off the generator); forward=0 pauses object emission."""
         sub = self._sub_of(session, msg.request_id)
-        logger.info(f"TRACK: PUBLISH_OK: forward={msg.forward}")
+        logger.info(f"TRACK: PUBLISH_OK forward={msg.forward}")
         _answered(sub)
         if self._held_by_subscribe(sub, msg.request_id):
             return
@@ -1607,7 +1619,7 @@ class PublishedTrack(Track):
         # resumes a hop later) and is the newer Forward State.
         if sub.updated_request == request_id:
             forward = None
-        logger.info(f"TRACK: PUBLISH_OK (REQUEST_OK): forward={forward}")
+        logger.info(f"TRACK: PUBLISH_OK (REQUEST_OK) forward={forward}")
         params = getattr(reply, 'parameters', None)
         self._take_timeouts(sub, params, sub.session._profile)
         self._set_priority(sub, request_id, (params or {}).get(
@@ -1632,7 +1644,7 @@ class PublishedTrack(Track):
     async def _on_request_update(self, session, msg: RequestUpdate):
         """REQUEST_UPDATE — subscriber changes forward state."""
         sub = self._sub_of(session, msg.existing_request_id)
-        logger.info(f"TRACK: REQUEST_UPDATE: {msg}")
+        logger.info(f"TRACK: REQUEST_UPDATE {msg}")
         self._take_timeouts(sub, msg.parameters, session._profile)
         priority = (msg.parameters or {}).get(ParamType.SUBSCRIBER_PRIORITY)
         if priority is not None:
@@ -2189,7 +2201,7 @@ class PublishedTrack(Track):
         # Retrieve the exception: a write racing the session close raises.
         self._tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
-            logger.debug(f"TRACK: {self.fqtn} producer ended: "
+            logger.debug(f"TRACK: {self._log_name} producer ended: "
                          f"{task.exception()!r}")
 
     def _spawn_producers(self, session, track_alias: int,
@@ -2748,7 +2760,7 @@ class SubscribedTrack(Track):
                         self.track_alias, self._handler())
             self.state = TrackState.SUBSCRIBED
             self._check_track_timing()
-            logger.info(f"TRACK: subscribed (direct) to {self.fqtn}")
+            logger.info(f"TRACK: subscribed (direct) to {self._log_name}")
             return
 
         # Namespace-based discovery. Two shapes:
@@ -2835,14 +2847,14 @@ class SubscribedTrack(Track):
                 self.session.register_object_handler(
                     self.track_alias, self._handler())
 
-        logger.info(f"TRACK: PUBLISH_OK {self.fqtn} "
+        logger.info(f"TRACK: PUBLISH_OK {self._log_name} "
                     f"alias={self.track_alias} forward={forward}")
         self.session.publish_ok(pub_msg, forward=forward)
 
         self._watch_done(pub_msg.request_id)
         self.state = TrackState.SUBSCRIBED
         self._check_track_timing()
-        logger.info(f"TRACK: subscribed to {self.fqtn}")
+        logger.info(f"TRACK: subscribed to {self._log_name}")
 
     async def _await_discovery(self, timeout: float,
                                trackname: Optional[str],
@@ -2900,7 +2912,7 @@ class SubscribedTrack(Track):
     def _check_track_timing(self) -> None:
         if self.timing_error is None:
             return
-        logger.warning(f"TRACK: {self.fqtn}: malformed timing properties: "
+        logger.warning(f"TRACK: malformed timing properties {self._log_name}: "
                        f"{self.timing_error}")
         if self.timestamp_errors == 'cancel':
             self._cancel_malformed(self.timing_error)
@@ -2949,14 +2961,14 @@ class SubscribedTrack(Track):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.info(f"TRACK: {self.fqtn}: subscribing again after "
-                        f"TOO_FAR_BEHIND failed: {e}")
+            logger.info(f"TRACK: subscribing again after TOO_FAR_BEHIND failed "
+                        f"{self._log_name}: {e}")
             self.publish_done = done
             self._take_done(done)
             return
         self.resubscribes += 1
         self._resubscribed_at = loop.time()
-        logger.info(f"TRACK: {self.fqtn} subscribed again at the live edge "
+        logger.info(f"TRACK: {self._log_name} subscribed again at the live edge "
                     f"after TOO_FAR_BEHIND ({self.resubscribes}, waited "
                     f"{self._resubscribe_wait:g} s)")
 
@@ -3016,7 +3028,7 @@ class SubscribedTrack(Track):
             self._ended(TrackEnd(TrackEndKind.SESSION_CLOSED,
                                  None if code is None else int(code),
                                  None if reason is None else str(reason)))
-            logger.info(f"TRACK: {self.fqtn} ended by session close "
+            logger.info(f"TRACK: {self._log_name} ended by session close "
                         f"(code={code} reason={reason!r})")
         return self.end
 

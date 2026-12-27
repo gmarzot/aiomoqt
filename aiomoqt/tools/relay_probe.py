@@ -274,7 +274,7 @@ async def probe_all(relays, last_probed, cached_results):
             report["relays"][rid] = cached_results[rid]
 
     up = sum(1 for r in report["relays"].values() if r.get("live"))
-    logger.info(f"PROBE: done: {up}/{len(relays)} live")
+    logger.info(f"PROBE: done, {up}/{len(relays)} live")
     return report
 
 
