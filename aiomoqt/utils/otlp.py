@@ -653,7 +653,7 @@ class LogExporter:
         new = self.dropped - self._warned_drops
         self._warned_at, self._warned_drops = now, self.dropped
         self._failing = True
-        self.log.warning(f"OTLP: {self.to.url}: {why}; {new} records dropped "
+        self.log.warning(f"OTLP: {why} to {self.to.url}; {new} records dropped "
                          f"since the last warning, {len(self._queue)} queued")
 
 

@@ -357,7 +357,7 @@ class MOQTMessage:
                     except Exception:
                         head = "<unavailable>"
                     logger.error(
-                        "MOQT wire: framer desync: ext_len=%d at pos=%d "
+                        "MOQT wire: framer desync ext_len=%d at pos=%d "
                         "(cap=%d) head_hex=%s",
                         exts_len, pos_before, cap, head,
                     )
@@ -441,8 +441,8 @@ class MOQTMessage:
                         f"parsed_kvps={len(exts)})"
                     )
                 logger.error(
-                    "MOQT wire: non-compliance tolerated: truncated "
-                    "trailing extensions block "
+                    "MOQT wire: truncated trailing extensions block "
+                    "tolerated "
                     "(kvp_start=%d tell=%d exts_end=%d) — "
                     "returned %d KVPs; enabled by "
                     "--compat lenient-extensions",

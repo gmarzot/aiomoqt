@@ -3695,10 +3695,10 @@ class _RelayedTrack(FanoutTrack):
         counted and logged once per feed. The first copy stays."""
         size = len(msg.payload)
         if self.merge.head(feed, gid, size, time.monotonic(), False):
-            logger.warning(f"RELAY: {track_text(self.key)}: a publisher's copy of object "
-                           f"{gid}.0 differs from the one taken "
-                           f"({size} vs {self.merge.heads[gid][0]} bytes); "
-                           f"keeping the first")
+            logger.warning(f"RELAY: a publisher's copy of object {gid}.0 differs "
+                           f"from the one taken ({size} vs "
+                           f"{self.merge.heads[gid][0]} bytes), keeping the "
+                           f"first {track_text(self.key)}")
 
     def on_object(self, msg, size, ts, group_id, subgroup_id, feed=None):
         """Upstream delivery callback (sync) — hand off to the drain."""
@@ -3793,9 +3793,9 @@ class _RelayedTrack(FanoutTrack):
         """The feeds `gone` sent nothing for a group's time while `feed`
         restarted the track at group `gid`: they are dropped, and `feed`
         serves."""
-        logger.info(f"RELAY: {track_text(self.key)}: {len(gone)} other publisher(s) "
-                    f"silent past a group's time while one restarted at "
-                    f"group {gid}: passed over")
+        logger.info(f"RELAY: {len(gone)} other publisher(s) silent past a "
+                    f"group's time while one restarted at group {gid}, "
+                    f"passed over {track_text(self.key)}")
         serving = self.feed
         for f in gone:
             if f is serving:
@@ -3809,9 +3809,10 @@ class _RelayedTrack(FanoutTrack):
         """The only publisher left restarted the track at (gid, oid), below
         the merge floor: PUBLISH_DONE ends it for its subscribers, and it
         starts afresh from that publisher, its active status kept."""
-        logger.info(f"RELAY: {track_text(self.key)}: publisher restarted at group {gid}, "
-                    f"below group {self.merge.floor}; PUBLISH_DONE -> "
-                    f"{len(self.downstream)} subscriber(s), track restarts")
+        logger.info(f"RELAY: publisher restarted at group {gid}, below group "
+                    f"{self.merge.floor}, PUBLISH_DONE -> "
+                    f"{len(self.downstream)} subscriber(s), track restarts "
+                    f"{track_text(self.key)}")
         # Nothing queued is of use to a subscriber being ended.
         while not self.queue.empty():
             self.queue.get_nowait()
@@ -9777,7 +9778,7 @@ class _Status:
         lag = self.lag.summary()
         gc_line, long_passes = self.gc.take()
         for p in long_passes:
-            logger.warning(f"RELAY: {relay_status.format_gc_pass(*p)}")
+            logger.warning(f"RELAY gc: {relay_status.format_gc_pass(*p)}")
         rel = sample.relay
         totals = {
             "sessions": len(sessions),
@@ -11654,7 +11655,7 @@ class _Drain:
                     self.arrived(s)
                 else:
                     srv.refuse(s)
-        logger.info(f"RELAY: {why}: draining {len(self.held)} sessions, "
+        logger.info(f"RELAY: draining {len(self.held)} sessions on {why}, "
                     f"GOAWAY {'to ' + self.uri if self.uri else 'to this address'}"
                     f", up to {self.timeout:g}s")
         for s in list(self.held):

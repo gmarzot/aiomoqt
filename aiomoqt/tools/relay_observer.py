@@ -67,7 +67,7 @@ def observe(sock: socket.socket, sinks: Sequence[Sink], after: int = 0,
                 try:
                     records = reader.feed(view[:n])
                 except RecordError as e:
-                    log.warning(f"RELAY records: helper: {e}")
+                    log.warning(f"RELAY records: helper stopped: {e}")
                     code = 2
                     break
                 if records:
@@ -82,7 +82,7 @@ def observe(sock: socket.socket, sinks: Sequence[Sink], after: int = 0,
             try:
                 reader.close()
             except RecordError as e:
-                log.warning(f"RELAY records: helper: stream ended: {e}")
+                log.warning(f"RELAY records: helper stream ended: {e}")
     finally:
         for sink in sinks:
             call(sink, "flush", log)

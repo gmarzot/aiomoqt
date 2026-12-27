@@ -1,4 +1,4 @@
-"""A viewer's join at aiomoqt-relay logs 5 INFO lines: setup complete with
+"""A viewer's join at aiomoqt-relay logs 5 INFO lines: its setup with
 its address, one outcome per SUBSCRIBE (catalog, video, audio) and its
 close, with session analytics both ways. Raw QUIC and WebTransport."""
 import asyncio
@@ -18,7 +18,7 @@ from aiomoqt.tests._procs import free_udp_port, spawn, stop, wait_for
 
 _NS = "join/log"
 _TRACKS = ("catalog", "video", "audio")
-_INFO = re.compile(r"^\S+ \S+ INFO : (.*)$")
+_INFO = re.compile(r"^\S+ \S+ INFO: (.*)$")
 
 
 @contextlib.asynccontextmanager
@@ -107,7 +107,7 @@ async def test_a_viewer_join_logs_five_relay_info_lines(tmp_path, use_quic):
     info = [m.group(1) for m in map(_INFO.match, window.splitlines()) if m]
     kind = "raw QUIC" if use_quic else "WT"
     setup = [m for m in info
-             if m.startswith(f"MOQT session: setup complete: draft-22 "
+             if m.startswith(f"MOQT session: set up draft-22 "
                              f"({kind}) from 127.0.0.1:")]
     assert len(setup) == 1, info
     viewer = setup[0].rsplit(":", 1)[1]

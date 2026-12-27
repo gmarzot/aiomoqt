@@ -189,7 +189,7 @@ async def _announce_track(session, args):
         publish_track=(not args.pub_ns or args.pub_both),
         forward=0,
     )
-    logger.info(f"PUB: announced '{track.fqtn}' to subscriber")
+    logger.info(f"PUB: announced {track._log_name} to subscriber")
     try:
         await track.wait_closed()
     except asyncio.CancelledError:
