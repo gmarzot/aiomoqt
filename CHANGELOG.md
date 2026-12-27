@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A closed session's session-analytics report tracks (aiomoqt-relay's and the client's) let go of it at once: they left the session in a reference cycle that only a full GC pass freed, so viewers coming and going made long GC passes and event-loop stalls.
 - Log lines read `LEVEL: TAG[ qualifier]: message` (`INFO:`, no padding): the message starts with what happened, tracks print as `<namespace> track=<name>` instead of byte tuples, and aiomoqt-relay's GC warnings are `RELAY gc:`.
 - Log messages start with a capital subsystem tag and one colon (`RELAY:`, `MESH:` for any relay interconnect, `MOQT recv:`, `TRACK:`, `QUIC:`, `MEDIA:`, ...), namespaces print as `a/b/c` with `%XX` escapes (`aiomoqt.utils.logger.ns_text`), and moq-fabric's per-message `MESH send:` / `MESH recv:` lines are DEBUG.
 - `pub_media` and `sub_media --session-analytics` serve their `.session/analytics` (d18+, off by default) on each relay session and answer aiomoqt-relay's request for it (`--collect-session-analytics`), with their `outbound-track` and `media-source`, or `inbound-track`, `subscription` and `inbound-media` sets; they sent the relay nothing by that route.

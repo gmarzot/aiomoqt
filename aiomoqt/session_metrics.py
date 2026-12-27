@@ -325,9 +325,10 @@ class MetricsTrack(PublishedTrack):
         self._schedule()
 
     def close(self) -> None:
-        """Stop the reports at session close."""
+        """Stop the reports at session close and let go of the session."""
         self.ticking = False
         self._report_epoch += 1
         prod = self._production
         if prod is not None and not prod.done():
             prod.cancel()
+        self._unlink()

@@ -535,6 +535,17 @@ def _min_nonzero(a: int, b: int) -> int:
     return min(a, b) if a and b else (a or b)
 
 
+def _drop_cancelled(task: asyncio.Future) -> None:
+    """A cancelled task keeps its CancelledError, whose traceback holds the
+    task's frames and what they reference: taking it frees them without a
+    GC pass."""
+    if task.cancelled():
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+
+
 def _answered(sub, error=None) -> None:
     """Settle the answer to the subscription's PUBLISH (see answered())."""
     if sub.answer is not None and not sub.answer.done():
@@ -905,6 +916,22 @@ class PublishedTrack(Track):
         if len(self._subs) > 1:
             self._subs = [s for s in self._subs if s.session is not session]
 
+    def _unlink(self) -> None:
+        """Stop the lanes and break the references between the track, its
+        fanout, lanes and deliveries, which form cycles: for a track whose
+        session is gone, so it is freed without a GC pass."""
+        for sub in self._subs:
+            sub.delivery = None
+        out, self._out = self._out, None
+        if out is None:
+            return
+        out.on_write = out.on_sent = None
+        lanes, out.lanes = out.lanes, []
+        for lane in lanes:
+            lane.stop()
+            lane.on_sent = lane.on_fatal = lane.on_deadline = None
+            lane.writer.lane = None
+
     @property
     def producing(self) -> bool:
         """True while some peer takes objects: subscribed, Forward State
@@ -1132,6 +1159,7 @@ class PublishedTrack(Track):
     def _ensure_production(self) -> asyncio.Future:
         if self._production is None:
             self._production = asyncio.ensure_future(self._run_production())
+            self._production.add_done_callback(_drop_cancelled)
         return self._production
 
     async def _run_production(self) -> None:
