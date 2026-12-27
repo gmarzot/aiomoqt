@@ -172,7 +172,7 @@ Two options refine it:
   forward 0, from timing out.
 
 Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`, `--cc-options`,
-`--fc-window`, the send budgets, `--compat`, `--log-level` and `--log`.
+`--fc-window`, `--mtu-max`, the send budgets, `--compat`, `--log-level` and `--log`.
 
 ## Automation
 

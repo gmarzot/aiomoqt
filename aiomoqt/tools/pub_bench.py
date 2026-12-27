@@ -275,17 +275,7 @@ async def run(args):
         supported_drafts=args.draft,
         debug=args.debug,
         keylog_filename=args.keylogfile,
-        congestion_control_algorithm=args.cc_algo,
-        congestion_control_options=args.cc_options,
-        batching=bool(args.batching),
-        flow_control_window=args.fc_window,
-        tx_max_queued_bytes=args.max_queued_bytes,
-        auth=_cli.auth_from_args(args),
-        **_cli.client_cert_kwargs(args),
-        **({'tx_max_inflight_bytes':
-            (None if args.max_inflight_bytes == 0
-             else args.max_inflight_bytes)}
-           if args.max_inflight_bytes is not None else {}),
+        **_cli.transport_kwargs(args),
     )
 
     if args.redirect:
