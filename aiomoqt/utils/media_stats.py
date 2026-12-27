@@ -720,8 +720,8 @@ class MediaAnalysis:
         if wall_clock_us(cap, None, recv_us) is None:
             if t.ts_implausible == 0:
                 logger.warning(
-                    f"STATS: {t.name}: computed capture time {cap / 1e6:.0f} s "
-                    f"since 1970 is not within a day of now; latency not "
+                    f"STATS: computed capture time {cap / 1e6:.0f} s since 1970 "
+                    f"is not within a day of now track={t.name}; latency not "
                     f"reported (media time, or a draft or encoding mismatch "
                     f"through a relay?)")
                 t.drop_latency()

@@ -57,7 +57,7 @@ from .types import (D18MessageType, D20MessageType, FilterType, MOQTDraft, MOQTE
 from .utils.buffer import Buffer, BufferReadError
 from .utils.logger import *
 from .utils.logger import Lazy as _Lazy
-from .utils.logger import TRACE, get_category_logger, quiet_session
+from .utils.logger import TRACE, get_category_logger, quiet_session, track_text
 from .utils.url import moqt_setup_path
 from .utils.timing import TIMING_IDS
 from aiopquic.streamchain import StreamChain
@@ -1936,9 +1936,8 @@ class _MOQTSessionMixin:
 
         configured = configured.strip('/')
         path = path.strip('/')
-        transport_log.debug(f"WT: configured path: "
-                            f"{without_query(configured)} request path: "
-                            f"{without_query(path)}")
+        transport_log.debug(f"WT: request path={without_query(path)} "
+                            f"configured={without_query(configured)}")
         return configured == path
 
     # Drain-loop sentinel: an ignorable (skip-unknown) message was
@@ -5232,7 +5231,7 @@ class _MOQTSessionMixin:
         if addr:
             host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
             peer = f" from {host}:{addr[1]}"
-        logger.info(f"MOQT session: setup complete: "
+        logger.info(f"MOQT session: set up "
                     f"draft-{self.negotiated_draft} "
                     f"({'WT' if self._is_wt else 'raw QUIC'}){peer}"
                     f"{f' peer CN={cn}' if cn else ''}")
@@ -5785,7 +5784,7 @@ class _MOQTSessionMixin:
                                 "QUIC not initialized")
         if data_log.isEnabledFor(TRACE):
             data_log.log(TRACE,
-                         f"QUIC send: datagram message: {buf.capacity} bytes")
+                         f"QUIC send: datagram message {buf.capacity} bytes")
         return self._quic.send_datagram_frame(data=buf.data)
 
     def _path_stats(self) -> Dict[str, Any]:
@@ -6485,7 +6484,7 @@ class _MOQTSessionMixin:
                     f"MOQT: d18 unsubscribe, no request stream for "
                     f"request_id={request_id}; nothing to reset")
                 return None
-            logger.info(f"MOQT: d18 unsubscribe: cancel request stream "
+            logger.info(f"MOQT: d18 unsubscribe cancels request stream "
                         f"{stream_id} (request_id={request_id})")
             self.stream_reset(stream_id, StreamResetCode.CANCELLED)
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
@@ -6782,7 +6781,7 @@ class _MOQTSessionMixin:
         self._fetch_done_results[request_id] = False
         while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
             self._fetch_done_results.popitem(last=False)
-        control_log.info(f"MOQT: fetch cancelled: request_id={request_id}")
+        control_log.info(f"MOQT: fetch cancelled request_id={request_id}")
         return True
 
     @staticmethod
@@ -7598,7 +7597,7 @@ class _MOQTSessionMixin:
                 f"MOQT: no request stream for "
                 f"request_id={request_id}; nothing to reset")
             return None
-        logger.info(f"MOQT: unsubscribe namespace: reset request "
+        logger.info(f"MOQT: unsubscribe namespace resets request "
                     f"stream {stream_id} (request_id={request_id})")
         if self.request_stats is not None:
             self.request_stats.withdrew(request_id)
@@ -8040,7 +8039,7 @@ class _MOQTSessionMixin:
             await track.publish(publish_track=True, session=self)
         except Exception as e:
             logger.info(f"MOQT: SUBSCRIBE_TRACKS {request_id}: no PUBLISH "
-                        f"of {track.fqtn}: {e}")
+                        f"of {track._log_name}: {e}")
 
     async def _handle_publish_blocked(self, msg: PublishBlocked) -> None:
         """PUBLISH_SKIPPED (PUBLISH_BLOCKED at d18): the peer will send no
@@ -8053,7 +8052,7 @@ class _MOQTSessionMixin:
         prefix, carried, on_skipped = entry
         ns = prefix + tuple(msg.namespace_suffix or ())
         name = bytes(msg.track_name or b"")
-        fqtn = "/".join(p.decode(errors="replace") for p in (*ns, name))
+        fqtn = track_text((ns, name))
         control_log.info(
             f"MOQT: PUBLISH_SKIPPED {fqtn} under SUBSCRIBE_TRACKS "
             f"{msg.request_id}: subscribing explicitly")

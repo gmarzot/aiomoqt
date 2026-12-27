@@ -209,7 +209,7 @@ def get_logger(name: str, level: Optional[int] = None) -> logging.Logger:
         if _handler is None:
             handler = logging.StreamHandler(sys.stderr)
             formatter = logging.Formatter(
-                fmt='%(asctime)s.%(msecs)03d %(levelname)-5s: %(message)s',
+                fmt='%(asctime)s.%(msecs)03d %(levelname)s: %(message)s',
                 datefmt='%Y-%m-%d %H:%M:%S'
             )
             handler.setFormatter(formatter)
@@ -225,7 +225,7 @@ def get_logger(name: str, level: Optional[int] = None) -> logging.Logger:
 
     level = _effective(name)
     logger.setLevel(level)
-    logger.debug(f"LOG: setLevel: level:{getLevelName(level)} name: {name} ")
+    logger.debug(f"LOG: setLevel level={getLevelName(level)} name={name}")
 
     return logger
 
