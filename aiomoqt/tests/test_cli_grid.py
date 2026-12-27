@@ -406,6 +406,23 @@ def test_transport_kwargs(argv, expected):
     assert cli.transport_kwargs(p.parse_args(argv)) == expected
 
 
+def test_pub_server_batching_is_the_grid_flag():
+    assert ("--batching",) in _group_flags(cli.add_session)
+    p = cli.make_parser("t")
+    cli.add_batching(p)
+    want = [(a.option_strings, a.default, a.help) for a in p._actions]
+    acts = [a for a in _parser_actions("pub_server") if a.dest == "batching"]
+    assert [(a.option_strings, a.default, a.help) for a in acts] == want
+
+
+def test_pub_server_workers_means_what_the_relays_does():
+    def workers(tool):
+        return [(a.option_strings, a.type, a.default, a.help)
+                for a in _parser_actions(tool) if a.dest == "workers"]
+    assert workers("pub_server") == workers("moq_interop_relay")
+    assert workers("pub_server")[0][0] == ["--workers"]
+
+
 FABRIC_NODE_FLAGS = {"--peer", "--node-id", "--node-metric"}
 MOQ_FABRIC_LISTENER_FLAGS = {"--bind", "-p", "--port", "--cert", "--key"}
 

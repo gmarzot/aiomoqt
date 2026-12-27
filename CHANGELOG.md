@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `pub_server --fanout` serves every subscriber from one shared track, each object made once and sent through a lane per subscriber (as `loopback_bench --fanout`); `pub_server` also takes `--workers N` (picoquic worker threads, as aiomoqt-relay's) and the grid's `--batching`.
 - Log lines read `LEVEL: TAG[ qualifier]: message` (`INFO:`, no padding): the message starts with what happened, tracks print as `<namespace> track=<name>` instead of byte tuples, and aiomoqt-relay's GC warnings are `RELAY gc:`.
 - Log messages start with a capital subsystem tag and one colon (`RELAY:`, `MESH:` for any relay interconnect, `MOQT recv:`, `TRACK:`, `QUIC:`, `MEDIA:`, ...), namespaces print as `a/b/c` with `%XX` escapes (`aiomoqt.utils.logger.ns_text`), and moq-fabric's per-message `MESH send:` / `MESH recv:` lines are DEBUG.
 - `pub_media` and `sub_media --session-analytics` serve their `.session/analytics` (d18+, off by default) on each relay session and answer aiomoqt-relay's request for it (`--collect-session-analytics`), with their `outbound-track` and `media-source`, or `inbound-track`, `subscription` and `inbound-media` sets; they sent the relay nothing by that route.
