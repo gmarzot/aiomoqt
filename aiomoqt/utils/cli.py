@@ -49,7 +49,7 @@ logging           --log-level --log (long only; -d/--debug = --log-level
                   debug)
 interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
-                  --cc-options --batching --fc-window
+                  --cc-options --batching --fc-window --mtu-max
                   --max-queued-bytes --max-inflight-bytes --quic-debug
                   --auth-key --auth-token-file --auth-token-type
                   --client-cert --client-key (long only): the certificate
@@ -511,6 +511,7 @@ def add_session(p):
                         'connection; the receiver buffers this much per '
                         'stream. Above rate x RTT for long-RTT runs. '
                         'Default: 16 MiB')
+    add_mtu_max(p)
     p.add_argument('--max-queued-bytes', type=int, default=None,
                    help='Aggregate publisher TX budget across ALL '
                         'streams. Default: aiopquic default (4 MiB). '
@@ -522,6 +523,29 @@ def add_session(p):
                    help='Verbose QUIC-layer logging')
     add_auth(p)
     add_client_cert(p)
+
+
+def mtu_size(value: str) -> int:
+    """argparse type for --mtu-max: bytes the installed aiopquic takes."""
+    try:
+        size = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}")
+    from aiomoqt.client import check_mtu_max
+    try:
+        check_mtu_max(size)
+    except (RuntimeError, ValueError) as e:
+        raise argparse.ArgumentTypeError(
+            str(e).removeprefix('mtu_max ')) from None
+    return size
+
+
+def add_mtu_max(p: argparse.ArgumentParser) -> None:
+    """--mtu-max; add_session includes it."""
+    p.add_argument('--mtu-max', type=mtu_size, default=None, metavar='BYTES',
+                   help='Largest IP packet, headers included; both ends must '
+                        'set it. Above 1536 needs an aiopquic built for '
+                        'jumbo packets. Default: picoquic\'s')
 
 
 def add_client_cert(p):
@@ -626,7 +650,7 @@ def auth_from_args(args, listen=False, dials=False):
 
 def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
-    --cc-options, --batching, --fc-window, --max-queued-bytes,
+    --cc-options, --batching, --fc-window, --mtu-max, --max-queued-bytes,
     --max-inflight-bytes, --keepalive, --idle-timeout, auth and mutual TLS
     flags. An unset flag is left out so the library default applies;
     --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
@@ -636,6 +660,7 @@ def transport_kwargs(args, listen=False, dials=False) -> dict:
                       ('cc_options', 'congestion_control_options'),
                       ('batching', 'batching'),
                       ('fc_window', 'flow_control_window'),
+                      ('mtu_max', 'mtu_max'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
                       ('keepalive', 'keep_alive_interval'),
                       ('idle_timeout', 'idle_timeout')):
@@ -666,11 +691,13 @@ def describe_transport(args) -> str:
         cc += f" {cc_options}"
     if getattr(args, 'batching', None):
         cc += " batching"
+    mtu_max = getattr(args, 'mtu_max', None)
     return (f"cc={cc}  "
             f"queued={budget(getattr(args, 'max_queued_bytes', None), 'default')}  "
             f"inflight={budget(getattr(args, 'max_inflight_bytes', None), 'default')}  "
             f"window={getattr(args, 'fc_window', None) or 'default'}  "
-            f"keepalive={'off' if not keepalive else f'{keepalive:g}s'}")
+            f"keepalive={'off' if not keepalive else f'{keepalive:g}s'}"
+            + (f"  mtu_max={mtu_max} B" if mtu_max is not None else ""))
 
 
 class _Keepalive(argparse.Action):

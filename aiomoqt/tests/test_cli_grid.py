@@ -406,6 +406,24 @@ def test_transport_kwargs(argv, expected):
     assert cli.transport_kwargs(p.parse_args(argv)) == expected
 
 
+# Tools with the grid's transport flags, and pub_server with --mtu-max alone.
+MTU_MAX_TOOLS = ["pub_bench", "sub_bench", "adaptive_bench", "load_sim",
+                 "pub_media", "sub_media", "abr_ingest",
+                 "aiomoqt.agent.mcp.bridge", "aiomoqt.agent.mcp.connect",
+                 "pub_server"]
+
+
+def test_mtu_max_is_in_the_session_group():
+    assert ("--mtu-max",) in _group_flags(cli.add_session)
+
+
+@pytest.mark.parametrize("tool", MTU_MAX_TOOLS)
+def test_mtu_max_is_the_grid_flag(tool):
+    acts = [a for a in _parser_actions(tool) if a.dest == "mtu_max"]
+    assert [a.option_strings for a in acts] == [["--mtu-max"]]
+    assert acts[0].type is cli.mtu_size and acts[0].default is None
+
+
 FABRIC_NODE_FLAGS = {"--peer", "--node-id", "--node-metric"}
 MOQ_FABRIC_LISTENER_FLAGS = {"--bind", "-p", "--port", "--cert", "--key"}
 

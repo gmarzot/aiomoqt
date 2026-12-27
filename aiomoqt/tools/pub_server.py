@@ -101,6 +101,7 @@ def parse_args():
         '--cc-algo', type=str, default='bbr',
         help='Congestion control (bbr | bbr1 | c4 | cubic | dcubic | '
              'fast | newreno | prague). Default: bbr')
+    _cli.add_mtu_max(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     _cli.add_timestamps(parser)
@@ -239,6 +240,8 @@ async def main():
         _server_kwargs['tx_max_inflight_bytes'] = _tx_max
     if args.max_queued_bytes is not None:
         _server_kwargs['tx_max_queued_bytes'] = args.max_queued_bytes
+    if args.mtu_max is not None:
+        _server_kwargs['mtu_max'] = args.mtu_max
     server = MOQTServer(**_server_kwargs)
     server.register_handler(
         MOQTMessageType.SUBSCRIBE,

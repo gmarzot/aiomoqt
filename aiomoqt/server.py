@@ -14,6 +14,7 @@ from aiopquic._binding._transport import TransportContext
 from aiopquic.quic.configuration import QuicConfiguration
 
 from .cat import CatAuth
+from .client import check_mtu_max
 from .protocol import (DEFAULT_TX_MAX_INFLIGHT_BYTES, MOQTPeer,
                         MOQTSessionQuic, MOQTSessionWTServer, USER_AGENT)
 from .messages.data import DEFAULT_MAX_OBJECT_BYTES
@@ -128,11 +129,13 @@ class MOQTServer(MOQTPeer):
         client_ca: Optional[str] = None,
         client_cert_required: bool = True,
         admission: Optional["Admission"] = None,
+        mtu_max: Optional[int] = None,
     ):
         if client_ca is not None and not hasattr(TransportContext,
                                                  "peer_certificate"):
             raise RuntimeError("client_ca: this aiopquic cannot verify "
                                "client certificates")
+        check_mtu_max(mtu_max)
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
@@ -165,6 +168,8 @@ class MOQTServer(MOQTPeer):
         self.batching = batching
         # QUIC flow-control window, per stream and per connection; None = 16 MiB.
         self.flow_control_window = flow_control_window
+        # Largest IP packet (aiopquic mtu_max), every worker; None = picoquic's.
+        self.mtu_max = mtu_max
         # QUIC keep-alive interval (seconds). None = disabled. PING
         # frames hold a flow-controlled, consumer-stalled connection
         # open past the idle timeout instead of dropping it.
@@ -242,6 +247,8 @@ class MOQTServer(MOQTPeer):
                 cfg.batching = True
             if self.flow_control_window is not None:
                 cfg.max_data = cfg.max_stream_data = self.flow_control_window
+            if self.mtu_max is not None:
+                cfg.mtu_max = self.mtu_max
             if self.tx_max_queued_bytes is not None:
                 cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
             if self.keep_alive_interval is not None:
@@ -297,6 +304,8 @@ class MOQTServer(MOQTPeer):
             wt_cfg.batching = True
         if self.flow_control_window is not None:
             wt_cfg.max_data = wt_cfg.max_stream_data = self.flow_control_window
+        if self.mtu_max is not None:
+            wt_cfg.mtu_max = self.mtu_max
         if self.tx_max_queued_bytes is not None:
             wt_cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
         if self.keep_alive_interval is not None:
@@ -353,6 +362,8 @@ class MOQTServer(MOQTPeer):
             cfg.batching = True
         if self.flow_control_window is not None:
             cfg.max_data = cfg.max_stream_data = self.flow_control_window
+        if self.mtu_max is not None:
+            cfg.mtu_max = self.mtu_max
         if self.tx_max_queued_bytes is not None:
             cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
         if self.keep_alive_interval is not None:

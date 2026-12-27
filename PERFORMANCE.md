@@ -54,6 +54,7 @@ track's natural close.
 | `--draft` | MoQT draft version | tool-specific |
 | `--max-queued-bytes` | Aggregate publisher TX budget, all streams | aiopquic default |
 | `--max-inflight-bytes` | Per-stream publisher TX budget | aiomoqt default |
+| `--mtu-max` | Largest IP packet; both ends must set it; above 1536 needs an aiopquic built for jumbo packets (not loopback_bench) | picoquic's |
 
 Publisher flow selection for relays that require a specific message
 pattern: `--pub-ns` (PUBLISH_NAMESPACE only, wait for SUBSCRIBE),

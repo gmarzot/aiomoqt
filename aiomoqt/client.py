@@ -21,6 +21,50 @@ from .utils.logger import *
 
 logger = get_logger(__name__)
 
+# Where an aiopquic may name its compiled packet-size limit.
+_MAX_PACKET_SIZE_SOURCES = ("aiopquic._binding._transport", "aiopquic.versions")
+_MAX_PACKET_SIZE_NAMES = ("MAX_PACKET_SIZE", "max_packet_size")
+
+
+def _mtu_max_supported() -> bool:
+    return any(f.name == "mtu_max"
+               for f in dataclasses.fields(QuicConfiguration))
+
+
+def _max_packet_size() -> Optional[int]:
+    """The largest packet the installed aiopquic was built for, if it says."""
+    import importlib
+    for module in _MAX_PACKET_SIZE_SOURCES:
+        try:
+            mod = importlib.import_module(module)
+        except ImportError:
+            continue
+        for name in _MAX_PACKET_SIZE_NAMES:
+            value = getattr(mod, name, None)
+            if type(value) is int:
+                return value
+    return None
+
+
+def check_mtu_max(mtu_max: Optional[int]) -> None:
+    """Refuse an mtu_max the installed aiopquic cannot take: RuntimeError
+    when it has no mtu_max, ValueError for a size outside its range."""
+    if mtu_max is None:
+        return
+    if not _mtu_max_supported():
+        import aiopquic
+        raise RuntimeError(
+            "mtu_max needs aiopquic with mtu_max support (installed: "
+            f"{getattr(aiopquic, '__version__', 'unknown')})")
+    top = _max_packet_size()
+    if top is not None and mtu_max > top:
+        raise ValueError(
+            f"mtu_max {mtu_max} is above {top}, the largest packet this "
+            "aiopquic takes; larger packets need an aiopquic built for "
+            "jumbo packets")
+    # aiopquic's own range check.
+    QuicConfiguration(mtu_max=mtu_max)
+
 
 class SharedTransport:
     """One picoquic worker and RX ring for many MOQTClient connections.
@@ -99,9 +143,11 @@ class MOQTClient(MOQTPeer):
         session_metrics: Optional[bool] = False,
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
+        mtu_max: Optional[int] = None,
     ):
         if (client_cert is None) != (client_key is None):
             raise ValueError("client_cert and client_key: give both or neither")
+        check_mtu_max(mtu_max)
         super().__init__(libquicr_compat=libquicr_compat,
                          tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
@@ -155,6 +201,8 @@ class MOQTClient(MOQTPeer):
         # QUIC flow-control window, per stream and per connection; None keeps
         # the configuration's (16 MiB built here).
         self.flow_control_window = flow_control_window
+        # Largest IP packet (aiopquic mtu_max); None keeps the configuration's.
+        self.mtu_max = mtu_max
         # Aggregate TX gate budget (QuicConfiguration.tx_max_queued_bytes):
         # bounds publisher run-ahead across ALL streams; steady-state
         # added latency ≈ value / drain rate. None = honor the aiopquic
@@ -240,6 +288,8 @@ class MOQTClient(MOQTPeer):
                 cfg.batching = True
             if self.flow_control_window is not None:
                 cfg.max_data = cfg.max_stream_data = self.flow_control_window
+            if self.mtu_max is not None:
+                cfg.mtu_max = self.mtu_max
             if self.tx_max_queued_bytes is not None:
                 cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
             if self.keep_alive_interval is not None:
@@ -305,10 +355,13 @@ class MOQTClient(MOQTPeer):
             wt_cfg.congestion_control_options = self.congestion_control_options
         if self.flow_control_window is not None:
             wt_cfg.max_data = wt_cfg.max_stream_data = self.flow_control_window
+        if self.mtu_max is not None:
+            wt_cfg.mtu_max = self.mtu_max
         if self.idle_timeout is not None:
             wt_cfg.idle_timeout = self.idle_timeout
         # Passed only when set: older aiopquic has no such start() argument.
         cc_options = getattr(wt_cfg, "congestion_control_options", None)
+        mtu_max = getattr(wt_cfg, "mtu_max", None)
         if self.tx_max_queued_bytes is not None:
             wt_cfg.tx_max_queued_bytes = self.tx_max_queued_bytes
         # A passed configuration's certificate wins, as for raw QUIC.
@@ -345,6 +398,7 @@ class MOQTClient(MOQTPeer):
                 **({"congestion_control_options": cc_options}
                    if cc_options is not None else {}),
                 **({"batching": True} if self.batching else {}),
+                **({"mtu_max": mtu_max} if mtu_max is not None else {}),
                 keep_alive_interval_ms=int(
                     (self.keep_alive_interval or 0) * 1000),
                 socket_buffer_size=(self.socket_buffer_size or 0),

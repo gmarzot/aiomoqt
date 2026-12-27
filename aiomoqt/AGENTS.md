@@ -176,6 +176,9 @@ SIGUSR1.
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
   16 MiB per RTT (2.7 Gbps at 50 ms). `--fc-window` / `flow_control_window=` raises it; the
   receiver buffers that much per stream.
+- Largest packet: `--mtu-max` / `mtu_max=` is the largest IP packet, headers included (aiopquic
+  `QuicConfiguration.mtu_max`); both ends must set it. Above 1536 needs an aiopquic built for
+  jumbo packets; an aiopquic without `mtu_max` refuses a set value at startup.
 - Loopback timing: picoquic's BBRv3 is reported to freeze cwnd below 128 µs RTT (upstream
   #2118), not reproduced on the current pin. Use `cubic` or `newreno` for loopback timing runs.
 - Stream scheduling: `stream_scheduling` (`MOQTPeer`, `PublishedTrack`, aiomoqt-relay
