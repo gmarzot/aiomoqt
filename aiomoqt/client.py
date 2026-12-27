@@ -174,7 +174,7 @@ class MOQTClient(MOQTPeer):
         self.auth = auth
 
         logger.debug(
-            f"MOQT: client session: {self} use_quic={use_quic} "
+            f"MOQT session: client {self} use_quic={use_quic} "
             f"path={without_query(path or '')}")
 
     def connect(self) -> AbstractAsyncContextManager[
@@ -185,7 +185,7 @@ class MOQTClient(MOQTPeer):
         WebTransport mode (use_quic=False) uses aiopquic
         connect_webtransport with MOQTSessionWTClient as the session.
         """
-        logger.debug(f"MOQT: session connect: {self}")
+        logger.debug(f"MOQT session: connecting {self}")
 
         if self.use_quic:
             if self.configuration is not None:

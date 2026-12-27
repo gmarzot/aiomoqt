@@ -197,7 +197,7 @@ class PeerSession:
         carry is skipped."""
         if not self.carries(getattr(body, "scope_id", 0)):
             self.scope_skipped += 1
-            log.debug(f"MESH send: skipped: {msg_type.name} {self.tag} "
+            log.debug(f"MESH send: skipped {msg_type.name} {self.tag} "
                       f"{describe(body)}: {self.alpn} carries scope 0 only")
             return
         data = encode_message(msg_type, body, scoped=self.scoped)
@@ -231,7 +231,7 @@ class PeerSession:
             self.control_stream = stream_id
         stamp = self._clock()
         if log.isEnabledFor(TRACE):
-            log.log(TRACE, f"MESH chunk: control: {self.tag} "
+            log.log(TRACE, f"MESH chunk: control {self.tag} "
                     f"stream={stream_id} len={len(data)} {bytes(data).hex()}")
         self.rx_ctrl_bytes += len(data)
         msgs = self.reader.feed(data)
@@ -407,7 +407,7 @@ class PeerSession:
         if st is None:
             st = self._streams[stream_id] = _InStream()
         if log.isEnabledFor(TRACE):
-            log.log(TRACE, f"MESH chunk: data: {self.tag} "
+            log.log(TRACE, f"MESH chunk: data {self.tag} "
                     f"stream={stream_id} len={len(data)} fin={fin}")
         stamp = self._clock()
         inner = data

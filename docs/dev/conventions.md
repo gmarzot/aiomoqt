@@ -49,16 +49,20 @@ hex: emit it as `log.log(TRACE, …)`, behind `log.isEnabledFor(TRACE)` on hot p
 tolerated peer deviation, a bound hit, or a session we close for the peer's error; ERROR is a
 session we end for our own failure (INTERNAL_ERROR).
 
-A message starts with its tag: `TAG: text` or `TAG qualifier: text`, the subsystem in capitals,
-an optional lowercase qualifier, then one colon. Tags follow the category: `MOQT` (control,
-data, fetch, protocol; qualifiers `send`, `recv`, `session`, `server`, `wire`, `stream(N)`,
-`datagram`), `QUIC` / `WT` (transport), `RELAY` (`guard`, `watchdog`, `otlp`, `records`), `MESH`
-(any relay interconnect, protocol-neutral: `send`, `recv`, `transit`, `chunk`; session lines
-name the protocol as `proto=`), `TRACK` (`head`), `MEDIA` or the format (`MSFTS`, `LOCMAF`,
+A line is `LEVEL: TAG[ qualifier]: message`: the subsystem in capitals, an optional lowercase
+qualifier from the tag's list, then one colon, so the text before the first `: ` of the message
+is always the tag. The message says what happened first, then details (`track=`, `stream=`,
+`key=value`), and a cause last after `: `; it never starts with a subject or label and a colon.
+Tags follow the category: `MOQT` (control, data, fetch, protocol; qualifiers `send`, `recv`,
+`session`, `server`, `wire`, `stream(N)`, `datagram`), `QUIC` / `WT` (transport), `RELAY`
+(`guard`, `watchdog`, `otlp`, `records`, `gc`), `MESH` (any relay interconnect,
+protocol-neutral: `send`, `recv`, `transit`, `chunk`; session lines name the protocol as
+`proto=`), `TRACK` (`head`), `MEDIA` or the format (`MSFTS`, `LOCMAF`,
 `CATALOG`, …), `MCP`/`A2A`/`AGENT`, and tool tags (`ORIGIN`, `PROBE`, `SUB`, `PUB`). The level,
 not the tag, marks an error. Namespaces and track names print through
 `aiomoqt.utils.logger.ns_text()` / `name_text()` / `track_text()`: fields joined by `/`, with
-`%`, `/`, whitespace, control characters and bytes that are not UTF-8 as `%XX`.
+`%`, `/`, whitespace, control characters and bytes that are not UTF-8 as `%XX`; a track is
+`<namespace> track=<name>` (`Track._log_name`).
 
 Category loggers, stable names: `aiomoqt.control` (control messages, requests), `aiomoqt.data`
 (subgroup streams, datagrams, objects in and out), `aiomoqt.fetch` (FETCH streams and objects),

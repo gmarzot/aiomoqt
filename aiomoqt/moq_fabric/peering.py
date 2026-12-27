@@ -173,7 +173,7 @@ class ChannelConnection:
         try:
             frames = self._reader.push(data) if data else []
         except QmuxError as e:
-            log.info(f"MESH: {self.tag}: {e}")
+            log.info(f"MESH: protocol violation on {self.tag}: {e}")
             self._frames([ConnectionClose(
                 SessionCloseCode.PROTOCOL_VIOLATION, str(e))])
             self._terminate(SessionCloseCode.PROTOCOL_VIOLATION, str(e))
@@ -326,8 +326,8 @@ class ChannelConnection:
             ch = self.peering.node.channels.open(self.node_id,
                                                  DataType.FETCH_NEW_STREAM)
             if ch is None:
-                log.info(f"MESH: {self.tag}: no route for "
-                         f"stream {sid}")
+                log.info(f"MESH: no route for stream {sid} on "
+                         f"{self.tag}")
                 self._event(StopSendingReceived(stream_id=sid, error_code=0))
                 st.queue.clear()
                 return
@@ -426,7 +426,7 @@ class ChannelConnection:
                 reason_phrase=reason))
 
     def _fail(self, why: str) -> None:
-        log.info(f"MESH: {self.tag}: {why}")
+        log.info(f"MESH: closing {self.tag}: {why}")
         self._terminate(SessionCloseCode.INTERNAL_ERROR, why)
 
 
@@ -557,7 +557,7 @@ class PeerSessions:
         try:
             await conn.moqt.client_session_init(timeout=timeout)
         except Exception as e:
-            log.info(f"MESH: {conn.tag}: setup failed: "
+            log.info(f"MESH: setup failed for {conn.tag}: "
                      f"{e!r}")
             conn.close(0, "setup failed")
             return None

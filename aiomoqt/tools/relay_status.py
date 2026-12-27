@@ -591,7 +591,7 @@ def gc_census(top: int = 40) -> dict:
 
 def format_gc_pass(wall: float, gen: int, ms: float, collected: int) -> str:
     at = datetime.datetime.fromtimestamp(wall, datetime.timezone.utc)
-    return (f"GC gen{gen} pass {ms:.1f} ms at "
+    return (f"gen{gen} pass {ms:.1f} ms at "
             f"{at:%H:%M:%S}.{at.microsecond // 1000:03d}, "
             f"{collected} collected")
 

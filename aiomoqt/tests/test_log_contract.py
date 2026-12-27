@@ -91,7 +91,7 @@ async def test_debug_logs_each_control_message_once_where_it_crosses(
         server.close()
     info, debug = records.at(logging.INFO), records.at(logging.DEBUG)
     kind = "raw QUIC" if use_quic else "WT"
-    assert _count(info, f"setup complete: draft-18 ({kind}) from ") == 2
+    assert _count(info, f"set up draft-18 ({kind}) from ") == 2
     assert info.count(_REFUSED) == 1
     assert not [m for m in info if _WIRE in m or "MOQT send: " in m]
     assert not [m for m in info if any(s in m for s in _DEBUG_ONLY)]
@@ -124,7 +124,7 @@ async def test_a_quiet_peer_session_logs_nothing_below_warning(use_quic):
     info = records.at(logging.INFO)
     assert not [m for m in info if "probe/1" in m]
     # Client side of both sessions, server side of the ordinary one only.
-    assert _count(info, "setup complete: draft-18") == 3
+    assert _count(info, "set up draft-18") == 3
     assert info.count(_REFUSED) == 1
     # The server's view of the probe: its SETUP names probe/1.
     assert [m for m in debug.at(logging.DEBUG)
