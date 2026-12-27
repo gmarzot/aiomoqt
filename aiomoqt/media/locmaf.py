@@ -22,7 +22,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from ..delivery import StreamMapping
 from ..utils.buffer import Buffer, BufferReadError
-from ..utils.logger import TRACE, get_logger
+from ..utils.logger import TRACE, get_logger, name_text
 from .loc import LocTrackPublisher, LocTrackSubscriber
 
 logger = get_logger(__name__)
@@ -1307,7 +1307,7 @@ class LocmafTrackPublisher(LocTrackPublisher):
         try:
             return self.encoder.encode(payload, self._group_state, object_id)
         except LocmafSourceError as e:
-            logger.warning(f"LOCMAF: frame dropped track={self.trackname}: {e}")
+            logger.warning(f"LOCMAF: frame dropped track={name_text(self.trackname)}: {e}")
             return None
 
 

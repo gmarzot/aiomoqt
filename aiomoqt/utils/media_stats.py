@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from ..media.cmaf import chunk_decode_time
 from ..types import ObjectStatus
 from .format import fmt_bps, fmt_ms, fmt_rate
-from .logger import get_logger
+from .logger import get_logger, name_text
 from .stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS, LOC_TIMESCALE,
                     _pct, _Reservoir, note_clock_offset)
 from .timing import (
@@ -721,7 +721,7 @@ class MediaAnalysis:
             if t.ts_implausible == 0:
                 logger.warning(
                     f"STATS: computed capture time {cap / 1e6:.0f} s since 1970 "
-                    f"is not within a day of now track={t.name}; latency not "
+                    f"is not within a day of now track={name_text(t.name)}; latency not "
                     f"reported (media time, or a draft or encoding mismatch "
                     f"through a relay?)")
                 t.drop_latency()

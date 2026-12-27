@@ -225,8 +225,11 @@ class Track:
     def _log_name(self) -> str:
         """The track as log lines name it: "<namespace> track=<name>"."""
         ns = self.namespace
+        if isinstance(ns, str):
+            from .protocol import _MOQTSessionMixin
+            ns = _MOQTSessionMixin._make_namespace_tuple(ns)
         name = self.trackname
-        return (f"{ns if isinstance(ns, str) else ns_text(ns)} "
+        return (f"{ns_text(ns)} "
                 f"track={'*' if name is None else name_text(name)}")
 
     def __repr__(self):
