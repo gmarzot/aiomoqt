@@ -140,7 +140,7 @@ async def _on_subscribe(session, msg, args):
         request_msg=msg, track_properties=track._track_properties(session))
     track.track_alias = ok.track_alias
     track._generating = True
-    logger.info(f"Subscriber connected, generating data "
+    logger.info(f"PUB: subscriber connected, generating data "
                 f"({args.object_size}B x {args.streams} streams)")
     try:
         await track.generate(session, ok.track_alias)
@@ -189,7 +189,7 @@ async def _announce_track(session, args):
         publish_track=(not args.pub_ns or args.pub_both),
         forward=0,
     )
-    logger.info(f"Discovery: announced '{track.fqtn}' to subscriber")
+    logger.info(f"PUB: announced '{track.fqtn}' to subscriber")
     try:
         await track.wait_closed()
     except asyncio.CancelledError:

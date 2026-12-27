@@ -232,7 +232,7 @@ class FabricHop:
             self.node._spawn(self._write_later(stream_id, data, end_stream))
             return
         except (AssertionError, AttributeError, ConnectionError) as e:
-            log.debug(f"fabric: {self!r} stream {stream_id} write: {e!r}")
+            log.debug(f"MESH: {self!r} stream {stream_id} write: {e!r}")
         if end_stream:
             self._ended(stream_id)
 
@@ -266,7 +266,7 @@ class FabricHop:
         except (AssertionError, AttributeError, ConnectionError) as e:
             self._ended(stream_id)
             if self._writable():
-                log.debug(f"fabric: {self!r} stream {stream_id} write: "
+                log.debug(f"MESH: {self!r} stream {stream_id} write: "
                           f"{e!r}")
                 raise MOQTStreamStopped() from e
             return False
@@ -332,7 +332,7 @@ class FabricHop:
         except BufferError:
             return False
         except (AssertionError, AttributeError, ConnectionError) as e:
-            log.debug(f"fabric: {self!r} stream {stream_id} reset: {e!r}")
+            log.debug(f"MESH: {self!r} stream {stream_id} reset: {e!r}")
         return True
 
     async def _reset_later(self, stream_id: int, code: int) -> None:

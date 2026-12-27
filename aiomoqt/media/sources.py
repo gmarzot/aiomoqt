@@ -191,7 +191,7 @@ class _TrackReader:
         etype = d[self._entry_span[0] + 4:self._entry_span[0] + 8]
         name = f"track {track_id} ({etype.decode('latin-1')})"
         if ctts:
-            log.warning("mp4 %s: edit list ignored: composition offsets "
+            log.warning("MP4: %s: edit list ignored: composition offsets "
                         "(ctts) are not supported", name)
             return
         mvhd = _find(d, 0, len(d), b'moov', b'mvhd')
@@ -201,7 +201,7 @@ class _TrackReader:
         except Mp4Error:
             edit = None
         if edit is None:
-            log.warning("mp4 %s: edit list ignored: only leading empty "
+            log.warning("MP4: %s: edit list ignored: only leading empty "
                         "edits and one media edit at rate 1 are supported",
                         name)
             return

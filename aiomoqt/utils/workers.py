@@ -441,7 +441,7 @@ async def follow_session_analytics(session: Any,
     try:
         await track.subscribe(timeout=SUBSCRIBE_EACH_TIMEOUT_S)
     except Exception as e:
-        control_log.debug(f"viewer: session analytics not followed: {e}")
+        control_log.debug(f"SUB: session analytics not followed: {e}")
 
 
 def served_reports(state: Dict[str, Any]) -> int:

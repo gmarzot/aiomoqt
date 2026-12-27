@@ -413,7 +413,7 @@ async def test_the_shed_warning_states_the_time_behind(lanes, caplog):
     assert len(warn) == 1, warn
     assert " s behind (deadline 5.0 s), " in warn[0], warn[0]
     assert "bytes held: resetting groups below " in warn[0], warn[0]
-    assert warn[0].startswith("relay: sub "), warn[0]
+    assert warn[0].startswith("RELAY: sub "), warn[0]
 
 
 async def test_a_viewer_keeping_up_costs_no_lane_check_per_object(

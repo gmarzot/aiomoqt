@@ -259,7 +259,7 @@ async def test_a_relay_records_its_sessions_tracks_and_reports(
     assert [x["body"] for x in reports] == bodies[:len(reports)]
     assert all(x["session_uid"] == uid for x in reports)
     assert any(x["type"] == "log" and x["body"].startswith(
-        "relay: records: writing") for x in lines)
+        "RELAY records: writing") for x in lines)
     assert stat.S_IMODE(os.stat(path).st_mode) & 0o007 == 0
     (relay_row,) = rows([x for x in lines if x["type"] == "metrics"][-1][
         "tables"]["relay"])
@@ -436,8 +436,8 @@ async def test_the_relay_writes_its_records_from_start_to_exit(tmp_path,
                and x["name"] == "SUBSCRIBE"]
     assert refused[0]["attributes"]["status"] == "error"
     logs = [x["body"] for x in lines if x["type"] == "log"]
-    assert logs[-1] == "relay: exit"
-    assert any(b.startswith("relay: records: writing") for b in logs)
+    assert logs[-1] == "RELAY: exit"
+    assert any(b.startswith("RELAY records: writing") for b in logs)
     (relay_row,) = rows([x for x in lines if x["type"] == "metrics"][0][
         "tables"]["relay"])
     rss = relay_row["resident_memory"]

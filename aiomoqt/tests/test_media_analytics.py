@@ -30,8 +30,10 @@ from aiomoqt.media.sources import AnnexBAssembler, Mp4Reader
 from aiomoqt.messages import Publish, RequestError, RequestOk, Subscribe
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.request_stats import RequestStats
+from aiomoqt.session_analytics import AnalyticsTrack
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
+from aiomoqt.tests._otlp import Collector
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_goaway_follow import net  # noqa: F401  (fixture)
 from aiomoqt.tests.test_media_sources import _PPS, _SPS, _mp4
@@ -39,8 +41,10 @@ from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_mtt import _encode
 from aiomoqt.tests.test_pub_media_ts_timing import _ts, _units
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
+from aiomoqt.tests.test_relay_client_reports import _client_reports, _relay
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
+from aiomoqt.tools.relay_client_reports import PUBLISH
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import ParamType
 
@@ -993,6 +997,8 @@ def _pub(monkeypatch, *argv):
 def test_pub_media_flags(monkeypatch):
     a = _pub(monkeypatch)
     assert not a.analytics and not a.simulate_player
+    assert not a.session_analytics
+    assert _pub(monkeypatch, '--session-analytics').session_analytics
     assert _pub(monkeypatch, '--simulate-player').simulate_player
     assert (a.analytics_namespace, a.analytics_track, a.analytics_interval,
             a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'analytics', 2000,
@@ -1042,7 +1048,13 @@ def test_sub_media_flags(monkeypatch, capsys):
     a = _argv(monkeypatch, 'sub_media', url)
     # Opt-in: a catalog that asks does not turn reporting on.
     assert a.analytics == 'off' and a.analytics_allow is None
-    assert not a.simulate_player
+    assert not a.simulate_player and not a.session_analytics
+    a = _argv(monkeypatch, 'sub_media', url, '--session-analytics',
+              '--analytics', 'auto')
+    assert a.session_analytics and a.analytics == 'auto'
+    with pytest.raises(SystemExit):
+        _argv(monkeypatch, 'sub_media', '-Q', '--session-analytics')
+    assert 'not with -Q/-W' in capsys.readouterr().err
     a = _argv(monkeypatch, 'sub_media', url, '--analytics', 'auto',
               '--analytics-allow', 'c.example', '--analytics-allow', '*',
               '--simulate-player')
@@ -1500,3 +1512,73 @@ async def test_reports_go_on_across_a_goaway_move(net, monkeypatch,  # noqa: F81
     ids = {s['id'] for s in new[0]['sets']}
     assert {'session:2', 'transport:2', 'inbound-track:2:audio'} <= ids, ids
     assert not [i for i in ids if i.split(':')[1] == '1'], ids
+
+
+# -- .session/analytics (--session-analytics) ----------------------------------
+
+_SERVED_PUB = {'session', 'transport', 'requests', 'outbound-track',
+               'media-source'}
+_SERVED_SUB = {'session', 'transport', 'requests', 'inbound-track',
+               'subscription', 'inbound-media'}
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic, flag', [
+    (True, True), (False, True), (True, False)],
+    ids=['quic', 'wt', 'quic-off'])
+async def test_session_analytics_reach_the_relays_collector(
+        monkeypatch, use_quic, flag):
+    """pub_media and sub_media --session-analytics PUBLISH their
+    `.session/analytics` at the request in the relay's reports
+    (--collect-session-analytics publish), with their own sets beside the
+    session's; without the flag the relay gets nothing from them."""
+    monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
+    extra = ['--session-analytics'] if flag else []
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.5) as (_, connect):
+            port = connect.server.port
+            url = f"{'moqt' if use_quic else 'https'}://127.0.0.1:{port}/"
+            ns = f'sa/{port}'
+            # The relay would pick d16, which has no `.session` tracks.
+            pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
+                             '22', '-t', '6', '--stats', '0', '--pub-ns',
+                             '-N', ns, *extra)
+            sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
+                             '22', '-N', ns, '--analyze', '-t', '4', '-i',
+                             '1', *extra)
+            pub = asyncio.ensure_future(pub_media.run(pub_args))
+            try:
+                await _until(lambda: relay._announced or pub.done(), 10)
+                sub = asyncio.ensure_future(sub_media.run(sub_args))
+                assert await asyncio.wait_for(sub, 20) == 0
+                await asyncio.wait_for(pub, 20)
+            finally:
+                if not pub.done():
+                    pub.cancel()
+                    await asyncio.gather(pub, return_exceptions=True)
+        records = _client_reports(c)
+    if not flag:
+        assert records == []
+        return
+    by_session = {}
+    for at, body in records:
+        report = json.loads(body)
+        assert 'relay' not in report['reporter']
+        by_session.setdefault(at['relay.session.id'], []).append(report)
+    assert len(by_session) == 2, by_session.keys()
+    kinds, sets = {}, {}
+    for got in by_session.values():
+        types = set().union(*({s['type'] for s in r['sets']} for r in got))
+        kind = 'pub' if 'media-source' in types else 'sub'
+        kinds[kind] = types
+        sets[kind] = {s['id']: s for r in got for s in r['sets']}
+        assert all(r['reporter']['id'] == got[0]['reporter']['id']
+                   for r in got)
+    assert _SERVED_PUB <= kinds['pub'], kinds
+    assert _SERVED_SUB <= kinds['sub'], kinds
+    assert not {'inbound-track', 'inbound-media'} & kinds['pub']
+    assert not {'outbound-track', 'media-source', 'playback'} & kinds['sub']
+    assert sets['pub']['media-source:1:audio']['codec'] == 'pcm-s16'
+    assert sets['pub']['outbound-track:1:audio']['namespace'] == ['sa', str(port)]
+    assert sets['sub']['inbound-track:1:audio']['objectsReceived'] > 0

@@ -1,7 +1,9 @@
-"""What a session logs at INFO: each control message once, where it
-crosses the wire, plus setup and close; transport plumbing and repeated
-views of a message are DEBUG. A MOQTServer quiet_peers session logs
-nothing below WARNING. Raw QUIC and WebTransport."""
+"""What a session logs at INFO: setup, with the peer's address, a request's
+outcome and close. Each control message logs at DEBUG once, where it
+crosses the wire; transport plumbing is DEBUG too. A MOQTServer
+quiet_peers session logs nothing below WARNING. Raw QUIC and
+WebTransport."""
+import asyncio
 import contextlib
 import logging
 
@@ -9,6 +11,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils.logger import _loggers, get_log_level, set_log_level
 
@@ -19,9 +22,10 @@ pytestmark = requires_certs
 _BASE_PORT = 18400
 _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
-_DEBUG_ONLY = ("MOQT event: handle", "MOQT receive:", "control write-uni",
-               "control stream created", "version set from",
-               "ignored unknown Setup Options")
+_DEBUG_ONLY = ("control write-uni", "control stream created",
+               "version set from", "ignored unknown Setup Options")
+_WIRE = "MOQT recv: "
+_REFUSED = "MOQT: refusing Subscribe 0: track does not exist"
 
 
 class _Records(logging.Handler):
@@ -76,27 +80,32 @@ def _count(messages, text):
 
 @_TRANSPORTS
 @pytest.mark.asyncio
-async def test_info_logs_each_control_message_once_where_it_crosses(
+async def test_debug_logs_each_control_message_once_where_it_crosses(
         use_quic):
     port = _BASE_PORT + (not use_quic)
     server = await _server(port, use_quic).serve()
     try:
-        with _captured(logging.INFO) as records:
+        with _captured(logging.DEBUG) as records:
             await _session(port, use_quic)
     finally:
         server.close()
-    info = records.at(logging.INFO)
+    info, debug = records.at(logging.INFO), records.at(logging.DEBUG)
     kind = "raw QUIC" if use_quic else "WT"
-    assert _count(info, f"setup complete: draft-18 ({kind})") == 2
-    assert _count(info, "MOQT send: Subscribe(") == 1
-    assert _count(info, "control message parsed: Subscribe(") == 1
-    assert _count(info, "control message parsed: Setup(") == 2
-    assert _count(info, "MOQT send: Setup(") == 2
-    assert _count(info, "MOQT send: RequestError(") == 1
-    # Each message logs once on each side.
-    assert (_count(info, "MOQT send: ")
-            == _count(info, "control message parsed: ") == 4)
+    assert _count(info, f"setup complete: draft-18 ({kind}) from ") == 2
+    assert info.count(_REFUSED) == 1
+    assert not [m for m in info if _WIRE in m or "MOQT send: " in m]
     assert not [m for m in info if any(s in m for s in _DEBUG_ONLY)]
+    assert _count(debug, "MOQT send: Subscribe(") == 1
+    assert _count(debug, f"{_WIRE}Subscribe(") == 1
+    assert _count(debug, f"{_WIRE}Setup(") == 2
+    assert _count(debug, "MOQT send: Setup(") == 2
+    assert _count(debug, "MOQT send: RequestError(") == 1
+    # Each message logs once on each side, and only there.
+    assert _count(debug, "MOQT send: ") == _count(debug, _WIRE) == 4
+    assert not [m for m in debug
+                if m.startswith("MOQT: handle ")]
+    parsed = [m for m in debug if _WIRE in m]
+    assert all(m.count("(") == m.count(")") for m in parsed), parsed
 
 
 @_TRANSPORTS
@@ -113,14 +122,69 @@ async def test_a_quiet_peer_session_logs_nothing_below_warning(use_quic):
     finally:
         server.close()
     info = records.at(logging.INFO)
-    # The server's view of the probe: its SETUP names probe/1. The probe's
-    # own SETUP send is the client side, which is not quiet.
-    assert not [m for m in info if "probe/1" in m
-                and not m.startswith("MOQT send: Setup(")]
+    assert not [m for m in info if "probe/1" in m]
     # Client side of both sessions, server side of the ordinary one only.
     assert _count(info, "setup complete: draft-18") == 3
-    assert _count(info, "control message parsed: Subscribe(") == 1
-    assert [m for m in debug.at(logging.DEBUG) if "probe/1" in m]
+    assert info.count(_REFUSED) == 1
+    # The server's view of the probe: its SETUP names probe/1.
+    assert [m for m in debug.at(logging.DEBUG)
+            if m.startswith(f"{_WIRE}Setup(") and "probe/1" in m]
+    assert _REFUSED in debug.at(logging.DEBUG)
+
+
+def _cancels(records, level):
+    return [m for m in records.at(level) if "cancelled by" in m]
+
+
+async def _until(cond, timeout=5.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not cond():
+        assert loop.time() < deadline, "timed out"
+        await asyncio.sleep(0.02)
+
+
+@_TRANSPORTS
+@pytest.mark.asyncio
+async def test_a_cancel_logs_info_only_while_the_session_is_open(use_quic):
+    """A SUBSCRIBE its subscriber ends mid-session logs its cancel at INFO;
+    one ended by the session's close logs it at DEBUG."""
+    port = _BASE_PORT + 6 + (not use_quic)
+    server = _server(port, use_quic)
+    peer = asyncio.get_running_loop().create_future()
+    server.register_session_handler(
+        lambda s: peer.done() or peer.set_result(s))
+    handle = await server.serve()
+    try:
+        with _captured(logging.DEBUG) as records:
+            client = MOQTClient("localhost", port, path="/",
+                                use_quic=use_quic, verify_tls=False,
+                                supported_drafts=18)
+            async with client.connect() as session:
+                await session.client_session_init()
+                pub = await asyncio.wait_for(peer, 5)
+                for name in ("a", "b"):
+                    PublishedTrack(pub, namespace="log/contract",
+                                   trackname=name, object_size=100,
+                                   group_size=10, rate=50).attach()
+                a = SubscribedTrack(session, "log/contract", "a")
+                await a.subscribe(timeout=5)
+                await SubscribedTrack(session, "log/contract",
+                                      "b").subscribe(timeout=5)
+                a.unsubscribe()
+                await _until(lambda: _cancels(records, logging.INFO))
+                await asyncio.sleep(0.2)
+                open_info = _cancels(records, logging.INFO)
+            await _until(lambda: pub._close_err is not None)
+            await asyncio.sleep(0.2)
+    finally:
+        handle.close()
+    # Each side logs the cancel of request 0 at INFO.
+    assert len(open_info) == 2 and all(
+        m.startswith("MOQT: request 0 cancelled by stream termination ")
+        for m in open_info), open_info
+    # Cancels the close causes (WT, when stream ends arrive first) are DEBUG.
+    assert _cancels(records, logging.INFO) == open_info
 
 
 @_TRANSPORTS

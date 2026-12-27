@@ -168,10 +168,10 @@ async def probe_endpoint(url, verify_tls=True):
             drafts.append(negotiated)
             arrow = ("" if draft_name == f"draft-{negotiated}"
                      else f" -> draft-{negotiated}")
-            logger.info(f"  {url} [{transport}] {draft_name}{arrow}: LIVE"
+            logger.info(f"PROBE: {url} [{transport}] {draft_name}{arrow}: LIVE"
                         f" (alpn={r['alpn']})")
         else:
-            logger.info(f"  {url} [{transport}] {draft_name}: {r['error']}")
+            logger.info(f"PROBE: {url} [{transport}] {draft_name}: {r['error']}")
 
     latency_ms = round((time.monotonic() - t0) * 1000)
     any_live = any(r["live"] for r in results)
@@ -243,11 +243,11 @@ async def probe_all(relays, last_probed, cached_results):
             to_probe.append(relay)
         else:
             remaining = int(interval - elapsed)
-            logger.debug(f"Skipping {rid}: next probe in {remaining}s")
+            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining}s")
             skipped.append(relay)
 
     if to_probe:
-        logger.info(f"Probing {len(to_probe)} relays "
+        logger.info(f"PROBE: probing {len(to_probe)} relays "
                      f"({len(skipped)} skipped)...")
         tasks = [probe_relay(relay) for relay in to_probe]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -262,7 +262,7 @@ async def probe_all(relays, last_probed, cached_results):
             else:
                 cached_results[rid] = result
     else:
-        logger.debug("All relays within their probe interval, skipping")
+        logger.debug("PROBE: all relays within their probe interval, skipping")
 
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -274,7 +274,7 @@ async def probe_all(relays, last_probed, cached_results):
             report["relays"][rid] = cached_results[rid]
 
     up = sum(1 for r in report["relays"].values() if r.get("live"))
-    logger.info(f"Done: {up}/{len(relays)} live")
+    logger.info(f"PROBE: done: {up}/{len(relays)} live")
     return report
 
 
@@ -284,7 +284,7 @@ async def run_loop():
     if relays_path.exists():
         relays = json.loads(relays_path.read_text())
     else:
-        logger.warning(f"No relays file at {RELAYS_FILE}, using defaults")
+        logger.warning(f"PROBE: no relays file at {RELAYS_FILE}, using defaults")
         relays = [
             {"id": "openmoq", "name": "OpenMoQ", "endpoints": [
                 {"url": "moqt://moqx-000.ci.openmoq.org:4433"},
@@ -307,12 +307,12 @@ async def run_loop():
         tmp = out.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, indent=2))
         tmp.rename(out)
-        logger.info(f"Wrote {out}")
+        logger.info(f"PROBE: wrote {out}")
 
         if PROBE_INTERVAL <= 0:
             break  # interval 0 = probe once and exit
 
-        logger.info(f"Next probe in {PROBE_INTERVAL}s")
+        logger.info(f"PROBE: next probe in {PROBE_INTERVAL}s")
         await asyncio.sleep(PROBE_INTERVAL)
 
 

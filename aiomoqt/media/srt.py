@@ -79,17 +79,17 @@ class SrtInput:
         if self.closed:
             return False
         if reason.startswith('unknown option'):
-            log.error('--ts %s: %s', self.name, reason)
+            log.error('SRT: --ts %s: %s', self.name, reason)
             return False
         if self._delivered:
             self._backoff = _BACKOFF_S[0]
         if self.listener and self._delivered:
             delay = 0.0
-            log.info('--ts %s: %s; waiting for a caller', self.name, reason)
+            log.info('SRT: --ts %s: %s; waiting for a caller', self.name, reason)
         else:
             delay = self._backoff
             self._backoff = min(delay * 2, _BACKOFF_S[1])
-            log.info('--ts %s: %s; reconnecting in %g s', self.name, reason, delay)
+            log.info('SRT: --ts %s: %s; reconnecting in %g s', self.name, reason, delay)
         self._delivered = False
         if delay and self._wake.wait(delay):
             return False

@@ -819,7 +819,7 @@ def test_a_relay_lane_counts_the_payload_that_expires():
     from aiomoqt.tools import moq_interop_relay as relay
     lane = object.__new__(relay._RelayLane)
     lane.dropped_payload = lane.expired_payload = 0
-    lane.may_expire = True
+    lane.may_expire, lane._too_far = True, False
     item = relay._item(1, True, 0, 0, b"x" * 70, None, 128, None, None)
     assert relay._RelayLane._expires(lane, item) is True
     assert (lane.dropped_payload, lane.expired_payload) == (70, 70)

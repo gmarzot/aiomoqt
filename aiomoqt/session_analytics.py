@@ -345,7 +345,7 @@ class AnalyticsOffer(AnalyticsTrack):
             await self.answered(session, timeout=OFFER_ANSWER_S)
         except MOQTRequestError as e:
             if e.error_code == RequestErrorCode.TIMEOUT and e.response is None:
-                logger.debug(f"session analytics PUBLISH unanswered: {e}")
+                logger.debug(f"ANALYTICS: session analytics PUBLISH unanswered: {e}")
                 return
             session._analytics_offer_refused(self, e)
         except Exception as e:

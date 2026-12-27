@@ -1296,7 +1296,7 @@ def test_a_source_pcr_step_is_counted_and_passes_unchanged(
     assert b''.join(o.payload for o in objs) == data[starts[0] * P:]
     assert [o.group for o in objs if o.key] == [0, 1, 2]
     assert p.pcr_steps == 1 and p.dropped == starts[0]
-    assert _steps(caplog) == [f"msfts: program-1: source PCR step {size} "
+    assert _steps(caplog) == [f"MSFTS: program-1: source PCR step {size} "
                               f"at 1.{(at - starts[1]) // 7}"]
 
 
@@ -1327,7 +1327,7 @@ def test_an_encoder_restart_passes_unchanged(caplog):
     assert b''.join(o.payload for o in objs) == (a + b)[ga[0][0] * P:]
     assert [(o.payload, o.key) for o in objs] == objects_of(a + b, groups, 7)
     assert p.pcr_steps == 1
-    assert _steps(caplog) == ["msfts: track: source PCR step -240 ms "
+    assert _steps(caplog) == ["MSFTS: track: source PCR step -240 ms "
                               "at 2.0"]
 
 

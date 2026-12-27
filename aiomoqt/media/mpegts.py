@@ -441,7 +441,7 @@ class TsDemuxer:
                 if self._pes.pop(pid, None) is not None:
                     self._skip.add(pid)
                 if self.cc_errors <= 3:
-                    logger.warning(f"mpegts: continuity gap on pid {pid}")
+                    logger.warning(f"TS: continuity gap on pid {pid}")
         self._cc[pid] = cc
         if pid == 0:
             self._pat(payload, pusi)
@@ -502,7 +502,7 @@ class TsDemuxer:
                 self._opus_channels = _opus_channels(desc)
             elif stype not in self.unsupported:
                 self.unsupported.add(stype)
-                logger.warning(f"mpegts: stream type {stype:#x} on pid "
+                logger.warning(f"TS: stream type {stype:#x} on pid "
                                f"{pid} ignored")
         self._set_videos(videos)
         self.audio_pid = audio
@@ -541,7 +541,7 @@ class TsDemuxer:
             self._ended.discard(pid)
             self._skip.add(pid)
             self.eager_video = False
-            logger.warning("mpegts: video PES continued past a stuffed "
+            logger.warning("TS: video PES continued past a stuffed "
                            "packet; units now complete at the next PES")
             return
         elif pid in self._skip or pid not in self._pes:

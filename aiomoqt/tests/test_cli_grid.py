@@ -346,6 +346,20 @@ def test_analytics_flags_are_the_grid_group(tool, group):
     assert flags == want
 
 
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_flag_is_the_grid_group(tool):
+    """--session-analytics on the media tools: the grid's, long only, off
+    by default, as aiomoqt-relay's flag of that name is."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "session_analytics"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_session_analytics) == [("--session-analytics",)]
+    assert acts[0].default is False and acts[0].nargs == 0
+    relay = [a for a in _parser_actions("moq_interop_relay")
+             if a.dest == "session_analytics"]
+    assert relay[0].option_strings == ["--session-analytics"]
+    assert relay[0].nargs == 0
+
+
 def test_load_sim_draft_takes_a_draft_list():
     acts = [a for a in _parser_actions("load_sim") if a.dest == "draft"]
     assert acts[0].type("22,20") == [22, 20]

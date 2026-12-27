@@ -196,7 +196,7 @@ async def test_a_slow_subscriber_sheds_groups_without_holding_up_others(
     # The slow one shed whole groups; the first episode logs a WARNING.
     assert shed > 0 and sheds >= 1, (shed, sheds)
     warned = [r for r in caplog.records
-              if "/video request" in r.getMessage()
+              if "track=video request" in r.getMessage()
               and "resetting groups below" in r.getMessage()]
     assert len(warned) == 1, [r.getMessage() for r in warned]
     resets = {k: code for k, (clean, code) in slow.ends.items() if not clean}

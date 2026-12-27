@@ -374,7 +374,7 @@ async def test_a_returning_publisher_below_the_track_restarts_it(
     assert got == _locs(range(12)) + _locs(range(4))
     lines = [r.getMessage() for r in caplog.records
              if 'restarted' in r.getMessage()]
-    assert lines == ['MsftsFeeds: t: publisher restarted at group 0 below '
+    assert lines == ['MEDIA: t: publisher restarted at group 0 below '
                      'group 11']
 
 

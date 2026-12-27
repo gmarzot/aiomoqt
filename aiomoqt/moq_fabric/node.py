@@ -191,7 +191,7 @@ def save_subscribe_seqs(path: str,
                 f.write(f"{scope} {h} {epoch} {seq}\n")
         os.replace(tmp, path)
     except OSError as e:
-        log.debug(f"fabric: subscribe sequences not saved to {path}: {e}")
+        log.debug(f"MESH: subscribe sequences not saved to {path}: {e}")
         try:
             os.remove(tmp)
         except OSError:
@@ -597,7 +597,7 @@ class FabricTrack:
             return
         cut = self._end_streams(session_id, sns_id, reset=True)
         self.drain_cut += cut
-        log.warning(f"fabric: track 0x{self.fullname_hash:016x} session "
+        log.warning(f"MESH: track 0x{self.fullname_hash:016x} session "
                     f"{session_id}: {cut} stream(s) still open "
                     f"{DRAIN_MAX_S:g}s after its subscribers moved; reset")
         self._take_over(session_id, sns)
@@ -922,7 +922,7 @@ class FabricNode:
     # -- lifecycle ---------------------------------------------------
 
     async def start(self) -> None:
-        log.info(f"fabric: node {node_id_format(self.node_id)} "
+        log.info(f"MESH: node {node_id_format(self.node_id)} "
                  f"contact={self.local.contact!r} metric={self.local.metric} "
                  f"listen={self.listen_text() or 'off'} "
                  f"peers={','.join(_addr_text(h, p) for h, p in self.peers) or '-'}")
@@ -1012,13 +1012,13 @@ class FabricNode:
             except Exception as e:
                 self.dial_failures[peer] += 1
                 if not failing:
-                    log.info(f"fabric: dial {peer} failed: "
+                    log.info(f"MESH: dial {peer} failed: "
                              f"{type(e).__name__}: {e}; retrying every "
                              f"{self.redial_interval:g}s")
                     self._record("dial_failed", peer=peer,
                                  error=f"{type(e).__name__}: {e}")
                 else:
-                    log.debug(f"fabric: dial {peer} failed again: {e}")
+                    log.debug(f"MESH: dial {peer} failed again: {e}")
                 failing = True
             if self._stopping:
                 break
@@ -1064,7 +1064,7 @@ class FabricNode:
             proto.accepted_host = addr[0] if addr else None
         self.sessions[sid] = session
         self._protocols[sid] = proto
-        log.debug(f"fabric: QUIC up {session.tag} alpn={session.alpn} "
+        log.debug(f"MESH: QUIC up {session.tag} alpn={session.alpn} "
                   f"origin={'dialed' if proto.dialer else 'accepted'}")
         self._record("quic_up", session,
                      origin="dialed" if proto.dialer else "accepted",
@@ -1106,7 +1106,7 @@ class FabricNode:
 
     def _refuse_channel(self, session: PeerSession, stream_id: int) -> None:
         """This node serves no channels: the sender is told to stop."""
-        log.debug(f"fabric: {session.tag} node channel {stream_id} refused")
+        log.debug(f"MESH: {session.tag} node channel {stream_id} refused")
         self.stop_stream(session.id, stream_id)
 
     def stop_stream(self, session_id: int, stream_id: int) -> None:
@@ -1118,7 +1118,7 @@ class FabricNode:
             proto._quic.stop_stream(stream_id, 0)
         except (AssertionError, AttributeError, BufferError,
                 ConnectionError) as e:
-            log.debug(f"fabric: stream {stream_id} stop: {e!r}")
+            log.debug(f"MESH: stream {stream_id} stop: {e!r}")
 
     def _on_datagram(self, proto: _PeerProtocol,
                      event: DatagramFrameReceived) -> None:
@@ -1152,12 +1152,12 @@ class FabricNode:
     def _event(self, session: PeerSession, ev: SessionEvent) -> None:
         if ev.kind == "connected":
             self.sample_srtt(session)
-            log.info(f"fabric: connected {session.tag} "
+            log.info(f"MESH: connected {session.tag} proto={session.alpn} "
                      f"origin={'dialed' if session.dialer else 'accepted'} "
                      f"{describe(ev.body)} connect_ms={session.connect_ms}")
             self._sync(session)
         elif ev.kind == "connect_error":
-            log.warning(f"fabric: {session.tag} CONNECT refused, "
+            log.warning(f"MESH: {session.tag} CONNECT refused, "
                         f"code {ev.body.code}; closing, to redial")
         self._record(ev.kind, session, ev.stamp, **event_fields(ev))
         if ev.kind == "connect_error":
@@ -1259,7 +1259,7 @@ class FabricNode:
         subs = [rec.body for rec in session.subscribes.values()]
         nodes = list(session.nodes)
         ev = session.close(reason)
-        log.info(f"fabric: closed {session.tag} "
+        log.info(f"MESH: closed {session.tag} proto={session.alpn} "
                  f"node={node_id_format(session.remote.node_id) if session.remote else '-'} "
                  f"{ev.note}")
         self._record("closed", session, ev.stamp, note=ev.note)
@@ -1410,7 +1410,7 @@ class FabricNode:
                      scope=track.scope_id,
                      hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
                      nodes=[node_id_format(n) for n in sns.nodes])
-        log.info(f"fabric: track 0x{track.fullname_hash:016x} session "
+        log.info(f"MESH: track 0x{track.fullname_hash:016x} session "
                  f"{session_id}: sns {sns.sns_id} withdrawn")
         if session is not None and session.state == "connected":
             session.send(MsgType.SNS_WD, sns)
@@ -1446,7 +1446,7 @@ class FabricNode:
         session = self.sessions.get(session_id)
         if session is None or session.state != "connected":
             return
-        log.info(f"fabric: {session.tag} metric "
+        log.info(f"MESH: {session.tag} metric "
                  f"{self.advertised_metric(session_id)} (was {before})")
         self._record("metric", session,
                      metric=self.advertised_metric(session_id), was=before)
@@ -1521,7 +1521,7 @@ class FabricNode:
             self._redial.discard(key)
             if key in self.peers:
                 continue
-            log.info(f"fabric: dialing peer {_addr_text(*key)}, its "
+            log.info(f"MESH: dialing peer {_addr_text(*key)}, its "
                      f"accepted session closed")
             self.peers.append(key)
             if self._started:
@@ -1536,7 +1536,7 @@ class FabricNode:
         applies to every session to the peer."""
         key = (host, int(port))
         if key in self.peers:
-            log.warning(f"fabric: duplicate peer {_addr_text(*key)}")
+            log.warning(f"MESH: duplicate peer {_addr_text(*key)}")
             return False
         if metric is not None:
             self._peer_metric[key] = metric
@@ -1725,7 +1725,7 @@ class FabricNode:
         stored = [a for a in self._announces.values()
                   if a.track == (scope_id, h)]
         if any(a.encoding != encoding for a in stored):
-            log.warning(f"fabric: announce {track_text(ns, nm)} in encoding "
+            log.warning(f"MESH: announce {track_text(ns, nm)} in encoding "
                         f"{encoding} ignored; it uses {stored[0].encoding}")
             return None
         ann = AnnounceInfo(self.node_id, h, ns, nm,

@@ -1486,7 +1486,7 @@ async def test_fanout_switched_off_and_on_mid_run_loses_nothing(
     for audio in on[0].audio + off[0].audio:
         assert audio == want
     lines = [r.getMessage() for r in caplog.records
-             if r.getMessage().startswith("relay: fanout")]
-    assert lines[0].startswith("relay: fanout off, "), lines
-    assert lines[1:] == ["relay: fanout on"], lines
+             if r.getMessage().startswith("RELAY: fanout")]
+    assert lines[0].startswith("RELAY: fanout off, "), lines
+    assert lines[1:] == ["RELAY: fanout on"], lines
 

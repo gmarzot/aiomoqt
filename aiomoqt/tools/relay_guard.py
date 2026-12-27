@@ -518,13 +518,13 @@ class RelayGuard:
     def _log(self, key: str, reason: str, wall: float) -> None:
         verb = "refused" if self.enforce else "would refuse"
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(f"relay: guard {verb} {key}: {reason}")
+            logger.debug(f"RELAY: guard {verb} {key}: {reason}")
         seen = self._logged.get((key, reason))
         if seen is None:
             self._logged[(key, reason)] = [wall, 0]
-            logger.info(f"relay: guard {verb} {key}: {reason}")
+            logger.info(f"RELAY: guard {verb} {key}: {reason}")
         elif wall - seen[0] >= LOG_EVERY_S:
-            logger.info(f"relay: guard {verb} {key}: {reason} "
+            logger.info(f"RELAY: guard {verb} {key}: {reason} "
                         f"({seen[1] + 1} in {wall - seen[0]:.0f} s)")
             seen[0], seen[1] = wall, 0
         else:
@@ -546,7 +546,7 @@ class RelayGuard:
         self._mtime = mtime
         if mtime is None:
             if self.allow or self.deny or force:
-                logger.info(f"relay: guard: no access file "
+                logger.info(f"RELAY guard: no access file "
                             f"{self.access_file}: no allow or deny entries")
             self._apply(NetSet(), NetSet(), 0)
             return True
@@ -554,11 +554,11 @@ class RelayGuard:
             allow, deny, skipped = load_access(self.access_file)
         except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
             self.rules_error = str(e)
-            logger.warning(f"relay: guard: access file {self.access_file}: "
+            logger.warning(f"RELAY guard: access file {self.access_file}: "
                            f"{e}; keeping the previous entries")
             return False
         self._apply(allow, deny, skipped)
-        logger.info(f"relay: guard: access file loaded, {len(allow)} allow, "
+        logger.info(f"RELAY guard: access file loaded, {len(allow)} allow, "
                     f"{len(deny)} deny")
         return True
 
@@ -720,7 +720,7 @@ class RelayGuard:
                     await asyncio.to_thread(_write_private, self.report_path,
                                             dict(report, generated=self.wall()))
             except Exception:
-                logger.exception("relay: guard tick failed")
+                logger.exception("RELAY: guard tick failed")
             await asyncio.sleep(TICK_S)
 
 

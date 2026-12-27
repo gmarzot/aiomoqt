@@ -695,7 +695,7 @@ def test_tools_pass_the_client_certificate_through(pki, tmp_path):
         assert rc != 0 or objects_received(out) == 0, out
         time.sleep(2.5)
         text = log.read_text()
-        assert "watchdog probe failed" not in text, text
+        assert "watchdog: probe failed" not in text, text
         assert proc.poll() is None, text
     finally:
         if pub is not None:

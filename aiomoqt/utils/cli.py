@@ -62,6 +62,10 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   aiomoqt-relay's --session-analytics, its Metric Reports to
                   each session, or --collect-session-analytics, those it
                   collects from each client
+session analytics --session-analytics (long only), on clients: serve this
+                  end's `.session/analytics` (d18+), as aiomoqt-relay's
+                  flag of that name does, follow the relay's and answer
+                  its report request (PUBLISH, or its SUBSCRIBE served)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
@@ -721,6 +725,17 @@ def add_session_metrics(p):
                         'second on the provisional .session/metrics track, '
                         'and subscribe to the peer\'s. Direct sessions only: '
                         'a relay refuses it.')
+
+
+def add_session_analytics(p):
+    p.add_argument('--session-analytics', action='store_true',
+                   help='Experimental, d18+: serve this end\'s Metric '
+                        'Reports (draft-marzot-moq-client-analytics) on '
+                        'its .session/analytics track, and follow the '
+                        'relay\'s to answer its report request (aiomoqt-'
+                        'relay --collect-session-analytics): the sets and '
+                        'interval asked for, PUBLISHed when asked, else to '
+                        'the relay\'s SUBSCRIBE. Default: off')
 
 
 def _goaway_follow(value):

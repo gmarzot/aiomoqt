@@ -218,40 +218,42 @@ def sock():
 
 
 async def test_http_and_stream(store, tmp_path, sock):
-    server = api.Server(store, static=None)
-    srv = await asyncio.start_unix_server(server.handle, sock)
-    try:
-        r, w, head = await request(sock, b"GET /api/relay HTTP/1.1\r\nHost: x\r\n\r\n")
-        assert head.startswith("HTTP/1.1 200") and "Cache-Control: max-age=1" in head
-        n = int(next(x for x in head.split("\r\n") if x.startswith("Content-Length")).split()[1])
-        assert json.loads(await r.readexactly(n))["relay"]["port"] == 4443
-        w.write(b"POST /api/relay HTTP/1.1\r\n\r\n")
-        assert (await r.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 405")
-        w.close()
-        _, w, head = await request(sock, b"GET /private/api/days HTTP/1.0\r\n\r\n")
-        assert head.startswith("HTTP/1.1 200") and "private" in head
-        w.close()
+    # A stall fails at the await that stalled, not at pytest's per-test timeout.
+    async with asyncio.timeout(30):
+        server = api.Server(store, static=None)
+        srv = await asyncio.start_unix_server(server.handle, sock)
+        try:
+            r, w, head = await request(sock, b"GET /api/relay HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert head.startswith("HTTP/1.1 200") and "Cache-Control: max-age=1" in head
+            n = int(next(x for x in head.split("\r\n") if x.startswith("Content-Length")).split()[1])
+            assert json.loads(await r.readexactly(n))["relay"]["port"] == 4443
+            w.write(b"POST /api/relay HTTP/1.1\r\n\r\n")
+            assert (await r.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 405")
+            w.close()
+            _, w, head = await request(sock, b"GET /private/api/days HTTP/1.0\r\n\r\n")
+            assert head.startswith("HTTP/1.1 200") and "private" in head
+            w.close()
 
-        r, w, head = await request(sock, f"GET /api/relay/stream?ns={NS} HTTP/1.1\r\n\r\n".encode())
-        assert "text/event-stream" in head
-        assert await r.readuntil(b"\n\n") == b"retry: 2000\n\n"
-        first = json.loads((await r.readuntil(b"\n\n"))[6:])
-        assert first["tracks"]["ns"] == NS and len(first["relay"]["history"]["t"]) == api.TAIL
-        server.hub.tick()
-        assert await r.readuntil(b"\n\n") == api.Hub.PING
-        write(tmp_path / "status.json", status(time.time() + 2, samples=6))
-        server.hub.tick()
-        nxt = json.loads((await r.readuntil(b"\n\n"))[6:])
-        assert nxt["relay"]["history"]["t"][-1] == first["relay"]["history"]["t"][-1] + 2
-        w.close()
+            r, w, head = await request(sock, f"GET /api/relay/stream?ns={NS} HTTP/1.1\r\n\r\n".encode())
+            assert "text/event-stream" in head
+            assert await r.readuntil(b"\n\n") == b"retry: 2000\n\n"
+            first = json.loads((await r.readuntil(b"\n\n"))[6:])
+            assert first["tracks"]["ns"] == NS and len(first["relay"]["history"]["t"]) == api.TAIL
+            server.hub.tick()
+            assert await r.readuntil(b"\n\n") == api.Hub.PING
+            write(tmp_path / "status.json", status(time.time() + 2, samples=6))
+            server.hub.tick()
+            nxt = json.loads((await r.readuntil(b"\n\n"))[6:])
+            assert nxt["relay"]["history"]["t"][-1] == first["relay"]["history"]["t"][-1] + 2
+            w.close()
 
-        (tmp_path / "status.json").unlink()
-        _, w, head = await request(sock, b"GET /api/relay HTTP/1.1\r\n\r\n")
-        assert head.startswith("HTTP/1.1 503")
-        w.close()
-    finally:
-        srv.close()
-        await srv.wait_closed()
+            (tmp_path / "status.json").unlink()
+            _, w, head = await request(sock, b"GET /api/relay HTTP/1.1\r\n\r\n")
+            assert head.startswith("HTTP/1.1 503")
+            w.close()
+        finally:
+            srv.close()
+            await srv.wait_closed()
 
 
 async def test_peer_log_unreadable_is_503(tmp_path):

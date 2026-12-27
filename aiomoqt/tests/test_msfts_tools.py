@@ -378,7 +378,7 @@ async def test_an_encoder_restart_over_udp_passes_unchanged(
     lines = [r.getMessage() for r in caplog.records
              if 'source PCR step' in r.getMessage()]
     assert len(lines) == 1, lines
-    assert lines[0].startswith('msfts: program-1: source PCR step -')
+    assert lines[0].startswith('MSFTS: program-1: source PCR step -')
     stats = [ln for ln in capsys.readouterr().out.splitlines()
              if '[pub ' in ln]
     assert stats and 'pcr steps 1' in stats[-1], stats[-1:]
