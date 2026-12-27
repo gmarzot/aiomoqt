@@ -86,9 +86,9 @@ SUBSCRIPTIONS = Table("subscriptions", (
     ("queued", "q"), ("sent_objects", "q"), ("sent_bytes", "q"),
     ("objects_sent", "q"), ("bytes_sent", "q"), ("largest_group", "q"),
     ("largest_object", "q"), ("dropped_payload", "q"),
-    ("expired_payload", "q"), ("stall_time", "d"), ("groups_sent", "q"),
+    ("expired_payload", "q"), ("stall_time", "d"), ("streams_opened", "q"),
     ("streams_reset", "q"), ("publisher_priority", "q"),
-    ("datagrams", "?")))
+    ("datagrams", "?"), ("subgroups", "?")))
 FEEDS = Table("feeds", (
     ("track", "q"), ("session", "q"), ("addr", "s"), ("serving", "?"),
     ("won", "q"), ("copies", "q"), ("lag_ms", "d")))
@@ -411,8 +411,8 @@ class Recorder:
                  tx, objects, shed, sheds, expired, stalls, stalled_s,
                  shed_bytes, queued, sent_objects, sent_bytes, objects_sent,
                  bytes_sent, largest, dropped_payload, expired_payload,
-                 stall_time, groups_sent, streams_reset, pub_prio, dgrams,
-                 _) = subs[j]
+                 stall_time, opened, streams_reset, pub_prio, dgrams,
+                 several, _) = subs[j]
                 add((ti, sid, NI if n is None else n, rid, forward, prio,
                      NI if order is None else order, lane, nbytes, replay,
                      tx, objects, shed, sheds, expired, stalls, stalled_s,
@@ -421,8 +421,8 @@ class Recorder:
                      NI if largest is None else largest[0],
                      NI if largest is None else largest[1],
                      dropped_payload, expired_payload, stall_time,
-                     groups_sent, streams_reset,
-                     NI if pub_prio is None else pub_prio, dgrams))
+                     opened, streams_reset,
+                     NI if pub_prio is None else pub_prio, dgrams, several))
                 if len(chunk) == ROWS_PER_LOOK:
                     rows.extend(chunk)
                     chunk.clear()

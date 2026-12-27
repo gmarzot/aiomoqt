@@ -125,13 +125,15 @@ class DownRec(NamedTuple):
     dropped_payload: int = 0
     expired_payload: int = 0
     stall_time: float = 0.0
-    # Groups with a subgroup stream opened to it, and streams reset.
-    groups_sent: int = 0
+    # Subgroup streams opened to it, and reset.
+    streams_opened: int = 0
     streams_reset: int = 0
     # The track's publisher priority, None for several or with datagrams;
-    # whether any of its objects arrived as datagrams.
+    # whether any of its objects arrived as datagrams, and any group on
+    # several subgroup streams.
     publisher_priority: Optional[int] = None
     datagrams: bool = False
+    subgroups: bool = False
     # Its `.session/analytics` set id and fixed members.
     fixed: Optional[tuple] = None
 
@@ -506,15 +508,12 @@ class RelaySampler:
                     else (d.objects_sent, d.bytes_sent))
         else:
             sent = (0, 0)
-        groups = resets = 0
-        prio, dgrams = None, False
+        opened, resets = 0, d.streams_reset
+        prio, dgrams, several = None, False, False
         if t is not None:
-            c = t._tx_counts.get(id(d.session))
-            if c is not None:
-                before = d.tx_before
-                groups = max(0, c[0] - before[0])
-                resets = max(0, c[1] - before[1])
-            dgrams = t._datagrams
+            opened = max(0, t._sent_streams.get(id(d.session), 0)
+                         - d.streams_before - d.fill_streams)
+            dgrams, several = t._datagrams, t._subgroups
             if not dgrams and t._prio_in != -1:
                 prio = t._prio_in
         lane = d.lane
@@ -523,8 +522,8 @@ class RelaySampler:
                 key, id(d.session), n, d.request_id, d.forward, d.priority,
                 d.group_order, False, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0 if queued else None, sent[0], sent[1], d.objects_sent,
-                d.bytes_sent, d.largest_sent, 0, 0, 0.0, groups, resets,
-                prio, dgrams, fixed))
+                d.bytes_sent, d.largest_sent, 0, 0, 0.0, opened, resets,
+                prio, dgrams, several, fixed))
         return _new(DownRec, (
             key, id(d.session), n, d.request_id, d.forward, d.priority,
             d.group_order, True, lane.bytes, lane.replay_bytes,
@@ -535,7 +534,7 @@ class RelaySampler:
             self.relay._queued_payload(lane) if queued else None, sent[0],
             sent[1], d.objects_sent, d.bytes_sent, d.largest_sent,
             lane.dropped_payload, lane.expired_payload, lane.stall_time,
-            groups, resets, prio, dgrams, fixed))
+            opened, resets, prio, dgrams, several, fixed))
 
     def _track(self, s: Sample, t, key, names, first: int, count: int,
                forwarding: int, want: _Want, now: float,

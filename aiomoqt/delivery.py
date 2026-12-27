@@ -1497,8 +1497,13 @@ class SendLane:
     prefix = ""
     write_through = True
     # Index of an object item's payload: with one, the payload of objects
-    # shed or expired is counted in dropped_payload and expired_payload.
+    # shed is counted in dropped_payload.
     payload_at: Optional[int] = None
+    # Counters of rare events, class attributes until first set: more
+    # instance attributes cost the send path its specialized attribute
+    # loads.
+    dropped_payload = 0          # payload of the objects shed
+    stall_time = 0.0             # seconds in stall episodes that ended
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1520,9 +1525,6 @@ class SendLane:
         self.shed_bytes = 0      # bytes shed, the transport's included
         self.sheds = 0           # shed episodes
         self.expired = 0         # objects past the delivery timeout (§8)
-        self.dropped_payload = 0  # payload of the objects shed or expired
-        self.expired_payload = 0  # of them expired
-        self.stall_time = 0.0    # seconds in stall episodes that ended
         # False while the peer's Forward State is 0 (§5.1): nothing is
         # sent, and the lane resumes at a later group.
         self.gate = True
@@ -2069,11 +2071,6 @@ class SendLane:
                     # §8: not sent; on a stream the group is not resumed.
                     self.expired += 1
                     self.shed_bytes += item[1]
-                    at = self.payload_at
-                    if at is not None:
-                        n = len(item[at] or b"")
-                        self.dropped_payload += n
-                        self.expired_payload += n
                     if (writer.expire(gid, True)
                             if item[7] is SUBGROUP_START
                             else writer.expire(gid)):

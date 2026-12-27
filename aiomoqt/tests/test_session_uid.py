@@ -300,14 +300,16 @@ def _track(*subs):
         downstream=[SimpleNamespace(
             session=s, lane=lane, request_id=0, forward=True, priority=128,
             group_order=None, objects_sent=0, bytes_sent=0,
-            largest_sent=None, report_fixed=None, tx_before=(0, 0))
+            largest_sent=None, report_fixed=None, streams_before=0,
+            fill_streams=0, streams_reset=0)
             for s, lane in subs],
         _lanes=(), _shed_done=0, _dropped_done=0, _expired_done=0,
         _dropped_payload_done=0, _expired_payload_done=0, _relay_out_done=0,
         _bytes_in=0, _bytes_out=0, _objects_in=0, _objects_out=0,
         _groups_in=0, _groups_seen=0, _groups_done=0, _resets_in=0,
         _copies_done=0, _repairs=0, _streamed=False, _datagrams=False,
-        _prio_in=None, _tx_counts={}, _drops=0, created=0.0, finished=False,
+        _prio_in=None, _subgroups=False, _sent_streams={}, _drops=0,
+        created=0.0, finished=False,
         pending_publish=None, paused=False, active=False, upstream=None,
         _peak_subs=0, _fetches=0, _fetch_bytes={"cache": 0, "upstream": 0},
         largest=None, _cache=SimpleNamespace(groups=lambda: (), payload=0),
