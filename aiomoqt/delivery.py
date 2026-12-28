@@ -469,7 +469,7 @@ class HeadTrace:
             elif now - opened < self.GIVE_UP_S:
                 loop.call_later(self.POLL_S, check)
             else:
-                data_log.info(f"head {self.name} g{group_id} to "
+                data_log.info(f"TRACK head: {self.name} g{group_id} to "
                               f"{_peer(session)}: {size} B not taken into "
                               f"packets within {self.GIVE_UP_S:g} s")
 
@@ -486,7 +486,7 @@ class HeadTrace:
                  + f".{int(wall * 1000) % 1000:03d}Z")
         pacing, rtt = after.get("pacing_rate"), after.get("rtt")
         data_log.info(
-            f"head {self.name} g{group_id} to {_peer(session)}: {size} B "
+            f"TRACK head: {self.name} g{group_id} to {_peer(session)}: {size} B "
             f"made {stamp}, stream open +{(opened - made) * 1e3:.1f} ms, "
             f"in packets +{(now - made) * 1e3:.1f} ms; cwin "
             f"{kb(before, 'cwin')}->{kb(after, 'cwin')} KB, in flight "
@@ -512,7 +512,7 @@ def _stream_released(session) -> Optional[Callable[[int], bool]]:
     fn = getattr(getattr(session, "_quic", None), "stream_released", None)
     if fn is None and not _unenforced_logged:
         _unenforced_logged = True
-        logger.info("transport has no stream_released(): "
+        logger.info("TRACK: transport has no stream_released(): "
                     "SUBGROUP_DELIVERY_TIMEOUT is not enforced")
     return fn
 
@@ -864,7 +864,7 @@ class SubgroupTimer:
                 done = True
             if not done:
                 self.expired += 1
-                data_log.debug(f"stream {sid}: subgroup delivery timeout, "
+                data_log.debug(f"MOQT: stream {sid}: subgroup delivery timeout, "
                                f"reset")
                 self.session.stream_reset(sid,
                                           StreamResetCode.DELIVERY_TIMEOUT,
@@ -1089,8 +1089,12 @@ class SubgroupDelivery:
         epoch = self._epoch
         try:
             if self.mapping is StreamMapping.DATAGRAM:
-                data = self._datagram_bytes(
-                    group_id, object_id, payload, extensions, encoded)
+                if end_of_group:
+                    data = self._end_datagram_bytes(
+                        group_id, object_id, payload, extensions, encoded)
+                else:
+                    data = self._datagram_bytes(
+                        group_id, object_id, payload, extensions, encoded)
                 limit = self.session.datagram_max_payload()
                 if len(data) > limit:
                     raise DatagramTooLarge(len(data), limit)
@@ -1241,6 +1245,29 @@ class SubgroupDelivery:
             _cache(encoded, key, extensions, data)
         return data
 
+    def _end_datagram_bytes(self, group_id: int, object_id: int,
+                            payload: bytes, extensions,
+                            encoded: Optional[list]) -> bytes:
+        """The group's last object as this peer's datagram, its
+        END_OF_GROUP bit set; shared under its own key."""
+        key = None
+        if encoded is not None and self._datagrams_shared:
+            # _datagram_key()'s fields and the bit, in one tuple.
+            prof = self._prof
+            key = (self.track_alias, self.priority,
+                   prof is not None and prof.vi64, True)
+            data = _cached(encoded, key, extensions)
+            if data is not None:
+                return data
+        data = ObjectDatagram(
+            track_alias=self.track_alias, group_id=group_id,
+            object_id=object_id, publisher_priority=self.priority,
+            extensions=extensions, end_of_group=True,
+            payload=payload).serialize(prof=self._prof).data
+        if key is not None:
+            _cache(encoded, key, extensions, data)
+        return data
+
     @staticmethod
     def _object_bytes(hdr: SubgroupHeader, object_id: int, payload: bytes,
                       extensions, encoded: Optional[list]) -> bytes:
@@ -1263,6 +1290,11 @@ class SubgroupDelivery:
     def open_group(self) -> Optional[int]:
         """Group ID of the open PER_GROUP stream, None when none is."""
         return None if self._header is None else self._header.group_id
+
+    def stopped(self, group_id: int) -> bool:
+        """True when `group_id`'s stream was stopped or reset, so that the
+        group's further objects are dropped."""
+        return group_id == self._stopped_group
 
     def reset_group(self, code: int = StreamResetCode.CANCELLED) -> None:
         """Reset the open group stream: the group is truncated, and a FIN
@@ -1462,8 +1494,16 @@ class SendLane:
     """
 
     log = logger
-    prefix = ""
+    prefix = "TRACK: "
     write_through = True
+    # Index of an object item's payload: with one, the payload of objects
+    # shed is counted in dropped_payload.
+    payload_at: Optional[int] = None
+    # Counters of rare events, class attributes until first set: more
+    # instance attributes cost the send path its specialized attribute
+    # loads.
+    dropped_payload = 0          # payload of the objects shed
+    stall_time = 0.0             # seconds in stall episodes that ended
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1612,6 +1652,9 @@ class SendLane:
         if floor is not None and gid < floor:
             if cost and self.gate:
                 self.shed += 1
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
             return False
         bound = self.bound
         if live and bound:
@@ -1708,7 +1751,7 @@ class SendLane:
     def _expires(self, item) -> bool:
         """`item` is past the deadline: drop it (§8), else the peer is too
         far behind."""
-        if not self.may_expire:
+        if not self.may_expire and not self._too_far:
             self._too_far_behind(
                 f"{time.monotonic() - item[3]:.2f} s behind (limit "
                 f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "
@@ -1798,6 +1841,9 @@ class SendLane:
             if count and item[1]:
                 self.shed += 1
                 self.shed_bytes += item[1]
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
         self.items = kept
 
     def _skip(self, gid, count: bool = True) -> None:
@@ -1877,9 +1923,10 @@ class SendLane:
     def _exit(self) -> None:
         if self._stalled:
             self._stalled = False
+            stalled = time.monotonic() - self._moved_at
+            self.stall_time += stalled
             self.log.info(f"{self.prefix}lane ended stalled after "
-                          f"{time.monotonic() - self._moved_at:.0f}s: "
-                          f"{self._who()}")
+                          f"{stalled:.0f}s: {self._who()}")
 
     def _who(self) -> str:
         return (f"lane {self.name} alias="
@@ -1899,6 +1946,7 @@ class SendLane:
         if self.done != self._seen or not (self.busy or self.items):
             if self._stalled:
                 self._stalled = False
+                self.stall_time += now - self._moved_at
                 self.log.info(f"{self.prefix}lane resumed after "
                               f"{now - self._moved_at:.0f}s: {self._who()}")
             self._seen, self._moved_at = self.done, now
@@ -1922,13 +1970,13 @@ class SendLane:
         """A send raised. True resumes at the next group; False ends the
         lane."""
         if isinstance(error, DatagramTooLarge):
-            self.log.error(f"Fanout: {self._who()}: {error}")
+            self.log.error(f"{self.prefix}fanout {self._who()}: {error}")
             if self.on_fatal is not None:
                 self.on_fatal(error)
             return False
         if isinstance(error, asyncio.CancelledError):
             return False
-        self.log.warning(f"Fanout: {self._who()} write failed; resuming "
+        self.log.warning(f"{self.prefix}fanout {self._who()} write failed; resuming "
                          f"at the next group", exc_info=error)
         try:
             self.writer.reset_group()

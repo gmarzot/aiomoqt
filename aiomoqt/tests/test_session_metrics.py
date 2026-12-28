@@ -4,6 +4,7 @@ subscribed, opt-in, d18+; every other `.session` request is refused."""
 import asyncio
 import contextlib
 from collections import OrderedDict
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,8 @@ from aiomoqt.messages.namespace import (
     PublishNamespace, SubscribeNamespace, SubscribeTracks,
 )
 from aiomoqt.server import MOQTServer
-from aiomoqt.session_metrics import METRICS_NAME, SNAPSHOT_FIELDS
+from aiomoqt.session_metrics import (METRICS_NAME, SNAPSHOT_FIELDS, _Rates,
+                                     snapshot)
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.types import MOQTMessageType, MOQTRequestError, RequestErrorCode
@@ -417,3 +419,15 @@ async def test_sub_media_metrics_follow_a_returning_publisher():
     assert old.cancelling() or old.cancelled()
     assert metrics.nested() == {"local": {"t_ms": 2}, "peer": {"t_ms": 1}}
     metrics.close()
+
+
+@pytest.mark.parametrize("pq, mtu", [({"send_mtu": 1440, "rtt": 900}, 1440),
+                                     ({"rtt": 900}, None)],
+                         ids=["reported", "absent"])
+def test_the_snapshot_has_the_send_mtu_aiopquic_reports(pq, mtu):
+    session = SimpleNamespace(
+        _path_stats=lambda: pq, negotiated_draft=22, _is_wt=False,
+        _metrics_track=None, _analytics_track=None, _requests={},
+        _published_tracks={})
+    snap = snapshot(session, _Rates())
+    assert snap.get("send_mtu") == mtu and snap["rtt_us"] == 900

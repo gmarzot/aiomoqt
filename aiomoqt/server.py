@@ -1,14 +1,16 @@
 import asyncio
 import errno
 import socket
+import ssl
 import weakref
 from asyncio.futures import Future
-from typing import (Any, Callable, Coroutine, Iterable, List, Optional,
-                    Tuple, Union)
+from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Optional,
+                    Protocol, Tuple, Union)
 
 from aiopquic.asyncio.server import serve as aiopquic_serve
 from aiopquic.asyncio.dispatch import serve_dispatch
 from aiopquic.asyncio.webtransport import serve_webtransport
+from aiopquic._binding._transport import TransportContext
 from aiopquic.quic.configuration import QuicConfiguration
 
 from .cat import CatAuth
@@ -26,6 +28,23 @@ _WILDCARDS = (None, "", "::", "0.0.0.0")
 
 # Seconds between checks for new sessions to close while close_sessions waits.
 _CLOSE_POLL_S = 0.05
+
+
+class Admission(Protocol):
+    """MOQTServer(admission=): admits or refuses sessions and requests."""
+
+    def admit_session(self, session: Any,
+                      options: Dict) -> Optional[Tuple[int, str]]:
+        """At SETUP: None admits; (session close code, reason) refuses."""
+
+    def request_check(self, session: Any) -> Optional[
+            Callable[[Any, Any], Optional[Tuple[int, str, int]]]]:
+        """For an admitted session: the check run on each of its requests,
+        returning None or (request error code, reason, retry ms); None
+        checks none."""
+
+    def session_closed(self, session: Any) -> None:
+        """An admitted session ended."""
 
 
 def _cnx_ended(session) -> Optional[asyncio.Event]:
@@ -92,7 +111,7 @@ class MOQTServer(MOQTPeer):
         tx_max_queued_bytes: Optional[int] = None,
         congestion_control_algorithm: Optional[str] = "bbr",
         congestion_control_options: Optional[str] = None,
-        packet_train_mode: bool = False,
+        batching: bool = False,
         flow_control_window: Optional[int] = None,
         keep_alive_interval: Optional[float] = None,
         idle_timeout: Optional[float] = None,
@@ -106,7 +125,14 @@ class MOQTServer(MOQTPeer):
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
         auth: Optional[CatAuth] = None,
         session_metrics: Optional[bool] = False,
+        client_ca: Optional[str] = None,
+        client_cert_required: bool = True,
+        admission: Optional["Admission"] = None,
     ):
+        if client_ca is not None and not hasattr(TransportContext,
+                                                 "peer_certificate"):
+            raise RuntimeError("client_ca: this aiopquic cannot verify "
+                               "client certificates")
         super().__init__(tx_max_inflight_bytes=tx_max_inflight_bytes,
                          implementation=implementation,
                          max_object_bytes=max_object_bytes)
@@ -136,7 +162,7 @@ class MOQTServer(MOQTPeer):
         # Algorithm option string, e.g. "Q0.02" for bbr.
         self.congestion_control_options = congestion_control_options
         # Paced sends release up to 10 packets at once (picoquic train mode).
-        self.packet_train_mode = packet_train_mode
+        self.batching = batching
         # QUIC flow-control window, per stream and per connection; None = 16 MiB.
         self.flow_control_window = flow_control_window
         # QUIC keep-alive interval (seconds). None = disabled. PING
@@ -169,9 +195,16 @@ class MOQTServer(MOQTPeer):
         if auth is not None and not callable(getattr(auth, 'admit', None)):
             raise ValueError(f"auth: {auth!r} cannot verify tokens")
         self.auth = auth
+        # Admits or refuses each session at SETUP and its requests; None
+        # admits everything.
+        self.admission = admission
         # MAX_FILTER_RANGES sent at d20+ (§9.1.6). Nonzero only where the
         # application applies Range Filters; 0 refuses them all.
         self.max_filter_ranges = int(max_filter_ranges)
+        # Client certificates must chain to this CA (PEM); None asks for
+        # none. With client_cert_required False a client may send none.
+        self.client_ca = client_ca
+        self.client_cert_required = bool(client_cert_required)
         self._loop = asyncio.get_running_loop()
         self._server_closed: Future[Tuple[int, str]] = self._loop.create_future()
         self._next_subscribe_id = 1
@@ -184,7 +217,7 @@ class MOQTServer(MOQTPeer):
 
     def serve(self) -> Coroutine[Any, Any, Any]:
         """Start the MOQT server."""
-        logger.info(f"Starting MOQT server on {_listen_desc(self.host)}, "
+        logger.info(f"MOQT server: starting on {_listen_desc(self.host)}, "
                     f"UDP port {self.port}")
         _check_udp_port_free(self.host, self.port)
 
@@ -205,8 +238,8 @@ class MOQTServer(MOQTPeer):
                     self.congestion_control_algorithm)
             if self.congestion_control_options is not None:
                 cfg.congestion_control_options = self.congestion_control_options
-            if self.packet_train_mode:
-                cfg.packet_train_mode = True
+            if self.batching:
+                cfg.batching = True
             if self.flow_control_window is not None:
                 cfg.max_data = cfg.max_stream_data = self.flow_control_window
             if self.tx_max_queued_bytes is not None:
@@ -222,6 +255,7 @@ class MOQTServer(MOQTPeer):
             if self.max_connections is not None:
                 cfg.max_connections = self.max_connections
             cfg.load_cert_chain(self.certificate, self.private_key)
+            self._client_auth(cfg)
             def protocol(*a, **kw):
                 return self._adopt(MOQTSessionQuic(*a, **kw, session=self))
             return aiopquic_serve(
@@ -259,8 +293,8 @@ class MOQTServer(MOQTPeer):
                 self.congestion_control_algorithm)
         if self.congestion_control_options is not None:
             wt_cfg.congestion_control_options = self.congestion_control_options
-        if self.packet_train_mode:
-            wt_cfg.packet_train_mode = True
+        if self.batching:
+            wt_cfg.batching = True
         if self.flow_control_window is not None:
             wt_cfg.max_data = wt_cfg.max_stream_data = self.flow_control_window
         if self.tx_max_queued_bytes is not None:
@@ -275,6 +309,7 @@ class MOQTServer(MOQTPeer):
             wt_cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             wt_cfg.max_connections = self.max_connections
+        self._client_auth(wt_cfg)
 
         # WT-Protocol allowlist in supported_drafts order, as for raw-QUIC
         # ALPN: aiopquic selects the first one the client offered and
@@ -297,7 +332,7 @@ class MOQTServer(MOQTPeer):
         per-draft MoQT ALPNs; WT connections via WT-Protocol. Replaces
         the two-listener --quic-port arrangement."""
         logger.info(
-            f"Starting dual-stack MOQT server on {_listen_desc(self.host)}, "
+            f"MOQT server: starting dual-stack on {_listen_desc(self.host)}, "
             f"UDP port {self.port}")
         _check_udp_port_free(self.host, self.port)
         cfg = QuicConfiguration(
@@ -314,8 +349,8 @@ class MOQTServer(MOQTPeer):
                 self.congestion_control_algorithm)
         if self.congestion_control_options is not None:
             cfg.congestion_control_options = self.congestion_control_options
-        if self.packet_train_mode:
-            cfg.packet_train_mode = True
+        if self.batching:
+            cfg.batching = True
         if self.flow_control_window is not None:
             cfg.max_data = cfg.max_stream_data = self.flow_control_window
         if self.tx_max_queued_bytes is not None:
@@ -330,6 +365,7 @@ class MOQTServer(MOQTPeer):
             cfg.stream_ring_cap = self.stream_ring_cap
         if self.max_connections is not None:
             cfg.max_connections = self.max_connections
+        self._client_auth(cfg)
 
         def wt_factory(transport, state):
             return self._adopt(
@@ -352,6 +388,14 @@ class MOQTServer(MOQTPeer):
             wt_supported_protocols=wt_supported,
             **self._worker_args(),
         )
+
+    def _client_auth(self, cfg: QuicConfiguration) -> None:
+        """Ask for client certificates signed by client_ca, when set."""
+        if self.client_ca is None:
+            return
+        cfg.verify_mode = (ssl.CERT_REQUIRED if self.client_cert_required
+                           else ssl.CERT_OPTIONAL)
+        cfg.cafile = self.client_ca
 
     def _worker_args(self) -> dict:
         # Omitted at 1, so an aiopquic without workers= still serves.
@@ -380,12 +424,16 @@ class MOQTServer(MOQTPeer):
             try:
                 handler(session)
             except Exception:
-                logger.exception("session handler failed")
+                logger.exception("MOQT server: session handler failed")
 
     def refuse_sessions(self, reason: str = "server shutting down") -> None:
         """Close every session that arrives from now on (NO_ERROR) before
         its setup completes."""
         self._refusal = reason
+
+    def accept_sessions(self) -> None:
+        """Take sessions again after refuse_sessions()."""
+        self._refusal = None
 
     def refuse(self, session: Any) -> None:
         """Close `session` (NO_ERROR) unless already closed; a SETUP it

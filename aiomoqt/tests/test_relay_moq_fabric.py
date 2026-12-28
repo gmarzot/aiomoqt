@@ -9,7 +9,8 @@ node ended, alone or beside another publisher of it; a dropped
 peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
-without loss; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
+without loss; a track's streams to a peer ended when its subscriber there
+leaves; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
 through the control socket, dialed and accepted; GET /moq-fabric and
 POST /moq-fabric/peer. Every case counts
 objects and duplicates."""
@@ -18,18 +19,22 @@ import contextlib
 import json
 import os
 import tempfile
+import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.messages import ObjectStatus, SubscribeDoneCode
-from aiomoqt.messages.data import SubgroupHeader
+from aiomoqt.messages import ObjectStatus, RequestOk, SubscribeDoneCode
+from aiomoqt.messages.data import FetchObject, SubgroupHeader
 from aiomoqt.moq_fabric import FabricHop, FabricNode, edge
+from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
                                    encoding_profile, inner_alias)
 from aiomoqt.moq_fabric.wire import DataHeader, DataType
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack, SubscribedTrack
+from aiomoqt.track import (PublishedTrack, SubscribedTrack,
+                           _largest_object_param)
+from aiomoqt.types import MOQTMessageType, MOQTRequestError, RequestErrorCode
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._relay_wait import until_published
@@ -421,6 +426,199 @@ async def test_a_local_publisher_announces_its_draft_into_the_fabric(
                            for h in e.hops.values())
                 assert rx.inner_encoding(e.ftrack.fullname_hash) == draft
             assert not any(s.bad_data for s in rx.sessions.values())
+
+
+async def _fetch(session, name, start, end):
+    """FETCH `name` from Location `start` to `end`, both inclusive: the
+    objects, or the refusal's (code, reason)."""
+    got = []
+    try:
+        ok = await session.fetch(
+            NS, name, start_group=start[0], start_object=start[1],
+            end_group=end[0], end_object=end[1] + 1, wait_response=True,
+            on_object=lambda o, *_: got.append((o.group_id, o.object_id)))
+    except MOQTRequestError as e:
+        return e.error_code, e.reason
+    assert await session.await_fetch_done(ok.request_id, 5)
+    return got
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+@_TRANSPORTS
+async def test_a_fetch_only_the_fabric_could_serve_is_refused(
+        draft, use_quic, caplog):
+    """The track's origin is a leaf node, which takes no channel session:
+    a range the relay holds is served, any other refused with
+    NOT_SUPPORTED, watched or not."""
+    port = _PORT + 230 + (draft == 22) * 2 + (not use_quic)
+    fport = _FABRIC_PORT + 230 + (draft == 22) * 2 + (not use_quic)
+    async with _relay(port, use_quic, draft, fabric_port=fport) as (
+            fabric, connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            tracks = {n: pub.publish(NS, n) for n in NAMES}
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            feeder = _Feeder(tracks)
+            await _until(lambda: feeder.groups >= 3)
+            s = await connect()
+
+            async def refused(name, start, end):
+                code, reason = await _fetch(s, name, start, end)
+                assert code == RequestErrorCode.NOT_SUPPORTED, reason
+            for n in NAMES:
+                await refused(n, (0, 0), (0, 4))
+            viewer = _Viewer(await connect())
+            for n in NAMES:
+                await viewer.subscribe(n)
+            await _until(lambda: all(len(viewer.got[n]) > 20 for n in NAMES))
+            for n in NAMES:
+                first = viewer.got[n][0][0]
+                assert first > 0
+                await refused(n, (0, 0), (0, 4))
+                # Into what the relay holds.
+                await refused(n, (0, 0), (first + 1, 4))
+                assert await _fetch(s, n, (first + 1, 0), (first + 2, 4)) == [
+                    (g, o) for g in (first + 1, first + 2) for o in range(5)]
+            await feeder.stop()
+            # Announced by nobody.
+            code, _ = await _fetch(s, "other", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+    assert "handler failed" not in caplog.text
+
+
+class _Origin:
+    """A transit node announcing NAMES that answers FETCH and TRACK_STATUS
+    over channel sessions from 3 groups of 5 objects; `refuse` names
+    tracks it refuses."""
+
+    def __init__(self, fport, refuse=()):
+        self.node = FabricNode(label="origin", transit=True,
+                               peers=[("127.0.0.1", fport)],
+                               redial_interval=0.2)
+        self.peers = PeerSessions(self.node, {
+            MOQTMessageType.FETCH: self._fetch,
+            MOQTMessageType.TRACK_STATUS: self._status})
+        self.refuse = refuse
+        self.asked = []
+
+    async def _fetch(self, session, msg):
+        name = bytes(msg.track_name).decode()
+        self.asked.append(("fetch", name))
+        if name in self.refuse:
+            session.fetch_error(request_id=msg.request_id,
+                                error_code=RequestErrorCode.DOES_NOT_EXIST,
+                                reason="not here")
+            return
+        start = (msg.start_group, msg.start_object)
+        end = ((msg.end_group, msg.end_object - 1) if msg.end_object
+               else (msg.end_group, 4))
+        session.fetch_ok(request_id=msg.request_id, largest_group_id=2,
+                         largest_object_id=5)
+        await session.serve_fetch(msg.request_id, [
+            FetchObject(group_id=g, subgroup_id=0, object_id=o,
+                        publisher_priority=128, payload=_payload(name, g, o))
+            for g in range(3) for o in range(5) if start <= (g, o) <= end])
+
+    async def _status(self, session, msg):
+        self.asked.append(("status", bytes(msg.track_name).decode()))
+        session._send_reply(msg.request_id, RequestOk(
+            request_id=msg.request_id,
+            parameters=_largest_object_param(session, (2, 4)),
+            track_properties={}), fin=True)
+
+
+async def _track_status(session, name):
+    """TRACK_STATUS of `name`: its LARGEST_OBJECT, or the refusal's code."""
+    req = session.track_status(NS, name)
+    try:
+        ok = await session._await_response(req.request_id, timeout=8)
+    except MOQTRequestError as e:
+        return e.error_code
+    return relay._update_largest(ok)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_fetch_and_track_status_go_to_the_fabric_origin(draft, caplog):
+    case = 240 + (draft == 22)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, True, draft, fabric_port=fport) as (
+            fabric, connect):
+        origin = _Origin(fport, refuse=("audio",))
+        async with origin.node:
+            await _until(lambda: origin.node.connected()
+                         and fabric.node.connected())
+            for n in NAMES:
+                origin.node.publish(NS, n)
+            await _until(lambda: all(fabric.covers(NS_T, n.encode())
+                                     for n in NAMES))
+            assert fabric.origins(NS_T, b"video") == [origin.node.node_id]
+            s = await connect()
+            assert await _fetch(s, "video", (0, 2), (2, 1)) == [
+                (g, o) for g in range(3) for o in range(5)
+                if (0, 2) <= (g, o) <= (2, 1)]
+            assert await _track_status(s, "video") == (2, 4)
+            # The origin's refusal is passed on.
+            code, reason = await _fetch(s, "audio", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST, reason
+            assert await _track_status(s, "video") == (2, 4)
+            # Announced by nobody: not asked.
+            asked = len(origin.asked)
+            code, _ = await _fetch(s, "other", (0, 0), (0, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert len(origin.asked) == asked
+            # One session carries every request.
+            assert (fabric.peers.opened, origin.peers.served) == (1, 1)
+            assert fabric.report()["peer_sessions"]["opened"] == 1
+    assert "handler failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_relay_answers_a_fabric_nodes_fetch_and_track_status(
+        caplog):
+    port, fport = _PORT + 242, _FABRIC_PORT + 242
+    async with _relay(port, True, 18, fabric_port=fport) as (
+            fabric, connect):
+        pub = await connect()
+        t = PublishedTrack(pub, namespace=NS, trackname="video",
+                           object_size=300, group_size=5, rate=200)
+        await t.publish(announce_namespace=False, publish_track=True)
+        await until_published(NS, ("video",))
+        asker = FabricNode(label="asker", transit=True,
+                           peers=[("127.0.0.1", fport)],
+                           redial_interval=0.2)
+        peers = PeerSessions(asker)
+        async with asker:
+            await _until(lambda: any(a.name == b"video"
+                                     for a in asker.remote_announces()))
+            # A track only the asker originates.
+            asker.publish(NS, "mine")
+            await _until(lambda: fabric.covers(NS_T, b"mine"))
+            # A viewer brings the track into the relay's cache.
+            sub = SubscribedTrack(await connect(), NS, "video",
+                                  on_object=lambda *_a: None)
+            sub._quiet = True
+            await sub.subscribe(timeout=5.0)
+            track = relay._tracks[(NS_T, b"video")]
+            await _until(lambda: track.largest and track.largest[0] >= 4)
+            g = track.largest[0] - 2
+            s = await peers.session(fabric.node.node_id)
+            assert s is not None
+            assert await _fetch(s, "video", (g, 0), (g + 1, 4)) == [
+                (gg, o) for gg in (g, g + 1) for o in range(5)]
+            largest = await _track_status(s, "video")
+            assert largest is not None and largest >= (g + 1, 4)
+            # Not asked of the fabric again: not even of its origin.
+            code, _ = await _fetch(s, "mine", (0, 0), (0, 4))
+            assert code == RequestErrorCode.NOT_SUPPORTED
+            assert await _track_status(s, "mine") == int(
+                RequestErrorCode.DOES_NOT_EXIST)
+            assert (fabric.peers.served, fabric.peers.opened) == (1, 0)
+            peers.close()
+    assert "handler failed" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1009,6 +1207,7 @@ async def test_control_get_fabric_and_post_peer(short_dir):
             assert row["origin"] == "dialed"
             assert row["alpn"] == "moq-fabric-02"
             assert row["status"] == "connected" and row["identified"]
+            assert 0 <= time.time() - row["connect_time_us"] / 1e6 < 30
             assert row["contact"] == "pub"
             assert row["remote_node_id"] == relay.node_id_format(
                 pub.node_id)
@@ -1018,7 +1217,17 @@ async def test_control_get_fabric_and_post_peer(short_dir):
                     "connect_time_us", "publishes", "active_streams",
                     "tx_streams", "tx_bytes", "tx_datagrams",
                     "rx_datagrams", "host", "port"} <= set(row)
+            assert row["tx_msgs"]["CONNECT"] == 1
+            assert row["rx_msgs"]["CONNECT_RESPONSE"] == 1
+            assert row["tx_ctrl_bytes"] > 0 and row["rx_ctrl_bytes"] > 0
+            ctl = rep["control"]
+            assert ctl["tx_msgs"]["CONNECT"] == 1
+            assert ctl["rx_bytes"] >= row["rx_ctrl_bytes"]
             assert [n["contact"] for n in rep["nodes"]] == ["pub"]
+            (best,) = rep["nodes"]
+            assert best["candidates"] == [{
+                "session": row["session"], "peer": best["best_peer"],
+                "path_metric": best["path_metric"], "hops": best["hops"]}]
             assert rep["announces"] == [{
                 "namespace": NS, "name": "video",
                 "source": relay.node_id_format(pub.node_id),
@@ -1212,6 +1421,60 @@ async def test_a_relay_track_moves_between_next_hops_without_loss():
             await _until(lambda: len(e.hops) == 1)
             assert e.ftrack.drain_cut == 0
             _complete(sink.got, per=40)
+            assert _open_rx(a) == 0
+            far.unpull(NS, "video")
+            await _until(lambda: _open_rx(b) == 0 and _open_rx(far) == 0)
+
+
+# -- a peer's last subscriber leaves --------------------------------------
+
+def _open_rx(node) -> int:
+    """Data streams a node's peers have open to it."""
+    return sum(len(s._streams) for s in node.connected())
+
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_peer_keeps_no_stream_of_a_track_it_left(use_quic):
+    """Two tracks go to a peer in groups that never end. The subscriber to
+    one leaves, comes back and leaves with the other's: the streams end
+    each time, and the track left running loses nothing."""
+    case = 110 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, fabric_port=fport) as (fabric, connect):
+        pub = await connect()
+        for n in NAMES:
+            await PublishedTrack(
+                pub, namespace=NS, trackname=n, object_size=300,
+                group_size=100_000, rate=200).publish(
+                    announce_namespace=False, publish_track=True)
+        await until_published(NS, NAMES)
+        far = _pub_node(fport)
+        async with far:
+            await _until(lambda: {a.name for a in far.remote_announces()}
+                         >= {n.encode() for n in NAMES})
+
+            async def pull(name):
+                sink = _Sink()
+                far.pull(NS, name, sink)
+                await _until(lambda: len(sink.got) > 20)
+                return sink
+
+            video, audio = await pull("video"), await pull("audio")
+            assert _open_rx(far) == 2
+            for again in (True, False):
+                far.unpull(NS, "video")
+                await _until(lambda: _open_rx(far) == 1)
+                if again:
+                    _complete(video.got, per=100_000)
+                    video = await pull("video")
+                    assert _open_rx(far) == 2
+            n = len(audio.got)
+            await _until(lambda: len(audio.got) > n + 20)
+            far.unpull(NS, "audio")
+            await _until(lambda: _open_rx(far) == 0)
+            _complete(audio.got, per=100_000)
+            _complete(video.got, per=100_000)
 
 
 # -- a stop sends no transit withdraws ------------------------------------

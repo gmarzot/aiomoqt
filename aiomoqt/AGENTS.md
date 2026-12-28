@@ -6,10 +6,14 @@ Guide for agents using the installed `aiomoqt` package: an asyncio implementatio
 ## API boundary
 
 Import from `aiomoqt.client` (`MOQTClient`, `SharedTransport`), `aiomoqt.server` (`MOQTServer`), `aiomoqt.track`
-(`PublishedTrack`, `SubscribedTrack`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
+(`PublishedTrack`, `SubscribedTrack`, `FetchRefused`), `aiomoqt.delivery` (`StreamMapping`), `aiomoqt.media`
 (its `__all__`), `aiomoqt.types` (`MOQTMessageType`, `ParamType`, `SetupParamType`,
 `MOQTRequestError`), `aiomoqt.messages` when building frames explicitly, and `aiomoqt.agent`
 (its `__all__`; see Agent API below).
+
+`MOQTServer(admission=)` takes an `aiomoqt.server.Admission`: `admit_session()` may refuse a session at
+SETUP, `request_check()` gives the check run on each request of one it admits, and `session_closed()` is
+called when that session ends.
 
 Do not reach into `_MOQTSessionMixin` or the other `_`-prefixed classes in `protocol.py`,
 `session._*` attributes, `track._production` / `track._out` / `_start_generating`, or
@@ -61,8 +65,11 @@ the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
 draft-marzot-moq-client-analytics Metric Reports on its session and asks subscribers for theirs;
-`sub_media` reports as the catalog asks (`--analytics off` declines; `--analytics-allow HOST` for
-a collector off the relay's host); `aiomoqt.media.analytics`.
+`sub_media --analytics auto` reports as the catalog asks (default `off`: a catalog alone does not
+turn it on; `--analytics-allow HOST` for a collector off the relay's host); `pub_media`'s
+media-source sets take bitrate, frame size and rate, key-frame interval and frame counts from the
+source; `--simulate-player` adds modelled frames, frame size, jitter and playback (`pub_media`: only
+a frame rate its source lacks), marked simulated; `aiomoqt.media.analytics`.
 Published MSF catalogs are draft-02 (draft-ietf-moq-msf-02); `--msf-version draft-01` on the tools
 that publish one emits msf-01. LOCMAF is 0.4 (draft-einarsson-moq-locmaf-02);
 `pub_media --locmaf-version 0.3` emits locmaf-01. Both forms of each are read.
@@ -86,7 +93,11 @@ d18 and later, direct sessions only: relays refuse `.session` requests. The name
 
 aiomoqt-relay answers one `.session` SUBSCRIBE, with `--session-analytics` (experimental, off by default,
 d18 and later): `(".session",)/analytics`, JSON Metric Reports about the subscribing session only. Read it
-with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. See `docs/session-analytics.md`.
+with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `--collect-session-analytics`
+(`publish` by default) those reports ask the client for its own, and the relay takes one PUBLISH of
+`(".session",)/analytics` per session (`MOQTPeer.session_analytics_collector`); any other `.session` PUBLISH
+is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
+asked; it sends no other `.session` PUBLISH. See `docs/session-analytics.md`.
 
 ## Session UID
 
@@ -125,12 +136,15 @@ state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/
 
 ## Logging
 
-Levels: ERROR, WARNING, INFO (one line per session event and control message), DEBUG (second
-views, transport plumbing, per-stream lifecycle; bounded however many objects flow) and TRACE
+Levels: ERROR, WARNING, INFO (one line per session event: setup, close, each request's outcome),
+DEBUG (control messages as they cross the wire, transport plumbing, per-stream lifecycle; bounded
+however many objects flow) and TRACE
 (`aiomoqt.utils.logger.TRACE`, 5: per object, per chunk, per datagram, wire hex). Category
 loggers, stable names: `aiomoqt.control`, `aiomoqt.data`, `aiomoqt.fetch`, `aiomoqt.transport`,
 `aiomoqt.relay`, `aiomoqt.moq_fabric`; other lines use module loggers (`aiomoqt.protocol`, ...).
-aiomoqt loggers do not propagate to the root logger: attach a handler with
+Each message starts with a capital subsystem tag and one colon: `MOQT:`, `MOQT send:`, `MOQT recv:`,
+`QUIC:`, `RELAY:`, `MESH:` (relay interconnect), `TRACK:`, `MEDIA:`, … Namespaces print as
+`a/b/c` (`aiomoqt.utils.logger.ns_text`). aiomoqt loggers do not propagate to the root logger: attach a handler with
 `aiomoqt.utils.logger.set_log_handler()`.
 
 Tools take `--log-level {error,warning,info,debug,trace}` (`-d` = `debug`) and `--log
@@ -144,6 +158,11 @@ SIGUSR1.
 
 - TLS: clients verify the relay's certificate by default. A self-signed relay needs `-k` /
   `verify_tls=False`; a private CA goes in `ca_file=`.
+- Mutual TLS: `MOQTServer(client_ca=)` refuses clients without a certificate it signed
+  (`client_cert_required=False` admits them without identity); `MOQTClient(client_cert=,
+  client_key=)` presents one. Read it with `session.peer_certificate()` in a
+  `register_session_handler` handler; `server.refuse(session)` turns it away. aiomoqt-relay's
+  `--watchdog` probe presents `--client-cert`, so `--client-ca` must accept it.
 - Congestion control: the default is `bbr` (BBRv3) everywhere: `MOQTClient`, `MOQTServer`,
   `aiomoqt-relay`, the tools and the examples, whichever aiopquic is installed.
   `congestion_control_algorithm=None` defers to a passed `configuration` or to aiopquic's own
@@ -152,8 +171,8 @@ SIGUSR1.
   passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
   `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
   connection, starting from its previous window; False if not applied.
-  `--pacing-trains` / `packet_train_mode=True` lets paced sends release up to 10 packets
-  at once (off by default; needs aiopquic with `QuicConfiguration.packet_train_mode`).
+  `--batching` / `batching=True` lets paced sends release up to 10 packets
+  at once (off by default; needs aiopquic with `QuicConfiguration.batching`).
 - Flow-control window: 16 MiB per stream and per connection, so one stream carries at most
   16 MiB per RTT (2.7 Gbps at 50 ms). `--fc-window` / `flow_control_window=` raises it; the
   receiver buffers that much per stream.
@@ -171,6 +190,8 @@ SIGUSR1.
   a source port all land on one worker thread of a relay that hashes ports to threads (mvfst).
 - FETCH: a `PublishedTrack` keeps no object history unless given `fetch_history_bytes`, and
   refuses FETCH (NOT_SUPPORTED) without one; the MSF catalog track keeps 64 KiB.
+- FETCH range: override `PublishedTrack.fetch_range()` to decide what a FETCH is served and
+  FETCH_OK's End Location, raising `FetchRefused` to refuse it; its docstring has the contract.
 - Ending a track: a `produce()` track sends End of Track after its last object, then
   PUBLISH_DONE TRACK_ENDED, when `produce()` returns or on `end()`; `end()` cancels `produce()`
   at its next await, so keep each object's write whole. A generator track (no `produce()`)

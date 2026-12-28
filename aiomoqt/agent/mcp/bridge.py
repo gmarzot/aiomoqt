@@ -325,7 +325,16 @@ def parse_args(argv=None):
     grid.add_logging(p)
     grid.add_session(p)
     grid.add_help(p)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # The server command is split off first: argparse in early 3.12
+    # releases refuses "--" and what follows once an option was given.
+    command = None
+    if '--' in argv:
+        at = argv.index('--')
+        argv, command = argv[:at], argv[at + 1:]
     args = p.parse_args(argv)
+    if command is not None:
+        args.command = command
     if not args.command:
         p.error("the stdio MCP server command is required, after --")
     return args

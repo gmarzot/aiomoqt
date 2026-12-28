@@ -1,4 +1,4 @@
-"""packet_train_mode reaches picoquic on both ends, raw QUIC and
+"""batching reaches picoquic on both ends, raw QUIC and
 WebTransport, from serve() and serve_dual()."""
 import asyncio
 
@@ -10,16 +10,16 @@ from aiomoqt.server import MOQTServer
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 
 pytestmark = [requires_certs, pytest.mark.skipif(
-    not hasattr(_transport, "_packet_train_mode"),
-    reason="aiopquic without packet_train_mode")]
+    not hasattr(_transport, "_batching"),
+    reason="aiopquic without batching")]
 
 _BASE_PORT = 29730
 
 
 def _mode(session, use_quic):
     if use_quic:
-        return _transport._packet_train_mode(session._quic._cnx_ptr)
-    return _transport._wt_packet_train_mode(session._state)
+        return _transport._batching(session._quic._cnx_ptr)
+    return _transport._wt_batching(session._state)
 
 
 @pytest.mark.parametrize("dual", [False, True], ids=["serve", "dual"])
@@ -28,11 +28,11 @@ async def test_mode_reaches_both_ends(use_quic, dual):
     port = _BASE_PORT + 2 * dual + (not use_quic)
     server = MOQTServer(host="localhost", port=port, certificate=CERT,
                         private_key=KEY, path="/", use_quic=use_quic,
-                        packet_train_mode=True)
+                        batching=True)
     handle = await (server.serve_dual() if dual else server.serve())
     try:
         client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
-                            verify_tls=False, packet_train_mode=True)
+                            verify_tls=False, batching=True)
         async with client.connect() as session:
             await session.client_session_init()
             for _ in range(100):

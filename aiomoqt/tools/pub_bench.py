@@ -142,10 +142,6 @@ The URL scheme selects the transport:
                         help='Also PUBLISH <trackname>-2, whose objects '
                              'differ, with the --forward state')
     _cli.add_side_tracks(parser)
-    parser.add_argument('--audio-frames-per-group', type=int, default=None,
-                        metavar='N',
-                        help='With --audio: N audio objects per group, one '
-                             'subgroup stream per group (default: 1)')
     parser.add_argument('--goaway-after', type=float, default=None,
                         metavar='SECONDS',
                         help='Send GOAWAY this long after publishing; '
@@ -175,12 +171,6 @@ The URL scheme selects the transport:
     _cli.add_help(parser)
     args = parser.parse_args()
     _cli.check_side_tracks(parser, args)
-    n = args.audio_frames_per_group
-    if n is not None:
-        if not args.audio:
-            parser.error('--audio-frames-per-group needs --audio')
-        if not 1 <= n <= 100:
-            parser.error('--audio-frames-per-group must be 1-100')
     _cli.check_video(parser, args)
     _cli.check_datagram(parser, args)
     if args.prefill and not args.fetch_history:
@@ -202,8 +192,8 @@ class _SideTrack(PublishedTrack):
 
 
 def _side_tracks(session, args):
-    """The --catalog and --audio tracks: one object per group, so each
-    object opens a subgroup stream; audio takes --audio-frames-per-group."""
+    """The --catalog and --audio tracks: catalog one object per group,
+    audio --audio-frames-per-group."""
     tracks = []
     for name, size, rate, datagram in args.side_tracks:
         t = _SideTrack(
@@ -211,8 +201,8 @@ def _side_tracks(session, args):
             namespace=args.namespace,
             trackname=name,
             object_size=size,
-            group_size=(args.audio_frames_per_group or 1
-                        if name == 'audio' else 1),
+            group_size=(args.audio_frames_per_group if name == 'audio'
+                        else 1),
             rate=rate,
             forwarding=(ForwardingPreference.DATAGRAM if datagram
                         else ForwardingPreference.SUBGROUP),
@@ -287,10 +277,11 @@ async def run(args):
         keylog_filename=args.keylogfile,
         congestion_control_algorithm=args.cc_algo,
         congestion_control_options=args.cc_options,
-        packet_train_mode=bool(args.pacing_trains),
+        batching=bool(args.batching),
         flow_control_window=args.fc_window,
         tx_max_queued_bytes=args.max_queued_bytes,
         auth=_cli.auth_from_args(args),
+        **_cli.client_cert_kwargs(args),
         **({'tx_max_inflight_bytes':
             (None if args.max_inflight_bytes == 0
              else args.max_inflight_bytes)}

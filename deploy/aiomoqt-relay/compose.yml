@@ -1,5 +1,5 @@
-# aiomoqt-relay: the relay, nginx for the pages and the relay's
-# status and logs, and GoAccess for the password-protected visitor report.
+# aiomoqt-relay: the relay, nginx for the pages and the relay's status and logs,
+# dashboard-api for the pages' data, and GoAccess for the password-protected visitor report.
 # Run from this directory; see README.md.
 name: aiomoqt-relay
 
@@ -15,9 +15,9 @@ services:
     stop_grace_period: 15s
     # The 2 GiB cache (relay.toml) plus the heap it keeps.
     mem_limit: 6g
-    # All three CPUs for its three workers, at the top CPU weight (cgroup cpu.weight 10000),
+    # All four CPUs for the loop and its three workers, at the top CPU weight (cgroup cpu.weight 10000),
     # so the relay wins any contention with the other services and admin work.
-    cpuset: "0,1,2"
+    cpuset: "0,1,2,3"
     cpu_shares: 262144
     # Core files land in ./cores; see README.md for the host's core_pattern.
     ulimits: {core: -1}
@@ -35,11 +35,21 @@ services:
       MALLOC_MMAP_THRESHOLD_: "1048576"
       # Keep freed heap in the process: dropping a large cache skips the heap trims.
       GLIBC_TUNABLES: "glibc.malloc.trim_threshold=4294967296"
+      # Python objects on CPython's mimalloc (3.13 or later; 3.12 won't start with it): glibc stalls
+      # the loop sorting freed chunks.
+      PYTHONMALLOC: "mimalloc"
       MOQT_ROLE: relay
       MOQT_DUAL: "1"
       MOQT_PORT: "4443"
-      MOQT_CERT: /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net/fullchain.pem
-      MOQT_KEY: /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net/privkey.pem
+      # Links to the certificate, in a folder the fabric node can write its sequence numbers to.
+      MOQT_CERT: /fabric/fullchain.pem
+      MOQT_KEY: /fabric/privkey.pem
+      # Relay name, instance ID and region on OTLP records, as the analytics sidecar reports them.
+      OTEL_RESOURCE_ATTRIBUTES: host.name=aiomoqt-relay.marzresearch.net,cloud.region=us-phoenix-1,service.instance.id=aiomoqt-relay.marzresearch.net
+    # OTEL_EXPORTER_OTLP_ENDPOINT, _HEADERS and _CERTIFICATE for relay.toml's otlp (README.md).
+    env_file:
+      - path: ./otlp/env
+        required: false
     # Relay flags live in relay.toml; flags added here override it.
     command: ["--config", "/etc/aiomoqt-relay/relay.toml"]
     volumes:
@@ -50,6 +60,10 @@ services:
       - ./status:/status
       - ./relay-logs:/logs
       - ./cores:/cores
+      - ./fabric:/fabric
+      - ./otlp:/otlp:ro
+      # The directory, not the file: relay-ban replaces the file by rename.
+      - ./access:/etc/aiomoqt-relay/access:ro
       # Host OS name for the dashboard; the container's is the image's.
       - /etc/os-release:/host/etc/os-release:ro
     logging:
@@ -71,6 +85,7 @@ services:
       - ./stats:/srv/stats:ro
       - ./stats.htpasswd:/etc/nginx/stats.htpasswd:ro
       - ./logs:/var/log/nginx/site
+      - dashboard-api:/run/dashboard-api:ro
       - /etc/letsencrypt/live/aiomoqt-relay.marzresearch.net:/etc/letsencrypt/live/aiomoqt-relay.marzresearch.net:ro
       - /etc/letsencrypt/archive/aiomoqt-relay.marzresearch.net:/etc/letsencrypt/archive/aiomoqt-relay.marzresearch.net:ro
     logging:
@@ -151,3 +166,31 @@ services:
       - ./stats:/report
     logging:
       options: {max-size: "10m", max-file: "3"}
+
+  # The pages' data on a unix socket in the dashboard-api volume, which nginx proxies:
+  # status/ and the peer log read-only; imports peers.py for the Clients charts.
+  dashboard-api:
+    image: python:3.14-slim
+    container_name: relay-dashboard-api
+    restart: unless-stopped
+    network_mode: none
+    cpuset: "0"
+    cpu_shares: 64
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "/app/dashboard_api.py"]
+    volumes:
+      - ./dashboard_api.py:/app/dashboard_api.py:ro
+      - ./peers.py:/app/peers.py:ro
+      - ./status:/status:ro
+      - ./peers:/peers:ro
+      - dashboard-api:/run/dashboard-api
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  dashboard-api:

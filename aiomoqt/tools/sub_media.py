@@ -120,6 +120,7 @@ from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
@@ -153,6 +154,7 @@ from aiomoqt.utils.timing import (
     SOURCE_FRINDELL, TimestampMalformed, capture_time_us,
 )
 from aiomoqt.utils.url import goaway_urls, parse_relay_url
+from aiomoqt.utils.workers import follow_session_analytics
 
 logger = get_logger(__name__)
 
@@ -170,6 +172,10 @@ _DIAL_TIMEOUT_S = 4.0
 _FOLLOW_S = 10.0
 _FOLLOW_RETRY_S = 1.0
 _HAND_OVER_TAIL_S = 1.0
+# At start, without --ha: how many GOAWAYs are followed to another relay,
+# and how long a refusal waits for the GOAWAY behind it.
+_START_MOVES = 3
+_GOAWAY_WAIT_S = 0.5
 # --ha failover without --repair: how long each FETCH of the Objects a
 # switch skipped may take (LOC tracks wait that long for them).
 FAILOVER_REPAIR_MS = 2000
@@ -306,9 +312,9 @@ def parse_args():
                              'beside --ts-out if given.')
     parser.add_argument('--target-latency', type=float, default=None,
                         metavar='MS',
-                        help='Playout cushion for --analyze; overrides '
-                             'the catalog targetLatency (default: catalog, '
-                             'else 500)')
+                        help='Playout cushion for --analyze and '
+                             '--simulate-player; overrides the catalog '
+                             'targetLatency (default: catalog, else 500)')
     parser.add_argument('--delivery-timeout', type=int, default=0,
                         metavar='MS',
                         help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in '
@@ -342,6 +348,7 @@ def parse_args():
     _cli.add_session(parser)
     _cli.add_keepalive(parser)
     _cli.add_session_metrics(parser)
+    _cli.add_session_analytics(parser)
     _cli.add_analytics_reporting(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
@@ -367,12 +374,17 @@ def parse_args():
     if not (args.url or args.listen):
         parser.error('give a URL to dial, or -Q/-W to listen for the '
                      'publisher')
-    for flag, on in (('--cert', args.cert), ('--key', args.key)):
+    for flag, on in (('--cert', args.cert), ('--key', args.key),
+                     ('--client-ca', args.client_ca),
+                     ('--client-auth', args.client_auth)):
         if on and not args.listen:
             parser.error(f'{flag} applies to -Q/-W only')
     if args.listen and args.discover:
         parser.error('--discover asks a relay; with -Q/-W the publisher '
                      'announces -N')
+    if args.listen and args.session_analytics:
+        parser.error('--session-analytics is for sessions to a relay: not '
+                     'with -Q/-W')
     if args.analyze and args.pipe:
         parser.error('--analyze writes no media; drop --pipe')
     if args.report and not args.analyze:
@@ -1297,7 +1309,7 @@ def _client(args, url, draft=None):
     """(relay, MOQTClient) for `url`; `draft` pins a redial to the draft
     the first session negotiated."""
     relay = parse_relay_url(url)
-    return relay, MOQTClient(
+    client = MOQTClient(
         relay.host, relay.port, path=relay.path,
         use_quic=relay.use_quic, verify_tls=not args.insecure,
         supported_drafts=args.draft if draft is None else [draft],
@@ -1305,6 +1317,19 @@ def _client(args, url, draft=None):
         session_metrics=args.session_metrics,
         **_cli.transport_kwargs(args),
     )
+    served = getattr(args, 'served_sets', None)
+    if served is not None:
+        # A reporter per session: a track numbers its reports from 0.
+        client.session_analytics = SessionAnalytics(sets=served, full=True)
+    return relay, client
+
+
+def _session_up(args, session) -> None:
+    """A relay session set up: with --session-analytics, follow the
+    relay's reports, which carry its report request."""
+    served = getattr(args, 'served_sets', None)
+    if served is not None:
+        served.follow(session)
 
 
 @contextlib.asynccontextmanager
@@ -1313,14 +1338,15 @@ async def _dial(args):
     _status(f"  relay: {relay}  namespace: {args.namespace}")
     async with client.connect() as session:
         await session.client_session_init()
+        _session_up(args, session)
         yield session
 
 
 @contextlib.asynccontextmanager
-async def _followed(opened, follows: list):
+async def _followed(opened, follows: list, stack):
     """The session of `opened`; the _Follow put in `follows` is stopped
-    before it closes."""
-    async with opened as session:
+    before it and the sessions on `stack` close."""
+    async with opened as session, stack:
         try:
             yield session
         finally:
@@ -1347,19 +1373,63 @@ async def _open(args, stack, urls, draft):
             first = first or e
             continue
         stack.push_async_exit(own)
+        _session_up(args, session)
         return url, session
     assert first is not None
     raise first
+
+
+async def _sent_away(session, e: Exception) -> bool:
+    """`session`'s peer sent GOAWAY, and request error `e` follows from
+    it: the refusal can arrive first."""
+    if getattr(e, 'error_code', None) in (RequestErrorCode.GOING_AWAY,
+                                          RequestErrorCode.INTERNAL_ERROR):
+        with contextlib.suppress(asyncio.TimeoutError):
+            async with asyncio.timeout(_GOAWAY_WAIT_S):
+                while session.goaway_received is None:
+                    await asyncio.sleep(0.02)
+    return session.goaway_received is not None
+
+
+async def _start(args, stack, session, sub: MediaSubscriber) -> tuple:
+    """sub.start() on `session` or, when its relay sends GOAWAY first, at
+    the address that names: the session in use, where to dial after it,
+    and the catalog."""
+    urls, moves = [args.url], 0
+    while True:
+        try:
+            catalog = await sub.start(timeout=_cli.setup_timeout(args))
+            return session, urls, catalog
+        except (MOQTRequestError, asyncio.TimeoutError) as e:
+            if moves == _START_MOVES or not await _sent_away(session, e):
+                raise
+        moves += 1
+        to = goaway_urls(session.goaway_received.new_session_uri, args.url,
+                         urls[0])
+        # Back to the relay just left only when it names no other.
+        to = [u for u in to if u != urls[0]] or to
+        _status(f"  GOAWAY: going on at {to[0]}")
+        session.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
+        try:
+            at, session = await _open(args, stack, to,
+                                      session.negotiated_draft)
+        except Exception as e:
+            raise RuntimeError(
+                f"relay {to[0]}: {str(e) or type(e).__name__}") from e
+        _status(f"  relay: {at}")
+        urls = [at] if at == args.url else [at, args.url]
+        sub.restart(session)
 
 
 class _Follow:
     """A run on one relay: when that sends GOAWAY, its tracks go on at the
     address it names (goaway_urls()). The old relay is subscribed until
     the new one delivers every track, or the old session closes. `closed`
-    resolves once a session closes with nowhere to go on."""
+    resolves once a session closes with nowhere to go on. `urls`: the
+    session's address, then others to dial."""
 
     def __init__(self, args, session, sub: MediaSubscriber,
-                 feeds: MediaFeeds, on_moved: Callable):
+                 feeds: MediaFeeds, on_moved: Callable, urls: list):
         self.args = args
         self.sub = sub
         self.feeds = feeds
@@ -1367,9 +1437,9 @@ class _Follow:
         self.closed = asyncio.get_running_loop().create_future()
         # Where to dial, in order: after a GOAWAY that names an address,
         # goaway_urls().
-        self._urls = [args.url]
+        self._urls = urls
         # The address of the newest session.
-        self._at = args.url
+        self._at = urls[0]
         # The feed in use, and the newest one.
         self._key = self._last = 0
         self._task = asyncio.ensure_future(
@@ -1664,14 +1734,14 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
             await closed
             feeds.down(_PUBLISHER)
             _status("  publisher lost: waiting for it to return")
-            logger.info("sub_media: publisher session closed; listening")
+            logger.info("SUB: publisher session closed; listening")
             session, closed = await publisher(False)
             feeds.up(_PUBLISHER, session)
             if on_up is not None:
                 on_up(session)
             _status(f"  publisher back: draft-{session.negotiated_draft} "
                     f"(reconnect {feeds.rejoins})")
-            logger.info(f"sub_media: publisher reconnect {feeds.rejoins}: "
+            logger.info(f"SUB: publisher reconnect {feeds.rejoins}: "
                         f"draft-{session.negotiated_draft}")
 
     server.register_session_handler(on_session)
@@ -1696,71 +1766,299 @@ async def _listen(args, feeds: MediaFeeds, on_up: Optional[Callable] = None):
         handle.close()
 
 
-class _SubMetrics:
-    """The subscriber metric sets of the media session: session,
-    transport, per track received inbound-track and inbound-media, and
-    playback for an mpeg2ts track played out on its PCR."""
+class _Playback:
+    """The presentation of LOC, CMAF and LOCMAF tracks as a player would
+    play it, for --simulate-player: the --analyze playout model run on
+    the track playback renders against, the first video track
+    subscribed, else the first audio track. `analysis` is the --analyze
+    model, which already runs on every track; without it this runs one
+    of its own on that track alone. Startup counts from `start_us`."""
 
-    def __init__(self, session, setup_s: Optional[float],
-                 sub: MediaSubscriber, inbound: analytics.InboundCounters,
-                 lane: _TsLane):
-        self.session, self.setup_s = session, setup_s
-        self.sub, self.inbound, self.lane = sub, inbound, lane
+    def __init__(self, analysis: Optional[MediaAnalysis], start_us: int,
+                 cushion_ms: Optional[float] = None,
+                 timing_of: Optional[Callable] = None):
+        self.own = analysis is None
+        self.analysis = analysis or MediaAnalysis(
+            cushion_ms=cushion_ms, timing_of=timing_of, intervals=False)
+        self.start_us = start_us
+        self.name: Optional[str] = None
+        self.video = False
+
+    def select(self, catalog, entry) -> None:
+        """`entry` is being subscribed."""
+        if (self.video or entry.packaging not in MEDIA_PACKAGINGS
+                or entry.role not in ('video', 'audio')
+                or (entry.role == 'audio' and self.name is not None)):
+            return
+        self.name, self.video = entry.name, entry.role == 'video'
+        if self.own:
+            _register(self.analysis, catalog, entry)
+
+    def on_arrival(self, name: str, *a: Any) -> None:
+        if name == self.name:
+            self.analysis.on_arrival(name, *a)
+
+    def model(self):
+        """The render track's playout model; None before it has a
+        timed object."""
+        t = self.analysis.tracks.get(self.name) if self.name else None
+        return t if t is not None and t.timed else None
+
+    def members(self, now_us: int, ended: bool = False) -> Dict[str, Any]:
+        """The playback set's modelled members at `now_us`; `ended`: the
+        broadcast has ended. Stalled: the playout has run out of media;
+        the model counts the stall when the late object arrives."""
+        t = self.model()
+        if t is None or t.first_due is None:
+            return {'state': 'startup'}
+        buf = t.buffer_us(now_us) / 1e6
+        started = now_us >= t.first_due
+        dry = 'ended' if ended else 'stalled'
+        state = (dry if started and not buf
+                 else 'playing' if started else 'startup')
+        # Capture to render: only on a wall clock, where the playout holds it.
+        target = t.target_us() / 1e6 if t.wall and t.target_us() else None
+        return {
+            'state': state,
+            'startupTime': ((t.first_due - self.start_us) / 1e6
+                            if started else None),
+            # A player at 1x runs dry when its buffer does.
+            'bufferLevel': buf, 'deadline': buf,
+            'targetLatency': target,
+            'liveLatency': target if state == 'playing' else None,
+            'stallCount': t.underruns, 'totalStallTime': t.stall_us / 1e6,
+            'objectsNotRendered': t.late,
+            analytics.ext('playoutCushion'): t.cushion_ms / 1000}
+
+
+class _SubMetrics:
+    """The subscriber metric sets of the reporter's session `n`, counted
+    from when this is made: session, transport, and per track subscribed
+    inbound-track, subscription and inbound-media; and the session's
+    requests since it began. With `simulate`, the values modelled from
+    object counts, the catalog and a playout model too: frames, frame
+    size and jitter, and playback, for an mpeg2ts track played out on its
+    PCR or from `playback` for other tracks."""
+
+    def __init__(self, session, n: int, setup_s: Optional[float],
+                 sub: MediaSubscriber, lane: _TsLane,
+                 simulate: bool = False,
+                 playback: Optional[_Playback] = None):
+        self.session, self.n = session, n
+        self.sessions = analytics.SessionSets(session, n, setup_s)
+        self.sub, self.lane, self.simulate = sub, lane, simulate
+        self.playback = playback
+        self.inbound = analytics.InboundCounters()
         self._rates: Dict[str, analytics.Rate] = {}
+        # name -> (track, its counts when this was made or it came, the
+        # counts of the name's tracks before it).
+        self._base = {name: (t, _track_counts(t), {})
+                      for name, t in sub.tracks.items()}
+        # The render track's frames decoded before this session.
+        t = playback.model() if playback is not None else None
+        self._decoded = (playback.name, t.on_time) if t else (None, 0)
+
+    def _since(self, name: str, track) -> tuple:
+        """(the counts of the name's tracks since this was made, those
+        of `track` alone); `track` None: the last one's."""
+        base = self._base.get(name)
+        if track is None:
+            if base is None:
+                return {}, {}
+            track = base[0]
+        now = _track_counts(track)
+        if base is None:
+            base = self._base[name] = (track, dict.fromkeys(now, 0), {})
+        elif base[0] is not track:
+            old, start, before = base
+            gone = _track_counts(old)
+            before = {k: before.get(k, 0) + gone.get(k, 0) - start.get(k, 0)
+                      for k in {*before, *gone}}
+            base = self._base[name] = (track, dict.fromkeys(now, 0), before)
+        own = {k: v - base[1].get(k, 0) for k, v in now.items()}
+        total = dict(base[2])
+        for k, v in own.items():
+            total[k] = total.get(k, 0) + v
+        return total, own
+
+    def _subscription(self, name: str, track):
+        """The subscription that carries `track` on this session: the
+        track's own, or a feed's."""
+        feeds = self.sub.feeds
+        if feeds is None:
+            return track if track.session is self.session else None
+        tf = feeds.tracks.get(name) if isinstance(feeds, MediaFeeds) else feeds
+        if tf is None:
+            return None
+        return next((f.sub for f in tf.feeds.values()
+                     if f.session is self.session and f.sub is not None),
+                    None)
 
     def __call__(self, now_ms: int) -> list:
-        s, catalog = self.session, self.sub.catalog
-        sets = [analytics.session_set(s, now_ms, self.setup_s),
-                analytics.transport_set(s, now_ms)]
+        sets = self.sessions(now_ms)
+        sets += analytics.request_sets(self.session, self.n, now_ms)
+        return sets + self.media_sets(now_ms)
+
+    def media_sets(self, now_ms: int) -> list:
+        """The sets of the tracks subscribed, and playback."""
+        sets = []
+        sid, n, sub = self.sessions.id, self.n, self.sub
+        catalog = sub.catalog
         lane, p = self.lane, self.lane.player
-        for name in self.inbound.names():
-            snap = self.inbound.snapshot(name) or {}
+        sim = self.simulate
+        ext = analytics.ext
+        pb = self.playback if sim else None
+        played = pb.model() if pb is not None else None
+        playing = []
+        for name in dict.fromkeys([*sub.tracks, *self.inbound.names()]):
+            track = sub.tracks.get(name)
             entry = catalog.find(name) if catalog is not None else None
-            track = self.sub.tracks.get(name)
-            order = getattr(track, 'order', None)
-            if order is not None:
-                snap.update(objectsLost=order.skipped,
-                            objectsLate=order.late)
-                if getattr(track, 'repair_s', 0):
-                    snap.update(repairRequests=track.repairs,
-                                objectsRepaired=track.repaired,
-                                objectsRepairedLate=order.late_fetched)
-            ns = entry.namespace if entry is not None else None
+            ns = (track.namespace if track is not None
+                  else entry.namespace if entry is not None
+                  and entry.namespace else sub.namespace)
+            ref = dict(namespace=ns.split('/'), trackName=name,
+                       sessionId=sid)
+            it = analytics.label('inbound-track', n, name)
+            snap = self.inbound.snapshot(name)
+            if sub.feeds is not None:
+                # The relays' merge drops repeats unseen.
+                del snap['duplicateCount']
+            counts, own = self._since(name, track)
+            if 'lost' in counts:
+                snap.update(objectsLost=counts['lost'],
+                            objectsLate=counts['late'])
+            if 'repairs' in counts:
+                snap[ext('objectsRepaired')] = counts['repaired']
+                snap[ext('objectsRepairedLate')] = counts['repaired_late']
             sets.append(analytics.metric_set(
-                'inbound-track', f'IT:{name}', now_ms,
-                namespace=ns.split('/') if ns else None, trackName=name,
-                sessionId='S1', **snap))
+                'inbound-track', it, now_ms, **ref, **snap))
+            req = (self._subscription(name, track) if track is not None
+                   else None)
+            if req is not None and req.request_id is not None:
+                sets.append(analytics.metric_set(
+                    'subscription',
+                    analytics.label('subscription', n, req.request_id),
+                    now_ms, **ref, trackId=it, requestId=req.request_id,
+                    state=analytics.subscription_state(req),
+                    # A feed's FETCHes are counted per track, not per
+                    # subscription.
+                    repairRequestCount=(own.get('repairs')
+                                        if sub.feeds is None else None)))
             if entry is None:
                 continue
+            if (track is not None and entry.role in ('video', 'audio')
+                    and entry.packaging in MEDIA_PACKAGINGS):
+                playing.append(it)
             rate = self._rates.setdefault(name, analytics.Rate())
-            video = (entry.role == 'video'
-                     and entry.packaging != PACKAGING_MPEG2TS)
-            # The MPEG-TS playout model's PCR jitter.
-            jitter = (p._jitter / 1e9 if p is not None and name == lane.name
-                      else None)
+            media = dict(trackId=it, kind=entry.role, codec=entry.codec,
+                         bitrate=rate.take(snap['bytesReceived'], now_ms))
+            if sim:
+                video = (entry.role == 'video'
+                         and entry.packaging != PACKAGING_MPEG2TS)
+                # The MPEG-TS playout model's PCR jitter.
+                jitter = (p._jitter / 1e9
+                          if p is not None and name == lane.name else None)
+                decoded = None
+                if video and played is not None and name == pb.name:
+                    was, before = self._decoded
+                    decoded = played.on_time - (before if was == name else 0)
+                media.update(
+                    framesReceived=snap['objectsReceived'] if video else None,
+                    framesDecoded=decoded, jitter=jitter,
+                    frameWidth=entry.width if video else None,
+                    frameHeight=entry.height if video else None)
             sets.append(analytics.metric_set(
-                'inbound-media', f'IM:{name}', now_ms, trackId=f'IT:{name}',
-                kind=entry.role, codec=entry.codec,
-                bitrate=rate.take(snap.get('bytesReceived', 0), now_ms),
-                framesReceived=snap.get('objectsReceived') if video else None,
-                jitter=jitter, width=entry.width if video else None,
-                height=entry.height if video else None))
+                'inbound-media', analytics.label('inbound-media', n, name),
+                now_ms, **media))
         m = p.model if p is not None else None
-        if m is not None and lane.name:
+        if sim and m is not None and lane.name:
             sets.append(analytics.metric_set(
-                'playback', 'P1', now_ms, trackIds=[f'IT:{lane.name}'],
+                'playback', analytics.label('playback', 1), now_ms,
+                trackIds=[analytics.label('inbound-track', n, lane.name)],
                 state='playing' if m.last is not None else 'startup',
-                targetLatency=p.buffer_ms / 1000, stallCount=m.breaks,
-                totalStallTime=m.break_ns / 1e9, rebuffers=m.rebuffers,
-                packetsLate=m.late))
+                stallCount=m.breaks, totalStallTime=m.break_ns / 1e9,
+                **{ext('playoutCushion'): p.buffer_ms / 1000,
+                   ext('rebuffers'): m.rebuffers,
+                   ext('packetsLate'): m.late}))
+        elif pb is not None and pb.name is not None:
+            entry = catalog.find(pb.name) if catalog is not None else None
+            sets.append(analytics.metric_set(
+                'playback', analytics.label('playback', 1), now_ms,
+                trackIds=playing or None,
+                renderGroup=entry.renderGroup if entry is not None else None,
+                **pb.members(now_ms * 1000, ended=bool(
+                    catalog is not None and catalog.isComplete))))
         return sets
 
 
-async def _start_analytics(args, session, catalog, collect):
+class _ServedSets:
+    """--session-analytics: SessionAnalytics.sets for each relay session,
+    its inbound-track, subscription and inbound-media sets once the
+    subscriber has its tracks (start()). Each session counts the objects
+    received as --analytics does, merged across relays; modelled values
+    are left out, as these reports cannot be marked simulated."""
+
+    def __init__(self):
+        self.sub: Optional[MediaSubscriber] = None
+        self.lane: Optional[_TsLane] = None
+        self._metrics: Dict[Any, _SubMetrics] = {}
+        self._tasks: set = set()
+        self._failed = False
+
+    def start(self, sub: MediaSubscriber, lane: _TsLane) -> None:
+        self.sub, self.lane = sub, lane
+
+    def follow(self, session) -> None:
+        """SUBSCRIBE to `session`'s relay reports."""
+        task = asyncio.ensure_future(
+            follow_session_analytics(session, {'reports_rx': 0}))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def record(self, name: str, group: int, obj: int, size: int) -> None:
+        for m in self._metrics.values():
+            m.inbound.record(name, group, obj, size)
+
+    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+        if self.sub is None or self._failed:
+            return []
+        try:
+            m = self._metrics.get(session)
+            if m is None:
+                self._metrics = {
+                    s: v for s, v in self._metrics.items()
+                    if getattr(s, '_close_err', None) is None}
+                m = self._metrics[session] = _SubMetrics(
+                    session, n, None, self.sub, self.lane)
+            return m.media_sets(now_ms)
+        except Exception:
+            # The session's own sets go on without these.
+            self._failed = True
+            logger.exception("SUB: session analytics viewer sets failed")
+            return []
+
+
+def _track_counts(track) -> Dict[str, int]:
+    """A subscribed track's own counts: an mpeg2ts track's objects passed
+    over (lost) and arriving after that (late), and with repair its
+    FETCHes, the objects they placed and those that came too late."""
+    out: Dict[str, int] = {}
+    order = getattr(track, 'order', None)
+    if order is not None:
+        out.update(lost=order.skipped_objects, late=order.lost_late)
+        if getattr(track, 'repair_s', 0):
+            out.update(repairs=track.repairs, repaired=track.repaired,
+                       repaired_late=order.late_fetched)
+    return out
+
+
+async def _start_analytics(args, session, catalog, collect,
+                           reporter_id: str, sequence: int = 0):
     """--analytics auto: (reporter, collector stack) reporting as the
     catalog's analytics entry asks, on `session` or, with a
-    connectionURI the policy allows, on a session of its own; None
-    when it asks for nothing or cannot be served."""
+    connectionURI the policy allows, on a session of its own, from
+    report `sequence` on; None when it asks for nothing or cannot be
+    served."""
     request = analytics.find_request(catalog.publishTracks, args.namespace)
     if request is None:
         return None
@@ -1798,7 +2096,9 @@ async def _start_analytics(args, session, catalog, collect):
             return None
     r = analytics.AnalyticsReporter(
         on, request.namespace, 'subscriber', collect, track=request.track,
-        interval_ms=request.interval_ms, metric_sets=request.metric_sets)
+        interval_ms=request.interval_ms, metric_sets=request.metric_sets,
+        reporter_id=reporter_id, sequence=sequence,
+        simulated=args.simulate_player)
     await r.start()
     _status(f"  analytics: {r.fqtn} every {request.interval_ms} ms"
             + (f" to {uri}" if uri else ""))
@@ -1831,16 +2131,25 @@ async def run(args):
     frame_log = None
     lane = _TsLane(args)
     sub = None
-    inbound = analytics.InboundCounters()
+    # The counters of the session reported on, while reporting.
+    counting: Optional[analytics.InboundCounters] = None
+    reporter_id = analytics.new_reporter_id()
+    sessions = 1
     reporting = None
+    served = args.served_sets = (_ServedSets() if args.session_analytics
+                                 else None)
     complete = asyncio.Event()
     last_rx = [0.0]
 
     def _rx(name, msg, _recv_us, group_id, _subgroup_id, frame):
         last_rx[0] = time.monotonic()
-        if frame is not None:
-            inbound.record(name, group_id, msg.object_id,
-                           len(frame.payload))
+        if frame is None:
+            return
+        if counting is not None:
+            counting.record(name, group_id, msg.object_id,
+                            len(frame.payload))
+        if served is not None:
+            served.record(name, group_id, msg.object_id, len(frame.payload))
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
@@ -1899,19 +2208,28 @@ async def run(args):
             metrics.rebind(s)
 
     rc = 0
+    moved_to = contextlib.AsyncExitStack()
+    urls = [args.url]
     opened = (_listen(args, pub_feeds, _publisher_back)
               if pub_feeds is not None
               else _dial_relays(args, feeds, _catalog_via)
-              if feeds is not None else _followed(_dial(args), follows))
+              if feeds is not None
+              else _followed(_dial(args), follows, moved_to))
 
     def _live(s):
         if pub_feeds is not None:
             return pub_feeds.feeds[_PUBLISHER].session
         return s
-    t0 = time.monotonic()
+    t0, t0_us = time.monotonic(), _now_us()
     async with opened as session:
         # Dial to MoQT setup; a listener waits for its publisher instead.
         setup_s = None if listen else time.monotonic() - t0
+        dialed = session
+        # Playback starts at the dial, or once a listener's publisher is up.
+        playback = (_Playback(analysis, _now_us() if listen else t0_us,
+                              args.target_latency, _timing_of)
+                    if args.simulate_player and args.analytics == 'auto'
+                    else None)
 
         def _select(entry):
             nonlocal ts_mode
@@ -1924,6 +2242,8 @@ async def run(args):
                 return ts_entry is entry
             if analysis is not None:
                 _register(analysis, sub.catalog, entry)
+            if playback is not None:
+                playback.select(sub.catalog, entry)
             return True
 
         def _on_frame(name, frame, group_id, object_id):
@@ -1945,6 +2265,8 @@ async def run(args):
             old = sub.tracks.get(entry.name)
             if old is not None and getattr(old, 'ended', False):
                 sub.tracks.pop(entry.name)
+                if counting is not None:
+                    counting.restart(entry.name)
             try:
                 track = await sub.subscribe_track(entry)
             except Exception as e:
@@ -1992,9 +2314,15 @@ async def run(args):
             frame_log = _FrameLog(args.frame_log, sub)
         sub.on_arrival = _fan(inspector and inspector.on_arrival,
                               analysis and _analysis_arrival,
+                              playback and playback.own
+                              and playback.on_arrival,
                               frame_log and frame_log.on_arrival, _rx)
         try:
-            catalog = await sub.start(timeout=_cli.setup_timeout(args))
+            if feeds is None:
+                session, urls, catalog = await _start(args, moved_to,
+                                                      session, sub)
+            else:
+                catalog = await sub.start(timeout=_cli.setup_timeout(args))
         except MOQTRequestError as e:
             hint = (f" — no publisher on '{args.namespace}'?"
                     if e.error_code == RequestErrorCode.DOES_NOT_EXIST else "")
@@ -2031,10 +2359,17 @@ async def run(args):
         if args.session_metrics:
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
             metrics.start()
+        if served is not None:
+            served.start(sub, lane)
         if args.analytics == 'auto':
-            reporting = await _start_analytics(
-                args, session, catalog,
-                _SubMetrics(session, setup_s, sub, inbound, lane))
+            collect = _SubMetrics(session, sessions,
+                                  setup_s if session is dialed else None,
+                                  sub, lane, args.simulate_player, playback)
+            counting = collect.inbound
+            reporting = await _start_analytics(args, session, catalog,
+                                               collect, reporter_id)
+            if reporting is None:
+                counting = None
         report = _open_report(
             args.report, csv_header=not ts_mode,
             extra=_SessionMetrics.columns() if metrics is not None else ())
@@ -2063,15 +2398,22 @@ async def run(args):
                     "-flags low_delay -probesize 32 -f h264 -i -")
 
         async def _moved(now_on):
-            nonlocal reporting
+            nonlocal reporting, counting, sessions
             if metrics is not None:
                 metrics.rebind(now_on)
             if reporting is not None:
                 with contextlib.suppress(Exception):
                     await _stop_analytics(reporting)
+                sequence = reporting[0].sequence
+                sessions += 1
+                collect = _SubMetrics(now_on, sessions, None, sub, lane,
+                                      args.simulate_player, playback)
+                counting = collect.inbound
                 reporting = await _start_analytics(
-                    args, now_on, sub.catalog,
-                    _SubMetrics(now_on, setup_s, sub, inbound, lane))
+                    args, now_on, sub.catalog, collect, reporter_id,
+                    sequence)
+                if reporting is None:
+                    counting = None
         # A track with --fec repair stays with its session.
         if feeds is None and not getattr(args, 'fec', False):
             follows.append(_Follow(args, session, sub, MediaFeeds(
@@ -2079,7 +2421,8 @@ async def run(args):
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
                 delivery_timeout=delivery_timeout, deadline_ms=deadline,
                 publisher_restarts=True, retry_refused=True,
-                resubscribe=getattr(args, 'resubscribe', False)), _moved))
+                resubscribe=getattr(args, 'resubscribe', False)), _moved,
+                urls))
         # -Q/-W: the run waits out a lost publisher session.
         closed = (asyncio.get_running_loop().create_future() if listen
                   else feeds.closed if feeds is not None

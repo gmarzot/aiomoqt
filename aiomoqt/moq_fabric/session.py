@@ -25,7 +25,7 @@ from aiomoqt.moq_fabric.wire import (ALPN, DEFAULT_ENCODING, AnnounceInfo,
                                      SubscribeInfo, WireError, encode_message,
                                      has_channels, is_channel, is_scoped,
                                      parse_data_header)
-from aiomoqt.utils.logger import TRACE, get_category_logger
+from aiomoqt.utils.logger import TRACE, Lazy, get_category_logger
 
 log = get_category_logger("moq_fabric")
 
@@ -150,11 +150,16 @@ class PeerSession:
         self.refused = False
         self.reader = ControlReader(strict=strict, scoped=self.scoped)
         self.connect_ms: Optional[float] = None
+        # Unix time the session connected, microseconds.
+        self.connect_time_us: Optional[int] = None
         self.srtt_us: Optional[int] = None
         self.close_reason: Optional[str] = None
         self.closed_stamp: Optional[Stamp] = None
         self.rx_msgs: Counter = Counter()
         self.tx_msgs: Counter = Counter()
+        # Control-stream bytes, headers included.
+        self.rx_ctrl_bytes = 0
+        self.tx_ctrl_bytes = 0
         self.nodes: Dict[int, Learned] = {}
         # AnnounceInfo.key -> the first advertisement of that kind.
         self.announces: Dict[Tuple[int, int, int, bool], Learned] = {}
@@ -192,12 +197,15 @@ class PeerSession:
         carry is skipped."""
         if not self.carries(getattr(body, "scope_id", 0)):
             self.scope_skipped += 1
-            log.debug(f"fabric send skipped: {msg_type.name} {self.tag} "
+            log.debug(f"MESH send: skipped {msg_type.name} {self.tag} "
                       f"{describe(body)}: {self.alpn} carries scope 0 only")
             return
-        self._out.append(encode_message(msg_type, body, scoped=self.scoped))
+        data = encode_message(msg_type, body, scoped=self.scoped)
+        self._out.append(data)
         self.tx_msgs[msg_type.name] += 1
-        log.info(f"fabric send: {msg_type.name} {self.tag} {describe(body)}")
+        self.tx_ctrl_bytes += len(data)
+        log.debug("MESH send: %s session=%s peer=%s %s", msg_type.name,
+                  self.id, self.peer, Lazy(describe, body))
 
     def take_output(self) -> List[bytes]:
         out, self._out = self._out, []
@@ -223,20 +231,22 @@ class PeerSession:
             self.control_stream = stream_id
         stamp = self._clock()
         if log.isEnabledFor(TRACE):
-            log.log(TRACE, f"fabric control chunk: {self.tag} "
+            log.log(TRACE, f"MESH chunk: control {self.tag} "
                     f"stream={stream_id} len={len(data)} {bytes(data).hex()}")
+        self.rx_ctrl_bytes += len(data)
         msgs = self.reader.feed(data)
         if self.reader.rejected != self._rejected_seen:
             self._rejected_seen = self.reader.rejected
-            log.warning(f"fabric: {self.tag} control deviation: "
+            log.warning(f"MESH: {self.tag} control deviation: "
                         f"{self.reader.last_error}")
         events: List[SessionEvent] = []
         for msg in msgs:
             self.rx_msgs[msg.type.name] += 1
             found: List[SessionEvent] = []
             outcome = self._handle(msg, stamp, found)
-            log.info(f"fabric message parsed: {msg.type.name} {self.tag} "
-                     f"{describe(msg.body)} -> {outcome}")
+            log.debug("MESH recv: %s session=%s peer=%s %s -> %s",
+                      msg.type.name, self.id, self.peer,
+                      Lazy(describe, msg.body), outcome)
             if msg.type == MsgType.CONNECT:
                 self.send(MsgType.CONNECT_RESPONSE,
                           ConnectResponse(ConnectCode.OK, self.local))
@@ -279,6 +289,7 @@ class PeerSession:
             return "repeat"
         self.state = "connected"
         self.connect_ms = round((stamp[0] - self.start_mono_ns) / 1e6, 3)
+        self.connect_time_us = stamp[1] // 1000
         events.append(SessionEvent("connected", stamp, node))
         return "connected"
 
@@ -396,7 +407,7 @@ class PeerSession:
         if st is None:
             st = self._streams[stream_id] = _InStream()
         if log.isEnabledFor(TRACE):
-            log.log(TRACE, f"fabric data chunk: {self.tag} "
+            log.log(TRACE, f"MESH chunk: data {self.tag} "
                     f"stream={stream_id} len={len(data)} fin={fin}")
         stamp = self._clock()
         inner = data
@@ -416,7 +427,7 @@ class PeerSession:
             except WireError as e:
                 st.bad, st.buf = True, bytearray()
                 self.bad_data += 1
-                log.warning(f"fabric: {self.tag} data stream {stream_id} "
+                log.warning(f"MESH: {self.tag} data stream {stream_id} "
                             f"ignored: {e}")
                 parsed = None
             if parsed is not None:
@@ -462,7 +473,7 @@ class PeerSession:
 
     def _bad_inner(self, st: _InStream, stream_id: int, error) -> None:
         self.bad_data += 1
-        log.warning(f"fabric: {self.tag} data stream {stream_id}: {error}")
+        log.warning(f"MESH: {self.tag} data stream {stream_id}: {error}")
         self._stream_end(st, stream_id, "bad")
         st.bad, st.reader = True, None
 
@@ -482,7 +493,7 @@ class PeerSession:
                                             scoped=self.scoped)
         except WireError as e:
             self.bad_data += 1
-            log.debug(f"fabric: {self.tag} datagram ignored: {e}")
+            log.debug(f"MESH: {self.tag} datagram ignored: {e}")
             return events
         stamp = self._clock()
         flow = self._flow(hdr, stamp, events)
@@ -494,7 +505,7 @@ class PeerSession:
                     hdr.fullname_hash, hdr.scope_id))
             except WireError as e:
                 self.bad_data += 1
-                log.debug(f"fabric: {self.tag} datagram ignored: {e}")
+                log.debug(f"MESH: {self.tag} datagram ignored: {e}")
                 return events
             self.on_object(Inbound(self, None, hdr.sns_id, hdr.fullname_hash,
                                    stamp, None, hdr.scope_id), obj)

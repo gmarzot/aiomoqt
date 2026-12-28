@@ -32,7 +32,7 @@ from ..types import (
     ParamType, RequestErrorCode,
     StreamResetCode, SubscribeDoneCode,
 )
-from ..utils.logger import get_logger
+from ..utils.logger import get_logger, name_text
 from ..utils.object_merge import (MIN_LOSS_SPAN_S, ArrivalClock,  # noqa: F401
                                  ObjectMerge)
 from .catalog import (
@@ -326,13 +326,13 @@ class CatalogTrackPublisher(PublishedTrack):
             raise
         except Exception as e:
             if session._close_err is None:
-                logger.warning(f"Catalog: emitter stopped: {e}")
+                logger.warning(f"CATALOG: emitter stopped: {e}")
             return
         if sub.forward:
             try:
                 await self._end_track(session, track_alias, header, stream_id)
             except Exception as e:
-                logger.debug(f"Catalog: End of Track not sent: {e!r}")
+                logger.debug(f"CATALOG: End of Track not sent: {e!r}")
         elif stream_id is not None and self.shared is not None:
             _end_bare()
         elif stream_id is not None:
@@ -401,7 +401,7 @@ class MediaPublisher:
         if announce_namespace:
             await self.session.publish_namespace(
                 namespace=self.namespace, wait_response=True)
-            logger.info(f"MediaPublisher: announced '{self.namespace}'")
+            logger.info(f"MEDIA: announced '{self.namespace}'")
         if publish_track:
             for track in self._by_name.values():
                 # The track may also serve other sessions; this is ours.
@@ -468,7 +468,7 @@ class MediaPublisher:
             return
         track = self._by_name.get(name)
         if track is None:
-            logger.warning(f"MediaPublisher: SUBSCRIBE for unknown "
+            logger.warning(f"MEDIA: SUBSCRIBE for unknown "
                            f"track {name!r}")
             session.subscribe_error(
                 msg.request_id,
@@ -513,7 +513,7 @@ class MediaPublisher:
                else msg.request_id)
         track = self._track_for_request(rid)
         if track is None:
-            logger.warning(f"MediaPublisher: update for unknown "
+            logger.warning(f"MEDIA: update for unknown "
                            f"request_id={rid}")
             return
         await track._on_request_update(session, msg)
@@ -638,6 +638,14 @@ class MediaSubscriber:
         await self._subscribe_media()
         return self.catalog
 
+    def restart(self, session) -> None:
+        """For another start(), on `session`, after one that failed."""
+        self.session = session
+        self._via.clear()
+        self.tracks.clear()
+        self.catalog = self._catalog_at = None
+        self._have_catalog.clear()
+
     async def _join_catalog(self, session) -> None:
         """SUBSCRIBE + joining FETCH for the catalog through `session`
         (msf-01 §5: a late joiner needs the relay-cached complete
@@ -664,11 +672,11 @@ class MediaSubscriber:
         except MOQTRequestError as e:
             # Resubscribing would be a duplicate subscription (§5.1).
             if not getattr(sub_ok, 'content_exists', 0):
-                logger.info("MediaSubscriber: no catalog published yet; "
+                logger.info("MEDIA: no catalog published yet; "
                             "waiting for the first")
             else:
                 logger.warning(
-                    f"MediaSubscriber: catalog joining FETCH refused ({e}); "
+                    f"MEDIA: catalog joining FETCH refused ({e}); "
                     f"keeping the subscription. msf-01 §5 requires the "
                     f"fetch, and without it only a catalog still being "
                     f"republished will arrive — a late joiner to a settled "
@@ -684,7 +692,7 @@ class MediaSubscriber:
         namespace, so the prefix is left as given.
         """
         if not self.session._profile.two_level_discovery:
-            logger.info(f"MediaSubscriber: draft "
+            logger.info(f"MEDIA: draft "
                         f"{self.session.negotiated_draft} has no namespace "
                         f"discovery; using '{self.namespace}' as given")
             return
@@ -695,7 +703,7 @@ class MediaSubscriber:
                        for p in (ns_msg.namespace_suffix or ()))
         full = '/'.join(p for p in (self.namespace, *suffix) if p)
         if full != self.namespace:
-            logger.info(f"MediaSubscriber: discovered '{full}' under "
+            logger.info(f"MEDIA: discovered '{full}' under "
                         f"prefix '{self.namespace}'")
         self.namespace = full
 
@@ -729,7 +737,7 @@ class MediaSubscriber:
                 wait = min(wait * 2, RETRY_MAX_S) if wait else RETRY_FIRST_S
                 await asyncio.sleep(wait)
             except Exception as e:
-                logger.info(f"MediaSubscriber: catalog through {key}: {e}")
+                logger.info(f"MEDIA: catalog through {key}: {e}")
                 return
 
     def _on_catalog_fetch_object(self, msg, size, ts,
@@ -747,11 +755,11 @@ class MediaSubscriber:
         try:
             update = Catalog.from_json(bytes(msg.payload).decode())
         except Exception as e:
-            logger.error(f"MediaSubscriber: bad catalog object: {e}")
+            logger.error(f"MEDIA: bad catalog object: {e}")
             return
         if update.is_delta:
             if self.catalog is None:
-                logger.warning("MediaSubscriber: delta before any "
+                logger.warning("MEDIA: delta before any "
                                "independent catalog — dropped")
                 return
             self._check_delta(update, self.catalog.version)
@@ -777,7 +785,7 @@ class MediaSubscriber:
             issues.append("no generatedAt")
         if issues:
             self._delta_warned = True
-            logger.warning(f"MediaSubscriber: {self.namespace} catalog "
+            logger.warning(f"MEDIA: {self.namespace} catalog "
                            f"delta deviates from msf-02 §5.3: "
                            f"{', '.join(issues)}")
 
@@ -786,22 +794,22 @@ class MediaSubscriber:
         else None: a track of an unsupported or absent version must not
         be subscribed (locmaf-02 §5)."""
         if entry.locmaf_version not in SUPPORTED_LOCMAF_VERSIONS:
-            logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
+            logger.warning(f"MEDIA: skipping {entry.name!r} "
                            f"(LOCMAF version {entry.locmaf_version!r})")
             return None
         try:
             init = self.catalog.resolve_init(entry)
         except CatalogError as e:
             init = None
-            logger.warning(f"MediaSubscriber: {entry.name!r}: {e}")
+            logger.warning(f"MEDIA: init not resolved track={name_text(entry.name)}: {e}")
         if init is None:
-            logger.warning(f"MediaSubscriber: skipping {entry.name!r} "
+            logger.warning(f"MEDIA: skipping {entry.name!r} "
                            f"(locmaf track without an init)")
             return None
         try:
             TrackContext.from_init(init)
         except LocmafError as e:
-            logger.warning(f"MediaSubscriber: skipping {entry.name!r}: {e}")
+            logger.warning(f"MEDIA: skipping {entry.name!r}: {e}")
             return None
         return init
 
@@ -818,10 +826,10 @@ class MediaSubscriber:
             try:
                 ts = MsftsTrack.from_entry(entry)
             except MsftsError as e:
-                logger.warning(f"MediaSubscriber: skipping {e}")
+                logger.warning(f"MEDIA: skipping {e}")
                 return None
         elif entry.packaging not in MEDIA_PACKAGINGS:
-            logger.info(f"MediaSubscriber: skipping {entry.name!r} "
+            logger.info(f"MEDIA: skipping {entry.name!r} "
                         f"(packaging={entry.packaging!r})")
             return None
         if entry.name in self.tracks:
@@ -898,19 +906,19 @@ class MediaSubscriber:
         if not self.fec or 'fec' not in entry.extra:
             return None
         if self.feeds is not None:
-            logger.info(f"MediaSubscriber: {entry.name!r}: no FEC through "
-                        f"several feeds")
+            logger.info(f"MEDIA: no FEC through several feeds "
+                        f"track={name_text(entry.name)}")
             return None
         try:
             cfg = FecConfig.from_catalog(
                 entry.name, entry.extra['fec'],
                 [t.to_dict() for t in self.catalog.tracks])
         except FecError as e:
-            logger.warning(f"MediaSubscriber: {entry.name!r}: FEC off: {e}")
+            logger.warning(f"MEDIA: FEC off track={name_text(entry.name)}: {e}")
             return None
         if cfg is None:
-            logger.info(f"MediaSubscriber: {entry.name!r}: no FEC scheme "
-                        f"implemented here")
+            logger.info(f"MEDIA: no FEC scheme implemented here "
+                        f"track={name_text(entry.name)}")
         return cfg
 
 
@@ -1113,8 +1121,8 @@ class FecMsftsTrackSubscriber(MsftsTrackSubscriber):
             try:
                 await track.subscribe(priority=layer.priority)
             except MOQTRequestError as e:
-                logger.warning(f"msfts: {self.trackname}: repair track "
-                               f"{layer.name!r} refused: {e}")
+                logger.warning(f"MSFTS: repair track {name_text(layer.name)} refused "
+                               f"track={name_text(self.trackname)}: {e}")
                 continue
             self.repair_subs.append(track)
 
@@ -1464,8 +1472,8 @@ class _LocRepair:
         self._skip_logged = {g for g in self._skip_logged if g > group - 8}
         self._skip_logged.add(group)
         rtt = _srtt_s(session)
-        logger.debug(f"MsftsFeeds: {self.track.trackname}: no repair from "
-                     f"group {group}: smoothed RTT "
+        logger.debug(f"MEDIA: no repair from group {group} "
+                     f"track={name_text(self.track.trackname)}: smoothed RTT "
                      f"{'?' if rtt is None else f'{rtt * 1000:.0f}'} ms")
 
     def _send(self, span: tuple, due: float, session, tried: list) -> bool:
@@ -1478,9 +1486,8 @@ class _LocRepair:
                 end_group=last_group, end_object=end_object,
                 on_object=partial(self._on_fetch_object, session))
         except Exception as e:
-            logger.warning(f"MsftsFeeds: {self.track.trackname}: repair of "
-                           f"groups {first_group}-{last_group} not sent: "
-                           f"{e}")
+            logger.warning(f"MEDIA: repair of groups {first_group}-{last_group} "
+                           f"not sent track={name_text(self.track.trackname)}: {e}")
             return False
         self.repairs += 1
         tried.append(session)
@@ -1705,7 +1712,7 @@ class MsftsFeeds:
         elif self.active is None:
             self._activate(f)
         else:
-            logger.info(f"MsftsFeeds: {key} standing by")
+            logger.info(f"MEDIA: {key} standing by")
 
     def down(self, key, why: str = "session closed") -> None:
         """`key`'s session is gone, or is left for another reason `why`
@@ -1896,7 +1903,7 @@ class MsftsFeeds:
                 self._fold(f)
                 self.merge.drop(f.key)
             (logger.debug if f.retry_s else logger.warning)(
-                f"MsftsFeeds: {f.key}: subscribe failed: {e}")
+                f"MEDIA: subscribe failed feed={f.key}: {e}")
             self._refused(f, session, e)
             return
         f.subscribing = False
@@ -1907,7 +1914,7 @@ class MsftsFeeds:
         f.last_rx = f.ok_rx = _now()
         if not self._carrying(out.session):
             out.session = session
-        logger.info(f"MsftsFeeds: {f.key}: subscribed ({self.mode})")
+        logger.info(f"MEDIA: subscribed feed={f.key} ({self.mode})")
         self._wake.set()
         if not self._first.done():
             self._first.set_result(None)
@@ -1975,7 +1982,7 @@ class MsftsFeeds:
             self.track.session = f.session
         if self._first.done():
             self.switches += 1
-            logger.info(f"MsftsFeeds: failover to {f.key}")
+            logger.info(f"MEDIA: failover to {f.key}")
         self._subscribe(f)
 
     def _failover(self, lost: _Feed) -> None:
@@ -2006,7 +2013,7 @@ class MsftsFeeds:
         if out is None or sub is None or self._closing:
             return
         (logger.info if self._leaving(f) else logger.warning)(
-            f"MsftsFeeds: {f.key}: lost ({why})")
+            f"MEDIA: lost feed={f.key} ({why})")
         f.sub = None
         if f.session is not None:
             with contextlib.suppress(Exception):
@@ -2167,8 +2174,8 @@ class MsftsFeeds:
         out = self.track
         assert out is not None
         via = f" through {f.key}" if len(self.feeds) > 1 else ""
-        logger.info(f"MsftsFeeds: {out.trackname}: publisher restarted at "
-                    f"group {gid} below group {self._top}{via}")
+        logger.info(f"MEDIA: publisher restarted at group {gid} below group "
+                    f"{self._top}{via} track={name_text(out.trackname)}")
         self.restarts += 1
         for g in self.feeds.values():
             self._fold(g)

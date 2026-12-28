@@ -292,8 +292,9 @@ python -m aiomoqt.tools.sub_media $RELAY -N cmsf/live --packaging locmaf -t 30
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 
 # Metric Reports (draft-marzot-moq-client-analytics): the publisher reports and asks every
-# sub_media for reports every second; `sub_media --analytics off` declines
+# sub_media for reports every second; sub_media reports only with `--analytics auto`
 python -m aiomoqt.tools.pub_media $RELAY -N demo/live --mp4 clip.mp4 --loop --analytics-interval 1000
+python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze --analytics auto
 ```
 
 Source material should use short GOPs and no B-frames (`-g 2×fps -sc_threshold 0 -bf 0`) for low join latency. CMAF chunks carry one sample each with no composition-time offsets, so B-frame sources will not present correctly.
@@ -363,7 +364,7 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `tools.sub_bench` | `moq-sub-bench` | subscriber benchmark — latency, jitter, loss |
 | `tools.loopback_bench` | `moq-loopback-bench` | in-process publisher + subscriber, no relay |
 | `tools.adaptive_bench` | `moq-adaptive-bench` | ramps rate or subscriber count until degradation |
-| `tools.pub_server` | `moq-pub-server` | standalone publisher server |
+| `tools.pub_server` | `moq-pub-server` | standalone publisher server; `--fanout` serves many subscribers from one track |
 | `tools.load_sim` | `moq-load-sim` | multi-session load generator |
 | `tools.relay_probe` | `moq-relay-probe` | relay liveness and draft-version probe |
 | `tools.moq_interop_client` | `moq-interop-client` | interop test client (TAP output) |
@@ -419,11 +420,21 @@ aiomoqt-relay --port 4443 \
 
 `--quic` serves raw QUIC only, `--quic-port N` runs the legacy second listener for runners that expect distinct endpoints, and `--upstream URL` (repeatable) dials an origin for tracks no inbound publisher serves — the arrangement the moq-test conformance suite expects. With several, a track pulled from one holds a paused standby on the others and, when its origin is lost, moves to the next in the order given within about a second, FETCHing what it missed.
 
-`--peer HOST[:PORT]` (repeatable) or `--peer-port N` makes the relay a moq-fabric node as well, forwarding for other nodes; its subscribers get the tracks the fabric announces, and its local publishers are announced into the fabric. Its fabric sessions use moq-fabric's 20 s idle timeout and 1 s keep-alive; `--peer-idle-timeout SEC` shortens them, the keep-alive becoming the lower of 1 s and a third of it, so a peer's loss is noticed within SEC on both ends. On the `--control` socket, `GET /moq-fabric` reports the node: peer sessions (id, state, SRTT, the configured, advertised and remote metrics as moq-fabric reports them, bytes and objects each way), the last 100 closed sessions with their close reasons, routes, announces (the sessions each was learned on, and `live`, `withdrawing` with the grace left, or `unreachable`), subscribes, transit, and each track's feeding session and the fabric sessions it is served on. `GET /moq-fabric/events?since=N` returns the node's events after `event_seq` N (sessions up and down, SNS sent, received and forwarded, a track's feed or fabric subscriber moving, metric changes, peer operations), up to 1000 at a time from the latest 10,000; both carry the node's `start_unix_ns`, which changes when the node restarts and its numbering starts again; `POST /moq-fabric/peer` changes peers.
+`--peer HOST[:PORT]` (repeatable) or `--peer-port N` makes the relay a moq-fabric node as well, forwarding for other nodes; its subscribers get the tracks the fabric announces, and its local publishers are announced into the fabric. A FETCH or TRACK_STATUS for a track only the fabric carries goes to the node that originates it, over a MoQT session in moq-fabric node channels (the format of `docs/peering-fetch.md` in the LAPS relay); another node's FETCH and TRACK_STATUS are answered the same way, from the relay's cache and local publishers, and never passed on into the fabric. Its fabric sessions use moq-fabric's 20 s idle timeout and 1 s keep-alive; `--peer-idle-timeout SEC` shortens them, the keep-alive becoming the lower of 1 s and a third of it, so a peer's loss is noticed within SEC on both ends. On the `--control` socket, `GET /moq-fabric` reports the node: peer sessions (id, state, SRTT, the configured, advertised and remote metrics as moq-fabric reports them, bytes and objects each way), the last 100 closed sessions with their close reasons, routes, announces (the sessions each was learned on, and `live`, `withdrawing` with the grace left, or `unreachable`), subscribes, transit, each track's feeding session and the fabric sessions it is served on, and the node-channel sessions with other nodes (`peer_sessions`). `GET /moq-fabric/events?since=N` returns the node's events after `event_seq` N (sessions up and down, SNS sent, received and forwarded, a track's feed or fabric subscriber moving, metric changes, peer operations), up to 1000 at a time from the latest 10,000; both carry the node's `start_unix_ns`, which changes when the node restarts and its numbering starts again; `POST /moq-fabric/peer` changes peers.
+
+To move the clients off a running relay, `POST /drain` on the `--control` socket. Every session gets a GOAWAY naming the destination and is closed if it is still there at the deadline; clients that connect meanwhile are sent on too. Without a destination clients are told to leave, and new ones refused. `DELETE /drain` takes clients again without a restart, `GET /drain` reports the state.
+
+```bash
+curl --unix-socket relay.sock -X POST http://relay/drain -d '{"destination": "moqt://relay-b.example:4433", "timeout_ms": 30000}'
+curl --unix-socket relay.sock http://relay/drain            # state, sessions left, remaining_ms
+curl --unix-socket relay.sock -X DELETE http://relay/drain  # cancel
+```
 
 `--status-dir DIR` writes `status.json` and `platform.json` for a dashboard, and `sessions.json`, about every 6 s, for a collector on the host. `sessions.json` lists every session in `status.json`'s `sessions` (same `id`, `transport`, `draft` and `since`) with its `session_uid`, the namespaces it `watches`, and its send lanes' totals: `lane_bytes`, `lane_objects`, `shed_objects`, `lane_expired` and `lane_stalls` summed, `lane_stalled_s` the largest. `started` is `status.json`'s `relay.started`: session ids begin again when the relay restarts. `session_uid` is a random 64-bit integer, written as 16 lowercase hexadecimal digits, that the relay makes for each session and sends to the client in its SETUP on drafts 18 and later (an even-type Setup Option, SESSION_UID, provisional type 0xA11C1C). A client that puts it in its reports lets the collector match them to the session. **A web server that serves DIR must not serve `sessions.json`**: it shows what each session watches, and whoever knows a session's `session_uid` can send reports in its name. It is written with mode 0640, so keep the web server out of the relay's group, and serve the other files by name, as `deploy/aiomoqt-relay/nginx.conf` does.
 
-`--session-analytics` (experimental, off by default, d18 and later) serves each session that subscribes to it a `.session/analytics` track: a JSON report about that session only, about once a second, with the transport as the relay measures it and the queue of each of its subscriptions. See [docs/session-analytics.md](docs/session-analytics.md).
+`--session-analytics` (experimental, off by default, d18 and later) serves each session that subscribes to it a `.session/analytics` track: a JSON report about that session only, every 2 s (`--session-analytics-interval`), with its session UID, and with `--session-analytics-sets full` also the transport as the relay measures it and the queue of each of its subscriptions. See [docs/session-analytics.md](docs/session-analytics.md).
+
+`--otlp [URL]` (off by default) sends the relay's log, an event for each session and request with its result and latency, and each subscription's counters every 5 s to an OpenTelemetry collector, as OTLP log records over HTTP. A collector that is down or slow costs records, not media. See [docs/otlp.md](docs/otlp.md).
 
 ### Relay probe
 

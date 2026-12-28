@@ -2206,6 +2206,96 @@ def test_session_metrics_subscribe_bytes(draft):
         _decode_subscribe(draft, body[:-4])
 
 
+
+# -- the `.session/analytics` PUBLISH a collecting server takes --------
+
+from collections import OrderedDict  # noqa: E402
+
+from aiomoqt.messages.subscribe import SubscribeDone  # noqa: E402
+from aiomoqt.protocol import _MOQTSessionMixin  # noqa: E402
+from aiomoqt.session_analytics import ANALYTICS_NAME  # noqa: E402
+from aiomoqt.types import RequestErrorCode  # noqa: E402
+from aiomoqt.tests.test_request_admission import (  # noqa: E402
+    _refused, _session,
+)
+
+_SESSION_NS = (bytes.fromhex("2e73657373696f6e"),)   # ".session"
+
+
+def _publish_body(draft, ns, name, rid=1):
+    # Request ID, Track Namespace, Track Name, Track Alias 0, no
+    # parameters, no Track Properties.
+    v = lambda x: _ref_vint(draft, x)  # noqa: E731
+    out = v(rid) + v(len(ns)) + b"".join(v(len(f)) + f for f in ns)
+    return out + v(len(name)) + name + v(0) + v(0)
+
+
+def _decode_publish(draft, body):
+    prof = profile_for(draft)
+    return Publish.deserialize(Buffer(data=body, vi64=prof.vi64), prof=prof,
+                               buf_end=len(body))
+
+
+def _collecting(draft, on=True):
+    """A server session whose server has a collector, or none."""
+    s = _session(draft)
+    s.is_client = False
+    s._session = SimpleNamespace(
+        session_metrics=False, session_analytics=None,
+        session_analytics_collector=SimpleNamespace(
+            unpublished=lambda *_: None) if on else None)
+    s._request_kinds = OrderedDict()
+    s._subscribe_tracks_params = {}
+    s._goaway_sent = s._draining = False
+    return s
+
+
+@pytest.mark.parametrize("draft", [18, 20, 22])
+async def test_session_analytics_publish_bytes_and_admission(draft):
+    """The exact name, one at a time, routed to the session; every other
+    `.session` PUBLISH, and this one with no collector, DOES_NOT_EXIST."""
+    body = _publish_body(draft, _SESSION_NS, b"analytics")
+    raw = bytes(Publish(request_id=1, track_namespace=ANALYTICS_NAME[0],
+                        track_name=ANALYTICS_NAME[1], track_alias=0)
+                .serialize(prof=profile_for(draft)).data)
+    assert raw[_subscribe_body_off(raw):] == body
+    first = _decode_publish(draft, body)
+    assert (tuple(first.track_namespace), first.track_name) == ANALYTICS_NAME
+    s = _collecting(draft)
+    assert await _refused(s, first) is None and s._analytics_publish == 1
+    assert s._track_handler(first) == _MOQTSessionMixin._take_analytics_publish
+    done = SubscribeDone(request_id=1, status_code=0, stream_count=0,
+                         reason="")
+    assert s._track_handler(done) == _MOQTSessionMixin._handle_subscribe_done
+    second = _decode_publish(draft, _publish_body(draft, _SESSION_NS,
+                                                  b"analytics", rid=3))
+    assert await _refused(s, second) == (
+        RequestErrorCode.NOT_SUPPORTED if draft >= 20
+        else RequestErrorCode.DUPLICATE_SUBSCRIPTION)
+    assert s._track_handler(second) is None
+    s._analytics_publish_ended(1, "PUBLISH_DONE 0")
+    assert s._analytics_publish is None
+    assert await _refused(s, second) is None and s._analytics_publish == 3
+    for ns, name in ((_SESSION_NS, b"analytics\x00"),
+                     (_SESSION_NS, b"Analytics"), (_SESSION_NS, b""),
+                     ((*_SESSION_NS, b"x"), b"analytics"),
+                     ((b".",), b"analytics")):
+        near = _decode_publish(draft, _publish_body(draft, ns, name, rid=5))
+        assert await _refused(_collecting(draft), near) == \
+            RequestErrorCode.DOES_NOT_EXIST
+    off = _collecting(draft, on=False)
+    assert await _refused(off, first) == RequestErrorCode.DOES_NOT_EXIST
+    assert off._analytics_publish is None
+    with pytest.raises(MOQTProtocolViolation):
+        _decode_publish(draft, body[:-6])
+
+
+async def test_draft_16_takes_no_session_analytics_publish():
+    s = _collecting(16)
+    msg = _decode_publish(16, _publish_body(16, _SESSION_NS, b"analytics"))
+    assert await _refused(s, msg) is None and s._analytics_publish is None
+
+
 # -- SESSION_UID Setup Option (provisional) ---
 
 from aiomoqt.messages.d18 import Setup as D18Setup  # noqa: E402

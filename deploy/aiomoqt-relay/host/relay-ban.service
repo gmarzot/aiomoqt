@@ -1,0 +1,11 @@
+[Unit]
+Description=aiomoqt-relay firewall bans from the access file
+After=netfilter-persistent.service docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/relay-ban sync
+CPUWeight=10
+
+[Install]
+WantedBy=multi-user.target

@@ -7,21 +7,29 @@ object 0 and the end of the group, at publisher priority 255. It is
 PUBLISHed at Forward State 0 and reports only while its peer forwards;
 a resumed track answers with its Largest Location. A refused PUBLISH
 ends it; end() sends PUBLISH_DONE.
+
+Set ids are the set type and a natural key, ':'-joined (label()). N
+counts the reporter's sessions from 1, and the sets of a session carry
+it: `session:N`, `transport:N`, `requests:N:KIND:DIRECTION`,
+`inbound-track:N:NAME`, `subscription:N:REQUEST_ID`. Members aiomoqt adds
+carry EXT_PREFIX.
 """
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import math
 import secrets
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..cat import DEFAULT_TOKEN_TYPE, decode_token_file
 from ..messages import AuthToken
-from ..track import PublishedTrack
+from ..track import PublishedTrack, TrackEndKind
 from ..types import MOQTRequestError
 from ..utils.url import parse_relay_url
 from .catalog import PACKAGING_MOQANALYTICS, CatalogTrack
@@ -38,19 +46,34 @@ DEFAULT_TRACK = 'analytics'
 DEFAULT_INTERVAL_MS = 2000
 MIN_INTERVAL_MS = 500
 PRIORITY = 255
+# Names of members and reporter fields the draft does not define.
+EXT_PREFIX = 'net.marzresearch.aiomoqt.'
+# Reporter field: the report carries modelled values (--simulate-player).
+SIMULATED = EXT_PREFIX + 'simulated'
 
-# The metric set types the draft defines.
+# The metric set types the drafts define.
 METRIC_SETS = ('session', 'requests', 'transport', 'outbound-track',
                'inbound-track', 'subscription', 'media-source',
-               'inbound-media', 'playback', 'relay')
-# What a subscriber is asked for by default.
-VIEWER_SETS = ('session', 'transport', 'inbound-track', 'inbound-media',
-               'playback')
+               'inbound-media', 'playback', 'environment', 'relay')
+# Every set a client reports: all but the relay's.
+CLIENT_SETS = tuple(s for s in METRIC_SETS if s != 'relay')
+# What a subscriber is asked for by default; it sends those it has.
+VIEWER_SETS = CLIENT_SETS
 
 
 def new_reporter_id() -> str:
-    """16 random hex digits, one per session."""
+    """16 random hex digits."""
     return secrets.token_hex(8)
+
+
+def label(type_: str, *key: Any) -> str:
+    """A metric set id: its type and natural key, ':'-joined."""
+    return ':'.join((type_, *map(str, key)))
+
+
+def ext(name: str) -> str:
+    """The member name of aiomoqt's own member `name`."""
+    return EXT_PREFIX + name
 
 
 def metric_set(type_: str, id_: str, timestamp: int,
@@ -191,37 +214,136 @@ def collector_auth(auth_info: Optional[Dict[str, Any]],
 # -- session and transport sets ------------------------------------------
 
 def session_set(session, now_ms: int, setup_s: Optional[float] = None,
-                id_: str = 'S1', transport_id: str = 'T1') -> Dict[str, Any]:
+                id_: str = 'S1', transport_id: str = 'T1', *,
+                role: Optional[str] = None,
+                session_uid: Optional[int] = None) -> Dict[str, Any]:
     draft = getattr(session, 'negotiated_draft', None)
     closed = getattr(session, '_close_err', None) is not None
     return metric_set(
-        'session', id_, now_ms, transportId=transport_id,
+        'session', id_, now_ms, role=role, transportId=transport_id,
         version=f'draft-{draft}' if draft else None,
         binding='webtransport' if getattr(session, '_is_wt', False)
         else 'quic',
-        state='closed' if closed else 'established', setupTime=setup_s)
+        state='closed' if closed else 'established', setupTime=setup_s,
+        sessionUid=None if session_uid is None else f'{session_uid:016x}')
 
 
 def _seconds(us) -> Optional[float]:
     return None if us is None else us / 1e6
 
 
-def transport_set(session, now_ms: int, id_: str = 'T1',
-                  session_id: str = 'S1') -> Dict[str, Any]:
-    """From the picoquic path stats the `.session` metrics track uses."""
-    pq = session._path_stats()
-    pacing = pq.get('pacing_rate')
-    return metric_set(
-        'transport', id_, now_ms, sessionId=session_id,
-        bytesSent=pq.get('bytes_sent'),
-        bytesReceived=pq.get('bytes_received'),
-        packetsSent=pq.get('sent'), packetsLost=pq.get('lost'),
-        latestRtt=_seconds(pq.get('rtt_sample')),
-        minRtt=_seconds(pq.get('rtt_min')),
-        smoothedRtt=_seconds(pq.get('rtt')),
-        rttVar=_seconds(pq.get('rtt_variant')),
-        cwnd=pq.get('cwin'), bytesInFlight=pq.get('bytes_in_transit'),
-        availableBitrate=None if pacing is None else int(pacing) * 8)
+# picoquic's clock: wall time on Windows, CLOCK_MONOTONIC elsewhere.
+_WALL_QUIC_TIME = sys.platform == 'win32'
+
+
+def _taken_ms(pq: Dict[str, Any], now_ms: int) -> int:
+    """When picoquic took the path stats `pq` (their `time_us`), in ms
+    since the epoch; `now_ms` without one, and never later."""
+    at = pq.get('time_us')
+    if not at:
+        return now_ms
+    if _WALL_QUIC_TIME:
+        return min(now_ms, at // 1000)
+    age_us = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - at
+    return now_ms - max(0, age_us) // 1000
+
+
+def session_role(session) -> Optional[str]:
+    """`client` or `server`: this end's role in `session`."""
+    is_client = getattr(session, '_is_client', None)
+    return None if is_client is None else (
+        'client' if is_client else 'server')
+
+
+class SessionSets:
+    """The `session` and `transport` sets of a reporter's session `n`:
+    `session:N`, and `transport:N` until picoquic, which counts per
+    path, starts the counters over on a new path: `transport:N:2` on.
+    The transport set's timestamp is when picoquic took its figures."""
+
+    def __init__(self, session, n: int, setup_s: Optional[float] = None):
+        self.session, self.n, self.setup_s = session, n, setup_s
+        self.id = label('session', n)
+        self._path = 1
+        self._counters: tuple = ()
+
+    def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
+        s = self.session
+        transport = self._transport(now_ms)
+        return [session_set(s, now_ms, self.setup_s, id_=self.id,
+                            transport_id=transport['id'],
+                            role=session_role(s),
+                            session_uid=getattr(s, 'session_uid', None)),
+                transport]
+
+    def _transport(self, now_ms: int) -> Dict[str, Any]:
+        pq = self.session._path_stats()
+        counters = tuple(pq.get(k) or 0 for k in (
+            'bytes_sent', 'bytes_received', 'lost'))
+        if pq:
+            if any(a < b for a, b in zip(counters, self._counters)):
+                self._path += 1
+            self._counters = counters
+        path = () if self._path == 1 else (self._path,)
+        # Without a sample the RTT members hold picoquic's initial values.
+        rtt = pq if pq.get('rtt_sample') else {}
+        pacing = pq.get('pacing_rate')
+        # Packet counts, not picoquic's `sent` (packet numbers, skipped ones
+        # included); absent before aiopquic 0.8.0rc7.
+        return metric_set(
+            'transport', label('transport', self.n, *path),
+            _taken_ms(pq, now_ms),
+            sessionId=self.id, bytesSent=pq.get('bytes_sent'),
+            bytesReceived=pq.get('bytes_received'),
+            packetsSent=pq.get('packets_sent'),
+            packetsReceived=pq.get('packets_received'),
+            packetsLost=pq.get('lost'),
+            latestRtt=_seconds(rtt.get('rtt_sample')),
+            minRtt=_seconds(rtt.get('rtt_min')),
+            smoothedRtt=_seconds(rtt.get('rtt')),
+            rttVar=_seconds(rtt.get('rtt_variant')),
+            congestionWindow=pq.get('cwin'),
+            bytesInFlight=pq.get('bytes_in_transit'),
+            availableBitrate=None if pacing is None else int(pacing) * 8,
+            maxDatagramSize=pq.get('send_mtu'))
+
+
+def request_sets(session: Any, n: int, now_ms: int,
+                 ended: bool = False) -> List[Dict[str, Any]]:
+    """The `requests` sets of session `n`, one per kind and direction it
+    has had requests of, from its `request_stats`; none without them.
+    `ended`: the session's final sets."""
+    stats = getattr(session, 'request_stats', None)
+    if stats is None:
+        return []
+    sid = label('session', n)
+    out = []
+    for t in stats.tallies.values():
+        s: Dict[str, Any] = {
+            'type': 'requests',
+            'id': label('requests', n, t.kind, t.direction),
+            'timestamp': now_ms}
+        if ended:
+            s['ended'] = True
+        s.update(kind=t.kind, direction=t.direction, sessionId=sid,
+                 count=t.count, succeeded=t.succeeded, failed=t.failed,
+                 cancelled=t.cancelled, active=t.active,
+                 responseTime=t.response_time())
+        if t.error_codes:
+            s['errorCodes'] = t.error_pairs()
+        out.append(s)
+    return out
+
+
+def subscription_state(track) -> str:
+    """A SubscribedTrack's `subscription` state."""
+    end = track.end
+    if end is not None:
+        return ('done' if end.completed or end.kind is TrackEndKind.CANCELLED
+                else 'error')
+    if track.publish_done is not None:
+        return 'done'
+    return 'pending' if track.request_id is None else 'active'
 
 
 class Rate:
@@ -241,40 +363,80 @@ class Rate:
 
 
 class InboundCounters:
-    """Objects, bytes, groups and largest location received per track,
-    for `inbound-track` sets."""
+    """Per track received since the counters were made, for
+    `inbound-track` sets: distinct objects, their bytes, groups, repeats
+    of an object already counted, and the largest location."""
 
-    # Groups remembered to tell a new group from an old one's late object.
+    # Groups remembered to tell a repeat, and a new group from an old
+    # one's late object.
     RECENT = 64
+    # Runs of object IDs kept per group; past it the lowest is dropped.
+    RUNS = 64
 
     def __init__(self):
+        # name -> [objects, bytes, groups, repeats, largest group, its
+        # largest object, {group: [start, end, ...]}]: per group the
+        # sorted runs of object IDs seen, start to end - 1.
         self._tracks: Dict[str, list] = {}
 
     def record(self, name: str, group: int, obj: int, size: int) -> None:
         t = self._tracks.get(name)
         if t is None:
-            t = self._tracks[name] = [0, 0, 0, (group, obj), {}]
-        t[0] += 1
-        t[1] += size
-        recent = t[4]
-        if group not in recent:
+            t = self._tracks[name] = [0, 0, 0, 0, group, obj, {}]
+        runs = t[6].get(group)
+        if runs is None:
             t[2] += 1
-            recent[group] = None
+            recent = t[6]
+            recent[group] = [obj, obj + 1]
             if len(recent) > self.RECENT:
                 del recent[next(iter(recent))]
-        if (group, obj) > t[3]:
-            t[3] = (group, obj)
+        elif obj == runs[-1]:
+            runs[-1] = obj + 1
+        elif not self._add(runs, obj):
+            t[3] += 1
+            return
+        t[0] += 1
+        t[1] += size
+        if group > t[4] or (group == t[4] and obj > t[5]):
+            t[4], t[5] = group, obj
+
+    def _add(self, runs: List[int], obj: int) -> bool:
+        """Put `obj` in `runs`; False when it is there already."""
+        i = bisect.bisect_right(runs, obj)
+        if i & 1:
+            return False
+        after = i > 0 and runs[i - 1] == obj
+        before = i < len(runs) and runs[i] == obj + 1
+        if after and before:
+            del runs[i - 1:i + 1]
+        elif after:
+            runs[i - 1] = obj + 1
+        elif before:
+            runs[i] = obj
+        else:
+            runs[i:i] = (obj, obj + 1)
+            if len(runs) > 2 * self.RUNS:
+                del runs[:2]
+        return True
+
+    def restart(self, name: str) -> None:
+        """Track `name` starts over: its next objects are new, whatever
+        their Locations."""
+        t = self._tracks.get(name)
+        if t is not None:
+            t[6].clear()
 
     def names(self) -> List[str]:
         return list(self._tracks)
 
-    def snapshot(self, name: str) -> Optional[Dict[str, Any]]:
+    def snapshot(self, name: str) -> Dict[str, Any]:
         t = self._tracks.get(name)
         if t is None:
-            return None
+            return {'objectsReceived': 0, 'bytesReceived': 0,
+                    'groupsReceived': 0, 'duplicateCount': 0}
         return {'objectsReceived': t[0], 'bytesReceived': t[1],
-                'groupsReceived': t[2],
-                'largestLocation': {'group': t[3][0], 'object': t[3][1]}}
+                'groupsReceived': t[2], 'duplicateCount': t[3],
+                'largestLocation': {'group': t[4], 'object': t[5]}}
 
 
 # -- the analytics track -------------------------------------------------
@@ -285,13 +447,17 @@ Collect = Callable[[int], List[Dict[str, Any]]]
 class AnalyticsReporter(PublishedTrack):
     """One reporter's analytics track on one session. `collect(now_ms)`
     returns its metric sets; with `metric_sets` only those types are
-    sent."""
+    sent. `role` (publisher, subscriber) names it in log lines. To go on
+    from a reporter's track on another session, pass its `reporter_id`
+    and `sequence`. `simulated` marks reports that carry modelled
+    values."""
 
     def __init__(self, session, namespace: str, role: str, collect: Collect,
                  track: str = DEFAULT_TRACK,
                  interval_ms: int = DEFAULT_INTERVAL_MS,
                  metric_sets: Optional[Tuple[str, ...]] = None,
-                 reporter_id: Optional[str] = None):
+                 reporter_id: Optional[str] = None, sequence: int = 0,
+                 simulated: bool = False):
         self.reporter_id = reporter_id or new_reporter_id()
         super().__init__(session, fill_namespace(namespace, self.reporter_id),
                          track, priority=PRIORITY)
@@ -300,7 +466,8 @@ class AnalyticsReporter(PublishedTrack):
         self.collect = collect
         self.interval = max(MIN_INTERVAL_MS, interval_ms) / 1000
         self.metric_sets = metric_sets
-        self.sequence = 0
+        self.sequence = sequence
+        self.simulated = simulated
         self.refused: Optional[MOQTRequestError] = None
         self._last_group = -1
         self._kick = asyncio.Event()
@@ -311,16 +478,18 @@ class AnalyticsReporter(PublishedTrack):
         sets = self.collect(now_ms)
         if self.metric_sets is not None:
             sets = [s for s in sets if s['type'] in self.metric_sets]
-        return {'version': REPORT_VERSION,
-                'reporter': {'id': self.reporter_id, 'role': self.role},
+        reporter: Dict[str, Any] = {'id': self.reporter_id}
+        if self.simulated:
+            reporter[SIMULATED] = True
+        return {'version': REPORT_VERSION, 'reporter': reporter,
                 'generatedAt': now_ms, 'sequence': self.sequence,
                 'sets': sets}
 
     async def start(self) -> None:
         """PUBLISH at Forward State 0; reports start when the peer
         forwards. Stops, sending nothing, when the session closes."""
-        logger.info(f"analytics: {self.role} {self.reporter_id} reports "
-                    f"on {self.fqtn} every {self.interval * 1000:g} ms")
+        logger.info(f"ANALYTICS: {self.role} {self.reporter_id} reports "
+                    f"on {self._log_name} every {self.interval * 1000:g} ms")
         await self.publish(forward=0)
         self._closer = asyncio.ensure_future(self._close_with_session())
 
@@ -341,15 +510,17 @@ class AnalyticsReporter(PublishedTrack):
                 payload = json.dumps(self.report(now_ms),
                                      separators=(',', ':')).encode()
             except Exception:
-                logger.warning("analytics: collecting metric sets failed",
+                logger.warning("ANALYTICS: collecting metric sets failed",
                                exc_info=True)
                 payload = None
             if payload is not None:
                 group = max(now_ms, self._last_group + 1)
+                # Taken before the write: a write cut short leaves a gap,
+                # never a repeat.
+                self.sequence += 1
+                self._last_group = group
                 await out.write(group, 0, payload, group_start=True,
                                 end_of_group=True)
-                self._last_group = group
-                self.sequence += 1
             due = loop.time() + self.interval
             # A pause wakes the wait; the resume reports at once.
             while self.producing:
@@ -364,7 +535,7 @@ class AnalyticsReporter(PublishedTrack):
 
     def _note_paused(self, paused: bool) -> bool:
         if paused != self._paused and self._paused is not None:
-            logger.info(f"analytics: {self.fqtn} "
+            logger.info(f"ANALYTICS: {self._log_name} "
                         + ("paused (Forward State 0)" if paused
                            else "resumed"))
         self._paused = paused
@@ -393,7 +564,7 @@ class AnalyticsReporter(PublishedTrack):
             self.refused = MOQTRequestError(
                 getattr(reply, 'error_code', 0),
                 getattr(reply, 'reason', ''), response=reply)
-            logger.info(f"analytics: {self.fqtn} refused, not reporting: "
+            logger.info(f"ANALYTICS: {self._log_name} refused, not reporting: "
                         f"{self.refused}")
             self.close()
 

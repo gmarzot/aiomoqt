@@ -53,4 +53,4 @@ if ! out=$(docker compose up -d relay 2>&1); then
 fi
 grep -v DEPRECATED <<< "$out" || true
 serving "$t0" || { echo "relay not serving 30 s after the restart"; exit 1; }
-tail -n 400 relay-logs/relay.log | grep -E "relay: (refusing|SIGTERM|drain|start)" | tail -4 | cut -c1-160
+tail -n 400 relay-logs/relay.log | grep -E "(relay|RELAY): (refusing|SIGTERM|drain|start)" | tail -4 | cut -c1-160

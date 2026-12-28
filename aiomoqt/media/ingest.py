@@ -11,6 +11,13 @@ numbered groups of the renditions are time-aligned (msf §4.2). Otherwise
 one per video key frame (per audio frame), counted from the track's
 first, which keeps renditions aligned only when their key frames are.
 
+Timeline: a decode time that goes back, or ahead by more than _JUMP past
+the expected one, is a jump (FFmpeg passes HLS discontinuities through).
+The first track to jump is re-based to run on where it stopped; the others
+take the same re-base at theirs, keeping the new content's audio/video
+offset. A jump ahead that stays near another track's time is that track's
+own gap, and kept.
+
 Needs the `media` extra (PyAV); load_av() raises ImportError naming it.
 """
 from __future__ import annotations
@@ -61,6 +68,7 @@ _PRIME_LIMIT = Fraction(10)  # media seconds to wait for every track's header
 _QUEUE_SIZE = 256
 _HTTP_TIMEOUT = 30.0
 _HTTP_ATTEMPTS = 3
+_JUMP = Fraction(1)  # seconds past the expected decode time that make a jump
 
 
 class IngestError(RuntimeError):
@@ -201,11 +209,14 @@ class IngestTrack:
     `offset` (seconds) is added to every source time. With `segment_of`
     (media seconds -> source segment number) a group opens at the first
     sync sample of each new source segment, numbered by it; otherwise
-    at every video key frame (every audio frame), counted."""
+    at every video key frame (every audio frame), counted. `on_jump(track,
+    dts)`, called at a timeline jump, returns the new base: seconds added
+    to source times, offset included."""
 
     def __init__(self, av, stream, name: str, kind: str, *,
                  bitrate: Optional[int] = None, offset: Fraction = Fraction(0),
-                 segment_of: Optional[Callable[[Fraction], Optional[int]]] = None):
+                 segment_of: Optional[Callable[[Fraction], Optional[int]]] = None,
+                 on_jump: Optional[Callable[['IngestTrack', int], Fraction]] = None):
         self.stream = stream
         self.name = name
         self.kind = kind
@@ -216,6 +227,13 @@ class IngestTrack:
         self.offset = offset
         self._segment_of = segment_of
         self._segment = None
+        self._on_jump = on_jump
+        self._base = offset       # seconds added to source times
+        self._jumps = 0           # shared re-bases taken
+        self._last: Optional[int] = None  # last dts and duration, time_base units
+        self._dur = 0
+        self._tb = Fraction(0)
+        self._limit = self._span = self._mux_shift = 0
         self.width = self.height = self.fps = None
         self.samplerate = self.channels = None
         if kind == 'video':
@@ -263,10 +281,23 @@ class IngestTrack:
                                                or group > self._segment)
                 if start:
                     self._segment = group
-            dts = pkt.dts * tb + self.offset
+            if self._on_jump is not None:
+                d = pkt.dts
+                if self._last is None:
+                    self._tb, self._span = tb, int(_JUMP / tb)
+                elif d <= self._last or d > self._limit:
+                    self._base = self._on_jump(self, d)
+                    self._mux_shift = (self._base - self.offset) // tb
+                self._last, self._dur = d, pkt.duration or self._dur
+                self._limit = d + self._dur + self._span
+            dts = pkt.dts * tb + self._base
             if self.first_dts is None:
                 self.first_dts = dts
             self._pending.append((start, group if start else None, dts, cto))
+            if self._mux_shift:  # the muxer refuses decode times that go back
+                pkt.dts += self._mux_shift
+                if pkt.pts is not None:
+                    pkt.pts += self._mux_shift
             pkt.stream = self._ostream
             self._out.mux(pkt)
         return self._drain()
@@ -323,7 +354,7 @@ def _select(container, rendition: str, audio: bool):
         if s.codec_context.name in _VIDEO_CODECS:
             videos.append(s)
         else:
-            logger.warning("ingest: skipping %s video stream %d",
+            logger.warning("INGEST: skipping %s video stream %d",
                            s.codec_context.name, s.index)
     videos.sort(key=_rank, reverse=True)
     if rendition == 'best':
@@ -460,6 +491,7 @@ class Ingest:
         self._stop = stop or threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._shift = Fraction(0)
+        self._rebases: List[Tuple[Fraction, Fraction]] = []  # (jump's source time, delta)
         self._containers: list = []
         ctx = ssl_context or tls_context()
         try:
@@ -485,10 +517,11 @@ class Ingest:
             raise IngestError("no h264/hevc/av1 video or aac/opus audio stream")
         names = _video_names([(s.codec_context.height, _rank(s)[0])
                               for s in videos])
-        self.tracks = [IngestTrack(self._av, s, name, 'video')
+        self.tracks = [IngestTrack(self._av, s, name, 'video', on_jump=self._rebase)
                        for s, name in zip(videos, names)]
         if aud is not None:
-            self.tracks.append(IngestTrack(self._av, aud, 'audio', 'audio'))
+            self.tracks.append(IngestTrack(self._av, aud, 'audio', 'audio',
+                                           on_jump=self._rebase))
         keep = {t.stream.index for t in self.tracks}
         for s in container.streams:  # unselected renditions are never fetched
             if s.index not in keep:
@@ -517,11 +550,40 @@ class Ingest:
             track = IngestTrack(self._av, streams[0], name, rep.kind,
                                 bitrate=rep.bandwidth,
                                 offset=-Fraction(rep.pto, rep.timescale),
-                                segment_of=feed.segment_of)
+                                segment_of=feed.segment_of, on_jump=self._rebase)
             self.tracks.append(track)
             sources.append((container.demux(streams[0]),
                             {streams[0].index: track}))
         return sources
+
+    def _rebase(self, track: IngestTrack, d: int) -> Fraction:
+        """New base for `track`, whose dts `d` jumped: the re-base of
+        another track's jump within _JUMP of it in source time; else, for a
+        jump back or past every other track, one that runs `track` on where
+        it stopped; else (the track's own gap) the current one."""
+        tb = track._tb
+        raw = d * tb + track.offset
+        last = track._last * tb + track._base
+        expected = last + (track._dur or 1) * tb
+        for i in range(track._jumps, len(self._rebases)):
+            if abs(self._rebases[i][0] - raw) <= _JUMP:
+                track._jumps = i + 1
+                delta = self._rebases[i][1]
+                break
+        else:
+            out = d * tb + track._base
+            if out > last and any(out <= t._last * t._tb + t._base + _JUMP
+                                  for t in self.tracks
+                                  if t is not track and t._last is not None):
+                return track._base
+            delta = expected - raw
+            self._rebases.append((raw, delta))
+            track._jumps = len(self._rebases)
+            logger.info("INGEST: timeline re-based at %.3f s: %s decode time "
+                        "jumps %+.3f s", expected, track.name, out - expected)
+        if raw + delta < last + tb:  # decode times keep increasing
+            delta = expected - raw
+        return track.offset + delta
 
     def _prime(self) -> List[IngestChunk]:
         """Demux until every track has its CMAF header, returning the
@@ -541,7 +603,7 @@ class Ingest:
             if t - first > _PRIME_LIMIT:
                 break
         for track in [x for x in self.tracks if x.init is None]:
-            logger.warning("ingest: no %s data from %s; track dropped",
+            logger.warning("INGEST: no %s data from %s; track dropped",
                            track.name, self.url)
             self.tracks.remove(track)
             track.stream.discard = self._av.stream.Discard.all

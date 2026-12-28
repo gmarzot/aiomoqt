@@ -35,12 +35,16 @@ from aiomoqt.client import MOQTClient, SharedTransport
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.protocol import _MOQTSessionMixin
+from aiomoqt.session_analytics import ANALYTICS_NAME, SessionAnalytics
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import FilterType, MOQTRequestError, ObjectStatus, ParamType
 from aiomoqt.utils import join_burst
 from aiomoqt.utils.url import parse_relay_url
-from aiomoqt.utils.logger import set_log_handler, set_log_level
+from aiomoqt.utils.logger import (get_category_logger, set_log_handler,
+                                  set_log_level)
 from aiomoqt.utils.stats import TrackStats, ViewerStats
+
+control_log = get_category_logger("control")
 
 
 def apply_compat(compat) -> bool:
@@ -218,9 +222,9 @@ def _transport_options(config: Dict[str, Any]) -> Dict[str, Any]:
     """Forward explicit transport settings, retaining None to disable a budget."""
     return {key: config[key] for key in (
         'congestion_control_algorithm', 'congestion_control_options',
-        'packet_train_mode', 'flow_control_window', 'tx_max_queued_bytes',
+        'batching', 'flow_control_window', 'tx_max_queued_bytes',
         'tx_max_inflight_bytes', 'keep_alive_interval', 'idle_timeout',
-        'auth',
+        'auth', 'client_cert', 'client_key',
     ) if key in config}
 
 
@@ -418,6 +422,52 @@ def ask_cached(session, on_object) -> Dict[str, Any]:
     return {'on_sent': _sent}
 
 
+async def follow_session_analytics(session: Any,
+                                   counts: Dict[str, int]) -> None:
+    """SUBSCRIBE to the peer's `.session/analytics` (d18+) and count each
+    report in counts['reports_rx']. A refusal ends it with a DEBUG line."""
+    if not session._profile.reserved_period_namespaces:
+        return
+
+    def _on_report(msg, *_args):
+        # End of Group markers carry no payload.
+        if msg.payload:
+            counts['reports_rx'] += 1
+
+    ns, name = ANALYTICS_NAME
+    track = SubscribedTrack(session, "/".join(f.decode() for f in ns),
+                            name.decode(), on_object=_on_report)
+    track._quiet = True
+    try:
+        await track.subscribe(timeout=SUBSCRIBE_EACH_TIMEOUT_S)
+    except Exception as e:
+        control_log.debug(f"SUB: session analytics not followed: {e}")
+
+
+def served_reports(state: Dict[str, Any]) -> int:
+    """Reports the slot's sessions sent on their `.session/analytics`,
+    served to the relay's SUBSCRIBE or PUBLISHed at its request."""
+    session = state['session']
+    if session is not None:
+        # Held here: the session drops its tracks as it closes.
+        if state['served_track'] is None:
+            state['served_track'] = session._analytics_track
+        offer = getattr(session, '_analytics_offer', None)
+        held = state['offer_track']
+        if offer is not None and offer is not held:
+            if held is not None:
+                state['served'] += held.sent
+            state['offer_track'] = offer
+    return state['served'] + sum(
+        t.sent for t in (state['served_track'], state['offer_track'])
+        if t is not None)
+
+
+def _end_served(state: Dict[str, Any]) -> None:
+    state['served'] = served_reports(state)
+    state['session'] = state['served_track'] = state['offer_track'] = None
+
+
 async def _slot_supervisor(config, relay, stop_ev, stats, state,
                            initial_delay, shared=None):
     """Maintain ONE subscription for the batch's lifetime: connect,
@@ -430,6 +480,11 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     state['since'] is the time of its latest subscribe. Each dial is a
     join, timed into state['tally'] (see join_begin). state['cycle'] asks
     the slot to close its session and redial at once as a new viewer.
+
+    config 'session_analytics': each session, once subscribed, also
+    follows the relay's `.session/analytics` into state['reports'].
+    config 'serve_session_analytics' (seconds): each session serves its
+    own; served_reports(state) counts them.
     """
     if initial_delay > 0:
         try:
@@ -442,6 +497,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     multi = len(names) > 1
     watch_log = state.get('watch_log')
     cached = config.get('join_cached') and not state.get('watcher', True)
+    follow = config.get('session_analytics')
+    serve = config.get('serve_session_analytics')
 
     def _on_cached(msg, *_args):
         if state['join_t0'] is not None and msg.status in _NORMAL:
@@ -498,8 +555,15 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         state['active'] = False
         redial = False
         join_begin(state, time.monotonic())
+        followed = None
         try:
-            async with viewer_client(config, relay, shared).connect() as session:
+            client = viewer_client(config, relay, shared)
+            if serve:
+                # One per viewer: each reports under its own reporter id.
+                client.session_analytics = SessionAnalytics(interval=serve)
+            async with client.connect() as session:
+                if serve:
+                    state['session'] = session
                 await session.client_session_init()
                 join_mark(state, 'join_setup_ms', time.monotonic())
                 resubscribe = True
@@ -517,6 +581,10 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                         state['active'] = True
                         state['refusing'] = False
                         state['since'] = time.monotonic()
+                        if follow and followed is None:
+                            followed = asyncio.ensure_future(
+                                follow_session_analytics(session,
+                                                         state['reports']))
                         # Any track ending, the session's close included,
                         # reopens the slot.
                         ends = track_end_waiters(tracks)
@@ -544,6 +612,11 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                 session.close()
         except Exception:
             pass
+        finally:
+            if followed is not None:
+                followed.cancel()
+            if serve:
+                _end_served(state)
         if stop_ev.is_set():
             break
         join_fail(state)
@@ -690,17 +763,21 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'track_hist': {},
             'tally': tally, 'join_t0': None, 'join_setup_ms': None,
             'join_sub_ms': None, 'join_first_at': None, 'cycle': False,
-            'trial_t': None, 'wake': asyncio.Event()}
+            'trial_t': None, 'pick_t': None, 'wake': asyncio.Event(),
+            'reports': {'reports_rx': 0}, 'session': None,
+            'served_track': None, 'offer_track': None, 'served': 0}
 
 
 def new_join_tally() -> dict:
     """A batch's joins since its last report: completed (first object
     received), failed, and latencies in ms from the dial; and for join
     trials, keyed by trial start t, (t, SUBSCRIBE_OK ms, first object ms)
-    from t per completed join, t per failed join, and (t, joiners picked)."""
+    from the joiner's pick per completed join, t per failed join,
+    (t, joiners picked), and t once a paced trial's window has ended."""
     return {'joins': 0, 'join_failed': 0, 'join_setup_ms': [],
             'join_sub_ms': [], 'join_first_ms': [],
-            'trial_joins': [], 'trial_failed': [], 'trial_picked': []}
+            'trial_joins': [], 'trial_failed': [], 'trial_picked': [],
+            'trial_done': []}
 
 
 def take_join_tally(tally: dict) -> dict:
@@ -751,6 +828,7 @@ def _join_done(state, first_t: float) -> None:
     state['join_t0'] = None
     state['joined_at'] = first_t
     trial_t, state['trial_t'] = state.get('trial_t'), None
+    pick_t, state['pick_t'] = state.get('pick_t') or trial_t, None
     tally = state.get('tally')
     if tally is not None:
         tally['joins'] += 1
@@ -760,7 +838,7 @@ def _join_done(state, first_t: float) -> None:
         if trial_t is not None:
             sub_t = t0 + state['join_sub_ms'] / 1000
             tally['trial_joins'].append(
-                (trial_t, (sub_t - trial_t) * 1000, (first_t - trial_t) * 1000))
+                (trial_t, (sub_t - pick_t) * 1000, (first_t - pick_t) * 1000))
 
 
 def join_fail(state) -> None:
@@ -769,6 +847,7 @@ def join_fail(state) -> None:
         return
     state['join_t0'] = None
     trial_t, state['trial_t'] = state.get('trial_t'), None
+    state['pick_t'] = None
     tally = state.get('tally')
     if tally is not None:
         tally['join_failed'] += 1
@@ -790,15 +869,41 @@ def eligible(state, now: float) -> bool:
             and now - state['joined_at'] >= JOINER_DWELL_S)
 
 
-def pick_burst(states, n: int, trial_t: float, now: float, rng=random) -> int:
+def pick_burst(states, n: int, trial_t: float, now: float, rng=random,
+               pick_t: Optional[float] = None) -> int:
     """Have up to n random eligible joiners redial at once for the trial
-    started at trial_t; returns how many."""
+    started at trial_t, their joins timed from pick_t (default trial_t);
+    returns how many."""
     ready = [s for s in states if eligible(s, now)]
     picked = rng.sample(ready, min(n, len(ready)))
     for s in picked:
         s['cycle'], s['trial_t'] = True, trial_t
+        s['pick_t'] = trial_t if pick_t is None else pick_t
         s['wake'].set()
     return len(picked)
+
+
+class PacedPicks:
+    """One batch's share of a join-rate trial: n joiners redial, evenly
+    spaced over window_s from t, each join timed from its own pick. A pick
+    the pool cannot fill now stays owed until the window ends."""
+
+    def __init__(self, t: float, n: int, window_s: float):
+        self.t, self.n, self.window_s = t, n, window_s
+        self.picked = 0
+
+    def step(self, states, now: float, tally: dict, rng=random) -> bool:
+        """Pick what is due by now; True once the window has ended."""
+        due = min(self.n, math.floor(max(0.0, now - self.t) * self.n / self.window_s))
+        if due > self.picked:
+            k = pick_burst(states, due - self.picked, self.t, now, rng, pick_t=now)
+            if k:
+                self.picked += k
+                tally['trial_picked'].append((self.t, k))
+        if now >= self.t + self.window_s:
+            tally['trial_done'].append(self.t)
+            return True
+        return False
 
 
 def watcher_count(k: int, share) -> int:
@@ -841,8 +946,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
        "lossy" (slots that lost an object in the window), "late" (slots
        with p90 over config 'slot_latency_ms'), "track_starved" (slots
        with a track that stopped advancing; config 'sparse_tracks' are
-       exempt), "judged" (slots the health fields cover), and
-       new_join_tally()'s fields}
+       exempt), "judged" (slots the health fields cover),
+       "reports_rx", "reports_served" (session analytics reports received
+       and served over dt), and new_join_tally()'s fields}
 
     "loss" counts whole groups and group tails a slot never got. A slot
     is delivering per slot_delivering() against config 'per_sub_mbps'
@@ -850,9 +956,10 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     subscribed slot passes that test), and only while not lossy, late
     or track-starved.
 
-    config 'trial' (a shared Array: trial start time, joiners) starts a
-    join trial when its time changes: that many eligible joiners redial at
-    once (pick_burst). The first watcher_count(K, config 'watchers') slots
+    config 'trial' (a shared Array: trial start time, joiners, and for a
+    join-rate trial its window in seconds) starts a join trial
+    when its time changes: that many eligible joiners redial at once
+    (pick_burst), or paced over the window (PacedPicks). The first watcher_count(K, config 'watchers') slots
     are watchers; once a trial has started the health fields (all but the
     totals and the join tally) cover watchers only. "eligible" counts the
     joiners a trial could pick now.
@@ -882,8 +989,11 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     n_watch = watcher_count(K, config.get('watchers'))
     slots = [(new_viewer_stats(config), new_slot_state(tally, i < n_watch))
              for i in range(K)]
+    serve = config.get('serve_session_analytics')
+    reports = {'reports_rx': 0}
     for _, state in slots:
         state['new_stats'] = partial(new_viewer_stats, config)
+        state['reports'] = reports
     log = None
     if config.get('watch_bursts'):
         log = join_burst.WatchLog(K, config['trackname'])
@@ -892,6 +1002,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
 
     async def _batch_stats_loop():
         last_t = time.monotonic()
+        served_before = 0
         while not stop_ev.is_set():
             await asyncio.sleep(STATS_INTERVAL_S)
             now = time.monotonic()
@@ -949,6 +1060,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                     lossy += lost
                     late += slow
                     starved_n += starved
+            served = (sum(served_reports(state) for _, state in slots)
+                      if serve else 0)
+            reports_rx, reports['reports_rx'] = reports['reports_rx'], 0
             _post(events_queue, {
                 'kind': 'batch_stats', 'worker_id': worker_id,
                 'batch_size': K, 'active': active,
@@ -967,20 +1081,30 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'lossy': lossy, 'late': late, 'track_starved': starved_n,
                 'judged': judged, 'eligible': ready,
                 'head': log.head() if log else None,
+                'reports_rx': reports_rx,
+                'reports_served': served - served_before,
                 **take_join_tally(tally),
             })
-            last_t = now
+            last_t, served_before = now, served
 
     async def _trial_loop():
         states = [state for _, state in slots]
         seen = 0.0
+        paced = None
         while not stop_ev.is_set():
             with trial.get_lock():
                 t, n = trial[0], int(trial[1])
+                window = trial[2] if len(trial) > 2 else 0.0
+            now = time.monotonic()
             if t > 0 and t != seen:
                 seen = t
-                tally['trial_picked'].append(
-                    (t, pick_burst(states, n, t, time.monotonic())))
+                if window > 0:
+                    paced = PacedPicks(t, n, window)
+                else:
+                    paced = None
+                    tally['trial_picked'].append((t, pick_burst(states, n, t, now)))
+            if paced is not None and paced.step(states, now, tally):
+                paced = None
             await asyncio.sleep(TRIAL_POLL_S)
 
     # One picoquic thread; one source port per sub, so a relay hashing them
@@ -1214,7 +1338,9 @@ async def _publisher_task(config: Dict[str, Any], mp_stop_event,
             for name, size, rate, datagram in config.get('side_tracks', ()):
                 side = PublishedTrack(
                     session, namespace=config['namespace'], trackname=name,
-                    object_size=size, group_size=1, rate=rate,
+                    object_size=size, rate=rate,
+                    group_size=(config.get('audio_per_group') or 1
+                                if name == 'audio' else 1),
                     forwarding=(ForwardingPreference.DATAGRAM if datagram
                                 else ForwardingPreference.SUBGROUP))
                 side._stats_header_printed = True

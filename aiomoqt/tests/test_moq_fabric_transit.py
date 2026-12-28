@@ -4,6 +4,7 @@ make-before-break path moves. Sans-I/O against in-memory peers, then
 lines, a diamond and a triangle over localhost raw QUIC. Every data case
 asserts objects arrived and none twice."""
 import asyncio
+import dataclasses
 from collections import Counter
 
 import pytest
@@ -16,8 +17,10 @@ from aiomoqt.moq_fabric import FabricHop, FabricNode, HopRetiring, track_hashes
 from aiomoqt.moq_fabric import transit as transit_mod
 from aiomoqt.moq_fabric.inner import SubgroupWriter, encode_datagram
 from aiomoqt.moq_fabric.node import _PeerProtocol
-from aiomoqt.moq_fabric.wire import (DataHeader, DataType, MsgType, NodeInfo,
-                                  NodeSet, PathItem, rewrite_sns)
+from aiomoqt.moq_fabric.wire import (ANNOUNCE_NAMESPACE,
+                                  ANNOUNCE_ORIGIN_WITHDRAW, DataHeader,
+                                  DataType, MsgType, NodeInfo, NodeSet,
+                                  PathItem, rewrite_sns)
 from aiomoqt.tests.test_moq_fabric_edge import _ann, _remote, _sub, _Wire
 
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
@@ -1049,6 +1052,35 @@ async def test_peer_api_add_remove_metric_and_table():
     assert node.peer_table() == []
 
 
+@pytest.mark.asyncio
+async def test_control_counts_per_session_and_since_start(monkeypatch):
+    node = FabricNode(label="n", transit=True)
+    node.add_peer("192.0.2.7", 4000)
+    (row,) = node.peer_table()
+    assert (row["tx_msgs"], row["rx_msgs"], row["tx_ctrl_bytes"],
+            row["rx_ctrl_bytes"]) == ({}, {}, 0, 0)
+    w = _Wire(node, 1, _remote(A, "a"), dial_key=("192.0.2.7", 4000))
+    w.control(b"")
+    (row,) = node.peer_table()
+    assert row["tx_msgs"] == dict(w.session.tx_msgs)
+    assert row["tx_msgs"]["CONNECT"] == 1
+    assert row["rx_msgs"]["CONNECT_RESPONSE"] == 1
+    assert row["tx_ctrl_bytes"] > 0 and row["rx_ctrl_bytes"] > 0
+    assert node.control_totals() == {
+        "tx_msgs": row["tx_msgs"], "rx_msgs": row["rx_msgs"],
+        "tx_bytes": row["tx_ctrl_bytes"], "rx_bytes": row["rx_ctrl_bytes"]}
+    # Counts outlive a closed session dropped from the node's table.
+    monkeypatch.setattr(node_mod, "MAX_CLOSED_SESSIONS", 1)
+    w2 = _Wire(node, 2, _remote(B, "b"))
+    w2.control(b"")
+    w.close()
+    before = node.control_totals()
+    w2.close()
+    assert 1 not in node.sessions
+    assert node.control_totals() == before
+    assert before["tx_msgs"]["CONNECT"] == 2
+
+
 async def _hop_group(hops, track, gid, per=6, at=None, then=None):
     """One group through the egress the way a relay writes it: opened on
     a hop taking new streams, written to its end there. `then` runs
@@ -1426,3 +1458,40 @@ def test_live_subscribe_replayed_on_a_new_session_goes_to_the_publisher():
     # An older seq is still dropped.
     wb.send(MsgType.SUBSCRIBE_INFO_ADV, _sub(B, NS, b"video", seq=6))
     assert _sent(wp, MsgType.SUBSCRIBE_INFO_ADV) == 2
+
+
+def _wd_flags(wire):
+    """(name, flags) of each ANNOUNCE_INFO_WD the remote end parsed."""
+    return [(m.body.name, m.body.flags) for data in wire.sent
+            for m in type(wire.remote.reader)().feed(data)
+            if m.type == MsgType.ANNOUNCE_INFO_WD]
+
+
+def test_the_origin_marks_its_withdraws_and_transit_passes_the_mark_on():
+    """moq-fabric#76: an announce's origin sets flags bit 1 on its withdraw,
+    which drops every copy; a transit node passes the flags on as they
+    came, so a relay that lost the route still withdraws unmarked."""
+    origin = FabricNode(label="O")
+    wo = _Wire(origin, 1, _remote(B, "b"))
+    for name in (b"video", b"audio"):
+        origin.announce(NS, name)
+    origin.announce(NS)
+    origin.withdraw_announce(NS, b"video")
+    origin.withdraw_announce(NS)
+    assert _wd_flags(wo) == [
+        (b"video", ANNOUNCE_ORIGIN_WITHDRAW),
+        (b"", ANNOUNCE_NAMESPACE | ANNOUNCE_ORIGIN_WITHDRAW)]
+    assert [a.name for a in origin._announces.values()] == [b"audio"]
+
+    t = _transit()
+    wa = _Wire(t, 1, _remote(A, "a"))
+    wc = _Wire(t, 2, _remote(C, "c"))
+    for name in (b"video", b"audio"):
+        wa.send(MsgType.ANNOUNCE_INFO_ADV, _ann(A, NS, name))
+    marked = dataclasses.replace(_ann(A, NS, b"video"),
+                                 flags=ANNOUNCE_ORIGIN_WITHDRAW)
+    wa.send(MsgType.ANNOUNCE_INFO_WD, marked)
+    wa.send(MsgType.ANNOUNCE_INFO_WD, _ann(A, NS, b"audio"))
+    assert _wd_flags(wc) == [(b"video", ANNOUNCE_ORIGIN_WITHDRAW),
+                             (b"audio", 0)]
+    assert not t.transit.announces

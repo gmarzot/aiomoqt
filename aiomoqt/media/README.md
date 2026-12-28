@@ -33,9 +33,12 @@ broadcast is audio only, a synthesized tone. `--mp4` repeats for several video t
   `--rendition best` (default) takes the top video rendition; `all` takes every rendition as one
   catalog alternate group (experimental: renditions are fetched in turn, so large ladders fall
   behind real time). DASH manifests are parsed here, not by FFmpeg: SegmentTemplate with
-  `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs, one Period, UTCTiming. Each DASH
+  `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs, UTCTiming. Each DASH
   segment is one group, numbered by the segment, so equal groups of the renditions align.
-  Not supported: SegmentBase and encrypted HLS or DASH.
+  Periods are followed in turn on one timeline, group numbers running on; a Period with another
+  codec config or timescale ends its track with a WARNING. An HLS discontinuity (timestamps that
+  go back, or ahead by more than 1 s) is re-based: every track runs on where it stopped, and the
+  new content keeps its audio/video offset. Not supported: SegmentBase and encrypted HLS or DASH.
 
 Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -bf 0`.
 
@@ -196,30 +199,62 @@ Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`,
 `draft-00`) with a catalog `publishTracks` entry, and reports its own on each relay session: one
 report per group on the analytics track, Group ID the report's `generatedAt` (kept increasing),
 object 0, publisher priority 255, held while the relay holds Forward State 0. Each reporter has a
-random 16-hex-digit id per session, filled in for `%reporterId%`; a member nobody measured is left
-out, never zero.
+random 16-hex-digit id for the run (in `pub_media`, one per relay URL), filled in for
+`%reporterId%`; a member not measured as the draft defines it is left out, never zero. Reporting
+is opt-in: nothing is sent unless the flags ask for it.
 
 | Flag | Effect |
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
 | `--analytics-track NAME` | Track name (default `analytics`) |
 | `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
-| `--analytics-sets LIST` | The sets subscribers are asked for (default `session,transport,inbound-track,inbound-media,playback`) |
+| `--analytics-sets LIST` | The sets subscribers are asked for; each sends those it has (default every client set: `session,requests,transport,outbound-track,inbound-track,subscription,media-source,inbound-media,playback,environment`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
 Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
-stats, as `.session/metrics`), and per media track `outbound-track` and `media-source`.
-`sub_media` follows the catalog's entry unless `--analytics off`: its interval (at least 500 ms),
-only the sets listed, `session`, `transport`, `inbound-track`, `inbound-media` and, for an mpeg2ts
-track played out with `--ts-playout`, `playback`. A `connectionURI` gets a session of its own
-when it names the relay's host, or a host `--analytics-allow HOST` names (`*` for any), presenting
-`authInfo.cat` as its CAT (`base64:` and `hex:` decode, as token files do).
+stats, as `.session/metrics`), `requests` (the session's requests by kind and direction), and per
+media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows the
+catalog's entry (a catalog that asks does not turn reporting on; the default is `off`): its
+interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests` (those of the
+media session), and per track `inbound-track`, `subscription` and `inbound-media`. A
+`connectionURI` gets a session of its own when it names the relay's host, or a host
+`--analytics-allow HOST` names (`*` for any), presenting `authInfo.cat` as its CAT (`base64:` and
+`hex:` decode, as token files do). Moved by its relay's GOAWAY, `sub_media` reports on the new
+session as the same reporter, `sequence` going on; so does `pub_media --reconnect`. A refused
+analytics PUBLISH, Redirect included, ends that reporter, and a GOAWAY on its request alone is not
+followed.
 
-For SRT parity `sub_media` adds members the draft does not define yet: on `inbound-track`
-`repairRequests`, `objectsRepaired` and `objectsRepairedLate` (with `--repair`); on `playback`
-`rebuffers` (re-syncs) and `packetsLate` (TS packets past their PCR time). PCR jitter is
-`inbound-media` `jitter`, output breaks `stallCount` and `totalStallTime`, skipped objects
-`objectsLost`, objects behind the output `objectsLate`.
+Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
+`transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
+`requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
+`outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+track carry its `namespace` and `trackName`.
+
+`inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
+which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY
+move), whose merge drops copies unseen. For an mpeg2ts track `objectsLost` counts the objects the in-order output passed over that
+the packaging shows exist, and `objectsLate` those of them that arrived after; a track subscribed
+again under its name goes on counting in the same set. With `--repair`, `subscription` has
+`repairRequestCount`, except through relay feeds, whose FETCHes are counted per track.
+
+By default only what aiomoqt measures is reported. `--simulate-player`, on either tool, adds values
+modelled from object counts, the catalog and the PCR playout model, and marks the report with
+`net.marzresearch.aiomoqt.simulated: true` in `reporter`: frames, key frames, frame rate and frame
+size on `media-source` and `inbound-media`, PCR jitter on `inbound-media`, and a `playback` set: for
+an mpeg2ts track played out with `--ts-playout`, its output breaks as `stallCount` and
+`totalStallTime`; for LOC, CMAF and LOCMAF tracks, the `--analyze` playout model run on the video
+track, else the audio (state, startup time, buffer, deadline, stalls, objects not rendered), with
+`framesDecoded` on that video's `inbound-media`.
+
+Members the draft does not define carry the prefix `net.marzresearch.aiomoqt.`: on `inbound-track`
+`objectsRepaired` and `objectsRepairedLate` (with `--repair`); on `playback` `rebuffers` (re-syncs)
+and `packetsLate` (TS packets past their PCR time).
+
+`--session-analytics`, on either tool, serves the same sets, without `--simulate-player` values, on
+the session's `.session/analytics` track (d18+, off by default) and answers aiomoqt-relay's request
+for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../docs/session-analytics.md#a-clients-own-track).
+It does not depend on the catalog and works beside `--analytics`.
 
 ## Recipes
 
@@ -326,7 +361,8 @@ Its other options:
 | `--analyze` | Measures delivery instead of writing files: latency, jitter, loss and reorder, group integrity, a playout model; `--report` writes them as CSV |
 | `--discover` | Finds the broadcast under a namespace prefix |
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
-| `--analytics auto\|off`, `--analytics-allow HOST` | Metric Reports as the catalog asks, see [Analytics](#analytics) |
+| `--analytics auto\|off`, `--analytics-allow HOST`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
+| `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv

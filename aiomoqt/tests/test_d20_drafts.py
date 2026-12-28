@@ -66,6 +66,7 @@ def test_d20_and_d22_are_accepted_when_named(draft):
 _D20_SWITCHES = dict(
     param_table=20, error_table=20, publish_ok_expires_only=True,
     publish_done_subscription_ended=False, goaway_request_id=False,
+    unknown_stream_count=2**64 - 1,
     fetch_location_filter=True, fetch_timed_out_range=True,
     truncated_request_closes=True,
     request_fin_cancels_discovery=False,

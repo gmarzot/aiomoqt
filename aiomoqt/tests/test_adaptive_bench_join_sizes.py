@@ -278,7 +278,7 @@ async def test_joiners_run_apart_from_the_watchers(monkeypatch):
     act._latest_batch = {3: {'head': (now, 2.0)}, 4: {'head': None}}
     res = act.start_burst(10)
     assert res.t == pytest.approx(now + 1.5) and res.group_s == 2.0
-    assert [list(a) for a in act._trial_arrays.values()] == [[res.t, 0]] * 2
+    assert [list(a) for a in act._trial_arrays.values()] == [[res.t, 0, 0.0]] * 2
     assert sorted(j[2][1] for j in act._joiners.values()) == [3, 3, 4]
     for wid in act._joiners:
         act._events_q.put({'kind': 'burst_joins', 'worker_id': wid, 't': res.t,

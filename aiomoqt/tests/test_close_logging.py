@@ -272,7 +272,7 @@ def test_close_kind(event, kind):
 
 @pytest.mark.parametrize("kind, code, head", [
     ("transport", 0x2, "CONNECTION_REFUSED (0x2)"),
-    ("transport", 0x12a, "CRYPTO_ERROR (0x12a)"),
+    ("transport", 0x12a, "CRYPTO_ERROR bad_certificate (0x12a)"),
     ("connection", 0x106, "H3_FRAME_ERROR (0x106)"),
     ("connection", 0x2, "0x2"),
     (None, 0x2, "UNAUTHORIZED (0x2)"),

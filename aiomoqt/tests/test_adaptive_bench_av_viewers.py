@@ -65,6 +65,22 @@ def test_refuses(monkeypatch, capsys, extra, why):
     assert why in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("extra, per_group", [
+    ([], 10), (["-D"], 1), (["--audio-frames-per-group", "4"], 4)])
+def test_audio_frames_per_group(monkeypatch, extra, per_group):
+    _argv(monkeypatch, "--mode", "subs", "--video", "720p", "--audio", *extra)
+    args = ab.parse_args()
+    assert ab._video_cfg(args)["audio_per_group"] == per_group
+
+
+def test_audio_frames_per_group_needs_audio(monkeypatch, capsys):
+    _argv(monkeypatch, "--mode", "subs", "--video", "720p",
+          "--audio-frames-per-group", "4")
+    with pytest.raises(SystemExit):
+        ab.parse_args()
+    assert "--audio-frames-per-group needs --audio" in capsys.readouterr().err
+
+
 async def test_workers_get_the_side_tracks(monkeypatch):
     configs = _processes(monkeypatch)
     _argv(monkeypatch, "--mode", "subs", "--video", "720p", "--audio", "-D")
@@ -164,3 +180,32 @@ async def test_a_viewer_takes_every_track_through_the_relay(tmp_path, use_quic,
     objs = {n: t.total_objects for n, t in stats.tracks.items()}
     assert objs["video"] >= 60 and objs["audio"] >= 100 and objs["catalog"] >= 2, objs
     assert stats.total_lost == 0
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_the_publisher_sends_audio_frames_per_group(tmp_path, use_quic):
+    from aiomoqt.tests.test_pub_bench_av import _receive
+    port = free_udp_port()
+    rlog, plog = tmp_path / "relay.log", tmp_path / "pub.log"
+    relay = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port", port,
+                  "--dual", "--cert", CERT, "--key", KEY, log=rlog)
+    pub = None
+    url = (f"moqt://127.0.0.1:{port}" if use_quic
+           else f"https://127.0.0.1:{port}/")
+    try:
+        wait_for(rlog, "Listening on", relay)
+        pub = spawn("adaptive_bench", url, "-k", "--role", "pub", "--mode", "subs",
+                    "--video", "240p", "-g", 30, "--audio", "-N", "aiomoqt", "-t", 30,
+                    log=plog)
+        wait_for(plog, "role=pub", pub)
+        got = await _receive(port, use_quic, ["video", "audio"])
+    finally:
+        if pub is not None:
+            _interrupt(pub)
+        stop(relay)
+    by_group = {}
+    for _, gid, oid, _, _ in got["audio"]:
+        by_group.setdefault(gid, []).append(oid)
+    full = [oids for oids in by_group.values() if len(oids) == 10]
+    assert full and all(oids == list(range(10)) for oids in full), by_group

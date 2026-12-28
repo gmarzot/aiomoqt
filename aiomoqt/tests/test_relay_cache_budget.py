@@ -68,6 +68,7 @@ def _subscribe(t, session=None, request_id=7):
     d = relay._Downstream(session, 1, request_id)
     d.joined_at = t.largest
     t.downstream.append(d)
+    t._ds_of.setdefault(id(session), []).append(d)
 
 
 def _session(draft=18):

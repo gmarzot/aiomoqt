@@ -115,12 +115,16 @@ from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
+from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.timing import MediaTimestamps, round_us
-from aiomoqt.utils.workers import apply_compat
-from aiomoqt.utils.url import goaway_urls, parse_relay_url
+from aiomoqt.utils.workers import apply_compat, follow_session_analytics
+from aiomoqt.utils.url import (
+    goaway_host_allowed, goaway_targets, local_address, parse_relay_url,
+    url_origin,
+)
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +139,15 @@ EXIT_SOFTWARE = 70
 _DIAL_TIMEOUT_S = 4.0
 # --reconnect: redial 1, 2, 4 ... s apart, at most this.
 _RECONNECT_MAX_S = 30.0
+# At a GOAWAY the old session is left this long before its Timeout, or
+# within _DIAL_TIMEOUT_S of it when the Timeout is 0.
+_GOAWAY_MARGIN_S = 0.5
+# The longest wait for the answer to each PUBLISH of a move.
+_ANSWER_S = 5.0
+# A session up this long resets the redial backoff, and a moved one
+# makes its relay the one redialled; one lost or sent GOAWAY sooner goes
+# back to the relay it left.
+_SETTLED_S = 30.0
 # Signal shutdown: the most spent waiting for PUBLISH_DONEs to go out.
 _SHUTDOWN_DRAIN_S = 0.5
 
@@ -389,12 +402,24 @@ def parse_args():
                         help='Redial a lost relay 1, 2, 4 ... s apart (at '
                              'most 30 s) at the draft it negotiated, until '
                              'the duration ends, and publish to it again; '
-                             'the media timeline runs on meanwhile. A relay '
-                             'GOAWAY redials at once: its New Session URI '
-                             'if it gives one, that address over the other '
-                             'transport (raw QUIC or WebTransport), then '
-                             'the URL given here. '
+                             'the media timeline runs on meanwhile. At a '
+                             'relay GOAWAY the address it names is dialled '
+                             'over the transport in use, then the other, '
+                             'while the old relay publishes on; the old '
+                             'relay is left once the new one has answered '
+                             'every track, or just before the GOAWAY '
+                             'Timeout. Tracks the new relay refused are '
+                             'offered again 1, 2, 4 ... s apart. A GOAWAY '
+                             'naming no address, one --goaway-follow '
+                             'declines or one naming a relay this run '
+                             'already publishes to, and a move that fails, '
+                             'leave the old relay by then and redial it. A '
+                             'moved relay lost or sending GOAWAY within '
+                             '30 s is left for the relay before it; one '
+                             'that lasts is the relay redialled from then '
+                             'on. '
                              'Default: a lost relay is dropped')
+    _cli.add_goaway_follow(parser)
     parser.add_argument('--initial-group-id', type=_group_id, default=0,
                         metavar='N',
                         help='First Group ID of every media track (and its '
@@ -459,6 +484,7 @@ def parse_args():
     _cli.add_session(parser)
     _cli.add_keepalive(parser, default=10)
     _cli.add_session_metrics(parser)
+    _cli.add_session_analytics(parser)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
     _cli.add_msf_version(parser)
@@ -569,6 +595,8 @@ def parse_args():
     _cli.check_analytics_request(parser, args)
     if args.no_catalog and args.analytics:
         parser.error('--analytics needs a catalog')
+    if 'goaway_follow' in _cli.given(args) and not args.reconnect:
+        parser.error('--goaway-follow needs --reconnect')
     return args
 
 
@@ -964,6 +992,7 @@ class _LiveVideo:
             self.width, self.height = sps_dimensions(asm.sps)
         self.fps = None
         self.avg_bitrate = None
+        self.key_frame_interval: Optional[float] = None
 
 
 def _stdin():
@@ -1768,8 +1797,8 @@ def _mp4_ladder(videos: list, audio, loop: bool, align: bool = False):
         return [], None
     period = min(t.presented_duration for t in lead)
     if loop and any(t.presented_duration != period for t in videos):
-        log.warning("--loop: video clips of %s s all loop on the shortest, "
-                    "%.3f s", ', '.join(f'{float(t.presented_duration):.3f}'
+        log.warning("PUB: video clips of %s s all loop on the shortest, "
+                    "%.3f s (--loop)", ', '.join(f'{float(t.presented_duration):.3f}'
                                         for t in videos), period)
     passes = [_Mp4Pass(t, period, loop) for t in videos]
     a_pass = (_Mp4Pass(audio, period, loop, audio.samplerate)
@@ -1804,16 +1833,16 @@ def _align_period(videos: List[_Mp4Pass],
     period = lead.period
     whole = period // unit * unit
     if not whole:
-        log.warning("--loop: the clip (%.3f s) is shorter than %.3f s, the "
-                    "least common multiple of the video group and audio "
-                    "frame durations: loop seams carry OBJECT_TIMESTAMP",
+        log.warning("PUB: loop seams carry OBJECT_TIMESTAMP: the clip (%.3f s) "
+                    "is shorter than %.3f s, the least common multiple of the "
+                    "video group and audio frame durations",
                     period, unit)
         return
     timed = next((p for p in (*videos, audio)
                   if p is not None and p.cadence), None)
     c = timed.cadence if timed is not None else None
     if c is not None and period - whole > Fraction(c.frame, c.timescale):
-        log.warning("--loop: period trimmed from %.3f to %.3f s, a multiple "
+        log.warning("PUB: loop period trimmed from %.3f to %.3f s, a multiple "
                     "of %.3f s, so every pass starts on the group and frame "
                     "grids", period, whole, unit)
     for p in (*videos, audio):
@@ -2232,61 +2261,117 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
 
 
 class _PubMetrics:
-    """--analytics: the publisher metric sets of one relay session:
-    session, transport, and per media track outbound-track (what this
-    session was sent) and media-source (what the source gave)."""
+    """--analytics: the publisher metric sets of the endpoint's session
+    `n`, counted from when this is made: session, transport, and per
+    media track outbound-track (what this session was sent) and
+    media-source (what the source gives: the catalog entry's codec,
+    bitrate, frame size and rate, `sources`' members over those, and the
+    frames and key frames sent); and the session's requests since it
+    began. With `simulate`, a frame rate modelled from the object rate
+    where the source gives none."""
 
-    def __init__(self, ep, pub: FanoutPublisher, stats: dict):
-        self.session, self.setup_s = ep.session, ep.setup_s
-        self.pub, self.stats = pub, stats
+    def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
+                 simulate: bool = False,
+                 sources: Optional[Dict[str, dict]] = None):
+        self.session, self.n = ep.session, n
+        self.sessions = analytics.SessionSets(ep.session, n, ep.setup_s)
+        self.pub, self.stats, self.simulate = pub, stats, simulate
+        self.sources = sources or {}
         self.sent = _RelaySent([ep])
-        self._rates: Dict[str, analytics.Rate] = {}
         self._frames: Dict[str, tuple] = {}
+        # name -> (objects, groups) the source gave before this was made.
+        self._base = {name: (st.objects, st.groups)
+                      for name, st in stats.items()}
 
     def __call__(self, now_ms: int) -> list:
-        s = self.session
-        sets = [analytics.session_set(s, now_ms, self.setup_s),
-                analytics.transport_set(s, now_ms)]
-        ns = self.pub.namespace.split('/')
+        sets = self.sessions(now_ms)
+        sets += analytics.request_sets(self.session, self.n, now_ms)
+        return sets + self.media_sets(now_ms)
+
+    def media_sets(self, now_ms: int) -> list:
+        """The outbound-track and media-source sets."""
+        sets = []
+        sid, n = self.sessions.id, self.n
         for name, row in self.sent.take(self.pub.tracks).items():
+            track = self.pub.tracks.get(name)
+            if track is None:
+                continue
             sets.append(analytics.metric_set(
-                'outbound-track', f'OT:{name}', now_ms, namespace=ns,
-                trackName=name, sessionId='S1', objectsSent=row[0][0],
+                'outbound-track', analytics.label('outbound-track', n, name),
+                now_ms, namespace=track.namespace.split('/'),
+                trackName=name, sessionId=sid, objectsSent=row[0][0],
                 bytesSent=row[0][1]))
         catalog = self.pub.catalog_track.catalog
         for name, st in list(self.stats.items()):
             entry = catalog.find(name) if catalog is not None else None
             if entry is None or name not in self.pub.tracks:
                 continue
-            rate = self._rates.setdefault(name, analytics.Rate())
-            video = (entry.role == 'video'
-                     and entry.packaging != PACKAGING_MPEG2TS)
-            fps = None
-            if video:
-                last = self._frames.get(name)
-                if last is not None and now_ms > last[1]:
-                    fps = (st.objects - last[0]) * 1000 / (now_ms - last[1])
-                self._frames[name] = (st.objects, now_ms)
+            media = dict(
+                trackId=analytics.label('outbound-track', n, name),
+                kind=entry.role, codec=entry.codec, bitrate=entry.bitrate)
+            if entry.role == 'video':
+                media.update(frameWidth=entry.width, frameHeight=entry.height,
+                             framesPerSecond=entry.framerate)
+            # An mpeg2ts object is a run of packets, not a frame.
+            if entry.role == 'video' and entry.packaging != PACKAGING_MPEG2TS:
+                objects, groups = self._base.setdefault(name, (0, 0))
+                media.update(framesEncoded=st.objects - objects,
+                             keyFramesEncoded=st.groups - groups)
+                if self.simulate and entry.framerate is None:
+                    media['framesPerSecond'] = self._object_rate(
+                        name, st, now_ms)
+            media.update(self.sources.get(name, ()))
             sets.append(analytics.metric_set(
-                'media-source', f'MS:{name}', now_ms, trackId=f'OT:{name}',
-                kind=entry.role, codec=entry.codec,
-                bitrate=rate.take(st.bytes, now_ms),
-                framesEncoded=st.objects if video else None,
-                keyFramesEncoded=st.groups if video else None,
-                framesPerSecond=fps, width=entry.width,
-                height=entry.height))
+                'media-source', analytics.label('media-source', n, name),
+                now_ms, **media))
         return sets
+
+    def _object_rate(self, name: str, st: _TrackStats,
+                     now_ms: int) -> Optional[float]:
+        """Objects sent per second since the last call for `name`."""
+        last = self._frames.get(name)
+        self._frames[name] = (st.objects, now_ms)
+        if last is None or now_ms <= last[1]:
+            return None
+        return (st.objects - last[0]) * 1000 / (now_ms - last[1])
+
+
+def _source_members(args, videos: list,
+                    ingest: Optional[Ingest]) -> Dict[str, dict]:
+    """--analytics: media-source members a track's source gives beyond
+    its catalog entry, by track name: the video's key-frame interval, and
+    no bitrate where the catalog's stands in for one the source lacks."""
+    if ingest is not None:
+        return {t.name: {'bitrate': None} for t in ingest.tracks
+                if t.bitrate is None}
+    explicit = _as_list(getattr(args, 'catalog_bitrate', None))
+    out: Dict[str, dict] = {}
+    for i, v in enumerate(videos):
+        m = out[_video_name(i)] = {}
+        if v.key_frame_interval is not None:
+            m['keyFrameInterval'] = v.key_frame_interval
+        if (not getattr(args, 'ts', None) and i >= len(explicit)
+                and v.avg_bitrate is None):
+            m['bitrate'] = None
+    return out
 
 
 async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
-                           args) -> None:
-    """--analytics: report on the endpoint's session."""
+                           args, sources: Optional[Dict[str, dict]] = None
+                           ) -> None:
+    """--analytics: report on the endpoint's session, as the same
+    reporter as on its sessions before; `sources` as _PubMetrics takes
+    it."""
     if not args.analytics or ep.session is None:
         return
+    ep.sessions += 1
     r = analytics.AnalyticsReporter(
         ep.session, _analytics_namespace(args), 'publisher',
-        _PubMetrics(ep, pub, stats), track=args.analytics_track,
-        interval_ms=args.analytics_interval)
+        _PubMetrics(ep, ep.sessions, pub, stats, args.simulate_player,
+                    sources),
+        track=args.analytics_track, interval_ms=args.analytics_interval,
+        reporter_id=ep.reporter_id, sequence=ep.sequence,
+        simulated=args.simulate_player)
     try:
         await r.start()
     except Exception as e:
@@ -2297,6 +2382,49 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
     print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
 
 
+class _Served(NamedTuple):
+    """The endpoint _PubMetrics reads, for one session."""
+    session: Any
+    setup_s: Optional[float]
+
+
+class _ServedSets:
+    """--session-analytics: SessionAnalytics.sets for one session of
+    `ep`, its outbound-track and media-source sets once the run publishes
+    (`ep.media`); modelled values are left out, as these reports cannot
+    be marked simulated."""
+
+    def __init__(self, ep: '_Endpoint'):
+        self.ep = ep
+        self.metrics: Optional[_PubMetrics] = None
+        self._failed = False
+
+    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+        media = self.ep.media
+        if media is None or self._failed:
+            return []
+        try:
+            if self.metrics is None:
+                pub, stats, sources = media
+                self.metrics = _PubMetrics(_Served(session, None), n, pub,
+                                           stats, sources=sources)
+            return self.metrics.media_sets(now_ms)
+        except Exception:
+            # The session's own sets go on without these.
+            self._failed = True
+            log.exception("PUB: session analytics media sets failed")
+            return []
+
+
+class _Dialled(NamedTuple):
+    """A session _Endpoint.dial() set up, not yet in use."""
+    url: str
+    relay: Any
+    session: Any
+    stack: contextlib.AsyncExitStack
+    setup_s: float
+
+
 class _Endpoint:
     """One relay URL: a client per dial, the live session, and the draft
     the first session negotiated, which a redial keeps."""
@@ -2304,15 +2432,16 @@ class _Endpoint:
     def __init__(self, url: str, relay, args, libquicr: bool):
         self.url = url
         self.relay = relay
-        # Where open() dials, in order: after a GOAWAY, goaway_urls().
-        self.home = url
+        # The relay redialled (home), and where open() dials in order:
+        # after a move, the relay moved to first.
+        self._home = url
         self.urls = [url]
         self.args = args
         self.libquicr = libquicr
         self.session = None
         self.draft: Optional[int] = None
         self._stack: Optional[contextlib.AsyncExitStack] = None
-        # --reconnect: the session's GOAWAY New Session URI ('' = same).
+        # --reconnect: the session's GOAWAY.
         self._goaway: Optional[asyncio.Future] = None
         # --session-metrics: the peer's latest snapshot of this session.
         self.peer_metrics: Optional[dict] = None
@@ -2320,18 +2449,44 @@ class _Endpoint:
         # Seconds from dial to MoQT setup complete.
         self.setup_s: Optional[float] = None
         self.analytics: Optional[analytics.AnalyticsReporter] = None
+        # --analytics: one reporter for the run, its sessions counted and
+        # its reports numbered across them.
+        self.reporter_id = analytics.new_reporter_id()
+        self.sessions = 0
+        self.sequence = 0
+        # --session-analytics: (pub, stats, sources) once publishing, and
+        # the SUBSCRIBE to the relay's reports.
+        self.media: Optional[tuple] = None
+        self._follow: Optional[asyncio.Task] = None
+        # --reconnect: the next redial's delay, and when the session was
+        # set up.
+        self.retry_s = 1.0
+        self.up_at: Optional[float] = None
+        # A move that set the session up: (when, the URL left, its GOAWAY).
+        self.moved: Optional[tuple] = None
+        # Offers again the tracks the session refused at a move.
+        self._offer: Optional[asyncio.Task] = None
 
     async def open(self):
         """The first session set up by dialling `urls` in turn, within
-        _DIAL_TIMEOUT_S each; None, with the errors printed, when none
-        answers."""
-        for url in self.urls:
-            session = await self._dial(url, parse_relay_url(url))
-            if session is not None:
-                return session
+        _DIAL_TIMEOUT_S each, in use from now on; None, with the errors
+        printed, when none answers."""
+        d = await self.dial(self.urls)
+        if d is None:
+            return None
+        self.take(d)
+        return self.session
+
+    async def dial(self, urls) -> Optional[_Dialled]:
+        """The first session set up at `urls`, not yet in use; None, with
+        the errors printed, when none answers."""
+        for url in urls:
+            d = await self._dial(url, parse_relay_url(url))
+            if d is not None:
+                return d
         return None
 
-    async def _dial(self, url: str, relay):
+    async def _dial(self, url: str, relay) -> Optional[_Dialled]:
         args = self.args
         client = MOQTClient(
             relay.host, relay.port, path=relay.path,
@@ -2342,6 +2497,10 @@ class _Endpoint:
             session_metrics=args.session_metrics,
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
+        if args.session_analytics:
+            # A reporter per session: a track numbers its reports from 0.
+            client.session_analytics = SessionAnalytics(
+                sets=_ServedSets(self), full=True)
         stack = contextlib.AsyncExitStack()
         t0 = time.monotonic()
 
@@ -2357,13 +2516,25 @@ class _Endpoint:
                 raise
             print(f"  error: {url}: {str(e) or type(e).__name__}")
             return None
-        self.url, self.relay = url, relay
-        self._stack, self.session = stack, session
-        self.setup_s = time.monotonic() - t0
+        return _Dialled(url, relay, session, stack, time.monotonic() - t0)
+
+    def take(self, d: _Dialled) -> None:
+        """Publish on the dialled session `d` from now on."""
+        args = self.args
+        session = d.session
+        self.url, self.relay = d.url, d.relay
+        self._stack, self.session = d.stack, session
+        self.setup_s = d.setup_s
+        self.up_at = time.monotonic()
+        self.moved = None
         self.peer_metrics = None
         if args.session_metrics:
             self._metrics = asyncio.ensure_future(
                 self._follow_metrics(session))
+        if args.session_analytics:
+            # Its reports carry the relay's report request.
+            self._follow = asyncio.ensure_future(
+                follow_session_analytics(session, {'reports_rx': 0}))
         if self.draft is None:
             self.draft = getattr(session, 'negotiated_draft', None)
         if args.reconnect:
@@ -2371,11 +2542,26 @@ class _Endpoint:
 
             def on_goaway(msg, request_id):
                 if request_id is None and not goaway.done():
-                    goaway.set_result(msg.new_session_uri or '')
+                    goaway.set_result(msg)
             session.on_goaway = on_goaway
             if session.goaway_received is not None:
                 on_goaway(session.goaway_received, None)
-        return session
+
+    @property
+    def home(self) -> str:
+        """The relay redialled: the URL given, or the relay moved to once
+        the moved session has lasted _SETTLED_S; the one left is then
+        forgotten."""
+        moved = self.moved
+        if moved is not None and time.monotonic() - moved[0] >= _SETTLED_S:
+            self.urls = [u for u in self.urls if u != self._home]
+            self._home, self.moved = self.url, None
+        return self._home
+
+    def settled(self) -> bool:
+        """True once the session has been up _SETTLED_S."""
+        return (self.up_at is not None
+                and time.monotonic() - self.up_at >= _SETTLED_S)
 
     async def _follow_metrics(self, session) -> None:
         def take(snap):
@@ -2385,9 +2571,9 @@ class _Endpoint:
         except MOQTRequestError as e:
             print(f"  note: {self.url}: no session metrics ({e})")
 
-    async def lost(self) -> Optional[str]:
+    async def lost(self):
         """Wait for the session to close (None) or, with --reconnect, for
-        a GOAWAY (its New Session URI, '' for this relay)."""
+        its GOAWAY (the message)."""
         closed = asyncio.ensure_future(self.session.async_closed())
         waits = {closed} if self._goaway is None else {closed, self._goaway}
         try:
@@ -2398,19 +2584,17 @@ class _Endpoint:
             return self._goaway.result()
         return None
 
-    def migrate(self, uri: str) -> None:
-        """Dial `uri`, a New Session URI, from now on (goaway_urls())."""
-        self.urls = goaway_urls(uri, self.home, self.url)
-
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
+        for task in (self._metrics, self._offer, self._follow):
+            if task is not None:
+                task.cancel()
+        self._metrics = self._offer = self._follow = None
         if self.analytics is not None:
+            self.sequence = self.analytics.sequence
             self.analytics.close()
             self.analytics = None
-        if self._metrics is not None:
-            self._metrics.cancel()
-            self._metrics = None
         if stack is not None:
             await stack.aclose()
 
@@ -2419,25 +2603,297 @@ async def _close_endpoints(endpoints) -> None:
     await asyncio.gather(*(ep.close() for ep in endpoints))
 
 
+def _goaway_event(events: Optional[_MttEvents], url: str, msg, action: str,
+                  reason: Optional[str] = None, to: Optional[str] = None,
+                  **fields) -> None:
+    """--stats-json: the goaway event for GOAWAY `msg` on the session at
+    `url`; `to` defaults to the address it names, scheme, host and port
+    only."""
+    if events is None:
+        return
+    if to is None:
+        targets = goaway_targets(msg.new_session_uri, url)
+        to = url_origin(targets[0]) if targets else None
+    if reason is not None:
+        fields['reason'] = reason
+    events.emit('goaway', url=url, to=to, action=action,
+                timeout_ms=msg.timeout or 0, **fields)
+
+
 async def _redial(ep: _Endpoint, pub: FanoutPublisher, start: dict,
-                  delay: float = 1.0) -> None:
-    """--reconnect: dial `ep` after `delay`, then 1, 2, 4 ... s apart (at
-    most _RECONNECT_MAX_S) until it is up and publishing again; cancelled
-    when the run ends."""
+                  delay: Optional[float] = 1.0,
+                  events: Optional[_MttEvents] = None) -> None:
+    """--reconnect: dial `ep` after `delay`, or for None its backoff so
+    far, then 1, 2, 4 ... s apart (at most _RECONNECT_MAX_S) until it is up
+    and publishing again; cancelled when the run ends. A session that has
+    a GOAWAY by then, as one from a draining relay has, is left at once and
+    counts as a failed attempt."""
+    if delay is not None:
+        ep.retry_s = delay
     while True:
-        await asyncio.sleep(delay)
-        delay = min(max(delay * 2, 1.0), _RECONNECT_MAX_S)
+        await asyncio.sleep(ep.retry_s)
+        ep.retry_s = min(max(ep.retry_s * 2, 1.0), _RECONNECT_MAX_S)
         session = await ep.open()
         if session is None:
             continue
-        try:
-            await pub.add_session(session, **start)
-            return
-        except Exception as e:
-            print(f"  error: {ep.url}: publishing again: "
-                  f"{str(e) or type(e).__name__}")
+        error = None
+        if session.goaway_received is None:
+            try:
+                await pub.add_session(session, **start)
+            except Exception as e:
+                error = str(e) or type(e).__name__
+            if error is None and session.goaway_received is None:
+                return
             pub.drop(session)
-            await ep.close()
+        msg = session.goaway_received
+        if msg is not None:
+            print(f"  {ep.url}: GOAWAY at setup — trying again in "
+                  f"{ep.retry_s:g} s")
+            _goaway_event(events, ep.url, msg, 'declined', 'GOAWAY at setup')
+        else:
+            print(f"  error: {ep.url}: publishing again: {error}")
+        await ep.close()
+
+
+def _session_open(session) -> bool:
+    return getattr(session, '_close_err', None) is None
+
+
+def _established(sub) -> bool:
+    """True while the subscription is Established: the peer's SUBSCRIBE,
+    or our PUBLISH once accepted."""
+    if sub.done:
+        return False
+    if sub.subscribe_request_id is not None:
+        return True
+    answer = sub.answer
+    return (sub.request_id is not None and answer is not None
+            and answer.done() and answer.result() is None)
+
+
+def _serving(pub: FanoutPublisher, session) -> bool:
+    """True while `session` holds an Established subscription to a track
+    of the run."""
+    tracks = [*pub.tracks.values(), *(p.catalog_track for p in pub.publishers
+                                      if p.session is session)]
+    return any(_established(sub) for t in tracks for sub in t.subscriptions
+               if sub.session is session)
+
+
+def _place(url: str) -> tuple:
+    """(host, port) a relay URL reaches, over either transport."""
+    relay = parse_relay_url(url)
+    return relay.host.rstrip('.').lower(), relay.port
+
+
+async def _is_local(host: str) -> bool:
+    """True when `host` is, or resolves to, a loopback, private or
+    link-local address."""
+    local = local_address(host)
+    if local is not None:
+        return local
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, None),
+            _DIAL_TIMEOUT_S)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    return any(local_address(info[4][0]) for info in infos)
+
+
+async def _declines(ep: _Endpoint, target: str, endpoints,
+                    follow) -> Optional[str]:
+    """Why a GOAWAY on `ep` naming `target` is not followed; None when it
+    is."""
+    place = _place(target)
+    if any(place in (_place(other.url), _place(other.home))
+           for other in endpoints if other is not ep):
+        return 'this run publishes there already'
+    host = parse_relay_url(target).host
+    if not goaway_host_allowed(host, follow):
+        return 'host not allowed'
+    if (follow and await _is_local(host)
+            and not await _is_local(parse_relay_url(ep.home).host)):
+        return 'local address'
+    return None
+
+
+async def _leave(ep: _Endpoint, pub: FanoutPublisher, old, at: float,
+                 go: asyncio.Event, events: Optional[_MttEvents],
+                 lost: str) -> None:
+    """Leave `old`, `ep`'s session, with NO_ERROR once `go` is set, its
+    subscriptions have ended or it has closed, or at `at` (loop time)."""
+    loop = asyncio.get_running_loop()
+    while (not go.is_set() and loop.time() < at and _session_open(old)
+           and _serving(pub, old)):
+        await asyncio.sleep(0.05)
+    if ep.session is not old:
+        return
+    pub.drop(old)
+    for track in pub.tracks.values():
+        if track.session is old:
+            track.session = track.subscriptions[0].session
+    if events is not None:
+        events.emit('endpoint_lost', url=ep.url, reason=lost)
+    await ep.close()
+
+
+async def _answers(pub: FanoutPublisher, session) -> tuple:
+    """(how many tracks `session` was offered, [(track, MOQTRequestError)]
+    for those it refused or did not answer within _ANSWER_S)."""
+    tracks = [*pub.tracks.values(), *(p.catalog_track for p in pub.publishers
+                                      if p.session is session)]
+    results = await asyncio.gather(
+        *(t.answered(session, _ANSWER_S) for t in tracks),
+        return_exceptions=True)
+    refused = []
+    for track, r in zip(tracks, results):
+        if isinstance(r, MOQTRequestError):
+            refused.append((track, r))
+        elif isinstance(r, BaseException):
+            raise r
+    return len(tracks), refused
+
+
+async def _offer_again(ep: _Endpoint, pub: FanoutPublisher, session,
+                       tracks) -> None:
+    """Offer `tracks`, refused on `session`, again 1, 2, 4 ... s apart (at
+    most _RECONNECT_MAX_S) until each is accepted. One left unanswered is
+    not offered twice."""
+    p = next((p for p in pub.publishers if p.session is session), None)
+    delay, left = 1.0, list(tracks)
+    while left and p is not None:
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, _RECONNECT_MAX_S)
+        for track in list(left):
+            try:
+                await p.publish_track(track)
+                await track.answered(session, _ANSWER_S)
+            except MOQTRequestError as e:
+                if e.response is None:
+                    left.remove(track)
+                    print(f"  {ep.url}: {track.trackname}: {e} — not "
+                          f"offered again")
+                continue
+            left.remove(track)
+            print(f"  {ep.url}: {track.trackname} accepted")
+
+
+async def _move(ep: _Endpoint, targets: list, pub: FanoutPublisher,
+                start: dict) -> tuple:
+    """Dial `targets` while `ep`'s session publishes on, and offer the new
+    session every track: (the session, [(track, MOQTRequestError)] for
+    those it refused or left unanswered) once it has answered them all,
+    else (None, why the move failed)."""
+    d = None
+    try:
+        d = await ep.dial(targets)
+        if d is None:
+            return None, 'no answer'
+        new = d.session
+        if new.goaway_received is not None:
+            return None, 'it sent GOAWAY too'
+        try:
+            await pub.add_session(new, **start)
+        except Exception as e:
+            return None, f'refused: {str(e) or type(e).__name__}'
+        offered, refused = await _answers(pub, new)
+        if new.goaway_received is not None or not _session_open(new):
+            return None, 'it went away'
+        if refused and len(refused) == offered:
+            return None, 'every track refused'
+        made, d = d, None
+        return made, refused
+    finally:
+        if d is not None:
+            pub.drop(d.session)
+            await d.stack.aclose()
+
+
+async def _on_goaway(ep: _Endpoint, msg, pub: FanoutPublisher, start: dict,
+                     endpoints, args, events: Optional[_MttEvents]) -> None:
+    """--reconnect: act on GOAWAY `msg` on `ep`'s session; returns once
+    `ep` publishes on a session again. A named address that is allowed is
+    dialled while the old session publishes on (_move()), and the old one
+    left once the new one has answered every track; at the latest just
+    before the GOAWAY Timeout, or within _DIAL_TIMEOUT_S when it is 0.
+    Otherwise, or when the move fails, the old session is left once its
+    subscriptions end, or by then, and `ep.home` redialled. On a moved
+    session younger than _SETTLED_S any GOAWAY goes back to the relay
+    left."""
+    old, url = ep.session, ep.url
+    home = ep.home
+    back, ep.moved = ep.moved, None
+    uri = msg.new_session_uri or ''
+    loop = asyncio.get_running_loop()
+    timeout = (msg.timeout or 0) / 1000
+    at = loop.time() + max(timeout - _GOAWAY_MARGIN_S, 0.0)
+    if ep.settled():
+        ep.retry_s = 1.0
+    targets = goaway_targets(uri, url)
+    if back is not None:
+        why = 'GOAWAY soon after'
+    else:
+        why = (await _declines(ep, targets[0], endpoints,
+                               args.goaway_follow) if targets else None)
+    follow = bool(targets) and why is None
+    go = asyncio.Event()
+    leaving = asyncio.ensure_future(_leave(
+        ep, pub, old, loop.time() + _DIAL_TIMEOUT_S
+        if follow and not timeout else at, go, events, f"GOAWAY {uri}".strip()))
+    d = None
+    try:
+        if follow:
+            d, detail = await _move(ep, targets, pub, start)
+            if d is not None:
+                refused = [t.trackname for t, _ in detail]
+                print(f"  {url}: GOAWAY — moving to {url_origin(d.url)}")
+                if refused:
+                    print(f"  {url_origin(d.url)}: refused "
+                          f"{', '.join(refused)}")
+                _goaway_event(events, url, msg, 'followed',
+                              to=url_origin(d.url),
+                              **({'refused': refused} if refused else {}))
+                go.set()
+                await leaving
+                ep.take(d)
+                new, d = d.session, None
+                ep.moved = (time.monotonic(), url, msg)
+                ep.urls = [ep.url, *(u for u in targets if u != ep.url)]
+                if home not in ep.urls:
+                    ep.urls.append(home)
+                again = [t for t, e in detail if e.response is not None]
+                if again:
+                    ep._offer = asyncio.ensure_future(
+                        _offer_again(ep, pub, new, again))
+                return
+            why = detail
+            print(f"  {url}: GOAWAY: moving to {url_origin(targets[0])} "
+                  f"failed ({why}) — redialling {home}")
+            _goaway_event(events, url, msg, 'came_back', why)
+            if not timeout:
+                go.set()
+        elif back is not None:
+            print(f"  {url}: GOAWAY soon after the move — going back to "
+                  f"{home}")
+            _goaway_event(events, back[1], back[2], 'came_back', why,
+                          to=url_origin(url))
+            ep.urls = [home]
+        elif targets:
+            print(f"  {url}: GOAWAY to {url_origin(targets[0])} declined "
+                  f"({why}) — redialling {home}")
+            _goaway_event(events, url, msg, 'declined', why)
+        else:
+            print(f"  {url}: GOAWAY — redialling")
+            _goaway_event(events, url, msg, 'redial')
+        await leaving
+    finally:
+        if d is not None:
+            pub.drop(d.session)
+            await d.stack.aclose()
+        if not leaving.done():
+            leaving.cancel()
+    await _redial(ep, pub, start, delay=None, events=events)
 
 
 async def _shutdown(pub: FanoutPublisher, sessions: list,
@@ -2615,8 +3071,10 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
         videos, ts_audio = ts[3], ts[4]
         if args.ts_cadence is not None:
             ts[1].clock.hold()
+            c = args.ts_cadence
             for v in videos:
-                v.fps = args.ts_cadence.framerate
+                v.fps = c.framerate
+                v.key_frame_interval = round(float(c.gop / c.fps), 3)
         if ts_audio is None:
             args.no_audio = True
     video = videos[0] if videos else None
@@ -2650,6 +3108,7 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
     # Republished catalogs are this object, so the entry stays in them.
     if args.analytics and catalog is not None:
         catalog.publishTracks = [_analytics_track(args)]
+    sources = _source_members(args, videos, ingest)
     v_mp4s, a_mp4 = (_mp4_ladder(videos, mp4_audio, args.loop,
                                  args.timestamp_mapping)
                      if reader else ([], None))
@@ -2861,8 +3320,10 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
             if args.pub_both:
                 await pub.start(**start)
         print("  publishing...")
+        for ep in endpoints:
+            ep.media = (pub, stats, sources)
         for ep in up:
-            await _start_analytics(ep, pub, stats, args)
+            await _start_analytics(ep, pub, stats, args, sources)
         if events is not None:
             events.emit('ready', endpoints=ready)
             if args.timestamp_mapping:
@@ -2913,35 +3374,39 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
                         fut.result()
                         live[asyncio.ensure_future(ep.lost())] = ep
                         print(f"  reconnected: {ep.url} (draft-{ep.draft})")
-                        await _start_analytics(ep, pub, stats, args)
+                        await _start_analytics(ep, pub, stats, args, sources)
                         if events is not None:
                             events.emit('endpoint_up', url=ep.url,
                                         draft=ep.draft)
                         continue
                     ep = live.pop(fut)
-                    uri = fut.result()
-                    if uri is not None:
-                        lost = f"GOAWAY {uri}".strip()
-                    else:
-                        code, reason = (getattr(ep.session, '_close_err',
-                                                None) or ('?', ''))
-                        lost = f"code={code} {reason}".strip()
+                    msg = fut.result()
+                    if msg is not None:
+                        redial[asyncio.ensure_future(_on_goaway(
+                            ep, msg, pub, start, endpoints, args,
+                            events))] = ep
+                        continue
+                    code, reason = (getattr(ep.session, '_close_err', None)
+                                    or ('?', ''))
                     if events is not None:
-                        events.emit('endpoint_lost', url=ep.url, reason=lost)
+                        events.emit('endpoint_lost', url=ep.url,
+                                    reason=f"code={code} {reason}".strip())
+                    home = ep.home
+                    moved, ep.moved = ep.moved, None
                     pub.drop(ep.session)
                     await ep.close()
-                    if uri is not None:
-                        print(f"  {ep.url}: {lost} — reconnecting")
-                        if uri:
-                            ep.migrate(uri)
-                        redial[asyncio.ensure_future(
-                            _redial(ep, pub, start, delay=0))] = ep
-                        continue
                     lost = f"{ep.url} closed: code={code} reason='{reason}'"
                     if args.reconnect:
                         print(f"  error: {lost} — reconnecting")
+                        delay = 1.0
+                        if moved is not None:
+                            # A move that did not last goes back.
+                            _goaway_event(events, moved[1], moved[2],
+                                          'came_back', 'lost soon after',
+                                          to=url_origin(ep.url))
+                            ep.urls, delay = [home], None
                         redial[asyncio.ensure_future(
-                            _redial(ep, pub, start))] = ep
+                            _redial(ep, pub, start, delay, events))] = ep
                     elif live:
                         print(f"  error: {lost} — continuing on {len(live)}")
                     else:
@@ -2953,9 +3418,11 @@ async def _run_on(args, events: Optional[_MttEvents], endpoints: list) -> str:
                          *live, *redial):
                 if task is not None:
                     task.cancel()
-        alive = [ep.session for ep in live.values()]
-        reporters = [ep.analytics for ep in live.values()
-                     if ep.analytics is not None]
+        # A session still being left after a GOAWAY ends with the run.
+        here = [ep for ep in (*live.values(), *redial.values())
+                if ep.session is not None and _session_open(ep.session)]
+        alive = [ep.session for ep in here]
+        reporters = [ep.analytics for ep in here if ep.analytics is not None]
         if stop.is_set():
             feed.cancel()
             await _shutdown(pub, alive, start['announce_namespace'],

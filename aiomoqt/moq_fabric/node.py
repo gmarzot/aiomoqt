@@ -41,6 +41,7 @@ from aiopquic.quic.events import (ConnectionTerminated, DatagramFrameReceived,
                                   StopSendingReceived, StreamReset)
 
 from aiomoqt.messages import ObjectStatus
+from aiomoqt.moq_fabric.channel import NodeChannels
 from aiomoqt.moq_fabric.hashing import (fresh_node_id, libstdcxx_hash,
                                      node_id_format,
                                      node_id_parse, track_hashes)
@@ -56,6 +57,7 @@ from aiomoqt.moq_fabric.session import (DataFlow, Inbound, Learned,
                                         TrackKey, log, now_stamp)
 from aiomoqt.moq_fabric.transit import SNS_HOLD_S, Transit
 from aiomoqt.moq_fabric.wire import (ALPNS, ANNOUNCE_NAMESPACE,
+                                  ANNOUNCE_ORIGIN_WITHDRAW,
                                   DEFAULT_ENCODING, DEFAULT_NODE_METRIC,
                                   DEFAULT_PORT, AnnounceInfo,
                                   DataHeader, DataType, MsgType, NodeInfo,
@@ -189,7 +191,7 @@ def save_subscribe_seqs(path: str,
                 f.write(f"{scope} {h} {epoch} {seq}\n")
         os.replace(tmp, path)
     except OSError as e:
-        log.debug(f"fabric: subscribe sequences not saved to {path}: {e}")
+        log.debug(f"MESH: subscribe sequences not saved to {path}: {e}")
         try:
             os.remove(tmp)
         except OSError:
@@ -595,7 +597,7 @@ class FabricTrack:
             return
         cut = self._end_streams(session_id, sns_id, reset=True)
         self.drain_cut += cut
-        log.warning(f"fabric: track 0x{self.fullname_hash:016x} session "
+        log.warning(f"MESH: track 0x{self.fullname_hash:016x} session "
                     f"{session_id}: {cut} stream(s) still open "
                     f"{DRAIN_MAX_S:g}s after its subscribers moved; reset")
         self._take_over(session_id, sns)
@@ -715,11 +717,9 @@ class FabricTrack:
         return sent
 
     def _drop_session(self, session_id: int) -> None:
-        """FIN this track's streams on a session that lost its SNS. A hop
-        ends its own when it closes."""
+        """End this track's streams on a session that lost its SNS: its own
+        with a FIN, a hop's with a reset."""
         self._session_lost(session_id)
-        for key in [k for k in self._hop_streams if k[0] == session_id]:
-            del self._hop_streams[key]
         for sns_id in self._open_on(session_id):
             self._end_streams(session_id, sns_id)
 
@@ -839,6 +839,10 @@ class FabricNode:
         self.events_dropped = 0
         self.event_seq = 0
         self.dial_failures: Counter = Counter()
+        # Control counts of sessions dropped from self.sessions.
+        self._ctrl_dropped: Dict[str, Any] = {
+            "rx_msgs": Counter(), "tx_msgs": Counter(),
+            "rx_bytes": 0, "tx_bytes": 0}
         # Our own state, by AnnounceInfo.key and by track.
         self._announces: Dict[AnnounceKey, AnnounceInfo] = {}
         self._subscribes: Dict[TrackKey, SubscribeInfo] = {}
@@ -888,6 +892,9 @@ class FabricNode:
         # Session id -> configured metric (set_session_metric).
         self._session_metric: Dict[int, int] = {}
         self.transit: Optional[Transit] = Transit(self) if transit else None
+        # Channels this node opens or ends; a leaf refuses channels.
+        self.channels: Optional[NodeChannels] = (
+            NodeChannels(self) if transit else None)
         self._tasks: Set[asyncio.Task] = set()
         self._protocols: Dict[int, _PeerProtocol] = {}
         self._next_session = 1
@@ -915,7 +922,7 @@ class FabricNode:
     # -- lifecycle ---------------------------------------------------
 
     async def start(self) -> None:
-        log.info(f"fabric: node {node_id_format(self.node_id)} "
+        log.info(f"MESH: node {node_id_format(self.node_id)} "
                  f"contact={self.local.contact!r} metric={self.local.metric} "
                  f"listen={self.listen_text() or 'off'} "
                  f"peers={','.join(_addr_text(h, p) for h, p in self.peers) or '-'}")
@@ -962,6 +969,8 @@ class FabricNode:
         for session in list(self.sessions.values()):
             if session.state != "closed":
                 self._close_session(session, "node stopped")
+        if self.channels is not None:
+            self.channels.close()
         if self._own_engine and self._engine is not None:
             self._engine.close()
             self._engine = None
@@ -1003,13 +1012,13 @@ class FabricNode:
             except Exception as e:
                 self.dial_failures[peer] += 1
                 if not failing:
-                    log.info(f"fabric: dial {peer} failed: "
+                    log.info(f"MESH: dial {peer} failed: "
                              f"{type(e).__name__}: {e}; retrying every "
                              f"{self.redial_interval:g}s")
                     self._record("dial_failed", peer=peer,
                                  error=f"{type(e).__name__}: {e}")
                 else:
-                    log.debug(f"fabric: dial {peer} failed again: {e}")
+                    log.debug(f"MESH: dial {peer} failed again: {e}")
                 failing = True
             if self._stopping:
                 break
@@ -1055,7 +1064,7 @@ class FabricNode:
             proto.accepted_host = addr[0] if addr else None
         self.sessions[sid] = session
         self._protocols[sid] = proto
-        log.debug(f"fabric: QUIC up {session.tag} alpn={session.alpn} "
+        log.debug(f"MESH: QUIC up {session.tag} alpn={session.alpn} "
                   f"origin={'dialed' if proto.dialer else 'accepted'}")
         self._record("quic_up", session,
                      origin="dialed" if proto.dialer else "accepted",
@@ -1093,10 +1102,11 @@ class FabricNode:
                          event: StopSendingReceived) -> None:
         if proto.session is not None and self.transit is not None:
             self.transit.stream_stopped(proto.session, event.stream_id)
+            self.channels.stopped(proto.session.id, event.stream_id)
 
     def _refuse_channel(self, session: PeerSession, stream_id: int) -> None:
         """This node serves no channels: the sender is told to stop."""
-        log.debug(f"fabric: {session.tag} node channel {stream_id} refused")
+        log.debug(f"MESH: {session.tag} node channel {stream_id} refused")
         self.stop_stream(session.id, stream_id)
 
     def stop_stream(self, session_id: int, stream_id: int) -> None:
@@ -1108,7 +1118,7 @@ class FabricNode:
             proto._quic.stop_stream(stream_id, 0)
         except (AssertionError, AttributeError, BufferError,
                 ConnectionError) as e:
-            log.debug(f"fabric: stream {stream_id} stop: {e!r}")
+            log.debug(f"MESH: stream {stream_id} stop: {e!r}")
 
     def _on_datagram(self, proto: _PeerProtocol,
                      event: DatagramFrameReceived) -> None:
@@ -1142,12 +1152,12 @@ class FabricNode:
     def _event(self, session: PeerSession, ev: SessionEvent) -> None:
         if ev.kind == "connected":
             self.sample_srtt(session)
-            log.info(f"fabric: connected {session.tag} "
+            log.info(f"MESH: connected {session.tag} proto={session.alpn} "
                      f"origin={'dialed' if session.dialer else 'accepted'} "
                      f"{describe(ev.body)} connect_ms={session.connect_ms}")
             self._sync(session)
         elif ev.kind == "connect_error":
-            log.warning(f"fabric: {session.tag} CONNECT refused, "
+            log.warning(f"MESH: {session.tag} CONNECT refused, "
                         f"code {ev.body.code}; closing, to redial")
         self._record(ev.kind, session, ev.stamp, **event_fields(ev))
         if ev.kind == "connect_error":
@@ -1249,7 +1259,7 @@ class FabricNode:
         subs = [rec.body for rec in session.subscribes.values()]
         nodes = list(session.nodes)
         ev = session.close(reason)
-        log.info(f"fabric: closed {session.tag} "
+        log.info(f"MESH: closed {session.tag} proto={session.alpn} "
                  f"node={node_id_format(session.remote.node_id) if session.remote else '-'} "
                  f"{ev.note}")
         self._record("closed", session, ev.stamp, note=ev.note)
@@ -1259,6 +1269,8 @@ class FabricNode:
         for sub in subs:
             self._learned_subscribe(sub)
         self._session_metric.pop(session.id, None)
+        if self.channels is not None:
+            self.channels.session_closed(session.id)
         if not self._stopping:
             if self.transit is not None:
                 self.transit.session_closed(session, nodes)
@@ -1269,6 +1281,11 @@ class FabricNode:
                 self._dial_remembered(proto.accepted_host)
         closed = [s for s in self.sessions.values() if s.state == "closed"]
         for old in closed[:-MAX_CLOSED_SESSIONS]:
+            dropped = self._ctrl_dropped
+            dropped["rx_msgs"].update(old.rx_msgs)
+            dropped["tx_msgs"].update(old.tx_msgs)
+            dropped["rx_bytes"] += old.rx_ctrl_bytes
+            dropped["tx_bytes"] += old.tx_ctrl_bytes
             del self.sessions[old.id]
 
     def _record(self, kind: str, session: Optional[PeerSession] = None,
@@ -1393,7 +1410,7 @@ class FabricNode:
                      scope=track.scope_id,
                      hash=f"0x{track.fullname_hash:016x}", sns=sns.sns_id,
                      nodes=[node_id_format(n) for n in sns.nodes])
-        log.info(f"fabric: track 0x{track.fullname_hash:016x} session "
+        log.info(f"MESH: track 0x{track.fullname_hash:016x} session "
                  f"{session_id}: sns {sns.sns_id} withdrawn")
         if session is not None and session.state == "connected":
             session.send(MsgType.SNS_WD, sns)
@@ -1429,7 +1446,7 @@ class FabricNode:
         session = self.sessions.get(session_id)
         if session is None or session.state != "connected":
             return
-        log.info(f"fabric: {session.tag} metric "
+        log.info(f"MESH: {session.tag} metric "
                  f"{self.advertised_metric(session_id)} (was {before})")
         self._record("metric", session,
                      metric=self.advertised_metric(session_id), was=before)
@@ -1504,7 +1521,7 @@ class FabricNode:
             self._redial.discard(key)
             if key in self.peers:
                 continue
-            log.info(f"fabric: dialing peer {_addr_text(*key)}, its "
+            log.info(f"MESH: dialing peer {_addr_text(*key)}, its "
                      f"accepted session closed")
             self.peers.append(key)
             if self._started:
@@ -1519,7 +1536,7 @@ class FabricNode:
         applies to every session to the peer."""
         key = (host, int(port))
         if key in self.peers:
-            log.warning(f"fabric: duplicate peer {_addr_text(*key)}")
+            log.warning(f"MESH: duplicate peer {_addr_text(*key)}")
             return False
         if metric is not None:
             self._peer_metric[key] = metric
@@ -1617,9 +1634,7 @@ class FabricNode:
                 "srtt_us": session.srtt_us,
                 "metric": self.advertised_metric(sid),
                 "node_metric": remote.metric if remote else None,
-                "connect_time_us": (int(session.connect_ms * 1000)
-                                    if session.connect_ms is not None
-                                    else None),
+                "connect_time_us": session.connect_time_us,
                 "subscribe_tracks": len(session.subscribes),
                 "publishes": len(session.announces),
                 "active_streams": len(session._streams)
@@ -1630,6 +1645,10 @@ class FabricNode:
                 "rx_bytes": sum(f.bytes for f in flows),
                 "tx_datagrams": proto.tx_datagrams,
                 "rx_datagrams": sum(f.datagrams for f in flows),
+                "tx_msgs": dict(session.tx_msgs),
+                "rx_msgs": dict(session.rx_msgs),
+                "tx_ctrl_bytes": session.tx_ctrl_bytes,
+                "rx_ctrl_bytes": session.rx_ctrl_bytes,
             })
         for host, port in self.peers:
             if (host, port) in up:
@@ -1645,8 +1664,24 @@ class FabricNode:
                 "node_metric": None, "connect_time_us": None,
                 "subscribe_tracks": 0, "publishes": 0, "active_streams": 0,
                 "tx_streams": 0, "rx_streams": 0, "tx_bytes": 0,
-                "rx_bytes": 0, "tx_datagrams": 0, "rx_datagrams": 0})
+                "rx_bytes": 0, "tx_datagrams": 0, "rx_datagrams": 0,
+                "tx_msgs": {}, "rx_msgs": {}, "tx_ctrl_bytes": 0,
+                "rx_ctrl_bytes": 0})
         return rows
+
+    def control_totals(self) -> Dict[str, Any]:
+        """Control messages by type and control-stream bytes, each way,
+        over every session since start."""
+        dropped = self._ctrl_dropped
+        tx, rx = Counter(dropped["tx_msgs"]), Counter(dropped["rx_msgs"])
+        tx_bytes, rx_bytes = dropped["tx_bytes"], dropped["rx_bytes"]
+        for s in self.sessions.values():
+            tx.update(s.tx_msgs)
+            rx.update(s.rx_msgs)
+            tx_bytes += s.tx_ctrl_bytes
+            rx_bytes += s.rx_ctrl_bytes
+        return {"tx_msgs": dict(tx), "rx_msgs": dict(rx),
+                "tx_bytes": tx_bytes, "rx_bytes": rx_bytes}
 
     def _tx_open(self, session_id: int) -> int:
         """Data streams this node has open toward a session."""
@@ -1690,7 +1725,7 @@ class FabricNode:
         stored = [a for a in self._announces.values()
                   if a.track == (scope_id, h)]
         if any(a.encoding != encoding for a in stored):
-            log.warning(f"fabric: announce {track_text(ns, nm)} in encoding "
+            log.warning(f"MESH: announce {track_text(ns, nm)} in encoding "
                         f"{encoding} ignored; it uses {stored[0].encoding}")
             return None
         ann = AnnounceInfo(self.node_id, h, ns, nm,
@@ -1830,7 +1865,8 @@ class FabricNode:
         self._record("announce_withdrawn_originated", scope=scope_id,
                      hash=f"0x{ann.fullname_hash:016x}",
                      track=track_text(ns, nm))
-        self._send_all(MsgType.ANNOUNCE_INFO_WD, ann)
+        self._send_all(MsgType.ANNOUNCE_INFO_WD, dataclasses.replace(
+            ann, flags=ann.flags | ANNOUNCE_ORIGIN_WITHDRAW))
 
     def subscribe(self, namespace: Name, name: Union[str, bytes], *,
                   priority: int = 128, forward: int = 1,

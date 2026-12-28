@@ -16,6 +16,7 @@ transport layer: aiopquic tests/test_loopback.py
 test_datagram_backpressure.
 """
 import asyncio
+import logging
 
 import pytest
 from aiopquic.quic.events import DatagramFrameReceived
@@ -375,6 +376,45 @@ async def test_malformed_datagram_does_not_kill_session():
                 f"{session._close_err}")
             # ...and the parse failure was counted, not swallowed.
             assert session._dgram_parse_errors >= 0
+    finally:
+        server.close()
+
+
+@_TRANSPORTS
+async def test_a_datagram_that_closes_the_session_logs_one_line(
+        use_quic, caplog):
+    """A KVP value length past 2^16-1 closes the session (PROTOCOL_VIOLATION):
+    the close line is the only one at WARNING or above. Draft 16, whose
+    4-byte varint is written here."""
+    port = _BASE_PORT + 38 + (not use_quic)
+
+    async def _on_subscribe(session, msg):
+        session.subscribe_ok(request_msg=msg, content_exists=0)
+
+    moqt = _server(port, draft=16, use_quic=use_quic)
+    moqt.register_handler(MOQTMessageType.SUBSCRIBE, _on_subscribe)
+    server = await moqt.serve()
+    try:
+        async with _client(port, draft=16,
+                           use_quic=use_quic).connect() as session:
+            await session.client_session_init()
+            ok = await session.subscribe("bad/ns", "t", wait_response=True)
+            buf = ObjectDatagram(track_alias=ok.track_alias, group_id=0,
+                                 object_id=0, extensions={0x21: b"v"},
+                                 payload=b"p").serialize(
+                                     prof=session._profile)
+            raw = bytes(buf.data_slice(0, buf.tell()))
+            # The value length, one byte, becomes 2^20 (4-byte varint).
+            at = raw.rindex(b"\x01v")
+            raw = raw[:at] + b"\x80\x10\x00\x00" + raw[at + 1:]
+            caplog.clear()
+            caplog.set_level(logging.INFO)
+            session.quic_event_received(DatagramFrameReceived(data=raw))
+            assert session._close_err[0] == SessionCloseCode.PROTOCOL_VIOLATION
+            loud = [r.getMessage() for r in caplog.records
+                    if r.levelno >= logging.WARNING]
+            assert len(loud) == 1 and "closing: PROTOCOL_VIOLATION" in loud[0]
+            assert "over 2^16-1" in loud[0], loud
     finally:
         server.close()
 

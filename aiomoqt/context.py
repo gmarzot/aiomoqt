@@ -67,6 +67,9 @@ class DraftProfile:
     publish_done_subscription_ended: bool = True
                                   # PUBLISH_DONE SUBSCRIPTION_ENDED (0x3)
                                   # exists; d20 removed it.
+    unknown_stream_count: int = (1 << 62) - 1
+                                  # PUBLISH_DONE Stream Count of a publisher
+                                  # that cannot tell; d20 raised it.
     goaway_request_id: bool = True
                                   # d18 GOAWAY may end with a Request ID; d20
                                   # removed it.
@@ -143,6 +146,7 @@ _D20 = replace(
         {"SubscribeNamespace", "PublishNamespace", "SubscribeTracks"}),
     publish_ok_expires_only=True,
     publish_done_subscription_ended=False,
+    unknown_stream_count=(1 << 64) - 1,
     goaway_request_id=False,
     fetch_location_filter=True,
     fetch_timed_out_range=True,

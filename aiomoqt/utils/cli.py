@@ -31,6 +31,9 @@ addressing
                      both transports: WT CONNECT path / raw-QUIC PATH
                      setup parameter.
   --cert --key       listener TLS (add_tls; also in peering)
+  --client-ca --client-auth   listener mutual TLS (add_tls, long only):
+                     require client certificates signed by the CA;
+                     --client-auth optional admits clients without one
   udp://[@][HOST]:PORT  MPEG-TS in or out (pub_media --ts, sub_media
                      --ts-out), not a MoQT address: no grid flag takes it.
 
@@ -39,32 +42,40 @@ publisher media   -s/--object-size -g/--group-size -P/--streams
                   -r/--rate -D/--datagram, plus video
 video             --video RES: -r = frame rate, -g = GOP frames; refuses
                   -s/-P/-D (check_video)
-side tracks       --audio --catalog beside --video; with them -D applies to
-                  --audio (check_side_tracks)
+side tracks       --audio --audio-frames-per-group --catalog beside --video;
+                  with them -D applies to --audio (check_side_tracks)
 run               -t/--duration -d/--debug --no-stats
 logging           --log-level --log (long only; -d/--debug = --log-level
                   debug)
 interval          -i/--interval
 session           --draft -k/--insecure --keylogfile --cc-algo
-                  --cc-options --pacing-trains --fc-window
+                  --cc-options --batching --fc-window
                   --max-queued-bytes --max-inflight-bytes --quic-debug
                   --auth-key --auth-token-file --auth-token-type
+                  --client-cert --client-key (long only): the certificate
+                  this end presents when it dials (mutual TLS)
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
                   metrics track and subscribe to the peer's (d18+,
                   experimental; a relay refuses it). Not the same as
                   aiomoqt-relay's --session-analytics, its Metric Reports to
-                  each session
+                  each session, or --collect-session-analytics, those it
+                  collects from each client
+session analytics --session-analytics (long only), on clients: serve this
+                  end's `.session/analytics` (d18+), as aiomoqt-relay's
+                  flag of that name does, follow the relay's and answer
+                  its report request (PUBLISH, or its SUBSCRIBE served)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
-analytics         draft-marzot-moq-client-analytics Metric Reports (long only).
-                  Catalog publishers: --analytics --analytics-collector
-                  --analytics-namespace --analytics-track
-                  --analytics-interval --analytics-sets
+analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
+                  sent only when the flags ask. Catalog publishers:
+                  --analytics --analytics-collector --analytics-namespace
+                  --analytics-track --analytics-interval --analytics-sets
                   (add_analytics_request). Catalog subscribers:
-                  --analytics auto|off --analytics-allow
-                  (add_analytics_reporting)
+                  --analytics auto|off (default off) --analytics-allow
+                  (add_analytics_reporting). Both: --simulate-player adds
+                  modelled values, marked simulated
 payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
@@ -74,8 +85,12 @@ fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   moq-fabric; no -k, moq-fabric never verifies certificates.
                   aiomoqt-relay adds --peer-port and reuses its own --bind
                   --cert --key
-fabric listener   --bind -p/--port --cert --key, on the fabric tools
+fabric listener   --bind -p/--port --cert --key, on the fabric tools (no
+                  --client-ca: moq-fabric asks for no client certificate)
 fabric            fabric node + fabric listener
+GOAWAY follow     --goaway-follow any|none|HOST[,HOST...] (long only), on
+                  tools that follow a relay's GOAWAY: the hosts its New
+                  Session URI may send them to, each exact or *.domain
 help              -h/-?/--help on every tool (-? is a shell glob: quote it)
 entry point       run(main) in place of asyncio.run: Ctrl-C reaches the
                   main task through the event loop, between callbacks;
@@ -98,7 +113,7 @@ from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
 from aiomoqt.types import MOQT_DEFAULT_DRAFTS, parse_draft_spec
 from aiomoqt.utils.logger import (CATEGORIES, LEVELS, configure_logging,
                                   parse_log_spec)
-from aiomoqt.utils.url import parse_relay_url
+from aiomoqt.utils.url import parse_goaway_follow, parse_relay_url
 
 # Defaults, one place. Powers of two, same on every tool.
 DEFAULT_OBJECT_SIZE = 4096
@@ -488,9 +503,7 @@ def add_session(p):
     p.add_argument('--cc-options', type=str, default=None, metavar='OPTS',
                    help='Option string for the congestion controller, e.g. '
                         'Q0.02: bbr sends bursts of 20 ms of pacing rate')
-    p.add_argument('--pacing-trains', action='store_true', default=None,
-                   help='When pacing holds a connection back, send up to '
-                        '10 packets at once instead of one or two')
+    add_batching(p)
     p.add_argument('--fc-window', type=int, default=None, metavar='BYTES',
                    help='QUIC flow-control window, per stream and per '
                         'connection; the receiver buffers this much per '
@@ -506,6 +519,65 @@ def add_session(p):
     p.add_argument('--quic-debug', action='store_true',
                    help='Verbose QUIC-layer logging')
     add_auth(p)
+    add_client_cert(p)
+
+
+def add_batching(p: argparse.ArgumentParser) -> None:
+    """--batching; add_session includes it."""
+    p.add_argument('--batching', action='store_true', default=None,
+                   help='When pacing holds a connection back, send up to '
+                        '10 packets at once instead of one or two')
+
+
+def add_client_cert(p):
+    """The certificate a dialer presents (mutual TLS)."""
+    p.add_argument('--client-cert', type=str, default=None, metavar='FILE',
+                   help='Client TLS certificate chain (PEM) to present to a '
+                        'server that asks for one. With --client-key')
+    p.add_argument('--client-key', type=str, default=None, metavar='FILE',
+                   help='Key (PEM, unencrypted) of --client-cert')
+
+
+def add_client_auth(p):
+    """A listener's client-certificate check (mutual TLS)."""
+    p.add_argument('--client-ca', type=str, default=None, metavar='FILE',
+                   help='Require client TLS certificates signed by this CA '
+                        '(PEM). Default: ask for none')
+    p.add_argument('--client-auth', choices=('required', 'optional'),
+                   default=None,
+                   help='With --client-ca: optional also admits clients '
+                        'that send no certificate. Default: required')
+
+
+def _pem_file(flag, path):
+    if not os.path.isfile(path):
+        raise SystemExit(f"{flag}: no such file: {path}")
+    return path
+
+
+def client_cert_kwargs(args) -> dict:
+    """MOQTClient client_cert/client_key from --client-cert/--client-key."""
+    cert = getattr(args, 'client_cert', None)
+    key = getattr(args, 'client_key', None)
+    if (cert is None) != (key is None):
+        raise SystemExit("--client-cert and --client-key: give both")
+    if cert is None:
+        return {}
+    return {'client_cert': _pem_file('--client-cert', cert),
+            'client_key': _pem_file('--client-key', key)}
+
+
+def client_auth_kwargs(args) -> dict:
+    """MOQTServer client_ca/client_cert_required from --client-ca and
+    --client-auth."""
+    ca = getattr(args, 'client_ca', None)
+    mode = getattr(args, 'client_auth', None)
+    if ca is None:
+        if mode is not None:
+            raise SystemExit("--client-auth: needs --client-ca")
+        return {}
+    return {'client_ca': _pem_file('--client-ca', ca),
+            'client_cert_required': mode != 'optional'}
 
 
 def add_auth(p):
@@ -559,15 +631,15 @@ def auth_from_args(args, listen=False, dials=False):
 
 def transport_kwargs(args, listen=False, dials=False) -> dict:
     """MOQTClient / MOQTServer transport kwargs from the --cc-algo,
-    --cc-options, --pacing-trains, --fc-window, --max-queued-bytes,
-    --max-inflight-bytes, --keepalive, --idle-timeout and auth flags. An
-    unset flag is left out so the library default applies;
+    --cc-options, --batching, --fc-window, --max-queued-bytes,
+    --max-inflight-bytes, --keepalive, --idle-timeout, auth and mutual TLS
+    flags. An unset flag is left out so the library default applies;
     --max-inflight-bytes 0 maps to None (disabled). `listen` and `dials`
     as for auth_from_args."""
     kw = {}
     for attr, key in (('cc_algo', 'congestion_control_algorithm'),
                       ('cc_options', 'congestion_control_options'),
-                      ('pacing_trains', 'packet_train_mode'),
+                      ('batching', 'batching'),
                       ('fc_window', 'flow_control_window'),
                       ('max_queued_bytes', 'tx_max_queued_bytes'),
                       ('keepalive', 'keep_alive_interval'),
@@ -581,6 +653,8 @@ def transport_kwargs(args, listen=False, dials=False) -> dict:
     auth = auth_from_args(args, listen, dials)
     if auth is not None:
         kw['auth'] = auth
+    kw.update(client_auth_kwargs(args) if listen
+              else client_cert_kwargs(args))
     return kw
 
 
@@ -595,8 +669,8 @@ def describe_transport(args) -> str:
     cc_options = getattr(args, 'cc_options', None)
     if cc_options:
         cc += f" {cc_options}"
-    if getattr(args, 'pacing_trains', None):
-        cc += " trains"
+    if getattr(args, 'batching', None):
+        cc += " batching"
     return (f"cc={cc}  "
             f"queued={budget(getattr(args, 'max_queued_bytes', None), 'default')}  "
             f"inflight={budget(getattr(args, 'max_inflight_bytes', None), 'default')}  "
@@ -658,6 +732,38 @@ def add_session_metrics(p):
                         'a relay refuses it.')
 
 
+def add_session_analytics(p):
+    p.add_argument('--session-analytics', action='store_true',
+                   help='Experimental, d18+: serve this end\'s Metric '
+                        'Reports (draft-marzot-moq-client-analytics) on '
+                        'its .session/analytics track, and follow the '
+                        'relay\'s to answer its report request (aiomoqt-'
+                        'relay --collect-session-analytics): the sets and '
+                        'interval asked for, PUBLISHed when asked, else to '
+                        'the relay\'s SUBSCRIBE. Default: off')
+
+
+def _goaway_follow(value):
+    try:
+        return parse_goaway_follow(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def add_goaway_follow(p):
+    """--goaway-follow: None for any host, () for none, else a tuple of
+    hosts (aiomoqt.utils.url.goaway_host_allowed())."""
+    p.add_argument('--goaway-follow', type=_goaway_follow, default=None,
+                   action=StoreGiven, metavar='any|none|HOST[,HOST...]',
+                   help='Where a relay\'s GOAWAY may send this tool: any '
+                        'host, none, or the hosts listed, each exact or '
+                        '*.domain for the names under it. A host not '
+                        'allowed is declined: the tool leaves that relay '
+                        'and redials its own relay. With a list, a loopback, '
+                        'private or link-local address is declined unless '
+                        'its own relay is one too. Default: any')
+
+
 def add_compat(p):
     p.add_argument('--compat', type=str, default='',
                    help='Comma-separated relay compat tolerances: '
@@ -714,8 +820,18 @@ def add_analytics_request(p):
     p.add_argument('--analytics-sets', type=str, default=None,
                    metavar='LIST',
                    help='Comma-separated metric set types subscribers are '
-                        f'asked for (default: {",".join(a.VIEWER_SETS)}); '
+                        'asked for; each sends those it has (default: every '
+                        f'client set, {",".join(a.VIEWER_SETS)}); '
                         'implies --analytics')
+    _add_simulate_player(p)
+
+
+def _add_simulate_player(p):
+    p.add_argument('--simulate-player', action='store_true',
+                   help='Add values modelled from object counts, the '
+                        'catalog or a playout model (frames, frame size, '
+                        'jitter, playback) to Metric Reports, marked '
+                        'simulated; for testing')
 
 
 def check_analytics_request(parser, args) -> None:
@@ -746,14 +862,16 @@ def check_analytics_request(parser, args) -> None:
 
 def add_analytics_reporting(p):
     """Catalog subscribers: report as the catalog's analytics entry asks."""
-    p.add_argument('--analytics', choices=('auto', 'off'), default='auto',
-                   help='auto: send Metric Reports (draft-marzot-moq-'
-                        'analytics) when the catalog asks for them; off: '
-                        'never (default: auto)')
+    p.add_argument('--analytics', choices=('auto', 'off'), default='off',
+                   help='auto: send Metric Reports (draft-marzot-moq-client-'
+                        'analytics) where and as the catalog asks for them; '
+                        'off: never, also when the catalog asks (default: '
+                        'off)')
     p.add_argument('--analytics-allow', action='append', default=None,
                    metavar='HOST',
                    help='A collector host the catalog may send reports to '
                         'besides the relay\'s own; * for any. Repeatable')
+    _add_simulate_player(p)
 
 
 def add_split_role(p):
@@ -836,11 +954,16 @@ def add_moq_fabric_listener(p, port=MOQ_FABRIC_PORT):
                    help='Bind address (default: all interfaces, IPv4 and IPv6)')
     p.add_argument('-p', '--port', type=int, default=port,
                    help=f'Listen port; 0: do not listen (default: {port})')
-    add_tls(p)
+    _add_cert_key(p)
 
 
 def add_tls(p):
-    """Listener certificate and key."""
+    """Listener certificate and key, and its client-certificate check."""
+    _add_cert_key(p)
+    add_client_auth(p)
+
+
+def _add_cert_key(p):
     p.add_argument('--cert', type=str, default=None,
                    help='Listener TLS certificate (default: certs/cert.pem '
                         'in the source tree, else a generated self-signed '
@@ -873,15 +996,20 @@ AUDIO_RATE = 48000 / 1024
 AUDIO_OBJECT_SIZE = 341
 CATALOG_RATE = 1.0
 CATALOG_OBJECT_SIZE = 512
+AUDIO_FRAMES_PER_GROUP = 10
 
 
 def add_side_tracks(p):
-    """--audio and --catalog: tracks beside --video, one object per group."""
+    """--audio and --catalog: tracks beside --video."""
     p.add_argument('--audio', action='store_true',
                    help="With --video: also 'audio', "
                         f"{AUDIO_OBJECT_SIZE} B objects at {AUDIO_RATE:g}/s "
-                        "(AAC, 128 kbps), one object per group; with -D, as "
-                        "ObjectDatagrams")
+                        "(AAC, 128 kbps); with -D, as ObjectDatagrams")
+    p.add_argument('--audio-frames-per-group', type=int, default=None,
+                   metavar='N',
+                   help='With --audio: N audio objects per group, one '
+                        'subgroup stream per group, 1-100 (default: '
+                        f'{AUDIO_FRAMES_PER_GROUP}; with -D, 1)')
     p.add_argument('--catalog', action='store_true',
                    help="With --video: also 'catalog', "
                         f"{CATALOG_OBJECT_SIZE} B objects at {CATALOG_RATE:g}/s, "
@@ -891,16 +1019,26 @@ def add_side_tracks(p):
 
 def check_side_tracks(parser, args):
     """--audio/--catalog validity and -T's default, before check_video.
-    With --video, -D applies to the --audio track. Sets args.side_tracks."""
+    With --video, -D applies to the --audio track. Sets args.side_tracks
+    and resolves args.audio_frames_per_group."""
     side = [n for n in ('audio', 'catalog') if getattr(args, n)]
     for name in side:
         if not args.video:
             parser.error(f'--{name} needs --video')
+    n = args.audio_frames_per_group
+    if n is not None:
+        if not args.audio:
+            parser.error('--audio-frames-per-group needs --audio')
+        if not 1 <= n <= 100:
+            parser.error('--audio-frames-per-group must be 1-100')
     args.audio_datagram = bool(args.video and args.audio
                                and getattr(args, 'datagram', False))
     if args.audio_datagram:
         args.datagram = False
         given(args).discard('datagram')
+    if args.audio and n is None:
+        args.audio_frames_per_group = (1 if args.audio_datagram
+                                       else AUDIO_FRAMES_PER_GROUP)
     if side and args.trackname is None:
         args.trackname = 'video'
     if args.trackname in side:

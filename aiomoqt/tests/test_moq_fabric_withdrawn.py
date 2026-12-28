@@ -124,7 +124,10 @@ async def test_a_subscriber_gone_from_a_triangle_is_forgotten(crash):
                 for name in TRACKS:
                     rx.subscribe(NS, name)
                 await _until(lambda: all(
-                    len(list(n.learned_subscribes())) == 4 for n in left))
+                    _names(n) == set(TRACKS) for n in left))
+                # For the copies passed on; a node sends none of a subscribe
+                # it first heard from the other.
+                await asyncio.sleep(0.1)
                 if crash:
                     rx.withdraw_originated = _no_withdraw
                     (near,) = [s for s in rx.connected() if

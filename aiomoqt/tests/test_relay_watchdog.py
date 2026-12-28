@@ -94,7 +94,7 @@ async def test_a_failed_probe_logs_transport_state_and_wakes_readers(
         with caplog.at_level("WARNING"):
             await relay._diagnose_probe_miss([handle])
         lines = [r.getMessage() for r in caplog.records
-                 if "relay: watchdog:" in r.getMessage()]
+                 if "RELAY watchdog:" in r.getMessage()]
         assert len(lines) == 2, lines
         assert "rx_notify_pending_now" in lines[0]
         assert ("woke readers [True]" if sys.platform.startswith("linux")
@@ -233,8 +233,8 @@ async def test_the_watchdog_summarises_its_probes(monkeypatch):
     with _captured(logging.INFO) as records, pytest.raises(_Stop):
         await relay._watchdog(0.01, "127.0.0.1", 1, True, 18)
     assert [m for m in records.at(logging.INFO) if "probes ok" in m] == [
-        "relay: watchdog: 1/1 probes ok in the last 0 h",
-        "relay: watchdog: 0/1 probes ok in the last 0 h"]
+        "RELAY watchdog: 1/1 probes ok in the last 0 h",
+        "RELAY watchdog: 0/1 probes ok in the last 0 h"]
 
 
 async def test_sigusr1_steps_the_log_level():
@@ -257,8 +257,8 @@ async def test_sigusr1_steps_the_log_level():
         loop.remove_signal_handler(signal.SIGUSR1)
     assert levels == [logging.DEBUG, TRACE, logging.INFO]
     assert [m for m in records.at(logging.INFO) if "log level" in m] == [
-        "relay: log level DEBUG", "relay: log level TRACE",
-        "relay: log level INFO"]
+        "RELAY: log level DEBUG", "RELAY: log level TRACE",
+        "RELAY: log level INFO"]
 
 
 async def test_the_control_socket_reports_and_toggles_debug():

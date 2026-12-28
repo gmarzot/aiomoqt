@@ -69,6 +69,7 @@ def _join(track, session, request_id, forward=True):
     d = relay._Downstream(session, 1, request_id, forward=forward)
     d.joined_at = track.largest if forward else None
     track.downstream.append(d)
+    track._ds_of.setdefault(id(session), []).append(d)
 
 
 def _fetch(**kw):

@@ -84,7 +84,7 @@ class _Out:
             except BufferError:
                 pass
             except (AssertionError, AttributeError, ConnectionError) as e:
-                log.debug(f"fabric transit: stream {self.stream_id} "
+                log.debug(f"MESH transit: stream {self.stream_id} "
                           f"write: {e!r}")
                 self.ended = True
                 return
@@ -118,7 +118,7 @@ class _Out:
             self.proto._quic.reset_stream(self.stream_id, code)
         except (AssertionError, AttributeError, BufferError,
                 ConnectionError) as e:
-            log.debug(f"fabric transit: stream {self.stream_id} reset: "
+            log.debug(f"MESH transit: stream {self.stream_id} reset: "
                       f"{e!r}")
         self.ended = True
 
@@ -167,7 +167,7 @@ class Ingress:
 class _In:
     """One ingress data stream."""
     __slots__ = ("stream_id", "buf", "header", "offset", "ingress", "outs",
-                 "stash", "fin", "dropped", "flow")
+                 "stash", "fin", "dropped", "flow", "local")
 
     def __init__(self, stream_id: int):
         self.stream_id = stream_id
@@ -183,6 +183,8 @@ class _In:
         self.dropped = False
         # Its hash's [streams, bytes] on the ingress.
         self.flow: Optional[List[int]] = None
+        # A node channel this node ends: its bytes go to node.channels.
+        self.local = False
 
 
 class Transit:
@@ -219,6 +221,7 @@ class Transit:
         self._hops: Dict[Key, Key] = {}
         self.channels = 0
         self.channels_refused = 0
+        self.channels_local = 0
 
     @property
     def node_id(self) -> int:
@@ -313,7 +316,7 @@ class Transit:
             self.best.pop(node_id, None)
             held = self.advertised.pop(node_id, None)
             if held is not None:
-                log.info(f"fabric transit: node {node_id_format(node_id)} "
+                log.info(f"MESH transit: node {node_id_format(node_id)} "
                          f"unreachable; withdrawn")
                 self._withdraw_all(node_id)
                 self._source_gone(node_id)
@@ -322,7 +325,7 @@ class Transit:
             info = s.nodes[node_id].body
             if self.advertised.get(node_id) != (s.id, info):
                 if current != s.id:
-                    log.info(f"fabric transit: node "
+                    log.info(f"MESH transit: node "
                              f"{node_id_format(node_id)} via {s.tag}")
                 self.advertised[node_id] = (s.id, info)
                 self._propagate(s.id, info)
@@ -377,7 +380,7 @@ class Transit:
         held = self.announces.get(ann.key)
         if held is not None:
             if held.encoding != ann.encoding:
-                log.warning(f"fabric transit: {session.tag} announce "
+                log.warning(f"MESH transit: {session.tag} announce "
                             f"0x{ann.fullname_hash:016x} in encoding "
                             f"{ann.encoding} ignored; its publisher uses "
                             f"{held.encoding}")
@@ -476,7 +479,7 @@ class Transit:
                 s = self._route(node_id)
                 if s is None or s.state != "connected":
                     self.unrouted += 1
-                    log.debug(f"fabric transit: no route to "
+                    log.debug(f"MESH transit: no route to "
                               f"{node_id_format(node_id)} for sns "
                               f"{ing.sns.sns_id} of session "
                               f"{ing.session_id}; dropped")
@@ -599,6 +602,11 @@ class Transit:
             self._stash_add(session, st, None, data)
             st.fin = fin
             return
+        if st.local:
+            if fin:
+                self._in.pop(key, None)
+            self.node.channels.data(session.id, stream_id, data, fin)
+            return
         ing = st.ingress
         if ing is not None:
             ing.bytes += len(data)
@@ -614,6 +622,16 @@ class Transit:
         hdr = st.header
         assert hdr is not None
         channel = isinstance(hdr, ChannelHeader)
+        if (channel and ing.local and not ing.withdrawn
+                and self.node.channels is not None):
+            key = (ing.session_id, stream_id)
+            if self.node.channels.inbound(ing.session_id, stream_id, hdr,
+                                          head[st.offset:], fin):
+                self.channels_local += 1
+                st.local = True
+                if fin:
+                    self._in.pop(key, None)
+                return
         st.ingress = ing
         flow = st.flow = ([0, 0] if isinstance(hdr, ChannelHeader)
                           else ing.hashes.setdefault(hdr.track, [0, 0]))
@@ -726,6 +744,10 @@ class Transit:
             st.dropped = True
             self._in.pop(key, None)
             return
+        if st.local:
+            self._in.pop(key, None)
+            self.node.channels.reset(session.id, stream_id, code)
+            return
         self._end(st, stream_id, key, reset=code)
 
     def datagram(self, session: PeerSession, data: bytes) -> None:
@@ -775,7 +797,7 @@ class Transit:
         if full:
             self.stash_dropped += 1
             (log.warning if self.stash_dropped == 1 else log.debug)(
-                f"fabric transit: {session.tag} data before its SNS over "
+                f"MESH transit: {session.tag} data before its SNS over "
                 f"the stash bound ({STASH_MAX_BYTES} bytes, "
                 f"{STASH_MAX_ITEMS} items); dropped "
                 f"{self.stash_dropped} so far")

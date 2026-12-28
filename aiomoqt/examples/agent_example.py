@@ -54,7 +54,8 @@ async def main(args):
         cert, key = ensure_self_signed()
     server = MOQTServer(host=args.bind, port=args.port, path=args.path,
                         certificate=cert, private_key=key,
-                        use_quic=args.use_quic)
+                        use_quic=args.use_quic,
+                        **cli.client_auth_kwargs(args))
     accepted = asyncio.get_running_loop().create_future()
 
     def on_session(session) -> None:

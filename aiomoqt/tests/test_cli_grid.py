@@ -346,6 +346,20 @@ def test_analytics_flags_are_the_grid_group(tool, group):
     assert flags == want
 
 
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_flag_is_the_grid_group(tool):
+    """--session-analytics on the media tools: the grid's, long only, off
+    by default, as aiomoqt-relay's flag of that name is."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "session_analytics"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_session_analytics) == [("--session-analytics",)]
+    assert acts[0].default is False and acts[0].nargs == 0
+    relay = [a for a in _parser_actions("moq_interop_relay")
+             if a.dest == "session_analytics"]
+    assert relay[0].option_strings == ["--session-analytics"]
+    assert relay[0].nargs == 0
+
+
 def test_load_sim_draft_takes_a_draft_list():
     acts = [a for a in _parser_actions("load_sim") if a.dest == "draft"]
     assert acts[0].type("22,20") == [22, 20]
@@ -373,11 +387,11 @@ def test_every_tool_takes_the_logging_flags(tool):
 
 @pytest.mark.parametrize("argv, expected", [
     ([], {}),
-    (["--cc-algo", "cubic", "--cc-options", "Q0.02", "--pacing-trains",
+    (["--cc-algo", "cubic", "--cc-options", "Q0.02", "--batching",
       "--fc-window", "67108864",
       "--max-queued-bytes", "0", "--max-inflight-bytes", "0", "--keepalive", "2.5"],
      {"congestion_control_algorithm": "cubic",
-      "congestion_control_options": "Q0.02", "packet_train_mode": True,
+      "congestion_control_options": "Q0.02", "batching": True,
       "flow_control_window": 67108864, "tx_max_queued_bytes": 0,
       "tx_max_inflight_bytes": None, "keep_alive_interval": 2.5}),
     (["--max-inflight-bytes", "4096"], {"tx_max_inflight_bytes": 4096}),
@@ -390,6 +404,23 @@ def test_transport_kwargs(argv, expected):
     if cc_default is not None:
         expected.setdefault("congestion_control_algorithm", cc_default)
     assert cli.transport_kwargs(p.parse_args(argv)) == expected
+
+
+def test_pub_server_batching_is_the_grid_flag():
+    assert ("--batching",) in _group_flags(cli.add_session)
+    p = cli.make_parser("t")
+    cli.add_batching(p)
+    want = [(a.option_strings, a.default, a.help) for a in p._actions]
+    acts = [a for a in _parser_actions("pub_server") if a.dest == "batching"]
+    assert [(a.option_strings, a.default, a.help) for a in acts] == want
+
+
+def test_pub_server_workers_means_what_the_relays_does():
+    def workers(tool):
+        return [(a.option_strings, a.type, a.default, a.help)
+                for a in _parser_actions(tool) if a.dest == "workers"]
+    assert workers("pub_server") == workers("moq_interop_relay")
+    assert workers("pub_server")[0][0] == ["--workers"]
 
 
 FABRIC_NODE_FLAGS = {"--peer", "--node-id", "--node-metric"}
@@ -431,3 +462,75 @@ def test_relay_moq_fabric_flags_parse():
     assert (a.peer_port, a.node_id, a.node_metric) == (0, "9.9:1", 200)
     with pytest.raises(SystemExit):
         relay.parse_args(["--peer", "h:0"])
+
+
+CLIENT_CERT_FLAGS = {"--client-cert", "--client-key"}
+CLIENT_AUTH_FLAGS = {"--client-ca", "--client-auth"}
+
+
+def test_mutual_tls_flags_are_long_only_grid_groups():
+    session = {o for opts in _group_flags(cli.add_session) for o in opts}
+    tls = {o for opts in _group_flags(cli.add_tls) for o in opts}
+    assert CLIENT_CERT_FLAGS <= session and not CLIENT_AUTH_FLAGS & session
+    assert CLIENT_AUTH_FLAGS <= tls and not CLIENT_CERT_FLAGS & tls
+    fabric = {o for opts in _group_flags(cli.add_moq_fabric_listener)
+              for o in opts}
+    assert not (CLIENT_CERT_FLAGS | CLIENT_AUTH_FLAGS) & fabric
+    base = set(_group_flags(lambda p: None))
+    for fn in (cli.add_client_cert, cli.add_client_auth):
+        added = set(_group_flags(fn)) - base
+        assert len(added) == 2
+        assert all(len(o) == 1 and o[0].startswith("--") for o in added)
+
+
+@pytest.mark.parametrize("tool", ["moq_interop_relay", "sub_media"])
+def test_listening_tools_take_the_mutual_tls_flags(tool):
+    flags = {o for a in _parser_actions(tool) for o in a.option_strings}
+    assert CLIENT_AUTH_FLAGS <= flags
+    if tool == "moq_interop_relay":
+        assert CLIENT_CERT_FLAGS <= flags
+
+
+@pytest.fixture
+def pem_files(tmp_path, monkeypatch):
+    for name in ("c.pem", "k.pem", "ca.pem"):
+        (tmp_path / name).write_text("x")
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.parametrize("argv, listen, expected", [
+    (["--client-cert", "c.pem", "--client-key", "k.pem"], False,
+     {"client_cert": "c.pem", "client_key": "k.pem"}),
+    (["--client-cert", "c.pem", "--client-key", "k.pem"], True, {}),
+    (["--client-ca", "ca.pem"], True,
+     {"client_ca": "ca.pem", "client_cert_required": True}),
+    (["--client-ca", "ca.pem", "--client-auth", "optional"], True,
+     {"client_ca": "ca.pem", "client_cert_required": False}),
+    (["--client-ca", "ca.pem"], False, {}),
+])
+def test_transport_kwargs_mutual_tls(argv, listen, expected, pem_files):
+    p = argparse.ArgumentParser()
+    cli.add_session(p)
+    cli.add_tls(p)
+    kw = cli.transport_kwargs(p.parse_args(argv), listen=listen)
+    kw.pop("congestion_control_algorithm", None)
+    assert kw == expected
+
+
+@pytest.mark.parametrize("argv, listen, message", [
+    (["--client-cert", "c.pem"], False, "give both"),
+    (["--client-key", "k.pem"], False, "give both"),
+    (["--client-auth", "optional"], True, "needs --client-ca"),
+    (["--client-cert", "c.pem", "--client-key", "gone.pem"], False,
+     "--client-key: no such file"),
+    (["--client-cert", "gone.pem", "--client-key", "k.pem"], False,
+     "--client-cert: no such file"),
+    (["--client-ca", "gone.pem"], True, "--client-ca: no such file"),
+])
+def test_transport_kwargs_mutual_tls_refuses_misuse(argv, listen, message,
+                                                    pem_files):
+    p = argparse.ArgumentParser()
+    cli.add_session(p)
+    cli.add_tls(p)
+    with pytest.raises(SystemExit, match=message):
+        cli.transport_kwargs(p.parse_args(argv), listen=listen)

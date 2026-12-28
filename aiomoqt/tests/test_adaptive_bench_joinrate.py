@@ -340,7 +340,7 @@ async def test_a_trial_reaches_every_worker_and_collects_its_joins(monkeypatch):
     act._latest_batch = {0: {'eligible': 3}, 1: {'eligible': 1}}
     assert act.eligible_total == 4
     t = act.start_trial(4)
-    assert [list(act._trial_arrays[w]) for w in (0, 1)] == [[t, 3], [t, 1]]
+    assert [list(act._trial_arrays[w]) for w in (0, 1)] == [[t, 3, 0.0], [t, 1, 0.0]]
     act._events_q.put(_report(0, trial_picked=[(t, 3)], trial_joins=[(t, 5.0, 9.0)] * 2,
                               trial_failed=[t]))
     act._events_q.put(_report(1, trial_picked=[(t - 1, 2)], trial_joins=[(t - 1, 1.0, 1.0)]))
