@@ -311,6 +311,9 @@ _upstream_urls: list = []
 _client_tls: dict = {}
 # id(session) -> the --upstream URL it was dialled for.
 _upstream_url: dict = {}
+# _link_of() key -> payload bytes sent on that relay-link by lanes that
+# have ended.
+_link_out_done: dict = {}
 # Dialled origins' QUIC idle timeout and keep-alive: the smaller idle
 # timeout of the two sides applies, so a dead origin is seen within this.
 UPSTREAM_IDLE_S = 3.0
@@ -829,6 +832,11 @@ CACHE_FLOOR_S = 10.0
 BACKFILL_GROUPS = 8
 # Groups behind the newest whose copy detection and stream state is kept.
 STATE_GROUPS = 32
+# Groups behind the newest a track tells apart, to count each once.
+RECENT_GROUPS = 64
+_RECENT_MASK = (1 << RECENT_GROUPS) - 1
+# A track's _eog_open before it holds a stream.
+_NO_EOG: frozenset = frozenset()
 
 # Requests one session may hold open; see the module docstring.
 MAX_NAMESPACES_PER_SESSION = 256
@@ -1126,8 +1134,8 @@ class _Downstream:
                  "fills", "filling", "range_params", "filters", "lane",
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
-                 "reply_start", "key", "streams_before", "restart",
-                 "report_fixed", "seq")
+                 "reply_start", "key", "streams_before", "fill_streams",
+                 "streams_reset", "restart", "report_fixed", "seq")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -1176,8 +1184,11 @@ class _Downstream:
         # none.
         self.timeout = 0
         self.subgroup_timeout = 0
-        # Streams of the track its session was sent before it.
+        # Streams of the track its session was sent before it; its fill
+        # streams; its subgroup streams reset.
         self.streams_before = 0
+        self.fill_streams = 0
+        self.streams_reset = 0
         # Called instead of ending it with TOO_FAR_BEHIND, for a peer that
         # can't be told.
         self.restart = None
@@ -1402,8 +1413,8 @@ class _ObjectCache:
     build record tuples (_rec) as they go."""
 
     __slots__ = ("_cols", "_born", "_pay", "_props", "_base", "_live",
-                 "bytes", "_b0", "_seq", "_nbytes", "_gid", "_cnt", "_fseq",
-                 "_fblk", "_lseq", "_lblk", "_h", "_n")
+                 "bytes", "payload", "_b0", "_seq", "_nbytes", "_gid",
+                 "_cnt", "_fseq", "_fblk", "_lseq", "_lblk", "_h", "_n")
 
     def __init__(self) -> None:
         self.clear()
@@ -1425,8 +1436,9 @@ class _ObjectCache:
         # Per block: sequence number of its first record, live records.
         self._base = array("q", [0])
         self._live = array("q", [0])
-        # Cost of the live records.
+        # Cost of the live records, and their payload bytes.
         self.bytes = 0
+        self.payload = 0
         # Number of the first block held.
         self._b0 = 0
         self._seq = 0
@@ -1670,9 +1682,10 @@ class _ObjectCache:
         self._pay[k].append(payload)
         self._props[k].append(props)
         self._live[k] += 1
-        size = (_delivery.OBJECT_RECORD_BYTES
-                + (len(payload) if payload else 0) + charge)
+        plen = len(payload) if payload else 0
+        size = _delivery.OBJECT_RECORD_BYTES + plen + charge
         self.bytes += size
+        self.payload += plen
         b = self._b0 + k
         g = self._gid
         n = len(g)
@@ -1739,6 +1752,9 @@ class _ObjectCache:
         """Record `j` of held block `k`, of `cost`, is dead: its payload
         and properties are released, and the block once none is left."""
         self.bytes -= cost
+        p = self._pay[k][j]
+        if p:
+            self.payload -= len(p)
         live = self._live
         live[k] -= 1
         if not live[k]:
@@ -2190,6 +2206,13 @@ class _RelayLane(SendLane):
     prefix = "RELAY: "
     # Held to LANE_BYTES, being among the furthest behind over --cache-bytes.
     _budget_cut = False
+    # Where _item() puts the payload.
+    payload_at = 6
+    # As SendLane's counters: the relay-link its session is, None for one
+    # not another relay's; payload of the objects past the delivery
+    # timeout, also in dropped_payload.
+    link = None
+    expired_payload = 0
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2216,6 +2239,9 @@ class _RelayLane(SendLane):
         if _events is not None and _events.reports is not None:
             self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
+        link = _link_of(d.session)
+        if link is not None:
+            self.link = link
         _lanes.add(self)
         _session_lanes.setdefault(self._sid, {})[self] = None
         track._lanes.add(self)
@@ -2353,6 +2379,16 @@ class _RelayLane(SendLane):
         # Past the deadline, MAX_CACHE_DURATION's drops too.
         return self.may_drop if self._capped else self.may_expire
 
+    def _expires(self, item) -> bool:
+        # True drops the object as expired: its payload is counted here,
+        # off the send loop.
+        if not super()._expires(item):
+            return False
+        n = len(item[self.payload_at] or b"")
+        self.dropped_payload += n
+        self.expired_payload += n
+        return True
+
     def _keeps(self, item) -> bool:
         if self._catalog:
             return True
@@ -2388,11 +2424,20 @@ class _RelayLane(SendLane):
         self._time_due = None
         self.track._fanout_leave_session(self._sid, "lane ended")
         # stop() and the task's exit both land here: transfer once.
-        if self in self.track._lanes:
-            self.track._lanes.discard(self)
-            self.track._shed_done += self.shed_bytes
-            self.track._dropped_done += self.shed + self.expired
-            self.track._expired_done += self.expired
+        track = self.track
+        if self in track._lanes:
+            track._lanes.discard(self)
+            track._shed_done += self.shed_bytes
+            track._dropped_done += self.shed + self.expired
+            track._expired_done += self.expired
+            track._dropped_payload_done += self.dropped_payload
+            track._expired_payload_done += self.expired_payload
+            if self.link is not None and self.d is not None:
+                # Final: leaving the fanout above added what it sent.
+                sent = self.d.bytes_sent
+                track._relay_out_done += sent
+                _link_out_done[self.link] = (_link_out_done.get(self.link, 0)
+                                             + sent)
         super()._exit()
 
     def _who(self) -> str:
@@ -2569,6 +2614,26 @@ class _RelayedTrack(FanoutTrack):
 
     log = logger
     prefix = "RELAY: "
+    # Report counts, class attributes until first set: instance attributes
+    # added in __init__ cost the hot paths their specialized attribute
+    # loads. Payload of the objects ended lanes dropped, and of them
+    # expired; payload those lanes sent to other relays.
+    _dropped_payload_done = _expired_payload_done = _relay_out_done = 0
+    # Distinct groups received: the newest, and a bit for each of the
+    # RECENT_GROUPS up to it that arrived. Groups whose Object 0 and end
+    # both arrived; upstream streams reset; copies dropped by merges
+    # replaced since; gap FETCHes sent after a failover.
+    _groups_seen = 0
+    _top_gid = -1
+    _recent = 0
+    _groups_done = _resets_in = _copies_done = _repairs = 0
+    # A subgroup stream arrived; the publisher priority of all of them, -1
+    # for several; a group arrived on several, and the group of the last.
+    _streamed = _subgroups = False
+    _prio_in = _stream_gid = None
+    # (group, subgroup) of upstream streams whose header says they hold
+    # their group's end, until it arrives; a set once there is one.
+    _eog_open: Any = _NO_EOG
 
     def __init__(self, key):
         super().__init__()
@@ -3409,6 +3474,9 @@ class _RelayedTrack(FanoutTrack):
         without it the subscriber cannot count the stream (§11.3.2)."""
         sid, header_len = self._tx_streams[id(session)][group_key]
         session.stream_reset(sid, code, reliable_size=header_len)
+        ds = self._ds_of.get(id(session))
+        if ds:
+            ds[-1].streams_reset += 1
 
     def shed_bytes(self) -> int:
         """Bytes its lanes skipped, ended lanes included."""
@@ -3647,6 +3715,7 @@ class _RelayedTrack(FanoutTrack):
         upstream track ends every downstream subscription with
         PUBLISH_DONE MALFORMED_TRACK (§2.4.2)."""
         if not clean:
+            self._resets_in += 1
             reset_code = self._canonical_reset(reset_code, feed)
         if not clean and reset_code == StreamResetCode.MALFORMED_TRACK:
             self.finish(SubscribeDoneCode.MALFORMED_TRACK,
@@ -3666,6 +3735,10 @@ class _RelayedTrack(FanoutTrack):
             if clean:
                 self._ended.add(k)
                 self._end_due(k, 1)
+                if k in self._eog_open:
+                    self._group_ended(k)
+            elif k in self._eog_open:
+                self._eog_open.discard(k)
         self._ensure_drain()
         if feed is self.feed:
             self._upstream_ended += 1
@@ -3726,6 +3799,7 @@ class _RelayedTrack(FanoutTrack):
         if gid != self._last_gid:
             self._groups_in += 1
             self._last_gid = gid
+            self._group_seen(gid)
         if msg.object_id == 0:
             self._heads.add((gid, 0))
             if self.merge.multi:
@@ -3750,6 +3824,8 @@ class _RelayedTrack(FanoutTrack):
         # Forward the publisher's priority, never a substitute of our
         # own: a subscriber's scheduling depends on it.
         prio = getattr(msg, "publisher_priority", None)
+        if prio is None:
+            prio = 128
         # Delivery mode is part of what a subscriber checks: an object
         # the publisher sent as a datagram goes out as one, with its
         # end-of-group bit, not re-framed onto a subgroup stream.
@@ -3765,16 +3841,53 @@ class _RelayedTrack(FanoutTrack):
                 shape = (False,) + tuple(shape[1:])
             else:
                 self._opened.add(key)
+                self._stream_seen(key, prio, shape[1])
         status = getattr(msg, "status", None)
         self.queue.put_nowait(
             (gid, subgroup_id or 0, msg.object_id,
-             payload, msg.extensions or None,
-             128 if prio is None else prio,
-             status,
-             shape))
+             payload, msg.extensions or None, prio, status, shape))
         if status in _STREAM_ENDS:
             self._end_due((gid, subgroup_id or 0), 1)
+            if status == ObjectStatus.END_OF_GROUP and not dgram:
+                self._group_ended((gid, subgroup_id or 0))
         self._ensure_drain()
+
+    def _group_seen(self, gid) -> None:
+        """An object of group `gid` after one of another: count the group
+        unless it is among the RECENT_GROUPS up to the newest."""
+        top = self._top_gid
+        if gid > top:
+            self._groups_seen += 1
+            ahead = gid - top
+            self._recent = (((self._recent << ahead) | 1) & _RECENT_MASK
+                            if ahead < RECENT_GROUPS else 1)
+            self._top_gid = gid
+        elif top - gid < RECENT_GROUPS and not (self._recent >> (top - gid)) & 1:
+            self._groups_seen += 1
+            self._recent |= 1 << (top - gid)
+
+    def _stream_seen(self, key, prio, eog) -> None:
+        """The first object of upstream subgroup stream `key`, with its
+        publisher priority; `eog`: its header says it holds the group's
+        end."""
+        self._streamed = True
+        if key[0] == self._stream_gid:
+            self._subgroups = True
+        self._stream_gid = key[0]
+        if prio != self._prio_in:
+            self._prio_in = prio if self._prio_in is None else -1
+        if eog:
+            if self._eog_open is _NO_EOG:
+                self._eog_open = set()
+            self._eog_open.add(key)
+
+    def _group_ended(self, key) -> None:
+        """The end of group key[0] arrived on stream `key`: the group is
+        complete if its Object 0 did too."""
+        if key in self._eog_open:
+            self._eog_open.discard(key)
+        if (key[0], 0) in self._heads:
+            self._groups_done += 1
 
     def _restarting(self, feed, gid, oid) -> None:
         """`feed` sent (gid, oid) below the merge floor: its publisher
@@ -3825,9 +3938,13 @@ class _RelayedTrack(FanoutTrack):
         self._sent_streams = {k: n for k, n in self._sent_streams.items()
                               if k in live}
         self._ended = _GroupKeys()
+        self._copies_done += self.merge.copies
         self.merge = ObjectMerge(self._ended)
         self._heads = _GroupKeys()
         self._opened = set()
+        if self._eog_open:
+            self._eog_open = set()
+        self._top_gid, self._recent = -1, 0
         self._backfilled = {}
         self._filled = []
         self._cut = []
@@ -4314,6 +4431,8 @@ class _RelayedTrack(FanoutTrack):
             low = self._state_floor = max(first, newest - STATE_GROUPS + 1)
             self.merge.prune(low)
             self._opened = {k for k in self._opened if k[0] >= low}
+            if self._eog_open:
+                self._eog_open = {k for k in self._eog_open if k[0] >= low}
             self._backfilled = {k: v for k, v in self._backfilled.items()
                                 if k[0] >= low}
             self._sweep_stopped(low)
@@ -4334,6 +4453,7 @@ class _RelayedTrack(FanoutTrack):
         """Queue on `d`'s lane the cached objects inside its window, in
         Location order, then FIN for the subgroups the publisher has
         already ended; live objects follow."""
+        global _replayed
         d.replaying = False
         if d not in self.downstream:
             return
@@ -4347,6 +4467,7 @@ class _RelayedTrack(FanoutTrack):
                       key=lambda c: (c[0], c[1], c[2]))
         if objs:
             _budget.touch(self)
+            _replayed += sum(1 for c in objs if not c[6])
         lane = self._lane(d)
         # Replays expire by OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION,
         # never --lag-limit: stamps shift by that limit minus the deadline.
@@ -5788,6 +5909,7 @@ async def _gap_fetch(track, rep) -> None:
     if isinstance(name, bytes):
         name = name.decode()
     objs = None
+    track._repairs += 1
     try:
         _, objs, cut = await asyncio.wait_for(
             _fetch_one(rep.feed.session, ns, name, rng, rep.budget),
@@ -6604,6 +6726,7 @@ def _start_fill(track, d, msg) -> None:
         return
     sid = id(d.session)
     track._sent_streams[sid] = track._sent_streams.get(sid, 0) + 1
+    d.fill_streams += 1
     if d.fence is not None and rng[0][0] <= d.fence:
         if rng[1][0] <= d.fence:
             # Non-empty against the reply's Largest: a failure (§3.4.1).
@@ -7927,6 +8050,10 @@ def _install_fetch_sink(pub) -> None:
 
 # Relay-wide FETCH payload bytes by source, including tracks with no state.
 _fetch_bytes = {"cache": 0, "upstream": 0}
+# The same in objects, status objects aside, and cached objects replayed
+# to joining subscribers: cache lookups satisfied and not.
+_fetch_objects = {"cache": 0, "upstream": 0}
+_replayed = 0
 # Relay-wide FETCHes served, ended tracks and tracks with no state included.
 _fetch_count = 0
 
@@ -7945,6 +8072,8 @@ def _counted_fetch(objs, track, source, upstream=(), arrivals=None):
                                    else arrivals.get((gid, oid))))
         src = "upstream" if (gid, oid) in upstream else source
         _fetch_bytes[src] += len(payload)
+        if not status:
+            _fetch_objects[src] += 1
         if track is not None:
             track._fetch_bytes[src] += len(payload)
 
@@ -10131,6 +10260,7 @@ def _start_otlp(args) -> None:
         _client_reports = ClientReports(
             _events, mode=args.collect_session_analytics,
             ask=_request_reports)
+        _events.peer_reporter_id = _client_reports.reporter_id
     if _events.exporter is None:
         return
     if args.otlp_log_level != "off":
@@ -10254,17 +10384,48 @@ def _sub_members(d) -> tuple:
     `subscription` sets."""
     dropped = d.shed + d.expired
     track = {"objectsDropped": dropped, "objectsSent": d.sent_objects,
-             "bytesSent": d.sent_bytes}
+             "bytesSent": d.sent_bytes, "streamsReset": d.streams_reset}
+    opened = d.streams_opened
+    sent = opened or d.sent_objects
+    if not d.datagrams:
+        if not d.subgroups:
+            # One stream per group.
+            track["groupsSent"] = opened
+        if sent:
+            track["deliveryMode"] = "subgroup"
+            if d.publisher_priority is not None:
+                track["priority"] = d.publisher_priority
+    elif sent and not opened:
+        # Objects go out as they arrived: none on a stream, all datagrams.
+        track["deliveryMode"] = "datagram"
     subscription = {
         "objectsDropped": dropped, "objectsExpired": d.expired,
+        "bytesDropped": d.dropped_payload, "bytesExpired": d.expired_payload,
         "objectsSent": d.sent_objects, "bytesSent": d.sent_bytes,
         "queuedObjects": d.objects, "queuedBytes": d.queued,
         "deliveryStallCount": d.stalls,
+        "totalDeliveryStallTime": round(d.stall_time + d.stalled_s, 3),
         "deliveryStallThreshold": LANE_STALL_S}
     if _trace_subscribers and d.largest_sent is not None:
         track["largestLocation"] = {"group": d.largest_sent[0],
                                     "object": d.largest_sent[1]}
     return track, subscription
+
+
+def _inbound_members(streamed, datagrams, groups, done, copies, resets,
+                     largest, objects) -> dict:
+    """The members of an `inbound-track` set from its track's counts."""
+    out = {"groupsReceived": groups, "duplicateCount": copies,
+           "streamsReset": resets}
+    if streamed or datagrams:
+        out["deliveryMode"] = ("mixed" if streamed and datagrams
+                               else "subgroup" if streamed else "datagram")
+    if not datagrams:
+        # A datagram group's end does not show it was received in full.
+        out["groupsCompleted"] = done
+    if objects and largest is not None:
+        out["largestLocation"] = {"group": largest[0], "object": largest[1]}
+    return out
 
 
 def _report_members(session, request_id, key, sending, sub) -> tuple:
@@ -10280,15 +10441,28 @@ def _report_members(session, request_id, key, sending, sub) -> tuple:
         if rec is not None:
             if rec.feed_sid != id(session) or rec.feed_rid != request_id:
                 return None, {}, {}
-            return None, {"objectsReceived": rec.objects_in,
-                          "bytesReceived": rec.bytes_in,
-                          "timestamp": int(sample.wall * 1000)}, {}
+            at = int(sample.wall * 1000)
+            return None, {
+                "objectsReceived": rec.objects_in,
+                "bytesReceived": rec.bytes_in,
+                **_inbound_members(
+                    rec.streamed, rec.datagrams, rec.groups_seen,
+                    rec.groups_done, rec.duplicates, rec.resets_in,
+                    rec.largest, rec.objects_in),
+                "timestamp": at}, {"repairRequestCount": rec.repairs,
+                                   "timestamp": at}
         track = _tracks.get(key)
         feed = None if track is None else _upstream_request(track)
         if feed is None or feed[0] is not session or feed[1] != request_id:
             return None, {}, {}
-        return None, {"objectsReceived": track._objects_in,
-                      "bytesReceived": track._bytes_in}, {}
+        return None, {
+            "objectsReceived": track._objects_in,
+            "bytesReceived": track._bytes_in,
+            **_inbound_members(
+                track._streamed, track._datagrams, track._groups_seen,
+                track._groups_done, track._copies_done + track.merge.copies,
+                track._resets_in, track.largest, track._objects_in)}, {
+            "repairRequestCount": track._repairs}
     rec = (None if sample is None
            else sample.index.get((id(session), request_id)))
     if rec is None:
@@ -10311,9 +10485,24 @@ def _relay_peer(session) -> bool:
             or id(session) in _upstream_url)
 
 
+def _link_of(session):
+    """The relay-link a subscriber's session is: ("upstream", K) on the
+    K-th --upstream, ("fabric", ID) on moq-fabric session ID; else None."""
+    if isinstance(session, FabricHop):
+        return ("fabric", session.session_id)
+    url = _upstream_url.get(id(session))
+    if url is None or url not in _upstream_urls:
+        return None
+    return ("upstream", _upstream_urls.index(url) + 1)
+
+
 def _report_session_id(session):
     n = None if _events is None else _events.session_id(session)
     return _session_id(session) if n is None else n
+
+
+# No drops from live subscriptions: objects, expired, payload, expired.
+_NO_DROPS = (0, 0, 0, 0)
 
 
 def _cpu_capacity():
@@ -10349,17 +10538,19 @@ class _RelaySets:
     with it, awaiting `turn()` before each track. `served` maps a track's
     key to the sessions it is sent to, other relays' aside, and
     `live_drops` to the objects its live subscriptions dropped and
-    expired. A track gone since the last report is reported once more,
-    ended, from the track if it is still about, else as last reported; its
-    payload counts stay in the relay's."""
+    expired, then their payload bytes. A track gone since the last report
+    is reported once more, ended, from the track if it is still about,
+    else as last reported; its payload counts stay in the relay's."""
+
+    # Members of a track set that the relay's totals keep when it goes.
+    KEPT = ("bytesReceived", "bytesSent", "objectsDropped", "objectsExpired",
+            "bytesDropped", "bytesExpired")
 
     def __init__(self):
         # Track ident -> (its creation time, its set as last reported).
         self.held: dict = {}
-        # Payload bytes received and sent, and objects dropped and expired,
-        # by tracks gone.
-        self.gone_in = self.gone_out = 0
-        self.gone_dropped = self.gone_expired = 0
+        # KEPT member -> its total over tracks gone.
+        self.gone = dict.fromkeys(self.KEPT, 0)
         self.cpus = _cpu_capacity()
 
     async def __call__(self, now_ms: int, served: dict, turn,
@@ -10368,22 +10559,23 @@ class _RelaySets:
         at = _sample_ms(sample, now_ms)
         found = sample.sessions
         sets, held = [], {}
-        bytes_in = bytes_out = subscriptions = dropped = expired = 0
+        totals = dict.fromkeys(self.KEPT, 0)
+        subscriptions = cached = 0
         publishers = set()
         for key, t in list(sample.tracks.items()):
             await turn()
             s = self._track_set(t, found, at, len(served.get(key, ())),
-                                live_drops.get(key, (0, 0)))
+                                live_drops.get(key, _NO_DROPS))
             held[t.ident] = (t.created, s)
             sets.append(s)
-            bytes_in += t.bytes_in
-            bytes_out += t.bytes_out
-            dropped += s["objectsDropped"]
-            expired += s["objectsExpired"]
+            for m in self.KEPT:
+                totals[m] += s[m]
             subscriptions += t.subscribers
+            cached += t.cache_payload
             owner = None if t.owner is None else found.get(t.owner)
             if owner is not None and not owner.relay_peer:
                 publishers.add(owner.sid)
+        gone = self.gone
         for k, (created, last) in list(self.held.items()):
             await turn()
             now = held.get(k)
@@ -10392,12 +10584,10 @@ class _RelaySets:
             t = sample.gone.get(k)
             final = (dict(last, subscribers=0)
                      if t is None or t.created != created
-                     else self._track_set(t, found, at, 0, (0, 0)))
+                     else self._track_set(t, found, at, 0, _NO_DROPS))
             final["ended"] = True
-            self.gone_in += final.get("bytesReceived", 0)
-            self.gone_out += final.get("bytesSent", 0)
-            self.gone_dropped += final.get("objectsDropped", 0)
-            self.gone_expired += final.get("objectsExpired", 0)
+            for m in self.KEPT:
+                gone[m] += final.get(m, 0)
             sets.append(final)
         self.held = held
         for space in sample.spaces:
@@ -10405,13 +10595,14 @@ class _RelaySets:
             publishers.update(sid for sid in space.holders
                               if not found[sid].relay_peer)
         sets.extend(self._links(sample.links, at))
+        relay = sample.relay
         return {
             "timestamp": at,
             "subscriptions": subscriptions, "publishers": len(publishers),
-            "tracks": len(held), "bytesReceived": self.gone_in + bytes_in,
-            "bytesSent": self.gone_out + bytes_out,
-            "objectsDropped": self.gone_dropped + dropped,
-            "objectsExpired": self.gone_expired + expired,
+            "tracks": len(held),
+            **{m: gone[m] + totals[m] for m in self.KEPT},
+            "cacheHits": relay.cache_hits, "cacheMisses": relay.cache_misses,
+            "cachedBytes": cached,
             "totalCpuTime": round(sample.health.process_cpu, 3),
             "cpuCapacity": self.cpus,
             "residentMemory": _resident_memory()}, sets
@@ -10420,8 +10611,9 @@ class _RelaySets:
     def _track_set(t, found: dict, now_ms: int, subscribers: int,
                    live: tuple) -> dict:
         """`t` a track record, `found` the sample's sessions; `live`:
-        (objects dropped, of them expired) by the track's live
-        subscriptions; those of ended ones are the track's."""
+        objects dropped, of them expired, and their payload bytes, by the
+        track's live subscriptions; those of ended ones are the
+        track's."""
         from aiomoqt.media.analytics import label, metric_set
         ns, name = t.names[2], t.names[3]
         source = source_id = None
@@ -10432,8 +10624,6 @@ class _RelaySets:
             source = "relay" if owner.relay_peer else "publisher"
             n = owner.report_n
             source_id = None if n is None else label("session", n)
-        dropped = t.dropped_done + live[0]
-        expired = t.expired_done + live[1]
         # A track made again for the same name starts its counters over.
         return metric_set(
             "relay-track", label("relay-track", "/".join([*ns, name]),
@@ -10441,8 +10631,12 @@ class _RelaySets:
             namespace=ns, trackName=name, source=source, sourceId=source_id,
             subscribers=subscribers, objectsReceived=t.objects_in,
             bytesReceived=t.bytes_in, objectsSent=t.objects_out,
-            bytesSent=t.bytes_out, objectsDropped=dropped,
-            objectsExpired=expired)
+            bytesSent=t.bytes_out,
+            subscriberBytesSent=max(0, t.bytes_out - t.relay_bytes_out),
+            objectsDropped=t.dropped_done + live[0],
+            objectsExpired=t.expired_done + live[1],
+            bytesDropped=t.dropped_payload_done + live[2],
+            bytesExpired=t.expired_payload_done + live[3])
 
     @staticmethod
     def _links(links, now_ms: int) -> list:
@@ -10454,11 +10648,15 @@ class _RelaySets:
                 out.append(metric_set(
                     "relay-link", label("relay-link", ln.ref), now_ms,
                     sessionId=None if ln.n is None else label("session", ln.n),
-                    state=ln.state, smoothedRtt=ln.rtt))
+                    state=ln.state, smoothedRtt=ln.rtt,
+                    bytesSent=ln.bytes_sent, bytesReceived=ln.bytes_received))
             else:
+                # The fabric is one source for all its sessions: what each
+                # brought in is not told apart.
                 out.append(metric_set(
                     "relay-link", label("relay-link", "fabric", ln.ref),
-                    now_ms, state=ln.state, smoothedRtt=ln.rtt))
+                    now_ms, state=ln.state, smoothedRtt=ln.rtt,
+                    bytesSent=ln.bytes_sent))
         return out
 
 

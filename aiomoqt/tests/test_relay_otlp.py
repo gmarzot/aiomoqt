@@ -49,6 +49,29 @@ class _Prod(PublishedTrack):
                 await asyncio.sleep(0.01)
 
 
+class _Groups(PublishedTrack):
+    """Once `go` is set, `groups` groups of `size` objects, each ended by
+    END_OF_GROUP but group `reset`, whose stream is reset; then idle."""
+
+    def __init__(self, *args, go, groups, size, reset=None, **kw):
+        super().__init__(*args, **kw)
+        self.go, self.groups, self.size, self.reset = go, groups, size, reset
+
+    async def produce(self, out):
+        await self.go.wait()
+        last = self.size - 1
+        for g in range(self.groups):
+            for o in range(self.size):
+                await out.write(g, o, b"x" * 100, group_start=o == 0,
+                                end_of_group=o == last and g != self.reset)
+            if g == self.reset:
+                # Its objects reach the relay before the reset.
+                await asyncio.sleep(0.2)
+                out.reset_group()
+            await asyncio.sleep(0.05)
+        await asyncio.Event().wait()
+
+
 @contextlib.asynccontextmanager
 async def _serving(collector, monkeypatch, use_quic=True, draft=22, auth=None,
                    **kw):
@@ -476,9 +499,93 @@ async def test_the_relays_subscribe_is_an_inbound_track(monkeypatch):
     sets = _sets(c)
     received = sets[f"inbound-track:1:{upstream['req']}"]
     assert received["objectsReceived"] >= 3
-    assert sets[f"subscription:1:{upstream['req']}"]["priority"] == 128
+    made = sets[f"subscription:1:{upstream['req']}"]
+    assert made["priority"] == 128 and made["repairRequestCount"] == 0
+    # The relay sent the request: the time to its answer.
+    rt = made["responseTime"]
+    assert rt["count"] == 1 and sum(rt["counts"]) == 1
+    assert 0 <= rt["sum"] < 5
     viewer = _one(c.events("SUBSCRIBE"), dir="rx")
     assert sets[f"outbound-track:2:{viewer['req']}"]["subscriptions"] == 1
+    assert "responseTime" not in sets[f"subscription:2:{viewer['req']}"]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_each_track_has_its_own_counts(use_quic, monkeypatch):
+    """Two tracks of one publisher session to one viewer session: groups
+    received, completed and sent, publisher priority and a reset stream,
+    counted per track; the relay's cache and payload counts."""
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "cloud.region=lab-1")
+    monkeypatch.setattr(relay, "_fetch_objects", {"cache": 0, "upstream": 0})
+    monkeypatch.setattr(relay, "_replayed", 0)
+    go = asyncio.Event()
+    shapes = {"video": (4, 3, 1, 100), "audio": (6, 1, None, 50)}
+    with Collector() as c:
+        async with _serving(c, monkeypatch, use_quic) as (events, connect), \
+                connect() as pub, connect() as sub:
+            events.peer_reporter_id = (
+                lambda s: "viewer-7" if events.session_id(s) == 2 else None)
+            for name, (groups, size, reset, prio) in shapes.items():
+                await _Groups(pub, _NS, name, priority=prio, go=go,
+                              groups=groups, size=size,
+                              reset=reset).publish()
+            await until_published(_NS, list(shapes))
+            got = {name: [] for name in shapes}
+            viewers = {}
+            for name in shapes:
+                viewers[name] = SubscribedTrack(
+                    sub, _NS, name,
+                    on_object=lambda *a, n=name: got[n].append(a))
+                await viewers[name].subscribe(timeout=5.0)
+            go.set()
+            await _until(lambda: len(got["video"]) >= 9
+                         and len(got["audio"]) >= 6)
+            req = sub.fetch(_NS, "audio", start_group=0, start_object=0,
+                            end_group=2, end_object=0)
+            await sub._await_response(req.request_id, timeout=5)
+            await sub.await_fetch_done(req.request_id, timeout=5)
+            await asyncio.sleep(0.3)
+            await events.report()
+            await _until(lambda: c.reports())
+    pushed = {a["track"]: a["req"] for _, a in c.events("PUBLISH")}
+    sets = _sets(c)
+    for name, (groups, size, reset, prio) in shapes.items():
+        resets = int(reset is not None)
+        inbound = sets[f"inbound-track:1:{pushed[name]}"]
+        assert {k: inbound[k] for k in (
+            "deliveryMode", "groupsReceived", "groupsCompleted",
+            "streamsReset", "duplicateCount")} == {
+            "deliveryMode": "subgroup", "groupsReceived": groups,
+            "groupsCompleted": groups - resets, "streamsReset": resets,
+            "duplicateCount": 0}, name
+        assert inbound["largestLocation"]["group"] == groups - 1
+        received = sets[f"subscription:1:{pushed[name]}"]
+        assert received["repairRequestCount"] == 0
+        assert "responseTime" not in received
+        rid = viewers[name].request_id
+        out = sets[f"outbound-track:2:{rid}"]
+        assert {k: out[k] for k in (
+            "deliveryMode", "priority", "groupsSent", "streamsReset")} == {
+            "deliveryMode": "subgroup", "priority": prio,
+            "groupsSent": groups, "streamsReset": resets}, name
+        sent = sets[f"subscription:2:{rid}"]
+        assert (sent["bytesDropped"], sent["bytesExpired"],
+                sent["totalDeliveryStallTime"]) == (0, 0, 0.0)
+        assert "responseTime" not in sent
+    tracks = [s for s in sets.values() if s["type"] == "relay-track"]
+    assert len(tracks) == 2
+    for t in tracks:
+        assert t["subscriberBytesSent"] == t["bytesSent"] > 0
+        assert (t["bytesDropped"], t["bytesExpired"]) == (0, 0)
+    r = sets["relay:1"]
+    assert r["region"] == "lab-1"
+    assert (r["bytesDropped"], r["bytesExpired"]) == (0, 0)
+    # The FETCH of audio groups 0 to 2, from the cache.
+    assert (r["cacheHits"], r["cacheMisses"]) == (3, 0)
+    assert 0 < r["cachedBytes"] <= r["bytesReceived"]
+    assert sets["session:2"]["peerReporterId"] == "viewer-7"
+    assert "peerReporterId" not in sets["session:1"]
 
 
 @requires_certs

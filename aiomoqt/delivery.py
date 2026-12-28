@@ -1496,6 +1496,14 @@ class SendLane:
     log = logger
     prefix = "TRACK: "
     write_through = True
+    # Index of an object item's payload: with one, the payload of objects
+    # shed is counted in dropped_payload.
+    payload_at: Optional[int] = None
+    # Counters of rare events, class attributes until first set: more
+    # instance attributes cost the send path its specialized attribute
+    # loads.
+    dropped_payload = 0          # payload of the objects shed
+    stall_time = 0.0             # seconds in stall episodes that ended
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1644,6 +1652,9 @@ class SendLane:
         if floor is not None and gid < floor:
             if cost and self.gate:
                 self.shed += 1
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
             return False
         bound = self.bound
         if live and bound:
@@ -1830,6 +1841,9 @@ class SendLane:
             if count and item[1]:
                 self.shed += 1
                 self.shed_bytes += item[1]
+                at = self.payload_at
+                if at is not None:
+                    self.dropped_payload += len(item[at] or b"")
         self.items = kept
 
     def _skip(self, gid, count: bool = True) -> None:
@@ -1909,9 +1923,10 @@ class SendLane:
     def _exit(self) -> None:
         if self._stalled:
             self._stalled = False
+            stalled = time.monotonic() - self._moved_at
+            self.stall_time += stalled
             self.log.info(f"{self.prefix}lane ended stalled after "
-                          f"{time.monotonic() - self._moved_at:.0f}s: "
-                          f"{self._who()}")
+                          f"{stalled:.0f}s: {self._who()}")
 
     def _who(self) -> str:
         return (f"lane {self.name} alias="
@@ -1931,6 +1946,7 @@ class SendLane:
         if self.done != self._seen or not (self.busy or self.items):
             if self._stalled:
                 self._stalled = False
+                self.stall_time += now - self._moved_at
                 self.log.info(f"{self.prefix}lane resumed after "
                               f"{now - self._moved_at:.0f}s: {self._who()}")
             self._seen, self._moved_at = self.done, now
