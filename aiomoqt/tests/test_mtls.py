@@ -157,7 +157,7 @@ async def test_each_session_reports_its_own_client_identity(use_quic, pki):
         issuer = dict(r[0] for r in first.peer_certificate()["issuer"])
         assert issuer["commonName"] == "ca"
     setup = [m for m in records.at(logging.INFO)
-             if "setup complete" in m and "peer CN=" in m]
+             if "MOQT session: set up" in m and "peer CN=" in m]
     assert sorted(m.rsplit("peer CN=", 1)[1] for m in setup) == [
         "alice", "bob"], setup
 
@@ -695,7 +695,7 @@ def test_tools_pass_the_client_certificate_through(pki, tmp_path):
         assert rc != 0 or objects_received(out) == 0, out
         time.sleep(2.5)
         text = log.read_text()
-        assert "watchdog probe failed" not in text, text
+        assert "watchdog: probe failed" not in text, text
         assert proc.poll() is None, text
     finally:
         if pub is not None:

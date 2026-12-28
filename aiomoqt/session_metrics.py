@@ -155,7 +155,7 @@ def snapshot(session, rates: _Rates,
         try:
             app = source()
         except Exception:
-            logger.debug("session metrics source raised", exc_info=True)
+            logger.debug("ANALYTICS: session metrics source raised", exc_info=True)
             app = None
         if isinstance(app, dict):
             for k, v in app.items():
@@ -325,9 +325,10 @@ class MetricsTrack(PublishedTrack):
         self._schedule()
 
     def close(self) -> None:
-        """Stop the reports at session close."""
+        """Stop the reports at session close and let go of the session."""
         self.ticking = False
         self._report_epoch += 1
         prod = self._production
         if prod is not None and not prod.done():
             prod.cancel()
+        self._unlink()

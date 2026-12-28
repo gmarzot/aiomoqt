@@ -158,7 +158,7 @@ def test_a_caller_backs_off_from_1_to_30_s(monkeypatch, srt_log):
     assert fh.read1() == b''
     assert waits[6:] == [1, 2, 4]
     lines = [r.getMessage() for r in srt_log.records]
-    assert lines[0] == '--ts srt://127.0.0.1:9000: Connection refused; reconnecting in 1 s'
+    assert lines[0] == 'SRT: --ts srt://127.0.0.1:9000: Connection refused; reconnecting in 1 s'
     assert len(lines) == 9 and not any('secret' in m for m in lines)
 
 
@@ -171,7 +171,7 @@ def test_a_listener_waits_for_the_next_caller_at_once(monkeypatch, srt_log):
     assert fh.read1() == b''
     assert waits == [1, 2] and fh.reconnects == 3
     lines = [r.getMessage() for r in srt_log.records]
-    assert lines[0] == '--ts srt://:9000: read: Input/output error; waiting for a caller'
+    assert lines[0] == 'SRT: --ts srt://:9000: read: Input/output error; waiting for a caller'
     assert len(lines) == 4 and not any('secret' in m for m in lines)
 
 

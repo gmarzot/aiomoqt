@@ -25,8 +25,8 @@ from aiomoqt.session_analytics import (
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_client_reports
 from aiomoqt.tools.relay_client_reports import (
-    MAX_REPORT_BYTES, PUBLISH, PUBLISH_THEN_SUBSCRIBE, REPORT_BURST,
-    SUBSCRIBE, ClientReports, _Collection,
+    MAX_REPORT_BYTES, MAX_REPORTER_ID, PUBLISH, PUBLISH_THEN_SUBSCRIBE,
+    REPORT_BURST, SUBSCRIBE, ClientReports, _Collection, reporter_id,
 )
 from aiomoqt.tools.relay_events import RelayEvents
 from aiomoqt.tools.relay_sampler import RelaySampler
@@ -310,7 +310,7 @@ async def test_closing_sessions_leave_nothing(use_quic, monkeypatch, caplog):
     assert all(h.task.done() for h in held)
     ended = [r.getMessage() for r in caplog.records
              if "session analytics ended" in r.getMessage()]
-    assert len(ended) == 1 and ended[0].startswith("relay: session 3:")
+    assert len(ended) == 1 and ended[0].startswith("RELAY: session 3:")
 
 
 @requires_certs
@@ -474,7 +474,7 @@ async def test_a_bad_request_is_counted_and_collection_goes_on(monkeypatch,
     lines = [r for r in caplog.records
              if "reportRequest ignored" in r.getMessage()]
     assert len(lines) == 1 and lines[0].levelno == logging.DEBUG
-    assert lines[0].getMessage().startswith("relay: session 1:")
+    assert lines[0].getMessage().startswith("RELAY: session 1:")
 
 
 def test_the_scan_reads_only_the_request():
@@ -504,6 +504,38 @@ def test_the_scan_reads_only_the_request():
         assert reports.bad_requests == c.bad_requests == bad
         assert Sink.got[-1] == bytes(body)
         assert Sink.got[-1].__class__ is bytes
+
+
+@pytest.mark.parametrize("body, want", [
+    (b'{"version":"draft-00","reporter":{"id":"c-1"},"sets":[]}', "c-1"),
+    (b'{"reporter" :\n {"relay":false, "id": "c-2"}}', "c-2"),
+    (b'{"sets":[]}', None),
+    (b'{"note":"reporter"}', None),
+    (b'{"reporter":{"id":7}}', None),
+    (b'{"reporter":{"id":""}}', None),
+    (b'{"reporter":"c-3"}', None),
+    (b'{"reporter":{"id":"c-4"', None),
+    (b'{"reporter":{"id":"' + b"x" * (MAX_REPORTER_ID + 1) + b'"}}', None)])
+def test_the_reporter_id_is_read_without_the_rest(body, want):
+    assert reporter_id(body) == want
+
+
+def test_the_first_reporter_id_of_a_session_is_kept():
+    """Read until one is found, then kept; None without a collection."""
+    class Sink:
+        def client_report(self, body, session_id, session_uid):
+            pass
+    reports = ClientReports(Sink())
+    session = object.__new__(_MOQTSessionMixin)
+    c = reports.sessions[session] = _Collection(7)
+    on_object = reports._on_object(session, c, None)
+    on_object(SimpleNamespace(payload=b'{"sets":[]}'))
+    assert reports.reporter_id(session) is None
+    for rid in ("first", "second"):
+        on_object(SimpleNamespace(
+            payload=b'{"reporter":{"id":"%s"},"sets":[]}' % rid.encode()))
+    assert reports.reporter_id(session) == "first"
+    assert reports.reporter_id(object()) is None
 
 
 def test_flag_and_config(tmp_path):
@@ -697,6 +729,9 @@ async def test_publish_mode_takes_the_clients_publish(use_quic, draft,
                            for col in reports.sessions.values())
                 assert [name for _, name in relay._tracks] == [b"video"]
                 assert a.peer_report_request == _asking(200)
+                assert reports.reporter_id(_end(connect, a)) == \
+                    own.reporter_id
+                assert reports.reporter_id(_end(connect, b)) is None
                 # Only the offer's own PUBLISH passes the reserved names.
                 with pytest.raises(ValueError):
                     a.publish(".session", "analytics")

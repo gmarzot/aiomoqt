@@ -136,12 +136,15 @@ state for GetTask and late joiners only with `--active-tracks 'pace/dialogs/*/*/
 
 ## Logging
 
-Levels: ERROR, WARNING, INFO (one line per session event and control message), DEBUG (second
-views, transport plumbing, per-stream lifecycle; bounded however many objects flow) and TRACE
+Levels: ERROR, WARNING, INFO (one line per session event: setup, close, each request's outcome),
+DEBUG (control messages as they cross the wire, transport plumbing, per-stream lifecycle; bounded
+however many objects flow) and TRACE
 (`aiomoqt.utils.logger.TRACE`, 5: per object, per chunk, per datagram, wire hex). Category
 loggers, stable names: `aiomoqt.control`, `aiomoqt.data`, `aiomoqt.fetch`, `aiomoqt.transport`,
 `aiomoqt.relay`, `aiomoqt.moq_fabric`; other lines use module loggers (`aiomoqt.protocol`, ...).
-aiomoqt loggers do not propagate to the root logger: attach a handler with
+Each message starts with a capital subsystem tag and one colon: `MOQT:`, `MOQT send:`, `MOQT recv:`,
+`QUIC:`, `RELAY:`, `MESH:` (relay interconnect), `TRACK:`, `MEDIA:`, … Namespaces print as
+`a/b/c` (`aiomoqt.utils.logger.ns_text`). aiomoqt loggers do not propagate to the root logger: attach a handler with
 `aiomoqt.utils.logger.set_log_handler()`.
 
 Tools take `--log-level {error,warning,info,debug,trace}` (`-d` = `debug`) and `--log

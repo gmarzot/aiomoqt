@@ -217,7 +217,7 @@ class MOQTServer(MOQTPeer):
 
     def serve(self) -> Coroutine[Any, Any, Any]:
         """Start the MOQT server."""
-        logger.info(f"Starting MOQT server on {_listen_desc(self.host)}, "
+        logger.info(f"MOQT server: starting on {_listen_desc(self.host)}, "
                     f"UDP port {self.port}")
         _check_udp_port_free(self.host, self.port)
 
@@ -332,7 +332,7 @@ class MOQTServer(MOQTPeer):
         per-draft MoQT ALPNs; WT connections via WT-Protocol. Replaces
         the two-listener --quic-port arrangement."""
         logger.info(
-            f"Starting dual-stack MOQT server on {_listen_desc(self.host)}, "
+            f"MOQT server: starting dual-stack on {_listen_desc(self.host)}, "
             f"UDP port {self.port}")
         _check_udp_port_free(self.host, self.port)
         cfg = QuicConfiguration(
@@ -424,7 +424,7 @@ class MOQTServer(MOQTPeer):
             try:
                 handler(session)
             except Exception:
-                logger.exception("session handler failed")
+                logger.exception("MOQT server: session handler failed")
 
     def refuse_sessions(self, reason: str = "server shutting down") -> None:
         """Close every session that arrives from now on (NO_ERROR) before

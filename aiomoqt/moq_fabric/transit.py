@@ -84,7 +84,7 @@ class _Out:
             except BufferError:
                 pass
             except (AssertionError, AttributeError, ConnectionError) as e:
-                log.debug(f"fabric transit: stream {self.stream_id} "
+                log.debug(f"MESH transit: stream {self.stream_id} "
                           f"write: {e!r}")
                 self.ended = True
                 return
@@ -118,7 +118,7 @@ class _Out:
             self.proto._quic.reset_stream(self.stream_id, code)
         except (AssertionError, AttributeError, BufferError,
                 ConnectionError) as e:
-            log.debug(f"fabric transit: stream {self.stream_id} reset: "
+            log.debug(f"MESH transit: stream {self.stream_id} reset: "
                       f"{e!r}")
         self.ended = True
 
@@ -316,7 +316,7 @@ class Transit:
             self.best.pop(node_id, None)
             held = self.advertised.pop(node_id, None)
             if held is not None:
-                log.info(f"fabric transit: node {node_id_format(node_id)} "
+                log.info(f"MESH transit: node {node_id_format(node_id)} "
                          f"unreachable; withdrawn")
                 self._withdraw_all(node_id)
                 self._source_gone(node_id)
@@ -325,7 +325,7 @@ class Transit:
             info = s.nodes[node_id].body
             if self.advertised.get(node_id) != (s.id, info):
                 if current != s.id:
-                    log.info(f"fabric transit: node "
+                    log.info(f"MESH transit: node "
                              f"{node_id_format(node_id)} via {s.tag}")
                 self.advertised[node_id] = (s.id, info)
                 self._propagate(s.id, info)
@@ -380,7 +380,7 @@ class Transit:
         held = self.announces.get(ann.key)
         if held is not None:
             if held.encoding != ann.encoding:
-                log.warning(f"fabric transit: {session.tag} announce "
+                log.warning(f"MESH transit: {session.tag} announce "
                             f"0x{ann.fullname_hash:016x} in encoding "
                             f"{ann.encoding} ignored; its publisher uses "
                             f"{held.encoding}")
@@ -479,7 +479,7 @@ class Transit:
                 s = self._route(node_id)
                 if s is None or s.state != "connected":
                     self.unrouted += 1
-                    log.debug(f"fabric transit: no route to "
+                    log.debug(f"MESH transit: no route to "
                               f"{node_id_format(node_id)} for sns "
                               f"{ing.sns.sns_id} of session "
                               f"{ing.session_id}; dropped")
@@ -797,7 +797,7 @@ class Transit:
         if full:
             self.stash_dropped += 1
             (log.warning if self.stash_dropped == 1 else log.debug)(
-                f"fabric transit: {session.tag} data before its SNS over "
+                f"MESH transit: {session.tag} data before its SNS over "
                 f"the stash bound ({STASH_MAX_BYTES} bytes, "
                 f"{STASH_MAX_ITEMS} items); dropped "
                 f"{self.stash_dropped} so far")

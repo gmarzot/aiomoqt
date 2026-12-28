@@ -346,6 +346,20 @@ def test_analytics_flags_are_the_grid_group(tool, group):
     assert flags == want
 
 
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_flag_is_the_grid_group(tool):
+    """--session-analytics on the media tools: the grid's, long only, off
+    by default, as aiomoqt-relay's flag of that name is."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "session_analytics"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_session_analytics) == [("--session-analytics",)]
+    assert acts[0].default is False and acts[0].nargs == 0
+    relay = [a for a in _parser_actions("moq_interop_relay")
+             if a.dest == "session_analytics"]
+    assert relay[0].option_strings == ["--session-analytics"]
+    assert relay[0].nargs == 0
+
+
 def test_load_sim_draft_takes_a_draft_list():
     acts = [a for a in _parser_actions("load_sim") if a.dest == "draft"]
     assert acts[0].type("22,20") == [22, 20]
@@ -390,6 +404,23 @@ def test_transport_kwargs(argv, expected):
     if cc_default is not None:
         expected.setdefault("congestion_control_algorithm", cc_default)
     assert cli.transport_kwargs(p.parse_args(argv)) == expected
+
+
+def test_pub_server_batching_is_the_grid_flag():
+    assert ("--batching",) in _group_flags(cli.add_session)
+    p = cli.make_parser("t")
+    cli.add_batching(p)
+    want = [(a.option_strings, a.default, a.help) for a in p._actions]
+    acts = [a for a in _parser_actions("pub_server") if a.dest == "batching"]
+    assert [(a.option_strings, a.default, a.help) for a in acts] == want
+
+
+def test_pub_server_workers_means_what_the_relays_does():
+    def workers(tool):
+        return [(a.option_strings, a.type, a.default, a.help)
+                for a in _parser_actions(tool) if a.dest == "workers"]
+    assert workers("pub_server") == workers("moq_interop_relay")
+    assert workers("pub_server")[0][0] == ["--workers"]
 
 
 FABRIC_NODE_FLAGS = {"--peer", "--node-id", "--node-metric"}

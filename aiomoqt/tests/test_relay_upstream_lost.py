@@ -59,7 +59,7 @@ class _Lines(logging.Handler):
 
     def emit(self, record):
         msg = record.getMessage()
-        if msg.startswith("relay: ") and "upstream" in msg:
+        if msg.startswith("RELAY: ") and "upstream" in msg:
             self.lines.append(msg)
 
 

@@ -39,6 +39,15 @@ class TestTrackBase:
         t = Track(session, "live/sports/nfl", "video")
         assert t.fqtn == "live/sports/nfl/video"
 
+    def test_log_name_same_for_string_and_tuple_namespaces(self):
+        session = MagicMock()
+        s = Track(session, "demo space/live%", "video\nINFO: forged")
+        t = Track(session, (b"demo space", b"live%"), b"video\nINFO: forged")
+        assert s._log_name == t._log_name == (
+            "demo%20space/live%25 track=video%0AINFO:%20forged")
+        assert (Track(session, "live\\/stream1/x", "v")._log_name
+                == "live%2Fstream1/x track=v")
+
     def test_repr(self):
         session = MagicMock()
         t = Track(session, "bench", "track")

@@ -157,7 +157,7 @@ def test_relay_probe_sigint(tmp_path):
     log = tmp_path / "probe.log"
     proc = spawn("relay_probe", "--url", f"moqt://127.0.0.1:{free_udp_port()}",
                  "--timeout", 20, "--draft", 18, "-d", log=log)
-    wait_for(log, "session connect", proc)
+    wait_for(log, "MOQT session: connecting", proc)
     rc, out = _interrupt(proc, log)
     assert rc in CLEAN_RC, out
 

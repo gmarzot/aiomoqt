@@ -9,6 +9,7 @@ Usage:
   # Shell 1: start publisher server
   python -m aiomoqt.tools.pub_server -s 16384 -g 10000 -P 4 -r 0
   python -m aiomoqt.tools.pub_server --video 1080p        # media profile
+  python -m aiomoqt.tools.pub_server --fanout --workers 4 -Q   # many subscribers
 
   # Shell 2: connect subscriber
   python -m aiomoqt.tools.sub_bench https://localhost:4434/ -k -t 30 -i 5
@@ -17,11 +18,13 @@ import argparse
 import asyncio
 import signal
 import sys
-from typing import Any
+from functools import partial
+from typing import Any, Optional
 
 from aiomoqt.server import MOQTServer
 from aiomoqt.types import (D18MessageType, MOQT_DEFAULT_DRAFTS, MOQTMessageType,
                            parse_draft_spec)
+from aiomoqt.tools.loopback_bench import _FanoutTrack
 from aiomoqt.track import PublishedTrack, VideoTrack
 from aiomoqt.types import ForwardingPreference
 from aiomoqt.utils import cli as _cli
@@ -89,6 +92,17 @@ def parse_args():
         help='On discovery announce BOTH namespace (PUBLISH_NAMESPACE) '
              'and track (PUBLISH). Default: track (PUBLISH) only')
     parser.add_argument(
+        '--fanout', action='store_true',
+        help='Serve every subscriber from one shared track: each object '
+             'is made once and reaches each subscriber through its own '
+             'send lane (produce() and FanoutDelivery), instead of a '
+             'generator per subscriber. One subgroup per group; not with '
+             '--video.')
+    parser.add_argument(
+        '--workers', type=int, default=1,
+        help='picoquic worker threads sharing the port, each with its own '
+             'connections (Linux, aiopquic with workers=). Default: 1')
+    parser.add_argument(
         '--cert', type=str, default=CERT,
         help='TLS certificate file')
     parser.add_argument(
@@ -101,6 +115,7 @@ def parse_args():
         '--cc-algo', type=str, default='bbr',
         help='Congestion control (bbr | bbr1 | c4 | cubic | dcubic | '
              'fast | newreno | prague). Default: bbr')
+    _cli.add_batching(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     _cli.add_timestamps(parser)
@@ -110,19 +125,23 @@ def parse_args():
         args.wt = True
     _cli.check_video(parser, args)
     _cli.check_datagram(parser, args)
+    if args.fanout and args.video:
+        parser.error("--fanout: not with --video")
+    if args.fanout and args.streams > 1:
+        parser.error("--fanout: one subgroup per group; -P must be 1")
     return args
 
 
 def _make_track(session, args):
     """The served track: a video profile under --video, else the -s/-g/-P/-r
-    shape."""
+    shape, made once for every subscriber under --fanout."""
     common = dict(namespace=args.namespace, trackname=args.trackname,
                   timestamps=args.timestamps,
                   fetch_history_bytes=args.fetch_history)
     if args.video:
         return VideoTrack(session, resolution=args.video, fps=args.rate,
                           gop_size=args.group_size, **common)
-    return PublishedTrack(
+    return (_FanoutTrack if args.fanout else PublishedTrack)(
         session,
         object_size=args.object_size,
         group_size=args.group_size,
@@ -133,6 +152,46 @@ def _make_track(session, args):
         **common)
 
 
+class _SharedTrack:
+    """--fanout: one track for every session. Each session joins it at
+    setup, so its requests reach the track through the session's track
+    table; the track ends when its last session closes, and the next
+    session starts a new one."""
+
+    def __init__(self, args) -> None:
+        self.args = args
+        self.track: Optional[PublishedTrack] = None
+        self._sessions: set = set()
+        self._watchers: set = set()
+
+    def join(self, session) -> PublishedTrack:
+        """The shared track, serving `session` from now on."""
+        if session in self._sessions:
+            return self.track
+        if self.track is None:
+            self.track = _make_track(session, self.args)
+        else:
+            self.track.add_session(session)
+        self.track.attach(session)
+        self._sessions.add(session)
+        logger.info(f"PUB: session joins the shared track "
+                    f"({len(self._sessions)} on it)")
+        watcher = asyncio.ensure_future(self._leave(session, self.track))
+        self._watchers.add(watcher)
+        watcher.add_done_callback(self._watchers.discard)
+        return self.track
+
+    async def _leave(self, session, track) -> None:
+        await session.async_closed()
+        self._sessions.discard(session)
+        track.drop_session(session)
+        track.session = track.subscriptions[0].session
+        if track is self.track and not self._sessions:
+            self.track = None
+            track.end()
+            logger.info("PUB: last session left; shared track ended")
+
+
 async def _on_subscribe(session, msg, args):
     """Server-side subscribe handler: generate the served track."""
     track = _make_track(session, args)
@@ -140,7 +199,7 @@ async def _on_subscribe(session, msg, args):
         request_msg=msg, track_properties=track._track_properties(session))
     track.track_alias = ok.track_alias
     track._generating = True
-    logger.info(f"Subscriber connected, generating data "
+    logger.info(f"PUB: subscriber connected, generating data "
                 f"({args.object_size}B x {args.streams} streams)")
     try:
         await track.generate(session, ok.track_alias)
@@ -154,7 +213,7 @@ async def _on_subscribe(session, msg, args):
         raise
 
 
-async def _on_subscribe_namespace(session, msg, args):
+async def _on_subscribe_namespace(session, msg, args, shared=None):
     """Discovery responder: a subscriber sent SUBSCRIBE_NAMESPACE to
     learn what we publish (it omitted --trackname).
 
@@ -167,53 +226,41 @@ async def _on_subscribe_namespace(session, msg, args):
     if session._profile.two_level_discovery:
         session.namespace(stream_id=stream_id)
         return
-    await _announce_track(session, args)
+    await _announce_track(session, args, shared)
 
 
-async def _on_subscribe_tracks(session, msg, args):
+async def _on_subscribe_tracks(session, msg, args, shared=None):
     """d18 second-level discovery: the subscriber picked one of the
     namespaces we reported and is asking for its tracks."""
     session.subscribe_tracks_ok(msg)
-    await _announce_track(session, args)
+    await _announce_track(session, args, shared)
 
 
-async def _announce_track(session, args):
+async def _announce_track(session, args, shared=None):
     """Announce the track with PUBLISH (and PUBLISH_NAMESPACE under
     --pub-ns/--pub-both). The subscriber's await_publish learns the
     trackname and replies PUBLISH_OK(forward=1), which the track's own
     handler turns into generation. Keeps the track alive for the
-    session via wait_closed()."""
-    track = _make_track(session, args)
+    session via wait_closed(); `shared` keeps its own."""
+    track = (_make_track(session, args) if shared is None
+             else shared.join(session))
     await track.publish(
         announce_namespace=(args.pub_ns or args.pub_both),
         publish_track=(not args.pub_ns or args.pub_both),
         forward=0,
+        session=session,
     )
-    logger.info(f"Discovery: announced '{track.fqtn}' to subscriber")
-    try:
-        await track.wait_closed()
-    except asyncio.CancelledError:
-        pass
+    logger.info(f"PUB: announced {track._log_name} to subscriber")
+    if shared is None:
+        try:
+            await track.wait_closed()
+        except asyncio.CancelledError:
+            pass
 
 
-async def main():
-    from functools import partial
-
-    args = parse_args()
-    _cli.apply_logging(args)
-
-    # AIOMOQT_TASK_DUMP=1 installs a SIGUSR1 handler that dumps every
-    # asyncio task's stack to stderr. Useful for diagnosing hangs:
-    # `kill -USR1 <pid>` while the server is stuck. No-op when unset.
-    from aiomoqt.utils.taskdump import install as _install_task_dump
-    _install_task_dump()
-
-    if not args.cert or not args.key:
-        print("Error: TLS certificate required. "
-              "Use --cert and --key, or place cert.pem/key.pem in certs/",
-              file=sys.stderr)
-        sys.exit(2)
-
+def _build_server(args) -> tuple:
+    """The MOQTServer `args` asks for, handlers registered, and the
+    _SharedTrack under --fanout, else None."""
     # Public API takes the draft NUMBER (16, 18, ...); MOQTServer
     # normalizes to the wire-form internally. The MoQT session layer
     # needs the draft for either transport (raw QUIC or WT) to pick
@@ -234,26 +281,55 @@ async def main():
         use_quic=args.quic,
         supported_drafts=args.draft,
         congestion_control_algorithm=args.cc_algo,
+        workers=args.workers,
     )
     if _tx_max is not ...:
         _server_kwargs['tx_max_inflight_bytes'] = _tx_max
     if args.max_queued_bytes is not None:
         _server_kwargs['tx_max_queued_bytes'] = args.max_queued_bytes
+    if args.batching:
+        _server_kwargs['batching'] = True
     server = MOQTServer(**_server_kwargs)
-    server.register_handler(
-        MOQTMessageType.SUBSCRIBE,
-        partial(_on_subscribe, args=args))
+    shared = _SharedTrack(args) if args.fanout else None
+    if shared is None:
+        server.register_handler(
+            MOQTMessageType.SUBSCRIBE,
+            partial(_on_subscribe, args=args))
+    else:
+        server.register_session_handler(shared.join)
     server.register_handler(
         MOQTMessageType.SUBSCRIBE_NAMESPACE,
-        partial(_on_subscribe_namespace, args=args))
+        partial(_on_subscribe_namespace, args=args, shared=shared))
     server.register_handler(
         D18MessageType.SUBSCRIBE_TRACKS,
-        partial(_on_subscribe_tracks, args=args))
+        partial(_on_subscribe_tracks, args=args, shared=shared))
+    return server, shared
+
+
+async def main():
+    args = parse_args()
+    _cli.apply_logging(args)
+
+    # AIOMOQT_TASK_DUMP=1 installs a SIGUSR1 handler that dumps every
+    # asyncio task's stack to stderr. Useful for diagnosing hangs:
+    # `kill -USR1 <pid>` while the server is stuck. No-op when unset.
+    from aiomoqt.utils.taskdump import install as _install_task_dump
+    _install_task_dump()
+
+    if not args.cert or not args.key:
+        print("Error: TLS certificate required. "
+              "Use --cert and --key, or place cert.pem/key.pem in certs/",
+              file=sys.stderr)
+        sys.exit(2)
+
+    server, _ = _build_server(args)
     dual = args.quic and args.wt
     quic_server = await (server.serve_dual() if dual else server.serve())
 
     transport = ("raw QUIC + H3/WebTransport" if dual
                  else "raw QUIC" if args.quic else "H3/WebTransport")
+    if args.batching:
+        transport += ", batching"
     rate_s = f"{args.rate}/s" if args.rate > 0 else "max"
     print(f"MoQT publisher server ready on {args.host}:{args.port}")
     print(f"  transport: {transport}")
@@ -265,6 +341,10 @@ async def main():
         print(f"  objects:   {args.object_size}B x {args.streams} streams")
     print(f"  groups:    {args.group_size} objects/group")
     print(f"  rate:      {rate_s}")
+    if args.fanout:
+        print("  fanout:    one shared track, a send lane per subscriber")
+    if args.workers != 1:
+        print(f"  workers:   {args.workers}")
     print(f"  cpu:       {cpu_summary()}")
     print("\nConnect subscriber (track-name discovery; -t on the sub):")
     # WT serves at "/" (path="/" above). -k: self-signed loopback cert.

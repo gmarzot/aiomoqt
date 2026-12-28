@@ -38,15 +38,31 @@ rather than scattering version checks. New wire shapes need a case in
 codecs can agree on valid bytes while diverging on invalid ones.
 
 **Logging.** INFO tells a session's story, one line per event: setup (`setup complete:
-draft-N`) and close; each control message where it crosses the wire (`MOQT send:` out,
-`control message parsed:` in); and request or track outcomes no message carries (cancellations,
-refusals, forward-state changes, `Track:` and `relay:` summaries). DEBUG is a second view of a
-message already logged, transport plumbing, per-stream lifecycle (open, close, reset) and request
-or track bookkeeping; its volume does not grow with the object count. TRACE (`TRACE = 5` in
+draft-N`, with the peer's address) and close; the outcome of each request or track event
+(`RELAY:` and `TRACK:` outcomes, cancellations, refusals, forward-state changes); and a received
+GOAWAY. A control message where it crosses the wire (`MOQT send:` out, `MOQT recv:` in, and
+moq-fabric's `MESH send:` / `MESH recv:`) is DEBUG: the outcome line is its INFO view. DEBUG also holds transport plumbing, per-stream
+lifecycle (open, close, reset) and request or track bookkeeping; its volume does not grow with
+the object count. TRACE (`TRACE = 5` in
 `aiomoqt.utils.logger`, registered by name only) is per object, per chunk, per datagram and wire
 hex: emit it as `log.log(TRACE, …)`, behind `log.isEnabledFor(TRACE)` on hot paths. WARNING is a
 tolerated peer deviation, a bound hit, or a session we close for the peer's error; ERROR is a
 session we end for our own failure (INTERNAL_ERROR).
+
+A line is `LEVEL: TAG[ qualifier]: message`: the subsystem in capitals, an optional lowercase
+qualifier from the tag's list, then one colon, so the text before the first `: ` of the message
+is always the tag. The message says what happened first, then details (`track=`, `stream=`,
+`key=value`), and a cause last after `: `; it never starts with a subject or label and a colon.
+Tags follow the category: `MOQT` (control, data, fetch, protocol; qualifiers `send`, `recv`,
+`session`, `server`, `wire`, `stream(N)`, `datagram`), `QUIC` / `WT` (transport), `RELAY`
+(`guard`, `watchdog`, `otlp`, `records`, `gc`), `MESH` (any relay interconnect,
+protocol-neutral: `send`, `recv`, `transit`, `chunk`; session lines name the protocol as
+`proto=`), `TRACK` (`head`), `MEDIA` or the format (`MSFTS`, `LOCMAF`,
+`CATALOG`, …), `MCP`/`A2A`/`AGENT`, and tool tags (`ORIGIN`, `PROBE`, `SUB`, `PUB`). The level,
+not the tag, marks an error. Namespaces and track names print through
+`aiomoqt.utils.logger.ns_text()` / `name_text()` / `track_text()`: fields joined by `/`, with
+`%`, `/`, whitespace, control characters and bytes that are not UTF-8 as `%XX`; a track is
+`<namespace> track=<name>` (`Track._log_name`).
 
 Category loggers, stable names: `aiomoqt.control` (control messages, requests), `aiomoqt.data`
 (subgroup streams, datagrams, objects in and out), `aiomoqt.fetch` (FETCH streams and objects),

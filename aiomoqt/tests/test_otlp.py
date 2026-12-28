@@ -324,7 +324,8 @@ def test_a_refused_batch_is_dropped_and_reported(collector, caplog):
     assert name == "LOG_DROPPED" and lost["dropped"] == 2
     assert collector.records()[-1]["severityText"] == "WARN"
     assert (e.sent, e.dropped) == (1, 2)
-    assert "HTTP 400; 2 records dropped" in caplog.text
+    assert "OTLP: HTTP 400 to " in caplog.text
+    assert "; 2 records dropped" in caplog.text
 
 
 def test_records_a_partial_success_rejects_count_as_dropped(collector):

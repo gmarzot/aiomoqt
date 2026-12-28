@@ -431,3 +431,40 @@ async def test_the_guard_is_given_each_sessions_bytes_since_the_last_read(
     assert noted == []
     sampler.take()
     assert noted == [(a, 500, 60), (b, 0, 0)]
+
+
+async def test_a_link_counts_the_payload_over_it(fake_tables, monkeypatch):
+    """An --upstream link: payload of the tracks it feeds, from tick to
+    tick, and of what lanes on its session sent, ended ones included; the
+    latter is the tracks' payload to other relays."""
+    up = fake_tables(1, _fake_session())
+    up._path_stats = lambda: {}
+    viewer = fake_tables(2, _fake_session())
+    monkeypatch.setattr(relay, "_upstream_urls", ["moqt://origin"])
+    monkeypatch.setattr(relay, "_upstream_url", {id(up): "moqt://origin"})
+    monkeypatch.setattr(relay, "_upstreams", [up])
+    monkeypatch.setattr(relay, "_link_out_done", {("upstream", 1): 40})
+    monkeypatch.setattr(relay, "_fabric", None)
+    fed = relay._tracks[((b"a",), b"fed")] = _track()
+    fed.upstream, fed._bytes_in, fed.publish_msg = up, 1000, None
+    to_link = _lane(link=("upstream", 1))
+    to_link.d = SimpleNamespace(session=up)
+    to_viewer = _lane()
+    to_viewer.d = SimpleNamespace(session=viewer)
+    sent = relay._tracks[((b"a",), b"sent")] = _track()
+    sent._lanes, sent._relay_out_done = (to_link, to_viewer), 60
+    sent.sent = lambda d: (3, 300 if d is to_link.d else 900)
+    sampler = RelaySampler(relay)
+    s = sampler.take()
+    (link,) = s.links
+    assert (link.bytes_sent, link.bytes_received) == (340, 1000)
+    assert s.tracks[((b"a",), b"sent")].relay_bytes_out == 360
+    fed._bytes_in = 1500
+    (link,) = sampler.take().links
+    assert (link.bytes_sent, link.bytes_received) == (340, 1500)
+    (out,) = relay._RelaySets._links([link], 5)
+    assert (out["bytesSent"], out["bytesReceived"]) == (340, 1500)
+    # Fed by another source now: what follows is not the link's.
+    fed.upstream, fed._bytes_in = viewer, 2000
+    (link,) = sampler.take().links
+    assert link.bytes_received == 1500

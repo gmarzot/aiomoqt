@@ -59,12 +59,15 @@ Members the relay cannot measure as defined are absent.
 | `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`; with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
-| `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect; as in `--otlp` reports, `objectsDropped`, `objectsExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `deliveryStallThreshold`, and with `--trace-subscribers` `objectsSent` and `bytesSent` |
+| `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (their payload), `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime`, `deliveryStallThreshold` |
 
 - The transport counters are those of the connection's current path. On a
   new path they start over, under a new set id (`transport:N:2`).
 - `objectsDropped` counts objects the relay shed or let expire before
   writing them to the transport, not those in a stream it reset later.
+- `totalDeliveryStallTime` adds up each stall from the last progress to
+  the lane check, every 2 s, that sees delivery resume, or to the
+  subscription's end.
 - `queuedObjects` and `queuedBytes` are what waits in the relay's send
   queue, without the object being written. `queuedBytes` is absent past
   1,000 queued items.
@@ -103,8 +106,9 @@ follows the `reportRequest` in a client's reports on its own track
 - `{}` withdraws the request; a report without one keeps it. A value that
   is not a JSON map is ignored, with one DEBUG line per session.
 
-The relay reads only that member; the report goes to the collector as
-received.
+The relay reads only that member, and the reporter's `id` of the
+session's first report that has one (`peerReporterId` in its `--otlp`
+`session` set); the report goes to the collector as received.
 
 The relay's reports carry its own request for the client's: the
 `--collect-session-analytics-sets` (default every set a client reports:
@@ -156,6 +160,17 @@ subscription to the server's `.session/analytics`, it answers their
 
 That PUBLISH is the only one a client sends in `.session`; any other
 still raises ValueError.
+
+`pub_media` and `sub_media` do this with `--session-analytics` (off by
+default) on every session they open to a relay, reconnects, GOAWAY moves
+and `--ha` relays included. Beside the `session`, `transport` and
+`requests` sets, their reports carry the tool's own: `pub_media`'s
+`outbound-track` and `media-source`, `sub_media`'s `inbound-track`,
+`subscription` and `inbound-media`, as their `--analytics` reports do
+(`aiomoqt/media/README.md`) but without `--simulate-player` values, from
+when publishing starts or the catalog's tracks are subscribed. Each
+session is a reporter of its own, its set ids carrying N = 1. The catalog
+route (`--analytics`) is separate; both can be on.
 
 In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest.
