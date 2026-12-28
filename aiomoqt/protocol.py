@@ -437,6 +437,8 @@ def _client_supplied(transport: Any) -> Tuple[Tuple[str, str], ...]:
             continue
         if isinstance(value, (list, tuple)):
             value = ",".join(str(v) for v in value)
+        elif attr == "path":
+            value = without_query(str(value))
         out.append((label, str(value)))
     return tuple(out)
 

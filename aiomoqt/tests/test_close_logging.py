@@ -356,9 +356,9 @@ async def test_an_early_close_names_the_transport_and_agreed_protocol(
 
 @pytest.mark.parametrize("is_wt, sent, via", [
     (True, dict(offered_protocols=["moqt-14", "moqt-15"], origin="https://player.example",
-                authority="relay.example:4443", path="/", sni="relay.example"),
+                authority="relay.example:4443", path="/moq?token=s3cret", sni="relay.example"),
      "WT, no WT-Protocol; offered moqt-14,moqt-15; origin https://player.example; "
-     "authority relay.example:4443; path /; sni relay.example"),
+     "authority relay.example:4443; path /moq?...; sni relay.example"),
     (False, dict(offered_alpns=["moqt-18"], sni="relay.example\r\nMOQT: fake"),
      "raw QUIC, no ALPN; offered moqt-18; sni relay.example\\x0d\\x0aMOQT: fake"),
 ])
@@ -507,9 +507,10 @@ async def test_early_closes_name_each_sessions_agreed_protocol(records, use_quic
             await _closed(*clients.values(), *peers)
     finally:
         handle.close()
-    early = sorted(m.split(", before MoQT setup ")[1] for m in _lines(records)
+    early = sorted(m.split(", before MoQT setup (")[1].rstrip(")").split(";")[0]
+                   for m in _lines(records)
                    if m.startswith("MOQT: connection closed: NO_ERROR (0x0) client "))
-    assert early == [f"({via.format(d=d)})" for d in (18, 22)], _lines(records)
+    assert early == [via.format(d=d) for d in (18, 22)], _lines(records)
 
 
 @requires_certs
