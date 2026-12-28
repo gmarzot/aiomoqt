@@ -512,6 +512,36 @@ async def test_early_closes_name_each_sessions_agreed_protocol(records, use_quic
     assert early == [f"({via.format(d=d)})" for d in (18, 22)], _lines(records)
 
 
+@requires_certs
+@pytest.mark.parametrize("use_quic", _REAL)
+async def test_an_early_close_names_what_a_real_client_sent(records, use_quic):
+    port = free_udp_port()
+    server = MOQTServer(host="127.0.0.1", port=port, certificate=CERT,
+                        private_key=KEY, path="/", supported_drafts=22)
+    handle = await server.serve_dual()
+    try:
+        c = MOQTClient("127.0.0.1", port, path="/", use_quic=use_quic,
+                       verify_tls=False, supported_drafts=22)
+        async with c.connect() as client:
+            async with asyncio.timeout(5):
+                while not server._live:
+                    await asyncio.sleep(0.01)
+            peer = next(iter(server._live))
+            offered = "offered_alpns" if use_quic else "offered_protocols"
+            if not hasattr(peer._quic, offered):
+                pytest.skip("this aiopquic does not report what the client sent")
+            client.close(SessionCloseCode.NO_ERROR, "")
+            await _closed(client, peer)
+    finally:
+        handle.close()
+    (msg,) = [m for m in _lines(records)
+              if m.startswith("MOQT: connection closed: NO_ERROR (0x0) client ")]
+    via = msg.split(", before MoQT setup ")[1]
+    assert "moqt-22" in via.split("; offered ")[1], via
+    if not use_quic:
+        assert "; path /" in via, via
+
+
 _SILENT_CLIENT = r"""
 import asyncio, sys
 from aiomoqt.client import MOQTClient
