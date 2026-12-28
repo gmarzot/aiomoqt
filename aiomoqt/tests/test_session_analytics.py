@@ -1445,6 +1445,21 @@ async def test_transport_rates_over_the_set_times_hold(monkeypatch,
 
 @requires_certs
 @_TRANSPORTS
+async def test_each_transport_set_is_taken_for_its_report(monkeypatch,
+                                                          use_quic):
+    """A full report's transport figures are taken just before it is
+    built, not when the report before asked for them."""
+    async with (_relay(monkeypatch, 22, use_quic, sets="full") as connect,
+                connect() as pub):
+        own = await _Viewer(pub).follow()
+        await own.next(4)
+    lags = [r["generatedAt"] - t["timestamp"] for r in own.reports[1:]
+            for t in check_report(r)["transport"]]
+    assert len(lags) >= 3 and all(0 <= lag <= 50 for lag in lags), lags
+
+
+@requires_certs
+@_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_each_subscription_has_the_values_in_effect(monkeypatch, draft,
                                                           use_quic):

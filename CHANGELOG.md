@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Transport metric sets (client reports, `.session/analytics`, aiomoqt-relay's `--otlp` reports and records) carry path figures taken for that report, not those the previous report asked for, one interval old.
 - `pub_media --input` keeps one timeline across an HLS discontinuity and a DASH presentation's Periods: timestamps that jump back, or ahead by more than 1 s, are re-based for every track alike, and each Period follows the last on the same timeline, a Period with another codec config or timescale ending its track with a WARNING. A jump ahead paused the publisher for its length, one back stopped the ingest with an error, and DASH played one Period.
 - `aiomoqt-relay --gc-freeze SECONDS` (off by default) freezes the heap on that period, so full GC passes walk only what the relay made since, and runs one full pass after 5 minutes without a subscriber; the deploy relay.toml sets 10.
 - A closed session's session-analytics report tracks (aiomoqt-relay's and the client's) let go of it at once: they left the session in a reference cycle that only a full GC pass freed, so viewers coming and going made long GC passes and event-loop stalls.

@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..cat import DEFAULT_TOKEN_TYPE, decode_token_file
 from ..messages import AuthToken
+from ..session_metrics import refresh_path_stats
 from ..track import PublishedTrack, TrackEndKind
 from ..types import MOQTRequestError
 from ..utils.url import parse_relay_url
@@ -266,6 +267,13 @@ class SessionSets:
         self.id = label('session', n)
         self._path = 1
         self._counters: tuple = ()
+        # A snapshot refresh() read, for the next transport set.
+        self._fresh: Optional[Dict[str, Any]] = None
+
+    async def refresh(self) -> None:
+        """Have the next transport set's figures taken just before."""
+        s = self.session
+        self._fresh = (await refresh_path_stats((s,))).get(id(s))
 
     def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
         s = self.session
@@ -277,7 +285,9 @@ class SessionSets:
                 transport]
 
     def _transport(self, now_ms: int) -> Dict[str, Any]:
-        pq = self.session._path_stats()
+        pq, self._fresh = self._fresh, None
+        if pq is None:
+            pq = self.session._path_stats()
         counters = tuple(pq.get(k) or 0 for k in (
             'bytes_sent', 'bytes_received', 'lost'))
         if pq:
@@ -505,8 +515,11 @@ class AnalyticsReporter(PublishedTrack):
             if self._note_paused(not self.producing):
                 await self._kick.wait()
                 continue
-            now_ms = int(time.time() * 1000)
+            refresh = getattr(self.collect, 'refresh', None)
             try:
+                if refresh is not None:
+                    await refresh()
+                now_ms = int(time.time() * 1000)
                 payload = json.dumps(self.report(now_ms),
                                      separators=(',', ':')).encode()
             except Exception:
