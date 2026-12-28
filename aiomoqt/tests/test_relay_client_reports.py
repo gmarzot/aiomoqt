@@ -35,6 +35,7 @@ from aiomoqt.types import MOQTRequestError, RequestErrorCode
 from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import get_log_level, set_log_level
 
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import REPORT_SCOPE, Collector
 from aiomoqt.tests._procs import ENV, REPO, free_udp_port
@@ -216,6 +217,7 @@ async def test_reports_reach_the_collector_once_each(use_quic, draft, uid,
         assert not [a for _, a in c.events("SUBSCRIBE")
                     if a["status"] == "error"]
     bodies = [body.decode() for body in served[a]]
+    cddl.check_reports(map(json.loads, bodies), cddl.API)
     assert len(bodies) == REPORTS and not served[b]
     assert collections.Counter(body for _, body in records) == \
         collections.Counter(bodies)
@@ -686,6 +688,7 @@ def _check_own(body, own):
     """A client report: its reporter, and the sets the relay asked for that
     the client has."""
     report = json.loads(body)
+    check_shape(report)
     assert report["reporter"] == {"id": own.reporter_id}
     types = [s["type"] for s in report["sets"]]
     assert types[:2] == ["session", "transport"]
@@ -786,7 +789,9 @@ async def test_a_refused_publish_is_not_offered_again(use_quic, monkeypatch):
                 connect(_own()) as a:
             end = _end(connect, a)
             end.report_request = {**_asking(200),
-                                  "connectionURI": "moqt://elsewhere:4443"}
+                                  "connectionURI": "moqt://elsewhere:4443",
+                                  "namespace": ["analytics"],
+                                  "trackName": "analytics"}
             viewer = await _Viewer(a).follow()
             await viewer.next(3, 0.2)
             assert not offers and a.peer_report_request is not None

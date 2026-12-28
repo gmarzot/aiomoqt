@@ -10,6 +10,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.media.catalog import Catalog, CatalogTrack
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests._procs import free_udp_port
 from aiomoqt.tests.test_pub_media_frindell import _argv
@@ -57,6 +58,7 @@ def test_pub_media_entry_matches(monkeypatch, uri):
     argv = ['--analytics'] + (['--analytics-collector', uri] if uri else [])
     t = pub_media._analytics_track(_args(monkeypatch, '-N', 'a/b', *argv))
     assert t.to_dict() == _entry('a/b', uri)
+    cddl.check_catalog_track(t.to_dict())
 
 
 # -- flags ---------------------------------------------------------------------
@@ -144,6 +146,7 @@ async def test_every_published_catalog_asks_for_reports(monkeypatch,
     ns, live = await _published(monkeypatch, use_quic, *argv)
     for c in live:
         assert c['publishTracks'] == [_entry(ns, uri)], c
+        cddl.check_catalog_track(c['publishTracks'][0])
         assert [t['name'] for t in c['tracks']] == ['audio']
 
 

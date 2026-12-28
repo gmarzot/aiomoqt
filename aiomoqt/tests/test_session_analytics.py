@@ -3,7 +3,9 @@
 import asyncio
 import contextlib
 import gc
+import importlib
 import json
+import math
 import random
 import re
 import socket
@@ -36,6 +38,7 @@ from aiomoqt.types import (
     ParamType, RequestErrorCode,
 )
 
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port, stop, wait_for
 from aiomoqt.tests.test_fanout import _Session as _Recording
@@ -52,150 +55,19 @@ _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
 
 # -- the drafts' CDDL ---------------------------------------------------
 
-def _uint(v):
-    return type(v) is int and v >= 0
-
-
-def _number(v):
-    return type(v) in (int, float)
-
-
-def _text(v):
-    return type(v) is str
-
-
-def _bool(v):
-    return type(v) is bool
-
-
-def _texts(v):
-    return type(v) is list and all(map(_text, v))
-
-
-def _one_of(*values):
-    return lambda v: v in values
-
-
-def _matches(pattern):
-    return lambda v: _text(v) and re.fullmatch(pattern, v) is not None
-
-
-def _histogram(v):
-    assert type(v) is dict, v
-    _conforms(v, {"count": _uint, "sum": _number}, {
-        "min": _number, "max": _number,
-        "bounds": lambda b: (type(b) is list and len(b) > 0
-                             and all(map(_number, b)) and b == sorted(b)),
-        "counts": lambda c: (type(c) is list and len(c) > 0
-                             and all(map(_uint, c)))})
-    assert ("bounds" in v) == ("counts" in v), v
-    if "bounds" in v:
-        assert len(v["counts"]) == len(v["bounds"]) + 1, v
-        assert sum(v["counts"]) == v["count"], v
-    return True
-
-
-def _counter_map(v):
-    """Pairs of key and count, keys ascending."""
-    return (type(v) is list
-            and all(type(p) is list and len(p) == 2 and _uint(p[1])
-                    for p in v)
-            and all(a[0] < b[0] for a, b in zip(v, v[1:])))
-
-
-_EXT_KEY = _matches(r"[a-z0-9-]+([.][a-z0-9-]+)+[.][A-Za-z][A-Za-z0-9-]*")
-_SET_COMMON = {"type": _text, "id": _text, "timestamp": _uint}
-_SET_OPTIONAL = {"sources": _uint, "observer": _one_of("self", "peer"),
-                 "ended": _bool}
-# draft-marzot-moq-client-analytics, and for `subscription` the members
-# draft-marzot-moq-relay-analytics adds.
-_CDDL = {
-    "session": {
-        "role": _one_of("client", "server"), "transportId": _text,
-        "version": _text, "binding": _one_of("quic", "webtransport"),
-        "state": _one_of("connecting", "established", "draining", "closed"),
-        "setupTime": _number, "startedAt": _uint, "goawayCount": _uint,
-        "sessionUid": _matches("[0-9a-f]{16}"), "peerReporterId": _text,
-        "errorCode": _uint, "reason": _text},
-    "transport": {
-        "sessionId": _text,
-        **dict.fromkeys((
-            "latestRtt", "minRtt", "smoothedRtt", "rttVar",
-            "availableBitrate", "totalCongestionBlockedTime",
-            "totalFlowBlockedTime"), _number),
-        **dict.fromkeys((
-            "bytesSent", "bytesReceived", "packetsSent", "packetsReceived",
-            "packetsLost", "congestionWindow", "bytesInFlight",
-            "maxDatagramSize", "streamsOpened", "activeStreams", "datagramsSent",
-            "datagramsReceived", "datagramsLost"), _uint)},
-    "subscription": {
-        "namespace": _texts, "trackName": _text, "sessionId": _text,
-        "trackId": _text, "requestId": _uint,
-        "state": _one_of("pending", "active", "done", "error"),
-        "paused": _bool, "priority": lambda v: _uint(v) and v <= 255,
-        "groupOrder": _one_of("ascending", "descending"),
-        "firstObjectTime": _number, "totalPauseTime": _number,
-        "repairRequestCount": _uint, "errorCode": _uint, "reason": _text,
-        **dict.fromkeys((
-            "objectsSent", "bytesSent", "objectsDropped", "bytesDropped",
-            "objectsExpired", "bytesExpired", "queuedObjects", "queuedBytes",
-            "deliveryStallCount"), _uint),
-        **dict.fromkeys(("totalDeliveryStallTime",
-                         "deliveryStallThreshold"), _number)},
-    "requests": {
-        "sessionId": _text,
-        **dict.fromkeys(("count", "succeeded", "failed", "cancelled",
-                         "active"), _uint),
-        "responseTime": _histogram,
-        "errorCodes": lambda v: _counter_map(v) and all(
-            _uint(k) for k, _ in v)},
-}
-# Members a set of the type must have.
-_REQUIRED = {"requests": {"kind": _text,
-                          "direction": _one_of("outgoing", "incoming")}}
-_REPORT = {"version": _text, "reporter": lambda v: type(v) is dict,
-           "generatedAt": _uint, "sets": lambda v: type(v) is list}
-_REPORTER = {"id": _matches("[A-Za-z0-9._-]{1,64}")}
-_REPORT_REQUEST = {
-    "metricSets": lambda v: _texts(v) and len(v) > 0,
-    "reportInterval": _uint, "deltaReports": _bool, "connectionURI": _text,
-    "namespace": _texts, "trackName": _text,
-    "authInfo": lambda v: type(v) is dict}
-
-
-def _conforms(value, required, optional):
-    rules = {**required, **optional}
-    assert set(required) <= set(value), value
-    assert all(k in rules or _EXT_KEY(k) for k in value), value
-    assert all(rules[k](v) for k, v in value.items() if k in rules), value
-
-
 def check_shape(report):
-    """`report`, its request and its reporter conform to the drafts' CDDL;
-    its sets are not looked at."""
-    _conforms(report, _REPORT, {"sequence": _uint,
-                                "guidance": lambda v: type(v) is dict,
-                                "reportRequest": lambda v: type(v) is dict})
-    if "reportRequest" in report:
-        _conforms(report["reportRequest"], {}, _REPORT_REQUEST)
-    _conforms(report["reporter"], _REPORTER, {
-        "relay": lambda v: v is True, "displayName": _text,
-        "userId": _text, "client": lambda v: type(v) is dict,
-        "location": lambda v: type(v) is dict})
+    """A client's report on its own track conforms to -00."""
+    cddl.check(report, cddl.API)
 
 
-def check_report(report):
-    """`report` conforms to the drafts' CDDL and holds only the sets a
-    relay may send its peer about their session; returns them by type."""
-    check_shape(report)
+def check_report(report, reporter=cddl.RELAY_SESSION):
+    """`report` conforms to -00 and holds only the sets of one session;
+    returns them by type."""
+    cddl.check(report, reporter)
     by_type = {"session": [], "transport": [], "subscription": [],
                "requests": []}
     for s in report["sets"]:
-        _conforms(s, {**_SET_COMMON, **_REQUIRED.get(s["type"], {})},
-                  {**_SET_OPTIONAL, **_CDDL[s["type"]]})
         by_type[s["type"]].append(s)
-    ids = [s["id"] for s in report["sets"]]
-    assert len(set(ids)) == len(ids)
     (own,) = by_type["session"]
     if by_type["transport"]:
         (transport,) = by_type["transport"]
@@ -219,8 +91,8 @@ def _watched(report):
                   for s in check_report(report)["subscription"])
 
 
-def _own(report):
-    return check_report(report)["session"][0]
+def _own(report, reporter=cddl.RELAY_SESSION):
+    return check_report(report, reporter)["session"][0]
 
 
 @pytest.mark.parametrize("change", [
@@ -244,7 +116,17 @@ def _own(report):
     lambda r: r["reporter"].update(role="relay"),
     lambda r: r["reporter"].update(relay=False),
     lambda r: r["reporter"].update(id="a/b"),
+    lambda r: r["reporter"].pop("relay"),
     lambda r: r.pop("generatedAt"),
+    lambda r: r.update(guidance={}),
+    lambda r: r.update(version="draft-01"),
+    lambda r: r.update(reportRequest={"namespace": ["a"], "trackName": "t"}),
+    lambda r: r["sets"][0].update(transportId="subscription:1:2"),
+    lambda r: r["sets"][1].update(smoothedRtt=math.nan),
+    lambda r: r["sets"][2].update(errorCode=4),
+    lambda r: r["sets"][2].update(deliveryStallCount=1),
+    lambda r: r["sets"][2].update(sessionId="session:9"),
+    lambda r: r["sets"].append(dict(r["sets"][1])),
 ])
 def test_the_checker_rejects(change):
     report = AnalyticsTrack(_fake_session(
@@ -258,6 +140,228 @@ def test_the_checker_rejects(change):
     change(report)
     with pytest.raises((AssertionError, KeyError)):
         check_report(report)
+
+
+def _every():
+    """A relay's report with a set of each type the drafts define."""
+    hist = {"count": 2, "sum": 0.3, "min": 0.1, "max": 0.2,
+            "bounds": [0.1, 0.5], "counts": [1, 1, 0]}
+    ns = {"namespace": ["live", "show"], "trackName": "video"}
+    common = {"timestamp": 1000}
+    return {"version": "draft-00", "generatedAt": 1001, "sequence": 0,
+            "reporter": {"id": "edge-1.0123abcd", "relay": True,
+                         "displayName": "Édge 1"},
+            "sets": [{**common, **s} for s in (
+                {"type": "session", "id": "session:1", "role": "server",
+                 "transportId": "transport:1", "state": "closed",
+                 "ended": True, "errorCode": 3, "reason": "bye"},
+                {"type": "transport", "id": "transport:1",
+                 "sessionId": "session:1", "bytesSent": 10, "minRtt": 0.02},
+                {"type": "requests", "id": "requests:1:subscribe:incoming",
+                 "kind": "subscribe", "direction": "incoming",
+                 "sessionId": "session:1", "count": 2, "failed": 2,
+                 "responseTime": hist, "errorCodes": [[4, 1], [16, 1]]},
+                {"type": "outbound-track", "id": "outbound-track:1:4", **ns,
+                 "sessionId": "session:1", "deliveryMode": "mixed",
+                 "priority": 7, "objectsSentByPriority": [[7, 9]],
+                 "largestLocation": {"group": 3, "object": 0}},
+                {"type": "inbound-track", "id": "inbound-track:1:6", **ns,
+                 "sessionId": "session:1", "objectsReceived": 9,
+                 "interarrival": {"count": 0, "sum": 0}},
+                {"type": "subscription", "id": "subscription:1:4", **ns,
+                 "sessionId": "session:1", "trackId": "outbound-track:1:4",
+                 "requestId": 4, "state": "done", "deliveryStallCount": 0,
+                 "deliveryStallThreshold": 2.0},
+                {"type": "media-source", "id": "media-source:1:video",
+                 "trackId": "outbound-track:1:4", "kind": "video"},
+                {"type": "inbound-media", "id": "inbound-media:1:video",
+                 "trackId": "inbound-track:1:6", "jitter": 0.001},
+                {"type": "playback", "id": "playback:1",
+                 "trackIds": ["inbound-track:1:6"], "state": "stalled"},
+                {"type": "environment", "id": "environment:1",
+                 "cpuPressure": "fair", "totalBlockedTime": 0.5},
+                {"type": "relay", "id": "relay:1", "cpuCapacity": 1.5,
+                 "net.marzresearch.aiomoqt.analyticsLevel": 0},
+                {"type": "relay-track", "id": "relay-track:live/show",
+                 "namespace": ["live", "show"], "source": "publisher",
+                 "sourceId": "session:1"},
+                {"type": "relay-link", "id": "relay-link:hub",
+                 "state": "down"},
+                {"type": "com.example.custom", "id": "x:1", "any": [1]})]}
+
+
+def _found(reports, reporter=cddl.RELAY_OTLP):
+    return {(v.rule, v.where, v.member)
+            for v in cddl.found_in(reports, reporter)}
+
+
+# A media-source or inbound-media set obeying the CDDL misses the names
+# every set of one track MUST carry (A1).
+_A1 = {("track-names", t, k) for t in ("media-source", "inbound-media")
+       for k in ("namespace", "trackName")}
+
+
+def _at(report, set_id):
+    return next(s for s in report["sets"] if s["id"] == set_id)
+
+
+@pytest.mark.parametrize("rule, change", [
+    ("type", lambda r: _at(r, "transport:1").update(bytesSent=True)),
+    ("type", lambda r: _at(r, "session:1").update(binding="tcp")),
+    ("type", lambda r: _at(r, "playback:1").update(trackIds="a")),
+    ("type", lambda r: _at(r, "outbound-track:1:4").update(priority=256)),
+    ("type", lambda r: _at(r, "outbound-track:1:4").update(
+        largestLocation={"group": 1})),
+    ("type", lambda r: r["reporter"].update(displayName="")),
+    ("type", lambda r: r["reporter"].update(displayName="a\u200bb")),
+    ("type", lambda r: r["reporter"].update(location={"country": "us"})),
+    ("undefined", lambda r: _at(r, "relay:1").update(load=1)),
+    ("undefined", lambda r: _at(r, "relay:1").update(
+        **{"Example.com.x": 1})),
+    ("undefined", lambda r: r["reporter"].update(client={"cpu": "x"})),
+    ("required", lambda r: _at(r, "playback:1").pop("timestamp")),
+    ("required", lambda r: _at(r, "requests:1:subscribe:incoming").pop(
+        "direction")),
+    ("required", lambda r: _at(r, "subscription:1:4").pop(
+        "deliveryStallThreshold")),
+    ("required", lambda r: r["reporter"].update(location={})),
+    ("set-type", lambda r: r["sets"].append(
+        {"type": "custom", "id": "c", "timestamp": 1})),
+    ("json", lambda r: _at(r, "x:1").update(any=[2 ** 60])),
+    ("version", lambda r: r.update(version="draft-01")),
+    ("relay", lambda r: r["reporter"].pop("relay")),
+    ("placement", lambda r: r.update(reportRequest={})),
+    ("track-names", lambda r: _at(r, "inbound-track:1:6").pop("trackName")),
+    ("track-names", lambda r: _at(r, "relay-track:live/show").pop(
+        "namespace")),
+    ("with-ended", lambda r: _at(r, "session:1").pop("ended")),
+    ("priority", lambda r: _at(r, "outbound-track:1:4").update(
+        objectsSentByPriority=[[7, 9], [9, 1]])),
+    ("histogram", lambda r: _at(r, "requests:1:subscribe:incoming")[
+        "responseTime"].update(counts=[1, 1])),
+    ("histogram", lambda r: _at(r, "requests:1:subscribe:incoming")[
+        "responseTime"].update(counts=[1, 0, 0])),
+    ("histogram", lambda r: _at(r, "requests:1:subscribe:incoming")[
+        "responseTime"].update(bounds=[0.5, 0.1])),
+    ("histogram", lambda r: _at(r, "inbound-track:1:6")[
+        "interarrival"].update(bounds=[1])),
+    ("counter-map", lambda r: _at(r, "requests:1:subscribe:incoming").update(
+        errorCodes=[[16, 1], [4, 1]])),
+    ("counter-map", lambda r: _at(r, "requests:1:subscribe:incoming").update(
+        errorCodes=[[4, 2], [16, 0]])),
+    ("id", lambda r: r["sets"].append(dict(_at(r, "relay:1")))),
+    ("reference", lambda r: _at(r, "subscription:1:4").update(
+        trackId="media-source:1:video")),
+    ("reference", lambda r: _at(r, "relay-track:live/show").update(
+        sourceId="transport:1")),
+])
+def test_the_validator_finds(rule, change):
+    report = _every()
+    assert _found([report]) == _A1
+    change(report)
+    assert rule in {v[0] for v in _found([report]) - _A1}
+
+
+def test_a1_names_break_the_cddl_and_their_absence_the_must():
+    report = _every()
+    for t in ("media-source", "inbound-media"):
+        next(s for s in report["sets"] if s["type"] == t).update(
+            namespace=["live", "show"], trackName="video")
+    assert _found([report]) == {("undefined", t, k)
+                                for _, t, k in _A1}
+
+
+def _open(report):
+    """`report` with its session set not ended."""
+    for k in ("ended", "errorCode", "reason"):
+        _at(report, "session:1").pop(k)
+    return report
+
+
+@pytest.mark.parametrize("rule, change", [
+    ("after-ended", lambda a, b: _at(a, "transport:1").update(ended=True)),
+    ("counter", lambda a, b: _at(b, "transport:1").update(bytesSent=9)),
+    ("counter", lambda a, b: _at(b, "environment:1").update(
+        totalBlockedTime=0.4)),
+    ("counter", lambda a, b: _at(b, "requests:1:subscribe:incoming")[
+        "responseTime"].update(count=1, counts=[1, 0, 0])),
+    ("counter", lambda a, b: _at(b, "requests:1:subscribe:incoming").update(
+        errorCodes=[[16, 1]])),
+    ("bounds", lambda a, b: _at(b, "requests:1:subscribe:incoming")[
+        "responseTime"].update(bounds=[0.1, 0.25])),
+    ("sequence", lambda a, b: b.update(sequence=0)),
+    ("id", lambda a, b: _at(b, "relay-link:hub").update(type="relay")),
+])
+def test_the_validator_finds_across_reports(rule, change):
+    first, then = _open(_every()), _open(_every())
+    then.update(generatedAt=2001, sequence=1)
+    assert _found([first, then]) == _A1
+    change(first, then)
+    assert rule in {v[0] for v in _found([first, then]) - _A1}
+
+
+def test_the_relay_view_holds_one_session_alone():
+    report = AnalyticsTrack(_fake_session(
+        full=True, sets=[_SUBSCRIPTION],
+        request_stats=_request_stats())).report(1000)
+    assert _found([report], cddl.RELAY_SESSION) == set()
+    for change in (
+            lambda r: r["sets"].append({"type": "relay-link", "id": "l",
+                                        "timestamp": 1}),
+            lambda r: r["sets"].append({"type": "environment", "id": "e",
+                                        "timestamp": 1}),
+            lambda r: r["sets"][1].update(sessionId="session:2"),
+            lambda r: r["sets"][2].pop("sessionId"),
+            lambda r: r["sets"].pop(0)):
+        changed = json.loads(json.dumps(report))
+        change(changed)
+        assert "scope" in {v[0] for v in _found([changed],
+                                                 cddl.RELAY_SESSION)}
+
+
+def test_a_clients_request_names_no_collection_point():
+    report = AnalyticsTrack(_fake_session(_is_client=True)).report(1)
+    for request in ({"connectionURI": "moqt://c/", "namespace": ["a"],
+                     "trackName": "t"}, {"authInfo": {}}):
+        report["reportRequest"] = request
+        assert "placement" in {v[0] for v in _found([report], cddl.API)}
+        assert _found([report], cddl.RELAY_SESSION) <= {
+            ("relay", "reporter", "relay")}
+    report["reportRequest"] = {"connectionURI": "moqt://c/"}
+    assert ("required", "reportRequest", "trackName") in _found(
+        [report], cddl.RELAY_SESSION)
+
+
+def test_allowed_entries_name_members():
+    for a in cddl.ALLOWED:
+        assert a.rule in cddl._RULES and a.members and all(a.members), a
+        assert set(a.reporters) <= set(cddl.REPORTERS), a
+        assert re.fullmatch(r"[AG][0-9]+", a.ref), a
+
+
+@pytest.mark.parametrize("entry, reporter, member", [
+    (a, r, m) for a in cddl.ALLOWED for r in a.reporters for m in a.members],
+    ids=lambda x: x if isinstance(x, str) else f"{x.ref}-{x.where}")
+async def test_each_allowed_violation_still_occurs(entry, reporter, member):
+    """An entry whose violation is gone is deleted or narrowed."""
+    module, name = cddl.PROBES[reporter].split(":")
+    reports = getattr(importlib.import_module(module), name)()
+    assert any(entry.covers(v, reporter) and v.member == member
+               for v in cddl.found_in(reports, reporter)), (
+        f"{entry.ref} {entry.where}.{member} no longer occurs in "
+        f"{reporter} reports: delete or narrow its ALLOWED entry")
+
+
+def probe_relay_session():
+    """The relay's view of a session serving a track whose name is not
+    UTF-8."""
+    session = _fake_session(full=True, session_uid=7,
+                            request_stats=_request_stats())
+    d = relay._Downstream(session, 2, 2)
+    d.key = ((b"a",), b"\xff")
+    session._prio_holders = {d: 0}
+    session._session.session_analytics.sets = relay._subscription_sets
+    return [AnalyticsTrack(session).report(1000)]
 
 
 # -- admission ----------------------------------------------------------
@@ -335,8 +439,8 @@ _PQ = {"bytes_sent": 5000, "bytes_received": 700, "lost": 3, "sent": 90,
        "rtt_variant": 500, "cwin": 30000, "bytes_in_transit": 1200,
        "pacing_rate": 250000, "cc_param": 999999}
 _SUBSCRIPTION = {"type": "subscription", "id": "subscription:1:2",
-                 "timestamp": 1000, "sessionId": "session:1",
-                 "requestId": 2, "paused": False}
+                 "timestamp": 1000, "namespace": ["a"], "trackName": "t",
+                 "sessionId": "session:1", "requestId": 2, "paused": False}
 
 
 def _request_stats():
@@ -792,8 +896,8 @@ async def test_a_delivery_tells_a_stopped_group():
 _take = _MOQTSessionMixin.set_peer_report_request
 
 
-def _types(report):
-    check_report(report)
+def _types(report, reporter=cddl.RELAY_SESSION):
+    check_report(report, reporter)
     return [s["type"] for s in report["sets"]]
 
 
@@ -832,8 +936,7 @@ def _kinds(report):
     return [s["type"] for s in report["sets"]]
 
 
-_PLAYBACK = {"type": "playback", "id": "playback:1:2", "timestamp": 1000,
-             "sessionId": "session:1"}
+_PLAYBACK = {"type": "playback", "id": "playback:1:2", "timestamp": 1000}
 _INBOUND = {"type": "inbound-track", "id": "inbound-track:1:2",
             "timestamp": 1000, "sessionId": "session:1"}
 
@@ -1003,7 +1106,7 @@ async def test_a_withdrawn_offer_carries_only_our_request():
     offer, served = AnalyticsOffer(session), AnalyticsTrack(session)
     asked = {"metricSets": ["transport"], "reportInterval": 4000}
     _take(session, asked)
-    assert _types(offer.report(1)) == ["session", "transport"]
+    assert _types(offer.report(1), cddl.API) == ["session", "transport"]
     assert offer.interval == 4
     _take(session, {})
     for _ in range(2):
@@ -1011,9 +1114,9 @@ async def test_a_withdrawn_offer_carries_only_our_request():
         check_shape(bare)
         assert bare["sets"] == [] and bare["reportRequest"] == mine
         assert offer.interval == REPORT_INTERVAL_S and offer._sets == 0
-    assert _types(served.report(2)) == _ALL
+    assert _types(served.report(2), cddl.API) == _ALL
     _take(session, asked)
-    assert _types(offer.report(3)) == ["session", "transport"]
+    assert _types(offer.report(3), cddl.API) == ["session", "transport"]
 
 
 async def test_the_reporter_is_a_relay_only_as_the_server():
@@ -1022,7 +1125,7 @@ async def test_the_reporter_is_a_relay_only_as_the_server():
         "id": serve.reporter_id, "relay": True}
     client = AnalyticsTrack(_fake_session(serve=serve, _is_client=True))
     assert client.reporter == {"id": serve.reporter_id}
-    check_report(client.report(1))
+    check_report(client.report(1), cddl.API)
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -1034,8 +1137,7 @@ async def test_a_clients_session_set_has_its_lifetime_members(full):
     client = AnalyticsTrack(_fake_session(full=full, _is_client=True,
                                           **lifetime))
     report = client.report(1)
-    check_report(report)
-    own = _own(report)
+    own = _own(report, cddl.API)
     assert (own["startedAt"], own["goawayCount"]) == (1_797_800_000_123, 1)
     relay = AnalyticsTrack(_fake_session(full=full, **lifetime))
     assert not {"startedAt", "goawayCount"} & set(_own(relay.report(1)))
@@ -1091,6 +1193,8 @@ class _Viewer:
         self.objects, self.datagrams = [], []
         self.media = 0
         self.track = None
+        self._checked = cddl.Reports(cddl.RELAY_SESSION)
+        self._seen = 0
 
     async def follow(self):
         self.track = SubscribedTrack(self.session, ".session", "analytics",
@@ -1126,7 +1230,14 @@ class _Viewer:
         want = len(self.reports) + count
         await _until(lambda: len(self.reports) >= want,
                      3 + 2 * interval * count)
+        self.check()
         return self.reports[-1]
+
+    def check(self):
+        """The reports so far conform to -00, one after another."""
+        for report in self.reports[self._seen:]:
+            self._checked.check(report)
+        self._seen = len(self.reports)
 
 
 async def _until(cond, timeout=6.0):
@@ -1635,7 +1746,9 @@ async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
                        sets="full") as connect,
                 connect() as s1, connect() as s2):
         connect.server.session_analytics.sets = (
-            lambda *_: [dict(_SUBSCRIPTION), dict(_PLAYBACK)])
+            lambda s, n, now: [dict(_SUBSCRIPTION, id=f"subscription:{n}:2",
+                                    sessionId=f"session:{n}"),
+                               dict(_PLAYBACK)])
         viewers = [await _Viewer(s).follow() for s in (s1, s2)]
         await asyncio.gather(*(v.next(1, 0.1) for v in viewers))
         asked = (["playback"], ["transport", "subscription"])
