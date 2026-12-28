@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `aiomoqt-relay --gc-freeze SECONDS` (off by default) freezes the heap on that period, so full GC passes walk only what the relay made since, and runs one full pass after 5 minutes without a subscriber; the deploy relay.toml sets 10.
 - A closed session's session-analytics report tracks (aiomoqt-relay's and the client's) let go of it at once: they left the session in a reference cycle that only a full GC pass freed, so viewers coming and going made long GC passes and event-loop stalls.
 - `pub_server --fanout` serves every subscriber from one shared track, each object made once and sent through a lane per subscriber (as `loopback_bench --fanout`); `pub_server` also takes `--workers N` (picoquic worker threads, as aiomoqt-relay's) and the grid's `--batching`.
 - Log lines read `LEVEL: TAG[ qualifier]: message` (`INFO:`, no padding): the message starts with what happened, tracks print as `<namespace> track=<name>` instead of byte tuples, and aiomoqt-relay's GC warnings are `RELAY gc:`.
