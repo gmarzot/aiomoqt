@@ -1320,9 +1320,9 @@ async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
             # The first report can land before the SUBSCRIBE returns.
             assert len(v.datagrams) >= 2 and all(v.datagrams)
         limit = _server_side(connect, big).datagram_max_payload()
-        # Its requests sets would take it past a datagram.
+        # Full sets would take it past a datagram.
         _server_side(connect, small).set_peer_report_request(
-            {"metricSets": ["transport", "subscription"]})
+            {"metricSets": ["subscription"]})
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
         await _until(lambda: len(_watched(big.reports[-1])) == 2)
