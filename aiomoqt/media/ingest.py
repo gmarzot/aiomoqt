@@ -245,6 +245,8 @@ class IngestTrack:
         self._dur = 0
         self._tb = Fraction(0)
         self._limit = self._span = self._mux_shift = 0
+        self._anchor: Optional[int] = None  # last demuxed dts, and packets since
+        self._since = 0
         self.width = self.height = self.fps = None
         self.samplerate = self.channels = None
         if kind == 'video':
@@ -271,6 +273,23 @@ class IngestTrack:
         self._group = -1
         self._started = kind != 'video'  # video opens on a key frame
         self._closed = False
+
+    def stamp(self, packet) -> bool:
+        """Time an untimed audio packet one frame per packet on from the
+        last timed one; False if it stays untimed. FFmpeg's TS demuxer can
+        leave the frames it splits out of a stream's first PES untimed."""
+        if packet.dts is not None:
+            self._anchor, self._since = packet.dts, 0
+            return True
+        ctx = self.stream.codec_context
+        if self.kind != 'audio' or self._anchor is None or not (
+                ctx.frame_size and ctx.sample_rate):
+            return False
+        self._since += 1
+        packet.dts = packet.pts = self._anchor + round(
+            Fraction(self._since * ctx.frame_size, ctx.sample_rate)
+            / Fraction(packet.time_base))
+        return True
 
     def push(self, packet) -> List[_RawChunk]:
         """Mux one demuxed packet; returns the chunks it completed (the
@@ -472,8 +491,8 @@ _Source = Tuple[Iterator, Dict[int, 'IngestTrack']]
 
 def _merge(sources: List[_Source]) -> Iterator[Tuple['IngestTrack', object]]:
     """(track, packet) from several demuxers, earliest decode time first,
-    one packet of lookahead each. A source whose track map empties is no
-    longer read."""
+    one packet of lookahead each, untimed audio timed (IngestTrack.stamp).
+    A source whose track map empties is no longer read."""
     heap: list = []
     order = itertools.count()
 
@@ -483,7 +502,7 @@ def _merge(sources: List[_Source]) -> Iterator[Tuple['IngestTrack', object]]:
             if not tracks:
                 return
             track = tracks.get(p.stream.index)
-            if track is None or p.dts is None:
+            if track is None or not track.stamp(p):
                 continue
             key = p.dts * Fraction(p.time_base) + track.offset
             heapq.heappush(heap, (key, next(order), i, track, p))

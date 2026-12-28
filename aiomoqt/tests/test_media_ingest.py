@@ -97,7 +97,8 @@ async def test_cancelled_open_stops_the_ingest_thread(monkeypatch):
 # -- fixtures -----------------------------------------------------------
 
 def _write_variant(root: str, name: str, segment_type: str, rung, *,
-                   single_file=False, offset=0, segment_options=None) -> str:
+                   single_file=False, offset=0, segment_options=None,
+                   mux_options=None) -> str:
     """One HLS VOD variant (H.264 + AAC muxed, 1 s segments, B-frames),
     timestamps `offset` seconds in; returns its media playlist."""
     av = load_av()
@@ -113,6 +114,7 @@ def _write_variant(root: str, name: str, segment_type: str, rung, *,
         opts['hls_fmp4_init_filename'] = f"{name}_init.mp4"
     if segment_options:
         opts['hls_segment_options'] = segment_options
+    opts.update(mux_options or {})
     out = av.open(os.path.join(root, f"{name}.m3u8"), 'w', format='hls',
                   options=opts)
     v = out.add_stream('libx264', rate=_FPS, options={
@@ -541,6 +543,26 @@ async def test_hls_discontinuity_mark_rebases_a_small_jump(tmp_path, caplog):
     video = chunks['video']
     assert len(video) == 2 * _SECONDS * _FPS
     assert [c.group_id for c in video if c.key] == list(range(2 * _SECONDS))
+
+
+async def test_hls_ts_audio_packed_per_pes_keeps_every_frame(tmp_path):
+    """TS audio packed several frames per PES, as the ffmpeg CLI muxes it
+    (-muxdelay 0.7): every AAC frame is one chunk, the first PES's
+    included, a frame apart from the first chunk on, as FFmpeg reads it."""
+    _write_variant(str(tmp_path), 'v', 'mpegts', _RUNGS[1],
+                   mux_options={'max_delay': '700000'})
+    origin = _Origin(tmp_path, entry='v.m3u8')
+    try:
+        ingest = await _open(origin.url, 'best')
+        chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    expected = _source_pts(str(tmp_path / 'v.m3u8'), ingest)['audio']
+    audio = chunks['audio']
+    assert len(audio) == len(expected) > _SECONDS * 40
+    frame = Fraction(1024, 48000)
+    steps = [Fraction(b.time_us - a.time_us, 1_000_000) for a, b in zip(audio, audio[1:])]
+    assert all(abs(s - frame) <= Fraction(1, 10_000) for s in steps)
 
 
 async def test_hls_init_change_to_another_config_ends_the_feed(ladders, caplog):
