@@ -461,6 +461,30 @@ def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
     return msg
 
 
+class _FirstObject:
+    """An alias's object handler until its first object: calls the
+    session's first-object hook, then puts the handler back. A class, not
+    a closure, so a replaced one is freed at once, without a GC pass."""
+
+    __slots__ = ("session", "alias", "callback")
+
+    def __init__(self, session: Any, alias: int, callback: Callable):
+        self.session, self.alias, self.callback = session, alias, callback
+
+    def __call__(self, *args: Any) -> None:
+        s, alias = self.session, self.alias
+        hooks = s._first_object_hooks
+        hook = hooks.pop(alias, None) if hooks else None
+        if s._object_handlers.get(alias) is self:
+            s._object_handlers[alias] = self.callback
+        if hook is not None:
+            try:
+                hook()
+            except Exception:
+                logger.debug("first-object hook raised", exc_info=True)
+        self.callback(*args)
+
+
 class _MOQTSessionMixin:
     """MoQT session methods. Mix with an aiopquic transport base —
     QuicConnectionProtocol for raw QUIC, WebTransportSession (via
@@ -1139,6 +1163,10 @@ class _MOQTSessionMixin:
     def unregister_object_handler(self, track_alias: int) -> None:
         self._object_handlers.pop(track_alias, None)
         self._discard_early_objects(track_alias)
+        if self._first_object_hooks:
+            self._first_object_hooks.pop(track_alias, None)
+        if self._rx_tallies:
+            self._rx_tallies.pop(track_alias, None)
 
     def _bind_object_handler(self, alias: int, callback: Callable) -> None:
         """Bind `callback` to the alias and replay its held objects."""
@@ -1181,18 +1209,7 @@ class _MOQTSessionMixin:
             self._object_handlers[alias] = self._noting_first(alias, bound)
 
     def _noting_first(self, alias: int, callback: Callable) -> Callable:
-        def first(*args):
-            hooks = self._first_object_hooks
-            hook = hooks.pop(alias, None) if hooks else None
-            if self._object_handlers.get(alias) is first:
-                self._object_handlers[alias] = callback
-            if hook is not None:
-                try:
-                    hook()
-                except Exception:
-                    logger.debug("first-object hook raised", exc_info=True)
-            callback(*args)
-        return first
+        return _FirstObject(self, alias, callback)
 
     def _tally_streams(self, alias: int, tally: Any) -> None:
         """Count the subgroup streams of received track `alias` in

@@ -3003,7 +3003,8 @@ class SubscribedTrack(Track):
         self.subscriber_priority = MOQT_DEFAULT_PRIORITY
         self.subscribed_at = None
         if self.session._profile.publish_ok_expires_only:
-            order = (pub_msg.parameters or {}).get(ParamType.GROUP_ORDER)
+            order = (getattr(pub_msg, "parameters", None) or {}).get(
+                ParamType.GROUP_ORDER)
             if order not in _ORDERS:
                 order = publisher_group_order(pub_msg)
         else:
