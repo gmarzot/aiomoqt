@@ -33,9 +33,12 @@ broadcast is audio only, a synthesized tone. `--mp4` repeats for several video t
   `--rendition best` (default) takes the top video rendition; `all` takes every rendition as one
   catalog alternate group (experimental: renditions are fetched in turn, so large ladders fall
   behind real time). DASH manifests are parsed here, not by FFmpeg: SegmentTemplate with
-  `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs, one Period, UTCTiming. Each DASH
+  `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs, UTCTiming. Each DASH
   segment is one group, numbered by the segment, so equal groups of the renditions align.
-  Not supported: SegmentBase and encrypted HLS or DASH.
+  Periods are followed in turn on one timeline, group numbers running on; a Period with another
+  codec config or timescale ends its track with a WARNING. An HLS discontinuity (timestamps that
+  go back, or ahead by more than 1 s) is re-based: every track runs on where it stopped, and the
+  new content keeps its audio/video offset. Not supported: SegmentBase and encrypted HLS or DASH.
 
 Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -bf 0`.
 

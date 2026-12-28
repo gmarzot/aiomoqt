@@ -5,8 +5,11 @@ consumes as a file.
 PyAV's wheels carry no DASH demuxer (FFmpeg's needs libxml2, which they
 leave out), so the manifest is parsed here with the stdlib XML parser.
 Supported: SegmentTemplate with $Number$ or $Time$ (SegmentTimeline),
-SegmentList, static and dynamic MPDs, one Period, UTCTiming. Not
-supported: SegmentBase (indexed single file), encrypted representations.
+SegmentList, static and dynamic MPDs, UTCTiming, and Periods in turn: a
+feed moves to its representation's counterpart in the next Period, whose
+media times it shifts onto the first Period's, as long as the codec
+config and timescale stay the same. Not supported: SegmentBase (indexed
+single file), encrypted representations.
 
 Network, clock and sleep are injected: `fetch(url, byte_range) -> bytes`.
 """
@@ -24,6 +27,7 @@ from fractions import Fraction
 from typing import Callable, Deque, List, Optional, Tuple
 
 from ..utils.logger import get_logger
+from .cmaf import init_sample_description, init_timescale, shift_decode_times
 
 logger = get_logger(__name__)
 
@@ -145,6 +149,9 @@ class Representation:
     period_start: Fraction
     period_duration: Optional[Fraction]
     segment_base: bool = False
+    period_id: Optional[str] = None
+    aset_id: Optional[str] = None     # AdaptationSet@id
+    lang: Optional[str] = None
 
     @property
     def supported(self) -> bool:
@@ -186,7 +193,8 @@ class Representation:
                 t = start if start is not None else t
                 if r < 0:
                     nxt = entries[i + 1][0] if i + 1 < len(entries) else None
-                    stop = nxt if nxt is not None else (limit if limit is not None else end)
+                    stop = nxt if nxt is not None else min(
+                        (x for x in (limit, end) if x is not None), default=None)
                     if stop is None:
                         raise DashError("open-ended S@r=-1 without an end")
                     r = max(0, math.ceil((stop - t) / d) - 1)
@@ -215,11 +223,23 @@ class Representation:
             first, last = 0, math.ceil(self.period_duration * ts / d) - 1
         else:
             last = math.floor(live_edge * ts / d) - 1
+            if self.period_duration is not None:  # all of an ended Period
+                count = math.ceil(self.period_duration * ts / d)
+                last = count - 1 if live_edge >= self.period_duration else min(
+                    last, count - 1)
             first = max(0, last - _LIVE_WINDOW + 1)
         for k in range(first, last + 1):
             start = self.pto + k * d
             out.append(Segment(self.start_number + k, start, d))
         return out
+
+
+@dataclass
+class Period:
+    id: Optional[str]
+    start: Fraction                 # seconds into the presentation
+    duration: Optional[Fraction]
+    representations: List[Representation]
 
 
 @dataclass
@@ -231,7 +251,13 @@ class Mpd:
     suggested_presentation_delay: Optional[Fraction]
     location: Optional[str]
     utc_timing: List[Tuple[str, str]]
-    representations: List[Representation]
+    representations: List[Representation]   # the current Period's
+    periods: List[Period]
+
+    def period(self, period_id: Optional[str], start: Fraction) -> Optional[Period]:
+        """The Period with this id, or without one, this start."""
+        return next((p for p in self.periods if (
+            p.id == period_id if period_id is not None else p.start == start)), None)
 
 
 def _int(value, default=None):
@@ -274,9 +300,9 @@ def _segment_info(rep_id, base_url, templates, lists, bandwidth):
 
 
 def parse_mpd(xml: bytes, url: str, now: Optional[float] = None) -> Mpd:
-    """Parse an MPD fetched from `url`. Of several Periods, a static
-    presentation uses the first and a dynamic one the latest started by
-    `now` (Unix seconds)."""
+    """Parse an MPD fetched from `url`. `representations` are the current
+    Period's: a static presentation's first, a dynamic one's latest started
+    by `now` (Unix seconds)."""
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as e:
@@ -288,30 +314,43 @@ def parse_mpd(xml: bytes, url: str, now: Optional[float] = None) -> Mpd:
     if dynamic and ast is None:
         raise DashError("dynamic MPD without availabilityStartTime")
     mpd_url = _join_base(url, root)
-    periods, start = [], Fraction(0)
-    for p in _children(root, 'Period'):
+    elements, starts, start = _children(root, 'Period'), [], Fraction(0)
+    if not elements:
+        raise DashError("MPD has no Period")
+    for p in elements:
         start = parse_duration(p.get('start')) if p.get('start') else start
-        periods.append((start, p))
+        starts.append(start)
         dur = parse_duration(p.get('duration'))
         start = start + dur if dur is not None else start
-    if not periods:
-        raise DashError("MPD has no Period")
+    total = parse_duration(root.get('mediaPresentationDuration'))
+    periods = []
+    for i, (p, p_start) in enumerate(zip(elements, starts)):
+        p_dur = parse_duration(p.get('duration'))
+        if p_dur is None and i + 1 < len(elements):
+            p_dur = starts[i + 1] - p_start
+        if p_dur is None and total is not None:
+            p_dur = total - p_start
+        periods.append(Period(p.get('id'), p_start, p_dur, _period_representations(
+            p, _join_base(mpd_url, p), p_start, p_dur)))
+    current = periods[0]
     if dynamic:
         edge = Fraction((now if now is not None else time.time()) - ast)
-        candidates = [x for x in periods if x[0] <= edge] or periods[:1]
-        p_start, period = candidates[-1]
-    else:
-        p_start, period = periods[0]
-    if len(periods) > 1:
-        logger.warning("DASH: %d periods; following period %s only",
-                       len(periods), period.get('id'))
-    p_index = [p for _, p in periods].index(period)
-    p_dur = parse_duration(period.get('duration'))
-    if p_dur is None and p_index + 1 < len(periods):
-        p_dur = periods[p_index + 1][0] - p_start
-    if p_dur is None and root.get('mediaPresentationDuration'):
-        p_dur = parse_duration(root.get('mediaPresentationDuration')) - p_start
-    period_url = _join_base(mpd_url, period)
+        current = ([x for x in periods if x.start <= edge] or periods[:1])[-1]
+    location = _child(root, 'Location')
+    return Mpd(
+        url=url, dynamic=dynamic, availability_start=ast,
+        minimum_update_period=parse_duration(root.get('minimumUpdatePeriod')),
+        suggested_presentation_delay=parse_duration(
+            root.get('suggestedPresentationDelay')),
+        location=(urllib.parse.urljoin(url, location.text.strip())
+                  if location is not None and location.text else None),
+        utc_timing=[(t.get('schemeIdUri') or '', t.get('value') or '')
+                    for t in _children(root, 'UTCTiming')],
+        representations=current.representations, periods=periods)
+
+
+def _period_representations(period, period_url: str, p_start: Fraction,
+                            p_dur: Optional[Fraction]) -> List[Representation]:
     reps = []
     for a_index, aset in enumerate(_children(period, 'AdaptationSet')):
         aset_url = _join_base(period_url, aset)
@@ -351,18 +390,9 @@ def parse_mpd(xml: bytes, url: str, now: Optional[float] = None) -> Mpd:
                 base_url=base, period_start=p_start, period_duration=p_dur,
                 segment_base=bool(_child(rep, 'SegmentBase') is not None
                                   or _child(aset, 'SegmentBase') is not None),
-                **info))
-    location = _child(root, 'Location')
-    return Mpd(
-        url=url, dynamic=dynamic, availability_start=ast,
-        minimum_update_period=parse_duration(root.get('minimumUpdatePeriod')),
-        suggested_presentation_delay=parse_duration(
-            root.get('suggestedPresentationDelay')),
-        location=(urllib.parse.urljoin(url, location.text.strip())
-                  if location is not None and location.text else None),
-        utc_timing=[(t.get('schemeIdUri') or '', t.get('value') or '')
-                    for t in _children(root, 'UTCTiming')],
-        representations=reps)
+                period_id=period.get('id'), aset_id=aset.get('id'),
+                lang=attr('lang'), **info))
+    return reps
 
 
 class Presentation:
@@ -466,21 +496,52 @@ class Presentation:
         return 0.0
 
 
+def _origin(rep: Representation) -> Fraction:
+    """Presentation time of the representation's media time zero."""
+    return rep.period_start - Fraction(rep.pto, rep.timescale)
+
+
+def _counterpart(rep: Representation, reps: List[Representation]
+                 ) -> Optional[Representation]:
+    """`rep`'s match among another Period's representations: of the
+    AdaptationSet with the same id, else of the same kind, codec and (for
+    audio) language; the nearest in bandwidth."""
+    same = [r for r in reps if r.supported and r.kind == rep.kind]
+    pool = [r for r in same if rep.aset_id is not None and r.aset_id == rep.aset_id]
+    if not pool:
+        fourcc = rep.codecs.split('.', 1)[0]
+        pool = [r for r in same if r.codecs.split('.', 1)[0] == fourcc
+                and (rep.kind != 'audio' or r.lang == rep.lang)]
+    return min(pool, key=lambda r: abs(r.bandwidth - rep.bandwidth), default=None)
+
+
 class SegmentFeed:
     """One representation's init segment then its media segments, from
     `start` seconds after the period start, as a read-only, non-seekable
     file for PyAV. Live segments are awaited; `stop` ends the feed.
     segment_of() maps a media time to the number of the segment it came
-    from, monotonic per feed."""
+    from, monotonic per feed.
+
+    At the end of a Period (static) or once the live edge passes the
+    next one's start (dynamic) the feed moves to the representation's
+    counterpart there. Its segments' tfdt are shifted onto the first
+    Period's media timeline and its init segment is not passed on, so it
+    must carry the same sample description and timescale; else the feed
+    ends with a WARNING."""
 
     def __init__(self, pres: Presentation, rep: Representation,
                  start: Fraction, stop):
         self._pres = pres
-        self._rep_id = rep.id
+        self._rep = rep
+        self._period = (rep.period_id, rep.period_start)
         self._stop = stop
         self._start = start
         self._init: Optional[Tuple[Optional[str], Optional[str]]] = (
             rep.init_url, rep.init_range)
+        self._header: Tuple[Optional[bytes], Optional[int]] = (None, None)
+        self._origin = _origin(rep)
+        self._shift = Fraction(0)   # seconds added to this Period's media times
+        self._ticks = 0             # the same in tfdt ticks
         self._data = memoryview(b'')
         self._pos = 0
         self._last: Optional[int] = None   # start of the last segment taken
@@ -517,14 +578,16 @@ class SegmentFeed:
             url, rng = self._init
             self._init = None
             if url:
-                return self._pres.fetch(url, rng)
+                data = self._pres.fetch(url, rng)
+                self._header = _header(data)
+                return data
         while not self._stop.is_set():
             seg = self._next_segment()
             if seg is None:
                 return None
             data = self._get(seg)
             if data is not None:
-                return data
+                return shift_decode_times(data, self._ticks) if self._ticks else data
         return None
 
     def _get(self, seg: Segment) -> Optional[bytes]:
@@ -544,13 +607,12 @@ class SegmentFeed:
 
     def _next_segment(self) -> Optional[Segment]:
         """The next segment, waiting for a live one; None at the end of a
-        static presentation, on stop, or when a live one has not appeared
-        within _stall_limit()."""
+        static presentation, on stop, at a Period it cannot follow, or when
+        a live one has not appeared within _stall_limit()."""
         deadline = None
         while not self._stop.is_set():
-            rep = self._pres.representation(self._rep_id)
+            rep = self._current()
             if rep is None:
-                logger.warning("DASH: representation %s left the MPD", self._rep_id)
                 return None
             dynamic = self._pres.mpd.dynamic
             if dynamic:
@@ -562,6 +624,14 @@ class SegmentFeed:
             seg = self._pick(rep, segs)
             if seg is not None:
                 return self._advance(rep, seg)
+            nxt = next((p for p in self._pres.mpd.periods
+                        if p.start > rep.period_start), None)
+            if nxt is not None and (not dynamic or self._pres.live_edge(rep)
+                                    >= nxt.start - rep.period_start):
+                if not self._enter(nxt):
+                    return None
+                deadline = None
+                continue
             if not dynamic:
                 return None
             limit = self._stall_limit(rep)
@@ -569,12 +639,52 @@ class SegmentFeed:
             deadline = now + limit if deadline is None else deadline
             if now > deadline:
                 logger.warning("DASH: no new segment of %s in %.0f s; ending",
-                               self._rep_id, limit)
+                               rep.id, limit)
                 return None
-            if rep.timeline is not None:
-                self._pres.refresh()
+            self._pres.refresh()
             self._pres.wait(self._stop, _POLL)
         return None
+
+    def _current(self) -> Optional[Representation]:
+        """The representation in its Period of the latest MPD; a Period
+        that left the MPD is followed by the next one."""
+        mpd = self._pres.mpd
+        period = mpd.period(*self._period)
+        if period is None:
+            period = next((p for p in mpd.periods if p.start > self._period[1]), None)
+            if period is not None and not self._enter(period):
+                return None
+        rep = period and next(
+            (r for r in period.representations if r.id == self._rep.id), None)
+        if rep is None:
+            logger.warning("DASH: representation %s left the MPD", self._rep.id)
+            return None
+        self._rep = rep
+        return rep
+
+    def _enter(self, period: Period) -> bool:
+        """Move to `period`, when it holds a counterpart of the current
+        representation that the demuxer can read on."""
+        rep = _counterpart(self._rep, period.representations)
+        why = None
+        if rep is None:
+            why = "no matching representation"
+        elif (rep.init_url, rep.init_range) != (self._rep.init_url, self._rep.init_range):
+            header = _header(self._pres.fetch(rep.init_url, rep.init_range)
+                             if rep.init_url else b'')
+            if header[1] != self._header[1]:
+                why = f"timescale changes from {self._header[1]} to {header[1]}"
+            elif header[0] != self._header[0]:
+                why = "codec config changes"
+        if why is not None:
+            logger.warning("DASH: representation %s ends at period %s: %s",
+                           self._rep.id, period.id or period.start, why)
+            return False
+        self._rep, self._period = rep, (rep.period_id, rep.period_start)
+        self._shift = _origin(rep) - self._origin
+        self._ticks = round(self._shift * (self._header[1] or rep.timescale))
+        self._start, self._last, self._static = Fraction(0), None, None
+        return True
 
     def _stall_limit(self, rep: Representation) -> float:
         """Seconds a live feed waits for its next segment before ending."""
@@ -593,15 +703,20 @@ class SegmentFeed:
     def _advance(self, rep: Representation, seg: Segment) -> Segment:
         number = seg.number
         if self._number is not None and number <= self._number:
-            number = self._number + 1  # MPD renumbered as its window slid
+            number = self._number + 1  # renumbered window, or a new Period
         self._last = seg.start
         self._number = number
         ts = rep.timescale
-        self._history.append((Fraction(seg.start, ts), Fraction(seg.duration, ts),
-                              number))
+        self._history.append((Fraction(seg.start, ts) + self._shift,
+                              Fraction(seg.duration, ts), number))
         return rep.locate(seg, number)
 
 
-__all__ = ['DashError', 'Mpd', 'Presentation', 'Representation', 'Segment',
+def _header(init: bytes) -> Tuple[Optional[bytes], Optional[int]]:
+    """(sample description, timescale) of an init segment."""
+    return init_sample_description(init), init_timescale(init)
+
+
+__all__ = ['DashError', 'Mpd', 'Period', 'Presentation', 'Representation', 'Segment',
            'SegmentFeed', 'expand', 'parse_datetime', 'parse_duration',
            'parse_mpd']

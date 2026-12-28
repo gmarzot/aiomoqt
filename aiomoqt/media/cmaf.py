@@ -317,6 +317,70 @@ def set_chunk_timing(chunk: bytearray, decode_time: int,
     struct.pack_into('>i' if version else '>I', chunk, pos, cto)
 
 
+def shift_decode_times(fragment: bytes, delta: int) -> bytes:
+    """`fragment` (moof+mdat pairs among other top-level boxes) with every
+    traf's tfdt moved by `delta` ticks. A version 0 tfdt that outgrows 32
+    bits becomes version 1, its moof's trun data offsets following."""
+    out = bytearray()
+    for btype, body, end in _boxes(fragment, 0, len(fragment)):
+        box = bytearray(fragment[body - 8:end])
+        out += _shift_moof(box, delta) if btype == b'moof' else box
+    return bytes(out)
+
+
+def _shift_moof(moof: bytearray, delta: int) -> bytearray:
+    grown = {}
+    for btype, body, end in _boxes(moof, 8, len(moof)):
+        tfdt = _find(moof, body, end, b'tfdt') if btype == b'traf' else None
+        if tfdt is None:
+            continue
+        fmt = '>Q' if moof[tfdt[0]] == 1 else '>I'
+        t = struct.unpack_from(fmt, moof, tfdt[0] + 4)[0] + delta
+        if t < 0:
+            raise Mp4Error("decode time below zero")
+        if fmt == '>Q' or t < 1 << 32:
+            struct.pack_into(fmt, moof, tfdt[0] + 4, t)
+        else:
+            grown[tfdt[0]] = t
+    if not grown:
+        return moof
+    parts = []
+    for btype, body, end in _boxes(moof, 8, len(moof)):
+        if btype == b'traf':
+            parts.append(_box(b'traf', *(
+                _full(b'tfdt', 1, 0, struct.pack('>Q', grown[cb]))
+                if cb in grown else moof[cb - 8:ce]
+                for _, cb, ce in _boxes(moof, body, end))))
+        else:
+            parts.append(moof[body - 8:end])
+    new = bytearray(_box(b'moof', *parts))
+    extra = len(new) - len(moof)
+    trafs = [(b, e) for t, b, e in _boxes(new, 8, len(new)) if t == b'traf']
+    for i, (body, end) in enumerate(trafs):
+        tfhd = _find(new, body, end, b'tfhd')
+        flags = int.from_bytes(new[tfhd[0] + 1:tfhd[0] + 4], 'big') if tfhd else 0
+        # offsets from the moof start move: not from an explicit base, nor
+        # a later traf's without default-base-is-moof
+        if flags & 0x1 or not (flags & 0x020000 or i == 0):
+            continue
+        for btype, tb, _ in _boxes(new, body, end):
+            if btype == b'trun' and new[tb + 3] & 0x1:
+                off = struct.unpack_from('>i', new, tb + 8)[0]
+                struct.pack_into('>i', new, tb + 8, off + extra)
+    return new
+
+
+def init_sample_description(init: bytes) -> Optional[bytes]:
+    """The stsd box (sample entries, codec config) of a CMAF header's
+    first trak; None if absent."""
+    try:
+        stsd = _find(init, 0, len(init), b'moov', b'trak', b'mdia', b'minf',
+                     b'stbl', b'stsd')
+    except Mp4Error:
+        return None
+    return None if stsd is None else bytes(init[stsd[0] - 8:stsd[1]])
+
+
 def strip_edit_lists(init: bytes) -> bytes:
     """The CMAF header without any trak's edts, so chunk timing alone
     defines presentation time."""
