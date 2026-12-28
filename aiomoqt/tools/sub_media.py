@@ -347,6 +347,7 @@ def parse_args():
     _cli.add_keepalive(parser)
     _cli.add_session_metrics(parser)
     _cli.add_session_analytics(parser)
+    _cli.add_session_analytics_request(parser)
     _cli.add_analytics_reporting(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
@@ -383,6 +384,7 @@ def parse_args():
     if args.listen and args.session_analytics:
         parser.error('--session-analytics is for sessions to a relay: not '
                      'with -Q/-W')
+    _cli.check_session_analytics_request(parser, args)
     if args.analyze and args.pipe:
         parser.error('--analyze writes no media; drop --pipe')
     if args.report and not args.analyze:
@@ -1321,10 +1323,14 @@ def _client(args, url, draft=None):
 
 
 def _session_up(args, session) -> None:
-    """A relay session set up: with --session-analytics, follow the
-    relay's reports, which carry its report request."""
+    """A relay session set up: with --session-analytics, ask for the
+    relay's sets as --session-analytics-request does, and follow its
+    reports, which carry its report request."""
     served = getattr(args, 'served_sets', None)
     if served is not None:
+        request = getattr(args, 'report_request', None)
+        if request is not None:
+            session.report_request = dict(request)
         served.follow(session)
 
 
@@ -1834,17 +1840,20 @@ class _SubMetrics:
     requests since it began. With `simulate`, the values modelled from
     object counts, the catalog and a playout model too: frames, frame
     size and jitter, and playback, for an mpeg2ts track played out on its
-    PCR or from `playback` for other tracks."""
+    PCR or from `playback` for other tracks. `inbound`: counters shared
+    with the session's other reporters."""
 
     def __init__(self, session, n: int, setup_s: Optional[float],
                  sub: MediaSubscriber, lane: _TsLane,
                  simulate: bool = False,
-                 playback: Optional[_Playback] = None):
+                 playback: Optional[_Playback] = None,
+                 inbound: Optional[analytics.InboundCounters] = None):
         self.session, self.n = session, n
         self.sessions = analytics.SessionSets(session, n, setup_s)
         self.sub, self.lane, self.simulate = sub, lane, simulate
         self.playback = playback
-        self.inbound = analytics.InboundCounters()
+        self.inbound = (inbound if inbound is not None
+                        else analytics.InboundCounters())
         self._rates: Dict[str, analytics.Rate] = {}
         # name -> (track, its counts when this was made or it came, the
         # counts of the name's tracks before it).
@@ -2116,70 +2125,130 @@ def _subscription_members(req, ended: bool) -> Dict[str, Any]:
     return out
 
 
-async def _start_analytics(args, session, catalog, collect,
-                           reporter_id: str, sequence: int = 0):
-    """--analytics auto: (reporter, collector stack) reporting as the
-    catalog's analytics entry asks, on `session` or, with a
-    connectionURI the policy allows, on a session of its own, from
-    report `sequence` on; None when it asks for nothing or cannot be
-    served."""
-    request = analytics.find_request(catalog.publishTracks, args.namespace)
-    if request is None:
-        return None
-    on, stack = session, None
-    uri = request.connection_uri
-    if uri:
+def _request_key(request) -> tuple:
+    return (request.connection_uri, request.namespace, request.track)
+
+
+class _Reporting:
+    """--analytics auto: a reporter on each analytics track the catalog
+    asks for, all as the run's reporter: on the media session or, for a
+    connectionURI the policy allows, on a session of its own. Each track
+    numbers its reports across sessions, and goes on where its collection
+    point moves it (REDIRECT, or GOAWAY on its request stream) as that
+    policy allows."""
+
+    def __init__(self, args, reporter_id: str):
+        self.args = args
+        self.reporter_id = reporter_id
+        # [request, reporter, the stack of its own session or None]
+        self._on: list = []
+        # Each request's next sequence, kept across sessions.
+        self._sequences: Dict[tuple, int] = {}
+        self._tasks: set = set()
+
+    async def start(self, session, catalog, collect: Callable) -> bool:
+        """Report as `catalog` asks, on `session` or the collectors it
+        names; `collect()` makes a track's metric sets. False when no
+        track reports."""
+        args = self.args
+        for request in analytics.find_requests(catalog.publishTracks,
+                                               args.namespace):
+            on, stack, uri = session, None, request.connection_uri
+            if uri:
+                try:
+                    on, stack = await self._connect(
+                        uri, request.auth_info, own=False)
+                except Exception as e:
+                    _status(f"  analytics: not reporting to {uri}: "
+                            f"{str(e) or type(e).__name__}")
+                    continue
+            r = analytics.AnalyticsReporter(
+                on, request.namespace, 'subscriber', collect(),
+                track=request.track, interval_ms=request.interval_ms,
+                metric_sets=request.metric_sets,
+                reporter_id=self.reporter_id,
+                sequence=self._sequences.get(_request_key(request), 0),
+                simulated=args.simulate_player)
+            await r.start()
+            r.on_moved = self._moved
+            self._on.append([request, r, stack])
+            _status(f"  analytics: {r.fqtn} every {request.interval_ms} ms"
+                    + (f" to {uri}" if uri else ""))
+        return bool(self._on)
+
+    async def _connect(self, uri: str, auth_info, own: bool):
+        """(session, its stack) at `uri` if --analytics-allow lets
+        reports go there; `own`: with this end's auth, else
+        `auth_info`'s CAT. Raises when it may not or cannot."""
+        args = self.args
         if not analytics.collector_allowed(uri, args.url,
                                            args.analytics_allow or ()):
-            _status(f"  analytics: not reporting to {uri}: not the relay's "
-                    f"host (--analytics-allow)")
-            return None
-        try:
-            auth = analytics.collector_auth(
-                request.auth_info,
-                getattr(args, 'auth_token_type', None) or DEFAULT_TOKEN_TYPE)
-            relay = parse_relay_url(uri)
-        except ValueError as e:
-            _status(f"  analytics: not reporting to {uri}: {e}")
-            return None
+            raise ValueError("not the relay's host (--analytics-allow)")
+        relay = parse_relay_url(uri)
         kw = _cli.transport_kwargs(args)
-        kw.pop('auth', None)
+        if not own:
+            kw['auth'] = analytics.collector_auth(
+                auth_info,
+                getattr(args, 'auth_token_type', None) or DEFAULT_TOKEN_TYPE)
         client = MOQTClient(
             relay.host, relay.port, path=relay.path, use_quic=relay.use_quic,
             verify_tls=not args.insecure, supported_drafts=args.draft,
-            debug=args.debug, auth=auth, **kw)
+            debug=args.debug, **kw)
         stack = contextlib.AsyncExitStack()
         try:
             async with asyncio.timeout(_cli.setup_timeout(args)):
                 on = await stack.enter_async_context(client.connect())
                 await on.client_session_init()
-        except Exception as e:
+        except BaseException as e:
             await stack.aclose()
-            _status(f"  analytics: collector {uri} unreachable: "
-                    f"{str(e) or type(e).__name__}")
-            return None
-    r = analytics.AnalyticsReporter(
-        on, request.namespace, 'subscriber', collect, track=request.track,
-        interval_ms=request.interval_ms, metric_sets=request.metric_sets,
-        reporter_id=reporter_id, sequence=sequence,
-        simulated=args.simulate_player)
-    await r.start()
-    _status(f"  analytics: {r.fqtn} every {request.interval_ms} ms"
-            + (f" to {uri}" if uri else ""))
-    return r, stack
+            if isinstance(e, asyncio.TimeoutError):
+                raise ConnectionError(f"{uri} unreachable") from None
+            raise
+        return on, stack
 
+    def _moved(self, r) -> None:
+        task = asyncio.ensure_future(self._follow(r))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-async def _stop_analytics(reporting) -> None:
-    """PUBLISH_DONE, delivered while the session is still up."""
-    r, stack = reporting
-    r.end()
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline and not all(
-            s.done or s.request_id is None for s in r.subscriptions):
-        await asyncio.sleep(0.02)
-    await r.session.wait_delivered()
-    if stack is not None:
-        await stack.aclose()
+    async def _follow(self, r) -> None:
+        entry = next((e for e in self._on if e[1] is r), None)
+        if entry is None:
+            return
+        request, _, stack = entry
+        own = request.connection_uri is None and request.auth_info is None
+        got = await analytics.follow_move(r, functools.partial(
+            self._connect, auth_info=request.auth_info, own=own))
+        if got is None:
+            self._on.remove(entry)
+            _status(f"  analytics: {r.fqtn}: not reporting after "
+                    f"{r.moved.why}")
+        else:
+            new, new_stack = got
+            entry[1] = new
+            new.on_moved = self._moved
+            _status(f"  analytics: moved by {r.moved.why} to {new.fqtn}"
+                    + (f" at {r.moved.uri}" if r.moved.uri else ""))
+            if new_stack is None:
+                return
+            entry[2] = new_stack
+        if stack is not None:
+            await stack.aclose()
+
+    async def stop(self) -> None:
+        """PUBLISH_DONE on each track, delivered while its session is up;
+        their sequences kept for the next start()."""
+        tasks = list(self._tasks)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        on, self._on = self._on, []
+        for request, r, stack in on:
+            self._sequences[_request_key(request)] = r.sequence
+            with contextlib.suppress(Exception):
+                await analytics.finish(r)
+            if stack is not None:
+                await stack.aclose()
 
 
 async def run(args):
@@ -2199,7 +2268,8 @@ async def run(args):
     counting: Optional[analytics.InboundCounters] = None
     reporter_id = analytics.new_reporter_id()
     sessions = 1
-    reporting = None
+    reporting = (_Reporting(args, reporter_id) if args.analytics == 'auto'
+                 else None)
     served = args.served_sets = (_ServedSets() if args.session_analytics
                                  else None)
     complete = asyncio.Event()
@@ -2426,15 +2496,17 @@ async def run(args):
             metrics.start()
         if served is not None:
             served.start(sub, lane)
-        if args.analytics == 'auto':
-            collect = _SubMetrics(session, sessions,
-                                  setup_s if session is dialed else None,
-                                  sub, lane, args.simulate_player, playback)
-            counting = collect.inbound
-            reporting = await _start_analytics(args, session, catalog,
-                                               collect, reporter_id)
-            if reporting is None:
-                counting = None
+        async def _report(on, setup, catalog):
+            """Report on session `on`, its tracks counting together."""
+            nonlocal counting
+            inbound = analytics.InboundCounters()
+            started = await reporting.start(on, catalog, lambda: _SubMetrics(
+                on, sessions, setup, sub, lane, args.simulate_player,
+                playback, inbound=inbound))
+            counting = inbound if started else None
+        if reporting is not None:
+            await _report(session, setup_s if session is dialed else None,
+                          catalog)
         report = _open_report(
             args.report, csv_header=not ts_mode,
             extra=_SessionMetrics.columns() if metrics is not None else ())
@@ -2468,17 +2540,9 @@ async def run(args):
                 metrics.rebind(now_on)
             if reporting is not None:
                 with contextlib.suppress(Exception):
-                    await _stop_analytics(reporting)
-                sequence = reporting[0].sequence
+                    await reporting.stop()
                 sessions += 1
-                collect = _SubMetrics(now_on, sessions, None, sub, lane,
-                                      args.simulate_player, playback)
-                counting = collect.inbound
-                reporting = await _start_analytics(
-                    args, now_on, sub.catalog, collect, reporter_id,
-                    sequence)
-                if reporting is None:
-                    counting = None
+                await _report(now_on, None, sub.catalog)
         # A track with --fec repair stays with its session.
         if feeds is None and not getattr(args, 'fec', False):
             follows.append(_Follow(args, session, sub, MediaFeeds(
@@ -2532,7 +2596,7 @@ async def run(args):
                     fut.cancel()
             if reporting is not None:
                 with contextlib.suppress(Exception):
-                    await _stop_analytics(reporting)
+                    await reporting.stop()
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()

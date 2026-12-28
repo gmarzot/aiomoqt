@@ -24,6 +24,7 @@ takes each peer's PUBLISH of its own `.session/analytics`. A client that
 serves the track and follows the server's reports PUBLISHes it, as an
 AnalyticsOffer, when they ask for its reports without a connectionURI.
 """
+import asyncio
 import json
 import logging
 import random
@@ -331,7 +332,8 @@ class AnalyticsOffer(AnalyticsTrack):
     asked for its reports. Not routed by name: the server's SUBSCRIBEs go
     to the served AnalyticsTrack. Once the server withdraws its request,
     it goes on only to carry the client's own (`report_request`), in
-    reports without metric sets."""
+    reports without metric sets. A GOAWAY on its request stream PUBLISHes
+    it again, or ends it when the GOAWAY names a URI."""
 
     def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
         # Made only once asked: no request now is a withdrawn one.
@@ -341,6 +343,29 @@ class AnalyticsOffer(AnalyticsTrack):
 
     def attach(self, session: Any = None) -> None:
         """Replies and updates reach it by request; SUBSCRIBEs do not."""
+
+    def _on_goaway(self, session: Any, msg: Any, request_id: int) -> None:
+        session._analytics_offer_moved(self, msg.new_session_uri or "")
+
+    def end(self) -> None:
+        """PUBLISH_DONE, then close() once that is sent: freed without a
+        GC pass while the session stays up."""
+        super().end()
+        tasks = self._served._tasks
+        task = asyncio.ensure_future(self._close_ended())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def ended(self) -> None:
+        """Return once PUBLISH_DONE is sent, or 0.5 s on."""
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and not all(
+                s.done or s.request_id is None for s in self.subscriptions):
+            await asyncio.sleep(0.02)
+
+    async def _close_ended(self) -> None:
+        await self.ended()
+        self.close()
 
     async def offer(self) -> None:
         """PUBLISH; the session hears of a refusal."""

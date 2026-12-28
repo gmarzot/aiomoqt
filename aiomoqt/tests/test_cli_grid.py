@@ -360,6 +360,19 @@ def test_session_analytics_flag_is_the_grid_group(tool):
     assert relay[0].nargs == 0
 
 
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_request_flags_are_the_grid_group(tool):
+    """The client's report request on the media tools: the grid's flags,
+    long only, asking nothing by default."""
+    want = _group_flags(cli.add_session_analytics_request)
+    assert want == [("--session-analytics-request",),
+                    ("--session-analytics-request-interval",)]
+    acts = [a for a in _parser_actions(tool)
+            if a.dest.startswith("session_analytics_request")]
+    assert sorted(tuple(a.option_strings) for a in acts) == want
+    assert all(a.default is None for a in acts)
+
+
 def test_load_sim_draft_takes_a_draft_list():
     acts = [a for a in _parser_actions("load_sim") if a.dest == "draft"]
     assert acts[0].type("22,20") == [22, 20]

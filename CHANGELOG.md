@@ -2,6 +2,10 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media --analytics auto` reports on every analytics track a catalog declares, each with its own interval, sets, collector and `sequence`, as one reporter (`media.analytics.find_requests`); it reported on the first only.
+- Analytics tracks follow a collection point's REDIRECT, and its GOAWAY on the track's request stream, as the same reporter with `sequence` going on (`AnalyticsReporter.moved`, `on_moved`, `media.analytics.follow_move`; pub_media and sub_media), and a client's `.session/analytics` PUBLISHes again after a GOAWAY naming no URI; a REDIRECT stopped the reports and a request GOAWAY was ignored.
+- `pub_media` and `sub_media --session-analytics-request LIST` and `--session-analytics-request-interval MS` ask the relay for those of its metric sets (the `reportRequest` of their `.session/analytics` reports).
+- A client's `.session/analytics` PUBLISH that ends while its session stays up (the server's `{}`) is freed without a GC pass.
 - `pub_media --input` keeps one timeline across an HLS discontinuity and a DASH presentation's Periods: timestamps that jump back, or ahead by more than 1 s, are re-based for every track alike, and each Period follows the last on the same timeline, a Period with another codec config or timescale ending its track with a WARNING. A jump ahead paused the publisher for its length, one back stopped the ingest with an error, and DASH played one Period.
 - `aiomoqt-relay --gc-freeze SECONDS` (off by default) freezes the heap on that period, so full GC passes walk only what the relay made since, and runs one full pass after 5 minutes without a subscriber; the deploy relay.toml sets 10.
 - A closed session's session-analytics report tracks (aiomoqt-relay's and the client's) let go of it at once: they left the session in a reference cycle that only a full GC pass freed, so viewers coming and going made long GC passes and event-loop stalls.

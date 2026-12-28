@@ -213,16 +213,24 @@ is opt-in: nothing is sent unless the flags ask for it.
 
 Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
 stats, as `.session/metrics`), `requests` (the session's requests by kind and direction), and per
-media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows the
-catalog's entry (a catalog that asks does not turn reporting on; the default is `off`): its
-interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests` (those of the
-media session), and per track `inbound-track`, `subscription` and `inbound-media`. A
-`connectionURI` gets a session of its own when it names the relay's host, or a host
+media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows each
+analytics entry of the catalog (a catalog that asks does not turn reporting on; the default is
+`off`), one track per entry, each numbering its own reports, all under the run's reporter id: the
+entry's interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests`
+(those of the media session), and per track `inbound-track`, `subscription` and `inbound-media`.
+A `connectionURI` gets a session of its own when it names the relay's host, or a host
 `--analytics-allow HOST` names (`*` for any), presenting `authInfo.cat` as its CAT (`base64:` and
 `hex:` decode, as token files do). Moved by its relay's GOAWAY, `sub_media` reports on the new
-session as the same reporter, `sequence` going on; so does `pub_media --reconnect`. A refused
-analytics PUBLISH, Redirect included, ends that reporter, and a GOAWAY on its request alone is not
-followed.
+session as the same reporter, `sequence` going on; so does `pub_media --reconnect`.
+
+A collection point can move one analytics track (draft-marzot-moq-client-analytics, "Redirecting
+Analytics"): a REQUEST_ERROR with a Redirect to its PUBLISH, or a GOAWAY on its request stream.
+Either tool goes on where it names, as the same reporter, `sequence` going on, after PUBLISH_DONE
+on the old track when it had been taken: on the same session when it names no URI (a GOAWAY then
+PUBLISHes the track again), else on a session of its own to that URI, which `sub_media` dials
+when `--analytics-allow` would let reports go there and `pub_media` only on its relay's host. A
+Redirect to the same session and track name is a refusal, and a reporter moved four times in a
+row without being taken stops. A plain refusal ends that track.
 
 Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
@@ -266,7 +274,10 @@ and `packetsLate` (TS packets past their PCR time).
 `--session-analytics`, on either tool, serves the same sets, without `--simulate-player` values, on
 the session's `.session/analytics` track (d18+, off by default) and answers aiomoqt-relay's request
 for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../docs/session-analytics.md#a-clients-own-track).
-It does not depend on the catalog and works beside `--analytics`.
+It does not depend on the catalog and works beside `--analytics`. With
+`--session-analytics-request LIST` and `--session-analytics-request-interval MS` its reports carry
+a `reportRequest` for those of the relay's metric sets, at most that often; it reaches a relay
+that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`).
 
 ## Recipes
 
@@ -375,6 +386,7 @@ Its other options:
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
 | `--analytics auto\|off`, `--analytics-allow HOST`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
+| `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv

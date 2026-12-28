@@ -485,6 +485,7 @@ def parse_args():
     _cli.add_keepalive(parser, default=10)
     _cli.add_session_metrics(parser)
     _cli.add_session_analytics(parser)
+    _cli.add_session_analytics_request(parser)
     _cli.add_fetch_history(parser)
     _cli.add_compat(parser)
     _cli.add_msf_version(parser)
@@ -593,6 +594,7 @@ def parse_args():
     if args.no_catalog and args.init_data == 'catalog':
         parser.error('--init-data catalog needs a catalog')
     _cli.check_analytics_request(parser, args)
+    _cli.check_session_analytics_request(parser, args)
     if args.no_catalog and args.analytics:
         parser.error('--analytics needs a catalog')
     if 'goaway_follow' in _cli.given(args) and not args.reconnect:
@@ -2408,6 +2410,7 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
         print(f"  error: {ep.url}: analytics: {str(e) or type(e).__name__}")
         r.close()
         return
+    r.on_moved = ep.analytics_moved
     ep.analytics = r
     print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
 
@@ -2479,6 +2482,10 @@ class _Endpoint:
         # Seconds from dial to MoQT setup complete.
         self.setup_s: Optional[float] = None
         self.analytics: Optional[analytics.AnalyticsReporter] = None
+        # --analytics: the session the relay moved the reporter to, and
+        # the task that moves it.
+        self._analytics_stack: Optional[contextlib.AsyncExitStack] = None
+        self._analytics_move: Optional[asyncio.Task] = None
         # --analytics: one reporter for the run, its sessions counted and
         # its reports numbered across them.
         self.reporter_id = analytics.new_reporter_id()
@@ -2546,7 +2553,64 @@ class _Endpoint:
                 raise
             print(f"  error: {url}: {str(e) or type(e).__name__}")
             return None
+        request = getattr(args, 'report_request', None)
+        if request is not None:
+            session.report_request = dict(request)
         return _Dialled(url, relay, session, stack, time.monotonic() - t0)
+
+    def analytics_moved(self, r: analytics.AnalyticsReporter) -> None:
+        """The relay moved the --analytics track: go on there."""
+        if r is self.analytics and self._analytics_move is None:
+            self._analytics_move = asyncio.ensure_future(
+                self._follow_analytics(r))
+
+    async def _follow_analytics(self, r: analytics.AnalyticsReporter
+                                ) -> None:
+        try:
+            got = await analytics.follow_move(r, self._connect_collector)
+        finally:
+            self._analytics_move = None
+        old = self._analytics_stack
+        if got is None:
+            self.analytics = None
+            print(f"  analytics: {r.fqtn}: not reporting after "
+                  f"{r.moved.why}")
+        else:
+            new, stack = got
+            new.on_moved = self.analytics_moved
+            self.analytics = new
+            print(f"  analytics: moved by {r.moved.why} to {new.fqtn}"
+                  + (f" at {r.moved.uri}" if r.moved.uri else ""))
+            if stack is None:
+                return
+            self._analytics_stack = stack
+        if old is not None:
+            if got is None:
+                self._analytics_stack = None
+            await old.aclose()
+
+    async def _connect_collector(self, uri: str):
+        """(session, its stack) at `uri` on the relay's host, presenting
+        this end's auth; raises when it may not or cannot."""
+        if not analytics.collector_allowed(uri, self.url):
+            raise ValueError("not the relay's host")
+        relay = parse_relay_url(uri)
+        args = self.args
+        client = MOQTClient(
+            relay.host, relay.port, path=relay.path,
+            use_quic=relay.use_quic, verify_tls=not args.insecure,
+            supported_drafts=([self.draft] if self.draft is not None
+                              else args.draft),
+            debug=args.debug, **_cli.transport_kwargs(args))
+        stack = contextlib.AsyncExitStack()
+        try:
+            async with asyncio.timeout(_DIAL_TIMEOUT_S):
+                session = await stack.enter_async_context(client.connect())
+                await session.client_session_init()
+        except BaseException:
+            await stack.aclose()
+            raise
+        return session, stack
 
     def take(self, d: _Dialled) -> None:
         """Publish on the dialled session `d` from now on."""
@@ -2621,10 +2685,17 @@ class _Endpoint:
             if task is not None:
                 task.cancel()
         self._metrics = self._offer = self._follow = None
+        move, self._analytics_move = self._analytics_move, None
+        if move is not None:
+            move.cancel()
+            await asyncio.gather(move, return_exceptions=True)
         if self.analytics is not None:
             self.sequence = self.analytics.sequence
             self.analytics.close()
             self.analytics = None
+        moved, self._analytics_stack = self._analytics_stack, None
+        if moved is not None:
+            await moved.aclose()
         if stack is not None:
             await stack.aclose()
 
@@ -2948,18 +3019,21 @@ async def _shutdown(pub: FanoutPublisher, sessions: list,
     await pub.catalog_track.finish()
     catalogs = getattr(pub.catalog_track, "members", [pub.catalog_track])
     tracks = [*pub.tracks.values(), *catalogs, *reporters]
+    # A reporter the relay moved to a session of its own ends there.
+    waits = [*sessions, *(r.session for r in reporters
+                          if r.session not in sessions)]
     # A subscription's PUBLISH_DONE follows its End of Track.
     deadline = time.monotonic() + _SHUTDOWN_DRAIN_S
     while time.monotonic() < deadline and not all(
             sub.done or (sub.request_id is None
                          and sub.subscribe_request_id is None)
             for track in tracks for sub in track.subscriptions
-            if sub.session in sessions):
+            if sub.session in waits):
         await asyncio.sleep(0.02)
     if announced:
         for s in sessions:
             s.publish_namespace_done(namespace=pub.namespace)
-    await asyncio.gather(*(s.wait_delivered() for s in sessions))
+    await asyncio.gather(*(s.wait_delivered() for s in waits))
     for s in sessions:
         s.close()
 

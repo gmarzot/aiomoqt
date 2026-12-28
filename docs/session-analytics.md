@@ -156,7 +156,11 @@ subscription to the server's `.session/analytics`, it answers their
   no metric sets, until the server asks again or `report_request` is set
   to None;
 - a refused PUBLISH is not offered again on the session; a request with
-  a `connectionURI` is not answered.
+  a `connectionURI` is not answered;
+- a GOAWAY on that PUBLISH's request stream naming no URI ends it with
+  PUBLISH_DONE and PUBLISHes the track again on the session, its reports
+  numbering on; one naming a URI ends it, not offered again, as the track
+  describes this session. A Redirect to it is a refusal.
 
 That PUBLISH is the only one a client sends in `.session`; any other
 still raises ValueError.
@@ -171,6 +175,15 @@ and `--ha` relays included. Beside the `session`, `transport` and
 when publishing starts or the catalog's tracks are subscribed. Each
 session is a reporter of its own, its set ids carrying N = 1. The catalog
 route (`--analytics`) is separate; both can be on.
+
+With `--session-analytics-request LIST` (metric set types) and
+`--session-analytics-request-interval MS`, either tool sets
+`session.report_request` on each of those sessions to
+`{"metricSets": [...], "reportInterval": MS}`, asking the relay for those
+of its sets (the session set comes anyway) at most that often. The
+request rides the client's own track, so it reaches a relay that takes
+the client's reports (`--collect-session-analytics`). Without the flags
+the client asks nothing.
 
 In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest.

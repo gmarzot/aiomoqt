@@ -6,7 +6,8 @@ group, Group ID its `generatedAt` kept strictly increasing, the report as
 object 0 and the end of the group, at publisher priority 255. It is
 PUBLISHed at Forward State 0 and reports only while its peer forwards;
 a resumed track answers with its Largest Location. A refused PUBLISH
-ends it; end() sends PUBLISH_DONE.
+ends it; end() sends PUBLISH_DONE. A REDIRECT or a GOAWAY on its request
+stream moves it (follow_move()).
 
 Set ids are the set type and a natural key, ':'-joined (label()). N
 counts the reporter's sessions from 1, and the sets of a session carry
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import json
 import logging
 import math
@@ -145,6 +147,16 @@ def find_request(publish_tracks, catalog_namespace: Optional[str] = None
                  ) -> Optional[AnalyticsRequest]:
     """The first JSON analytics track a catalog's publishTracks asks for;
     None when there is none."""
+    return next(iter(find_requests(publish_tracks, catalog_namespace)), None)
+
+
+def find_requests(publish_tracks, catalog_namespace: Optional[str] = None
+                  ) -> List[AnalyticsRequest]:
+    """Every JSON analytics track a catalog's publishTracks asks for, in
+    order; an entry naming the same track at the same place as an earlier
+    one is left out."""
+    out: List[AnalyticsRequest] = []
+    seen = set()
     for t in publish_tracks or ():
         if (t.packaging != PACKAGING_MOQANALYTICS or t.role != ROLE
                 or t.mimeType != JSON_MIME_TYPE or not t.name):
@@ -163,12 +175,16 @@ def find_request(publish_tracks, catalog_namespace: Optional[str] = None
                 if isinstance(sets, list) else None)
         # The draft's spellings of the msf-02 fields.
         uri = t.connectionURI or t.extra.get('connectionUri')
+        key = (uri, namespace, t.name)
+        if key in seen:
+            continue
+        seen.add(key)
         auth = t.authInfo
         if auth is None and isinstance(t.extra.get('token'), str):
             auth = {'cat': t.extra['token']}
-        return AnalyticsRequest(namespace, t.name, interval, sets, uri,
-                                auth if isinstance(auth, dict) else None)
-    return None
+        out.append(AnalyticsRequest(namespace, t.name, interval, sets, uri,
+                                    auth if isinstance(auth, dict) else None))
+    return out
 
 
 def collector_allowed(uri: str, relay_url: Optional[str],
@@ -494,6 +510,39 @@ class InboundCounters:
 
 Collect = Callable[[int], List[Dict[str, Any]]]
 
+# Moves followed in a row without the collection point accepting the
+# track: past it the reporter stops.
+MAX_MOVES = 4
+
+
+@dataclass(frozen=True)
+class Move:
+    """Where a collection point sends an analytics track
+    (draft-marzot-moq-client-analytics, "Redirecting Analytics"): `why`
+    is REDIRECT, a REQUEST_ERROR to its PUBLISH, or GOAWAY, on its
+    request stream. `uri` '' is the session in use; `namespace` and
+    `track` None keep the track's own."""
+    why: str
+    uri: str = ''
+    namespace: Optional[str] = None
+    track: Optional[str] = None
+
+
+def _text(value: bytes) -> str:
+    return bytes(value).decode()
+
+
+def redirect_move(redirect) -> Optional[Move]:
+    """The Move a REQUEST_ERROR's Redirect (connect URI, namespace, track
+    name) names; None when a field is not UTF-8."""
+    uri, namespace, name = redirect
+    try:
+        return Move('REDIRECT', _text(uri),
+                    '/'.join(_text(f).replace('/', '\\/') for f in namespace)
+                    or None, _text(name) or None)
+    except UnicodeDecodeError:
+        return None
+
 
 class AnalyticsReporter(PublishedTrack):
     """One reporter's analytics track on one session. `collect(now_ms)`
@@ -501,7 +550,12 @@ class AnalyticsReporter(PublishedTrack):
     sent. `role` (publisher, subscriber) names it in log lines. To go on
     from a reporter's track on another session, pass its `reporter_id`
     and `sequence`. `simulated` marks reports that carry modelled
-    values."""
+    values.
+
+    A collection point's REDIRECT or GOAWAY on the track's request
+    stream sets `moved` and calls `on_moved(reporter)` once; follow_move()
+    goes on there. A refused or redirected track stops reporting; one
+    sent a GOAWAY reports until it is ended."""
 
     def __init__(self, session, namespace: str, role: str, collect: Collect,
                  track: str = DEFAULT_TRACK,
@@ -515,11 +569,16 @@ class AnalyticsReporter(PublishedTrack):
         self._quiet = True
         self.role = role
         self.collect = collect
-        self.interval = max(MIN_INTERVAL_MS, interval_ms) / 1000
+        self.interval_ms = max(MIN_INTERVAL_MS, interval_ms)
+        self.interval = self.interval_ms / 1000
         self.metric_sets = metric_sets
         self.sequence = sequence
         self.simulated = simulated
         self.refused: Optional[MOQTRequestError] = None
+        self.moved: Optional[Move] = None
+        self.on_moved: Optional[Callable[['AnalyticsReporter'], Any]] = None
+        # Moves since a collection point last accepted the track.
+        self.moves = 0
         self._last_group = -1
         self._kick = asyncio.Event()
         self._paused: Optional[bool] = None
@@ -608,19 +667,58 @@ class AnalyticsReporter(PublishedTrack):
         fut = None if sub is None else (
             sub.session._pending_requests.get(request_id))
         await super()._await_publish_reply(request_id, sub)
+        answer = None if sub is None else sub.answer
+        if (answer is not None and answer.done() and not answer.cancelled()
+                and answer.result() is not None):
+            # Its traceback holds this track: a cycle once refused.
+            answer.result().__traceback__ = None
         if fut is None or not fut.done() or fut.cancelled():
             return
         reply = fut.result()
-        if sub.session._is_error_response(reply):
-            self.refused = MOQTRequestError(
-                getattr(reply, 'error_code', 0),
-                getattr(reply, 'reason', ''), response=reply)
-            logger.info(f"ANALYTICS: {self._log_name} refused, not reporting: "
-                        f"{self.refused}")
+        if not sub.session._is_error_response(reply):
+            self.moves = 0
+            return
+        self.refused = MOQTRequestError(
+            getattr(reply, 'error_code', 0),
+            getattr(reply, 'reason', ''), response=reply)
+        redirect = getattr(reply, 'redirect', None)
+        move = None if redirect is None else redirect_move(redirect)
+        if move is not None and (move.uri or self._renames(move)):
+            self._move(move)
             self.close()
+            return
+        logger.info(f"ANALYTICS: {self._log_name} refused, not reporting: "
+                    f"{self.refused}")
+        self.close()
+
+    def _renames(self, move: Move) -> bool:
+        return ((move.namespace or self.namespace) != self.namespace
+                or (move.track or self.trackname) != self.trackname)
+
+    def _on_goaway(self, session, msg, request_id: int) -> None:
+        """A GOAWAY on the PUBLISH's request stream: go on at its New
+        Session URI, or on this session when it has none."""
+        self._move(Move('GOAWAY', msg.new_session_uri or ''))
+
+    def _move(self, move: Move) -> None:
+        if self.moved is not None:
+            return
+        self.moved = move
+        logger.info(f"ANALYTICS: {self._log_name} moved by {move.why} to "
+                    f"{move.uri or 'this session'}"
+                    + (f" as {move.namespace or self.namespace} "
+                       f"track={move.track or self.trackname}"
+                       if self._renames(move) else ""))
+        cb, self.on_moved = self.on_moved, None
+        if cb is not None:
+            try:
+                cb(self)
+            except Exception:
+                logger.exception("ANALYTICS: on_moved failed")
 
     def close(self) -> None:
         """Stop reporting at once, sending nothing."""
+        self.on_moved = None
         prod = self._production
         if prod is not None and not prod.done():
             prod.cancel()
@@ -630,8 +728,85 @@ class AnalyticsReporter(PublishedTrack):
 
     def end(self) -> None:
         """Stop reporting with PUBLISH_DONE TRACK_ENDED."""
+        self.on_moved = None
         closer, self._closer = self._closer, None
         if closer is not None:
             closer.cancel()
         if self.refused is None:
             super().end()
+
+
+async def finish(r: AnalyticsReporter) -> None:
+    """End `r` with PUBLISH_DONE, delivered while its session is up; a
+    refused one just stops."""
+    if r.refused is not None:
+        r.close()
+        return
+    r.end()
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and not all(
+            s.done or s.request_id is None for s in r.subscriptions):
+        await asyncio.sleep(0.02)
+    await r.session.wait_delivered()
+
+
+# connect(uri): (session, the stack that closes it) at `uri`; raises when
+# the policy forbids it or nothing answers.
+Connect = Callable[[str], Any]
+
+
+async def follow_move(r: AnalyticsReporter, connect: Connect
+                      ) -> Optional[Tuple[AnalyticsReporter, Optional[
+                          contextlib.AsyncExitStack]]]:
+    """The reporter that goes on from `r` where its collection point
+    moved it (`r.moved`), as the same reporter, `sequence` going on: on
+    r's session when the move names no URI, else on the session
+    `connect(uri)` gives with its stack. `r` ends with PUBLISH_DONE once
+    the new session is up. None when it cannot go on there: `r` ended."""
+    move = r.moved
+    if move is None:
+        return None
+    if r.moves >= MAX_MOVES:
+        logger.info(f"ANALYTICS: {r._log_name} moved {r.moves} times in a "
+                    f"row, not reporting")
+        await finish(r)
+        return None
+    stack = None
+    session = r.session
+    if move.uri:
+        try:
+            session, stack = await connect(move.uri)
+        except Exception as e:
+            logger.info(f"ANALYTICS: {r._log_name} not moved to {move.uri}: "
+                        f"{str(e) or type(e).__name__}")
+            await finish(r)
+            return None
+    try:
+        await finish(r)
+    except BaseException:
+        if stack is not None:
+            await stack.aclose()
+        raise
+    namespace = move.namespace or r.namespace
+    track = move.track or r.trackname
+    if session is r.session and not r._renames(move):
+        # A GOAWAY without a URI: the same track again on this session.
+        session._detach_track(r)
+    new = AnalyticsReporter(
+        session, namespace, r.role, r.collect, track=track,
+        interval_ms=r.interval_ms, metric_sets=r.metric_sets,
+        reporter_id=r.reporter_id, sequence=r.sequence,
+        simulated=r.simulated)
+    new.moves = r.moves + 1
+    try:
+        await new.start()
+    except BaseException as e:
+        new.close()
+        if stack is not None:
+            await stack.aclose()
+        if not isinstance(e, Exception):
+            raise
+        logger.info(f"ANALYTICS: {new._log_name} not started: "
+                    f"{str(e) or type(e).__name__}")
+        return None
+    return new, stack

@@ -1320,6 +1320,13 @@ class _MOQTSessionMixin:
             if rid is not None:
                 self._loop.create_task(self._offer_track(rid, track))
 
+    def _detach_track(self, track) -> None:
+        """Free the track's full name for another track, once it has
+        ended here."""
+        key = self._track_key(track.namespace, track.trackname)
+        if self._published_tracks.get(key) is track:
+            del self._published_tracks[key]
+
     def _serves_metrics(self, ns, name) -> bool:
         """True for the metrics track's name when this session serves it:
         the feature is on and `.session` is reserved (d18+)."""
@@ -1460,6 +1467,37 @@ class _MOQTSessionMixin:
         self._analytics_refused = True
         control_log.info(f"MOQT: session analytics PUBLISH refused, not "
                          f"offered again: {error}")
+
+    def _analytics_offer_moved(self, offer, uri: str) -> None:
+        """A GOAWAY on our AnalyticsOffer's PUBLISH: PUBLISHed again on
+        this session; one naming another URI ends it, not offered again,
+        as the track describes this session."""
+        if self._analytics_offer is not offer:
+            return
+        if uri:
+            self._analytics_refused = True
+            self._end_analytics_offer(
+                f"session analytics GOAWAY to {uri} not followed")
+            return
+        task = self._loop.create_task(self._offer_analytics_again(offer))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _offer_analytics_again(self, old) -> None:
+        """End `old` with PUBLISH_DONE, then PUBLISH the track again,
+        `sequence` going on."""
+        old.end()
+        await old.ended()
+        await self.wait_delivered()
+        if (self._analytics_offer is not old
+                or self._moqt_session_closed.done()):
+            return
+        from .session_analytics import AnalyticsOffer
+        offer = self._analytics_offer = AnalyticsOffer(self)
+        offer.sent = old.sent
+        control_log.info("MOQT: session analytics moved by GOAWAY, "
+                         "PUBLISHing them again")
+        await offer.offer()
 
     def _offers_analytics(self, namespace, name) -> bool:
         """True for our AnalyticsOffer's PUBLISH, not yet sent."""
@@ -3461,6 +3499,15 @@ class _MOQTSessionMixin:
     def _report_goaway(self, msg: 'GoAway',
                        request_id: Optional[int]) -> None:
         self.goaways_received += 1
+        entry = (None if request_id is None
+                 else self._requests.get(request_id))
+        hook = getattr(entry.track, '_on_goaway', None) if entry else None
+        if hook is not None:
+            # The track the request publishes migrates it (§9.2).
+            try:
+                hook(self, msg, request_id)
+            except Exception:
+                logger.exception("MOQT: request GOAWAY handling failed")
         cb = self.on_goaway
         if cb is None:
             return

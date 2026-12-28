@@ -65,7 +65,11 @@ session metrics   --session-metrics (long only): serve this end's `.session`
 session analytics --session-analytics (long only), on clients: serve this
                   end's `.session/analytics` (d18+), as aiomoqt-relay's
                   flag of that name does, follow the relay's and answer
-                  its report request (PUBLISH, or its SUBSCRIBE served)
+                  its report request (PUBLISH, or its SUBSCRIBE served);
+                  --session-analytics-request LIST
+                  --session-analytics-request-interval MS (long only):
+                  ask the relay for its sets
+                  (add_session_analytics_request)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
@@ -741,6 +745,54 @@ def add_session_analytics(p):
                         'relay --collect-session-analytics): the sets and '
                         'interval asked for, PUBLISHed when asked, else to '
                         'the relay\'s SUBSCRIBE. Default: off')
+
+
+def add_session_analytics_request(p):
+    """Clients serving their `.session/analytics`: the reportRequest their
+    reports carry, asking the server for its metric sets."""
+    from aiomoqt.media import analytics as a
+    p.add_argument('--session-analytics-request', type=str, default=None,
+                   metavar='LIST',
+                   help='With --session-analytics: ask the relay for these '
+                        'comma-separated metric set types on its '
+                        '.session/analytics track (reportRequest '
+                        'metricSets); it sends its session set and those '
+                        'of them its policy allows. Reaches a relay that '
+                        'takes this end\'s reports (aiomoqt-relay '
+                        '--collect-session-analytics). Default: no request')
+    p.add_argument('--session-analytics-request-interval', type=int,
+                   default=None, metavar='MS',
+                   help='With --session-analytics: ask the relay for a '
+                        'report at most every MS ms, at least '
+                        f'{a.MIN_INTERVAL_MS} (reportRequest '
+                        'reportInterval). Default: the relay\'s')
+
+
+def check_session_analytics_request(parser, args) -> None:
+    """`args.report_request`: the map the add_session_analytics_request
+    flags ask for, or None."""
+    from aiomoqt.media import analytics as a
+    sets = args.session_analytics_request
+    ms = args.session_analytics_request_interval
+    args.report_request = None
+    if sets is None and ms is None:
+        return
+    if not args.session_analytics:
+        flag = ('--session-analytics-request' if sets is not None
+                else '--session-analytics-request-interval')
+        parser.error(f'{flag} needs --session-analytics')
+    request = {}
+    if sets is not None:
+        try:
+            request['metricSets'] = list(a.parse_sets(sets))
+        except ValueError as e:
+            parser.error(f'--session-analytics-request: {e}')
+    if ms is not None:
+        if ms < a.MIN_INTERVAL_MS:
+            parser.error(f'--session-analytics-request-interval: at least '
+                         f'{a.MIN_INTERVAL_MS} ms')
+        request['reportInterval'] = ms
+    args.report_request = request
 
 
 def _goaway_follow(value):
