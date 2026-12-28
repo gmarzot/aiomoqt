@@ -1,18 +1,21 @@
 """Media ingest via PyAV: HLS, DASH, files and anything else FFmpeg opens,
-re-fragmented per track into CMAF chunks for CMSF publishing.
+re-fragmented per track into CMAF chunks for CMSF publishing. HLS and DASH
+manifests are read by aiomoqt.media.hls and .dash, the segments by PyAV.
 
 Each selected input stream gets its own mp4 muxer writing one sample per
 moof+mdat (cmsf §3.3) into memory. Every chunk's tfdt and composition
 offset are then set from the source packet, so all tracks share the
 input's timeline exactly.
 
-Groups: for DASH, one per source segment, numbered by it, so equally
-numbered groups of the renditions are time-aligned (msf §4.2). Otherwise
-one per video key frame (per audio frame), counted from the track's
-first, which keeps renditions aligned only when their key frames are.
+Groups: for HLS and DASH, one per source segment, numbered by it (the
+HLS media sequence), so equally numbered groups of the renditions are
+time-aligned (msf §4.2). Otherwise one per video key frame (per audio
+frame), counted from the track's first, which keeps renditions aligned
+only when their key frames are.
 
 Timeline: a decode time that goes back, or ahead by more than _JUMP past
-the expected one, is a jump (FFmpeg passes HLS discontinuities through).
+the expected one, is a jump, and so is a track's first packet after an
+HLS EXT-X-DISCONTINUITY, whatever its decode time.
 The first track to jump is re-based to run on where it stopped; the others
 take the same re-base at theirs, keeping the new content's audio/video
 offset. A jump ahead that stays near another track's time is that track's
@@ -45,6 +48,7 @@ from typing import (
 import certifi
 
 from ..utils.logger import get_logger
+from . import hls
 from .cmaf import (
     init_codec_string, init_timescale, set_chunk_timing, strip_edit_lists,
 )
@@ -208,15 +212,20 @@ class IngestTrack:
 
     `offset` (seconds) is added to every source time. With `segment_of`
     (media seconds -> source segment number) a group opens at the first
-    sync sample of each new source segment, numbered by it; otherwise
-    at every video key frame (every audio frame), counted. `on_jump(track,
-    dts)`, called at a timeline jump, returns the new base: seconds added
-    to source times, offset included."""
+    sync sample of each new source segment, numbered by it; `segment_at`
+    (packet byte position -> hls.FeedSegment) does the same by the
+    segment holding the packet. Otherwise a group opens at every video
+    key frame (every audio frame), counted. `on_jump(track, dts, marked)`,
+    called at a timeline jump, returns the new base: seconds added to
+    source times, offset included; `marked` when it is the track's first
+    packet after an HLS discontinuity."""
 
     def __init__(self, av, stream, name: str, kind: str, *,
                  bitrate: Optional[int] = None, offset: Fraction = Fraction(0),
                  segment_of: Optional[Callable[[Fraction], Optional[int]]] = None,
-                 on_jump: Optional[Callable[['IngestTrack', int], Fraction]] = None):
+                 segment_at: Optional[Callable[[Optional[int]],
+                                               Optional[hls.FeedSegment]]] = None,
+                 on_jump: Optional[Callable[['IngestTrack', int, bool], Fraction]] = None):
         self.stream = stream
         self.name = name
         self.kind = kind
@@ -226,7 +235,9 @@ class IngestTrack:
             _rank(stream)[0] if kind == 'video' else ctx.bit_rate) or None
         self.offset = offset
         self._segment_of = segment_of
+        self._segment_at = segment_at
         self._segment = None
+        self._seen: Optional[int] = None  # number of the last HLS segment read from
         self._on_jump = on_jump
         self._base = offset       # seconds added to source times
         self._jumps = 0           # shared re-bases taken
@@ -234,6 +245,8 @@ class IngestTrack:
         self._dur = 0
         self._tb = Fraction(0)
         self._limit = self._span = self._mux_shift = 0
+        self._anchor: Optional[int] = None  # last demuxed dts, and packets since
+        self._since = 0
         self.width = self.height = self.fps = None
         self.samplerate = self.channels = None
         if kind == 'video':
@@ -261,6 +274,23 @@ class IngestTrack:
         self._started = kind != 'video'  # video opens on a key frame
         self._closed = False
 
+    def stamp(self, packet) -> bool:
+        """Time an untimed audio packet one frame per packet on from the
+        last timed one; False if it stays untimed. FFmpeg's TS demuxer can
+        leave the frames it splits out of a stream's first PES untimed."""
+        if packet.dts is not None:
+            self._anchor, self._since = packet.dts, 0
+            return True
+        ctx = self.stream.codec_context
+        if self.kind != 'audio' or self._anchor is None or not (
+                ctx.frame_size and ctx.sample_rate):
+            return False
+        self._since += 1
+        packet.dts = packet.pts = self._anchor + round(
+            Fraction(self._since * ctx.frame_size, ctx.sample_rate)
+            / Fraction(packet.time_base))
+        return True
+
     def push(self, packet) -> List[_RawChunk]:
         """Mux one demuxed packet; returns the chunks it completed (the
         muxer emits each fragment when the next packet arrives)."""
@@ -268,6 +298,11 @@ class IngestTrack:
             if not packet.is_keyframe:
                 return []
             self._started = True
+        seg = self._segment_at(packet.pos) if self._segment_at is not None else None
+        marked = False
+        if seg is not None and (self._seen is None or seg.number > self._seen):
+            marked = seg.discontinuity and self._seen is not None
+            self._seen = seg.number
         for pkt in (self._bsf.filter(packet) if self._bsf else (packet,)):
             if pkt.dts is None:
                 continue
@@ -275,8 +310,11 @@ class IngestTrack:
             cto = (pkt.pts - pkt.dts) * tb if pkt.pts is not None else Fraction(0)
             sync = self.kind != 'video' or pkt.is_keyframe
             start, group = sync, None
-            if self._segment_of is not None:
-                group = self._segment_of(pkt.dts * tb + cto) if sync else None
+            if self._segment_of is not None or self._segment_at is not None:
+                if sync and self._segment_of is not None:
+                    group = self._segment_of(pkt.dts * tb + cto)
+                elif sync and seg is not None:
+                    group = seg.number
                 start = group is not None and (self._segment is None
                                                or group > self._segment)
                 if start:
@@ -285,9 +323,10 @@ class IngestTrack:
                 d = pkt.dts
                 if self._last is None:
                     self._tb, self._span = tb, int(_JUMP / tb)
-                elif d <= self._last or d > self._limit:
-                    self._base = self._on_jump(self, d)
+                elif marked or d <= self._last or d > self._limit:
+                    self._base = self._on_jump(self, d, marked)
                     self._mux_shift = (self._base - self.offset) // tb
+                marked = False
                 self._last, self._dur = d, pkt.duration or self._dur
                 self._limit = d + self._dur + self._span
             dts = pkt.dts * tb + self._base
@@ -412,20 +451,21 @@ def _fetch(url: str, byte_range: Optional[str] = None, *,
 
 def _fetch_remote(url: str, byte_range: Optional[str] = None, *,
                   ctx: ssl.SSLContext) -> bytes:
-    """_fetch for resources a remote MPD names: HTTP(S) only, so a
+    """_fetch for resources a remote manifest names: HTTP(S) only, so a
     manifest cannot make the ingest read local files."""
     if urllib.parse.urlsplit(url).scheme.lower() not in ('http', 'https'):
-        raise OSError(f"unsupported DASH URL: {url[:80]}")
+        raise OSError(f"unsupported URL in a remote manifest: {url[:80]}")
     return _fetch(url, byte_range, ctx=ctx)
 
 
-def _is_dash(url: str, ctx: ssl.SSLContext) -> bool:
-    """An .mpd URL, or one whose content is an MPD; .m3u8 never is."""
+def _manifest(url: str, ctx: ssl.SSLContext) -> Optional[str]:
+    """'dash' for an .mpd URL or an MPD by content, 'hls' for an .m3u8 URL
+    or a playlist by content, else None."""
     path = urllib.parse.urlparse(url).path.lower()
     if path.endswith('.mpd'):
-        return True
+        return 'dash'
     if path.endswith('.m3u8'):
-        return False
+        return 'hls'
     try:
         if url.startswith(('http://', 'https://')):
             with http_get(url, ctx) as resp:
@@ -434,8 +474,16 @@ def _is_dash(url: str, ctx: ssl.SSLContext) -> bool:
             with open(url, 'rb') as f:
                 head = f.read(4096)
     except OSError:
-        return False
-    return b'<MPD' in head
+        return None
+    if b'<MPD' in head:
+        return 'dash'
+    if head.lstrip(b'\xef\xbb\xbf \t\r\n').startswith(b'#EXTM3U'):
+        return 'hls'
+    return None
+
+
+def _first_stream(streams, codecs: frozenset):
+    return next((s for s in streams if s.codec_context.name in codecs), None)
 
 
 _Source = Tuple[Iterator, Dict[int, 'IngestTrack']]
@@ -443,8 +491,8 @@ _Source = Tuple[Iterator, Dict[int, 'IngestTrack']]
 
 def _merge(sources: List[_Source]) -> Iterator[Tuple['IngestTrack', object]]:
     """(track, packet) from several demuxers, earliest decode time first,
-    one packet of lookahead each. A source whose track map empties is no
-    longer read."""
+    one packet of lookahead each, untimed audio timed (IngestTrack.stamp).
+    A source whose track map empties is no longer read."""
     heap: list = []
     order = itertools.count()
 
@@ -454,7 +502,7 @@ def _merge(sources: List[_Source]) -> Iterator[Tuple['IngestTrack', object]]:
             if not tracks:
                 return
             track = tracks.get(p.stream.index)
-            if track is None or p.dts is None:
+            if track is None or not track.stamp(p):
                 continue
             key = p.dts * Fraction(p.time_base) + track.offset
             heapq.heappush(heap, (key, next(order), i, track, p))
@@ -470,9 +518,11 @@ def _merge(sources: List[_Source]) -> Iterator[Tuple['IngestTrack', object]]:
 
 class Ingest:
     """An opened input, its selected tracks, and the demux thread that
-    feeds their CMAF chunks to the event loop. DASH (an .mpd URL, or an
-    MPD by content) is read through aiomoqt.media.dash, one mp4 reader
-    per representation; anything else through FFmpeg's own demuxers.
+    feeds their CMAF chunks to the event loop. HLS (an .m3u8 URL, or a
+    playlist by content) is read through aiomoqt.media.hls, one mpegts or
+    mp4 reader per rendition; DASH (an .mpd URL, or an MPD by content)
+    through aiomoqt.media.dash, one mp4 reader per representation;
+    anything else through FFmpeg's own demuxers.
 
     The constructor blocks on network I/O (open, then demux until every
     track has its CMAF header): run it in an executor."""
@@ -481,8 +531,8 @@ class Ingest:
                  timeout: Optional[Tuple[float, float]] = (15.0, 30.0),
                  ssl_context: Optional[ssl.SSLContext] = None,
                  stop: Optional[threading.Event] = None):
-        """`stop`, when set, abandons opening (between packets; DASH
-        segment waits at once) and later stops demuxing."""
+        """`stop`, when set, abandons opening (between packets; HLS and
+        DASH segment waits at once) and later stops demuxing."""
         if rendition not in RENDITIONS:
             raise ValueError(f"rendition must be one of {RENDITIONS}")
         self._av = load_av()
@@ -495,8 +545,11 @@ class Ingest:
         self._containers: list = []
         ctx = ssl_context or tls_context()
         try:
-            if _is_dash(url, ctx):
+            kind = _manifest(url, ctx)
+            if kind == 'dash':
                 self._sources = self._open_dash(url, rendition, audio, ctx)
+            elif kind == 'hls':
+                self._sources = self._open_hls(url, rendition, audio, ctx)
             else:
                 self._sources = self._open_ffmpeg(url, rendition, audio,
                                                   timeout, ctx)
@@ -556,11 +609,58 @@ class Ingest:
                             {streams[0].index: track}))
         return sources
 
-    def _rebase(self, track: IngestTrack, d: int) -> Fraction:
+    def _open_hls(self, url, rendition, audio, ctx) -> List[_Source]:
+        """One reader per selected variant, its audio taken when muxed in
+        the best one; one more for an audio rendition of its own. Every
+        rendition starts at the first one's media sequence."""
+        remote = url.startswith(('http://', 'https://'))
+        pres = hls.Presentation(url, functools.partial(
+            _fetch_remote if remote else _fetch, ctx=ctx))
+        videos, aud = pres.select(rendition, audio)
+        chosen = [(v, True) for v in videos]
+        if aud is not None and not any(aud is v for v in videos):
+            chosen.append((aud, False))     # an audio rendition or audio-only variant
+        start = None
+        opened = []
+        for variant, video in chosen:
+            feed = hls.SegmentFeed(pres, variant.uri, self._stop, start)
+            start = feed.first_sequence if start is None else start
+            container = self._av.open(feed, format=feed.segment_type)
+            self._containers.append(container)
+            opened.append((variant, video, feed, container))
+        names = iter(_video_names([
+            (v.height or next((s.codec_context.height for s in c.streams.video), 0),
+             v.bandwidth) for v, video, _, c in opened if video]))
+        sources, sound = [], None
+        for variant, video, feed, container in opened:
+            tracks = {}
+            name = next(names) if video else None
+            stream = video and _first_stream(container.streams.video, _VIDEO_CODECS)
+            if stream:
+                tracks[stream.index] = IngestTrack(
+                    self._av, stream, name, 'video', bitrate=variant.bandwidth,
+                    segment_at=feed.segment_at, on_jump=self._rebase)
+            stream = variant is aud and _first_stream(container.streams.audio, _AUDIO_CODECS)
+            if stream:
+                sound = tracks[stream.index] = IngestTrack(
+                    self._av, stream, 'audio', 'audio',
+                    segment_at=feed.segment_at, on_jump=self._rebase)
+            if not tracks:
+                what = "h264/hevc/av1 video" if video else "aac/opus audio"
+                raise IngestError(f"HLS rendition {variant.uri}: no {what}")
+            self.tracks += [t for t in tracks.values() if t is not sound]
+            sources.append((container.demux(*[t.stream for t in tracks.values()]),
+                            tracks))
+        if sound is not None:
+            self.tracks.append(sound)
+        return sources
+
+    def _rebase(self, track: IngestTrack, d: int, marked: bool = False) -> Fraction:
         """New base for `track`, whose dts `d` jumped: the re-base of
         another track's jump within _JUMP of it in source time; else, for a
-        jump back or past every other track, one that runs `track` on where
-        it stopped; else (the track's own gap) the current one."""
+        jump back or past every other track, or a `marked` one, one that
+        runs `track` on where it stopped; else (the track's own gap) the
+        current one."""
         tb = track._tb
         raw = d * tb + track.offset
         last = track._last * tb + track._base
@@ -572,9 +672,9 @@ class Ingest:
                 break
         else:
             out = d * tb + track._base
-            if out > last and any(out <= t._last * t._tb + t._base + _JUMP
-                                  for t in self.tracks
-                                  if t is not track and t._last is not None):
+            if not marked and out > last and any(
+                    out <= t._last * t._tb + t._base + _JUMP for t in self.tracks
+                    if t is not track and t._last is not None):
                 return track._base
             delta = expected - raw
             self._rebases.append((raw, delta))
