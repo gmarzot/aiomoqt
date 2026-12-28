@@ -367,15 +367,12 @@ def _source_pts(url, ingest, field='pts'):
 @contextlib.contextmanager
 def _logged(caplog, logger, level=logging.INFO):
     """caplog for an aiomoqt logger, which does not propagate."""
-    was = logger.level
+    caplog.set_level(level, logger=logger.name)
     logger.addHandler(caplog.handler)
-    logger.setLevel(level)
-    caplog.handler.setLevel(level)
     try:
         yield
     finally:
         logger.removeHandler(caplog.handler)
-        logger.setLevel(was)
 
 
 def _decoded(init, chunks):

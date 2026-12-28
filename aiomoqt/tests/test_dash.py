@@ -332,8 +332,8 @@ def test_parse_mpd_keeps_every_period():
 @contextlib.contextmanager
 def _warnings(caplog):
     """caplog for dash's logger, which does not propagate."""
+    caplog.set_level(logging.WARNING, logger=dash.logger.name)
     dash.logger.addHandler(caplog.handler)
-    caplog.handler.setLevel(logging.WARNING)
     try:
         yield
     finally:
