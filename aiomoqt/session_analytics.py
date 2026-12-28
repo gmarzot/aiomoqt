@@ -101,6 +101,9 @@ class SessionAnalytics:
     scale: float = 1.0
     floor: float = 0.0
     minimal: bool = False
+    # session_members(session): members the server adds to the session
+    # set; one that is None is left out.
+    session_members: Optional[Callable[[Any], Dict[str, Any]]] = None
 
 
 class ReportCollector(Protocol):
@@ -180,9 +183,7 @@ class AnalyticsTrack(MetricsTrack):
             wanted = None
             transport = requests = more = serve.full
         if transport and self.sessions is None:
-            # The relay's lifetime members are in its --otlp reports.
-            self.sessions = SessionSets(self._served, self.n,
-                                        lifetime=self._served._is_client)
+            self.sessions = SessionSets(self._served, self.n)
         self._transport = transport
         self._requests = requests
         self._more = serve.sets if more else None
@@ -309,10 +310,13 @@ class AnalyticsTrack(MetricsTrack):
                              else "established")}
             if self._uid is not None:
                 own["sessionUid"] = self._uid
-            if session._is_client:
-                own.update((k, v) for k, v in lifetime_members(
-                    session).items() if v is not None)
+            own.update((k, v) for k, v in lifetime_members(
+                session).items() if v is not None)
             sets = [own]
+        extra = self._serve.session_members
+        if extra is not None:
+            own.update((k, v) for k, v in extra(session).items()
+                       if v is not None)
         if self._requests and not minimal:
             sets += request_sets(session, self.n, now_ms)
         if self._more is not None and not minimal:

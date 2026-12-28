@@ -49,15 +49,24 @@ def _relay_side(garbage):
     return out
 
 
-async def _churn(port, use_quic):
+async def _churn(port, use_quic, analytics=False):
+    """Sessions that each subscribe and leave; with `analytics` each also
+    follows its `.session/analytics` and unsubscribes from the media
+    first."""
     for _ in range(_SESSIONS):
         client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
                             verify_tls=False, supported_drafts=22)
         async with client.connect() as s:
             await s.client_session_init()
-            await SubscribedTrack(s, _NS, "video",
-                                  on_object=lambda *a: None).subscribe(
-                                      timeout=5.0)
+            reports = []
+            if analytics:
+                await SubscribedTrack(
+                    s, ".session", "analytics",
+                    on_object=lambda *a: reports.append(a)).subscribe(
+                        timeout=5.0)
+            video = SubscribedTrack(s, _NS, "video",
+                                    on_object=lambda *a: None)
+            await video.subscribe(timeout=5.0)
             try:
                 await SubscribedTrack(s, _NS, "missing",
                                       on_object=lambda *a: None).subscribe(
@@ -65,13 +74,27 @@ async def _churn(port, use_quic):
             except Exception:
                 pass
             await asyncio.sleep(0.1)
+            if analytics:
+                async with asyncio.timeout(5):
+                    while len(reports) < 2:
+                        await asyncio.sleep(0.02)
+                video.unsubscribe()
+                await asyncio.sleep(0.2)
 
 
 @requires_certs
+@pytest.mark.parametrize("analytics", [False, True],
+                         ids=["plain", "analytics"])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
-async def test_closed_sessions_leave_no_cyclic_garbage(use_quic):
+async def test_closed_sessions_leave_no_cyclic_garbage(use_quic, analytics,
+                                                       monkeypatch):
+    """With `analytics`, full --session-analytics reports to each
+    session."""
+    monkeypatch.setattr(relay, "_session_analytics", analytics)
+    monkeypatch.setattr(relay, "_session_analytics_sets", "full")
+    monkeypatch.setattr(relay, "_session_analytics_interval", 0.1)
     _reset_relay_state()
-    port = _BASE_PORT + (not use_quic)
+    port = _BASE_PORT + (not use_quic) + 6 * analytics
     server = relay._build_server("localhost", port, CERT, KEY,
                                  use_quic=use_quic, draft=22)
     handle = await server.serve()
@@ -91,7 +114,7 @@ async def test_closed_sessions_leave_no_cyclic_garbage(use_quic):
             before = {id(o) for o in _relay_side(gc.get_objects())}
             gc.disable()
             try:
-                await _churn(port, use_quic)
+                await _churn(port, use_quic, analytics)
                 # The relay tears the sessions down and their lanes finish.
                 await asyncio.sleep(0.5)
                 # Stopped lanes' time checks would lapse at their deadline.

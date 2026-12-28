@@ -686,7 +686,8 @@ def test_no_first_object_time_for_datagrams(monkeypatch):
     def lane(datagram_fanout=None):
         x = relay._RelayLane.__new__(relay._RelayLane)
         x.track = types.SimpleNamespace(_fanout_dg=datagram_fanout)
-        x.d = types.SimpleNamespace(session=None, request_id=4)
+        x.d = types.SimpleNamespace(session=None, request_id=4,
+                                    first_at=None)
         x.on_sent = x._first_sent
         return x
 
@@ -698,10 +699,11 @@ def test_no_first_object_time_for_datagrams(monkeypatch):
         x._first_sent(item(None, None))
         assert x.on_sent is not None
         x._first_sent(first)
-        assert x.on_sent is None
+        assert x.on_sent is None and x.d.first_at is None
     assert seen == []
-    lane()._first_sent(item(0, stream))
-    assert seen == [4]
+    x = lane()
+    x._first_sent(item(0, stream))
+    assert seen == [4] and x.d.first_at is not None
 
 
 def test_report_records_are_sent_whole():

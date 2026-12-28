@@ -1,9 +1,9 @@
 """aiomoqt-relay telemetry sample: one walk of the relay's tracks, their
 downstreams and lanes, sessions, namespaces, upstream and moq-fabric links
 per tick, sliced, into flat fixed records. status.json, sessions.json, the
---otlp Metric Reports, the `.session/analytics` subscription sets, the
-analytics load guard and --records-file's metrics are built from the latest
-sample.
+--otlp Metric Reports, the `.session/analytics` track and subscription
+sets, the analytics load guard and --records-file's metrics are built from
+the latest sample.
 
 Records are tuples of plain numbers. Sessions are keyed by id(session), each
 record carrying the relay's session number (None for one it does not list,
@@ -259,8 +259,8 @@ class Sample:
     """One tick's records."""
 
     __slots__ = ("seq", "t", "wall", "sessions", "tracks", "subs", "held",
-                 "index", "by_session", "spaces", "links", "gone", "ended",
-                 "relay", "health")
+                 "index", "by_session", "fed", "spaces", "links", "gone",
+                 "ended", "relay", "health")
 
     def __init__(self, t: float = 0.0, wall: float = 0.0) -> None:
         self.seq = 0
@@ -276,6 +276,8 @@ class Sample:
         # sid -> its downstreams in its own order, for sessions served
         # `.session/analytics`.
         self.by_session: Dict[int, List[DownRec]] = {}
+        # sid -> the tracks fed by its requests, for those sessions.
+        self.fed: Dict[int, List[TrackRec]] = {}
         self.spaces: List[NsRec] = []
         self.links: List[LinkRec] = []
         # ident -> a track gone from the table that still lives.
@@ -562,7 +564,7 @@ class RelaySampler:
                 self._link_rx[link] = (self._link_rx.get(link, 0)
                                        + t._bytes_in - (p[4] if p else 0))
         fed = feed_sid = feed_rid = None
-        if want.reports:
+        if want.reports or want.analytics:
             fed = R._fabric_fed(t)
             feed = R._upstream_request(t)
             if feed is not None:
@@ -638,8 +640,11 @@ class RelaySampler:
                 if i & 63 == 63:
                     yield
             nm = names[key] = known.get(key) or names_of(key)
-            s.tracks[key] = self._track(s, t, key, nm, first, len(downs),
-                                        forwarding, want, now)
+            rec = s.tracks[key] = self._track(s, t, key, nm, first,
+                                              len(downs), forwarding, want,
+                                              now)
+            if rec.feed_sid in served_ids:
+                s.fed.setdefault(rec.feed_sid, []).append(rec)
             if seen is not None:
                 seen[id(t)] = (weakref.ref(t), key)
             yield
