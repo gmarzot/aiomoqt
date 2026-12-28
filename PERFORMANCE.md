@@ -14,6 +14,7 @@ transport-layer baselines and runtime tuning (jemalloc, GSO) in
 |------|----------|----------|
 | `loopback_bench` | single process, no relay | canonical stack benchmark — pub and sub share one event loop |
 | `pub_server` + `sub_bench` | two processes, no relay | per-side CPU isolation; each side gets its own core(s) |
+| `pub_server --fanout` + N `sub_bench` | one publisher process, N subscribers, no relay | publisher fan-out: one shared track, a send lane per subscriber; `--workers N` spreads connections over N picoquic threads |
 | `pub_bench` / `sub_bench` | through a relay | end-to-end relay path; relay capacity is usually the wall |
 | `adaptive_bench` | loopback or relay | rate ramp until latency/buffer growth degrades |
 
@@ -28,6 +29,10 @@ python -m aiomoqt.tools.loopback_bench -P 8 -s 4096 -g 200 -t 30 -Q
 # track-name discovery; -N must match the server's namespace.
 python -m aiomoqt.tools.pub_server -P 8 -s 4096 -g 200 -r 35000 -N aiomoqt
 python -m aiomoqt.tools.sub_bench https://localhost:4434/ -N aiomoqt -k -t 30 -i 5
+
+# One publisher process, many subscribers: run several sub_bench against
+# one shared track (-P must be 1).
+python -m aiomoqt.tools.pub_server --fanout --workers 4 -Q -s 4096 -g 200 -r 0
 
 # Through a relay (the URL scheme selects the transport)
 python -m aiomoqt.tools.pub_bench moqt://relay.example.com:4433 -s 4096 -P 4 -r 8000 -t 30

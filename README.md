@@ -364,7 +364,7 @@ Each tool runs as a module (`python -m aiomoqt.tools.NAME`) and most also instal
 | `tools.sub_bench` | `moq-sub-bench` | subscriber benchmark — latency, jitter, loss |
 | `tools.loopback_bench` | `moq-loopback-bench` | in-process publisher + subscriber, no relay |
 | `tools.adaptive_bench` | `moq-adaptive-bench` | ramps rate or subscriber count until degradation |
-| `tools.pub_server` | `moq-pub-server` | standalone publisher server |
+| `tools.pub_server` | `moq-pub-server` | standalone publisher server; `--fanout` serves many subscribers from one track |
 | `tools.load_sim` | `moq-load-sim` | multi-session load generator |
 | `tools.relay_probe` | `moq-relay-probe` | relay liveness and draft-version probe |
 | `tools.moq_interop_client` | `moq-interop-client` | interop test client (TAP output) |

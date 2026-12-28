@@ -503,9 +503,7 @@ def add_session(p):
     p.add_argument('--cc-options', type=str, default=None, metavar='OPTS',
                    help='Option string for the congestion controller, e.g. '
                         'Q0.02: bbr sends bursts of 20 ms of pacing rate')
-    p.add_argument('--batching', action='store_true', default=None,
-                   help='When pacing holds a connection back, send up to '
-                        '10 packets at once instead of one or two')
+    add_batching(p)
     p.add_argument('--fc-window', type=int, default=None, metavar='BYTES',
                    help='QUIC flow-control window, per stream and per '
                         'connection; the receiver buffers this much per '
@@ -522,6 +520,13 @@ def add_session(p):
                    help='Verbose QUIC-layer logging')
     add_auth(p)
     add_client_cert(p)
+
+
+def add_batching(p: argparse.ArgumentParser) -> None:
+    """--batching; add_session includes it."""
+    p.add_argument('--batching', action='store_true', default=None,
+                   help='When pacing holds a connection back, send up to '
+                        '10 packets at once instead of one or two')
 
 
 def add_client_cert(p):
