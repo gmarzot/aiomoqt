@@ -1888,6 +1888,9 @@ class _SubMetrics:
                      if f.session is self.session and f.sub is not None),
                     None)
 
+    async def refresh(self) -> None:
+        await self.sessions.refresh()
+
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
         sets += analytics.request_sets(self.session, self.n, now_ms)

@@ -17,9 +17,10 @@ import asyncio
 import itertools
 import time
 import weakref
-from typing import (Any, Awaitable, Callable, Dict, List, NamedTuple,
-                    Optional, Tuple)
+from typing import (Any, Awaitable, Callable, Dict, Iterator, List,
+                    NamedTuple, Optional, Tuple)
 
+from aiomoqt.session_metrics import refresh_path_stats
 from aiomoqt.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -390,6 +391,8 @@ class RelaySampler:
                    wall: Optional[float] = None, full: bool = False) -> Sample:
         """A sample, letting the loop in every SLICE_S."""
         want = _ALL if full else self._want()
+        if want.paths:
+            await refresh_path_stats(self._path_sessions())
         s = self._begin(now, wall)
         clock = time.monotonic
         until = clock() + SLICE_S
@@ -398,6 +401,17 @@ class RelaySampler:
                 await asyncio.sleep(0)
                 until = clock() + SLICE_S
         return self._finish(s, want)
+
+    def _path_sessions(self) -> Iterator[Any]:
+        """The sessions whose path figures a sample reads."""
+        R = self.relay
+        for info in list(R._sessions.values()):
+            sess = info["session"]
+            if R._session_live(sess) and not R._internal_session(info):
+                yield sess
+        for x in list(R._upstreams):
+            if R._session_live(x):
+                yield x
 
     async def run(self, after: Optional[Callable] = None) -> None:
         """Tick every STATUS_INTERVAL_S, awaiting after(sample), then each
