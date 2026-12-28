@@ -8879,7 +8879,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
             sets=_subscription_sets, full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
-            reporter_id=_analytics_reporter_id(port),
+            reporter_id=_analytics_reporter_id(port), relay=True,
             session_number=_analytics_session_number)
         serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[
             _analytics_level]

@@ -111,6 +111,8 @@ class SessionAnalytics:
     datagrams: bool = False
     # None makes one, for all the sessions this serves.
     reporter_id: Optional[str] = None
+    # The reporter is a relay: its reports say so (`reporter.relay`).
+    relay: bool = False
     # session_number(session): the session's N; None, or a None result,
     # numbers the session with `numbers`.
     session_number: Optional[Callable[[Any], Optional[int]]] = None
@@ -150,7 +152,7 @@ class AnalyticsTrack(MetricsTrack):
         if serve.reporter_id is None:
             serve.reporter_id = new_reporter_id()
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
-        if not session._is_client:
+        if serve.relay:
             self.reporter["relay"] = True
         number = serve.session_number
         self.n = ((number(session) if number is not None else None)

@@ -140,7 +140,8 @@ is refused. When the relay stops collecting from a session by PUBLISH
 ## A client's own track
 
 A client serving its own track (`MOQTClient.session_analytics`, a
-`SessionAnalytics`) leaves `relay` out of its reporter. Sessions that share
+`SessionAnalytics`) leaves `relay` out of its reporter, as does any server
+but aiomoqt-relay (`SessionAnalytics.relay`). Sessions that share
 one `SessionAnalytics` are one reporter, each numbered N from 1 as its
 track is first made; `reporter_id` and `session_number` (a
 `session_analytics.SessionNumbers`) share the reporter with other reports.

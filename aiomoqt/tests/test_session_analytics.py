@@ -321,7 +321,8 @@ def _fake_session(pq=None, sets=(), full=False, number=None, serve=None,
         return pq or {}
     if serve is None:
         serve = SessionAnalytics(sets=lambda *_: [dict(x) for x in sets],
-                                 full=full, session_number=number)
+                                 full=full, session_number=number,
+                                 relay=True)
     return SimpleNamespace(**{
         "negotiated_draft": 22, "_is_wt": False, "_is_client": False,
         "_goaway_sent": False, "_close_err": None, "_path_stats": path_stats,
@@ -384,7 +385,7 @@ async def test_the_session_set_state(full):
 
 
 async def test_the_reporter_and_session_number():
-    serve = SessionAnalytics()
+    serve = SessionAnalytics(relay=True)
     first, second = _fake_session(serve=serve), _fake_session(serve=serve)
     one, two = AnalyticsTrack(first), AnalyticsTrack(second)
     # One id made for all of the server's sessions, each numbered.
@@ -397,7 +398,8 @@ async def test_the_reporter_and_session_number():
     assert AnalyticsOffer(first).n == 1
     assert _own(AnalyticsTrack(second).report(1))["id"] == "session:2"
     given = SessionAnalytics(reporter_id="relay-h_4443.0123abcd",
-                             session_number=lambda s: 7, full=True)
+                             session_number=lambda s: 7, full=True,
+                             relay=True)
     report = AnalyticsTrack(_fake_session(serve=given)).report(1)
     assert report["reporter"] == {"id": "relay-h_4443.0123abcd",
                                   "relay": True}
@@ -1024,13 +1026,18 @@ async def test_a_withdrawn_offer_carries_only_our_request():
     assert _types(offer.report(3)) == ["session", "transport"]
 
 
-async def test_the_reporter_is_a_relay_only_as_the_server():
+async def test_the_reporter_is_a_relay_only_when_it_is_one():
+    """Only a relay's reports say so: not a plain server's, nor a
+    client's."""
+    relay_serve = SessionAnalytics(relay=True)
+    assert AnalyticsTrack(_fake_session(serve=relay_serve)).reporter == {
+        "id": relay_serve.reporter_id, "relay": True}
     serve = SessionAnalytics()
-    assert AnalyticsTrack(_fake_session(serve=serve)).reporter == {
-        "id": serve.reporter_id, "relay": True}
-    client = AnalyticsTrack(_fake_session(serve=serve, _is_client=True))
-    assert client.reporter == {"id": serve.reporter_id}
-    check_report(client.report(1))
+    for end in (_fake_session(serve=serve),
+                _fake_session(serve=serve, _is_client=True)):
+        track = AnalyticsTrack(end)
+        assert track.reporter == {"id": serve.reporter_id}
+        check_report(track.report(1))
 
 
 @pytest.mark.parametrize("full", [False, True])
