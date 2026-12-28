@@ -2305,6 +2305,8 @@ class _PubMetrics:
         self.sources = sources or {}
         self.sent = _RelaySent([ep])
         self._frames: Dict[str, tuple] = {}
+        # The last catalog with tracks: the closing one has none.
+        self._catalog: Optional[Catalog] = None
         # name -> (objects, groups) the source gave before this was made.
         self._base = {name: (st.objects, st.groups)
                       for name, st in stats.items()}
@@ -2317,7 +2319,7 @@ class _PubMetrics:
         return v
 
     def __call__(self, now_ms: int) -> list:
-        sets = self.sessions(now_ms)
+        sets = self.sessions(now_ms) + self.sessions.ended()
         sets += analytics.request_sets(self.session, self.n, now_ms)
         return sets + self.media_sets(now_ms)
 
@@ -2339,6 +2341,9 @@ class _PubMetrics:
                 objectsSent=c[0], bytesSent=c[1], groupsSent=c[2],
                 objectsDropped=c[3], streamsReset=c[4]))
         catalog = self.pub.catalog_track.catalog
+        if catalog is not None and catalog.tracks:
+            self._catalog = catalog
+        catalog = self._catalog
         for name, st in list(self.stats.items()):
             entry = catalog.find(name) if catalog is not None else None
             if entry is None or name not in self.pub.tracks:
@@ -2632,17 +2637,23 @@ class _Endpoint:
         return None
 
     async def close(self) -> None:
-        """Leave the session's connection, if one is open."""
-        stack, self._stack, self.session = self._stack, None, None
-        self.served = None
+        """Leave the session's connection, if one is open, its final
+        reports on both routes sent first."""
+        stack, session = self._stack, self.session
+        self._stack = self.session = self.served = None
         for task in (self._metrics, self._offer, self._follow):
             if task is not None:
                 task.cancel()
         self._metrics = self._offer = self._follow = None
-        if self.analytics is not None:
-            self.sequence = self.analytics.sequence
-            self.analytics.close()
-            self.analytics = None
+        r, self.analytics = self.analytics, None
+        if session is not None and _session_open(session):
+            if r is not None:
+                await r.finish()
+            if await session.end_analytics() or r is not None:
+                await session.wait_delivered()
+        if r is not None:
+            self.sequence = r.sequence
+            r.close()
         if stack is not None:
             await stack.aclose()
 
@@ -2963,6 +2974,7 @@ async def _shutdown(pub: FanoutPublisher, sessions: list,
             track.end()
     for r in reporters:
         r.end()
+    await asyncio.gather(*(s.end_analytics() for s in sessions))
     await pub.catalog_track.finish()
     catalogs = getattr(pub.catalog_track, "members", [pub.catalog_track])
     tracks = [*pub.tracks.values(), *catalogs, *reporters]

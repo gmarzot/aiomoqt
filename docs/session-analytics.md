@@ -64,7 +64,8 @@ Members the relay cannot measure as defined are absent.
 - `setupTime` is the seconds from the connection's start, when the relay
   first heard of it, to MoQT setup complete.
 - The transport counters are those of the connection's current path. On a
-  new path they start over, under a new set id (`transport:N:2`).
+  new path they start over, under a new set id (`transport:N:2`), and the
+  old path's set is sent once more with its last values and `ended`.
 - `objectsDropped` counts objects the relay shed or let expire before
   writing them to the transport, not those in a stream it reset later.
 - `totalDeliveryStallTime` adds up each stall from the last progress to
@@ -148,10 +149,20 @@ track is first made; `reporter_id` and `session_number` (a
 Its `session` set has `setupTime` from the connection's start, and also
 `startedAt` (when MoQT setup completed) and `goawayCount` (GOAWAYs
 received); the relay's has neither of these two here, as its `--otlp`
-reports carry them. A client sends no final sets when its session ends.
+reports carry them. Its `state` is `draining` once the server's GOAWAY
+has arrived.
+
+Before a client closes its session, `await session.end_analytics(code,
+reason)` sends a final report on its track, served or PUBLISHed: every set
+`ended`, the `session` set `closed` with the close's `errorCode` and
+`reason`, an open subscription `done`; then PUBLISH_DONE.
+`session.wait_delivered()` before the close lets it arrive. A session that
+the server closes gets no final report.
+
 If it follows the server's reports, with an object handler on its
-subscription to the server's `.session/analytics`, it answers their
-`reportRequest`:
+subscription to the server's `.session/analytics`, its `session` set
+carries their reporter id as `peerReporterId`, and their `sessionUid`
+when SETUP had none. It answers their `reportRequest`:
 
 - its reports keep to the `metricSets` it has (`session`, `transport`
   and `requests`), and to the `reportInterval` when longer than its own;
@@ -178,7 +189,9 @@ and `--ha` relays included. Beside the `session`, `transport` and
 when publishing starts or the catalog's tracks are subscribed. They report
 as the reporter of their `--analytics` reports, with its id (pub_media's
 one per relay URL), each session numbered N from 1 alike on both routes.
-With both on, a session's sets carry the same counts on each route.
+With both on, a session's sets carry the same counts on each route. They
+send the final report before they close a session: at the end of the run,
+and when they leave one after GOAWAY.
 
 In code, `session.report_request` is what a session's own reports ask
 for and `session.peer_report_request` the peer's latest.

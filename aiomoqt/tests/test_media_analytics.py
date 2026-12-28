@@ -216,26 +216,78 @@ def test_session_sets_ids_role_uid_and_a_new_path():
         'rtt': 20_000, 'rtt_sample': 21_000, 'cwin': 15000})
     sets = analytics.SessionSets(s, 3, 0.25)
     session, transport = sets(1000)
+    first = dict(transport)
+    # A caller's change is not kept.
+    transport['bytesSent'] = 0
     assert session == {
         'type': 'session', 'id': 'session:3', 'timestamp': 1000,
         'role': 'client', 'transportId': 'transport:3',
         'version': 'draft-22', 'binding': 'quic', 'state': 'established',
         'setupTime': 0.25, 'sessionUid': '0123456789abcdef'}
-    assert transport == {
+    assert first == {
         'type': 'transport', 'id': 'transport:3', 'timestamp': 1000,
         'sessionId': 'session:3', 'bytesSent': 900, 'bytesReceived': 5000,
         'packetsLost': 3, 'latestRtt': 0.021, 'smoothedRtt': 0.02,
         'congestionWindow': 15000}
-    # picoquic starts its counters over on a new path: so does the set.
+    assert sets.ended() == []
+    # picoquic starts its counters over on a new path: so does the set,
+    # and the old path's ends with its last values, once.
     s.stats = {'bytes_sent': 10, 'bytes_received': 20, 'lost': 0}
     session, transport = sets(2000)
     assert transport['id'] == session['transportId'] == 'transport:3:2'
+    (gone,) = sets.ended()
+    assert gone == {**first, 'ended': True}
+    assert sets.ended() == []
     # No RTT sample yet: picoquic's initial values are not reported.
     assert 'smoothedRtt' not in transport
     s.stats = {'bytes_sent': 50, 'bytes_received': 90, 'lost': 0}
     assert sets(3000)[1]['id'] == 'transport:3:2'
     server = _Session(_is_client=False)
     assert analytics.SessionSets(server, 1)(0)[0]['role'] == 'server'
+
+
+def test_the_session_set_state_and_peer_reporter():
+    """`draining` once the server has sent GOAWAY, as either end sees
+    it: the client once it received one; `closed` over both. The peer's
+    reporter id once the session knows it."""
+    def own(**kw):
+        return analytics.SessionSets(_Session(**kw), 1)(0)[0]
+    assert own()['state'] == 'established'
+    assert own(goaway_received=object())['state'] == 'draining'
+    assert own(_goaway_sent=True)['state'] == 'established'
+    assert own(_is_client=False, _goaway_sent=True)['state'] == 'draining'
+    assert own(_is_client=False, goaway_received=object())['state'] == \
+        'established'
+    assert own(goaway_received=object(), _close_err=(0, ''))['state'] == \
+        'closed'
+    assert 'peerReporterId' not in own()
+    assert own(peer_reporter_id='relay.0a1b')['peerReporterId'] == \
+        'relay.0a1b'
+
+
+def test_final_sets_end_all_but_the_runs():
+    """Each set ended but playback; the session closed with the close's
+    code and reason; an open subscription done."""
+    sets = [{'type': 'session', 'id': 'session:1', 'state': 'draining'},
+            {'type': 'transport', 'id': 'transport:1'},
+            {'type': 'subscription', 'id': 'subscription:1:2',
+             'state': 'active'},
+            {'type': 'subscription', 'id': 'subscription:1:4',
+             'state': 'error'},
+            {'type': 'inbound-track', 'id': 'inbound-track:1:v'},
+            {'type': 'playback', 'id': 'playback:1'}]
+    assert analytics.final_sets(sets, 0, 'GOAWAY\x00 received') is sets
+    by_id = {s['id']: s for s in sets}
+    assert by_id['session:1'] == {
+        'type': 'session', 'id': 'session:1', 'state': 'closed',
+        'ended': True, 'errorCode': 0, 'reason': 'GOAWAY? received'}
+    assert by_id['subscription:1:2']['state'] == 'done'
+    assert by_id['subscription:1:4']['state'] == 'error'
+    assert all(s.get('ended') for s in sets if s['type'] != 'playback')
+    assert 'ended' not in by_id['playback:1']
+    bare = analytics.final_sets([{'type': 'session', 'id': 'session:1'}])
+    assert bare == [{'type': 'session', 'id': 'session:1',
+                     'state': 'closed', 'ended': True}]
 
 
 def test_the_transport_set_counts_packets_where_aiopquic_does():
@@ -720,6 +772,45 @@ async def test_a_write_cut_short_never_repeats_a_sequence():
     assert sent == [7] and r.sequence == 8
 
 
+async def test_end_sends_a_final_report_then_end_of_track():
+    """end(): one final report while the peer forwards, its sets ended
+    and the session closed with the close's code, then produce() returns;
+    paused, end() sends none."""
+    class _Reporter(AnalyticsReporter):
+        producing = True
+    sent = []
+
+    class _Out:
+        async def write(self, group, obj, payload, **kw):
+            sent.append(json.loads(payload))
+
+    sets = [{'type': 'session', 'id': 'session:1', 'timestamp': 1},
+            {'type': 'playback', 'id': 'playback:1', 'timestamp': 1}]
+    r = _Reporter(None, 'a/%reporterId%', 'subscriber',
+                  lambda now: [dict(s) for s in sets],
+                  reporter_id='0123456789abcdef')
+    r._production = task = asyncio.ensure_future(r.produce(_Out()))
+    await _until(lambda: sent, 2)
+    r.end(0, 'bye')
+    await asyncio.wait_for(task, 2)
+    first, final = sent
+    assert 'ended' not in first['sets'][0]
+    assert final['sequence'] == 1 and r.sequence == 2
+    assert final['sets'] == [
+        {'type': 'session', 'id': 'session:1', 'timestamp': 1,
+         'ended': True, 'state': 'closed', 'errorCode': 0, 'reason': 'bye'},
+        sets[1]]
+    sent.clear()
+    paused = _Reporter(None, 'a/%reporterId%', 'subscriber', lambda now: [],
+                       reporter_id='0123456789abcdef')
+    paused.producing = False
+    paused._production = task = asyncio.ensure_future(paused.produce(_Out()))
+    await asyncio.sleep(0.05)
+    paused.end()
+    await asyncio.wait_for(task, 2)
+    assert sent == []
+
+
 def test_sub_media_msfts_sets_simulated():
     """--simulate-player: the PCR playout model's jitter on inbound-media
     and its playback, re-syncs and late packets on playback."""
@@ -751,6 +842,7 @@ def _text(v):
 
 
 _SET_COMMON = {'type': _text, 'id': _text, 'timestamp': _uint}
+_SET_ENDED = {'ended': lambda v: v is True}
 _CDDL = {
     'inbound-media': {
         'trackId': _text, 'kind': _text, 'codec': _text, 'bitrate': _number,
@@ -778,7 +870,7 @@ _CDDL = {
 
 
 def _conforms(s):
-    rules = {**_SET_COMMON, **_CDDL[s['type']]}
+    rules = {**_SET_COMMON, **_SET_ENDED, **_CDDL[s['type']]}
     assert set(_SET_COMMON) <= set(s) <= set(rules), s
     assert all(rules[k](v) for k, v in s.items()), s
 
@@ -1527,6 +1619,11 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
             watch, r, _PUB_SETS if r.role == 'publisher' else _SUB_SETS)
         last = {s['id']: s for s in reports[-1]['sets']}
         session = last['session:1']
+        # The last report is the final one, before PUBLISH_DONE.
+        assert all(s.get('ended') for s in last.values()
+                   if s['type'] != 'playback'), last
+        assert (session['state'], session['errorCode']) == ('closed', 0)
+        assert not any(s.get('ended') for s in reports[-2]['sets'])
         assert session['role'] == 'client'
         assert session['version'] == f'draft-{draft}'
         assert session['binding'] == ('quic' if use_quic else 'webtransport')
@@ -1548,7 +1645,7 @@ async def test_both_reporters_reach_a_subscriber(monkeypatch, reporters,
             assert it['largestLocation']['group'] >= 0
             assert it['namespace'] == ['an', str(port)]
             assert last['inbound-media:1:audio']['kind'] == 'audio'
-            sub = next(s for s in reports[-1]['sets']
+            sub = next(s for s in reports[-2]['sets']
                        if s['type'] == 'subscription')
             assert sub['id'] == f"subscription:1:{sub['requestId']}"
             assert sub['trackId'] == 'inbound-track:1:audio'
@@ -1619,8 +1716,10 @@ async def test_pub_media_mp4_source_sets_through_the_relay(
     assert (first['framesEncoded'], first['keyFramesEncoded']) == (0, 0)
     assert last['framesEncoded'] > 0 and last['keyFramesEncoded'] > 0
     for a in sets['audio']:
-        assert set(a) == _SOURCE_KEYS
+        # The final report's ended too.
+        assert set(a) - {'ended'} == _SOURCE_KEYS
         assert a['bitrate'] == src.audio.avg_bitrate > 0
+    assert sets['audio'][-1]['ended'] and 'ended' not in sets['audio'][-2]
 
 
 @requires_certs
@@ -1635,7 +1734,8 @@ async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
     port = _procs.free_udp_port()
     watch, _ = await _run_both(monkeypatch, reporters, port, use_quic, 22,
                                pub_extra=['--mp4', clip, '--loop'])
-    last = {r.role: {s['id']: s for s in watch.reports[r.reporter_id][-1][
+    # The last report before the final one.
+    last = {r.role: {s['id']: s for s in watch.reports[r.reporter_id][-2][
         'sets']} for r in reporters}
     for sets in last.values():
         own = sets['session:1']
@@ -1936,6 +2036,7 @@ async def test_session_analytics_reach_the_relays_collector(
                 if not pub.done():
                     pub.cancel()
                     await asyncio.gather(pub, return_exceptions=True)
+            reporter = connect.server.session_analytics.reporter_id
         records = _client_reports(c)
     if not flag:
         assert records == []
@@ -1965,3 +2066,12 @@ async def test_session_analytics_reach_the_relays_collector(
     assert ids == {r.role[:3]: r.reporter_id for r in reporters}
     for kind in ('pub', 'sub'):
         assert {i.split(':')[1] for i in sets[kind]} == {'1'}
+    # Each session's last report is its final one, before the close.
+    for got in by_session.values():
+        *before, final = got
+        assert not any(r['sets'][0].get('ended') for r in before)
+        assert all(s.get('ended') for s in final['sets']), final
+        own = final['sets'][0]
+        assert (own['type'], own['state'], own['errorCode']) == (
+            'session', 'closed', 0)
+        assert own['peerReporterId'] == reporter

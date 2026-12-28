@@ -19,6 +19,7 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.analytics import CLIENT_SETS
 from aiomoqt.protocol import _MOQTSessionMixin, control_log
+from aiomoqt import session_analytics
 from aiomoqt.session_analytics import (
     AnalyticsOffer, AnalyticsTrack, SessionAnalytics,
 )
@@ -780,6 +781,79 @@ async def test_sessions_sharing_one_setting_are_one_reporter(use_quic,
         assert client.analytics_number == int(n)
     assert sorted(map(sorted, by_session.values())) == [
         ["session:1"], ["session:2"]]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_client_ends_its_reports_before_it_closes(use_quic,
+                                                          monkeypatch):
+    """Two clients: end_analytics() on one sends its final report, every
+    set ended and the session closed with the close's code, and nothing
+    after it; the other reports on. Both sessions' sets carry the relay's
+    reporter id and the session UID."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(own) as a, connect(own) as b:
+                for s in (a, b):
+                    await _Viewer(s).follow()
+
+                def bodies():
+                    return [json.loads(body) for _, body in _client_reports(c)]
+                await _until(lambda: len({
+                    r["sets"][0]["id"] for r in bodies()}) == 2)
+                assert await a.end_analytics(0, "bye")
+                await a.wait_delivered()
+                await _until(lambda: any(
+                    r["sets"][0].get("ended") for r in bodies()))
+                count = len(bodies())
+                await _until(lambda: len(bodies()) >= count + 2)
+                relay_id = connect.server.session_analytics.reporter_id
+                uids = {f"{s.session_uid:016x}": s for s in (a, b)}
+        reports = [json.loads(body) for _, body in _client_reports(c)]
+    by_session = collections.defaultdict(list)
+    for r in reports:
+        own_set = check_report(r)["session"][0]
+        assert own_set["peerReporterId"] == relay_id
+        by_session[uids[own_set["sessionUid"]]].append(r)
+    *before, final = by_session[a]
+    assert before and not any(s.get("ended") for r in before
+                              for s in r["sets"])
+    assert all(s["ended"] for s in final["sets"]), final
+    own_set = final["sets"][0]
+    assert (own_set["state"], own_set["errorCode"], own_set["reason"]) == (
+        "closed", 0, "bye")
+    assert {s["type"] for s in final["sets"]} >= {"session", "transport",
+                                                  "requests"}
+    assert not any(s.get("ended") for r in by_session[b] for s in r["sets"])
+    assert a._analytics_offer is None and a._analytics_ended
+
+
+def test_the_servers_reporter_id_and_session_uid_are_taken():
+    """From the first of the server's reports that has them: its reporter
+    id, and the session UID when SETUP gave none."""
+    s = object.__new__(_MOQTSessionMixin)
+    s._peer_report(b'{"reporter":{"id":"a/b"},"sets":[]}')
+    assert s.peer_reporter_id is None and s.session_uid is None
+
+    def body(rid, uid):
+        return json.dumps({
+            "version": "draft-00", "reporter": {"id": rid, "relay": True},
+            "sets": [{"type": "session", "id": "session:4", "timestamp": 1,
+                      "sessionUid": uid}]}).encode()
+    s._peer_report(body("relay-h.0a1b2c3d", "00000000000000ff"))
+    assert (s.peer_reporter_id, s.session_uid) == ("relay-h.0a1b2c3d", 0xff)
+    s._peer_report(body("other", "00000000000000ee"))
+    assert (s.peer_reporter_id, s.session_uid) == ("relay-h.0a1b2c3d", 0xff)
+    given = object.__new__(_MOQTSessionMixin)
+    given.session_uid = 7
+    given._peer_report(body("relay", "00000000000000ff"))
+    assert (given.peer_reporter_id, given.session_uid) == ("relay", 7)
+    assert session_analytics.report_reporter_id(
+        body("x" * 65, "0" * 16)) is None
+    assert session_analytics.report_session_uid(b'{"sessionUid":"AB"}') \
+        is None
 
 
 @requires_certs
