@@ -350,16 +350,19 @@ def _request_stats():
 
 
 async def test_minimal_is_the_default():
-    """The session set with its session UID, and the relay as reporter;
-    nothing that needs the path read or a subscription."""
+    """The session set with its role, version, binding, setup time and
+    session UID, and the relay as reporter; nothing that needs the path
+    read or a subscription."""
     session = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION],
-                            session_uid=0xabababababababab)
+                            session_uid=0xabababababababab, setup_time=0.03)
     assert SessionAnalytics().full is False
     report = AnalyticsTrack(session).report(1000)
     assert report["reporter"] == {"id": report["reporter"]["id"],
                                   "relay": True}
     assert report["sets"] == [{"type": "session", "id": "session:1",
-                               "timestamp": 1000, "state": "established",
+                               "timestamp": 1000, "role": "server",
+                               "version": "draft-22", "binding": "quic",
+                               "state": "established", "setupTime": 0.03,
                                "sessionUid": "ab" * 8}]
     assert set(report) == {"version", "reporter", "generatedAt",
                            "sequence", "sets"}
@@ -382,12 +385,17 @@ async def test_the_session_set_state(full):
 
 async def test_the_reporter_and_session_number():
     serve = SessionAnalytics()
-    one = AnalyticsTrack(_fake_session(serve=serve))
-    two = AnalyticsTrack(_fake_session(serve=serve))
-    # One id made for all of the server's sessions.
+    first, second = _fake_session(serve=serve), _fake_session(serve=serve)
+    one, two = AnalyticsTrack(first), AnalyticsTrack(second)
+    # One id made for all of the server's sessions, each numbered.
     assert one.reporter == two.reporter == {"id": serve.reporter_id,
                                             "relay": True}
     assert re.fullmatch("[0-9a-f]{16}", serve.reporter_id)
+    assert (one.n, two.n) == (1, 2)
+    # A session's later track, as a client's offer after its served one,
+    # keeps its number.
+    assert AnalyticsOffer(first).n == 1
+    assert _own(AnalyticsTrack(second).report(1))["id"] == "session:2"
     given = SessionAnalytics(reporter_id="relay-h_4443.0123abcd",
                              session_number=lambda s: 7, full=True)
     report = AnalyticsTrack(_fake_session(serve=given)).report(1)
@@ -1283,7 +1291,7 @@ async def test_a_viewer_sees_its_requests(monkeypatch, draft, use_quic):
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
     """Two viewers with two tracks each: the session set and the reporter
-    only, at the interval set."""
+    only, at the interval set; the session's own setup time."""
     assert relay.parse_args([]).session_analytics_sets == "minimal"
     async with (_relay(monkeypatch, draft, use_quic) as connect,
                 connect() as pub, connect() as s1, connect() as s2):
@@ -1307,9 +1315,12 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
                     "relay": True}
                 assert report["sets"] == [{
                     "type": "session", "id": f"session:{n}",
-                    "timestamp": report["generatedAt"],
-                    "state": "established",
+                    "timestamp": report["generatedAt"], "role": "server",
+                    "version": f"draft-{draft}",
+                    "binding": "quic" if use_quic else "webtransport",
+                    "state": "established", "setupTime": end.setup_time,
                     "sessionUid": f"{v.session.session_uid:016x}"}]
+            assert 0 < end.setup_time < 5
             assert all(b - a >= 990 for a, b in zip(v.times, v.times[1:]))
             assert v.media > 0 and not any(v.datagrams)
 

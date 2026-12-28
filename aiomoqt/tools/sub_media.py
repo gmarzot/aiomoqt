@@ -121,7 +121,7 @@ from typing import Any, Callable, Dict, Optional, Union
 from aiomoqt.client import MOQTClient
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
 from aiomoqt.server import MOQTServer
-from aiomoqt.session_analytics import SessionAnalytics
+from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
 from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack, TrackEndKind
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
@@ -1315,8 +1315,9 @@ def _client(args, url, draft=None):
     )
     served = getattr(args, 'served_sets', None)
     if served is not None:
-        # A reporter per session: a track numbers its reports from 0.
-        client.session_analytics = SessionAnalytics(sets=served, full=True)
+        client.session_analytics = SessionAnalytics(
+            sets=served, full=True, reporter_id=served.reporter_id,
+            session_number=served.numbers)
     return relay, client
 
 
@@ -1836,12 +1837,11 @@ class _SubMetrics:
     size and jitter, and playback, for an mpeg2ts track played out on its
     PCR or from `playback` for other tracks."""
 
-    def __init__(self, session, n: int, setup_s: Optional[float],
-                 sub: MediaSubscriber, lane: _TsLane,
+    def __init__(self, session, n: int, sub: MediaSubscriber, lane: _TsLane,
                  simulate: bool = False,
                  playback: Optional[_Playback] = None):
         self.session, self.n = session, n
-        self.sessions = analytics.SessionSets(session, n, setup_s)
+        self.sessions = analytics.SessionSets(session, n)
         self.sub, self.lane, self.simulate = sub, lane, simulate
         self.playback = playback
         self.inbound = analytics.InboundCounters()
@@ -1855,6 +1855,16 @@ class _SubMetrics:
         self._decoded = (playback.name, t.on_time) if t else (None, 0)
         # Request IDs of the subscriptions whose final set went.
         self._ended: set = set()
+
+    def view(self, simulate: bool = False,
+             playback: Optional[_Playback] = None) -> '_SubMetrics':
+        """These counts as another route reports them: the same sets,
+        with its own rates and final sets, `simulate` and `playback`."""
+        v = _SubMetrics(self.session, self.n, self.sub, self.lane, simulate,
+                        playback)
+        v.sessions, v.inbound = self.sessions, self.inbound
+        v._base = self._base
+        return v
 
     def _since(self, name: str, track) -> tuple:
         """(the counts of the name's tracks since this was made, those
@@ -2011,7 +2021,9 @@ class _ServedSets:
     received as --analytics does, merged across relays; modelled values
     are left out, as these reports cannot be marked simulated."""
 
-    def __init__(self):
+    def __init__(self, reporter_id: str, numbers: SessionNumbers):
+        # The run's reporter, as on the --analytics route.
+        self.reporter_id, self.numbers = reporter_id, numbers
         self.sub: Optional[MediaSubscriber] = None
         self.lane: Optional[_TsLane] = None
         self._metrics: Dict[Any, _SubMetrics] = {}
@@ -2033,18 +2045,26 @@ class _ServedSets:
         for m in self._metrics.values():
             m.inbound.record(name, group, obj, size, subgroup)
 
+    def restart(self, name: str) -> None:
+        for m in self._metrics.values():
+            m.inbound.restart(name)
+
+    def metrics(self, session: Any) -> _SubMetrics:
+        """`session`'s counts, which --analytics reads too (view()), made
+        on first use; start() first."""
+        m = self._metrics.get(session)
+        if m is None:
+            self._metrics = {s: v for s, v in self._metrics.items()
+                             if getattr(s, '_close_err', None) is None}
+            m = self._metrics[session] = _SubMetrics(
+                session, self.numbers(session), self.sub, self.lane)
+        return m
+
     def __call__(self, session: Any, n: int, now_ms: int) -> list:
         if self.sub is None or self._failed:
             return []
         try:
-            m = self._metrics.get(session)
-            if m is None:
-                self._metrics = {
-                    s: v for s, v in self._metrics.items()
-                    if getattr(s, '_close_err', None) is None}
-                m = self._metrics[session] = _SubMetrics(
-                    session, n, None, self.sub, self.lane)
-            return m.media_sets(now_ms)
+            return self.metrics(session).media_sets(now_ms)
         except Exception:
             # The session's own sets go on without these.
             self._failed = True
@@ -2197,11 +2217,12 @@ async def run(args):
     sub = None
     # The counters of the session reported on, while reporting.
     counting: Optional[analytics.InboundCounters] = None
+    # One reporter for the run, its sessions numbered alike on both routes.
     reporter_id = analytics.new_reporter_id()
-    sessions = 1
+    numbers = SessionNumbers()
     reporting = None
-    served = args.served_sets = (_ServedSets() if args.session_analytics
-                                 else None)
+    served = args.served_sets = (_ServedSets(reporter_id, numbers)
+                                 if args.session_analytics else None)
     complete = asyncio.Event()
     last_rx = [0.0]
 
@@ -2285,11 +2306,8 @@ async def run(args):
         if pub_feeds is not None:
             return pub_feeds.feeds[_PUBLISHER].session
         return s
-    t0, t0_us = time.monotonic(), _now_us()
+    t0_us = _now_us()
     async with opened as session:
-        # Dial to MoQT setup; a listener waits for its publisher instead.
-        setup_s = None if listen else time.monotonic() - t0
-        dialed = session
         # Playback starts at the dial, or once a listener's publisher is up.
         playback = (_Playback(analysis, _now_us() if listen else t0_us,
                               args.target_latency, _timing_of)
@@ -2332,6 +2350,8 @@ async def run(args):
                 sub.tracks.pop(entry.name)
                 if counting is not None:
                     counting.restart(entry.name)
+                if served is not None:
+                    served.restart(entry.name)
             try:
                 track = await sub.subscribe_track(entry)
             except Exception as e:
@@ -2426,11 +2446,19 @@ async def run(args):
             metrics.start()
         if served is not None:
             served.start(sub, lane)
+
+        def _collect(on):
+            """(--analytics sets of session `on`, the counters _rx records
+            in); with --session-analytics, a view of that route's counts,
+            which it records."""
+            if served is not None:
+                return served.metrics(on).view(args.simulate_player,
+                                               playback), None
+            m = _SubMetrics(on, numbers(on), sub, lane, args.simulate_player,
+                            playback)
+            return m, m.inbound
         if args.analytics == 'auto':
-            collect = _SubMetrics(session, sessions,
-                                  setup_s if session is dialed else None,
-                                  sub, lane, args.simulate_player, playback)
-            counting = collect.inbound
+            collect, counting = _collect(session)
             reporting = await _start_analytics(args, session, catalog,
                                                collect, reporter_id)
             if reporting is None:
@@ -2463,17 +2491,14 @@ async def run(args):
                     "-flags low_delay -probesize 32 -f h264 -i -")
 
         async def _moved(now_on):
-            nonlocal reporting, counting, sessions
+            nonlocal reporting, counting
             if metrics is not None:
                 metrics.rebind(now_on)
             if reporting is not None:
                 with contextlib.suppress(Exception):
                     await _stop_analytics(reporting)
                 sequence = reporting[0].sequence
-                sessions += 1
-                collect = _SubMetrics(now_on, sessions, None, sub, lane,
-                                      args.simulate_player, playback)
-                counting = collect.inbound
+                collect, counting = _collect(now_on)
                 reporting = await _start_analytics(
                     args, now_on, sub.catalog, collect, reporter_id,
                     sequence)

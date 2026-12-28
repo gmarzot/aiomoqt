@@ -115,7 +115,7 @@ from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
-from aiomoqt.session_analytics import SessionAnalytics
+from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
@@ -2300,7 +2300,7 @@ class _PubMetrics:
                  simulate: bool = False,
                  sources: Optional[Dict[str, dict]] = None):
         self.session, self.n = ep.session, n
-        self.sessions = analytics.SessionSets(ep.session, n, ep.setup_s)
+        self.sessions = analytics.SessionSets(ep.session, n)
         self.pub, self.stats, self.simulate = pub, stats, simulate
         self.sources = sources or {}
         self.sent = _RelaySent([ep])
@@ -2308,6 +2308,13 @@ class _PubMetrics:
         # name -> (objects, groups) the source gave before this was made.
         self._base = {name: (st.objects, st.groups)
                       for name, st in stats.items()}
+
+    def view(self, simulate: bool = False) -> '_PubMetrics':
+        """These counts as another route reports them, with `simulate`."""
+        v = _PubMetrics(_Served(self.session), self.n, self.pub, self.stats,
+                        simulate, self.sources)
+        v.sessions, v.sent, v._base = self.sessions, self.sent, self._base
+        return v
 
     def __call__(self, now_ms: int) -> list:
         sets = self.sessions(now_ms)
@@ -2394,11 +2401,15 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
     it."""
     if not args.analytics or ep.session is None:
         return
-    ep.sessions += 1
+    n = ep.numbers(ep.session)
+    # With --session-analytics, the counts that route reports.
+    counts = (ep.served.metrics(ep.session, n) if ep.served is not None
+              else None)
+    collect = (counts.view(args.simulate_player) if counts is not None
+               else _PubMetrics(ep, n, pub, stats, args.simulate_player,
+                                sources))
     r = analytics.AnalyticsReporter(
-        ep.session, _analytics_namespace(args), 'publisher',
-        _PubMetrics(ep, ep.sessions, pub, stats, args.simulate_player,
-                    sources),
+        ep.session, _analytics_namespace(args), 'publisher', collect,
         track=args.analytics_track, interval_ms=args.analytics_interval,
         reporter_id=ep.reporter_id, sequence=ep.sequence,
         simulated=args.simulate_player)
@@ -2415,7 +2426,6 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
 class _Served(NamedTuple):
     """The endpoint _PubMetrics reads, for one session."""
     session: Any
-    setup_s: Optional[float]
 
 
 class _ServedSets:
@@ -2426,19 +2436,25 @@ class _ServedSets:
 
     def __init__(self, ep: '_Endpoint'):
         self.ep = ep
-        self.metrics: Optional[_PubMetrics] = None
+        self._counts: Optional[_PubMetrics] = None
         self._failed = False
 
-    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+    def metrics(self, session: Any, n: int) -> Optional[_PubMetrics]:
+        """The session's counts once the run publishes, made on first
+        use; --analytics reads them too (view())."""
         media = self.ep.media
-        if media is None or self._failed:
+        if self._counts is None and media is not None:
+            pub, stats, sources = media
+            self._counts = _PubMetrics(_Served(session), n, pub, stats,
+                                       sources=sources)
+        return self._counts
+
+    def __call__(self, session: Any, n: int, now_ms: int) -> list:
+        if self._failed:
             return []
         try:
-            if self.metrics is None:
-                pub, stats, sources = media
-                self.metrics = _PubMetrics(_Served(session, None), n, pub,
-                                           stats, sources=sources)
-            return self.metrics.media_sets(now_ms)
+            counts = self.metrics(session, n)
+            return [] if counts is None else counts.media_sets(now_ms)
         except Exception:
             # The session's own sets go on without these.
             self._failed = True
@@ -2452,7 +2468,8 @@ class _Dialled(NamedTuple):
     relay: Any
     session: Any
     stack: contextlib.AsyncExitStack
-    setup_s: float
+    # --session-analytics: the session's sets.
+    served: Optional[_ServedSets]
 
 
 class _Endpoint:
@@ -2476,17 +2493,16 @@ class _Endpoint:
         # --session-metrics: the peer's latest snapshot of this session.
         self.peer_metrics: Optional[dict] = None
         self._metrics: Optional[asyncio.Task] = None
-        # Seconds from dial to MoQT setup complete.
-        self.setup_s: Optional[float] = None
         self.analytics: Optional[analytics.AnalyticsReporter] = None
-        # --analytics: one reporter for the run, its sessions counted and
-        # its reports numbered across them.
+        # One reporter for the run on both routes, each session numbered
+        # once; --analytics numbers its reports across sessions.
         self.reporter_id = analytics.new_reporter_id()
-        self.sessions = 0
+        self.numbers = SessionNumbers()
         self.sequence = 0
-        # --session-analytics: (pub, stats, sources) once publishing, and
-        # the SUBSCRIBE to the relay's reports.
+        # --session-analytics: (pub, stats, sources) once publishing, the
+        # session's sets, and the SUBSCRIBE to the relay's reports.
         self.media: Optional[tuple] = None
+        self.served: Optional[_ServedSets] = None
         self._follow: Optional[asyncio.Task] = None
         # --reconnect: the next redial's delay, and when the session was
         # set up.
@@ -2527,12 +2543,13 @@ class _Endpoint:
             session_metrics=args.session_metrics,
             **_cli.transport_kwargs(args),
             libquicr_compat=self.libquicr)
+        served = None
         if args.session_analytics:
-            # A reporter per session: a track numbers its reports from 0.
+            served = _ServedSets(self)
             client.session_analytics = SessionAnalytics(
-                sets=_ServedSets(self), full=True)
+                sets=served, full=True, reporter_id=self.reporter_id,
+                session_number=self.numbers)
         stack = contextlib.AsyncExitStack()
-        t0 = time.monotonic()
 
         async def dial():
             s = await stack.enter_async_context(client.connect())
@@ -2546,7 +2563,7 @@ class _Endpoint:
                 raise
             print(f"  error: {url}: {str(e) or type(e).__name__}")
             return None
-        return _Dialled(url, relay, session, stack, time.monotonic() - t0)
+        return _Dialled(url, relay, session, stack, served)
 
     def take(self, d: _Dialled) -> None:
         """Publish on the dialled session `d` from now on."""
@@ -2554,7 +2571,7 @@ class _Endpoint:
         session = d.session
         self.url, self.relay = d.url, d.relay
         self._stack, self.session = d.stack, session
-        self.setup_s = d.setup_s
+        self.served = d.served
         self.up_at = time.monotonic()
         self.moved = None
         self.peer_metrics = None
@@ -2617,6 +2634,7 @@ class _Endpoint:
     async def close(self) -> None:
         """Leave the session's connection, if one is open."""
         stack, self._stack, self.session = self._stack, None, None
+        self.served = None
         for task in (self._metrics, self._offer, self._follow):
             if task is not None:
                 task.cancel()
