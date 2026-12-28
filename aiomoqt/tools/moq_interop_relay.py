@@ -507,6 +507,9 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# --gc-freeze: seconds without a subscriber before the full pass that
+# reclaims cycles a freeze kept.
+GC_IDLE_COLLECT_S = 300.0
 # --records-file: size before it rotates, and the rotated files kept.
 RECORDS_FILE_BYTES = 64 << 20
 RECORDS_FILE_BACKUPS = 3
@@ -7444,6 +7447,13 @@ def parse_args(argv=None):
                              "the loop has not run for MS milliseconds, and "
                              "the stall's length when it ends. 0 = off "
                              "(default).")
+    parser.add_argument("--gc-freeze", type=float, default=0,
+                        metavar="SECONDS",
+                        help="Freeze the heap every SECONDS, so full GC "
+                             "passes walk only what the relay made since; "
+                             f"after {GC_IDLE_COLLECT_S:g} s without a "
+                             "subscriber, one full pass reclaims any cycle "
+                             "a freeze kept. 0 = off (default).")
     parser.add_argument("--catalog-probe", action="store_true",
                         help="Subscribe to each announced or published "
                              "namespace's catalog track at once, so the "
@@ -10177,6 +10187,30 @@ def _freeze_startup_heap() -> None:
                 f"out of GC passes")
 
 
+async def _gc_freezer(period: float) -> None:
+    """Freeze the heap every `period` s, so full GC passes walk only what
+    the relay made since; objects that die are still freed by reference
+    counting. After GC_IDLE_COLLECT_S without a subscriber, one full pass
+    reclaims any cycle a freeze kept."""
+    loop = asyncio.get_running_loop()
+    idle_since = None
+    reclaimed = False
+    while True:
+        await asyncio.sleep(period)
+        if any(t.downstream for t in _tracks.values()):
+            idle_since, reclaimed = None, False
+        elif idle_since is None:
+            idle_since = loop.time()
+        elif not reclaimed and loop.time() - idle_since >= GC_IDLE_COLLECT_S:
+            reclaimed = True
+            t0 = time.monotonic()
+            gc.unfreeze()
+            n = gc.collect()
+            logger.info(f"RELAY gc: idle full pass, {n} collected in "
+                        f"{(time.monotonic() - t0) * 1000:.0f} ms")
+        gc.freeze()
+
+
 def _stop_log_listener() -> None:
     """Write what relay.log's queue holds and end its thread."""
     global _log_listener
@@ -12209,6 +12243,9 @@ async def main():
 
     _background.add(asyncio.create_task(_watch_lanes()))
     _freeze_startup_heap()
+    if args.gc_freeze > 0:
+        _background.add(asyncio.create_task(_gc_freezer(args.gc_freeze)))
+        logger.info(f"RELAY gc: freezing the heap every {args.gc_freeze:g} s")
 
     watchdog = None
     if args.watchdog > 0:
