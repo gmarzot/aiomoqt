@@ -49,7 +49,8 @@ from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.tools.relay_client_reports import PUBLISH
 from aiomoqt.track import (ReceiveTally, SubscribedTrack, TrackEnd,
                            TrackEndKind)
-from aiomoqt.types import ParamType
+from aiomoqt.context import profile_for
+from aiomoqt.types import ParamType, SubscribeDoneCode
 
 _PUB_SETS = {'session', 'transport', 'requests', 'outbound-track',
              'media-source'}
@@ -572,6 +573,31 @@ def test_sub_media_subscription_members_and_its_final_set():
     after = {x['id'] for x in m(3000)}
     assert 'subscription:1:6' not in after
     assert 'inbound-track:1:live' in after
+
+
+@pytest.mark.parametrize("draft,expired", [(16, 5), (18, 6), (22, 6)])
+def test_sub_media_error_code_is_numbered_as_the_draft_numbers_it(draft,
+                                                                  expired):
+    """EXPIRED and TOO_FAR_BEHIND trade numbers from d18."""
+    track = _subscribed(6)
+    track.session = _Stub(_profile=profile_for(draft))
+    track.end = TrackEnd(TrackEndKind.DONE, SubscribeDoneCode.EXPIRED, '')
+    assert sub_media._subscription_members(track, True)['errorCode'] == (
+        expired)
+
+
+def test_sub_media_served_sets_tell_datagrams_from_streams():
+    """--session-analytics counts each object's way in as --analytics
+    does."""
+    served = sub_media._ServedSets()
+    inbound = analytics.InboundCounters()
+    served._metrics = {object(): _Stub(inbound=inbound)}
+    served.record('d', 1, 0, 100, None)
+    served.record('s', 1, 0, 100, 0)
+    served.record('m', 1, 0, 100, None)
+    served.record('m', 2, 0, 100, 3)
+    assert [inbound.snapshot(n)['deliveryMode'] for n in 'dsm'] == [
+        'datagram', 'subgroup', 'mixed']
 
 
 def test_sub_media_subscription_members_not_measured_are_left_out():

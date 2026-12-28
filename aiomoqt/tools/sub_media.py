@@ -137,6 +137,7 @@ from aiomoqt.media import analytics, msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
+from aiomoqt.messages.subscribe import SubscribeDone
 from aiomoqt.types import (MOQTMessageType, MOQTRequestError,
                            RequestErrorCode, SessionCloseCode)
 from aiomoqt.media.sources import (
@@ -2027,9 +2028,10 @@ class _ServedSets:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def record(self, name: str, group: int, obj: int, size: int) -> None:
+    def record(self, name: str, group: int, obj: int, size: int,
+               subgroup: Optional[int]) -> None:
         for m in self._metrics.values():
-            m.inbound.record(name, group, obj, size)
+            m.inbound.record(name, group, obj, size, subgroup)
 
     def __call__(self, session: Any, n: int, now_ms: int) -> list:
         if self.sub is None or self._failed:
@@ -2106,6 +2108,9 @@ def _subscription_members(req, ended: bool) -> Dict[str, Any]:
             code, reason = done.status_code, done.reason
         else:
             code = reason = None
+        prof = getattr(getattr(req, 'session', None), '_profile', None)
+        if code is not None and prof is not None:
+            code = SubscribeDone.wire_code(int(code), prof)
         out['errorCode'] = None if code is None else int(code)
         out['reason'] = analytics.reason_text(reason)
     return out
@@ -2208,7 +2213,8 @@ async def run(args):
             counting.record(name, group_id, msg.object_id,
                             len(frame.payload), subgroup_id)
         if served is not None:
-            served.record(name, group_id, msg.object_id, len(frame.payload))
+            served.record(name, group_id, msg.object_id, len(frame.payload),
+                          subgroup_id)
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None
