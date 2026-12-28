@@ -1,16 +1,24 @@
 """DASH manifest handling: MPD parsing, segment addressing, selection,
-and the segment feed's live timing, against in-test MPDs with a fake
-fetch and clock (no network, no PyAV)."""
+the segment feed's live timing and its moves between Periods, against
+in-test MPDs with a fake fetch and clock (no network, no PyAV)."""
+import contextlib
+import logging
+import struct
 import threading
 import time
 from fractions import Fraction
 
 import pytest
 
+from aiomoqt.media import dash
+from aiomoqt.media.cmaf import (
+    CmafChunker, _box, _full, chunk_decode_time, shift_decode_times, video_track,
+)
 from aiomoqt.media.dash import (
     DashError, Presentation, SegmentFeed, expand, parse_datetime,
     parse_duration, parse_mpd,
 )
+from aiomoqt.media.sources import Mp4Error, _boxes, _find
 
 _NS = 'xmlns="urn:mpeg:dash:schema:mpd:2011"'
 
@@ -283,3 +291,230 @@ def test_static_feed_takes_each_segment_once():
     while feed.read(1):
         pass
     assert fetched == ['m.mpd', 'i.mp4', '0.m4s', '2000.m4s', '4000.m4s']
+
+
+# -- Periods ------------------------------------------------------------
+
+def _set(aset_attrs, reps, media='$RepresentationID$/$Number$.m4s', extra=''):
+    """An AdaptationSet: reps are (id, codecs, bandwidth)."""
+    body = ''.join(f'<Representation id="{i}" codecs="{c}" bandwidth="{b}"/>'
+                   for i, c, b in reps)
+    return (f'<AdaptationSet {aset_attrs}><SegmentTemplate timescale="1000" '
+            f'duration="2000" startNumber="1" media="{media}" '
+            f'initialization="$RepresentationID$/init.mp4"{extra}/>{body}'
+            '</AdaptationSet>')
+
+
+def test_parse_mpd_keeps_every_period():
+    v = _set('id="1" contentType="video"', [('v', 'avc1.64001f', 1)])
+    xml = f"""<MPD {_NS} type="static" mediaPresentationDuration="PT10S">
+      <Period id="a">{v}</Period>
+      <Period id="b" start="PT4S" duration="PT3S">{v}</Period>
+      <Period id="c"><AdaptationSet mimeType="audio/mp4" lang="en">
+        <SegmentTemplate timescale="1000" duration="1000" media="$Number$.m4s"/>
+        <Representation id="x" codecs="mp4a.40.2" bandwidth="1"/>
+      </AdaptationSet></Period></MPD>""".encode()
+    mpd = parse_mpd(xml, 'http://x/m.mpd')
+    assert [(p.id, p.start, p.duration) for p in mpd.periods] == [
+        ('a', 0, 4), ('b', 4, 3), ('c', 7, 3)]
+    assert mpd.representations == mpd.periods[0].representations
+    (va,), (vb,), (xc,) = (p.representations for p in mpd.periods)
+    assert (va.period_id, va.aset_id, va.period_start, va.period_duration) == (
+        'a', '1', 0, 4)
+    assert (vb.period_id, vb.period_start) == ('b', 4)
+    assert (xc.period_id, xc.aset_id, xc.lang, xc.period_duration) == ('c', None, 'en', 3)
+    assert mpd.period('b', Fraction(0)) is mpd.periods[1]
+    live = xml.replace(b'type="static"', b'type="dynamic" '
+                       b'availabilityStartTime="1970-01-01T00:00:00Z"')
+    assert parse_mpd(live, 'http://x/m.mpd', now=5.0).representations == [vb]
+
+
+@contextlib.contextmanager
+def _warnings(caplog):
+    """caplog for dash's logger, which does not propagate."""
+    dash.logger.addHandler(caplog.handler)
+    caplog.handler.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        dash.logger.removeHandler(caplog.handler)
+
+
+def test_static_feed_follows_matching_representations_across_periods(caplog):
+    # Period 2 renames and reorders; its media time runs on from Period 1.
+    p1 = (_set('id="v" contentType="video"',
+               [('hi', 'avc1.64001f', 3000000), ('lo', 'avc1.64001e', 800000)])
+          + _set('contentType="audio" lang="en"', [('en', 'mp4a.40.2', 128000)])
+          + _set('contentType="audio" lang="fr"', [('fr', 'mp4a.40.2', 64000)]))
+    p2 = (_set('contentType="audio" lang="fr"', [('fr2', 'mp4a.40.2', 64000)],
+               extra=' presentationTimeOffset="4000"')
+          + _set('contentType="audio" lang="en"', [('op', 'opus', 128000)],
+                 extra=' presentationTimeOffset="4000"')
+          + _set('contentType="audio" lang="en"', [('en2', 'mp4a.40.2', 96000)],
+                 extra=' presentationTimeOffset="4000"')
+          + _set('id="v" contentType="video"',
+                 [('hi2', 'avc1.64001f', 2800000), ('lo2', 'avc1.64001e', 900000)],
+                 extra=' presentationTimeOffset="4000"'))
+    xml = f"""<MPD {_NS} type="static" mediaPresentationDuration="PT8S">
+      <Period id="p1" duration="PT4S">{p1}</Period>
+      <Period id="p2"><BaseURL>p2/</BaseURL>{p2}</Period></MPD>""".encode()
+    fetched = []
+
+    def fetch(url, rng=None):
+        fetched.append(url.split('//x/', 1)[1])
+        return xml if url.endswith('.mpd') else b'x'
+
+    pres = Presentation('http://x/m.mpd', fetch)
+    with _warnings(caplog):
+        for rep_id in ('lo', 'en'):
+            fetched.clear()
+            feed = _feed(pres, rep_id, threading.Event())
+            while feed.read(1 << 20):
+                pass
+            mate = {'lo': 'lo2', 'en': 'en2'}[rep_id]
+            assert fetched == [f'{rep_id}/init.mp4', f'{rep_id}/1.m4s', f'{rep_id}/2.m4s',
+                               f'p2/{mate}/init.mp4', f'p2/{mate}/1.m4s',
+                               f'p2/{mate}/2.m4s']
+            assert [n for *_, n in feed._history] == [1, 2, 3, 4]
+            assert [s for s, *_ in feed._history] == [0, 2, 4, 6]
+    assert not caplog.records
+
+
+def _init(config=b'\x01\x64\x00\x1f', timescale=1000):
+    return CmafChunker(video_track('avc1', config, 64, 64, timescale)).init_segment()
+
+
+def _segment(decode_time, timescale=1000):
+    return CmafChunker(video_track('avc1', b'', 64, 64, timescale)).chunk(
+        b'\x00' * 8, 2000, decode_time=decode_time)
+
+
+def _live_periods(second):
+    p0 = _set('id="v" contentType="video"', [('v', 'avc1.64001f', 1)],
+              media='p0/$Number$.m4s').replace('startNumber="1"', 'startNumber="0"')
+    p1 = ('' if not second else '<Period id="p1" start="PT109S">' + _set(
+        'id="v" contentType="video"', [('v', 'avc1.64001f', 1)],
+        media='p1/$Number$.m4s').replace('startNumber="1"', 'startNumber="0"')
+        .replace('$RepresentationID$/init', 'p1/init') + '</Period>')
+    return f"""<MPD {_NS} type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z"
+         minimumUpdatePeriod="PT2S" suggestedPresentationDelay="PT4S">
+      <Period id="p0" start="PT0S">{p0}</Period>{p1}</MPD>""".encode()
+
+
+def test_live_feed_moves_to_a_period_added_at_the_live_edge():
+    # The MPD gains Period p1 (media time from 0) shortly before it starts,
+    # cutting p0's last segment short.
+    clock = _Clock(106.0)
+    fetched, tfdt = [], []
+
+    def fetch(url, rng=None):
+        if url.endswith('.mpd'):
+            return _live_periods(clock.t >= 107.5)
+        name = url.split('//live/', 1)[1]
+        fetched.append((round(clock.t, 1), name))
+        if name.endswith('init.mp4'):
+            return _init()
+        return _segment(int(name.rsplit('/', 1)[1].split('.')[0]) * 2000)
+
+    stop = threading.Event()
+    pres = Presentation('http://live/m.mpd', fetch, clock=clock, sleep=clock.sleep)
+    feed = _feed(pres, 'v', stop)
+    feed.read(1 << 20)
+    for _ in range(6):
+        tfdt.append(chunk_decode_time(feed.read(1 << 20)))
+    assert fetched == [
+        (106.0, 'v/init.mp4'), (106.0, 'p0/51.m4s'), (106.0, 'p0/52.m4s'),
+        (108.0, 'p0/53.m4s'), (109.0, 'p0/54.m4s'), (109.0, 'p1/init.mp4'),
+        (111.0, 'p1/0.m4s'), (113.0, 'p1/1.m4s')]
+    assert [n for *_, n in feed._history] == [51, 52, 53, 54, 55, 56]
+    assert [s for s, *_ in feed._history] == [102, 104, 106, 108, 109, 111]
+    assert tfdt == [102000, 104000, 106000, 108000, 109000, 111000]
+    stop.set()
+
+
+@pytest.mark.parametrize('init, codecs, why', [
+    (_init(config=b'\x01\x64\x00\x28'), 'avc1.640028', 'codec config changes'),
+    (_init(timescale=90000), 'avc1.64001f', 'timescale changes from 1000 to 90000'),
+    (_init(), 'hvc1.1.6.L93.B0', 'no matching representation'),
+], ids=['config', 'timescale', 'codec'])
+def test_incompatible_period_ends_the_feed(caplog, init, codecs, why):
+    p1 = _set('contentType="video"', [('v', 'avc1.64001f', 1)])
+    p2 = _set('contentType="video"', [('w', codecs, 1)])
+    xml = f"""<MPD {_NS} type="static" mediaPresentationDuration="PT8S">
+      <Period id="p1" duration="PT4S">{p1}</Period>
+      <Period id="p2">{p2}</Period></MPD>""".encode()
+    fetched = []
+
+    def fetch(url, rng=None):
+        name = url.split('//x/', 1)[1]
+        fetched.append(name)
+        if name.endswith('.mpd'):
+            return xml
+        if name.endswith('init.mp4'):
+            return _init() if name.startswith('v/') else init
+        return _segment(0)
+
+    pres = Presentation('http://x/m.mpd', fetch)
+    feed = _feed(pres, 'v', threading.Event())
+    with _warnings(caplog):
+        while feed.read(1 << 20):
+            pass
+    assert [n for n in fetched if not n.startswith('w/')] == [
+        'm.mpd', 'v/init.mp4', 'v/1.m4s', 'v/2.m4s']
+    assert [r.getMessage() for r in caplog.records] == [
+        f"DASH: representation v ends at period p2: {why}"]
+
+
+def _fragment(*trafs, payload=b'abcd'):
+    """styp + moof (one traf per (tfdt version, decode time, tfhd flags))
+    + mdat holding `payload` once per traf."""
+    def moof(offsets):
+        return _box(b'moof', _full(b'mfhd', 0, 0, struct.pack('>I', 1)), *(
+            _box(b'traf', _full(b'tfhd', 0, flags, struct.pack('>I', 1)),
+                 _full(b'tfdt', v, 0, struct.pack('>Q' if v else '>I', t)),
+                 _full(b'trun', 0, 0x201, struct.pack('>IiI', 1, off, len(payload))))
+            for (v, t, flags), off in zip(trafs, offsets)))
+    size = len(moof([0] * len(trafs)))
+    offsets = [size + 8 + i * len(payload) for i in range(len(trafs))]
+    return (_box(b'styp', b'cmfc') + moof(offsets)
+            + _box(b'mdat', payload * len(trafs)))
+
+
+def _read(fragment):
+    """[(tfdt version, decode time, trun data offset)] and the moof's
+    position."""
+    moof = next(b - 8 for t, b, e in _boxes(fragment, 0, len(fragment))
+                if t == b'moof')
+    out = []
+    for t, b, e in _boxes(fragment, moof + 8, moof + struct.unpack_from(
+            '>I', fragment, moof)[0]):
+        if t == b'traf':
+            tfdt, trun = _find(fragment, b, e, b'tfdt'), _find(fragment, b, e, b'trun')
+            v = fragment[tfdt[0]]
+            dt = struct.unpack_from('>Q' if v else '>I', fragment, tfdt[0] + 4)[0]
+            out.append((v, dt, struct.unpack_from('>i', fragment, trun[0] + 8)[0]))
+    return out, moof
+
+
+def test_shift_decode_times():
+    base = 0x020000  # default-base-is-moof
+    frag = _fragment((1, 1000, base), (0, 2000, base))
+    offsets = [off for *_, off in _read(frag)[0]]
+    shifted = shift_decode_times(frag, 500)
+    assert len(shifted) == len(frag)
+    assert _read(shifted)[0] == [(1, 1500, offsets[0]), (0, 2500, offsets[1])]
+    assert chunk_decode_time(shifted) == 1500
+    # past 32 bits a version 0 tfdt grows to version 1 and data offsets
+    # based on the moof follow: every one with default-base-is-moof, else
+    # only the first traf's
+    for flags, moved in ((base, (8, 8)), (0, (8, 0))):
+        frag = _fragment((0, 5, flags), (0, 6, flags))
+        (o1, o2), moof = _read(frag)
+        grown = shift_decode_times(frag, 1 << 32)
+        assert len(grown) == len(frag) + 8
+        assert grown[:moof] == frag[:moof]  # the styp before it
+        assert _read(grown)[0] == [(1, (1 << 32) + 5, o1[2] + moved[0]),
+                                   (1, (1 << 32) + 6, o2[2] + moved[1])]
+        assert grown[moof + o1[2] + 8:][:4] == b'abcd'
+    with pytest.raises(Mp4Error):
+        shift_decode_times(frag, -6)

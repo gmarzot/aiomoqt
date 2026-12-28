@@ -3,9 +3,11 @@ CMAF chunk timing and grouping, and pub_media --input end to end through
 a relay. Fixtures are HLS ladders written by PyAV, served over local
 HTTP; tests needing PyAV skip without the `media` extra."""
 import asyncio
+import contextlib
 import functools
 import http.server
 import io
+import logging
 import os
 import ssl
 import sys
@@ -17,6 +19,11 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.media import MediaSubscriber
+from aiomoqt.media import dash as dash_module
+from aiomoqt.media import ingest as ingest_module
+from aiomoqt.media.cmaf import (
+    chunk_decode_time, init_timescale, set_chunk_timing, shift_decode_times,
+)
 from aiomoqt.media.ingest import INSTALL_HINT, Ingest, load_av
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tools import moq_interop_relay as relay
@@ -88,51 +95,104 @@ async def test_cancelled_open_stops_the_ingest_thread(monkeypatch):
 
 # -- fixtures -----------------------------------------------------------
 
-def _write_ladder(root: str, segment_type: str, single_file=False) -> None:
-    """A two-rendition HLS ladder (H.264 + AAC muxed per variant, 1 s
-    segments, B-frames) plus its master playlist; single_file addresses
-    segments by byte range."""
+def _write_variant(root: str, name: str, segment_type: str, rung, *,
+                   single_file=False, offset=0, segment_options=None) -> str:
+    """One HLS VOD variant (H.264 + AAC muxed, 1 s segments, B-frames),
+    timestamps `offset` seconds in; returns its media playlist."""
     av = load_av()
+    w, h, bitrate = rung
+    ext = 'm4s' if segment_type == 'fmp4' else 'ts'
+    opts = {'hls_time': '1', 'hls_playlist_type': 'vod',
+            'hls_segment_type': segment_type,
+            'hls_segment_filename': os.path.join(root, f"{name}_%03d.{ext}")}
+    if single_file:
+        opts['hls_flags'] = 'single_file'
+        opts['hls_segment_filename'] = os.path.join(root, f"{name}.{ext}")
+    if segment_type == 'fmp4':
+        opts['hls_fmp4_init_filename'] = f"{name}_init.mp4"
+    if segment_options:
+        opts['hls_segment_options'] = segment_options
+    out = av.open(os.path.join(root, f"{name}.m3u8"), 'w', format='hls',
+                  options=opts)
+    v = out.add_stream('libx264', rate=_FPS, options={
+        'g': str(_FPS), 'keyint_min': str(_FPS), 'sc_threshold': '0',
+        'bf': '2', 'preset': 'ultrafast'})
+    v.width, v.height, v.pix_fmt, v.bit_rate = w, h, 'yuv420p', bitrate
+    a = out.add_stream('aac', rate=48000, layout='mono')
+    for i in range(_SECONDS * _FPS):
+        f = av.VideoFrame(w, h, 'yuv420p')
+        for plane, val in zip(f.planes, (16 + (i * 7) % 200, 128, 128)):
+            plane.update(bytes([val]) * plane.buffer_size)
+        f.pts, f.time_base = i + offset * _FPS, Fraction(1, _FPS)
+        for pkt in v.encode(f):
+            out.mux(pkt)
+    for i in range(_SECONDS * 48000 // 1024):
+        f = av.AudioFrame(format='fltp', layout='mono', samples=1024)
+        f.planes[0].update(b'\x00' * f.planes[0].buffer_size)
+        f.sample_rate, f.time_base = 48000, Fraction(1, 48000)
+        f.pts = i * 1024 + offset * 48000
+        for pkt in a.encode(f):
+            out.mux(pkt)
+    for stream in (v, a):
+        for pkt in stream.encode():
+            out.mux(pkt)
+    out.close()
+    with open(os.path.join(root, f"{name}.m3u8")) as fh:
+        return fh.read()
+
+
+def _write_ladder(root: str, segment_type: str, single_file=False) -> None:
+    """A two-rendition HLS ladder (see _write_variant) plus its master
+    playlist; single_file addresses segments by byte range."""
     variants = []
     for idx, (w, h, bitrate) in enumerate(_RUNGS):
-        name = f"r{idx}"
-        ext = 'm4s' if segment_type == 'fmp4' else 'ts'
-        opts = {'hls_time': '1', 'hls_playlist_type': 'vod',
-                'hls_segment_type': segment_type,
-                'hls_segment_filename': os.path.join(root, f"{name}_%03d.{ext}")}
-        if single_file:
-            opts['hls_flags'] = 'single_file'
-            opts['hls_segment_filename'] = os.path.join(root, f"{name}.{ext}")
-        if segment_type == 'fmp4':
-            opts['hls_fmp4_init_filename'] = f"{name}_init.mp4"
-        out = av.open(os.path.join(root, f"{name}.m3u8"), 'w', format='hls',
-                      options=opts)
-        v = out.add_stream('libx264', rate=_FPS, options={
-            'g': str(_FPS), 'keyint_min': str(_FPS), 'sc_threshold': '0',
-            'bf': '2', 'preset': 'ultrafast'})
-        v.width, v.height, v.pix_fmt, v.bit_rate = w, h, 'yuv420p', bitrate
-        a = out.add_stream('aac', rate=48000, layout='mono')
-        for i in range(_SECONDS * _FPS):
-            f = av.VideoFrame(w, h, 'yuv420p')
-            for plane, val in zip(f.planes, (16 + (i * 7) % 200, 128, 128)):
-                plane.update(bytes([val]) * plane.buffer_size)
-            f.pts, f.time_base = i, Fraction(1, _FPS)
-            for pkt in v.encode(f):
-                out.mux(pkt)
-        for i in range(_SECONDS * 48000 // 1024):
-            f = av.AudioFrame(format='fltp', layout='mono', samples=1024)
-            f.planes[0].update(b'\x00' * f.planes[0].buffer_size)
-            f.sample_rate, f.pts, f.time_base = 48000, i * 1024, Fraction(1, 48000)
-            for pkt in a.encode(f):
-                out.mux(pkt)
-        for stream in (v, a):
-            for pkt in stream.encode():
-                out.mux(pkt)
-        out.close()
+        _write_variant(root, f"r{idx}", segment_type, _RUNGS[idx],
+                       single_file=single_file)
         variants.append(f"#EXT-X-STREAM-INF:BANDWIDTH={bitrate + 64_000},"
-                        f"RESOLUTION={w}x{h}\n{name}.m3u8")
+                        f"RESOLUTION={w}x{h}\nr{idx}.m3u8")
     with open(os.path.join(root, 'master.m3u8'), 'w') as fh:
         fh.write("#EXTM3U\n#EXT-X-VERSION:7\n" + "\n".join(variants) + "\n")
+
+
+# (segment type, offsets of the two encodes, tfdt shift of the second), s.
+# FFmpeg starts each fMP4 encode at tfdt 0, so its jump ahead is a shift;
+# the TS jump back stays inside the 60 s FFmpeg does not take for a wrap.
+_JUMPS = {'ts-ahead': ('mpegts', 0, 100, 0), 'ts-back': ('mpegts', 100, 60, 0),
+          'fmp4-ahead': ('fmp4', 0, 0, 100), 'fmp4-back': ('fmp4', 0, 0, 0)}
+
+
+def _write_joined(root: str, segment_type: str, first: int, second: int,
+                  shift: int) -> None:
+    """joined.m3u8: two encodes of the low rung joined by
+    EXT-X-DISCONTINUITY."""
+    # one timescale for both trafs, so one shift fits a segment
+    opts = 'video_track_timescale=48000' if segment_type == 'fmp4' else None
+    lists = [_write_variant(root, name, segment_type, _RUNGS[1], offset=offset,
+                            segment_options=opts)
+             for name, offset in (('a', first), ('b', second))]
+    if shift:
+        for name in os.listdir(root):
+            if name.startswith('b_') and name.endswith('.m4s'):
+                path = os.path.join(root, name)
+                with open(path, 'rb') as fh:
+                    data = shift_decode_times(fh.read(), shift * 48000)
+                with open(path, 'wb') as fh:
+                    fh.write(data)
+    head, body = [], []
+    for i, text in enumerate(lists):
+        for line in text.splitlines():
+            if line == '#EXT-X-ENDLIST':
+                continue
+            if line.startswith(('#EXTM3U', '#EXT-X-VERSION', '#EXT-X-TARGET',
+                                '#EXT-X-MEDIA-SEQ', '#EXT-X-PLAYLIST')):
+                if i == 0:
+                    head.append(line)
+            else:
+                body.append(line)
+        if i == 0:
+            body.append('#EXT-X-DISCONTINUITY')
+    with open(os.path.join(root, 'joined.m3u8'), 'w') as fh:
+        fh.write("\n".join(head + body + ['#EXT-X-ENDLIST']) + "\n")
 
 
 def _write_dash(root: str, timeline: bool) -> None:
@@ -182,6 +242,16 @@ def _write_dash(root: str, timeline: bool) -> None:
         if '--' in name:
             os.rename(os.path.join(root, name),
                       os.path.join(root, name.split('--')[0] + '-0.m4s'))
+
+
+@pytest.fixture(scope='module')
+def jumps(tmp_path_factory):
+    pytest.importorskip('av')
+    out = {}
+    for case, args in _JUMPS.items():
+        out[case] = tmp_path_factory.mktemp(case)
+        _write_joined(str(out[case]), *args)
+    return out
 
 
 @pytest.fixture(scope='module')
@@ -278,9 +348,9 @@ async def _drain(ingest):
     return chunks
 
 
-def _source_pts(url, ingest):
-    """Source pts (seconds) per ingested track in decode order, video
-    from its first key frame."""
+def _source_pts(url, ingest, field='pts'):
+    """Source pts (or `field`, seconds) per ingested track in decode
+    order, video from its first key frame."""
     av = load_av()
     names = {t.stream.index: t.name for t in ingest.tracks}
     out = {n: [] for n in names.values()}
@@ -290,8 +360,27 @@ def _source_pts(url, ingest):
             if pkt.dts is None or (name != 'audio' and not out[name]
                                    and not pkt.is_keyframe):
                 continue
-            out[name].append(pkt.pts * Fraction(pkt.time_base))
+            out[name].append(getattr(pkt, field) * Fraction(pkt.time_base))
     return out
+
+
+@contextlib.contextmanager
+def _logged(caplog, logger, level=logging.INFO):
+    """caplog for an aiomoqt logger, which does not propagate."""
+    was = logger.level
+    logger.addHandler(caplog.handler)
+    logger.setLevel(level)
+    caplog.handler.setLevel(level)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(was)
+
+
+def _decoded(init, chunks):
+    with load_av().open(io.BytesIO(init + b''.join(c.payload for c in chunks))) as c:
+        return sum(1 for _ in c.decode(c.streams[0]))
 
 
 # -- ingest -------------------------------------------------------------
@@ -377,6 +466,47 @@ async def test_byte_range_segments(ladders, honor_range):
     assert pts == expected['video']
 
 
+@pytest.mark.parametrize('case', list(_JUMPS))
+async def test_hls_discontinuity_keeps_one_timeline(jumps, case, caplog):
+    """Two encodes joined by EXT-X-DISCONTINUITY, the second's timestamps
+    ahead or behind: each track's decode times run on across the join
+    about a frame apart, the second encode keeps its own audio/video
+    offset, and video opens a group at its first key frame."""
+    root = jumps[case]
+    origin = _Origin(root, entry='joined.m3u8')
+    try:
+        with _logged(caplog, ingest_module.logger):
+            ingest = await _open(origin.url, 'best')
+            chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    source = _source_pts(str(root / 'joined.m3u8'), ingest, 'dts')
+    assert [t.name for t in ingest.tracks] == ['video', 'audio']
+    assert len(chunks['video']) == 2 * _SECONDS * _FPS
+    us = Fraction(1, 1_000_000)
+    join = {}
+    for name, src in source.items():
+        got = [Fraction(c.time_us, 1_000_000) for c in chunks[name]]
+        assert len(got) == len(src) > 0, name
+        cuts = [i for i in range(1, len(src))
+                if not 0 < src[i] - src[i - 1] <= 1]
+        assert len(cuts) == 1, name  # the fixture's jump
+        k = join[name] = cuts[0]
+        assert all(b > a for a, b in zip(got, got[1:])), name
+        frame = src[1] - src[0]
+        assert 0 < got[k] - got[k - 1] <= frame * 3 / 2, name
+        for lo, hi in ((0, k), (k, len(got))):
+            assert all(abs((got[i] - got[lo]) - (src[i] - src[lo])) <= 2 * us
+                       for i in range(lo, hi)), name
+    v, a = join['video'], join['audio']
+    offset = chunks['audio'][a].time_us - chunks['video'][v].time_us
+    assert abs(offset * us - (source['audio'][a] - source['video'][v])) <= 2 * us
+    video = chunks['video']
+    assert video[v].key and video[v].group_id == video[v - 1].group_id + 1
+    assert len([r for r in caplog.records if 're-based' in r.getMessage()]) == 1
+    assert _decoded(ingest.tracks[0].init, video) >= len(video) - 2
+
+
 async def test_dash_groups_follow_source_segments(dash_origin):
     """Equally numbered groups start together on every rendition, the
     mid-segment IDR of rung 0 included; audio is one group per segment."""
@@ -436,6 +566,73 @@ async def test_dash_chunks_carry_the_source_timeline(dash_origin):
             pts = [p.pts * Fraction(p.time_base) for p in c.demux(c.streams[0])
                    if p.dts is not None]
         assert pts == expected, track.name
+
+
+def _write_two_periods(ladder, root) -> None:
+    """two.mpd over the dash-number ladder: Period 1 as encoded, Period 2
+    the same encode again with its tfdt 10 s on, presentationTimeOffset
+    10 s, startNumber 3 and init segments of its own."""
+    for path in ladder.iterdir():
+        data = path.read_bytes()
+        (root / path.name).write_bytes(data)
+        if path.name.startswith('init-'):
+            (root / f"p2-{path.name}").write_bytes(data)
+        elif path.name.startswith('chunk-'):
+            stem, number = path.stem.rsplit('-', 1)
+            ts = init_timescale((ladder / f"init-{stem[6:]}.m4s").read_bytes())
+            buf = bytearray(data)
+            set_chunk_timing(buf, chunk_decode_time(buf) + 10 * ts)
+            (root / f"p2-{stem}-{int(number) + 2:05d}.m4s").write_bytes(buf)
+    mpd = (ladder / 'm.mpd').read_text().replace(
+        'mediaPresentationDuration="PT4.0S"', 'mediaPresentationDuration="PT8.0S"')
+    start = mpd.index('<Period')
+    end = mpd.index('</Period>') + len('</Period>')
+    period = mpd[start:end]
+    first = period.replace('start="PT0.0S"', 'start="PT0.0S" duration="PT4.0S"')
+    second = (period.replace('<Period id="0" start="PT0.0S"',
+                             '<Period id="1" start="PT4.0S"')
+              .replace('initialization="init-', 'initialization="p2-init-')
+              .replace('media="chunk-', 'media="p2-chunk-')
+              .replace('startNumber="1"',
+                       'startNumber="3" presentationTimeOffset="10000000"'))
+    assert first != period and 'p2-chunk-' in second and 'PT8.0S' in mpd
+    (root / 'two.mpd').write_text(mpd[:start] + first + second + mpd[end:])
+
+
+async def test_dash_periods_play_on_one_timeline(ladders, tmp_path, caplog):
+    """A second Period of the same encode, other media times and numbers:
+    every track runs on across it about a frame apart, with its audio/video
+    offset, and groups keep counting from its first segment."""
+    _write_two_periods(ladders['dash-number'], tmp_path)
+    origin = _Origin(tmp_path, entry='two.mpd')
+    try:
+        with _logged(caplog, dash_module.logger, logging.WARNING):
+            ingest = await _open(origin.url, 'all')
+            chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert not caplog.records
+    assert [t.name for t in ingest.tracks] == ['video-180p', 'video-90p', 'audio']
+    assert {h for h in origin.hits if 'init' in h} == {
+        f"/{p}init-stream{r}.m4s" for p in ('', 'p2-') for r in range(3)}
+    for name, got in chunks.items():
+        k = len(got) // 2
+        assert got and len(got) == 2 * k, name  # both Periods in full
+        t = [c.time_us for c in got]
+        assert all(b > a for a, b in zip(t, t[1:])), name
+        assert 0 < t[k] - t[k - 1] <= (t[1] - t[0]) * 3 / 2, name
+        assert all(abs((t[k + i] - t[k]) - (t[i] - t[0])) <= 1
+                   for i in range(k)), name
+        assert got[k].key and got[k].group_id == _SECONDS + 1, name
+    video, audio = chunks['video-180p'], chunks['audio']
+    k_v, k_a = len(video) // 2, len(audio) // 2
+    assert (audio[k_a].time_us - video[k_v].time_us
+            == audio[0].time_us - video[0].time_us)
+    starts = [[(c.group_id, c.time_us) for c in chunks[n] if c.key]
+              for n in ('video-180p', 'video-90p')]
+    assert starts[0] == starts[1]
+    assert [g for g, _ in starts[0]] == list(range(1, 2 * _SECONDS + 1))
+    assert _decoded(ingest.tracks[0].init, video) >= len(video) - 2
 
 
 async def test_ingest_catalog_alternate_group(origin):
