@@ -422,11 +422,34 @@ def _log_safe_reason(reason: Any) -> str:
         "ascii", "backslashreplace").decode()
 
 
+# What the client sent in its handshake: (label, transport attribute).
+_CLIENT_FIELDS = (("offered", "offered_protocols"), ("offered", "offered_alpns"),
+                  ("origin", "origin"), ("authority", "authority"),
+                  ("path", "path"), ("sni", "sni"))
+
+
+def _client_supplied(transport: Any) -> Tuple[Tuple[str, str], ...]:
+    """The handshake values the transport reports for its peer."""
+    out = []
+    for label, attr in _CLIENT_FIELDS:
+        value = getattr(transport, attr, None)
+        if not value:
+            continue
+        if isinstance(value, (list, tuple)):
+            value = ",".join(str(v) for v in value)
+        out.append((label, str(value)))
+    return tuple(out)
+
+
 def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
                 transmit: bool, kind: Optional[str], local: Optional[str],
                 addr: Optional[Tuple[str, int]], before_setup: bool,
-                is_wt: bool, remote_role: str) -> str:
-    """A session's close line, from the state captured at close."""
+                is_wt: bool, remote_role: str,
+                agreed: Optional[str] = None,
+                client: Tuple[Tuple[str, str], ...] = ()) -> str:
+    """A session's close line, from the state captured at close. Before
+    setup it names the transport, the protocol the handshake agreed and
+    what the client sent."""
     if local:
         label = local
     elif code is None:
@@ -455,7 +478,12 @@ def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
         host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
         msg += f" {prep} {host}:{addr[1]}"
     if before_setup:
-        msg += ", before MoQT setup"
+        if is_wt:
+            via = f"WT, WT-Protocol {agreed}" if agreed else "WT, no WT-Protocol"
+        else:
+            via = f"raw QUIC, ALPN {agreed}" if agreed else "raw QUIC, no ALPN"
+        via += "".join(f"; {label} {value}" for label, value in client)
+        msg += f", before MoQT setup ({_log_safe_reason(via)})"
     if reason_phrase:
         msg += f"; reason: {_log_safe_reason(reason_phrase)}"
     return msg
@@ -510,6 +538,8 @@ class _MOQTSessionMixin:
     request_stats: Optional[RequestStats] = None
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
+    # The ALPN (raw QUIC) or WT-Protocol (WebTransport) the handshake agreed.
+    _agreed_protocol: Optional[str] = None
     # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
     session_uid: Optional[int] = None
     # Behind the report_request property.
@@ -3671,6 +3701,7 @@ class _MOQTSessionMixin:
             # Enforce supported ALPN. WT path runs over H3 inside picoquic;
             # only MoQT-on-raw-QUIC ALPNs surface here.
             alpn = event.alpn_protocol
+            self._agreed_protocol = alpn
             if alpn and alpn.startswith("moqt-"):
                 transport_log.debug(f"QUIC: ALPN ProtocolNegotiated alpn: {alpn}")
                 try:
@@ -3865,11 +3896,12 @@ class _MOQTSessionMixin:
         setup = getattr(self, '_moqt_session_setup', None)
         before_setup = setup is not None and not (
             setup.done() and not setup.cancelled() and setup.result())
+        client = _client_supplied(self._quic) if before_setup else ()
         # Values, not the session: a handler that keeps records would keep it alive.
         logger.log(level, "%s", _Lazy(
             _close_line, error_code, code, reason_phrase, transmit, kind,
             local, self._peer_addr, before_setup, self._is_wt,
-            self._remote_role))
+            self._remote_role, self._agreed_protocol, client))
 
     def _note_peer_address(self) -> None:
         """Keep the peer's address while the transport can report it."""
@@ -8470,6 +8502,7 @@ class MOQTSessionWTClient(
     async def open(self, timeout: float = 10.0) -> None:
         await super().open(timeout=timeout)
         self._note_peer_address()
+        self._agreed_protocol = self.negotiated_protocol
 
 
 class MOQTSessionWTServer(
@@ -8478,6 +8511,7 @@ class MOQTSessionWTServer(
 
     def __init__(self, transport, state, *, session: 'MOQTPeer'):
         super().__init__(transport, state, session=session)
+        self._agreed_protocol = self.negotiated_protocol
         _drafts = getattr(session, 'supported_drafts', None)
         draft = _drafts[0] if _drafts and len(_drafts) == 1 else None
         if draft is not None:

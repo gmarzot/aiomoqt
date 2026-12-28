@@ -336,6 +336,47 @@ async def test_peer_reason_is_cut_to_the_reason_phrase_max(records):
     assert msg.endswith("; reason: " + "x" * MOQTMessage.REASON_PHRASE_MAX)
 
 
+
+_EARLY = "MOQT: connection closed: NO_ERROR (0x0) client 158.23.190.70:6983, before MoQT setup"
+
+
+@pytest.mark.parametrize("is_wt, agreed, via", [
+    (False, "moqt-18", "raw QUIC, ALPN moqt-18"),
+    (False, None, "raw QUIC, no ALPN"),
+    (True, "moqt-18", "WT, WT-Protocol moqt-18"),
+    (True, None, "WT, no WT-Protocol"),
+])
+async def test_an_early_close_names_the_transport_and_agreed_protocol(
+        records, is_wt, agreed, via):
+    s = _stub(is_wt=is_wt)
+    s._agreed_protocol = agreed
+    s._close_session(0, "", transmit=False)
+    assert _close_line(records).getMessage() == f"{_EARLY} ({via})"
+
+
+@pytest.mark.parametrize("is_wt, sent, via", [
+    (True, dict(offered_protocols=["moqt-14", "moqt-15"], origin="https://player.example",
+                authority="relay.example:4443", path="/", sni="relay.example"),
+     "WT, no WT-Protocol; offered moqt-14,moqt-15; origin https://player.example; "
+     "authority relay.example:4443; path /; sni relay.example"),
+    (False, dict(offered_alpns=["moqt-18"], sni="relay.example\r\nMOQT: fake"),
+     "raw QUIC, no ALPN; offered moqt-18; sni relay.example\\x0d\\x0aMOQT: fake"),
+])
+async def test_an_early_close_names_what_the_client_sent(records, is_wt, sent, via):
+    s = _stub(is_wt=is_wt)
+    s._quic = SimpleNamespace(peer_address=lambda: _PEER, **sent)
+    s._close_session(0, "", transmit=False)
+    assert _close_line(records).getMessage() == f"{_EARLY} ({via})"
+
+
+async def test_a_close_after_setup_leaves_out_what_the_client_sent(records):
+    s = _stub(is_wt=True, setup_done=True)
+    s._quic = SimpleNamespace(peer_address=lambda: _PEER, sni="relay.example")
+    s._close_session(0, "", transmit=False)
+    assert _close_line(records).getMessage() == (
+        "MOQT: connection closed: NO_ERROR (0x0) client 158.23.190.70:6983")
+
+
 # Real sessions over raw QUIC and WebTransport.
 
 @contextlib.asynccontextmanager
@@ -438,6 +479,37 @@ async def test_peer_reason_with_escapes_over_the_wire(records, use_quic):
     assert _lines(records, port) == [
         f"MOQT: server closed: GOAWAY_TIMEOUT (0x10) from 127.0.0.1:{port}"
         "; reason: \\x1b[2Jgone\\x0afake"], _lines(records)
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic, via", [
+    pytest.param(True, "raw QUIC, ALPN moqt-{d}", id="quic"),
+    pytest.param(False, "WT, WT-Protocol moqt-{d}", id="wt"),
+])
+async def test_early_closes_name_each_sessions_agreed_protocol(records, use_quic, via):
+    port = free_udp_port()
+    server = MOQTServer(host="127.0.0.1", port=port, certificate=CERT,
+                        private_key=KEY, path="/", supported_drafts=[18, 22])
+    handle = await server.serve_dual()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            clients = {}
+            for d in (18, 22):
+                c = MOQTClient("127.0.0.1", port, path="/", use_quic=use_quic,
+                               verify_tls=False, supported_drafts=d)
+                clients[d] = await stack.enter_async_context(c.connect())
+            async with asyncio.timeout(5):
+                while len(server._live) < 2:
+                    await asyncio.sleep(0.01)
+            peers = list(server._live)
+            for c in clients.values():
+                c.close(SessionCloseCode.NO_ERROR, "")
+            await _closed(*clients.values(), *peers)
+    finally:
+        handle.close()
+    early = sorted(m.split(", before MoQT setup ")[1] for m in _lines(records)
+                   if m.startswith("MOQT: connection closed: NO_ERROR (0x0) client "))
+    assert early == [f"({via.format(d=d)})" for d in (18, 22)], _lines(records)
 
 
 _SILENT_CLIENT = r"""
