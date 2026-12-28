@@ -2,6 +2,7 @@
 segment feed's live timing, against in-test playlists with a fake fetch
 and clock (no network, no PyAV)."""
 import logging
+import struct
 import threading
 import time
 
@@ -202,8 +203,9 @@ def _pl(seq, n, td=2, head='', tail='', name='s'):
 class _Origin:
     """Playlist versions by time; segment bytes name the segment."""
 
-    def __init__(self, clock, versions, missing=()):
+    def __init__(self, clock, versions, missing=(), files=None):
         self.clock, self.versions, self.missing = clock, versions, set(missing)
+        self.files = files or {}
         self.log = []
 
     def __call__(self, url, rng=None):
@@ -216,13 +218,15 @@ class _Origin:
             return pl
         if name in self.missing:
             raise FileNotFoundError(name)
+        if name in self.files:
+            return self.files[name]
         return (_MOV if name.endswith('.mp4') else b'\x47') + name.encode()
 
 
-def _run(versions, missing=(), start=None):
+def _run(versions, missing=(), start=None, files=None):
     """Read a live feed to its end: (feed, origin, delivered records)."""
     clock = _Clock()
-    origin = _Origin(clock, versions, missing)
+    origin = _Origin(clock, versions, missing, files)
     pres = Presentation('http://o/live.m3u8', origin, clock=clock, sleep=clock.sleep)
     feed = SegmentFeed(pres, 'http://o/live.m3u8', threading.Event(), start)
     while feed.read(1 << 20):
@@ -250,6 +254,7 @@ def test_missing_segment_is_retried_then_skipped_and_a_stall_ends(log):
     assert [n for n, _ in got] == [0, 2, 3]
     # nothing new after sequence 3 (read at 2 s): four target durations later it ends
     assert 'no new segment' in log.text and origin.clock.t == 2 + 8
+    assert feed.read(1) == b'' and origin.clock.t == 2 + 8   # stays ended
 
 
 def test_failed_reload_warns_once_and_a_slid_window_is_skipped_over(log):
@@ -301,6 +306,7 @@ s3.ts
     ('#EXT-X-START:TIME-OFFSET=-3', None, 2),
     ('#EXT-X-START:TIME-OFFSET=3', None, 1),
     ('', 3, 3),
+    ('', 7, 0),          # a start_sequence not listed: the playlist's own start
 ])
 def test_start_point(head, start, first):
     _, _, got = _run([(0, _pl(0, 4, head=head, tail='#EXT-X-ENDLIST'))], start=start)
@@ -316,13 +322,33 @@ def test_encrypted_refused_at_open_or_ends_the_feed(log):
     assert [n for n, _ in got] == [0, 1, 2] and 'is encrypted (METHOD=SAMPLE-AES)' in log.text
 
 
-def test_init_change_ends_the_feed(log):
+def _box(btype, *parts):
+    body = b''.join(parts)
+    return struct.pack('>I', 8 + len(body)) + btype + body
+
+
+def _init(brand=b'iso6', timescale=90000):
+    """An fMP4 init section with one trak (track ID 1)."""
+    full = bytes(4)
+    tkhd = _box(b'tkhd', full, bytes(8), struct.pack('>I', 1), bytes(60))
+    mdhd = _box(b'mdhd', full, bytes(8), struct.pack('>I', timescale), bytes(8))
+    stsd = _box(b'stsd', full, struct.pack('>I', 1), _box(b'avc1', bytes(16)))
+    trak = _box(b'trak', tkhd, _box(b'mdia', mdhd, _box(b'minf', _box(b'stbl', stsd))))
+    return _box(b'ftyp', brand) + _box(b'moov', _box(b'mvhd', bytes(100)), trak)
+
+
+def test_init_change_continues_only_with_the_same_tracks(log):
+    # i2 differs from i1 in its bytes only, i3 in its timescale
+    files = {'i1.mp4': _init(), 'i2.mp4': _init(b'cmfc'), 'i3.mp4': _init(timescale=48000)}
     v1 = _pl(0, 2, head='#EXT-X-MAP:URI="i1.mp4"')
-    v2 = v1.replace(b's1.ts', b's1.ts\n#EXT-X-MAP:URI="i2.mp4"\n#EXTINF:2.0,\ns2.ts')
-    feed, origin, got = _run([(0, v1), (2, v2)])
+    v2 = v1.replace(b's1.ts', b's1.ts\n#EXT-X-MAP:URI="i2.mp4"\n#EXTINF:2.0,\ns2.ts\n'
+                    b'#EXT-X-MAP:URI="i3.mp4"\n#EXTINF:2.0,\ns3.ts')
+    feed, origin, got = _run([(0, v1), (2, v2)], files=files)
     assert feed.segment_type == 'mov'
-    assert [n for _, n in origin.log if not n.endswith('.m3u8')] == ['i1.mp4', 's0.ts', 's1.ts']
-    assert [n for n, _ in got] == [0, 1] and 'init segment changed at sequence 2' in log.text
+    assert [n for _, n in origin.log if not n.endswith('.m3u8')] == [
+        'i1.mp4', 's0.ts', 's1.ts', 'i2.mp4', 's2.ts', 'i3.mp4']
+    assert [n for n, _ in got] == [0, 1, 2] and 'init segment changed at sequence 3' in log.text
+    assert feed.read(1) == b'' and log.text.count('init segment changed') == 1
 
 
 def test_segment_at_maps_output_offsets():
@@ -370,7 +396,7 @@ def test_lone_media_playlist_is_one_variant_fetched_once():
     feed = SegmentFeed(pres, videos[0].uri, threading.Event())
     while feed.read(1 << 20):
         pass
-    assert fetched == ['one.m3u8', 's0.ts', 's1.ts']
+    assert fetched == ['one.m3u8', 's0.ts', 's1.ts'] and feed.first_sequence == 0
 
 
 def test_stop_interrupts_a_live_wait():

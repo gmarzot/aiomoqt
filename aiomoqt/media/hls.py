@@ -3,8 +3,10 @@ selection, and a per-rendition segment feed that PyAV's mpegts or mov
 reader consumes as a file.
 
 Parsed here, not by FFmpeg, so the ingest sees media sequence numbers,
-discontinuities, init sections and date ranges. Supported: master and media playlists, VOD, EVENT and live, MPEG-TS and
-fMP4 (EXT-X-MAP) segments, byte ranges, EXT-X-GAP. Not supported:
+discontinuities, init sections and date ranges. Supported: master and
+media playlists, VOD, EVENT and live, MPEG-TS and fMP4 (EXT-X-MAP)
+segments, byte ranges, EXT-X-GAP, an EXT-X-MAP change that keeps the
+tracks, timescales and sample descriptions. Not supported:
 encrypted segments, packed audio segments, LL-HLS parts (low-latency
 playlists are read as plain HLS).
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 import collections
 import math
 import re
+import struct
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -22,6 +25,7 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple, Union
 
 from ..utils.logger import get_logger
 from .dash import AUDIO_CODECS, VIDEO_CODECS, parse_datetime
+from .sources import Mp4Error, _boxes, _find
 
 logger = get_logger(__name__)
 
@@ -346,6 +350,32 @@ def sniff(data: bytes) -> str:
     raise HlsError("segments are neither MPEG-TS nor fragmented MP4")
 
 
+def _init_key(init: bytes):
+    """What an init section change must keep for the demuxer to read on:
+    per trak, its track ID, timescale and sample description (stsd); the
+    bytes themselves when it is not an mp4 header."""
+    try:
+        moov = _find(init, 0, len(init), b'moov')
+        if moov is None:
+            return init
+        key = []
+        for btype, body, end in _boxes(init, *moov):
+            if btype != b'trak':
+                continue
+            tkhd = _find(init, body, end, b'tkhd')
+            mdhd = _find(init, body, end, b'mdia', b'mdhd')
+            stsd = _find(init, body, end, b'mdia', b'minf', b'stbl', b'stsd')
+            if None in (tkhd, mdhd, stsd):
+                return init
+            # track_ID and timescale follow creation and modification times
+            field = [struct.unpack_from('>I', init, b[0] + (20 if init[b[0]] else 12))[0]
+                     for b in (tkhd, mdhd)]
+            key.append((*field, bytes(init[stsd[0]:stsd[1]])))
+        return tuple(key)
+    except (Mp4Error, struct.error):
+        return init
+
+
 class Presentation:
     """An HLS presentation: a master playlist, or a lone media playlist
     taken as one variant of unknown codecs."""
@@ -449,11 +479,13 @@ class SegmentFeed:
     ends the feed. segment_at() maps an output byte position (PyAV's
     packet.pos) to the segment it came from.
 
-    Start: `start_sequence` when given, else EXT-X-START, else the first
-    segment of an ended playlist, else the last one starting at least
-    three target durations from the end (6.3.3). Opening reads the first
-    block, so it blocks on I/O and raises HlsError for encrypted or
-    unrecognised media."""
+    Start: `start_sequence` when the playlist lists it, else EXT-X-START,
+    else the first segment of an ended playlist, else the last one
+    starting at least three target durations from the end (6.3.3);
+    `first_sequence` is the one taken. Opening reads the first block, so
+    it blocks on I/O and raises HlsError for encrypted or unrecognised
+    media. A new init section is not passed on: one that changes what
+    _init_key() covers ends the feed with a WARNING."""
 
     def __init__(self, pres: Presentation, uri: str, stop,
                  start_sequence: Optional[int] = None):
@@ -473,7 +505,10 @@ class SegmentFeed:
         self._last: Optional[Segment] = None    # last taken: read, skipped or gap
         self._held: Optional[Segment] = None    # waits behind its init section
         self._map: Optional[Tuple[str, Optional[str]]] = None
+        self._init_key = None
         self._started = False
+        self._ended = False
+        self.first_sequence: Optional[int] = None
         self._number: Optional[int] = None
         self._dseq = 0
         self._shift = 0
@@ -494,10 +529,11 @@ class SegmentFeed:
 
     def read(self, n: int) -> bytes:
         while self._pos >= len(self._data):
-            if self._stop.is_set():
+            if self._ended or self._stop.is_set():
                 return b''
             data = self._next_data()
             if data is None:
+                self._ended = True  # PyAV reads again after the end
                 return b''
             self._data, self._pos = memoryview(data), 0
         out = bytes(self._data[self._pos:self._pos + n])
@@ -520,15 +556,20 @@ class SegmentFeed:
             seg = self._held or self._next_segment()
             if seg is None:
                 return None
+            if self.first_sequence is None:
+                self.first_sequence = seg.sequence
             if seg.map != self._map:
-                if self._started:
+                if not self._started:
+                    self._map, self._held, self._started = seg.map, seg, True
+                    data = self._pres.fetch(*seg.map)
+                    self._init_key = _init_key(data)
+                    self._out += len(data)
+                    return data
+                if not self._same_init(seg.map):
                     logger.warning("HLS: init segment changed at sequence %d of %s; "
                                    "ending", seg.sequence, self.uri)
                     return None
-                self._map, self._held, self._started = seg.map, seg, True
-                data = self._pres.fetch(*seg.map)
-                self._out += len(data)
-                return data
+                self._map = seg.map
             self._held, self._last = None, seg
             data = self._get(seg)
             if data is not None:
@@ -536,6 +577,14 @@ class SegmentFeed:
                 self._record(seg, len(data))
                 return data
         return None
+
+    def _same_init(self, init: Optional[Tuple[str, Optional[str]]]) -> bool:
+        if init is None or self._init_key is None:
+            return False
+        try:
+            return _init_key(self._pres.fetch(*init)) == self._init_key
+        except OSError:
+            return False
 
     def _get(self, seg: Segment) -> Optional[bytes]:
         """A segment's bytes, or None (logged) when it stays missing; a live
@@ -613,8 +662,8 @@ class SegmentFeed:
 
     def _first(self, segs: List[Segment]) -> Optional[Segment]:
         pl = self._playlist
-        if self._start is not None:
-            return next((s for s in segs if s.sequence >= self._start), None)
+        if self._start is not None and segs[0].sequence <= self._start <= segs[-1].sequence:
+            return next(s for s in segs if s.sequence >= self._start)
         if pl.start_offset is None and pl.endlist:
             return segs[0]
         total = sum(s.duration for s in segs)

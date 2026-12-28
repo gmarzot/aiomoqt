@@ -20,6 +20,7 @@ import pytest
 from aiomoqt.client import MOQTClient
 from aiomoqt.media import MediaSubscriber
 from aiomoqt.media import dash as dash_module
+from aiomoqt.media import hls as hls_module
 from aiomoqt.media import ingest as ingest_module
 from aiomoqt.media.cmaf import (
     chunk_decode_time, init_timescale, set_chunk_timing, shift_decode_times,
@@ -123,14 +124,14 @@ def _write_variant(root: str, name: str, segment_type: str, rung, *,
         f = av.VideoFrame(w, h, 'yuv420p')
         for plane, val in zip(f.planes, (16 + (i * 7) % 200, 128, 128)):
             plane.update(bytes([val]) * plane.buffer_size)
-        f.pts, f.time_base = i + offset * _FPS, Fraction(1, _FPS)
+        f.pts, f.time_base = int(i + offset * _FPS), Fraction(1, _FPS)
         for pkt in v.encode(f):
             out.mux(pkt)
     for i in range(_SECONDS * 48000 // 1024):
         f = av.AudioFrame(format='fltp', layout='mono', samples=1024)
         f.planes[0].update(b'\x00' * f.planes[0].buffer_size)
         f.sample_rate, f.time_base = 48000, Fraction(1, 48000)
-        f.pts = i * 1024 + offset * 48000
+        f.pts = int(i * 1024 + offset * 48000)
         for pkt in a.encode(f):
             out.mux(pkt)
     for stream in (v, a):
@@ -178,6 +179,12 @@ def _write_joined(root: str, segment_type: str, first: int, second: int,
                     data = shift_decode_times(fh.read(), shift * 48000)
                 with open(path, 'wb') as fh:
                     fh.write(data)
+    with open(os.path.join(root, 'joined.m3u8'), 'w') as fh:
+        fh.write(_join(lists))
+
+
+def _join(lists) -> str:
+    """Media playlists one after the other, EXT-X-DISCONTINUITY between."""
     head, body = [], []
     for i, text in enumerate(lists):
         for line in text.splitlines():
@@ -189,10 +196,9 @@ def _write_joined(root: str, segment_type: str, first: int, second: int,
                     head.append(line)
             else:
                 body.append(line)
-        if i == 0:
+        if i + 1 < len(lists):
             body.append('#EXT-X-DISCONTINUITY')
-    with open(os.path.join(root, 'joined.m3u8'), 'w') as fh:
-        fh.write("\n".join(head + body + ['#EXT-X-ENDLIST']) + "\n")
+    return "\n".join(head + body + ['#EXT-X-ENDLIST']) + "\n"
 
 
 def _write_dash(root: str, timeline: bool) -> None:
@@ -274,15 +280,25 @@ def ladders(tmp_path_factory):
 
 class _Origin:
     """Static HTTP(S) origin over a ladder; logs request paths and Range
-    headers, and answers Range requests unless honor_range is False."""
+    headers, and answers Range requests unless honor_range is False.
+    `pages` maps paths to functions making their body at each request."""
 
-    def __init__(self, root, tls=False, honor_range=True, entry='master.m3u8'):
+    def __init__(self, root, tls=False, honor_range=True, entry='master.m3u8',
+                 pages=None):
         hits = self.hits = []
         ranges = self.ranges = []
+        pages = pages or {}
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):
                 hits.append(self.path)
+                if self.path in pages:
+                    body = pages[self.path]()
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 spec = self.headers.get('Range')
                 if spec:
                     ranges.append(spec)
@@ -402,9 +418,9 @@ async def test_all_keeps_groups_time_aligned_across_renditions(origin):
               for n in ('video-180p', 'video-90p')]
     assert starts[0] == starts[1]
     assert [g for g, _ in starts[0]] == list(range(_SECONDS))
-    audio = chunks['audio']
-    assert all(c.key for c in audio)
-    assert [c.group_id for c in audio] == list(range(len(audio)))
+    audio = chunks['audio']  # one group per segment too
+    assert [c.group_id for c in audio if c.key] == list(range(_SECONDS))
+    assert len(audio) > _SECONDS
 
 
 async def test_chunks_carry_the_source_timeline(origin):
@@ -504,6 +520,166 @@ async def test_hls_discontinuity_keeps_one_timeline(jumps, case, caplog):
     assert _decoded(ingest.tracks[0].init, video) >= len(video) - 2
 
 
+async def test_hls_discontinuity_mark_rebases_a_small_jump(tmp_path, caplog):
+    """A jump ahead of 0.5 s at EXT-X-DISCONTINUITY, too small for the
+    timestamp check: the playlist's mark re-bases it, once for both
+    tracks, and decode times run on a frame apart."""
+    _write_joined(str(tmp_path), 'mpegts', 0, Fraction(9, 2), 0)
+    origin = _Origin(tmp_path, entry='joined.m3u8')
+    try:
+        with _logged(caplog, ingest_module.logger):
+            ingest = await _open(origin.url, 'best')
+            chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert len([r for r in caplog.records if 're-based' in r.getMessage()]) == 1
+    for name, got in chunks.items():
+        t = [c.time_us for c in got]
+        steps = [b - a for a, b in zip(t, t[1:])]
+        assert len(got) > _SECONDS and min(steps) > 0, name
+        assert max(steps) <= steps[0] * 3 / 2, name
+    video = chunks['video']
+    assert len(video) == 2 * _SECONDS * _FPS
+    assert [c.group_id for c in video if c.key] == list(range(2 * _SECONDS))
+
+
+async def test_hls_init_change_to_another_config_ends_the_feed(ladders, caplog):
+    """A playlist that moves on to another rendition's init section (other
+    codec config) ends the feed there with a WARNING, cleanly."""
+    root = ladders['fmp4']
+    mixed = _join([(root / f"r{i}.m3u8").read_text() for i in (0, 1)])
+    origin = _Origin(root, entry='mixed.m3u8',
+                     pages={'/mixed.m3u8': lambda: mixed.encode()})
+    try:
+        with _logged(caplog, hls_module.logger, logging.WARNING):
+            ingest = await _open(origin.url, 'best')
+            chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert [r.getMessage() for r in caplog.records] == [
+        f"HLS: init segment changed at sequence {_SECONDS} of {origin.url}; ending"]
+    assert len(chunks['video']) == _SECONDS * _FPS and chunks['audio']
+    assert not any(h.startswith('/r1_') for h in origin.hits[:-1])
+
+
+@pytest.mark.parametrize('segment_type', ['fmp4', 'mpegts'])
+async def test_hls_groups_follow_the_media_sequence(ladders, segment_type):
+    """Groups are numbered by media sequence (100 on), alike on both
+    renditions and on an audio rendition read from its own playlist."""
+    root = ladders[segment_type]
+    lists = {}
+    for i in (0, 1):
+        text = (root / f"r{i}.m3u8").read_text()
+        assert '#EXT-X-MEDIA-SEQUENCE:0' in text
+        lists[f"/r{i}.m3u8"] = text.replace('#EXT-X-MEDIA-SEQUENCE:0',
+                                            '#EXT-X-MEDIA-SEQUENCE:100').encode()
+    master = (root / 'master.m3u8').read_text().replace(
+        '#EXT-X-VERSION:7', '#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",'
+        'NAME="main",DEFAULT=YES,URI="r1.m3u8"').replace(
+        'RESOLUTION=', 'AUDIO="a",RESOLUTION=')
+    pages = {path: (lambda b=body: b) for path, body in lists.items()}
+    pages['/master.m3u8'] = master.encode
+    origin = _Origin(root, pages=pages)
+    try:
+        ingest = await _open(origin.url, 'all')
+        chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert [t.name for t in ingest.tracks] == ['video-180p', 'video-90p', 'audio']
+    groups = list(range(100, 100 + _SECONDS))
+    starts = [[(c.group_id, c.time_us) for c in chunks[n] if c.key]
+              for n in ('video-180p', 'video-90p')]
+    assert starts[0] == starts[1] and [g for g, _ in starts[0]] == groups
+    assert [c.group_id for c in chunks['audio'] if c.key] == groups
+    # r1's segments are read twice: once for its video, once for the audio
+    assert len([h for h in origin.hits if h.startswith('/r1_0')]) == 2 * _SECONDS
+
+
+async def test_hls_audio_only_master(ladders):
+    """A master whose one variant is audio only (CODECS) publishes its
+    audio alone, grouped by segment."""
+    root = ladders['mpegts']
+    master = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.2"\nr1.m3u8\n'
+    origin = _Origin(root, entry='audio.m3u8', pages={'/audio.m3u8': lambda: master})
+    try:
+        ingest = await _open(origin.url, 'best')
+        chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert [t.name for t in ingest.tracks] == ['audio'] and list(chunks) == ['audio']
+    assert [c.group_id for c in chunks['audio'] if c.key] == list(range(_SECONDS))
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+async def test_live_hls_follows_a_sliding_window(ladders, monkeypatch):
+    """A live origin over the ladder on an injected clock: a 1 s segment
+    published each second, two listed at a time. Every segment is read
+    once, in order, on both renditions, groups numbered by media sequence;
+    ENDLIST ends the ingest."""
+    root = ladders['mpegts']
+    clock = _Clock()
+    monkeypatch.setattr(hls_module, 'Presentation', functools.partial(
+        hls_module.Presentation, clock=clock, sleep=clock.sleep))
+
+    def live(name):
+        lines = (root / name).read_text().splitlines()
+        target = next(x for x in lines if x.startswith('#EXT-X-TARGETDURATION'))
+        segs = [lines[i:i + 2] for i, x in enumerate(lines) if x.startswith('#EXTINF')]
+        assert len(segs) == _SECONDS and target.endswith(':1')
+
+        def page():
+            n = min(int(clock.t) + 2, _SECONDS)
+            first = n - 2
+            out = ['#EXTM3U', target, f'#EXT-X-MEDIA-SEQUENCE:{first}']
+            out += [x for seg in segs[first:n] for x in seg]
+            if clock.t >= _SECONDS - 1:
+                out.append('#EXT-X-ENDLIST')
+            return '\n'.join(out).encode()
+        return page
+
+    origin = _Origin(root, pages={f'/r{i}.m3u8': live(f'r{i}.m3u8') for i in (0, 1)})
+    try:
+        ingest = await _open(origin.url, 'all')
+        chunks = await _drain(ingest)
+    finally:
+        origin.close()
+    assert clock.t == _SECONDS - 1
+    for i, name in enumerate(('video-180p', 'video-90p')):
+        got = chunks[name]
+        assert len(got) == _SECONDS * _FPS, name
+        assert [c.group_id for c in got if c.key] == list(range(_SECONDS)), name
+        t = [c.time_us for c in got]
+        assert all(b > a for a, b in zip(t, t[1:])), name
+        assert [h for h in origin.hits if h.startswith(f'/r{i}_')] == [
+            f'/r{i}_{k:03d}.ts' for k in range(_SECONDS)]
+    assert [c.group_id for c in chunks['audio'] if c.key] == list(range(_SECONDS))
+
+
+async def test_remote_hls_cannot_name_local_files(ladders, tmp_path):
+    """A remote master playlist naming a playable local media playlist is
+    refused instead of read and published."""
+    root = ladders['mpegts']
+    (tmp_path / 'master.m3u8').write_text(
+        f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nfile://{root}/r0.m3u8\n")
+    origin = _Origin(tmp_path)
+    try:
+        with pytest.raises(Exception, match='unsupported URL in a remote manifest'):
+            await _open(origin.url, 'best')
+    finally:
+        origin.close()
+    assert origin.hits == ['/master.m3u8']
+
+
 async def test_dash_groups_follow_source_segments(dash_origin):
     """Equally numbered groups start together on every rendition, the
     mid-segment IDR of rung 0 included; audio is one group per segment."""
@@ -536,7 +712,7 @@ async def test_remote_mpd_cannot_name_local_files(ladders, tmp_path):
         f"{head}<BaseURL>file://{root}/</BaseURL>{sep}{rest}")
     origin = _Origin(tmp_path, entry='m.mpd')
     try:
-        with pytest.raises(Exception, match='unsupported DASH URL'):
+        with pytest.raises(Exception, match='unsupported URL in a remote manifest'):
             await _open(origin.url, 'best')
     finally:
         origin.close()
