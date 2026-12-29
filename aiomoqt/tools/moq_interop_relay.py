@@ -8827,6 +8827,27 @@ def _answered(handler):
     return _wrapped if _events is None else _events.handling(_wrapped)
 
 
+def _peer_request(handler):
+    """Another node's FETCH or TRACK_STATUS of a --fabric-local namespace
+    is answered DOES_NOT_EXIST."""
+    async def _wrapped(session, msg):
+        ns = _ns_tuple(getattr(msg, "namespace", None)
+                       or getattr(msg, "track_namespace", None) or ())
+        if not _fabric_excluded(ns):
+            await handler(session, msg)
+            return
+        logger.info(f"RELAY: {type(msg).__name__} {ns_text(ns)} "
+                    f"track={name_text(msg.track_name)} from a fabric node "
+                    f"-> DOES_NOT_EXIST (fabric-local)")
+        session._send_reply(msg.request_id, RequestError(
+            request_id=msg.request_id,
+            error_code=request_error_code(RequestErrorCode.DOES_NOT_EXIST,
+                                          session._profile),
+            retry_interval=0, reason="track not served here"), fin=True)
+    _wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return _wrapped
+
+
 # --session-analytics without --otlp: the relay's reporter id for this run.
 _reporter_id: str | None = None
 
@@ -10957,8 +10978,9 @@ class _Fabric:
         # MoQT sessions with other nodes over node channels: FETCH and
         # TRACK_STATUS to the node that originates a track.
         self.peers = (PeerSessions(node, {
-            MOQTMessageType.FETCH: _answered(_on_fetch),
-            MOQTMessageType.TRACK_STATUS: _answered(_on_track_status),
+            MOQTMessageType.FETCH: _answered(_peer_request(_on_fetch)),
+            MOQTMessageType.TRACK_STATUS:
+                _answered(_peer_request(_on_track_status)),
         }) if node.channels is not None else None)
 
     async def start(self) -> None:

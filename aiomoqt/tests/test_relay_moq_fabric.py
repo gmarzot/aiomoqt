@@ -1015,8 +1015,10 @@ async def test_a_fabric_local_namespace_stays_off_the_fabric(monkeypatch,
     case = 250 + (not use_quic)
     port, fport = _PORT + case, _FABRIC_PORT + case
     async with _relay(port, use_quic, draft=22,
-                      fabric_port=fport) as (fabric, _connect):
+                      fabric_port=fport) as (fabric, connect):
         pub = _pub_node(fport)
+        learned = []
+        pub.on_announce = lambda ann, present: learned.append(ann.namespace)
         async with pub:
             await _until(lambda: pub.connected() and fabric.node.connected())
             pub.announce((b"moq-test",))
@@ -1026,13 +1028,57 @@ async def test_a_fabric_local_namespace_stays_off_the_fabric(monkeypatch,
             assert all(a.namespace != (b"moq-test",)
                        for a in fabric.announced.values())
             pub.subscribe((b"moq-test", b"any"), "track")
+            # A namespace outside --fabric-local still reaches the peer.
+            other = PublishedTrack(await connect(), namespace="other/ns",
+                                   trackname="x")
+            await other.publish(announce_namespace=True, publish_track=False)
+            await _until(lambda: (b"other", b"ns") in learned)
             r = await client.TEST_FUNCTIONS["moq-test-subgroup-per-group-eog"](
                 "localhost", port, "/", use_quic, True, False,
                 supported_drafts=22)
-            assert r.passed, r.message
+            assert r.passed and not r.skipped, r.message
             assert fabric._wanted() == {}
-            assert not any(a.namespace[:1] == (b"moq-test",)
-                           for a in pub.remote_announces())
+            assert learned and not any(ns[:1] == (b"moq-test",)
+                                       for ns in learned)
+
+
+@pytest.mark.asyncio
+async def test_a_fabric_node_cannot_fetch_a_fabric_local_track(
+        monkeypatch, caplog):
+    """Another node's FETCH and TRACK_STATUS of a cached local track in a
+    --fabric-local namespace are answered DOES_NOT_EXIST."""
+    monkeypatch.setattr(relay, "_fabric_local", (NS_T[:1],))
+    port, fport = _PORT + 254, _FABRIC_PORT + 254
+    async with _relay(port, True, 18, fabric_port=fport) as (
+            fabric, connect):
+        pub = await connect()
+        t = PublishedTrack(pub, namespace=NS, trackname="video",
+                           object_size=300, group_size=5, rate=200)
+        await t.publish(announce_namespace=False, publish_track=True)
+        await until_published(NS, ("video",))
+        sub = SubscribedTrack(await connect(), NS, "video",
+                              on_object=lambda *_a: None)
+        sub._quiet = True
+        await sub.subscribe(timeout=5.0)
+        track = relay._tracks[(NS_T, b"video")]
+        await _until(lambda: track.largest and track.largest[0] >= 2)
+        asker = FabricNode(label="asker", transit=True,
+                           peers=[("127.0.0.1", fport)],
+                           redial_interval=0.2)
+        peers = PeerSessions(asker)
+        async with asker:
+            await _until(lambda: asker.connected()
+                         and fabric.node.connected())
+            s = await peers.session(fabric.node.node_id)
+            assert s is not None
+            code, _ = await _fetch(s, "video", (0, 0), (1, 4))
+            assert code == RequestErrorCode.DOES_NOT_EXIST
+            assert await _track_status(s, "video") == int(
+                RequestErrorCode.DOES_NOT_EXIST)
+            assert not any(a.namespace[:1] == NS_T[:1]
+                           for a in asker.remote_announces())
+            peers.close()
+    assert "handler failed" not in caplog.text
 
 
 # -- peer drop and redial -----------------------------------------------
