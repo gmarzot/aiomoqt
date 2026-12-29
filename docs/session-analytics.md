@@ -57,7 +57,7 @@ Members the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`, `setupTime` (from the connection to the end of MoQT setup), `startedAt`, `goawayCount` (GOAWAYs received), `peerReporterId` (with `--collect-session-analytics`, once the client's reports name it); with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
+| `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`, `startedAt`, `goawayCount` (GOAWAYs received), `peerReporterId` (with `--collect-session-analytics`, once the client's reports name it); with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
 | `outbound-track:N:REQUEST_ID`, full or asked for, one per subscription the relay serves | `namespace` and `trackName` if UTF-8, `sessionId`; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `streamsReset`, `groupsSent`, `deliveryMode`, `priority`, `subscriptions` (1, 0 in the final set) |
