@@ -6,7 +6,7 @@ group, Group ID its `generatedAt` kept strictly increasing, the report as
 object 0 and the end of the group, at publisher priority 255. It is
 PUBLISHed at Forward State 0 and reports only while its peer forwards;
 a resumed track answers with its Largest Location. A refused PUBLISH
-ends it; end() sends PUBLISH_DONE.
+ends it; end() sends a final report, its sets ended, then PUBLISH_DONE.
 
 Set ids are the set type and a natural key, ':'-joined (label()). N
 counts the reporter's sessions from 1, and the sets of a session carry
@@ -224,15 +224,27 @@ def session_set(session, now_ms: int, setup_s: Optional[float] = None,
     draft = getattr(session, 'negotiated_draft', None)
     if setup_s is None:
         setup_s = getattr(session, 'setup_time', None)
-    closed = getattr(session, '_close_err', None) is not None
     return metric_set(
         'session', id_, now_ms, role=role, transportId=transport_id,
         version=f'draft-{draft}' if draft else None,
         binding='webtransport' if getattr(session, '_is_wt', False)
         else 'quic',
-        state='closed' if closed else 'established', setupTime=setup_s,
+        state=session_state(session), setupTime=setup_s,
         sessionUid=None if session_uid is None else f'{session_uid:016x}',
+        peerReporterId=getattr(session, 'peer_reporter_id', None),
         **(lifetime_members(session) if lifetime else {}))
+
+
+def session_state(session) -> str:
+    """`closed`; `draining` once the server has sent GOAWAY, as either
+    end sees it; else `established`."""
+    if getattr(session, '_close_err', None) is not None:
+        return 'closed'
+    if getattr(session, '_is_client', False):
+        gone = getattr(session, 'goaway_received', None) is not None
+    else:
+        gone = getattr(session, '_goaway_sent', False)
+    return 'draining' if gone else 'established'
 
 
 def lifetime_members(session) -> Dict[str, Any]:
@@ -272,6 +284,34 @@ def reason_text(reason: Any) -> Optional[str]:
         return None
     return ''.join(c if ' ' <= c <= '~' else '?'
                    for c in str(reason)[:REASON_MAX])
+
+
+# Sets that outlive a session: the run's playback.
+_RUN_SETS = frozenset(('playback',))
+
+
+def final_sets(sets: List[Dict[str, Any]], error_code: Optional[int] = None,
+               reason: Any = None) -> List[Dict[str, Any]]:
+    """`sets`, changed in place, as the last report before this end
+    closes their session gives them: each `ended` but the run's; the
+    `session` set `closed`, with the close's `errorCode` and `reason`; a
+    subscription still open `done`."""
+    for s in sets:
+        kind = s['type']
+        if kind in _RUN_SETS:
+            continue
+        s['ended'] = True
+        if kind == 'session':
+            s['state'] = 'closed'
+            if error_code is not None:
+                s['errorCode'] = int(error_code)
+            text = reason_text(reason)
+            if text is not None:
+                s['reason'] = text
+        elif kind == 'subscription' and s.get('state') in ('pending',
+                                                           'active'):
+            s['state'] = 'done'
+    return sets
 
 
 def _seconds(us) -> Optional[float]:
@@ -315,6 +355,9 @@ class SessionSets:
         self.id = label('session', n)
         self._path = 1
         self._counters: tuple = ()
+        # The transport set last made, and those of paths since gone.
+        self._last: Optional[Dict[str, Any]] = None
+        self._gone: List[Dict[str, Any]] = []
         # A snapshot refresh() read, for the next transport set.
         self._fresh: Optional[Dict[str, Any]] = None
 
@@ -333,6 +376,12 @@ class SessionSets:
                             lifetime=self.lifetime),
                 transport]
 
+    def ended(self) -> List[Dict[str, Any]]:
+        """The transport sets of paths gone since the last call, with
+        their last values, `ended`; each once."""
+        gone, self._gone = self._gone, []
+        return gone
+
     def _transport(self, now_ms: int) -> Dict[str, Any]:
         pq, self._fresh = self._fresh, None
         if pq is None:
@@ -342,6 +391,8 @@ class SessionSets:
         if pq:
             if any(a < b for a, b in zip(counters, self._counters)):
                 self._path += 1
+                if self._last is not None:
+                    self._gone.append({**self._last, 'ended': True})
             self._counters = counters
         path = () if self._path == 1 else (self._path,)
         # Without a sample the RTT members hold picoquic's initial values.
@@ -349,7 +400,7 @@ class SessionSets:
         pacing = pq.get('pacing_rate')
         # Packet counts, not picoquic's `sent` (packet numbers, skipped ones
         # included); absent before aiopquic 0.8.0rc7.
-        return metric_set(
+        out = metric_set(
             'transport', label('transport', self.n, *path),
             _taken_ms(pq, now_ms),
             sessionId=self.id, bytesSent=pq.get('bytes_sent'),
@@ -365,6 +416,11 @@ class SessionSets:
             bytesInFlight=pq.get('bytes_in_transit'),
             availableBitrate=None if pacing is None else int(pacing) * 8,
             maxDatagramSize=pq.get('send_mtu'))
+        if not pq:
+            return out
+        # Kept apart from what callers change.
+        self._last = out
+        return dict(out)
 
 
 def request_sets(session: Any, n: int, now_ms: int,
@@ -537,11 +593,15 @@ class AnalyticsReporter(PublishedTrack):
         self._kick = asyncio.Event()
         self._paused: Optional[bool] = None
         self._closer: Optional[asyncio.Task] = None
+        # end()'s (error code, reason): the next report is the final one.
+        self._final: Optional[tuple] = None
 
     def report(self, now_ms: int) -> Dict[str, Any]:
         sets = self.collect(now_ms)
         if self.metric_sets is not None:
             sets = [s for s in sets if s['type'] in self.metric_sets]
+        if self._final is not None:
+            final_sets(sets, *self._final)
         reporter: Dict[str, Any] = {'id': self.reporter_id}
         if self.simulated:
             reporter[SIMULATED] = True
@@ -566,31 +626,18 @@ class AnalyticsReporter(PublishedTrack):
         loop = asyncio.get_running_loop()
         while self.refused is None:
             self._kick.clear()
+            if self._final is not None:
+                # end(): the final report, then End of Track.
+                if self.producing:
+                    await self._send(out)
+                return
             if self._note_paused(not self.producing):
                 await self._kick.wait()
                 continue
-            refresh = getattr(self.collect, 'refresh', None)
-            try:
-                if refresh is not None:
-                    await refresh()
-                now_ms = int(time.time() * 1000)
-                payload = json.dumps(self.report(now_ms),
-                                     separators=(',', ':')).encode()
-            except Exception:
-                logger.warning("ANALYTICS: collecting metric sets failed",
-                               exc_info=True)
-                payload = None
-            if payload is not None:
-                group = max(now_ms, self._last_group + 1)
-                # Taken before the write: a write cut short leaves a gap,
-                # never a repeat.
-                self.sequence += 1
-                self._last_group = group
-                await out.write(group, 0, payload, group_start=True,
-                                end_of_group=True)
+            await self._send(out)
             due = loop.time() + self.interval
             # A pause wakes the wait; the resume reports at once.
-            while self.producing:
+            while self.producing and self._final is None:
                 self._kick.clear()
                 left = due - loop.time()
                 if left <= 0:
@@ -599,6 +646,26 @@ class AnalyticsReporter(PublishedTrack):
                     await asyncio.wait_for(self._kick.wait(), left)
                 except TimeoutError:
                     break
+
+    async def _send(self, out) -> None:
+        refresh = getattr(self.collect, 'refresh', None)
+        try:
+            if refresh is not None:
+                await refresh()
+            now_ms = int(time.time() * 1000)
+            payload = json.dumps(self.report(now_ms),
+                                 separators=(',', ':')).encode()
+        except Exception:
+            logger.warning("ANALYTICS: collecting metric sets failed",
+                           exc_info=True)
+            return
+        group = max(now_ms, self._last_group + 1)
+        # Taken before the write: a write cut short leaves a gap, never a
+        # repeat.
+        self.sequence += 1
+        self._last_group = group
+        await out.write(group, 0, payload, group_start=True,
+                        end_of_group=True)
 
     def _note_paused(self, paused: bool) -> bool:
         if paused != self._paused and self._paused is not None:
@@ -644,10 +711,26 @@ class AnalyticsReporter(PublishedTrack):
         if closer is not None:
             closer.cancel()
 
-    def end(self) -> None:
-        """Stop reporting with PUBLISH_DONE TRACK_ENDED."""
+    def end(self, error_code: Optional[int] = 0, reason: Any = None) -> None:
+        """Stop reporting before this end closes the session: a final
+        report while the peer forwards, its sets ended and the session
+        set with the close's `error_code` and `reason`, then End of
+        Track and PUBLISH_DONE TRACK_ENDED."""
         closer, self._closer = self._closer, None
         if closer is not None:
             closer.cancel()
-        if self.refused is None:
-            super().end()
+        if self.refused is not None:
+            return
+        prod = self._production
+        if prod is not None and not prod.done() and self._final is None:
+            self._final = (error_code, reason)
+            self._kick.set()
+            return
+        super().end()
+
+    async def finish(self, error_code: Optional[int] = 0, reason: Any = None,
+                     timeout: float = 0.5) -> None:
+        """end(), then wait at most `timeout` s for every peer's
+        PUBLISH_DONE to go."""
+        self.end(error_code, reason)
+        await self.wait_done(timeout)

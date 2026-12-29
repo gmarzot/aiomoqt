@@ -546,6 +546,8 @@ class _MOQTSessionMixin:
     # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
+    # end_analytics() ran: the server's requests are no longer followed.
+    _analytics_ended = False
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -566,8 +568,11 @@ class _MOQTSessionMixin:
     _peer_addr: Optional[Tuple[str, int]] = None
     # The ALPN (raw QUIC) or WT-Protocol (WebTransport) the handshake agreed.
     _agreed_protocol: Optional[str] = None
-    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
+    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP or,
+    # without one there, in its `.session/analytics` reports. Never log it.
     session_uid: Optional[int] = None
+    # The reporter id of the server's `.session/analytics` reports.
+    peer_reporter_id: Optional[str] = None
     # Behind the report_request property.
     _report_request: Optional[Dict[str, Any]] = None
     # The peer's latest `reportRequest`, for this end's analytics track.
@@ -625,7 +630,8 @@ class _MOQTSessionMixin:
     def report_request(self, request: Optional[Dict[str, Any]]) -> None:
         self._report_request = request
         if (request is None and self._analytics_offer is not None
-                and self.peer_report_request is None):
+                and self.peer_report_request is None
+                and not self._analytics_ended):
             self._end_analytics_offer("our session analytics request cleared")
 
     def set_peer_report_request(self, request: Any) -> bool:
@@ -1449,11 +1455,19 @@ class _MOQTSessionMixin:
         return on_object
 
     def _peer_report(self, payload) -> None:
-        """Follow the `reportRequest` in one of the server's reports."""
-        from .session_analytics import NO_REQUEST, report_request
-        request = report_request(bytes(payload))
+        """Follow the `reportRequest` in one of the server's reports; take
+        its reporter id and the session UID while unknown."""
+        from .session_analytics import (NO_REQUEST, report_reporter_id,
+                                        report_request, report_session_uid)
+        body = bytes(payload)
+        if self.peer_reporter_id is None:
+            self.peer_reporter_id = report_reporter_id(body)
+        if self.session_uid is None:
+            self.session_uid = report_session_uid(body)
+        request = report_request(body)
         before = self.peer_report_request
-        if request is NO_REQUEST or not self.set_peer_report_request(request):
+        if (request is NO_REQUEST or self._analytics_ended
+                or not self.set_peer_report_request(request)):
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
@@ -1487,6 +1501,21 @@ class _MOQTSessionMixin:
         task = self._loop.create_task(offer.offer())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def end_analytics(self, error_code: int = 0,
+                            reason: str = "") -> bool:
+        """Before this end closes the session: its own `.session/analytics`,
+        served or PUBLISHed, sends a final report, its sets ended and the
+        session set with the close's `error_code` and `reason`, then
+        PUBLISH_DONE. True when a report was written; wait_delivered()
+        before the close lets it arrive."""
+        self._analytics_ended = True
+        sent = False
+        # Both stay in their slots: the close unlinks them.
+        for track in (self._analytics_track, self._analytics_offer):
+            if track is not None:
+                sent = await track.finish(error_code, reason) or sent
+        return sent
 
     def _end_analytics_offer(self, why: str) -> None:
         """PUBLISH_DONE on our AnalyticsOffer."""

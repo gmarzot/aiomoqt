@@ -239,7 +239,15 @@ on its `--session-analytics` reports: `session:N`,
 `requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
 `outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
 the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `setupTime` (from the connection's start), `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
-track carry its `namespace` and `trackName`. No final sets go when a session ends.
+track carry its `namespace` and `trackName`. `session` is `draining` once the relay's GOAWAY has
+arrived and, with `--session-analytics`, carries the relay's reporter id as `peerReporterId`, and
+the `sessionUid` of the relay's reports when SETUP had none. A path's `transport` set ends, once more
+with its last values, when picoquic starts a new path.
+
+Before the tool closes a session, at the end of the run or leaving it after GOAWAY, its last report
+is a final one: every set but `playback` `ended`, the `session` set `closed` with the close's
+`errorCode` and `reason`, a subscription still open `done`; then PUBLISH_DONE. A session the relay
+closes gets none.
 
 `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
 went at more than one), `groupsSent`, `objectsDropped` (shed by the send lane or past the delivery
