@@ -2180,6 +2180,14 @@ class PublishedTrack(Track):
         for sub in list(self._subs):
             self._end_subscription(sub, SubscribeDoneCode.TRACK_ENDED)
 
+    async def wait_done(self, timeout: float = 0.5) -> None:
+        """Return once each peer's subscription has had its PUBLISH_DONE
+        or never had a request, or `timeout` s on."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not all(
+                s.done or s.request_id is None for s in self._subs):
+            await asyncio.sleep(0.02)
+
     def _range_ended(self, sub) -> None:
         """Production passed the subscription's End Group. From d20 the
         subscription stays open (§5.1.2): only this peer's producers

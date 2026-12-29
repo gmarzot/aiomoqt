@@ -812,6 +812,24 @@ async def test_end_sends_a_final_report_then_end_of_track():
     assert sent == []
 
 
+async def test_wait_done_waits_for_each_peers_publish_done():
+    """At once when each subscription is done or never asked for, else
+    until the timeout."""
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                          lambda now: [], reporter_id='0123456789abcdef')
+    t0 = time.monotonic()
+    await r.wait_done()
+    peer = r.subscriptions[0]
+    peer.request_id = 4
+    await r.wait_done(0.1)
+    took = time.monotonic() - t0
+    assert 0.1 <= took < 0.4, took
+    peer.done = True
+    t0 = time.monotonic()
+    await r.wait_done()
+    assert time.monotonic() - t0 < 0.05
+
+
 async def test_a_report_refreshes_its_collectors_path_figures_first():
     """pub_media's and sub_media's collectors refresh their sessions' path
     figures just before each report is collected."""
