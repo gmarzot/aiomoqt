@@ -58,10 +58,14 @@ def _asking(ms):
 def _serving(monkeypatch, count=REPORTS, big=(), edit=None):
     """Clients with session_analytics serve `count` reports a session, 50 ms
     apart, those whose index is in `big` padded past MAX_REPORT_BYTES, the
-    others passed through edit(index, body) if given. The bodies served, by
-    serving session."""
+    others passed through edit(index, body) if given, and no final report.
+    The bodies served, by serving session."""
     served = collections.defaultdict(list)
     payload, takes = AnalyticsTrack.payload, AnalyticsTrack._takes_object
+
+    async def no_final(self, error_code=0, reason=None):
+        return False
+    monkeypatch.setattr(AnalyticsTrack, "finish", no_final)
 
     def counted_takes(self, out):
         return (len(served[self._subs[0].session]) < count
@@ -789,8 +793,8 @@ async def test_a_client_ends_its_reports_before_it_closes(use_quic,
                                                           monkeypatch):
     """Two clients: end_analytics() on one sends its final report, every
     set ended and the session closed with the close's code, and nothing
-    after it; the other reports on. Both sessions' sets carry the relay's
-    reporter id and the session UID."""
+    after it; the other reports on until its connect() block ends. Both
+    sessions' sets carry the relay's reporter id and the session UID."""
     own = _own()
     with Collector() as c:
         async with _relay(c, monkeypatch, use_quic, serve=True,
@@ -826,8 +830,52 @@ async def test_a_client_ends_its_reports_before_it_closes(use_quic,
         "closed", 0, "bye")
     assert {s["type"] for s in final["sets"]} >= {"session", "transport",
                                                   "requests"}
-    assert not any(s.get("ended") for r in by_session[b] for s in r["sets"])
-    assert a._analytics_offer is None and a._analytics_ended
+    # The other's reports went on, its final one at its own close.
+    *going, last = by_session[b]
+    assert len(going) >= 2 and not any(
+        s.get("ended") for r in going for s in r["sets"])
+    assert last["sets"][0]["ended"] and "reason" not in last["sets"][0]
+    assert a._analytics_ended
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_connect_block_left_normally_ends_the_reports(use_quic,
+                                                               monkeypatch):
+    """Two clients: one whose connect() block exits normally sends its
+    final report without being asked; one left by an exception sends
+    none."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+
+            def sessions():
+                return {json.loads(body)["sets"][0]["sessionUid"]
+                        for _, body in _client_reports(c)}
+            uids = {}
+            async with connect(own) as a:
+                await _Viewer(a).follow()
+                uids["a"] = f"{a.session_uid:016x}"
+                await _until(lambda: uids["a"] in sessions())
+            with pytest.raises(RuntimeError):
+                async with connect(own) as b:
+                    await _Viewer(b).follow()
+                    uids["b"] = f"{b.session_uid:016x}"
+                    await _until(lambda: uids["b"] in sessions())
+                    raise RuntimeError("left")
+            await asyncio.sleep(0.5)
+        reports = [json.loads(body) for _, body in _client_reports(c)]
+    by_uid = collections.defaultdict(list)
+    for r in reports:
+        by_uid[r["sets"][0]["sessionUid"]].append(r)
+    *before, final = by_uid[uids["a"]]
+    assert all(s["ended"] for s in final["sets"]), final
+    assert (final["sets"][0]["state"], final["sets"][0]["errorCode"]) == (
+        "closed", 0)
+    assert "reason" not in final["sets"][0]
+    assert not any(s.get("ended") for r in by_uid[uids["b"]]
+                   for s in r["sets"])
 
 
 def test_the_servers_reporter_id_and_session_uid_are_taken():

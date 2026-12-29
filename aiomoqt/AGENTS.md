@@ -97,7 +97,9 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `
 (`publish` by default) those reports ask the client for its own, and the relay takes one PUBLISH of
 `(".session",)/analytics` per session (`MOQTPeer.session_analytics_collector`); any other `.session` PUBLISH
 is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
-asked; it sends no other `.session` PUBLISH. See `docs/session-analytics.md`.
+asked; it sends no other `.session` PUBLISH. Its final report, every set ended, goes when a
+`MOQTClient.connect()` block exits normally; a session closed any other way sends it only after
+`await session.end_analytics()`. See `docs/session-analytics.md`.
 
 ## Session UID
 

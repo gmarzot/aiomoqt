@@ -184,6 +184,8 @@ class MOQTClient(MOQTPeer):
         Raw QUIC mode (use_quic=True) uses aiopquic.connect.
         WebTransport mode (use_quic=False) uses aiopquic
         connect_webtransport with MOQTSessionWTClient as the session.
+        A block left normally first ends the session's own
+        `.session/analytics` with its final report (end_analytics()).
         """
         logger.debug(f"MOQT session: connecting {self}")
 
@@ -272,6 +274,7 @@ class MOQTClient(MOQTPeer):
                                     create_protocol=protocol, **engine) as session:
             try:
                 yield session
+                await _end_analytics(session)
             finally:
                 # aiopquic stops the transport as this block exits; give the
                 # CONNECTION_CLOSE time to leave first.
@@ -385,6 +388,7 @@ class MOQTClient(MOQTPeer):
         try:
             await session.open(timeout=10.0)
             yield session
+            await _end_analytics(session)
         finally:
             # Detach and stop run even when the close wait is cancelled.
             try:
@@ -412,3 +416,12 @@ class MOQTClient(MOQTPeer):
                             transport.stop()
                         except Exception:
                             pass
+
+
+async def _end_analytics(session) -> None:
+    """A connect() block left normally: the session's own
+    `.session/analytics` sends its final report, delivered before the
+    close."""
+    if (not session._moqt_session_closed.done()
+            and await session.end_analytics()):
+        await session.wait_delivered()
