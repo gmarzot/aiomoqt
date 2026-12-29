@@ -462,7 +462,7 @@ async def test_sub_media_reports_on_each_catalog_track(monkeypatch,
                                                        reporters, use_quic):
     """A catalog with two analytics tracks: sub_media reports on both,
     as one reporter, each with its own sets and interval and its own
-    sequence from 0."""
+    sequence from 0, and each sends its own final report on exit."""
     _second_entry(monkeypatch, metricSets=['session', 'transport'],
                   reportInterval=1000)
     port = _procs.free_udp_port()
@@ -501,7 +501,11 @@ async def test_sub_media_reports_on_each_catalog_track(monkeypatch,
         s['type'] for s in full[-1]['sets']}
     assert {s['type'] for r in small for s in r['sets']} == {
         'session', 'transport'}
-    gaps = [b - a for a, b in zip(groups, groups[1:])]
+    for reports in (full, small):
+        assert all(s.get('ended') for s in reports[-1]['sets'])
+        assert not any(s.get('ended') for s in reports[-2]['sets'])
+    # The final report goes at exit, whatever the interval.
+    gaps = [b - a for a, b in zip(groups[:-1], groups[1:-1])]
     assert all(g >= 900 for g in gaps), gaps
     assert len(small) < len(full)
     # PUBLISH_DONE on both when the tool exits.
