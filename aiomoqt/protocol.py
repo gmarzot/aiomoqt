@@ -4218,6 +4218,12 @@ class _MOQTSessionMixin:
         if self._reaper_handle is not None:
             self._reaper_handle.cancel()
             self._reaper_handle = None
+        if self._credit_recheck is not None:
+            self._credit_recheck.cancel()
+            self._credit_recheck = None
+        timers, self._timers = self._timers, None
+        for handle in (timers or {}).values():
+            handle.cancel()
 
         # Tombstone every stream_id so any in-flight chunks landing
         # after this point are dropped rather than recreating state.
@@ -8123,10 +8129,30 @@ class _MOQTSessionMixin:
         alias = next((ta for ta, rid in self._track_aliases.items()
                       if rid == request_id), None)
         if alias is not None:
-            self._loop.call_later(self.PUBLISH_DONE_GRACE_S,
-                                  self._release_finished_track,
-                                  alias, request_id)
+            self._call_later(self.PUBLISH_DONE_GRACE_S,
+                             self._release_finished_track, alias, request_id)
         return alias
+
+    # Pending timers by number: each holds the session until it fires, so
+    # the session's close cancels them.
+    _timers: Optional[Dict[int, asyncio.TimerHandle]] = None
+    _timer_seq = 0
+
+    def _call_later(self, delay: float, fn: Callable, *args: Any) -> None:
+        """loop.call_later(delay, fn, *args), cancelled at close; none on
+        a closed session."""
+        if self._close_err is not None:
+            return
+        if self._timers is None:
+            self._timers = {}
+        n = self._timer_seq = self._timer_seq + 1
+        self._timers[n] = self._loop.call_later(delay, self._fire_timer,
+                                                n, fn, args)
+
+    def _fire_timer(self, n: int, fn: Callable, args: tuple) -> None:
+        if self._timers:
+            self._timers.pop(n, None)
+        fn(*args)
 
     # How long late streams are waited for when PUBLISH_DONE's Stream Count
     # is its maximum, for a publisher that cannot tell.
@@ -8164,8 +8190,8 @@ class _MOQTSessionMixin:
             self._receiving = {}
         self._receiving[alias] = (rid, need, callback)
         if need >= self.UNKNOWN_STREAM_COUNT:
-            self._loop.call_later(self.UNKNOWN_STREAM_COUNT_S,
-                                  self._stop_counting, alias, rid)
+            self._call_later(self.UNKNOWN_STREAM_COUNT_S,
+                             self._stop_counting, alias, rid)
         self._check_received()
 
     def _stop_counting(self, alias: int, request_id: int) -> None:

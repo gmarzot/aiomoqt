@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A session that closes within a PUBLISH_DONE's grace (`PUBLISH_DONE_GRACE_S`) is freed at once: its pending grace and stream-count timers are cancelled at close instead of holding it until they fire.
 - `sub_media --analytics auto` reports on every analytics track a catalog declares, each with its own interval, sets, collector and `sequence`, as one reporter (`media.analytics.find_requests`); it reported on the first only.
 - Analytics tracks follow a collection point's REDIRECT, and its GOAWAY on the track's request stream, as the same reporter with `sequence` going on (`AnalyticsReporter.moved`, `on_moved`, `media.analytics.follow_move`; pub_media and sub_media), and a client's `.session/analytics` PUBLISHes again after a GOAWAY naming no URI; a REDIRECT stopped the reports and a request GOAWAY was ignored.
 - `pub_media` and `sub_media --session-analytics-request LIST` and `--session-analytics-request-interval MS` ask the relay for those of its metric sets (the `reportRequest` of their `.session/analytics` reports).
