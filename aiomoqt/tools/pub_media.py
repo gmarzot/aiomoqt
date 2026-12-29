@@ -115,6 +115,8 @@ from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
+from aiomoqt.messages import SubscribeDone
+from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
 from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
@@ -2067,6 +2069,21 @@ def _by_priority(counts: Dict[int, int]) -> Optional[list]:
 _GROUP_ORDERS = {1: 'ascending', 2: 'descending'}
 
 
+def _sub_times(sub, rid: int, state: str) -> Dict[str, Any]:
+    """A subscription set's `responseTime` (our PUBLISH `rid` to its
+    answer) and `totalPauseTime` (once established), where the peer
+    subscription `sub` keeps them."""
+    out: Dict[str, Any] = {}
+    asked, answered = sub.published_at, sub.answered_at
+    if rid == sub.request_id and asked is not None and answered is not None:
+        out['responseTime'] = analytics.histogram(
+            [max(answered - asked, 0.0)], RESPONSE_TIME_BOUNDS)
+    paused = sub.pause_time()
+    if paused is not None and state != 'error':
+        out['totalPauseTime'] = round(paused, 3)
+    return out
+
+
 def _sub_requests(sub):
     """(request ID, `subscription` state, the MOQTRequestError refusing
     it or None) of each request a peer subscription holds: the peer's
@@ -2332,9 +2349,9 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
 class _PubMetrics:
     """--analytics: the publisher metric sets of the endpoint's session
     `n`, counted from when this is made: session, transport, and per
-    media track outbound-track (what this session was sent),
-    subscription (one per request this session made of it) and
-    media-source (what the source gives: the catalog entry's codec,
+    track, the catalog included, outbound-track (what this session was
+    sent) and subscription (one per request this session made of it),
+    and per media track media-source (what the source gives: the catalog entry's codec,
     bitrate, frame size and rate, `sources`' members over those, and the
     frames and key frames sent); and the session's requests since it
     began. With `simulate`, a frame rate modelled from the object rate
@@ -2354,9 +2371,9 @@ class _PubMetrics:
         # name -> (objects, groups) the source gave before this was made.
         self._base = {name: (st.objects, st.groups)
                       for name, st in stats.items()}
-        # (track name, request ID) -> its subscription set last sent, and
-        # those whose final set went.
-        self._subs: Dict[tuple, dict] = {}
+        # (track name, request ID) -> (its subscription set last sent,
+        # the peer subscription), and those whose final set went.
+        self._subs: Dict[tuple, tuple] = {}
         self._subs_ended: set = set()
 
     def view(self, simulate: bool = False) -> '_PubMetrics':
@@ -2376,6 +2393,9 @@ class _PubMetrics:
         sets = []
         sid, n = self.sessions.id, self.n
         tracks = dict(self.pub.tracks)
+        catalog = self._catalog_track()
+        if catalog is not None:
+            tracks.setdefault(catalog.trackname, catalog)
         subs = {name: self._subscription_sets(name, track, now_ms)
                 for name, track in tracks.items()}
         counts = {name: c for (name, _), c in self.sent.counts(tracks).items()}
@@ -2449,7 +2469,8 @@ class _PubMetrics:
                     now_ms, **ref, requestId=rid, state=state,
                     paused=not sub.forward,
                     priority=sub.priorities.get(rid, 128),
-                    groupOrder=_GROUP_ORDERS.get(track.group_order_of(sub)))
+                    groupOrder=_GROUP_ORDERS.get(track.group_order_of(sub)),
+                    **_sub_times(sub, rid, state))
                 if error is not None:
                     # A refused PUBLISH: its final set.
                     s.update(ended=True, errorCode=int(error.error_code))
@@ -2459,17 +2480,40 @@ class _PubMetrics:
                     self._subs.pop(key, None)
                     self._subs_ended.add(key)
                 else:
-                    self._subs[key] = s
+                    self._subs[key] = (s, sub)
                     live.add(key)
                     active += state == 'active'
                 out.append(s)
         for key in [k for k in self._subs if k[0] == name and k not in live]:
-            # Ended since the last report: its final set.
-            s = self._subs.pop(key)
+            # Ended since the last report: its final set, with the status of
+            # our PUBLISH_DONE if one ended it.
+            s, sub = self._subs.pop(key)
             self._subs_ended.add(key)
-            out.append({**s, 'timestamp': now_ms, 'state': 'done',
-                        'ended': True})
+            final = {**s, 'timestamp': now_ms, 'state': 'done', 'ended': True}
+            done = sub.done_status
+            if done is not None and done[0] == key[1]:
+                prof = getattr(session, '_profile', None)
+                code = int(done[1])
+                final['errorCode'] = (code if prof is None
+                                      else SubscribeDone.wire_code(code, prof))
+                reason = analytics.reason_text(done[2])
+                if reason is not None:
+                    final['reason'] = reason
+            out.append(final)
         return out, active
+
+    def _catalog_track(self):
+        """The catalog track published on this session, if any."""
+        cat = self.pub.catalog_track
+        for t in getattr(cat, 'members', (cat,)):
+            if getattr(t, 'namespace', None) is None:
+                continue
+            if any(s.session is self.session and (
+                    s.request_id is not None
+                    or s.subscribe_request_id is not None)
+                   for s in getattr(t, 'subscriptions', ())):
+                return t
+        return None
 
     def _object_rate(self, name: str, st: _TrackStats,
                      now_ms: int) -> Optional[float]:

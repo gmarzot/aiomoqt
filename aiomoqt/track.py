@@ -608,6 +608,7 @@ def _drop_cancelled(task: asyncio.Future) -> None:
 def _answered(sub, error=None) -> None:
     """Settle the answer to the subscription's PUBLISH (see answered())."""
     if sub.answer is not None and not sub.answer.done():
+        sub.answered_at = time.monotonic()
         sub.answer.set_result(error)
 
 
@@ -636,7 +637,9 @@ class _Subscription:
                  '_window', 'open_streams', 'end_status', 'senders',
                  'fill_streams', 'fills', 'filling', 'location_filter',
                  'group_order', 'object_timeout', 'subgroup_timeout', 'updated_request',
-                 'priorities', 'tasks', 'answer')
+                 'priorities', 'tasks', 'answer', 'published_at',
+                 'answered_at', 'took_at', 'paused_s', 'paused_at',
+                 'done_status')
 
     def __init__(self, session):
         self.session = session
@@ -688,6 +691,17 @@ class _Subscription:
         # The peer's answer to our latest PUBLISH: None once accepted, else
         # the MOQTRequestError refusing it; see answered().
         self.answer: Optional[asyncio.Future] = None
+        # Monotonic times: our latest PUBLISH sent and answered, and its
+        # request (or the peer's SUBSCRIBE) established; see took().
+        self.published_at: Optional[float] = None
+        self.answered_at: Optional[float] = None
+        self.took_at: Optional[float] = None
+        # Seconds at Forward State 0 since took(), and when the current
+        # pause began.
+        self.paused_s = 0.0
+        self.paused_at: Optional[float] = None
+        # (request ID, status code, reason) of the PUBLISH_DONE we sent.
+        self.done_status: Optional[tuple] = None
 
     @property
     def priority(self) -> int:
@@ -701,8 +715,30 @@ class _Subscription:
 
     @forward.setter
     def forward(self, value) -> None:
+        if self.took_at is not None and bool(value) != bool(self._forward):
+            now = time.monotonic()
+            if value:
+                self.paused_s += now - self.paused_at
+                self.paused_at = None
+            else:
+                self.paused_at = now
         self._forward = value
         self._gate()
+
+    def took(self) -> None:
+        """Its request is established: time paused counts from now."""
+        now = time.monotonic()
+        self.took_at = now
+        self.paused_s = 0.0
+        self.paused_at = None if self._forward else now
+
+    def pause_time(self) -> Optional[float]:
+        """Seconds at Forward State 0 since it was established; None
+        before."""
+        if self.took_at is None:
+            return None
+        at = self.paused_at
+        return self.paused_s + (0.0 if at is None else time.monotonic() - at)
 
     @property
     def generating(self) -> bool:
@@ -1537,6 +1573,7 @@ class PublishedTrack(Track):
             sub.forward = bool(forward)
             sub.state = TrackState.PUBLISHED
             sub.answer = sess._loop.create_future()
+            sub.published_at, sub.answered_at = time.monotonic(), None
             logger.info(f"TRACK: published {self._log_name} "
                          f"alias={sub.track_alias} forward={forward}")
             if getattr(sess, 'negotiated_draft', 0) >= 18:
@@ -1661,6 +1698,7 @@ class PublishedTrack(Track):
         self._set_priority(sub, msg.request_id, getattr(msg, 'priority', None))
         # An omitted FORWARD means 1 everywhere but REQUEST_UPDATE.
         self._set_forward(sub, 1 if msg.forward is None else msg.forward)
+        sub.took()
         if sub.forward:
             await self._start_generating(session, "PUBLISH_OK", sub=sub)
 
@@ -1717,6 +1755,7 @@ class PublishedTrack(Track):
         self._set_priority(sub, request_id, (params or {}).get(
             ParamType.SUBSCRIBER_PRIORITY))
         self._set_forward(sub, forward)
+        sub.took()
         if sub.forward:
             await self._start_generating(sub.session, "PUBLISH_OK",
                                          sub=sub)
@@ -1824,6 +1863,7 @@ class PublishedTrack(Track):
                             session._profile)
         forward = getattr(msg, 'forward', None)
         self._set_forward(sub, 1 if forward is None else forward)
+        sub.took()
         self._start_fill(session, sub, msg, reported)
         if sub.forward:
             sub.joining[msg.request_id] = reported
@@ -2197,6 +2237,7 @@ class PublishedTrack(Track):
         req_id = sub.subscribe_request_id
         if req_id is None:
             req_id = sub.request_id
+        sub.done_status = (req_id, status_code, reason)
         # Mark terminal regardless: we are ending the track, so refuse
         # any later restart even if there is no valid id to send on.
         if final:

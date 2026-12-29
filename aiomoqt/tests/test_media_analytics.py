@@ -1066,7 +1066,9 @@ def _peer(session, delivery=None, **kw):
     default it holds no request."""
     fields = dict(session=session, delivery=delivery, answer=None,
                   subscribers=set(), done=False, request_id=None,
-                  forward=True, priorities={}, group_order=None)
+                  subscribe_request_id=None, forward=True, priorities={},
+                  group_order=None, published_at=None, answered_at=None,
+                  done_status=None, pause_time=lambda: None)
     fields.update(kw)
     return _Stub(**fields)
 
@@ -1768,17 +1770,22 @@ async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
         assert ot['largestLocation']['group'] >= 0, name
         (served,) = [s for s in pub.values() if s['type'] == 'subscription'
                      and s['trackName'] == name]
+        # The relay's SUBSCRIBE: no PUBLISH of ours to time.
         assert (served['trackId'], served['state'], served['paused'],
-                served['groupOrder']) == (
-            f'outbound-track:1:{name}', 'active', False, 'ascending'), name
+                served['groupOrder'], served['totalPauseTime']) == (
+            f'outbound-track:1:{name}', 'active', False, 'ascending',
+            0.0), name
+        assert 'responseTime' not in served, name
         it = sub[f'inbound-track:1:{name}']
         assert it['deliveryMode'] == 'subgroup', name
         assert it['streamsReset'] == 0, name
         assert 0 < it['groupsCompleted'] <= it['groupsReceived'], name
     # Audio and video go at their own publisher priorities.
     assert len(prios) == 2
-    assert len({s['requestId'] for s in pub.values()
-                if s['type'] == 'subscription'}) == 2
+    served = {s['trackName']: s['requestId'] for s in pub.values()
+              if s['type'] == 'subscription'}
+    assert len(set(served.values())) == len(served) == 3
+    assert pub['outbound-track:1:catalog']['objectsSent'] > 0
     subscriptions = [s for s in sub.values() if s['type'] == 'subscription']
     assert sorted(s['trackId'] for s in subscriptions) == [
         'inbound-track:1:audio', 'inbound-track:1:video']
