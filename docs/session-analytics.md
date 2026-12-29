@@ -65,6 +65,9 @@ Members the relay cannot measure as defined are absent.
   first heard of it, to MoQT setup complete.
 - The transport counters are those of the connection's current path. On a
   new path they start over, under a new set id (`transport:N:2`).
+- The transport figures are taken for each report, just before it is built;
+  the set's `timestamp` is when picoquic took them. If they do not come
+  within 20 ms, the report carries the last ones, with their own time.
 - `objectsDropped` counts objects the relay shed or let expire before
   writing them to the transport, not those in a stream it reset later.
 - `totalDeliveryStallTime` adds up each stall from the last progress to

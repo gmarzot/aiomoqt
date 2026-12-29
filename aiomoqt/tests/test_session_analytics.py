@@ -1354,9 +1354,9 @@ async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
             # The first report can land before the SUBSCRIBE returns.
             assert len(v.datagrams) >= 2 and all(v.datagrams)
         limit = _server_side(connect, big).datagram_max_payload()
-        # Its requests sets would take it past a datagram.
+        # Full sets would take it past a datagram.
         _server_side(connect, small).set_peer_report_request(
-            {"metricSets": ["transport", "subscription"]})
+            {"metricSets": ["subscription"]})
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
         await _until(lambda: len(_watched(big.reports[-1])) == 2)
@@ -1475,6 +1475,21 @@ async def test_transport_rates_over_the_set_times_hold(monkeypatch,
              in zip(points, points[1:]) if t - pt >= 600]
     assert 380 < mean < 650 and len(rates) >= 4, (mean, rates)
     assert all(0.7 * mean < r < 1.3 * mean for r in rates), (mean, rates)
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_each_transport_set_is_taken_for_its_report(monkeypatch,
+                                                          use_quic):
+    """A full report's transport figures are taken just before it is
+    built, not when the report before asked for them."""
+    async with (_relay(monkeypatch, 22, use_quic, sets="full") as connect,
+                connect() as pub):
+        own = await _Viewer(pub).follow()
+        await own.next(4)
+    lags = [r["generatedAt"] - t["timestamp"] for r in own.reports[1:]
+            for t in check_report(r)["transport"]]
+    assert len(lags) >= 3 and all(0 <= lag <= 50 for lag in lags), lags
 
 
 @requires_certs
