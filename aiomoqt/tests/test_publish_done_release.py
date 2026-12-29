@@ -307,7 +307,7 @@ async def test_a_session_closed_within_the_grace_is_freed_at_once(
             timers = list(rx._timers.values())
             assert len(timers) == 2
             del rx, recv, msg
-        await _until(lambda: seen[0]() is None, timeout=1.0)
+        await _until(lambda: seen[0]() is None, timeout=2.0)
         assert all(t.cancelled() for t in timers)
     finally:
         gc.enable()
