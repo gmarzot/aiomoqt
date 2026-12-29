@@ -283,6 +283,7 @@ class AnalyticsTrack(MetricsTrack):
         sent = False
         if out is not None and self.producing:
             try:
+                await self._before_report()
                 await self._write_report(out, self.payload())
                 self.sent += 1
                 sent = True
@@ -333,6 +334,13 @@ class AnalyticsTrack(MetricsTrack):
             # Sessions that subscribed together spread over the interval.
             wait += random.uniform(0, interval)
         return wait
+
+    async def _before_report(self) -> None:
+        session = self._served
+        if session.peer_report_request is not self._request:
+            self._apply(session.peer_report_request)
+        if self._transport and not self._serve.minimal:
+            await self.sessions.refresh()
 
     def payload(self) -> bytes:
         data = _encode(self.report(int(time.time() * 1000))).encode()
@@ -412,6 +420,10 @@ class AnalyticsOffer(AnalyticsTrack):
         if self._request is None:
             return []
         return super()._measure(session, now_ms)
+
+    async def _before_report(self) -> None:
+        if self._served.peer_report_request is not None:
+            await super()._before_report()
 
     def attach(self, session: Any = None) -> None:
         """Replies and updates reach it by request; SUBSCRIBEs do not."""

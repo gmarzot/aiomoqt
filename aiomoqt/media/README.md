@@ -18,7 +18,7 @@ broadcast is audio only, a synthesized tone. `--mp4` repeats for several video t
 | `--mp4 FILE` | mp4 file | H.264, H.265, AV1 | the file's AAC or Opus; tone with `--tone` | sample tables, edit list honoured |
 | `--h264 FILE\|-` | live H.264 Annex B (ffmpeg, OBS) | H.264 | tone; none with `--no-audio` | stamped on arrival |
 | `--ts FILE\|-\|udp://[@][HOST]:PORT` | live MPEG-TS | H.264, H.265, every stream | AAC (ADTS), Opus: the first stream | PES timestamps |
-| `--input URL` | anything FFmpeg opens: HLS, DASH, files | H.264, H.265, AV1 | AAC, Opus | paced to the source timestamps |
+| `--input URL` | HLS, DASH, anything else FFmpeg opens | H.264, H.265, AV1 | AAC, Opus | paced to the source timestamps |
 | none | | | pcm-s16 tone at `--freq` Hz (440) | generated |
 
 - **mp4.** Samples pass through with no decode or re-encode. Encoder priming (AAC, Opus pre-skip)
@@ -32,13 +32,22 @@ broadcast is audio only, a synthesized tone. `--mp4` repeats for several video t
 - **`--input`.** Needs PyAV: `pip install 'aiomoqt[media]'`. Publishes CMAF or LOCMAF only.
   `--rendition best` (default) takes the top video rendition; `all` takes every rendition as one
   catalog alternate group (experimental: renditions are fetched in turn, so large ladders fall
-  behind real time). DASH manifests are parsed here, not by FFmpeg: SegmentTemplate with
-  `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs, UTCTiming. Each DASH
-  segment is one group, numbered by the segment, so equal groups of the renditions align.
-  Periods are followed in turn on one timeline, group numbers running on; a Period with another
-  codec config or timescale ends its track with a WARNING. An HLS discontinuity (timestamps that
-  go back, or ahead by more than 1 s) is re-based: every track runs on where it stopped, and the
-  new content keeps its audio/video offset. Not supported: SegmentBase and encrypted HLS or DASH.
+  behind real time). HLS and DASH manifests are parsed here, not by FFmpeg; PyAV reads the
+  segments. Each segment is one group, numbered by the segment (the HLS media sequence), so equal
+  groups of the renditions align.
+  - HLS: master and media playlists, VOD, EVENT and live (started three target durations from
+    the end, reloaded as RFC 8216 says), MPEG-TS and fMP4 segments, byte ranges. Audio is the
+    variant's default audio rendition, else the audio muxed in it. An EXT-X-MAP change plays on
+    when the codec config and timescale stay the same, else ends the track with a WARNING.
+    Low-latency playlists are read as plain HLS; subtitles are ignored. Refused: encrypted
+    segments, packed audio (ID3 or ADTS) segments.
+  - DASH: SegmentTemplate with `$Number$` or `$Time$`, SegmentList, static and dynamic MPDs,
+    UTCTiming. Periods are followed in turn on one timeline, group numbers running on; a Period
+    with another codec config or timescale ends its track with a WARNING. Not supported:
+    SegmentBase, encrypted DASH.
+  - Discontinuities are re-based: every track runs on where it stopped, and the new content keeps
+    its audio/video offset. For HLS, at each EXT-X-DISCONTINUITY; on any input, where timestamps
+    go back or ahead by more than 1 s.
 
 Short GOPs and no B-frames keep join latency low: `-g <2×fps> -sc_threshold 0 -bf 0`.
 
