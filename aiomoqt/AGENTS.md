@@ -65,8 +65,10 @@ the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
 draft-marzot-moq-client-analytics Metric Reports on its session and asks subscribers for theirs;
-`sub_media --analytics auto` reports as the catalog asks (default `off`: a catalog alone does not
-turn it on; `--analytics-allow HOST` for a collector off the relay's host); `pub_media`'s
+`sub_media --analytics auto` reports on each analytics track the catalog asks for (default `off`: a
+catalog alone does not turn it on; `--analytics-allow HOST` for a collector off the relay's host);
+both follow a collection point's REDIRECT or request-stream GOAWAY (`AnalyticsReporter.on_moved`,
+`follow_move()`); `pub_media`'s
 media-source sets take bitrate, frame size and rate, key-frame interval and frame counts from the
 source; `--simulate-player` adds modelled frames, frame size, jitter and playback (`pub_media`: only
 a frame rate its source lacks), marked simulated; `aiomoqt.media.analytics`.
@@ -99,7 +101,11 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `
 is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
 asked; it sends no other `.session` PUBLISH. Its final report, every set ended, goes when a
 `MOQTClient.connect()` block exits normally; a session closed any other way sends it only after
-`await session.end_analytics()`. See `docs/session-analytics.md`.
+`await session.end_analytics()`. Its `session.report_request` (tools: `--session-analytics-request LIST`,
+`--session-analytics-request-interval MS`) asks for the relay's sets. A server request naming a collection
+point (`connectionURI`) is followed only on a verified session, through `SessionAnalytics.collector` (the
+tools: within `--analytics-allow`), as are analytics-track moves to another URI; `pub_media` and
+`sub_media --ca-file FILE` set the CA they verify against. See `docs/session-analytics.md`.
 
 ## Session UID
 
