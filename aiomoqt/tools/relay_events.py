@@ -343,6 +343,8 @@ class _Observer:
         self.draining = False
         self.sets: Optional[SessionSets] = None
         self.transport: Optional[Dict[str, Any]] = None
+        # Transport sets of paths gone, ended, for the next report.
+        self.paths_gone: List[Dict[str, Any]] = []
         self.close_error = False
         # The client's reporter id, once read from its reports.
         self.peer_id: Optional[str] = None
@@ -754,6 +756,11 @@ class _Observer:
         if self.peer_id is not None:
             s["peerReporterId"] = self.peer_id
         if "bytesSent" in transport:
+            last = self.transport
+            if last is not None and last["id"] != transport["id"]:
+                # A new path: the one before, once more with its last
+                # values.
+                self.paths_gone.append(dict(last, ended=True))
             self.transport = transport
         return [s, transport]
 
@@ -843,8 +850,10 @@ class _Observer:
             # The connection's counters are gone: those last read.
             transport = dict(self.transport)
         transport["ended"] = True
+        gone, self.paths_gone = self.paths_gone, []
         self.events.reports.ended.setdefault(self.id, [])[0:0] = [
-            s, transport, *request_sets(session, self.id, now_ms, ended=True)]
+            s, transport, *gone,
+            *request_sets(session, self.id, now_ms, ended=True)]
 
     # -- records
 
@@ -1203,6 +1212,9 @@ class RelayEvents:
             try:
                 now_ms = int(time.time() * 1000)
                 group = _Group(o._session_sets(session, now_ms))
+                if o.paths_gone:
+                    group.add(o.paths_gone)
+                    o.paths_gone = []
                 group.add(request_sets(session, o.id, now_ms))
                 for r in list(o.requests.values()):
                     if (r.event not in _SUBSCRIPTIONS or r.established is None

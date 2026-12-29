@@ -171,9 +171,10 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   its own.
 - A session or subscription that ends is reported once more with its final
   values and `ended: true`, and then no more, a session with its `requests`
-  sets; so is a track the relay no longer holds, and a moq-fabric link that
-  has gone, its `state` `down`. A session's last transport counters are
-  those last read when its connection has none left.
+  sets; so is a track the relay no longer holds, a moq-fabric link that
+  has gone, its `state` `down`, and the `transport` set of a path that a
+  new path has replaced, with its last values. A session's last transport
+  counters are those last read when its connection has none left.
 - At shutdown, once its sessions have closed, the relay sends a last
   report in which every set is final, the `relay` set included. A session
   still open then ends with `reason` `shutdown`. No report follows it.

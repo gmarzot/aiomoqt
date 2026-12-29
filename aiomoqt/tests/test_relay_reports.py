@@ -1288,3 +1288,25 @@ async def test_each_object_counts_once_as_sent_dropped_or_queued(status):
     assert counted() == accepted
     lane.stop()
     await settle()
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_a_transport_set_of_a_path_gone_is_reported_once_more(close):
+    """On a new path the counters start over under a new set id; the set
+    of the path before is reported once more with its last values,
+    ended, in the next report or with the session's final sets."""
+    events = _events()
+    s, o = _session(events, 1)
+    first = _report(events)["transport:1"]
+    assert first["bytesSent"] == 9000 and "ended" not in first
+    s.stats = dict(s.stats, bytes_sent=300, bytes_received=40, lost=0)
+    if close:
+        o.closed(s, 0, "", False, None, None)
+    sets = _report(events)
+    gone = sets["transport:1"]
+    assert gone == {**first, "ended": True}
+    new = sets["transport:1:2"]
+    assert new["bytesSent"] == 300
+    assert new.get("ended", False) is close
+    assert sets["session:1"]["transportId"] == "transport:1:2"
+    assert "transport:1" not in _report(events)
