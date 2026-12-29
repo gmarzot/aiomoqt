@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A session that closes before MoQT setup names in its close line the transport, the ALPN or WT-Protocol its handshake agreed, and what the client sent as far as aiopquic reports it (offered protocols, Origin, authority, path without its query, server name), escaped.
 - Transport metric sets (client reports, `.session/analytics`, aiomoqt-relay's `--otlp` reports and records) carry path figures taken for that report, not those the previous report asked for, one interval old.
 - `pub_media --input` reads HLS playlists itself instead of through FFmpeg: groups are numbered by media sequence, so equal groups of the renditions align (they counted key frames), an EXT-X-DISCONTINUITY re-bases the timeline at its first packet whatever the jump, and an EXT-X-MAP change with the same codec config plays on. Encrypted and packed audio segments are refused.
 - `pub_media --input` keeps one timeline across an HLS discontinuity and a DASH presentation's Periods: timestamps that jump back, or ahead by more than 1 s, are re-based for every track alike, and each Period follows the last on the same timeline, a Period with another codec config or timescale ending its track with a WARNING. A jump ahead paused the publisher for its length, one back stopped the ingest with an error, and DASH played one Period.
