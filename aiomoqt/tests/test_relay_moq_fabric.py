@@ -10,7 +10,8 @@ peer redialed; a stuck fabric hop not stalling local viewers; transit
 to a far node beside the relay's own viewers, each leaving without loss
 to the other; a relay track moving between two next hops mid-group
 without loss; a track's streams to a peer ended when its subscriber there
-leaves; announces and subscribes of another scope left alone; a stop that sends no transit withdraws; a peer restarted
+leaves; announces and subscribes of another scope left alone; a
+--fabric-local namespace no peer's announce routes; a stop that sends no transit withdraws; a peer restarted
 through the control socket, dialed and accepted; GET /moq-fabric and
 POST /moq-fabric/peer. Every case counts
 objects and duplicates."""
@@ -31,6 +32,7 @@ from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.inner import (TRACK_END_GROUP, SubgroupWriter,
                                    encoding_profile, inner_alias)
 from aiomoqt.moq_fabric.wire import DataHeader, DataType
+from aiomoqt.tools import moq_interop_client as client
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.track import (PublishedTrack, SubscribedTrack,
                            _largest_object_param)
@@ -998,6 +1000,39 @@ async def test_the_relay_keeps_to_scope_0():
             assert fabric._wanted() == {}
             subs = fabric.report()["subscribes"]
             assert {(s["name"], s["scope"]) for s in subs} == {("other", 7)}
+
+
+# -- --fabric-local ---------------------------------------------------------
+
+@pytest.mark.asyncio
+@_TRANSPORTS
+async def test_a_fabric_local_namespace_stays_off_the_fabric(monkeypatch,
+                                                             use_quic):
+    """A peer announcing the bare namespace routes nothing under it: a
+    moq-test case through the relay ends for its subscriber, and the
+    peer learns none of the case's names and gets none served."""
+    monkeypatch.setattr(relay, "_fabric_local", ((b"moq-test",),))
+    case = 250 + (not use_quic)
+    port, fport = _PORT + case, _FABRIC_PORT + case
+    async with _relay(port, use_quic, draft=22,
+                      fabric_port=fport) as (fabric, _connect):
+        pub = _pub_node(fport)
+        async with pub:
+            await _until(lambda: pub.connected() and fabric.node.connected())
+            pub.announce((b"moq-test",))
+            pub.announce(NS_T)
+            await _until(lambda: fabric.covers(NS_T))
+            assert not fabric.covers((b"moq-test", b"any"), b"track")
+            assert all(a.namespace != (b"moq-test",)
+                       for a in fabric.announced.values())
+            pub.subscribe((b"moq-test", b"any"), "track")
+            r = await client.TEST_FUNCTIONS["moq-test-subgroup-per-group-eog"](
+                "localhost", port, "/", use_quic, True, False,
+                supported_drafts=22)
+            assert r.passed, r.message
+            assert fabric._wanted() == {}
+            assert not any(a.namespace[:1] == (b"moq-test",)
+                           for a in pub.remote_announces())
 
 
 # -- peer drop and redial -----------------------------------------------
