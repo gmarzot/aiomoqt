@@ -376,6 +376,23 @@ async def test_reports(monkeypatch):
 
 
 @requires_certs
+async def test_each_report_takes_its_transport_figures(monkeypatch):
+    """Each session's transport set holds figures taken for the report,
+    not those the report before asked for."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect(), connect():
+            for _ in range(2):
+                await events.report()
+                await asyncio.sleep(0.5)
+            await _until(lambda: len(c.reports()) >= 2)
+    at = max(r["generatedAt"] for _, r in c.reports())
+    lags = [at - s["timestamp"] for s in _sets(c).values()
+            if s["type"] == "transport"]
+    assert len(lags) == 2 and all(0 <= lag <= 50 for lag in lags), lags
+
+
+@requires_certs
 async def test_reports_have_the_final_sets(monkeypatch):
     """A subscription, then its session, reported once more, ended, and
     never again."""

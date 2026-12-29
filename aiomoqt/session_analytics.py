@@ -265,6 +265,13 @@ class AnalyticsTrack(MetricsTrack):
             wait += random.uniform(0, interval)
         return wait
 
+    async def _before_report(self) -> None:
+        session = self._served
+        if session.peer_report_request is not self._request:
+            self._apply(session.peer_report_request)
+        if self._transport and not self._serve.minimal:
+            await self.sessions.refresh()
+
     def payload(self) -> bytes:
         data = _encode(self.report(int(time.time() * 1000))).encode()
         if self._datagram_max:
@@ -348,6 +355,10 @@ class AnalyticsOffer(AnalyticsTrack):
         if self._request is None or session._analytics_remote is not None:
             return []
         return super()._measure(session, now_ms)
+
+    async def _before_report(self) -> None:
+        if self._served.peer_report_request is not None:
+            await super()._before_report()
 
     def attach(self, session: Any = None) -> None:
         """Replies and updates reach it by request; SUBSCRIBEs do not."""
@@ -435,6 +446,9 @@ class ClientSets:
         self.session = session
         self.sessions = SessionSets(session, self.n, lifetime=True)
         self.more = serve.sets
+
+    async def refresh(self) -> None:
+        await self.sessions.refresh()
 
     def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
         session = self.session
