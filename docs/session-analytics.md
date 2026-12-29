@@ -161,7 +161,7 @@ reason)` sends a final report on its track, served or PUBLISHed: every set
 `reason`, an open subscription `done`; then PUBLISH_DONE.
 `session.wait_delivered()` before the close lets it arrive. A
 `MOQTClient.connect()` block that exits normally does both before it
-closes. A block left by an exception, and a session that the server
+closes, waiting at most 1 s. A block left by an exception, and a session that the server
 closes, send no final report.
 
 If it follows the server's reports, with an object handler on its
