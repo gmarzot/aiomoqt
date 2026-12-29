@@ -516,7 +516,7 @@ class _MOQTSessionMixin:
     # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
-    # end_analytics() ran: nothing more is offered.
+    # end_analytics() ran: the server's requests are no longer followed.
     _analytics_ended = False
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
@@ -598,7 +598,8 @@ class _MOQTSessionMixin:
     def report_request(self, request: Optional[Dict[str, Any]]) -> None:
         self._report_request = request
         if (request is None and self._analytics_offer is not None
-                and self.peer_report_request is None):
+                and self.peer_report_request is None
+                and not self._analytics_ended):
             self._end_analytics_offer("our session analytics request cleared")
 
     def set_peer_report_request(self, request: Any) -> bool:
@@ -1433,7 +1434,8 @@ class _MOQTSessionMixin:
             self.session_uid = report_session_uid(body)
         request = report_request(body)
         before = self.peer_report_request
-        if request is NO_REQUEST or not self.set_peer_report_request(request):
+        if (request is NO_REQUEST or self._analytics_ended
+                or not self.set_peer_report_request(request)):
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
@@ -1454,7 +1456,7 @@ class _MOQTSessionMixin:
                 control_log.info("MOQT: session analytics asked for again, "
                                  "our PUBLISH carries them")
             return
-        if (self._analytics_refused or self._analytics_ended
+        if (self._analytics_refused
                 or "connectionURI" in asked or "connectionUri" in asked
                 or self._moqt_session_closed.done()):
             return
@@ -1476,9 +1478,9 @@ class _MOQTSessionMixin:
         PUBLISH_DONE. True when a report was written; wait_delivered()
         before the close lets it arrive."""
         self._analytics_ended = True
-        offer, self._analytics_offer = self._analytics_offer, None
         sent = False
-        for track in (self._analytics_track, offer):
+        # Both stay in their slots: the close unlinks them.
+        for track in (self._analytics_track, self._analytics_offer):
             if track is not None:
                 sent = await track.finish(error_code, reason) or sent
         return sent
