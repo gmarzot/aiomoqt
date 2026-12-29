@@ -812,16 +812,22 @@ async def test_end_sends_a_final_report_then_end_of_track():
     assert sent == []
 
 
-def test_finish_waits_until_every_peer_has_ended():
-    """all_ended(): each subscription done or never asked for."""
+async def test_wait_done_waits_for_each_peers_publish_done():
+    """At once when each subscription is done or never asked for, else
+    until the timeout."""
     r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
                           lambda now: [], reporter_id='0123456789abcdef')
-    assert r.all_ended()
+    t0 = time.monotonic()
+    await r.wait_done()
     peer = r.subscriptions[0]
     peer.request_id = 4
-    assert not r.all_ended()
+    await r.wait_done(0.1)
+    took = time.monotonic() - t0
+    assert 0.1 <= took < 0.4, took
     peer.done = True
-    assert r.all_ended()
+    t0 = time.monotonic()
+    await r.wait_done()
+    assert time.monotonic() - t0 < 0.05
 
 
 async def test_a_report_refreshes_its_collectors_path_figures_first():

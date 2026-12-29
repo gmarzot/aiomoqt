@@ -733,6 +733,4 @@ class AnalyticsReporter(PublishedTrack):
         """end(), then wait at most `timeout` s for every peer's
         PUBLISH_DONE to go."""
         self.end(error_code, reason)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not self.all_ended():
-            await asyncio.sleep(0.02)
+        await self.wait_done(timeout)
