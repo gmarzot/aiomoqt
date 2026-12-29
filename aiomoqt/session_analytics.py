@@ -25,6 +25,7 @@ serves the track and follows the server's reports PUBLISHes it, as an
 AnalyticsOffer, when they ask for its reports without a connectionURI.
 """
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -34,8 +35,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
-from .media.analytics import (REPORT_VERSION, SessionSets, lifetime_members,
-                              new_reporter_id, request_sets)
+from .media.analytics import (REPORT_VERSION, AnalyticsReporter, SessionSets,
+                              finish, follow_move, lifetime_members,
+                              new_reporter_id, redirect_move, request_sets)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
 
@@ -102,6 +104,11 @@ class SessionAnalytics:
     scale: float = 1.0
     floor: float = 0.0
     minimal: bool = False
+    # Client: collector(uri, auth_info) -> (session, the stack that gives
+    # it back) at a collection point a server's report request names; it
+    # raises where the client's configuration forbids it. None: such a
+    # request is not followed.
+    collector: Optional[Callable[[str, Any], Any]] = None
 
 
 class ReportCollector(Protocol):
@@ -336,8 +343,9 @@ class AnalyticsOffer(AnalyticsTrack):
     it again, or ends it when the GOAWAY names a URI."""
 
     def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
-        # Made only once asked: no request now is a withdrawn one.
-        if self._request is None:
+        # Made only once asked: no request now is a withdrawn one. While
+        # the reports go to a collection point it carries only our request.
+        if self._request is None or session._analytics_remote is not None:
             return []
         return super()._measure(session, now_ms)
 
@@ -377,6 +385,10 @@ class AnalyticsOffer(AnalyticsTrack):
             if e.error_code == RequestErrorCode.TIMEOUT and e.response is None:
                 logger.debug(f"ANALYTICS: session analytics PUBLISH unanswered: {e}")
                 return
+            redirect = getattr(e.response, "redirect", None)
+            if (redirect is not None
+                    and session._analytics_offer_redirected(self, redirect)):
+                return
             session._analytics_offer_refused(self, e)
         except Exception as e:
             session._analytics_offer_refused(self, e)
@@ -384,3 +396,202 @@ class AnalyticsOffer(AnalyticsTrack):
 
 # How long an AnalyticsOffer waits for the server's answer.
 OFFER_ANSWER_S = 30.0
+
+
+def collector_target(request: Dict[str, Any]
+                     ) -> Optional[Tuple[str, str, str]]:
+    """(connectionURI, namespace, trackName) of a report request that
+    names a collection point, the namespace's fields '/'-joined, a '/'
+    in one escaped; None when one is missing or malformed."""
+    uri = request.get("connectionURI") or request.get("connectionUri")
+    ns, name = request.get("namespace"), request.get("trackName")
+    if not (uri.__class__ is str and uri and name.__class__ is str and name
+            and ns.__class__ is list and ns
+            and all(f.__class__ is str and f for f in ns)):
+        return None
+    return uri, "/".join(f.replace("/", "\\/") for f in ns), name
+
+
+def redirect_target(redirect) -> Optional[Tuple[str, str, str]]:
+    """The target a REDIRECT to a client's `.session/analytics` names, as
+    collector_target() gives one; None for the same name, which only this
+    session can take."""
+    move = redirect_move(redirect)
+    if move is None or move.namespace is None or move.track is None:
+        return None
+    if move.namespace.split("/", 1)[0] == SESSION_NAMESPACE[0].decode():
+        return None
+    return move.uri, move.namespace, move.track
+
+
+class ClientSets:
+    """A client's metric sets about its session, as its own
+    `.session/analytics` carries them with every set it has."""
+
+    def __init__(self, session: Any):
+        serve = session._session.session_analytics
+        number = serve.session_number
+        self.n = (number(session) if number is not None else None) or 1
+        self.session = session
+        self.sessions = SessionSets(session, self.n, lifetime=True)
+        self.more = serve.sets
+
+    def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
+        session = self.session
+        sets = self.sessions(now_ms)
+        sets += request_sets(session, self.n, now_ms)
+        if self.more is not None:
+            sets += self.more(session, self.n, now_ms)
+        return sets
+
+
+def _no_sets(now_ms: int) -> List[Dict[str, Any]]:
+    return []
+
+
+# CollectorReports._finish() tasks, held until done.
+_ending: set = set()
+
+
+class CollectorReports:
+    """A client's reports about its session at a collection point
+    (draft-marzot-moq-client-analytics, "Report Requests"): an
+    AnalyticsReporter on `target` (URI, namespace, track name), at the
+    session SessionAnalytics.collector gives or, with no URI, on this
+    session, `sequence` going on; it follows that collection point's
+    REDIRECT and GOAWAY. `request` is the report request it answers;
+    `redirected`: it came from a REDIRECT to the client's PUBLISH."""
+
+    def __init__(self, session: Any, target: Tuple[str, str, str],
+                 request: Dict[str, Any], sequence: int = 0,
+                 redirected: bool = False):
+        self.session = session
+        self.target = target
+        self.request = request
+        self.sequence = sequence
+        self.redirected = redirected
+        self.reporter: Optional[AnalyticsReporter] = None
+        self._stack: Optional[contextlib.AsyncExitStack] = None
+        self._task: Optional[asyncio.Task] = None
+        self._watch: Optional[asyncio.Task] = None
+
+    def start(self) -> None:
+        self._task = asyncio.ensure_future(self._start())
+        self._watch = asyncio.ensure_future(self._end_with_session())
+
+    async def _end_with_session(self) -> None:
+        """End with this client's session, however it closes."""
+        session = self.session
+        await session.async_closed()
+        self._watch = None
+        if session._analytics_remote is self:
+            session._end_remote_reports(None)
+
+    def _interval_ms(self) -> int:
+        serve = self.session._session.session_analytics
+        own = round(serve.interval * 1000)
+        asked = self.request.get("reportInterval")
+        return (max(own, asked) if asked.__class__ is int and asked > 0
+                else own)
+
+    def _metric_sets(self) -> Optional[Tuple[str, ...]]:
+        asked = self.request.get("metricSets")
+        if (asked.__class__ is list and asked
+                and all(t.__class__ is str for t in asked)):
+            return tuple(dict.fromkeys(["session", *asked]))
+        return None
+
+    async def _connect(self, uri: str):
+        session = self.session
+        hook = session._session.session_analytics.collector
+        if hook is None or not session._verified_server():
+            raise PermissionError("the server is not verified")
+        return await hook(uri, self.request.get("authInfo"))
+
+    async def _start(self) -> None:
+        session = self.session
+        serve = session._session.session_analytics
+        uri, namespace, track = self.target
+        on = session
+        if uri:
+            try:
+                on, self._stack = await self._connect(uri)
+            except Exception as e:
+                logger.info(f"ANALYTICS: session analytics not reported at "
+                            f"{uri}: {str(e) or type(e).__name__}")
+                return
+        if serve.reporter_id is None:
+            serve.reporter_id = new_reporter_id()
+        r = self.reporter = AnalyticsReporter(
+            on, namespace, "client", ClientSets(session), track=track,
+            interval_ms=self._interval_ms(), metric_sets=self._metric_sets(),
+            reporter_id=serve.reporter_id, sequence=self.sequence)
+        r.on_moved = self._moved
+        try:
+            await r.start()
+        except Exception as e:
+            logger.info(f"ANALYTICS: session analytics not reported at "
+                        f"{uri or 'this session'}: "
+                        f"{str(e) or type(e).__name__}")
+            r.close()
+
+    def answer(self, request: Dict[str, Any]) -> None:
+        """Take a changed request for the same track: its sets and
+        interval."""
+        self.request = request
+        r = self.reporter
+        if r is not None:
+            r.metric_sets = self._metric_sets()
+            r.interval_ms = max(r.interval_ms, self._interval_ms())
+            r.interval = r.interval_ms / 1000
+
+    def _moved(self, r: AnalyticsReporter) -> None:
+        self._task = asyncio.ensure_future(self._follow(r))
+
+    async def _follow(self, r: AnalyticsReporter) -> None:
+        got = await follow_move(r, self._connect)
+        old = self._stack
+        if got is None:
+            self.reporter, self._stack = None, None
+        else:
+            new, stack = got
+            new.on_moved = self._moved
+            self.reporter = new
+            if stack is None:
+                return
+            self._stack = stack
+        if old is not None:
+            await old.aclose()
+
+    def end(self) -> int:
+        """Stop: PUBLISH_DONE at the collection point, then give its
+        session back. Returns the next report's sequence."""
+        for task in (self._task, self._watch):
+            if task is not None and not task.done():
+                task.cancel()
+        self._task = self._watch = None
+        r, self.reporter = self.reporter, None
+        stack, self._stack = self._stack, None
+        self.session = None
+        sequence = self.sequence if r is None else r.sequence
+        done = asyncio.ensure_future(self._finish(r, stack))
+        _ending.add(done)
+        done.add_done_callback(_ending.discard)
+        return sequence
+
+    @staticmethod
+    async def _finish(r: Optional[AnalyticsReporter],
+                      stack: Optional[contextlib.AsyncExitStack]) -> None:
+        if r is not None:
+            with contextlib.suppress(Exception):
+                await finish(r)
+            # Free it without a GC pass: ended while producing, it keeps
+            # its priority hold and delivery links; it may stay in its
+            # session's tables, so it lets go of ours.
+            for sub in r.subscriptions:
+                r._hold_priority(sub, release=True)
+            r._unlink()
+            r.collect = _no_sets
+            r.session._detach_track(r)
+        if stack is not None:
+            await stack.aclose()

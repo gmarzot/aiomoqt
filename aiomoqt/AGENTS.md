@@ -101,7 +101,8 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `
 is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
 asked; it sends no other `.session` PUBLISH. Its `session.report_request` (tools:
 `--session-analytics-request LIST`, `--session-analytics-request-interval MS`) asks for the relay's sets.
-See `docs/session-analytics.md`.
+A server request naming a collection point (`connectionURI`) is followed only on a verified session, through
+`SessionAnalytics.collector` (the tools: within `--analytics-allow`). See `docs/session-analytics.md`.
 
 ## Session UID
 

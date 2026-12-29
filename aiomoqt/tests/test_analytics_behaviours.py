@@ -7,8 +7,13 @@ client's own report request from the media tools' flag. Raw QUIC and
 WebTransport, two tracks on one session."""
 import asyncio
 import contextlib
+import functools
 import gc
 import json
+import logging
+import os
+import shutil
+import subprocess
 import sys
 import weakref
 from collections import Counter
@@ -27,8 +32,11 @@ from aiomoqt.tests._otlp import Collector
 from aiomoqt.tests._relay_wait import until_published
 from aiomoqt.tests.test_media_analytics import _Watch
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
+from aiomoqt.protocol import _MOQTSessionMixin, control_log
+from aiomoqt.session_analytics import SessionAnalytics
+from aiomoqt.tests import test_relay_client_reports as _reports
 from aiomoqt.tests.test_relay_client_reports import (
-    _client_reports, _end, _own, _relay)
+    _asking, _client_reports, _end, _own, _relay)
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.tools.relay_client_reports import PUBLISH
@@ -129,20 +137,24 @@ def test_report_request_flags(monkeypatch, capsys, tool):
 # -- a collection point that moves analytics tracks ----------------------------
 
 class _CollectionPoint:
-    """A MOQTServer taking PUBLISHes under `prefix`. `plan[name]` says
+    """A MOQTServer taking PUBLISHes under `prefix` (or each of several). `plan[name]` says
     what becomes of the PUBLISH of track `name`, each once: ('redirect',
     uri, namespace, track), ('goaway', uri, after so many reports), or
     'refuse'; any other is taken. Keeps the reports by full track name
     and each PUBLISH_DONE's request."""
 
-    def __init__(self, use_quic, prefix='an', plan=None):
+    def __init__(self, use_quic, prefix='an', plan=None, cert=CERT,
+                 key=KEY):
         self.port = _procs.free_udp_port()
         self.use_quic = use_quic
         self.prefix = prefix
         self.plan = dict(plan or {})
+        self.cert, self.key = cert, key
         self.reports = {}
         self.publishes = []
         self.done = []
+        # Full track name -> ids of the sessions that PUBLISHed it.
+        self.sessions = {}
 
     @property
     def url(self):
@@ -150,8 +162,8 @@ class _CollectionPoint:
 
     async def __aenter__(self):
         self.server = MOQTServer(
-            host='localhost', port=self.port, certificate=CERT,
-            private_key=KEY, path='/', use_quic=self.use_quic,
+            host='localhost', port=self.port, certificate=self.cert,
+            private_key=self.key, path='/', use_quic=self.use_quic,
             supported_drafts=22)
         self.server.register_session_handler(self._session)
         self._handle = await self.server.serve()
@@ -164,14 +176,18 @@ class _CollectionPoint:
     def _session(self, s):
         # Weak: a handler the session holds must not hold it.
         ref = weakref.ref(s)
-        s.register_publish_route(self.prefix,
-                                 lambda msg: self._publish(ref(), msg))
+        prefixes = ((self.prefix,) if isinstance(self.prefix, str)
+                    else self.prefix)
+        for prefix in prefixes:
+            s.register_publish_route(prefix,
+                                     lambda msg: self._publish(ref(), msg))
 
     def _publish(self, s, msg):
         ns = '/'.join(p.decode() for p in msg.track_namespace)
         name = msg.track_name.decode()
         key = (ns, name)
         self.publishes.append((key, msg.request_id))
+        self.sessions.setdefault(key, []).append(id(s))
         act = self.plan.pop(name, None)
         if act == 'refuse':
             s.subscribe_error(msg.request_id, 0x4, 'refused')
@@ -650,3 +666,362 @@ async def test_media_tools_ask_for_the_relays_sets(monkeypatch, use_quic,
         assert asked and all(r == asking for r in asked)
     else:
         assert not any(asked)
+
+
+# -- a server's report request naming a collection point -----------------------
+
+def _openssl(*args, cwd):
+    subprocess.run(['openssl', *args], cwd=cwd, check=True,
+                   capture_output=True)
+
+
+@pytest.fixture(scope='module')
+def pki(tmp_path_factory):
+    """A throwaway CA and a server certificate it signs, for localhost and
+    127.0.0.1: (CA, certificate, key)."""
+    if not shutil.which('openssl'):
+        pytest.skip('needs the openssl CLI')
+    d = str(tmp_path_factory.mktemp('pki'))
+    _openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt',
+             'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2',
+             '-subj', '/CN=analytics-test-ca', '-keyout', 'ca.key',
+             '-out', 'ca.pem', '-addext', 'basicConstraints=critical,CA:TRUE',
+             '-addext', 'keyUsage=critical,keyCertSign', cwd=d)
+    _openssl('req', '-newkey', 'ec', '-pkeyopt',
+             'ec_paramgen_curve:prime256v1', '-nodes', '-subj', '/CN=localhost',
+             '-keyout', 'srv.key', '-out', 'srv.csr', cwd=d)
+    with open(os.path.join(d, 'srv.ext'), 'w') as f:
+        f.write('subjectAltName=DNS:localhost,IP:127.0.0.1\n'
+                'extendedKeyUsage=serverAuth\n')
+    _openssl('x509', '-req', '-in', 'srv.csr', '-CA', 'ca.pem', '-CAkey',
+             'ca.key', '-set_serial', '1', '-days', '2', '-extfile',
+             'srv.ext', '-out', 'srv.pem', cwd=d)
+    return tuple(os.path.join(d, f) for f in ('ca.pem', 'srv.pem', 'srv.key'))
+
+
+class _Hook:
+    """SessionAnalytics.collector: verified sessions to collection points,
+    shared through a CollectorSessions."""
+
+    def __init__(self, use_quic, ca):
+        self.use_quic, self.ca = use_quic, ca
+        self.pool = analytics.CollectorSessions(self._dial)
+        self.asked = []
+
+    async def __call__(self, uri, auth_info):
+        self.asked.append((uri, auth_info))
+        return await self.pool.acquire(uri, json.dumps(auth_info))
+
+    async def _dial(self, uri, key):
+        port = int(uri.rsplit(':', 1)[1].strip('/'))
+        client = MOQTClient('localhost', port, path='/',
+                            use_quic=self.use_quic, ca_file=self.ca,
+                            supported_drafts=22)
+        stack = contextlib.AsyncExitStack()
+        try:
+            s = await stack.enter_async_context(client.connect())
+            await s.client_session_init()
+        except BaseException:
+            await stack.aclose()
+            raise
+        return s, stack
+
+
+@contextlib.asynccontextmanager
+async def _client(port, use_quic, serve, ca=None):
+    """A client of the relay at 127.0.0.1 serving its reports with
+    `serve`; it verifies the relay against `ca`, or not at all."""
+    client = MOQTClient('127.0.0.1', port, path='/', use_quic=use_quic,
+                        verify_tls=ca is not None, ca_file=ca,
+                        supported_drafts=22)
+    client.session_analytics = serve
+    async with client.connect() as s:
+        await s.client_session_init()
+        await SubscribedTrack(s, '.session', 'analytics',
+                              on_object=_ignore).subscribe(timeout=5)
+        yield s
+
+
+def _at(point, track, **extra):
+    """A report request for the client's reports at `point`."""
+    return {'connectionURI': point.url, 'namespace': ['col', '%reporterId%'],
+            'trackName': track, **extra}
+
+
+def _verified_relay(monkeypatch, pki):
+    """_relay serves the PKI's certificate."""
+    monkeypatch.setattr(_reports, 'CERT', pki[1])
+    monkeypatch.setattr(_reports, 'KEY', pki[2])
+
+
+def _mine(c, rid):
+    return [json.loads(body) for _, body in _client_reports(c)
+            if json.loads(body)['reporter']['id'] == rid]
+
+
+@requires_certs
+@_QUIC_WT
+async def test_reports_go_where_the_servers_request_names(monkeypatch, pki,
+                                                          use_quic):
+    """A verified client asked for its reports at collection point B
+    PUBLISHes them there (its session PUBLISH ended), the session set and
+    the sets asked for, the namespace's %reporterId% its id; moved to
+    another track at B, then back to the session, its reports number on.
+    One session to B carries both tracks."""
+    _verified_relay(monkeypatch, pki)
+    ca = pki[0]
+    async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
+                                key=pki[2]) as b:
+        with Collector() as c:
+            async with _relay(c, monkeypatch, use_quic, serve=True,
+                              mode=PUBLISH, interval=0.2) as (_, connect):
+                hook = _Hook(use_quic, ca)
+                serve = SessionAnalytics(interval=0.2, collector=hook)
+                async with _client(connect.server.port, use_quic, serve,
+                                   ca) as a:
+                    end = _end(connect, a)
+                    await _until(lambda: end._analytics_publish is not None,
+                                 6)
+                    offer = a._analytics_offer
+                    await _until(lambda: offer.sent >= 2, 6)
+                    end.report_request = _at(b, 'rep', reportInterval=500,
+                                             metricSets=['transport'])
+                    rid = serve.reporter_id
+                    one, two = (f'col/{rid}', 'rep'), (f'col/{rid}', 'rep2')
+                    await _until(lambda: len(b.reports.get(one, ())) >= 2
+                                 and end._analytics_publish is None, 8)
+                    end.report_request = _at(b, 'rep2')
+                    await _until(lambda: b.reports.get(two) and one in b.done,
+                                 8)
+                    shared = b.sessions[one] == b.sessions[two]
+                    end.report_request = _asking(200)
+                    await _until(lambda: end._analytics_publish is not None
+                                 and two in b.done, 8)
+                    again = a._analytics_offer
+                    start = again.sent
+                    await _until(lambda: again.sent >= start + 2, 6)
+                    assert a._analytics_remote is None
+            on_session = _mine(c, rid)
+    at_one, at_two = b.reports[one], b.reports[two]
+    assert shared
+    assert hook.asked == [(b.url, None), (b.url, None)]
+    assert {s['type'] for r in at_one for s in r['sets']} == {
+        'session', 'transport'}
+    assert all(r['reporter'] == {'id': rid} for r in (*at_one, *at_two))
+    assert at_one[0]['sets'][0]['sessionUid']
+    before = [r['sequence'] for r in on_session if r['sequence'] < _seqs(
+        at_one)[0]]
+    after = [r['sequence'] for r in on_session if r['sequence'] > _seqs(
+        at_two)[-1]]
+    assert before and after
+    assert _seqs(at_one)[0] > before[-1]
+    assert _seqs(at_two)[0] > _seqs(at_one)[-1]
+    seqs = [*before, *_seqs(at_one), *_seqs(at_two), *after]
+    assert seqs == sorted(set(seqs))
+
+
+@requires_certs
+@_QUIC_WT
+async def test_collection_point_track_ends_with_the_session(monkeypatch,
+                                                           pki, use_quic):
+    """The relay SUBSCRIBEs to the client's track and asks for its reports
+    at B too: both get them. The client session closing ends the track at
+    B with PUBLISH_DONE and gives B's session back; raw QUIC leaves no
+    cyclic garbage."""
+    _verified_relay(monkeypatch, pki)
+    ca = pki[0]
+    garbage = Counter()
+    hook = _Hook(use_quic, ca)
+    own = SessionAnalytics(interval=0.2, collector=hook)
+
+    async def run(connect, b, c):
+        async with _client(connect.server.port, use_quic, own, ca) as a:
+            end = _end(connect, a)
+            # The relay's SUBSCRIBE takes the reports.
+            await _until(lambda: _client_reports(c), 6)
+            end.report_request = _at(b, 'both')
+            key = (f'col/{own.reporter_id}', 'both')
+            await _until(lambda: len(b.reports.get(key, ())) >= 2, 8)
+            mark = len(_client_reports(c))
+            await _until(lambda: len(_client_reports(c)) >= mark + 2, 6)
+        return key
+
+    async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
+                                key=pki[2]) as b:
+        with Collector() as c:
+            async with _relay(c, monkeypatch, use_quic, serve=True,
+                              mode='subscribe', interval=0.2) as (_,
+                                                                   connect):
+                gc.collect()
+                gc.disable()
+                try:
+                    key = await run(connect, b, c)
+                    await _until(lambda: key in b.done
+                                 and not hook.pool._open
+                                 and not relay._sessions, 6)
+                    await asyncio.sleep(0.3)
+                    gc.set_debug(gc.DEBUG_SAVEALL)
+                    gc.collect()
+                    garbage = Counter(type(o).__qualname__
+                                      for o in gc.garbage)
+                finally:
+                    gc.set_debug(0)
+                    gc.garbage.clear()
+                    gc.enable()
+    assert key in b.done and not hook.pool._open
+    if use_quic:
+        # A WT client session the server closes stays in a cycle with its
+        # reports, with or without this.
+        assert not garbage, garbage.most_common(12)
+
+
+@requires_certs
+@_QUIC_WT
+async def test_an_unverified_server_is_not_followed(monkeypatch, pki,
+                                                    caplog, use_quic):
+    """A client that does not verify the relay keeps its reports on the
+    session when the request names a collection point, with one INFO line
+    saying why, however often it is asked."""
+    _verified_relay(monkeypatch, pki)
+    hook = _Hook(use_quic, pki[0])
+    control_log.addHandler(caplog.handler)
+    try:
+        async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
+                                    key=pki[2]) as b:
+            with Collector() as c:
+                async with _relay(c, monkeypatch, use_quic, serve=True,
+                                  mode=PUBLISH, interval=0.2) as (_, connect):
+                    serve = SessionAnalytics(interval=0.2, collector=hook)
+                    async with _client(connect.server.port, use_quic,
+                                       serve) as a:
+                        end = _end(connect, a)
+                        await _until(lambda: end._analytics_publish
+                                     is not None, 6)
+                        end.report_request = _at(b, 'rep')
+                        await _until(lambda: a._remote_declined, 6)
+                        mark = len(_client_reports(c))
+                        await _until(lambda: len(_client_reports(c))
+                                     >= mark + 3, 6)
+                        assert a._analytics_remote is None
+    finally:
+        control_log.removeHandler(caplog.handler)
+    assert not b.publishes and not hook.asked
+    lines = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.INFO and 'not followed' in r.getMessage()]
+    assert lines == ["MOQT: session analytics connectionURI not followed: "
+                     "the server's certificate is not verified; reporting "
+                     "on the session"]
+
+
+@requires_certs
+@_QUIC_WT
+async def test_a_redirect_moves_the_session_reports(monkeypatch, pki,
+                                                    use_quic):
+    """The relay REDIRECTs the client's `.session/analytics` PUBLISH to a
+    track at B: the client reports there, PUBLISHing on the session no
+    more while the request stays the same."""
+    _verified_relay(monkeypatch, pki)
+    take = _MOQTSessionMixin._take_analytics_publish
+    offered = []
+    async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
+                                key=pki[2]) as b:
+
+        async def redirect(self, msg):
+            offered.append(msg.request_id)
+            if len(offered) > 1:
+                await take(self, msg)
+                return
+            self._analytics_publish = None
+            self.redirect(msg, namespace=(b'col', b'moved'), track_name=b'r',
+                          connect_uri=b.url.encode())
+        monkeypatch.setattr(_MOQTSessionMixin, '_take_analytics_publish',
+                            redirect)
+        with Collector() as c:
+            async with _relay(c, monkeypatch, use_quic, serve=True,
+                              mode=PUBLISH, interval=0.2) as (_, connect):
+                serve = SessionAnalytics(interval=0.2,
+                                         collector=_Hook(use_quic, pki[0]))
+                async with _client(connect.server.port, use_quic, serve,
+                                   pki[0]) as a:
+                    key = ('col/moved', 'r')
+                    await _until(lambda: len(b.reports.get(key, ())) >= 3, 8)
+                    assert a._analytics_offer is None
+                    assert a._analytics_remote.redirected
+    assert offered and len(offered) == 1
+    assert all(r['reporter'] == {'id': serve.reporter_id}
+               for r in b.reports[key])
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic, allowed', [
+    (True, True), (False, True), (True, False)],
+    ids=['quic', 'wt', 'quic-refused'])
+async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
+                                                       use_quic, allowed):
+    """pub_media and sub_media --session-analytics, verifying the relay,
+    PUBLISH their reports at the collection point its request names, each
+    under its own id with its own sets; sub_media's catalog track to the
+    same collector shares its session there. Without --analytics-allow for
+    that host they report nothing there."""
+    _verified_relay(monkeypatch, pki)
+    ca = pki[0]
+    for tool in (pub_media, sub_media):
+        monkeypatch.setattr(tool, 'MOQTClient',
+                            functools.partial(MOQTClient, ca_file=ca))
+    monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
+    allow = ['--analytics-allow', 'localhost'] if allowed else []
+    async with _CollectionPoint(use_quic, prefix=('col', 'cr'), cert=pki[1],
+                                key=pki[2]) as b:
+        asked = relay._report_request
+
+        def at_b():
+            return {**asked(), 'connectionURI': b.url,
+                    'namespace': ['col', '%reporterId%'],
+                    'trackName': 'session'}
+        monkeypatch.setattr(relay, '_report_request', at_b)
+        with Collector() as c:
+            async with _relay(c, monkeypatch, use_quic, serve=True,
+                              mode=PUBLISH, interval=0.5) as (_, connect):
+                port = connect.server.port
+                url = (f"{'moqt' if use_quic else 'https'}://127.0.0.1:"
+                       f"{port}/")
+                ns = f'cr/{port}'
+                pub_args = _argv(monkeypatch, 'pub_media', url, '--draft',
+                                 '22', '-t', '7', '--stats', '0', '--pub-ns',
+                                 '-N', ns, '--session-analytics',
+                                 '--analytics-collector', b.url,
+                                 '--analytics-interval', '500', *allow)
+                sub_args = _argv(monkeypatch, 'sub_media', url, '--draft',
+                                 '22', '-N', ns, '--analyze', '-t', '5',
+                                 '-i', '1', '--session-analytics',
+                                 '--analytics', 'auto', *allow)
+                pub = asyncio.ensure_future(pub_media.run(pub_args))
+                try:
+                    await _until(lambda: relay._announced or pub.done(), 10)
+                    sub = asyncio.ensure_future(sub_media.run(sub_args))
+                    assert await asyncio.wait_for(sub, 25) == 0
+                    await asyncio.wait_for(pub, 25)
+                finally:
+                    if not pub.done():
+                        pub.cancel()
+                        await asyncio.gather(pub, return_exceptions=True)
+    if not allowed:
+        assert b.publishes == []
+        return
+    routes = {k: v for k, v in b.reports.items() if k[1] == 'session'}
+    assert len(routes) == 2, list(b.reports)
+    kinds = {}
+    for (track_ns, _), reports in routes.items():
+        rid = track_ns.split('/')[1]
+        types = {s['type'] for r in reports for s in r['sets']}
+        kinds['sub' if 'inbound-track' in types else 'pub'] = (rid, types)
+        assert all(r['reporter'] == {'id': rid} for r in reports)
+        assert (track_ns, 'session') in b.done
+    assert {'session', 'transport', 'requests', 'outbound-track'} <= kinds[
+        'pub'][1]
+    assert {'session', 'transport', 'requests', 'inbound-track',
+            'subscription'} <= kinds['sub'][1]
+    catalog = [k for k in b.reports if k[1] == 'analytics']
+    assert len(catalog) == 1
+    sub_route = next(k for k in routes if k[0].endswith(kinds['sub'][0]))
+    assert b.sessions[catalog[0]] == b.sessions[sub_route]

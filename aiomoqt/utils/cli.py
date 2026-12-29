@@ -77,9 +77,11 @@ analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
                   --analytics --analytics-collector --analytics-namespace
                   --analytics-track --analytics-interval --analytics-sets
                   (add_analytics_request). Catalog subscribers:
-                  --analytics auto|off (default off) --analytics-allow
+                  --analytics auto|off (default off)
                   (add_analytics_reporting). Both: --simulate-player adds
-                  modelled values, marked simulated
+                  modelled values, marked simulated; --analytics-allow
+                  HOST, the collection points reports may go to beyond
+                  the relay's host (add_analytics_allow)
 payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
@@ -919,11 +921,18 @@ def add_analytics_reporting(p):
                         'analytics) where and as the catalog asks for them; '
                         'off: never, also when the catalog asks (default: '
                         'off)')
+    _add_simulate_player(p)
+
+
+def add_analytics_allow(p):
+    """Media tools: the collection points Metric Reports may go to."""
     p.add_argument('--analytics-allow', action='append', default=None,
                    metavar='HOST',
-                   help='A collector host the catalog may send reports to '
-                        'besides the relay\'s own; * for any. Repeatable')
-    _add_simulate_player(p)
+                   help='A collection point host Metric Reports may go to '
+                        'besides the relay\'s own, when a catalog, a '
+                        'relay\'s report request (verified sessions only), '
+                        'a REDIRECT or a GOAWAY names it; * for any. '
+                        'Repeatable')
 
 
 def add_split_role(p):

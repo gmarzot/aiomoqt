@@ -755,6 +755,52 @@ async def finish(r: AnalyticsReporter) -> None:
 Connect = Callable[[str], Any]
 
 
+class CollectorSessions:
+    """Sessions to collection points, shared by the analytics tracks that
+    report there: acquire(uri, key) gives the open one for (uri, key), or
+    the one dial(uri, key) opens, with a stack that gives it back; the
+    last given back closes. `key` tells apart sessions to one URI, such as
+    by the authorization they present."""
+
+    def __init__(self, dial: Callable[[str, Any], Any]):
+        self._dial = dial
+        # (uri, key) -> [session, its stack, users]
+        self._open: Dict[tuple, list] = {}
+        self._lock = asyncio.Lock()
+
+    async def acquire(self, uri: str, key: Any = None
+                      ) -> Tuple[Any, contextlib.AsyncExitStack]:
+        k = (uri, key)
+        async with self._lock:
+            entry = self._open.get(k)
+            if entry is None or getattr(entry[0], '_close_err',
+                                        None) is not None:
+                session, stack = await self._dial(uri, key)
+                entry = self._open[k] = [session, stack, 0]
+            entry[2] += 1
+        out = contextlib.AsyncExitStack()
+        out.push_async_callback(self._release, k, entry)
+        return entry[0], out
+
+    async def _release(self, k: tuple, entry: list) -> None:
+        entry[2] -= 1
+        if entry[2] > 0:
+            return
+        if self._open.get(k) is entry:
+            del self._open[k]
+        await entry[1].aclose()
+
+    async def aclose(self, grace: float = 1.0) -> None:
+        """Close every session once the tracks reporting there have given
+        it back, or `grace` s on."""
+        deadline = time.monotonic() + grace
+        while self._open and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        entries, self._open = list(self._open.values()), {}
+        for entry in entries:
+            await entry[1].aclose()
+
+
 async def follow_move(r: AnalyticsReporter, connect: Connect
                       ) -> Optional[Tuple[AnalyticsReporter, Optional[
                           contextlib.AsyncExitStack]]]:

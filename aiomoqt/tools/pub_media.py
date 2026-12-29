@@ -87,6 +87,7 @@ import uuid
 from fractions import Fraction
 from typing import Any, Dict, List, NamedTuple, Optional, Union
 
+from aiomoqt.cat import DEFAULT_TOKEN_TYPE
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import DatagramTooLarge
 from aiomoqt.fanout import FanoutPublisher
@@ -354,6 +355,7 @@ def parse_args():
                              'receivers configure from the media; '
                              'implies --annexb')
     _cli.add_analytics_request(parser)
+    _cli.add_analytics_allow(parser)
     parser.add_argument('--annexb', action='store_true',
                         help='LOC H.264/H.265 video as Annex B: start '
                              'codes instead of length prefixes, parameter '
@@ -2486,6 +2488,9 @@ class _Endpoint:
         # the task that moves it.
         self._analytics_stack: Optional[contextlib.AsyncExitStack] = None
         self._analytics_move: Optional[asyncio.Task] = None
+        # Sessions to collection points, shared by the tracks reporting
+        # there.
+        self.collectors = analytics.CollectorSessions(self._dial_collector)
         # --analytics: one reporter for the run, its sessions counted and
         # its reports numbered across them.
         self.reporter_id = analytics.new_reporter_id()
@@ -2537,7 +2542,8 @@ class _Endpoint:
         if args.session_analytics:
             # A reporter per session: a track numbers its reports from 0.
             client.session_analytics = SessionAnalytics(
-                sets=_ServedSets(self), full=True)
+                sets=_ServedSets(self), full=True,
+                collector=self._session_collector)
         stack = contextlib.AsyncExitStack()
         t0 = time.monotonic()
 
@@ -2589,19 +2595,38 @@ class _Endpoint:
                 self._analytics_stack = None
             await old.aclose()
 
+    def _allowed(self, uri: str) -> None:
+        if not analytics.collector_allowed(uri, self.url,
+                                           self.args.analytics_allow or ()):
+            raise PermissionError("not the relay's host (--analytics-allow)")
+
     async def _connect_collector(self, uri: str):
-        """(session, its stack) at `uri` on the relay's host, presenting
+        """(session, the stack that gives it back) at `uri`, presenting
         this end's auth; raises when it may not or cannot."""
-        if not analytics.collector_allowed(uri, self.url):
-            raise ValueError("not the relay's host")
+        self._allowed(uri)
+        return await self.collectors.acquire(uri, ('own',))
+
+    async def _session_collector(self, uri: str, auth_info):
+        """SessionAnalytics.collector: as _connect_collector(), presenting
+        `auth_info`'s CAT."""
+        self._allowed(uri)
+        cat = (auth_info or {}).get('cat')
+        return await self.collectors.acquire(uri, ('cat', json.dumps(cat)))
+
+    async def _dial_collector(self, uri: str, key: tuple):
         relay = parse_relay_url(uri)
         args = self.args
+        kw = _cli.transport_kwargs(args)
+        if key[0] != 'own':
+            kw['auth'] = analytics.collector_auth(
+                {'cat': json.loads(key[1])},
+                getattr(args, 'auth_token_type', None) or DEFAULT_TOKEN_TYPE)
         client = MOQTClient(
             relay.host, relay.port, path=relay.path,
             use_quic=relay.use_quic, verify_tls=not args.insecure,
             supported_drafts=([self.draft] if self.draft is not None
                               else args.draft),
-            debug=args.debug, **_cli.transport_kwargs(args))
+            debug=args.debug, **kw)
         stack = contextlib.AsyncExitStack()
         try:
             async with asyncio.timeout(_DIAL_TIMEOUT_S):
@@ -2698,6 +2723,7 @@ class _Endpoint:
             await moved.aclose()
         if stack is not None:
             await stack.aclose()
+        await self.collectors.aclose()
 
 
 async def _close_endpoints(endpoints) -> None:

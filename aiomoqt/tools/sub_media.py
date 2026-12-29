@@ -349,6 +349,7 @@ def parse_args():
     _cli.add_session_analytics(parser)
     _cli.add_session_analytics_request(parser)
     _cli.add_analytics_reporting(parser)
+    _cli.add_analytics_allow(parser)
     _cli.add_timestamp_checking(parser, default=None,
                                 default_help='report with --analyze, '
                                              'else cancel')
@@ -1318,7 +1319,11 @@ def _client(args, url, draft=None):
     served = getattr(args, 'served_sets', None)
     if served is not None:
         # A reporter per session: a track numbers its reports from 0.
-        client.session_analytics = SessionAnalytics(sets=served, full=True)
+        collectors = getattr(args, 'collectors', None)
+        client.session_analytics = SessionAnalytics(
+            sets=served, full=True,
+            collector=(collectors.for_session(url) if collectors is not None
+                       else None))
     return relay, client
 
 
@@ -1342,6 +1347,16 @@ async def _dial(args):
         await session.client_session_init()
         _session_up(args, session)
         yield session
+
+
+@contextlib.asynccontextmanager
+async def _closing(collectors: '_Collectors', opened):
+    """The session of `opened`; the collectors' sessions close after it."""
+    try:
+        async with opened as session:
+            yield session
+    finally:
+        await collectors.sessions.aclose()
 
 
 @contextlib.asynccontextmanager
@@ -2129,6 +2144,62 @@ def _request_key(request) -> tuple:
     return (request.connection_uri, request.namespace, request.track)
 
 
+class _Collectors:
+    """Sessions to the collection points --analytics-allow lets reports go
+    to, one per URI and authorization, shared by every analytics track
+    reporting there."""
+
+    def __init__(self, args):
+        # What dialling takes from the flags; no reference to args.
+        self._allow = tuple(args.analytics_allow or ())
+        self._kw = _cli.transport_kwargs(args)
+        self._client = dict(verify_tls=not args.insecure,
+                            supported_drafts=args.draft, debug=args.debug)
+        self._token_type = (getattr(args, 'auth_token_type', None)
+                            or DEFAULT_TOKEN_TYPE)
+        self._timeout = _cli.setup_timeout(args)
+        self.sessions = analytics.CollectorSessions(self._dial)
+
+    async def connect(self, uri: str, relay_url: Optional[str],
+                      auth_info=None, own: bool = False):
+        """(session, the stack that gives it back) at `uri`; `own`: with
+        this end's auth, else `auth_info`'s CAT. Raises when it may not or
+        cannot."""
+        if not analytics.collector_allowed(uri, relay_url, self._allow):
+            raise PermissionError("not the relay's host (--analytics-allow)")
+        cat = (auth_info or {}).get('cat')
+        return await self.sessions.acquire(
+            uri, ('own',) if own else ('cat', json.dumps(cat)))
+
+    def for_session(self, relay_url: str) -> Callable:
+        """SessionAnalytics.collector for the session to `relay_url`."""
+        return functools.partial(self._for_session, relay_url)
+
+    async def _for_session(self, relay_url: str, uri: str, auth_info):
+        return await self.connect(uri, relay_url, auth_info)
+
+    async def _dial(self, uri: str, key: tuple):
+        relay = parse_relay_url(uri)
+        kw = dict(self._kw)
+        if key[0] != 'own':
+            kw['auth'] = analytics.collector_auth(
+                {'cat': json.loads(key[1])}, self._token_type)
+        client = MOQTClient(
+            relay.host, relay.port, path=relay.path, use_quic=relay.use_quic,
+            **self._client, **kw)
+        stack = contextlib.AsyncExitStack()
+        try:
+            async with asyncio.timeout(self._timeout):
+                on = await stack.enter_async_context(client.connect())
+                await on.client_session_init()
+        except BaseException as e:
+            await stack.aclose()
+            if isinstance(e, asyncio.TimeoutError):
+                raise ConnectionError(f"{uri} unreachable") from None
+            raise
+        return on, stack
+
+
 class _Reporting:
     """--analytics auto: a reporter on each analytics track the catalog
     asks for, all as the run's reporter: on the media session or, for a
@@ -2137,9 +2208,10 @@ class _Reporting:
     point moves it (REDIRECT, or GOAWAY on its request stream) as that
     policy allows."""
 
-    def __init__(self, args, reporter_id: str):
+    def __init__(self, args, reporter_id: str, collectors: _Collectors):
         self.args = args
         self.reporter_id = reporter_id
+        self.collectors = collectors
         # [request, reporter, the stack of its own session or None]
         self._on: list = []
         # Each request's next sequence, kept across sessions.
@@ -2177,34 +2249,8 @@ class _Reporting:
         return bool(self._on)
 
     async def _connect(self, uri: str, auth_info, own: bool):
-        """(session, its stack) at `uri` if --analytics-allow lets
-        reports go there; `own`: with this end's auth, else
-        `auth_info`'s CAT. Raises when it may not or cannot."""
-        args = self.args
-        if not analytics.collector_allowed(uri, args.url,
-                                           args.analytics_allow or ()):
-            raise ValueError("not the relay's host (--analytics-allow)")
-        relay = parse_relay_url(uri)
-        kw = _cli.transport_kwargs(args)
-        if not own:
-            kw['auth'] = analytics.collector_auth(
-                auth_info,
-                getattr(args, 'auth_token_type', None) or DEFAULT_TOKEN_TYPE)
-        client = MOQTClient(
-            relay.host, relay.port, path=relay.path, use_quic=relay.use_quic,
-            verify_tls=not args.insecure, supported_drafts=args.draft,
-            debug=args.debug, **kw)
-        stack = contextlib.AsyncExitStack()
-        try:
-            async with asyncio.timeout(_cli.setup_timeout(args)):
-                on = await stack.enter_async_context(client.connect())
-                await on.client_session_init()
-        except BaseException as e:
-            await stack.aclose()
-            if isinstance(e, asyncio.TimeoutError):
-                raise ConnectionError(f"{uri} unreachable") from None
-            raise
-        return on, stack
+        return await self.collectors.connect(uri, self.args.url, auth_info,
+                                             own)
 
     def _moved(self, r) -> None:
         task = asyncio.ensure_future(self._follow(r))
@@ -2268,8 +2314,9 @@ async def run(args):
     counting: Optional[analytics.InboundCounters] = None
     reporter_id = analytics.new_reporter_id()
     sessions = 1
-    reporting = (_Reporting(args, reporter_id) if args.analytics == 'auto'
-                 else None)
+    collectors = args.collectors = _Collectors(args)
+    reporting = (_Reporting(args, reporter_id, collectors)
+                 if args.analytics == 'auto' else None)
     served = args.served_sets = (_ServedSets() if args.session_analytics
                                  else None)
     complete = asyncio.Event()
@@ -2345,11 +2392,11 @@ async def run(args):
     rc = 0
     moved_to = contextlib.AsyncExitStack()
     urls = [args.url]
-    opened = (_listen(args, pub_feeds, _publisher_back)
-              if pub_feeds is not None
-              else _dial_relays(args, feeds, _catalog_via)
-              if feeds is not None
-              else _followed(_dial(args), follows, moved_to))
+    opened = _closing(collectors, _listen(args, pub_feeds, _publisher_back)
+                      if pub_feeds is not None
+                      else _dial_relays(args, feeds, _catalog_via)
+                      if feeds is not None
+                      else _followed(_dial(args), follows, moved_to))
 
     def _live(s):
         if pub_feeds is not None:

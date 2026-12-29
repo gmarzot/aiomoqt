@@ -337,11 +337,13 @@ def test_packaging_flag_agrees_across_media_tools():
     ("sub_media", "add_analytics_reporting"),
 ])
 def test_analytics_flags_are_the_grid_group(tool, group):
-    """Every --analytics* flag of a media tool comes from its grid group:
-    catalog publishers ask, catalog subscribers follow."""
+    """Every --analytics* flag of a media tool comes from its grid groups:
+    catalog publishers ask, catalog subscribers follow, and both take
+    --analytics-allow."""
     flags = {o for a in _parser_actions(tool) for o in a.option_strings
              if o.startswith("--analytics")}
-    want = {o for opts in _group_flags(getattr(cli, group)) for o in opts
+    want = {o for g in (getattr(cli, group), cli.add_analytics_allow)
+            for opts in _group_flags(g) for o in opts
             if o.startswith("--analytics")}
     assert flags == want
 

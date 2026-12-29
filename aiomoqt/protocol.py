@@ -4,6 +4,7 @@ import copy
 import functools
 import inspect
 import logging
+import ssl
 import time
 from asyncio import Future
 from collections import OrderedDict, deque
@@ -516,6 +517,11 @@ class _MOQTSessionMixin:
     # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
+    # Client: our reports at the collection point the server's report
+    # request names (a session_analytics.CollectorReports).
+    _analytics_remote: Any = None
+    # A request naming a collection point was not followed: logged once.
+    _remote_declined = False
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -1424,7 +1430,11 @@ class _MOQTSessionMixin:
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
+        remote = self._analytics_remote
         if asked is None:
+            if remote is not None:
+                self._end_remote_reports("session analytics request "
+                                         "withdrawn")
             # {}: the server no longer asks. Our own request keeps the
             # PUBLISH, its reports without metric sets.
             if offer is None:
@@ -1436,24 +1446,117 @@ class _MOQTSessionMixin:
                 control_log.info("MOQT: session analytics request withdrawn, "
                                  "our PUBLISH carries only our request")
             return
+        sequence = 0
+        if "connectionURI" in asked or "connectionUri" in asked:
+            if self._report_at_collector(asked):
+                return
+        elif remote is not None:
+            if remote.redirected and remote.request == asked:
+                return
+            sequence = self._end_remote_reports(
+                "session analytics asked for on the session")
         if offer is not None:
             if before is None:
                 control_log.info("MOQT: session analytics asked for again, "
                                  "our PUBLISH carries them")
             return
-        if (self._analytics_refused
-                or "connectionURI" in asked or "connectionUri" in asked
-                or self._moqt_session_closed.done()):
+        if self._analytics_refused or self._moqt_session_closed.done():
             return
         from .session_analytics import ANALYTICS_NAME, AnalyticsOffer
         if (Subscribe, ANALYTICS_NAME) in self._peer_requests.values():
             # The server's SUBSCRIBE takes the reports.
             return
         offer = self._analytics_offer = AnalyticsOffer(self)
+        offer.sent = sequence
         control_log.info("MOQT: session analytics asked for, PUBLISHing them")
         task = self._loop.create_task(offer.offer())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _verified_server(self) -> bool:
+        """True on a client that verified the server's certificate."""
+        peer = getattr(self, '_session', None)
+        if not self._is_client or not getattr(peer, 'verify_tls', False):
+            return False
+        cfg = getattr(peer, 'configuration', None)
+        return cfg is None or cfg.verify_mode != ssl.CERT_NONE
+
+    def _report_at_collector(self, asked: Dict[str, Any]) -> bool:
+        """A report request naming a collection point: report there and
+        return True. False when the server is not verified: the reports
+        stay on this session. True, reporting nowhere, for a malformed
+        request or with no collector configured."""
+        from .session_analytics import collector_target
+        target = collector_target(asked)
+        if target is None:
+            return True
+        remote = self._analytics_remote
+        if remote is not None and remote.target == target:
+            remote.answer(asked)
+            return True
+        if not self._verified_server():
+            self._decline_collector("the server's certificate is not "
+                                    "verified; reporting on the session")
+            return False
+        if self._session.session_analytics.collector is None:
+            self._decline_collector("no collector is configured")
+            return True
+        self._report_at(target, asked)
+        return True
+
+    def _decline_collector(self, why: str) -> None:
+        if not self._remote_declined:
+            self._remote_declined = True
+            control_log.info(f"MOQT: session analytics connectionURI not "
+                             f"followed: {why}")
+
+    def _report_at(self, target, asked: Dict[str, Any], sequence: int = 0,
+                   redirected: bool = False) -> None:
+        """Report at `target` (URI, namespace, track name), going on from
+        the reports for the server's request so far."""
+        from .session_analytics import CollectorReports
+        if self._analytics_remote is not None:
+            sequence = max(sequence, self._end_remote_reports(None))
+        offer = self._analytics_offer
+        if offer is not None:
+            sequence = max(sequence, offer.sent)
+            if self.report_request is None:
+                self._end_analytics_offer("session analytics asked for at "
+                                          "a collection point")
+        remote = self._analytics_remote = CollectorReports(
+            self, target, asked, sequence, redirected)
+        control_log.info(f"MOQT: session analytics asked for at "
+                         f"{target[0] or 'this session'} {target[1]} "
+                         f"track={target[2]}, PUBLISHing them there")
+        remote.start()
+
+    def _end_remote_reports(self, why: Optional[str]) -> int:
+        """End our reports at the collection point; the next sequence."""
+        remote, self._analytics_remote = self._analytics_remote, None
+        if why:
+            control_log.info(f"MOQT: {why}, ending our PUBLISH at "
+                             f"{remote.target[0] or 'this session'}")
+        return remote.end()
+
+    def _analytics_offer_redirected(self, offer, redirect) -> bool:
+        """A REDIRECT to our AnalyticsOffer naming another track: the
+        reports go there, as to a request's collection point. False when
+        that cannot be followed."""
+        from .session_analytics import redirect_target
+        target = redirect_target(redirect)
+        asked = self.peer_report_request
+        if (target is None or asked is None
+                or self._analytics_offer is not offer
+                or self._moqt_session_closed.done()):
+            return False
+        if target[0] and (not self._verified_server()
+                          or self._session.session_analytics.collector
+                          is None):
+            return False
+        self._analytics_offer = None
+        offer.close()
+        self._report_at(target, asked, offer.sent, redirected=True)
+        return True
 
     def _end_analytics_offer(self, why: str) -> None:
         """PUBLISH_DONE on our AnalyticsOffer."""
@@ -4044,6 +4147,9 @@ class _MOQTSessionMixin:
             if track is not None:
                 track.close()
                 setattr(self, slot, None)
+        remote, self._analytics_remote = self._analytics_remote, None
+        if remote is not None:
+            remote.end()
         self._requests.clear()
         self._early_stream_ends.clear()
         for alias in list(self._receiving or ()):

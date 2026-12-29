@@ -155,15 +155,56 @@ subscription to the server's `.session/analytics`, it answers their
   `report_request` is set: the PUBLISH then carries only that request, with
   no metric sets, until the server asks again or `report_request` is set
   to None;
-- a refused PUBLISH is not offered again on the session; a request with
-  a `connectionURI` is not answered;
+- a refused PUBLISH is not offered again on the session;
 - a GOAWAY on that PUBLISH's request stream naming no URI ends it with
   PUBLISH_DONE and PUBLISHes the track again on the session, its reports
   numbering on; one naming a URI ends it, not offered again, as the track
-  describes this session. A Redirect to it is a refusal.
+  describes this session.
 
 That PUBLISH is the only one a client sends in `.session`; any other
 still raises ValueError.
+
+### Reports at a collection point
+
+A request with `connectionURI`, `namespace` and `trackName` asks for the
+client's reports at that collection point
+(draft-marzot-moq-client-analytics, "Report Requests"). The client follows
+it only when it verified the server's certificate; on a session dialled
+without verification (`verify_tls=False`, the tools' `-k`) it logs one
+INFO line saying why and keeps its reports on the session, as for a
+request without `connectionURI`. It also needs `SessionAnalytics.collector`,
+`collector(uri, auth_info)` returning a session at that URI and the stack
+that gives it back; the application decides there where reports may go
+and presents `authInfo`. Without one the request is not answered.
+
+- The reports go on the track named, `%reporterId%` in a namespace field
+  replaced by `SessionAnalytics.reporter_id`, as an AnalyticsReporter
+  (`session_analytics.CollectorReports`): the `session` set and the sets
+  `metricSets` names, else every set the client has, at the longer of
+  `reportInterval` and the client's own interval. `deltaReports` is
+  ignored.
+- `sequence` goes on from the reports for the server's request so far:
+  from the session PUBLISH, which ends unless it carries the client's own
+  `report_request` (then without metric sets), and across every move.
+- A changed `metricSets` or `reportInterval` applies to the same track; a
+  request naming another URI or track moves the reports there; one
+  without `connectionURI` brings them back to a PUBLISH on the session;
+  `{}` ends them. Each ends the track at the collection point with
+  PUBLISH_DONE and gives its session back.
+- They end the same way when the client's session closes.
+- The server's SUBSCRIBE to the client's track is served alongside.
+- The collection point's REDIRECT, or GOAWAY on the track's request
+  stream, moves the track (`media.analytics.follow_move()`).
+- A REDIRECT to the client's session PUBLISH naming another track moves
+  the reports there the same way, on this session when it names no URI;
+  they stay there while the server's request stays the same. A REDIRECT
+  to the same name is a refusal.
+
+`pub_media` and `sub_media` supply `collector`: a collection point on the
+relay's host or one `--analytics-allow HOST` names (`*` for any),
+presenting `authInfo.cat` as the CAT in SETUP. A session already open to
+that URI with the same authorization, such as a catalog collector's, is
+shared. The relay does not name a collection point in its own request.
 
 `pub_media` and `sub_media` do this with `--session-analytics` (off by
 default) on every session they open to a relay, reconnects, GOAWAY moves

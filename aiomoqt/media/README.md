@@ -227,8 +227,8 @@ A collection point can move one analytics track (draft-marzot-moq-client-analyti
 Analytics"): a REQUEST_ERROR with a Redirect to its PUBLISH, or a GOAWAY on its request stream.
 Either tool goes on where it names, as the same reporter, `sequence` going on, after PUBLISH_DONE
 on the old track when it had been taken: on the same session when it names no URI (a GOAWAY then
-PUBLISHes the track again), else on a session of its own to that URI, which `sub_media` dials
-when `--analytics-allow` would let reports go there and `pub_media` only on its relay's host. A
+PUBLISHes the track again), else on a session to that URI, which either tool dials when it is on
+the relay's host or `--analytics-allow HOST` names it (`*` for any; both tools take the flag). A
 Redirect to the same session and track name is a refusal, and a reporter moved four times in a
 row without being taken stops. A plain refusal ends that track.
 
@@ -277,7 +277,10 @@ for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../
 It does not depend on the catalog and works beside `--analytics`. With
 `--session-analytics-request LIST` and `--session-analytics-request-interval MS` its reports carry
 a `reportRequest` for those of the relay's metric sets, at most that often; it reaches a relay
-that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`).
+that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`). When the relay's
+request names a collection point (`connectionURI`), the tool reports there instead, on a verified
+session only (not with `-k`) and where `--analytics-allow` permits: see
+[docs/session-analytics.md](../../docs/session-analytics.md#reports-at-a-collection-point).
 
 ## Recipes
 
@@ -384,9 +387,10 @@ Its other options:
 | `--analyze` | Measures delivery instead of writing files: latency, jitter, loss and reorder, group integrity, a playout model; `--report` writes them as CSV |
 | `--discover` | Finds the broadcast under a namespace prefix |
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
-| `--analytics auto\|off`, `--analytics-allow HOST`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
+| `--analytics auto\|off`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
 | `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
+| `--analytics-allow HOST` | A collection point host reports may go to besides the relay's own (on `pub_media` too), see [Analytics](#analytics) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
