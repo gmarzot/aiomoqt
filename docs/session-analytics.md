@@ -183,7 +183,7 @@ still raises ValueError.
 default) on every session they open to a relay, reconnects, GOAWAY moves
 and `--ha` relays included. Beside the `session`, `transport` and
 `requests` sets, their reports carry the tool's own: `pub_media`'s
-`outbound-track` and `media-source`, `sub_media`'s `inbound-track`,
+`outbound-track`, `subscription` and `media-source`, `sub_media`'s `inbound-track`,
 `subscription` and `inbound-media`, as their `--analytics` reports do
 (`aiomoqt/media/README.md`) but without `--simulate-player` values, from
 when publishing starts or the catalog's tracks are subscribed. They report

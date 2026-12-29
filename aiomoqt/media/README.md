@@ -240,13 +240,20 @@ is a final one: every set but `playback` `ended`, the `session` set `closed` wit
 `errorCode` and `reason`, a subscription still open `done`; then PUBLISH_DONE. A session the relay
 closes gets none.
 
-`outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
+`pub_media` sends an `outbound-track` set for every track it publishes, its counts zero while nobody
+takes it. `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
 went at more than one), `groupsSent`, `objectsDropped` (shed by the send lane or past the delivery
-timeout) and `streamsReset` (streams the publisher reset, not those answering the relay's
-STOP_SENDING). `subscription` has `paused`, `priority` and `groupOrder` in effect (`sub_media`
-sends no REQUEST_UPDATE), `responseTime` (none for a subscription taken from a PUBLISH),
+timeout), `streamsReset` (streams the publisher reset, not those answering the relay's
+STOP_SENDING), `objectsSentByPriority` and `objectsDroppedByPriority` (each subscription's objects
+go at one publisher priority), `subscriptions` (requests of the session being served) and
+`largestLocation`. `sub_media`'s `subscription` has `paused`, `priority` and `groupOrder` in effect
+(`sub_media` sends no REQUEST_UPDATE), `responseTime` (none for a subscription taken from a PUBLISH),
 `firstObjectTime` and `totalPauseTime`; once its subscription has ended, its set is sent once more
-with `ended`, and with `errorCode` and `reason` when a PUBLISH_DONE ended it.
+with `ended`, and with `errorCode` and `reason` when a PUBLISH_DONE ended it. `pub_media` sends a
+`subscription` set per request of the session for a media track, the relay's SUBSCRIBE or its own
+PUBLISH (`pending` until answered): `paused`, `priority` and `groupOrder` in effect; once the
+request has ended, its set is sent once more with `ended`, a refused PUBLISH's with its `errorCode`
+and `reason`. It has no `responseTime`, `firstObjectTime` or `totalPauseTime`.
 
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
 which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY

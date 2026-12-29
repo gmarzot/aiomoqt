@@ -1055,10 +1055,20 @@ def test_sub_media_playback_only_with_simulate_player():
 
 
 def _delivery(sent=0, size=0, groups=0, shed=0, expired=0, resets=0,
-              mapping=StreamMapping.PER_GROUP, priority=128):
+              mapping=StreamMapping.PER_GROUP, priority=128, largest=None):
     return _Stub(objects_sent=sent, bytes_sent=size, groups_sent=groups,
                  streams_reset=resets, mapping=mapping, priority=priority,
-                 lane=_Stub(shed=shed, expired=expired))
+                 lane=_Stub(shed=shed, expired=expired), largest=largest)
+
+
+def _peer(session, delivery=None, **kw):
+    """A published track's subscription on `session`, as a stub; by
+    default it holds no request."""
+    fields = dict(session=session, delivery=delivery, answer=None,
+                  subscribers=set(), done=False, request_id=None,
+                  forward=True, priorities={}, group_order=None)
+    fields.update(kw)
+    return _Stub(**fields)
 
 
 def test_pub_media_sets():
@@ -1067,9 +1077,9 @@ def test_pub_media_sets():
     --simulate-player."""
     session = _Session(stats={'bytes_sent': 10})
     delivery = _delivery(40, 4000, groups=4, shed=3, expired=2, resets=1,
-                         priority=2)
+                         priority=2, largest=(3, 9))
     track = _Stub(namespace='p/q', subscriptions=[
-        _Stub(session=session, delivery=delivery)])
+        _peer(session, delivery)])
     catalog = Catalog.from_dict({'version': 1, 'tracks': [
         {'name': 'video', 'packaging': 'loc', 'role': 'video',
          'codec': 'avc1.64001f', 'width': 640, 'height': 360}]})
@@ -1088,8 +1098,10 @@ def test_pub_media_sets():
         'type': 'outbound-track', 'id': 'outbound-track:1:video',
         'timestamp': 1000, 'namespace': ['p', 'q'], 'trackName': 'video',
         'sessionId': 'session:1', 'deliveryMode': 'subgroup', 'priority': 2,
-        'objectsSent': 40, 'bytesSent': 4000, 'groupsSent': 4,
-        'objectsDropped': 5, 'streamsReset': 1}
+        'objectsSent': 40, 'objectsSentByPriority': [[2, 40]],
+        'bytesSent': 4000, 'groupsSent': 4, 'objectsDropped': 5,
+        'objectsDroppedByPriority': [[2, 5]], 'streamsReset': 1,
+        'subscriptions': 0, 'largestLocation': {'group': 3, 'object': 9}}
     assert plain['media-source:1:video'] == {
         'type': 'media-source', 'id': 'media-source:1:video',
         'timestamp': 1000, 'trackId': 'outbound-track:1:video',
@@ -1106,7 +1118,7 @@ def test_pub_media_reports_go_on_after_a_track_is_removed():
     session = _Session(stats={})
     delivery = _delivery(4, 400)
     track = _Stub(namespace='p/q', subscriptions=[
-        _Stub(session=session, delivery=delivery)])
+        _peer(session, delivery)])
     pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
     m = pub_media._PubMetrics(_Stub(session=session, setup_s=None), 1, pub,
                               {})
@@ -1122,7 +1134,7 @@ def test_pub_media_outbound_counts_over_deliveries():
     nothing adds no mode or priority; deliveryMode is mixed, and priority
     left out, once objects went both ways and at two priorities."""
     session = _Session(stats={})
-    sub = _Stub(session=session, delivery=_delivery(
+    sub = _peer(session, _delivery(
         10, 1000, groups=2, shed=1, resets=1, priority=1))
     pub = _Stub(tracks={'audio': _Stub(namespace='p/q', subscriptions=[sub])},
                 catalog_track=_Stub(catalog=None))
@@ -1170,7 +1182,7 @@ async def test_pub_media_routes_are_the_endpoints_reporter(monkeypatch,
     session = _Session(stats={})
     delivery = _delivery(4, 400)
     track = _Stub(namespace='p/q', subscriptions=[
-        _Stub(session=session, delivery=delivery)])
+        _peer(session, delivery)])
     pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
     served = serve.sets
     ep.session, ep.served, ep.media = session, served, (pub, {}, {})
@@ -1729,7 +1741,9 @@ async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
     """An mp4's video and audio, two tracks on each session: each
     outbound-track, inbound-track and subscription set has its own
     delivery mode, priority, groups and stream counts, settings in effect
-    and times; both session sets their start and GOAWAY count."""
+    and times, the publisher's its subscriptions, largest Location and
+    counts by priority; both session sets their start and GOAWAY
+    count."""
     clip = _encode(tmp_path / 'c.mp4', 'mp4')
     port = _procs.free_udp_port()
     watch, _ = await _run_both(monkeypatch, reporters, port, use_quic, 22,
@@ -1748,12 +1762,23 @@ async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
         assert 0 < ot['groupsSent'] <= ot['objectsSent'], name
         assert (ot['objectsDropped'], ot['streamsReset']) == (0, 0), name
         prios.add(ot['priority'])
+        assert ot['subscriptions'] == 1, name
+        assert ot['objectsSentByPriority'] == [
+            [ot['priority'], ot['objectsSent']]], name
+        assert ot['largestLocation']['group'] >= 0, name
+        (served,) = [s for s in pub.values() if s['type'] == 'subscription'
+                     and s['trackName'] == name]
+        assert (served['trackId'], served['state'], served['paused'],
+                served['groupOrder']) == (
+            f'outbound-track:1:{name}', 'active', False, 'ascending'), name
         it = sub[f'inbound-track:1:{name}']
         assert it['deliveryMode'] == 'subgroup', name
         assert it['streamsReset'] == 0, name
         assert 0 < it['groupsCompleted'] <= it['groupsReceived'], name
     # Audio and video go at their own publisher priorities.
     assert len(prios) == 2
+    assert len({s['requestId'] for s in pub.values()
+                if s['type'] == 'subscription'}) == 2
     subscriptions = [s for s in sub.values() if s['type'] == 'subscription']
     assert sorted(s['trackId'] for s in subscriptions) == [
         'inbound-track:1:audio', 'inbound-track:1:video']

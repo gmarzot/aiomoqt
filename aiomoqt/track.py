@@ -1107,6 +1107,11 @@ class PublishedTrack(Track):
         """Its default group order, from its Track Properties (§10.5)."""
         return default_group_order(self.track_properties)
 
+    def group_order_of(self, sub) -> int:
+        """The group order in effect for the peer subscription `sub`: its
+        request's, else the track's default."""
+        return sub.group_order or self._default_order()
+
     def _fill_place(self, session, sub, order: int, start, end, largest,
                     prio: Optional[int] = None, holder=None,
                     fetch: bool = True) -> Optional[FillPlace]:

@@ -1,7 +1,8 @@
 """pub_media --analytics: the catalog's publishTracks entry asking
 subscribers for Metric Reports (draft-marzot-moq-client-analytics), its round
 trip, the flags, and every catalog through the relay over raw QUIC and
-WebTransport carrying it."""
+WebTransport carrying it; pub_media's own outbound-track and subscription
+sets."""
 import asyncio
 import contextlib
 import json
@@ -12,11 +13,15 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.media.catalog import Catalog, CatalogTrack
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests._procs import free_udp_port
+from aiomoqt.tests.test_media_analytics import (
+    _Session, _Stub, _delivery, _peer,
+)
 from aiomoqt.tests.test_pub_media_frindell import _argv
 from aiomoqt.tests.test_pub_media_service import _serve, _stop, _until, _url
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import pub_media
 from aiomoqt.track import SubscribedTrack
+from aiomoqt.types import MOQTRequestError
 
 _COLLECTOR = 'https://collector.example:4443/moq'
 
@@ -151,3 +156,159 @@ async def test_every_published_catalog_asks_for_reports(monkeypatch,
 async def test_no_publish_tracks_without_the_flags(monkeypatch):
     _, live = await _published(monkeypatch, True)
     assert all('publishTracks' not in c for c in live)
+
+
+# -- outbound-track and subscription sets --------------------------------------
+
+class _Answer:
+    """The answer to a PUBLISH, as a stub future."""
+
+    def __init__(self, result=None, done=True):
+        self._result, self._done = result, done
+
+    def done(self):
+        return self._done
+
+    def cancelled(self):
+        return False
+
+    def result(self):
+        return self._result
+
+
+def _track(*peers):
+    return _Stub(namespace='p/q', subscriptions=list(peers),
+                 group_order_of=lambda sub: sub.group_order or 1)
+
+
+def _metrics(session, tracks):
+    pub = _Stub(tracks=tracks, catalog_track=_Stub(catalog=None))
+    return pub_media._PubMetrics(_Stub(session=session), 1, pub, {})
+
+
+def test_outbound_counts_by_priority_and_largest_location():
+    """Per publisher priority, the objects each delivery sent and
+    dropped, summed over deliveries, those gone included; the largest
+    Location over them all."""
+    session = _Session(stats={})
+    one = _peer(session, _delivery(10, 100, shed=1, priority=2,
+                                   largest=(4, 1)))
+    two = _peer(session, _delivery(5, 50, expired=2, priority=7,
+                                   largest=(3, 9)))
+    m = _metrics(session, {'v': _track(one, two)})
+
+    def track(now):
+        return {s['id']: s for s in m(now)}['outbound-track:1:v']
+    first = track(1000)
+    assert (first['objectsSentByPriority'], first['objectsDroppedByPriority'],
+            first['largestLocation']) == (
+        [[2, 10], [7, 5]], [[2, 1], [7, 2]], {'group': 4, 'object': 1})
+    assert 'priority' not in first
+    # One goes; another, at priority 2, sends past it.
+    two.delivery = _delivery(3, 30, priority=2, largest=(6, 0))
+    later = track(2000)
+    assert (later['objectsSent'], later['objectsSentByPriority'],
+            later['largestLocation']) == (
+        18, [[2, 13], [7, 5]], {'group': 6, 'object': 0})
+    idle = _metrics(session, {'v': _track(_peer(session, _delivery()))})
+    quiet = {s['id']: s for s in idle(1000)}['outbound-track:1:v']
+    assert not {'objectsSentByPriority', 'objectsDroppedByPriority',
+                'largestLocation'} & set(quiet)
+
+
+def test_subscription_sets_per_request_on_two_tracks():
+    """One set per request this session made of each track: a PUBLISH
+    pending until answered, then active; a refused one ends at once with
+    its error; a request that goes ends once, done. `subscriptions`
+    counts the active ones; trackId names the track's outbound-track."""
+    session, other = _Session(stats={}), _Session(stats={})
+    video = _peer(session, _delivery(4, 40, priority=1), request_id=2,
+                  subscribers={2}, answer=_Answer(done=False), forward=0)
+    audio = _peer(session, _delivery(9, 90, priority=3),
+                  subscribers={5, 7}, priorities={5: 9}, group_order=2)
+    elsewhere = _peer(other, _delivery(1, 1), subscribers={1})
+    m = _metrics(session, {'video': _track(video, elsewhere),
+                           'audio': _track(audio)})
+
+    def sets(now):
+        return {s['id']: s for s in m(now)}
+    first = sets(1000)
+    subs = {k: v for k, v in first.items() if v['type'] == 'subscription'}
+    assert set(subs) == {'subscription:1:2', 'subscription:1:5',
+                         'subscription:1:7'}
+    assert subs['subscription:1:2'] == {
+        'type': 'subscription', 'id': 'subscription:1:2', 'timestamp': 1000,
+        'namespace': ['p', 'q'], 'trackName': 'video',
+        'sessionId': 'session:1', 'requestId': 2, 'state': 'pending',
+        'paused': True, 'priority': 128, 'groupOrder': 'ascending',
+        'trackId': 'outbound-track:1:video'}
+    assert (subs['subscription:1:5']['priority'],
+            subs['subscription:1:5']['groupOrder'],
+            subs['subscription:1:7']['priority']) == (9, 'descending', 128)
+    assert first['outbound-track:1:video']['subscriptions'] == 0
+    assert first['outbound-track:1:audio']['subscriptions'] == 2
+    video.answer = _Answer()
+    audio.subscribers.discard(7)
+    second = sets(2000)
+    assert second['subscription:1:2']['state'] == 'active'
+    assert second['outbound-track:1:video']['subscriptions'] == 1
+    gone = second['subscription:1:7']
+    assert (gone['state'], gone['ended'], gone['timestamp']) == (
+        'done', True, 2000)
+    assert 'subscription:1:7' not in sets(3000)
+    refused = _peer(session, None, request_id=8, subscribers={8},
+                    answer=_Answer(MOQTRequestError(0x10, 'no\x00')))
+    m.pub.tracks['data'] = _track(refused)
+    third = sets(4000)
+    error = third['subscription:1:8']
+    assert (error['state'], error['ended'], error['errorCode'],
+            error['reason']) == ('error', True, 0x10, 'no?')
+    assert error['trackId'] == 'outbound-track:1:data'
+    assert third['outbound-track:1:data']['subscriptions'] == 0
+    assert 'subscription:1:8' not in sets(5000)
+    # Ended by our PUBLISH_DONE: its requests end.
+    audio.done = True
+    final = sets(6000)['subscription:1:5']
+    assert final['state'] == 'done' and final['ended']
+
+
+def test_each_route_sends_its_own_final_subscription_set():
+    session = _Session(stats={})
+    peer = _peer(session, _delivery(1, 1), subscribers={3})
+    m = _metrics(session, {'v': _track(peer)})
+    view = m.view()
+    assert 'subscription:1:3' in {s['id'] for s in m(1000)}
+    assert 'subscription:1:3' in {s['id'] for s in view(1000)}
+    peer.subscribers.clear()
+    for route in (m, view):
+        (s,) = [s for s in route(2000) if s['type'] == 'subscription']
+        assert s['ended'] and s['state'] == 'done'
+        assert not [s for s in route(3000) if s['type'] == 'subscription']
+
+
+def test_an_unwatched_track_has_its_outbound_track_set():
+    """A track nobody takes: an outbound-track set with zero counts, so
+    that its media-source set names a set of the same report."""
+    session = _Session(stats={})
+    catalog = Catalog.from_dict({'version': 1, 'tracks': [
+        {'name': 'video', 'packaging': 'loc', 'role': 'video',
+         'codec': 'avc1.64001f'},
+        {'name': 'audio', 'packaging': 'loc', 'role': 'audio',
+         'codec': 'opus'}]})
+    st = pub_media._TrackStats()
+    pub = _Stub(tracks={'video': _track(_peer(session, _delivery(3, 30))),
+                        'audio': _track()},
+                catalog_track=_Stub(catalog=catalog))
+    m = pub_media._PubMetrics(_Stub(session=session), 1, pub,
+                              {'video': st, 'audio': st})
+    by_id = {s['id']: s for s in m(1000)}
+    assert by_id['outbound-track:1:audio'] == {
+        'type': 'outbound-track', 'id': 'outbound-track:1:audio',
+        'timestamp': 1000, 'namespace': ['p', 'q'], 'trackName': 'audio',
+        'sessionId': 'session:1', 'objectsSent': 0, 'bytesSent': 0,
+        'groupsSent': 0, 'objectsDropped': 0, 'streamsReset': 0,
+        'subscriptions': 0}
+    assert by_id['outbound-track:1:video']['objectsSent'] == 3
+    for s in by_id.values():
+        if s['type'] in ('media-source', 'subscription'):
+            assert s['trackId'] in by_id, s
