@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt import client as client_mod
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.analytics import CLIENT_SETS
@@ -876,6 +877,33 @@ async def test_a_connect_block_left_normally_ends_the_reports(use_quic,
     assert "reason" not in final["sets"][0]
     assert not any(s.get("ended") for r in by_uid[uids["b"]]
                    for s in r["sets"])
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_final_report_that_cannot_go_does_not_hold_the_exit(
+        use_quic, monkeypatch, caplog):
+    """A final report the session never takes: the connect() block still
+    exits within FINAL_REPORT_S and some, with one DEBUG line."""
+    write = AnalyticsTrack._write_report
+
+    async def stalled(self, out, payload):
+        if self._final is not None:
+            await asyncio.sleep(3600)
+        await write(self, out, payload)
+    with Collector() as c, capture_log(caplog), _debug():
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(_own()) as a:
+                await _Viewer(a).follow()
+                await _until(lambda: _client_reports(c))
+                monkeypatch.setattr(AnalyticsTrack, "_write_report", stalled)
+                t0 = time.monotonic()
+            took = time.monotonic() - t0
+    assert client_mod.FINAL_REPORT_S <= took < 1.5, took
+    given_up = [r for r in caplog.records
+                if "final session analytics report not sent" in r.getMessage()]
+    assert len(given_up) == 1 and given_up[0].levelno == logging.DEBUG
 
 
 def test_the_servers_reporter_id_and_session_uid_are_taken():
