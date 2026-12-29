@@ -7,6 +7,7 @@ Forward State 0 hold and its resume; reporting across a GOAWAY move."""
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import math
 import re
@@ -667,6 +668,38 @@ async def test_a_write_cut_short_never_repeats_a_sequence():
     with contextlib.suppress(asyncio.CancelledError):
         await task
     assert sent == [7] and r.sequence == 8
+
+
+async def test_a_report_refreshes_its_collectors_path_figures_first():
+    """pub_media's and sub_media's collectors refresh their sessions' path
+    figures just before each report is collected."""
+    class _Reporter(AnalyticsReporter):
+        producing = True
+    order = []
+
+    class _Collect:
+        async def refresh(self):
+            await asyncio.sleep(0)
+            order.append('refresh')
+
+        def __call__(self, now_ms):
+            order.append('collect')
+            return []
+
+    class _Out:
+        async def write(self, group, obj, payload, **kw):
+            await asyncio.sleep(3600)
+    r = _Reporter(None, 'a/%reporterId%', 'subscriber', _Collect(),
+                  reporter_id='0123456789abcdef')
+    task = asyncio.ensure_future(r.produce(_Out()))
+    while not order or order[-1] != 'collect':
+        await asyncio.sleep(0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert order == ['refresh', 'collect']
+    for metrics in (pub_media._PubMetrics, sub_media._SubMetrics):
+        assert inspect.iscoroutinefunction(metrics.refresh)
 
 
 def test_sub_media_msfts_sets_simulated():

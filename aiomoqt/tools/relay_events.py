@@ -43,6 +43,7 @@ from aiomoqt.messages import (
 from aiomoqt.messages.d18 import Setup as D18Setup
 from aiomoqt.messages.d20 import Setup as D20Setup
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
+from aiomoqt.session_metrics import refresh_path_stats
 from aiomoqt.types import (FetchType, GroupOrder, ParamType,
                            RequestErrorCode, SessionCloseCode,
                            SetupParamType, SubscribeDoneCode)
@@ -1172,12 +1173,18 @@ class RelayEvents:
     async def _report(self, final: bool) -> None:
         reports = self.reports
         detail = self.level < SESSIONS_OFF_LEVEL
+        observers = list(self.sessions.values())
+        await refresh_path_stats(
+            s for o in observers
+            if (s := o.session()) is not None and s._observer is o)
         if final and detail:
-            for o in list(self.sessions.values()):
+            # Their final sets read the figures just taken.
+            for o in observers:
                 session = o.session()
                 if (session is not None and session._observer is o
                         and o.ready):
                     o.final(session)
+            observers = list(self.sessions.values())
         generated = int(time.time() * 1000)
         self._until = time.monotonic() + SWEEP_SLICE_S
         ended, reports.ended = reports.ended, {}
@@ -1190,7 +1197,7 @@ class RelayEvents:
         viewers: set = set()
         queued: Optional[int] = 0
         sessions = 0
-        for o in list(self.sessions.values()):
+        for o in observers:
             await self.turn()
             session = o.session()
             if session is None:
