@@ -197,7 +197,8 @@ and presents `authInfo`. Without one the request is not answered.
 - They end the same way when the client's session closes.
 - The server's SUBSCRIBE to the client's track is served alongside.
 - The collection point's REDIRECT, or GOAWAY on the track's request
-  stream, moves the track (`media.analytics.follow_move()`).
+  stream, moves the track (`media.analytics.follow_move()`); to another
+  URI only when the client verified that collection point.
 - A REDIRECT to the client's session PUBLISH naming another track moves
   the reports there the same way, on this session when it names no URI;
   they stay there while the server's request stays the same. A REDIRECT
@@ -205,7 +206,8 @@ and presents `authInfo`. Without one the request is not answered.
 
 `pub_media` and `sub_media` supply `collector`: a collection point on the
 relay's host or one `--analytics-allow HOST` names (`*` for any),
-presenting `authInfo.cat` as the CAT in SETUP. A session already open to
+presenting `authInfo.cat` as the CAT in SETUP; `--ca-file FILE` verifies
+servers against that CA instead of the system's. A session already open to
 that URI with the same authorization, such as a catalog collector's, is
 shared. The relay does not name a collection point in its own request.
 

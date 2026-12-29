@@ -54,6 +54,9 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --auth-key --auth-token-file --auth-token-type
                   --client-cert --client-key (long only): the certificate
                   this end presents when it dials (mutual TLS)
+server trust      --ca-file FILE (long only), on pub_media and sub_media:
+                  the CA servers it dials are verified against, in place
+                  of the system's (add_ca_file)
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
@@ -544,6 +547,14 @@ def add_client_cert(p):
                    help='Key (PEM, unencrypted) of --client-cert')
 
 
+def add_ca_file(p):
+    """Dialers: the CA the servers they dial are verified against."""
+    p.add_argument('--ca-file', type=str, default=None, metavar='FILE',
+                   help='Verify the servers this end dials against this CA '
+                        '(PEM) instead of the system\'s; -k verifies '
+                        'nothing. Default: the system\'s')
+
+
 def add_client_auth(p):
     """A listener's client-certificate check (mutual TLS)."""
     p.add_argument('--client-ca', type=str, default=None, metavar='FILE',
@@ -562,14 +573,17 @@ def _pem_file(flag, path):
 
 
 def client_cert_kwargs(args) -> dict:
-    """MOQTClient client_cert/client_key from --client-cert/--client-key."""
+    """MOQTClient client_cert/client_key from --client-cert/--client-key,
+    and ca_file from --ca-file."""
     cert = getattr(args, 'client_cert', None)
     key = getattr(args, 'client_key', None)
+    ca = getattr(args, 'ca_file', None)
     if (cert is None) != (key is None):
         raise SystemExit("--client-cert and --client-key: give both")
+    kw = {} if ca is None else {'ca_file': _pem_file('--ca-file', ca)}
     if cert is None:
-        return {}
-    return {'client_cert': _pem_file('--client-cert', cert),
+        return kw
+    return {**kw, 'client_cert': _pem_file('--client-cert', cert),
             'client_key': _pem_file('--client-key', key)}
 
 

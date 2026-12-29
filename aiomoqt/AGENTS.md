@@ -102,7 +102,8 @@ is refused. A client with `MOQTClient.session_analytics` that follows those repo
 asked; it sends no other `.session` PUBLISH. Its `session.report_request` (tools:
 `--session-analytics-request LIST`, `--session-analytics-request-interval MS`) asks for the relay's sets.
 A server request naming a collection point (`connectionURI`) is followed only on a verified session, through
-`SessionAnalytics.collector` (the tools: within `--analytics-allow`). See `docs/session-analytics.md`.
+`SessionAnalytics.collector` (the tools: within `--analytics-allow`), as are analytics-track moves to another
+URI; `pub_media` and `sub_media --ca-file FILE` set the CA they verify against. See `docs/session-analytics.md`.
 
 ## Session UID
 

@@ -344,6 +344,7 @@ def parse_args():
     _cli.add_run(parser)
     _cli.add_interval(parser)
     _cli.add_session(parser)
+    _cli.add_ca_file(parser)
     _cli.add_keepalive(parser)
     _cli.add_session_metrics(parser)
     _cli.add_session_analytics(parser)

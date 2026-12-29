@@ -363,6 +363,19 @@ def test_session_analytics_flag_is_the_grid_group(tool):
 
 
 @pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_ca_file_is_the_grid_group(tool):
+    """--ca-file on the media tools: the grid's, long only, the system's
+    trust store by default, reaching MOQTClient as ca_file."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "ca_file"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_ca_file) == [("--ca-file",)]
+    assert acts[0].default is None
+    args = argparse.Namespace(ca_file=cli.__file__)
+    assert cli.transport_kwargs(args)["ca_file"] == cli.__file__
+    assert "ca_file" not in cli.transport_kwargs(args, listen=True)
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
 def test_session_analytics_request_flags_are_the_grid_group(tool):
     """The client's report request on the media tools: the grid's flags,
     long only, asking nothing by default."""

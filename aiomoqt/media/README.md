@@ -238,8 +238,12 @@ Either tool goes on where it names, as the same reporter, `sequence` going on, a
 on the old track when it had been taken: on the same session when it names no URI (a GOAWAY then
 PUBLISHes the track again), else on a session to that URI, which either tool dials when it is on
 the relay's host or `--analytics-allow HOST` names it (`*` for any; both tools take the flag). A
-Redirect to the same session and track name is a refusal, and a reporter moved four times in a
-row without being taken stops. A plain refusal ends that track.
+move to another URI is followed only on a session that verified the server's certificate: with
+`-k` there is one INFO line, and a GOAWAY'd track goes on where it is while a redirected one
+stops. `--ca-file FILE`, on both tools, verifies servers against that CA instead of the system's.
+A Redirect to the same session and track name is a refusal, and a reporter moved four times in a
+row without being taken stops. A plain refusal ends that track. A catalog's own `connectionURI`
+is followed with or without verification, within `--analytics-allow`.
 
 Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
@@ -400,6 +404,7 @@ Its other options:
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
 | `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
 | `--analytics-allow HOST` | A collection point host reports may go to besides the relay's own (on `pub_media` too), see [Analytics](#analytics) |
+| `--ca-file FILE` | Verify the servers it dials against this CA instead of the system's (on `pub_media` too) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv

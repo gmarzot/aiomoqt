@@ -484,6 +484,7 @@ def parse_args():
              'human output goes to stderr')
     _cli.add_run(parser)
     _cli.add_session(parser)
+    _cli.add_ca_file(parser)
     _cli.add_keepalive(parser, default=10)
     _cli.add_session_metrics(parser)
     _cli.add_session_analytics(parser)

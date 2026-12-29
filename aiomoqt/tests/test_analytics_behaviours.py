@@ -7,7 +7,6 @@ client's own report request from the media tools' flag. Raw QUIC and
 WebTransport, two tracks on one session."""
 import asyncio
 import contextlib
-import functools
 import gc
 import json
 import logging
@@ -223,10 +222,12 @@ def _session_sets(now_ms):
 
 
 @contextlib.asynccontextmanager
-async def _dial(url, use_quic):
+async def _dial(url, use_quic, ca=None):
+    """A session to `url` on localhost, verified against `ca` if given."""
     port = int(url.rsplit(':', 1)[1].strip('/'))
     client = MOQTClient('localhost', port, path='/', use_quic=use_quic,
-                        verify_tls=False, supported_drafts=22)
+                        verify_tls=ca is not None, ca_file=ca,
+                        supported_drafts=22)
     async with client.connect() as s:
         await s.client_session_init()
         yield s
@@ -237,8 +238,8 @@ class _Reporters:
     its collection point moves it; `now[name]` is the track that went on
     from the one first named `name`."""
 
-    def __init__(self, session, use_quic):
-        self.session, self.use_quic = session, use_quic
+    def __init__(self, session, use_quic, ca=None):
+        self.session, self.use_quic, self.ca = session, use_quic, ca
         self.id = analytics.new_reporter_id()
         self.now = {}
         self.ended = []
@@ -256,7 +257,8 @@ class _Reporters:
 
     async def _connect(self, uri):
         stack = contextlib.AsyncExitStack()
-        s = await stack.enter_async_context(_dial(uri, self.use_quic))
+        s = await stack.enter_async_context(_dial(uri, self.use_quic,
+                                                  self.ca))
         return s, stack
 
     def _moved(self, r):
@@ -292,18 +294,19 @@ def _seqs(reports):
 
 @requires_certs
 @_QUIC_WT
-async def test_tracks_move_to_another_collection_point(use_quic):
-    """Two tracks on one session to collection point A: A refuses the
-    first with a REDIRECT naming B and another track, and moves the second
-    to B with a GOAWAY on its request stream after two reports. Both go
-    on at B as the same reporter: the first from report 0, the second
-    numbering on from its last at A, which gets PUBLISH_DONE."""
-    async with _CollectionPoint(use_quic) as b, _CollectionPoint(
-            use_quic, plan={
+async def test_tracks_move_to_another_collection_point(pki, use_quic):
+    """Two tracks on one verified session to collection point A: A refuses
+    the first with a REDIRECT naming B and another track, and moves the
+    second to B with a GOAWAY on its request stream after two reports.
+    Both go on at B as the same reporter: the first from report 0, the
+    second numbering on from its last at A, which gets PUBLISH_DONE."""
+    ca, cert, key = pki
+    async with _CollectionPoint(use_quic, cert=cert, key=key) as b, \
+            _CollectionPoint(use_quic, cert=cert, key=key, plan={
                 'one': ('redirect', b.url, 'an/moved', 'one-b'),
                 'two': ('goaway', b.url, 2)}) as a, \
-            _dial(a.url, use_quic) as s:
-        rs = _Reporters(s, use_quic)
+            _dial(a.url, use_quic, ca) as s:
+        rs = _Reporters(s, use_quic, ca)
         try:
             await rs.start('one')
             two = await rs.start('two')
@@ -326,6 +329,41 @@ async def test_tracks_move_to_another_collection_point(use_quic):
     for report in (*first, *at_a, *at_b):
         assert report['reporter'] == {'id': rs.id}
     assert rs.ended == []
+
+
+@requires_certs
+@_QUIC_WT
+async def test_moves_to_another_uri_need_a_verified_server(pki, caplog,
+                                                          use_quic):
+    """On a session that did not verify A, A's REDIRECT and GOAWAY naming
+    B are not followed, each with one INFO line: the redirected track
+    stops, the other goes on reporting at A."""
+    ca, cert, key = pki
+    caplog.set_level(logging.INFO, logger=analytics.logger.name)
+    async with _CollectionPoint(use_quic, cert=cert, key=key) as b, \
+            _CollectionPoint(use_quic, cert=cert, key=key, plan={
+                'one': ('redirect', b.url, 'an/moved', 'one-b'),
+                'two': ('goaway', b.url, 2)}) as a, \
+            _dial(a.url, use_quic) as s:
+        rs = _Reporters(s, use_quic)
+        try:
+            one = await rs.start('one')
+            two = await rs.start('two')
+            key = (f'an/{rs.id}', 'two')
+            await _until(lambda: len(a.reports.get(key, ())) >= 4, 10)
+        finally:
+            await rs.close()
+    assert not b.publishes and key not in a.done
+    assert rs.now == {'one': one, 'two': two}
+    assert one.refused is not None and one.moved is None
+    assert two.moved is None and _seqs(a.reports[key])[:4] == [0, 1, 2, 3]
+    lines = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.INFO and 'not moved by' in r.getMessage()]
+    assert lines == [
+        f"ANALYTICS: an/{rs.id} track=one not moved by REDIRECT to {b.url}: "
+        f"the server's certificate is not verified; not reporting",
+        f"ANALYTICS: an/{rs.id} track=two not moved by GOAWAY to {b.url}: "
+        f"the server's certificate is not verified; reporting here"]
 
 
 @requires_certs
@@ -392,6 +430,15 @@ async def _watch(session, r, got):
             groups.append(group)
     await SubscribedTrack(session, r.namespace, r.trackname,
                           on_object=on).subscribe(timeout=5)
+
+
+async def _serve_pki(port, use_quic, pki):
+    """The interop relay on `port` with the PKI's certificate."""
+    relay._announced.clear()
+    relay._tracks.clear()
+    srv = relay._build_server('localhost', port, pki[1], pki[2],
+                              use_quic=use_quic, draft=22)
+    return srv, await srv.serve()
 
 
 def _second_entry(monkeypatch, **fields):
@@ -463,27 +510,30 @@ async def test_sub_media_reports_on_each_catalog_track(monkeypatch,
 
 @requires_certs
 @_QUIC_WT
-async def test_sub_media_follows_its_collection_points(monkeypatch,
+async def test_sub_media_follows_its_collection_points(monkeypatch, pki,
                                                        reporters, use_quic):
     """The catalog's two tracks name collector A: A REDIRECTs the first
     to collector B under another name and moves the second there with a
-    GOAWAY after two reports. sub_media reports on at B, as the same
-    reporter, the second numbering on."""
+    GOAWAY after two reports. sub_media, verifying them with --ca-file,
+    reports on at B, as the same reporter, the second numbering on."""
+    ca, cert, key = pki
     _second_entry(monkeypatch)
     port = _procs.free_udp_port()
     url, ns = _url(port, use_quic), f'mv/{port}'
-    async with _CollectionPoint(use_quic, prefix='mv') as b, \
-            _CollectionPoint(use_quic, prefix='mv', plan={
+    async with _CollectionPoint(use_quic, prefix='mv', cert=cert,
+                                key=key) as b, \
+            _CollectionPoint(use_quic, prefix='mv', cert=cert, key=key,
+                             plan={
                 'analytics': ('redirect', b.url, 'mv/moved', 'r'),
                 'analytics2': ('goaway', b.url, 2)}) as a:
         pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '8',
                          '--stats', '0', '--pub-ns', '-N', ns,
                          '--analytics-interval', '500',
                          '--analytics-collector', a.url)
-        sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '-N', ns,
-                         '--analyze', '-t', '6', '-i', '1', '--analytics',
-                         'auto')
-        srv, handle = await _serve(port, use_quic, 22)
+        sub_args = _argv(monkeypatch, 'sub_media', url, '--ca-file', ca,
+                         '-N', ns, '--analyze', '-t', '6', '-i', '1',
+                         '--analytics', 'auto')
+        srv, handle = await _serve_pki(port, use_quic, pki)
         try:
             pub = asyncio.ensure_future(pub_media.run(pub_args))
             await _until(lambda: relay._announced or pub.done(), 10)
@@ -509,19 +559,24 @@ async def test_sub_media_follows_its_collection_points(monkeypatch,
 
 @requires_certs
 @_QUIC_WT
-async def test_pub_media_follows_its_relays_moves(monkeypatch, reporters,
-                                                  use_quic):
+async def test_pub_media_follows_its_relays_moves(monkeypatch, pki,
+                                                  reporters, use_quic):
     """A server that takes pub_media's tracks REDIRECTs its analytics
     track to another name on the session, then moves that to collector B
-    with a GOAWAY after two reports: pub_media reports on at B as the
-    same reporter, numbering on, and ends there with PUBLISH_DONE."""
+    with a GOAWAY after two reports: pub_media, verifying the server with
+    --ca-file, reports on at B as the same reporter, numbering on, and
+    ends there with PUBLISH_DONE."""
+    ca, cert, key = pki
     ns = f'pm/{_procs.free_udp_port()}'
-    async with _CollectionPoint(use_quic, prefix='pm') as b, \
-            _CollectionPoint(use_quic, prefix='pm', plan={
+    async with _CollectionPoint(use_quic, prefix='pm', cert=cert,
+                                key=key) as b, \
+            _CollectionPoint(use_quic, prefix='pm', cert=cert, key=key,
+                             plan={
                 'analytics': ('redirect', '', f'{ns}/moved', 'a'),
                 'a': ('goaway', b.url, 2)}) as a:
-        args = _argv(monkeypatch, 'pub_media', a.url, '-k', '-t', '5',
-                     '--stats', '0', '-N', ns, '--analytics-interval', '500')
+        args = _argv(monkeypatch, 'pub_media', a.url, '--ca-file', ca,
+                     '-t', '5', '--stats', '0', '-N', ns,
+                     '--analytics-interval', '500')
         await asyncio.wait_for(pub_media.run(args), 30)
     rid = reporters[0].reporter_id
     at_a, at_b = a.reports[(f'{ns}/moved', 'a')], b.reports[(f'{ns}/moved',
@@ -965,12 +1020,10 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
     same collector shares its session there. Without --analytics-allow for
     that host they report nothing there."""
     _verified_relay(monkeypatch, pki)
-    ca = pki[0]
-    for tool in (pub_media, sub_media):
-        monkeypatch.setattr(tool, 'MOQTClient',
-                            functools.partial(MOQTClient, ca_file=ca))
     monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
-    allow = ['--analytics-allow', 'localhost'] if allowed else []
+    allow = ['--ca-file', pki[0]]
+    if allowed:
+        allow += ['--analytics-allow', 'localhost']
     async with _CollectionPoint(use_quic, prefix=('col', 'cr'), cert=pki[1],
                                 key=pki[2]) as b:
         asked = relay._report_request

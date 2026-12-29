@@ -564,8 +564,9 @@ class AnalyticsReporter(PublishedTrack):
 
     A collection point's REDIRECT or GOAWAY on the track's request
     stream sets `moved` and calls `on_moved(reporter)` once; follow_move()
-    goes on there. A refused or redirected track stops reporting; one
-    sent a GOAWAY reports until it is ended."""
+    goes on there. One naming another URI is followed only on a session
+    that verified the server's certificate. A refused or redirected track
+    stops reporting; one sent a GOAWAY reports until it is ended."""
 
     def __init__(self, session, namespace: str, role: str, collect: Collect,
                  track: str = DEFAULT_TRACK,
@@ -697,7 +698,8 @@ class AnalyticsReporter(PublishedTrack):
         redirect = getattr(reply, 'redirect', None)
         move = None if redirect is None else redirect_move(redirect)
         if move is not None and (move.uri or self._renames(move)):
-            self._move(move)
+            if self._followable(move):
+                self._move(move)
             self.close()
             return
         logger.info(f"ANALYTICS: {self._log_name} refused, not reporting: "
@@ -711,7 +713,21 @@ class AnalyticsReporter(PublishedTrack):
     def _on_goaway(self, session, msg, request_id: int) -> None:
         """A GOAWAY on the PUBLISH's request stream: go on at its New
         Session URI, or on this session when it has none."""
-        self._move(Move('GOAWAY', msg.new_session_uri or ''))
+        move = Move('GOAWAY', msg.new_session_uri or '')
+        if self._followable(move):
+            self._move(move)
+
+    def _followable(self, move: Move) -> bool:
+        """False, with one INFO line, for a move to another URI from a
+        server this session did not verify: the draft follows those only
+        from an authenticated peer."""
+        if not move.uri or self.session._verified_server():
+            return True
+        logger.info(f"ANALYTICS: {self._log_name} not moved by {move.why} "
+                    f"to {move.uri}: the server's certificate is not "
+                    f"verified; " + ("reporting here" if move.why == 'GOAWAY'
+                                     else "not reporting"))
+        return False
 
     def _move(self, move: Move) -> None:
         if self.moved is not None:
