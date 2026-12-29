@@ -65,6 +65,9 @@ Members the relay cannot measure as defined are absent.
 
 - The transport counters are those of the connection's current path. On a
   new path they start over, under a new set id (`transport:N:2`).
+- The transport figures are taken for each report, just before it is built;
+  the set's `timestamp` is when picoquic took them. If they do not come
+  within 20 ms, the report carries the last ones, with their own time.
 - A subscription that ends while the session goes on is reported once
   more, with its track set, in the next report: `ended`, `state` `done`
   (an UNSUBSCRIBE, or PUBLISH_DONE TRACK_ENDED, SUBSCRIPTION_ENDED or
