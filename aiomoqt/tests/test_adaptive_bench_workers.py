@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.tools import adaptive_bench as ab
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.types import MOQTRequestError
@@ -444,6 +445,51 @@ async def test_slot_counts_a_refusal_until_it_subscribes(monkeypatch):
     assert seen[0]['refusing'] and seen[0]['refused'] == 1
     assert seen[0]['refused_reason'] == 'relay overloaded'
     assert state['refused'] == 1 and not state['refusing']
+
+
+async def test_a_viewer_is_one_reporter_until_its_slot_cycles(monkeypatch):
+    """A slot serving its own `.session/analytics` reports as one viewer
+    across reopened sessions; a cycle brings the next viewer, a reporter
+    of its own."""
+    stop = asyncio.Event()
+    state = workers.new_slot_state(workers.new_join_tally())
+    serving = []
+
+    class Client(_Client):
+        def __init__(self, *args, **kwargs):
+            self.session_analytics = None
+            serving.append(self)
+
+        async def __aenter__(self):
+            if len(serving) == 2:
+                state['cycle'] = True
+            elif len(serving) == 3:
+                stop.set()
+            session = _Session()
+            session._analytics_track = session._analytics_offer = None
+            return session
+
+    class Track:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def subscribe(self, **kwargs):
+            pass
+
+        async def wait_closed(self):
+            # The first session's track ends: the slot reopens.
+            if len(serving) != 1:
+                await asyncio.sleep(3600)
+
+    monkeypatch.setattr(workers, 'viewer_client', lambda *a: Client())
+    monkeypatch.setattr(workers, 'SubscribedTrack', Track)
+    monkeypatch.setattr(workers, 'SELF_HEAL_BACKOFF_S', 0.0)
+    config = dict(namespace='ns', trackname='t', serve_session_analytics=1.0)
+    await asyncio.wait_for(workers._slot_supervisor(
+        config, None, stop, workers.new_viewer_stats(config), state, 0), 5)
+    first, again, cycled = (c.session_analytics for c in serving)
+    assert first is again and cycled is not first
+    assert isinstance(cycled, SessionAnalytics)
 
 
 async def test_a_track_not_yet_published_is_not_a_refusal(monkeypatch):

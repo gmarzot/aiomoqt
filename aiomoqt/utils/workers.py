@@ -484,7 +484,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     config 'session_analytics': each session, once subscribed, also
     follows the relay's `.session/analytics` into state['reports'].
     config 'serve_session_analytics' (seconds): each session serves its
-    own; served_reports(state) counts them.
+    own; served_reports(state) counts them. A viewer is one reporter
+    across its sessions; a cycled slot's next viewer is another.
     """
     if initial_delay > 0:
         try:
@@ -551,6 +552,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                 return None
         return None
 
+    reports = SessionAnalytics(interval=serve) if serve else None
     while not stop_ev.is_set():
         state['active'] = False
         redial = False
@@ -558,9 +560,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         followed = None
         try:
             client = viewer_client(config, relay, shared)
-            if serve:
-                # One per viewer: each reports under its own reporter id.
-                client.session_analytics = SessionAnalytics(interval=serve)
+            if reports is not None:
+                client.session_analytics = reports
             async with client.connect() as session:
                 if serve:
                     state['session'] = session
@@ -622,6 +623,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         join_fail(state)
         if redial:
             stats = renew_stats(state, stats)
+            if reports is not None:
+                reports = SessionAnalytics(interval=serve)
             continue
         state['reopened'] += 1
         # Self-heal: brief backoff, then reopen this slot. Interruptible
