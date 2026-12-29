@@ -352,7 +352,8 @@ class AnalyticsOffer(AnalyticsTrack):
     def _measure(self, session: Any, now_ms: int) -> List[Dict[str, Any]]:
         # Made only once asked: no request now is a withdrawn one. While
         # the reports go to a collection point it carries only our request.
-        if self._request is None or session._analytics_remote is not None:
+        if (self._request is None
+                or getattr(session, "_analytics_remote", None) is not None):
             return []
         return super()._measure(session, now_ms)
 

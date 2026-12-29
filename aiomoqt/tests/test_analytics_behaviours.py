@@ -884,6 +884,7 @@ async def test_an_unverified_server_is_not_followed(monkeypatch, pki,
     saying why, however often it is asked."""
     _verified_relay(monkeypatch, pki)
     hook = _Hook(use_quic, pki[0])
+    caplog.set_level(logging.INFO, logger=control_log.name)
     control_log.addHandler(caplog.handler)
     try:
         async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
