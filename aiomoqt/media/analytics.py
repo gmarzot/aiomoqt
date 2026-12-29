@@ -235,8 +235,11 @@ def session_set(session, now_ms: int, setup_s: Optional[float] = None,
                 role: Optional[str] = None,
                 session_uid: Optional[int] = None,
                 lifetime: bool = False) -> Dict[str, Any]:
-    """`lifetime`: with `startedAt` and `goawayCount`."""
+    """`lifetime`: with `startedAt` and `goawayCount`. `setup_s` None:
+    the session's own `setup_time`."""
     draft = getattr(session, 'negotiated_draft', None)
+    if setup_s is None:
+        setup_s = getattr(session, 'setup_time', None)
     closed = getattr(session, '_close_err', None) is not None
     return metric_set(
         'session', id_, now_ms, role=role, transportId=transport_id,

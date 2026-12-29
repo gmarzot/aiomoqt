@@ -56,11 +56,13 @@ Members the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session:N` | `state` (`established`, or `draining` after GOAWAY), `sessionUid`; with `transport:N` also `role` (`server`), `transportId`, `version`, `binding` |
+| `session:N` | `role` (`server`), `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `setupTime`, `sessionUid`; with `transport:N` also `transportId` |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
 | `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (their payload), `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime`, `deliveryStallThreshold` |
 
+- `setupTime` is the seconds from the connection's start, when the relay
+  first heard of it, to MoQT setup complete.
 - The transport counters are those of the connection's current path. On a
   new path they start over, under a new set id (`transport:N:2`).
 - The transport figures are taken for each report, just before it is built;
@@ -141,9 +143,14 @@ is refused. When the relay stops collecting from a session by PUBLISH
 ## A client's own track
 
 A client serving its own track (`MOQTClient.session_analytics`, a
-`SessionAnalytics`) leaves `relay` out of its reporter. Its `session` set
-also has `startedAt` (when MoQT setup completed) and `goawayCount`
-(GOAWAYs received); the relay's has neither here, as its `--otlp`
+`SessionAnalytics`) leaves `relay` out of its reporter, as does any server
+but aiomoqt-relay (`SessionAnalytics.relay`). Sessions that share
+one `SessionAnalytics` are one reporter, each numbered N from 1 as its
+track is first made; `reporter_id` and `session_number` (a
+`session_analytics.SessionNumbers`) share the reporter with other reports.
+Its `session` set has `setupTime` from the connection's start, and also
+`startedAt` (when MoQT setup completed) and `goawayCount` (GOAWAYs
+received); the relay's has neither of these two here, as its `--otlp`
 reports carry them. A client sends no final sets when its session ends.
 If it follows the server's reports, with an object handler on its
 subscription to the server's `.session/analytics`, it answers their
@@ -218,9 +225,10 @@ and `--ha` relays included. Beside the `session`, `transport` and
 `outbound-track` and `media-source`, `sub_media`'s `inbound-track`,
 `subscription` and `inbound-media`, as their `--analytics` reports do
 (`aiomoqt/media/README.md`) but without `--simulate-player` values, from
-when publishing starts or the catalog's tracks are subscribed. Each
-session is a reporter of its own, its set ids carrying N = 1. The catalog
-route (`--analytics`) is separate; both can be on.
+when publishing starts or the catalog's tracks are subscribed. They report
+as the reporter of their `--analytics` reports, with its id (pub_media's
+one per relay URL), each session numbered N from 1 alike on both routes.
+With both on, a session's sets carry the same counts on each route.
 
 With `--session-analytics-request LIST` (metric set types) and
 `--session-analytics-request-interval MS`, either tool sets

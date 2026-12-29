@@ -584,6 +584,13 @@ class _MOQTSessionMixin:
     goaways_received = 0
     # When MoQT setup completed, ms since the epoch.
     started_at: Optional[int] = None
+    # Seconds from the connection's start (monotonic _connect_started) to
+    # MoQT setup complete.
+    setup_time: Optional[float] = None
+    _connect_started: Optional[float] = None
+    # The session's N in this end's Metric Report set ids, once given
+    # (session_analytics.SessionNumbers).
+    analytics_number: Optional[int] = None
     # Track alias -> callback() at the first object delivered to its
     # handler; see _on_first_object().
     _first_object_hooks: Optional[Dict[int, Callable]] = None
@@ -674,6 +681,7 @@ class _MOQTSessionMixin:
 
     def __init__(self, *args, session: 'MOQTPeer', **kwargs):
         super().__init__(*args, **kwargs)
+        self._connect_started = time.monotonic()
         self._session: MOQTPeer = session  # backref to session object with config
         if getattr(session, 'admission', None) is not None:
             self._admit_request = _ADMISSION_PENDING
@@ -5491,6 +5499,9 @@ class _MOQTSessionMixin:
 
     def _on_setup_complete(self) -> None:
         self.started_at = int(time.time() * 1000)
+        if self._connect_started is not None:
+            self.setup_time = round(
+                time.monotonic() - self._connect_started, 6)
         cn = self._peer_cn()
         self._note_peer_address()
         addr = self._peer_addr

@@ -32,7 +32,7 @@ from aiomoqt.media.sources import AnnexBAssembler, Mp4Reader
 from aiomoqt.messages import Publish, RequestError, RequestOk, Subscribe
 from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.request_stats import RequestStats
-from aiomoqt.session_analytics import AnalyticsTrack
+from aiomoqt.session_analytics import AnalyticsTrack, SessionNumbers
 from aiomoqt.tests import _procs
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import Collector
@@ -51,6 +51,7 @@ from aiomoqt.tools.relay_client_reports import PUBLISH
 from aiomoqt.track import (ReceiveTally, SubscribedTrack, TrackEnd,
                            TrackEndKind)
 from aiomoqt.context import profile_for
+from aiomoqt.utils.url import parse_relay_url
 from aiomoqt.types import ParamType, SubscribeDoneCode
 
 _PUB_SETS = {'session', 'transport', 'requests', 'outbound-track',
@@ -429,7 +430,7 @@ def _msfts_metrics(simulate):
     loss, lateness, repair and repeats."""
     order = MediaOrder()
     order.skipped_objects, order.lost_late, order.late_fetched = 1, 1, 1
-    session = _Session(session_uid=0xfedcba9876543210,
+    session = _Session(session_uid=0xfedcba9876543210, setup_time=0.25,
                        stats={'rtt': 20_000, 'rtt_sample': 20_000,
                               'lost': 0})
     track = _Stub(order=order, repair_s=0.5, repairs=1, repaired=2,
@@ -445,7 +446,7 @@ def _msfts_metrics(simulate):
                   last=123)
     lane = _Stub(name='program-1', player=_Stub(
         _jitter=2_500_000.0, buffer_ms=300, model=model))
-    m = sub_media._SubMetrics(session, 2, 0.25, sub, lane, simulate)
+    m = sub_media._SubMetrics(session, 2, sub, lane, simulate)
     # Counted from here on.
     order.skipped_objects, order.lost_late, order.late_fetched = 4, 3, 2
     track.repairs, track.repaired = 5, 8
@@ -500,8 +501,8 @@ def _swap_metrics(feeds=None):
                   publish_done=None)
     sub = _Stub(catalog=None, tracks={'live': track}, feeds=feeds,
                 namespace='c/f')
-    m = sub_media._SubMetrics(session, 1, None, sub, _Stub(name='live',
-                                                            player=None))
+    m = sub_media._SubMetrics(session, 1, sub,
+                              _Stub(name='live', player=None))
     return m, sub, track, session
 
 
@@ -587,10 +588,60 @@ def test_sub_media_error_code_is_numbered_as_the_draft_numbers_it(draft,
         expired)
 
 
+def test_sub_media_session_route_is_the_runs_reporter(monkeypatch):
+    """--session-analytics serves each relay session as the run's reporter,
+    the session numbered once for both routes."""
+    args = _argv(monkeypatch, 'sub_media', 'moqt://localhost:1/',
+                 '--session-analytics')
+    numbers = SessionNumbers()
+    served = args.served_sets = sub_media._ServedSets('0123456789abcdef',
+                                                      numbers)
+    serve = sub_media._client(args, args.url)[1].session_analytics
+    assert serve.reporter_id == '0123456789abcdef'
+    assert serve.session_number is numbers
+    m, sub, track, session = _swap_metrics()
+    served.start(sub, m.lane)
+    other = _Session()
+    assert numbers(other) == 1
+    counts = served.metrics(session)
+    assert counts is served.metrics(session) and counts.n == 2
+    assert serve.session_number(session) == 2
+
+
+def test_sub_media_routes_read_the_same_counts():
+    """--analytics with --session-analytics reads the session route's
+    counts: the same ids and counters on both, each route with its own
+    final set."""
+    m, sub, track, session = _swap_metrics()
+    track.__dict__.update(_subscribed(6).__dict__)
+    served = sub_media._ServedSets('0123456789abcdef', SessionNumbers())
+    served.start(sub, m.lane)
+    counts = served.metrics(session)
+    catalog = counts.view(simulate=True)
+    served.record('live', 0, 0, 10, 0)
+    served.record('live', 0, 1, 10, 0)
+
+    def sets(route, now):
+        return {s['id']: s for s in (route.media_sets(now))}
+    for route in (counts, catalog):
+        assert sets(route, 1000)['inbound-track:1:live']['objectsReceived'] \
+            == 2
+    assert [s['id'] for s in catalog(1000)][:2] == ['session:1',
+                                                     'transport:1']
+    served.restart('live')
+    served.record('live', 0, 0, 10, 0)
+    assert sets(catalog, 1500)['inbound-track:1:live']['objectsReceived'] \
+        == 3
+    track.end = TrackEnd(TrackEndKind.DONE, 0x4, 'gone')
+    for route in (counts, catalog):
+        assert sets(route, 2000)['subscription:1:6']['ended'] is True
+        assert 'subscription:1:6' not in sets(route, 3000)
+
+
 def test_sub_media_served_sets_tell_datagrams_from_streams():
     """--session-analytics counts each object's way in as --analytics
     does."""
-    served = sub_media._ServedSets()
+    served = sub_media._ServedSets('0123456789abcdef', SessionNumbers())
     inbound = analytics.InboundCounters()
     served._metrics = {object(): _Stub(inbound=inbound)}
     served.record('d', 1, 0, 100, None)
@@ -806,8 +857,7 @@ class _Player:
         for t in self.sub.tracks.values():
             t.session = self.session
         self.metrics = sub_media._SubMetrics(
-            self.session, n, None, self.sub, self.lane, self.simulate,
-            self.pb)
+            self.session, n, self.sub, self.lane, self.simulate, self.pb)
 
     def video(self, i, recv_us=None):
         """Frame i, captured i frames after _T0; by default it arrives
@@ -1035,6 +1085,55 @@ def test_pub_media_outbound_counts_over_deliveries():
     assert (three['objectsSent'], three['groupsSent']) == (15, 7)
 
 
+async def test_pub_media_routes_are_the_endpoints_reporter(monkeypatch,
+                                                          capsys):
+    """--session-analytics serves each session as the endpoint's
+    reporter, numbered once for both routes; --analytics reads the
+    session route's counts."""
+    made = []
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            made.append(self)
+            self.session_analytics = None
+
+        def connect(self):
+            raise OSError('no relay')
+    monkeypatch.setattr(pub_media, 'MOQTClient', _Client)
+    args = _pub(monkeypatch, '--session-analytics', '--analytics')
+    url = 'moqt://localhost:1/'
+    ep = pub_media._Endpoint(url, parse_relay_url(url), args, False)
+    assert await ep._dial(url, parse_relay_url(url)) is None
+    serve = made[0].session_analytics
+    assert serve.reporter_id == ep.reporter_id
+    assert serve.session_number is ep.numbers
+    assert 'no relay' in capsys.readouterr().out
+    session = _Session(stats={})
+    delivery = _delivery(4, 400)
+    track = _Stub(namespace='p/q', subscriptions=[
+        _Stub(session=session, delivery=delivery)])
+    pub = _Stub(tracks={'live': track}, catalog_track=_Stub(catalog=None))
+    served = serve.sets
+    ep.session, ep.served, ep.media = session, served, (pub, {}, {})
+    assert ep.numbers(_Session()) == 1
+    counts = served.metrics(session, serve.session_number(session))
+    assert counts is served.metrics(session, 2) and counts.n == 2
+    started = []
+
+    async def start(r):
+        started.append(r)
+    monkeypatch.setattr(analytics.AnalyticsReporter, 'start', start)
+    await pub_media._start_analytics(ep, pub, {}, args, {})
+    (r,) = started
+    delivery.objects_sent = 9
+    on_catalog = {s['id']: s for s in r.collect(1000)}
+    on_session = {s['id']: s for s in served(session, 2, 1000)}
+    assert on_catalog['outbound-track:2:live'] == \
+        on_session['outbound-track:2:live']
+    assert on_catalog['outbound-track:2:live']['objectsSent'] == 9
+    assert 'session:2' in on_catalog
+
+
 def _counted():
     """A client's counts: a SUBSCRIBE refused, a PUBLISH taken."""
     stats = RequestStats(is_client=True)
@@ -1060,8 +1159,8 @@ def test_both_builders_report_the_sessions_requests():
 
     def sub(session):
         return sub_media._SubMetrics(
-            session, 3, None, _Stub(catalog=None, tracks={}, feeds=None,
-                                    namespace='c/f'),
+            session, 3, _Stub(catalog=None, tracks={}, feeds=None,
+                              namespace='c/f'),
             _Stub(name=None, player=None))
     for make in (pub, sub):
         got = _requests(make(_Session(request_stats=_counted()))(1000))
@@ -1839,11 +1938,12 @@ _SERVED_SUB = {'session', 'transport', 'requests', 'inbound-track',
     (True, True), (False, True), (True, False)],
     ids=['quic', 'wt', 'quic-off'])
 async def test_session_analytics_reach_the_relays_collector(
-        monkeypatch, use_quic, flag):
+        monkeypatch, reporters, use_quic, flag):
     """pub_media and sub_media --session-analytics PUBLISH their
     `.session/analytics` at the request in the relay's reports
     (--collect-session-analytics publish), with their own sets beside the
-    session's; without the flag the relay gets nothing from them."""
+    session's, as the reporter of their --analytics reports; without the
+    flag the relay gets nothing from them."""
     monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
     extra = ['--session-analytics'] if flag else []
     with Collector() as c:
@@ -1855,10 +1955,10 @@ async def test_session_analytics_reach_the_relays_collector(
             # The relay would pick d16, which has no `.session` tracks.
             pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
                              '22', '-t', '6', '--stats', '0', '--pub-ns',
-                             '-N', ns, *extra)
+                             '-N', ns, '--analytics', *extra)
             sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
                              '22', '-N', ns, '--analyze', '-t', '4', '-i',
-                             '1', *extra)
+                             '1', '--analytics', 'auto', *extra)
             pub = asyncio.ensure_future(pub_media.run(pub_args))
             try:
                 await _until(lambda: relay._announced or pub.done(), 10)
@@ -1879,14 +1979,14 @@ async def test_session_analytics_reach_the_relays_collector(
         assert 'relay' not in report['reporter']
         by_session.setdefault(at['relay.session.id'], []).append(report)
     assert len(by_session) == 2, by_session.keys()
-    kinds, sets = {}, {}
+    kinds, sets, ids = {}, {}, {}
     for got in by_session.values():
         types = set().union(*({s['type'] for s in r['sets']} for r in got))
         kind = 'pub' if 'media-source' in types else 'sub'
         kinds[kind] = types
         sets[kind] = {s['id']: s for r in got for s in r['sets']}
-        assert all(r['reporter']['id'] == got[0]['reporter']['id']
-                   for r in got)
+        ids[kind] = got[0]['reporter']['id']
+        assert all(r['reporter']['id'] == ids[kind] for r in got)
     assert _SERVED_PUB <= kinds['pub'], kinds
     assert _SERVED_SUB <= kinds['sub'], kinds
     assert not {'inbound-track', 'inbound-media'} & kinds['pub']
@@ -1894,3 +1994,7 @@ async def test_session_analytics_reach_the_relays_collector(
     assert sets['pub']['media-source:1:audio']['codec'] == 'pcm-s16'
     assert sets['pub']['outbound-track:1:audio']['namespace'] == ['sa', str(port)]
     assert sets['sub']['inbound-track:1:audio']['objectsReceived'] > 0
+    # Each tool is one reporter on both routes, its session numbered alike.
+    assert ids == {r.role[:3]: r.reporter_id for r in reporters}
+    for kind in ('pub', 'sub'):
+        assert {i.split(':')[1] for i in sets[kind]} == {'1'}

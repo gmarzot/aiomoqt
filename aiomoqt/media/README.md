@@ -245,11 +245,12 @@ A Redirect to the same session and track name is a refusal, and a reporter moved
 row without being taken stops. A plain refusal ends that track. A catalog's own `connectionURI`
 is followed with or without verification, within `--analytics-allow`.
 
-Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
+Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1, the same
+on its `--session-analytics` reports: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
 `requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
 `outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
-the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `setupTime` (from the connection's start), `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
 track carry its `namespace` and `trackName`. No final sets go when a session ends.
 
 `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
