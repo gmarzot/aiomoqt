@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A client's reports at a collection point (a server's `reportRequest` with `connectionURI`) end with a final report there, every set `ended`, when the client ends its session with `session.end_analytics()` (a `MOQTClient.connect()` block left normally), as its `.session/analytics` does; they ended with PUBLISH_DONE alone.
 - `sub_media --analytics auto` reports on every analytics track a catalog declares, each with its own interval, sets, collector and `sequence`, as one reporter (`media.analytics.find_requests`); it reported on the first only.
 - Analytics tracks follow a collection point's REDIRECT, and its GOAWAY on the track's request stream, as the same reporter with `sequence` going on (`AnalyticsReporter.moved`, `on_moved`, `media.analytics.follow_move`; pub_media and sub_media), and a client's `.session/analytics` PUBLISHes again after a GOAWAY naming no URI; a REDIRECT stopped the reports and a request GOAWAY was ignored.
 - `pub_media` and `sub_media --session-analytics-request LIST` and `--session-analytics-request-interval MS` ask the relay for those of its metric sets (the `reportRequest` of their `.session/analytics` reports).

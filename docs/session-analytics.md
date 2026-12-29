@@ -214,9 +214,12 @@ and presents `authInfo`. Without one the request is not answered.
   without `connectionURI` brings them back to a PUBLISH on the session;
   `{}` ends them. Each ends the track at the collection point with
   PUBLISH_DONE and gives its session back.
-- They end the same way when the client's session closes. A
-  collection-point track, moved or ended, sends no final report;
-  `end_analytics()` sends it on the client's session track only.
+- `end_analytics()` (a `connect()` block left normally) ends them with
+  a final report there as on the session track, every set `ended`, then
+  PUBLISH_DONE, delivered on the collection point's session before it
+  is given back, within the same 1 s. A session that closes otherwise
+  ends them with PUBLISH_DONE alone, and a move or a changed request
+  sends no final report, as their sets go on.
 - The server's SUBSCRIBE to the client's track is served alongside.
 - The collection point's REDIRECT, or GOAWAY on the track's request
   stream, moves the track (`media.analytics.follow_move()`); to another

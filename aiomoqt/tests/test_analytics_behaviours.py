@@ -325,6 +325,7 @@ async def test_tracks_move_to_another_collection_point(pki, use_quic):
     assert _seqs(at_b)[0] == two.sequence > _seqs(at_a)[-1]
     assert _seqs(at_b) == sorted(set(_seqs(at_b)))
     assert key in a.done
+    _never_ended(at_a)
     assert (f'an/{rs.id}', 'one') not in a.reports
     for report in (*first, *at_a, *at_b):
         assert report['reporter'] == {'id': rs.id}
@@ -877,6 +878,9 @@ async def test_reports_go_where_the_servers_request_names(monkeypatch, pki,
     assert _seqs(at_two)[0] > _seqs(at_one)[-1]
     seqs = [*before, *_seqs(at_one), *_seqs(at_two), *after]
     assert seqs == sorted(set(seqs))
+    # Moved, a track sends no final report: its sets go on.
+    _never_ended(at_one)
+    _never_ended(at_two)
 
 
 @requires_certs
@@ -884,9 +888,9 @@ async def test_reports_go_where_the_servers_request_names(monkeypatch, pki,
 async def test_collection_point_track_ends_with_the_session(monkeypatch,
                                                            pki, use_quic):
     """The relay SUBSCRIBEs to the client's track and asks for its reports
-    at B too: both get them. The client session closing ends the track at
-    B with PUBLISH_DONE and gives B's session back; raw QUIC leaves no
-    cyclic garbage."""
+    at B too: both get them. The client leaving its session normally sends
+    B one final report, every set ended, then PUBLISH_DONE, and gives B's
+    session back; raw QUIC leaves no cyclic garbage."""
     _verified_relay(monkeypatch, pki)
     ca = pki[0]
     garbage = Counter()
@@ -928,10 +932,59 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
                     gc.garbage.clear()
                     gc.enable()
     assert key in b.done and not hook.pool._open
+    _ends_once(b.reports[key])
     if use_quic:
         # A WT client session the server closes stays in a cycle with its
         # reports, with or without this.
         assert not garbage, garbage.most_common(12)
+
+
+def _ends_once(reports):
+    """The last report ends every set, with the session closed; no report
+    before it ends any."""
+    *before, last = reports
+    assert before and last['sets']
+    assert all(s.get('ended') for s in last['sets']), last['sets']
+    assert {s['state'] for s in last['sets'] if s['type'] == 'session'} == {
+        'closed'}
+    assert not any(s.get('ended') for r in before for s in r['sets'])
+
+
+def _never_ended(reports):
+    assert reports
+    assert not any(s.get('ended') for r in reports for s in r['sets'])
+
+
+@requires_certs
+@_QUIC_WT
+async def test_a_session_left_by_an_error_sends_no_final_sets(monkeypatch,
+                                                              pki, use_quic):
+    """A connect() block left by an exception: the collection point gets
+    PUBLISH_DONE and no final report."""
+    _verified_relay(monkeypatch, pki)
+    ca = pki[0]
+    hook = _Hook(use_quic, ca)
+    own = SessionAnalytics(interval=0.2, collector=hook)
+    async with _CollectionPoint(use_quic, prefix='col', cert=pki[1],
+                                key=pki[2]) as b:
+        with Collector() as c:
+            async with _relay(c, monkeypatch, use_quic, serve=True,
+                              mode=PUBLISH, interval=0.2) as (_, connect):
+                key = None
+                with pytest.raises(RuntimeError):
+                    async with _client(connect.server.port, use_quic, own,
+                                       ca) as a:
+                        end = _end(connect, a)
+                        await _until(lambda: end._analytics_publish
+                                     is not None, 6)
+                        end.report_request = _at(b, 'err')
+                        key = (f'col/{own.reporter_id}', 'err')
+                        await _until(lambda: len(b.reports.get(key, ()))
+                                     >= 2, 8)
+                        raise RuntimeError('left')
+                await _until(lambda: key in b.done and not hook.pool._open,
+                             6)
+    _never_ended(b.reports[key])
 
 
 @requires_certs
@@ -1020,10 +1073,12 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
                                                        use_quic, allowed):
     """pub_media and sub_media --session-analytics, verifying the relay,
     PUBLISH their reports at the collection point its request names, each
-    under its own id with its own sets; sub_media's catalog track to the
-    same collector shares its session there. Without --analytics-allow for
-    that host they report nothing there."""
+    under its own id with its own sets; sub_media's two catalog tracks to
+    the same collector share its session there. On exit each of those
+    tracks sends its final report once. Without --analytics-allow for that
+    host they report nothing there."""
     _verified_relay(monkeypatch, pki)
+    _second_entry(monkeypatch)
     monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
     allow = ['--ca-file', pki[0]]
     if allowed:
@@ -1079,7 +1134,10 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
         'pub'][1]
     assert {'session', 'transport', 'requests', 'inbound-track',
             'subscription'} <= kinds['sub'][1]
-    catalog = [k for k in b.reports if k[1] == 'analytics']
-    assert len(catalog) == 1
+    catalog = [k for k in b.reports if k[1].startswith('analytics')]
+    assert sorted(k[1] for k in catalog) == ['analytics', 'analytics2']
     sub_route = next(k for k in routes if k[0].endswith(kinds['sub'][0]))
-    assert b.sessions[catalog[0]] == b.sessions[sub_route]
+    assert (b.sessions[catalog[0]] == b.sessions[catalog[1]]
+            == b.sessions[sub_route])
+    for key in (*routes, *catalog):
+        _ends_once(b.reports[key])
