@@ -1,9 +1,12 @@
 """aiomoqt-relay --gc-freeze: the heap is frozen every period, one full pass
 reclaims frozen cycles once the relay has had no subscriber for a while, and
 sessions frozen while open are still freed when they close (raw QUIC and
-WT, session analytics both ways)."""
+WT, session analytics both ways). --malloc-trim: glibc's malloc_trim runs
+each period on a worker thread, one INFO line each."""
 import asyncio
 import gc
+import logging
+import threading
 import weakref
 from types import SimpleNamespace
 
@@ -61,6 +64,42 @@ async def test_freezes_each_period_and_reclaims_once_per_idle_spell(
     # A subscriber: freezes only; idle again: one more full pass.
     assert set(watched) == {"freeze"}
     assert again.count("unfreeze") == again.count("collect") == 1
+
+
+async def test_malloc_trim_runs_each_period_off_the_loop_thread(
+        monkeypatch, caplog):
+    calls = []
+
+    def trim(pad):
+        calls.append((pad, threading.get_ident()))
+        return 1
+
+    rss = iter([200 << 20, 150 << 20] * 50)
+    monkeypatch.setattr(relay, "_resident_memory", lambda: next(rss))
+    caplog.set_level(logging.INFO, logger=relay.logger.name)
+    task = asyncio.create_task(relay._malloc_trimmer(0.01, trim))
+    try:
+        await _until(lambda: len(calls) >= 3)
+    finally:
+        task.cancel()
+    assert {pad for pad, _ in calls} == {0}
+    assert threading.get_ident() not in {tid for _, tid in calls}
+    lines = [r.getMessage() for r in caplog.records
+             if "malloc_trim" in r.getMessage()]
+    assert len(lines) >= 3
+    assert lines[0].startswith("RELAY gc: malloc_trim ")
+    assert lines[0].endswith(" ms, RSS 200 -> 150 MB")
+
+
+@pytest.mark.skipif(relay._malloc_trim_fn() is None,
+                    reason="no glibc malloc_trim")
+def test_malloc_trim_is_glibcs():
+    assert relay._malloc_trim_fn()(0) in (0, 1)
+
+
+def test_malloc_trim_flag():
+    assert relay.parse_args(["--malloc-trim", "300"]).malloc_trim == 300
+    assert relay.parse_args([]).malloc_trim == 0
 
 
 @requires_certs

@@ -170,6 +170,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 import contextlib
 import copy
+import ctypes
 from fnmatch import fnmatchcase
 import datetime
 import faulthandler
@@ -7454,6 +7455,13 @@ def parse_args(argv=None):
                              f"after {GC_IDLE_COLLECT_S:g} s without a "
                              "subscriber, one full pass reclaims any cycle "
                              "a freeze kept. 0 = off (default).")
+    parser.add_argument("--malloc-trim", type=float, default=0,
+                        metavar="SECONDS",
+                        help="Every SECONDS, hand the freed memory malloc "
+                             "keeps back to the system (glibc malloc_trim), "
+                             "off the event loop's thread; one INFO line "
+                             "each with its time and the RSS before and "
+                             "after. 0 = off (default).")
     parser.add_argument("--catalog-probe", action="store_true",
                         help="Subscribe to each announced or published "
                              "namespace's catalog track at once, so the "
@@ -10211,6 +10219,36 @@ async def _gc_freezer(period: float) -> None:
         gc.freeze()
 
 
+def _malloc_trim_fn():
+    """glibc's malloc_trim, or None where the C library has none."""
+    try:
+        fn = ctypes.CDLL(None).malloc_trim
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes, fn.restype = [ctypes.c_size_t], ctypes.c_int
+    return fn
+
+
+def _timed_trim(trim) -> float:
+    t0 = time.monotonic()
+    trim(0)
+    return (time.monotonic() - t0) * 1000
+
+
+async def _malloc_trimmer(period: float, trim) -> None:
+    """Every `period` s, `trim` (malloc_trim) returns the freed memory
+    malloc keeps, on a worker thread: ctypes releases the GIL, so the loop
+    runs on unless it needs the arena being trimmed."""
+    while True:
+        await asyncio.sleep(period)
+        before = _resident_memory()
+        ms = await asyncio.to_thread(_timed_trim, trim)
+        after = _resident_memory()
+        rss = (f"RSS {before >> 20} -> {after >> 20} MB"
+               if before is not None and after is not None else "RSS unknown")
+        logger.info(f"RELAY gc: malloc_trim {ms:.0f} ms, {rss}")
+
+
 def _stop_log_listener() -> None:
     """Write what relay.log's queue holds and end its thread."""
     global _log_listener
@@ -12246,6 +12284,16 @@ async def main():
     if args.gc_freeze > 0:
         _background.add(asyncio.create_task(_gc_freezer(args.gc_freeze)))
         logger.info(f"RELAY gc: freezing the heap every {args.gc_freeze:g} s")
+    if args.malloc_trim > 0:
+        trim = _malloc_trim_fn()
+        if trim is None:
+            logger.warning("RELAY gc: --malloc-trim needs glibc's "
+                           "malloc_trim; not trimming")
+        else:
+            _background.add(asyncio.create_task(
+                _malloc_trimmer(args.malloc_trim, trim)))
+            logger.info(f"RELAY gc: returning freed memory every "
+                        f"{args.malloc_trim:g} s")
 
     watchdog = None
     if args.watchdog > 0:
