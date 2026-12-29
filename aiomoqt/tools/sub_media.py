@@ -119,10 +119,11 @@ import wave
 from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.session_metrics import SNAPSHOT_FIELDS
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import SubscribedTrack, TrackEndKind
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
 from aiomoqt.media.broadcast import (
     FAILOVER, HA_MODES, MERGE, MediaFeeds, MsftsFeeds,
@@ -136,6 +137,7 @@ from aiomoqt.media import analytics, msfts, tsplayout
 from aiomoqt.media.loc import LOC_PROP_TIMESCALE
 from aiomoqt.media.msfts import MODE_ES_PACKETS, TS_PACKET
 from aiomoqt.media.udp import UdpOutput, is_udp_url, parse_udp_url
+from aiomoqt.messages.subscribe import SubscribeDone
 from aiomoqt.types import (MOQTMessageType, MOQTRequestError,
                            RequestErrorCode, SessionCloseCode)
 from aiomoqt.media.sources import (
@@ -1851,6 +1853,8 @@ class _SubMetrics:
         # The render track's frames decoded before this session.
         t = playback.model() if playback is not None else None
         self._decoded = (playback.name, t.on_time) if t else (None, 0)
+        # Request IDs of the subscriptions whose final set went.
+        self._ended: set = set()
 
     def _since(self, name: str, track) -> tuple:
         """(the counts of the name's tracks since this was made, those
@@ -1924,6 +1928,13 @@ class _SubMetrics:
             if 'lost' in counts:
                 snap.update(objectsLost=counts['lost'],
                             objectsLate=counts['late'])
+            if sub.feeds is None:
+                # Through feeds, a track's streams are several sessions'.
+                if 'reset' in counts:
+                    snap['streamsReset'] = counts['reset']
+                if ('completed' in counts
+                        and snap.get('deliveryMode') == 'subgroup'):
+                    snap['groupsCompleted'] = counts['completed']
             if 'repairs' in counts:
                 snap[ext('objectsRepaired')] = counts['repaired']
                 snap[ext('objectsRepairedLate')] = counts['repaired_late']
@@ -1932,15 +1943,23 @@ class _SubMetrics:
             req = (self._subscription(name, track) if track is not None
                    else None)
             if req is not None and req.request_id is not None:
-                sets.append(analytics.metric_set(
-                    'subscription',
-                    analytics.label('subscription', n, req.request_id),
-                    now_ms, **ref, trackId=it, requestId=req.request_id,
-                    state=analytics.subscription_state(req),
-                    # A feed's FETCHes are counted per track, not per
-                    # subscription.
-                    repairRequestCount=(own.get('repairs')
-                                        if sub.feeds is None else None)))
+                state = analytics.subscription_state(req)
+                ended = state in ('done', 'error')
+                if not (ended and req.request_id in self._ended):
+                    sets.append(analytics.metric_set(
+                        'subscription',
+                        analytics.label('subscription', n, req.request_id),
+                        now_ms, **ref, trackId=it, requestId=req.request_id,
+                        state=state,
+                        # A feed's FETCHes are counted per track, not per
+                        # subscription.
+                        repairRequestCount=(own.get('repairs')
+                                            if sub.feeds is None else None),
+                        **_subscription_members(req, ended)))
+                    if ended:
+                        # Its final set: sent once.
+                        self._ended.add(req.request_id)
+                        sets[-1]['ended'] = True
             if entry is None:
                 continue
             if (track is not None and entry.role in ('video', 'audio')
@@ -2012,9 +2031,10 @@ class _ServedSets:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def record(self, name: str, group: int, obj: int, size: int) -> None:
+    def record(self, name: str, group: int, obj: int, size: int,
+               subgroup: Optional[int]) -> None:
         for m in self._metrics.values():
-            m.inbound.record(name, group, obj, size)
+            m.inbound.record(name, group, obj, size, subgroup)
 
     def __call__(self, session: Any, n: int, now_ms: int) -> list:
         if self.sub is None or self._failed:
@@ -2037,8 +2057,10 @@ class _ServedSets:
 
 def _track_counts(track) -> Dict[str, int]:
     """A subscribed track's own counts: an mpeg2ts track's objects passed
-    over (lost) and arriving after that (late), and with repair its
-    FETCHes, the objects they placed and those that came too late."""
+    over (lost) and arriving after that (late), with repair its FETCHes,
+    the objects they placed and those that came too late; and its
+    subgroup streams reset and groups received whole where it tells
+    them."""
     out: Dict[str, int] = {}
     order = getattr(track, 'order', None)
     if order is not None:
@@ -2046,6 +2068,54 @@ def _track_counts(track) -> Dict[str, int]:
         if getattr(track, 'repair_s', 0):
             out.update(repairs=track.repairs, repaired=track.repaired,
                        repaired_late=order.late_fetched)
+    for key, name in (('reset', 'streams_reset'),
+                      ('completed', 'groups_completed')):
+        value = getattr(track, name, None)
+        if value is not None:
+            out[key] = value
+    return out
+
+
+_GROUP_ORDERS = {1: 'ascending', 2: 'descending'}
+
+
+def _subscription_members(req, ended: bool) -> Dict[str, Any]:
+    """A subscription set's members its SubscribedTrack `req` keeps: the
+    values in effect, response and first-object times, time paused, and
+    once `ended` by PUBLISH_DONE, its code and reason."""
+    forward = getattr(req, 'forward', None)
+    paused = None if forward is None else not forward
+    asked = getattr(req, 'subscribed_at', None)
+    took = getattr(req, 'established_at', None)
+    first = getattr(req, 'first_object_at', None)
+    out: Dict[str, Any] = {
+        'paused': paused,
+        'priority': getattr(req, 'subscriber_priority', None),
+        'groupOrder': _GROUP_ORDERS.get(getattr(req, 'group_order', None))}
+    if asked is not None and took is not None:
+        out['responseTime'] = analytics.histogram(
+            [max(took - asked, 0.0)], RESPONSE_TIME_BOUNDS)
+    if took is not None and first is not None:
+        out['firstObjectTime'] = round(max(first - took, 0.0), 6)
+    if took is not None and paused is False:
+        out['totalPauseTime'] = 0.0
+    elif took is not None and paused and not ended:
+        # It asked for Forward State 0 and sends no update.
+        out['totalPauseTime'] = round(time.monotonic() - took, 3)
+    if ended:
+        end, done = getattr(req, 'end', None), getattr(req, 'publish_done',
+                                                       None)
+        if end is not None and end.kind is TrackEndKind.DONE:
+            code, reason = end.code, end.reason
+        elif end is None and done is not None:
+            code, reason = done.status_code, done.reason
+        else:
+            code = reason = None
+        prof = getattr(getattr(req, 'session', None), '_profile', None)
+        if code is not None and prof is not None:
+            code = SubscribeDone.wire_code(int(code), prof)
+        out['errorCode'] = None if code is None else int(code)
+        out['reason'] = analytics.reason_text(reason)
     return out
 
 
@@ -2138,15 +2208,16 @@ async def run(args):
     complete = asyncio.Event()
     last_rx = [0.0]
 
-    def _rx(name, msg, _recv_us, group_id, _subgroup_id, frame):
+    def _rx(name, msg, _recv_us, group_id, subgroup_id, frame):
         last_rx[0] = time.monotonic()
         if frame is None:
             return
         if counting is not None:
             counting.record(name, group_id, msg.object_id,
-                            len(frame.payload))
+                            len(frame.payload), subgroup_id)
         if served is not None:
-            served.record(name, group_id, msg.object_id, len(frame.payload))
+            served.record(name, group_id, msg.object_id, len(frame.payload),
+                          subgroup_id)
 
     def _timing_of(name):
         track = sub.tracks.get(name) if sub is not None else None

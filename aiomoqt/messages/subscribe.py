@@ -392,6 +392,12 @@ class SubscribeDone(MOQTMessage):
     def __post_init__(self):
         self.type = MOQTMessageType.PUBLISH_DONE
 
+    @classmethod
+    def wire_code(cls, code: int, prof: DraftProfile) -> int:
+        """`code` (canonical, d16's numbering) as `prof`'s draft numbers it
+        on the wire; also the inverse."""
+        return cls._D18_WIRE_SWAP.get(code, code) if prof.draft >= 18 else code
+
     def serialize(self, *, prof: DraftProfile) -> bytes:
         buf = Buffer(capacity=BUF_SIZE)
         payload = Buffer(capacity=BUF_SIZE, vi64=prof.vi64)
@@ -406,9 +412,7 @@ class SubscribeDone(MOQTMessage):
                 f"PUBLISH_DONE SUBSCRIPTION_ENDED does not exist at "
                 f"d{prof.draft}: a subscription does not end at its "
                 f"filter's end")
-        if prof.draft >= 18:
-            code = self._D18_WIRE_SWAP.get(code, code)
-        payload.push_vint(code)
+        payload.push_vint(self.wire_code(code, prof))
         payload.push_vint(self.stream_count)
 
         reason_bytes = self.reason.encode()
@@ -426,9 +430,7 @@ class SubscribeDone(MOQTMessage):
         # d18 replies omit the Request ID (demuxed by request stream).
         request_id = (buf.pull_vint()
                       if prof.reply_has_request_id else None)
-        status_code = buf.pull_vint()
-        if prof.draft >= 18:
-            status_code = cls._D18_WIRE_SWAP.get(status_code, status_code)
+        status_code = cls.wire_code(buf.pull_vint(), prof)
         stream_count = buf.pull_vint()
         reason = MOQTMessage._pull_reason(buf)
 
