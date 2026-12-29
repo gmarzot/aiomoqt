@@ -116,6 +116,8 @@ from aiomoqt.media.sources import (
     AnnexBAssembler, HevcAnnexBAssembler, Mp4Reader, avcc_codec_string,
     hevc_sps_info, hvcc_codec_string, pcm_tone_frames, sps_dimensions,
 )
+from aiomoqt.messages import SubscribeDone
+from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
 from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
@@ -2033,14 +2035,20 @@ class _TrackStats:
 def _delivery_counts(d) -> list:
     """What a delivery sent: [objects, bytes, groups, objects dropped
     (shed or past the delivery timeout), streams reset, delivery modes
-    (analytics.DELIVERY_MODES bits), {publisher priorities}]; the last
-    two only once it sent an object."""
-    lane, sent = d.lane, d.objects_sent
-    return [sent, d.bytes_sent, d.groups_sent,
-            0 if lane is None else lane.shed + lane.expired,
-            d.streams_reset,
+    (analytics.DELIVERY_MODES bits), {publisher priorities}, {priority:
+    objects}, {priority: objects dropped}, largest Location or None]; the
+    modes and priorities only once it sent an object. A delivery sends
+    each object at its own publisher priority."""
+    lane, sent, prio = d.lane, d.objects_sent, d.priority
+    dropped = 0 if lane is None else lane.shed + lane.expired
+    return [sent, d.bytes_sent, d.groups_sent, dropped, d.streams_reset,
             (1 if d.mapping is StreamMapping.DATAGRAM else 2) if sent else 0,
-            {d.priority} if sent else set()]
+            {prio} if sent else set(), {prio: sent} if sent else {},
+            {prio: dropped} if dropped else {}, d.largest]
+
+
+def _no_counts() -> list:
+    return [0, 0, 0, 0, 0, 0, set(), {}, {}, None]
 
 
 def _add_counts(acc: list, counts: list) -> None:
@@ -2048,6 +2056,71 @@ def _add_counts(acc: list, counts: list) -> None:
         acc[i] += counts[i]
     acc[5] |= counts[5]
     acc[6] |= counts[6]
+    for i in (7, 8):
+        for prio, count in counts[i].items():
+            acc[i][prio] = acc[i].get(prio, 0) + count
+    largest = counts[9]
+    if largest is not None and (acc[9] is None or largest > acc[9]):
+        acc[9] = largest
+
+
+def _sent_members(c: list) -> Dict[str, Any]:
+    """The outbound-track members of _delivery_counts() counts `c`."""
+    largest = c[9]
+    return dict(
+        deliveryMode=analytics.DELIVERY_MODES.get(c[5]),
+        # Left out once objects went at more than one.
+        priority=next(iter(c[6])) if len(c[6]) == 1 else None,
+        objectsSent=c[0], objectsSentByPriority=_by_priority(c[7]),
+        bytesSent=c[1], groupsSent=c[2], objectsDropped=c[3],
+        objectsDroppedByPriority=_by_priority(c[8]), streamsReset=c[4],
+        largestLocation=None if largest is None else {
+            'group': largest[0], 'object': largest[1]})
+
+
+def _by_priority(counts: Dict[int, int]) -> Optional[list]:
+    """A `*ByPriority` counter map: [priority, count] pairs, ascending,
+    non-zero; None when empty."""
+    pairs = [[p, c] for p, c in sorted(counts.items()) if c]
+    return pairs or None
+
+
+_GROUP_ORDERS = {1: 'ascending', 2: 'descending'}
+
+
+def _sub_times(sub, rid: int, state: str) -> Dict[str, Any]:
+    """A subscription set's `responseTime` (our PUBLISH `rid` to its
+    answer) and `totalPauseTime` (once established), where the peer
+    subscription `sub` keeps them."""
+    out: Dict[str, Any] = {}
+    asked, answered = sub.published_at, sub.answered_at
+    if rid == sub.request_id and asked is not None and answered is not None:
+        out['responseTime'] = analytics.histogram(
+            [max(answered - asked, 0.0)], RESPONSE_TIME_BOUNDS)
+    paused = sub.pause_time()
+    if paused is not None and state != 'error':
+        out['totalPauseTime'] = round(paused, 3)
+    return out
+
+
+def _sub_requests(sub):
+    """(request ID, `subscription` state, the MOQTRequestError refusing
+    it or None) of each request a peer subscription holds: the peer's
+    SUBSCRIBEs and our PUBLISH, which is pending until answered; none
+    once it has sent PUBLISH_DONE."""
+    answer = sub.answer
+    refused = (answer.result() if answer is not None and answer.done()
+               and not answer.cancelled() else None)
+    if isinstance(refused, MOQTRequestError) and sub.request_id is not None:
+        yield sub.request_id, 'error', refused
+    elif sub.done:
+        return
+    for rid in sorted(sub.subscribers):
+        if rid == sub.request_id and refused is not None:
+            continue
+        pending = (rid == sub.request_id and answer is not None
+                   and not answer.done())
+        yield rid, 'pending' if pending else 'active', None
 
 
 class _RelaySent:
@@ -2075,13 +2148,14 @@ class _RelaySent:
                         live[id(d)] = ((name, i), d)
         for k, (key, d) in self._live.items():
             if k not in live:
-                _add_counts(self._gone.setdefault(
-                    key, [0, 0, 0, 0, 0, 0, set()]), _delivery_counts(d))
+                _add_counts(self._gone.setdefault(key, _no_counts()),
+                            _delivery_counts(d))
         self._live = live
-        out = {key: [*acc[:6], set(acc[6])]
-               for key, acc in self._gone.items()}
+        out = {}
+        for key, acc in self._gone.items():
+            _add_counts(out.setdefault(key, _no_counts()), acc)
         for key, d in live.values():
-            _add_counts(out.setdefault(key, [0, 0, 0, 0, 0, 0, set()]),
+            _add_counts(out.setdefault(key, _no_counts()),
                         _delivery_counts(d))
         return out
 
@@ -2294,12 +2368,14 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
 class _PubMetrics:
     """--analytics: the publisher metric sets of the endpoint's session
     `n`, counted from when this is made: session, transport, and per
-    media track outbound-track (what this session was sent) and
-    media-source (what the source gives: the catalog entry's codec,
-    bitrate, frame size and rate, `sources`' members over those, and the
-    frames and key frames sent); and the session's requests since it
-    began. With `simulate`, a frame rate modelled from the object rate
-    where the source gives none."""
+    track outbound-track (what this session was sent; the catalog,
+    which sends past the deliveries counted, without counts) and
+    subscription (one per request this session made of it), and per
+    media track media-source (what the source gives: the catalog
+    entry's codec, bitrate, frame size and rate, `sources`' members over
+    those, and the frames and key frames sent); and the session's
+    requests since it began. With `simulate`, a frame rate modelled from
+    the object rate where the source gives none."""
 
     def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
                  simulate: bool = False,
@@ -2315,6 +2391,10 @@ class _PubMetrics:
         # name -> (objects, groups) the source gave before this was made.
         self._base = {name: (st.objects, st.groups)
                       for name, st in stats.items()}
+        # (track name, request ID) -> (its subscription set last sent,
+        # the peer subscription), and those whose final set went.
+        self._subs: Dict[tuple, tuple] = {}
+        self._subs_ended: set = set()
 
     def view(self, simulate: bool = False) -> '_PubMetrics':
         """These counts as another route reports them, with `simulate`."""
@@ -2332,22 +2412,31 @@ class _PubMetrics:
         return sets + self.media_sets(now_ms)
 
     def media_sets(self, now_ms: int) -> list:
-        """The outbound-track and media-source sets."""
+        """The outbound-track, subscription and media-source sets."""
         sets = []
         sid, n = self.sessions.id, self.n
-        for (name, _), c in self.sent.counts(self.pub.tracks).items():
-            track = self.pub.tracks.get(name)
-            if track is None:
-                continue
+        tracks = dict(self.pub.tracks)
+        catalog = self._catalog_track()
+        if catalog is not None:
+            tracks.setdefault(catalog.trackname, catalog)
+        subs = {name: self._subscription_sets(name, track, now_ms)
+                for name, track in tracks.items()}
+        counts = {name: c for (name, _), c in self.sent.counts(tracks).items()}
+        for name, track in tracks.items():
+            c = counts.get(name)
+            if c is None and name in self.pub.tracks:
+                # A media track nobody has taken yet has zero counts.
+                c = _no_counts()
+            sent = {} if c is None else _sent_members(c)
             sets.append(analytics.metric_set(
                 'outbound-track', analytics.label('outbound-track', n, name),
                 now_ms, namespace=track.namespace.split('/'),
-                trackName=name, sessionId=sid,
-                deliveryMode=analytics.DELIVERY_MODES.get(c[5]),
-                # Left out once objects went at more than one.
-                priority=next(iter(c[6])) if len(c[6]) == 1 else None,
-                objectsSent=c[0], bytesSent=c[1], groupsSent=c[2],
-                objectsDropped=c[3], streamsReset=c[4]))
+                trackName=name, sessionId=sid, **sent,
+                subscriptions=subs[name][1]))
+        for name, (subscriptions, _) in subs.items():
+            for s in subscriptions:
+                s['trackId'] = analytics.label('outbound-track', n, name)
+                sets.append(s)
         catalog = self.pub.catalog_track.catalog
         if catalog is not None and catalog.tracks:
             self._catalog = catalog
@@ -2375,6 +2464,72 @@ class _PubMetrics:
                 'media-source', analytics.label('media-source', n, name),
                 now_ms, **media))
         return sets
+
+    def _subscription_sets(self, name: str, track, now_ms: int) -> tuple:
+        """(the `subscription` sets of `track` on this session, one per
+        request, and how many are active). One that has ended goes once
+        more, `ended`, and not again."""
+        session, n = self.session, self.n
+        ref = dict(namespace=track.namespace.split('/'), trackName=name,
+                   sessionId=self.sessions.id)
+        out, live, active = [], set(), 0
+        for sub in list(getattr(track, 'subscriptions', ())):
+            if sub.session is not session:
+                continue
+            for rid, state, error in _sub_requests(sub):
+                key = (name, rid)
+                if key in self._subs_ended:
+                    continue
+                s = analytics.metric_set(
+                    'subscription', analytics.label('subscription', n, rid),
+                    now_ms, **ref, requestId=rid, state=state,
+                    paused=not sub.forward,
+                    priority=sub.priorities.get(rid, 128),
+                    groupOrder=_GROUP_ORDERS.get(track.group_order_of(sub)),
+                    **_sub_times(sub, rid, state))
+                if error is not None:
+                    # A refused PUBLISH: its final set.
+                    s.update(ended=True, errorCode=int(error.error_code))
+                    reason = analytics.reason_text(error.reason)
+                    if reason is not None:
+                        s['reason'] = reason
+                    self._subs.pop(key, None)
+                    self._subs_ended.add(key)
+                else:
+                    self._subs[key] = (s, sub)
+                    live.add(key)
+                    active += state == 'active'
+                out.append(s)
+        for key in [k for k in self._subs if k[0] == name and k not in live]:
+            # Ended since the last report: its final set, with the status of
+            # our PUBLISH_DONE if one ended it.
+            s, sub = self._subs.pop(key)
+            self._subs_ended.add(key)
+            final = {**s, 'timestamp': now_ms, 'state': 'done', 'ended': True}
+            done = sub.done_status
+            if done is not None and done[0] == key[1]:
+                prof = getattr(session, '_profile', None)
+                code = int(done[1])
+                final['errorCode'] = (code if prof is None
+                                      else SubscribeDone.wire_code(code, prof))
+                reason = analytics.reason_text(done[2])
+                if reason is not None:
+                    final['reason'] = reason
+            out.append(final)
+        return out, active
+
+    def _catalog_track(self):
+        """The catalog track published on this session, if any."""
+        cat = self.pub.catalog_track
+        for t in getattr(cat, 'members', (cat,)):
+            if getattr(t, 'namespace', None) is None:
+                continue
+            if any(s.session is self.session and (
+                    s.request_id is not None
+                    or s.subscribe_request_id is not None)
+                   for s in getattr(t, 'subscriptions', ())):
+                return t
+        return None
 
     def _object_rate(self, name: str, st: _TrackStats,
                      now_ms: int) -> Optional[float]:
