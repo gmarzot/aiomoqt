@@ -29,12 +29,12 @@ import logging
 import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
-from .media.analytics import (REPORT_VERSION, SessionSets, lifetime_members,
-                              new_reporter_id, request_sets)
+from .media.analytics import (REPORT_VERSION, SessionSets, new_reporter_id,
+                              request_sets, session_role, session_set)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
 
@@ -80,9 +80,27 @@ def report_request(body: bytes) -> Any:
 _OWN_SETS = frozenset(("session", "transport", "requests"))
 
 
+class SessionNumbers:
+    """One reporter's session numbers N, from 1 in the order asked. Each
+    session keeps its own (`analytics_number`), so that all its tracks and
+    reports share it."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __call__(self, session: Any) -> int:
+        n = getattr(session, "analytics_number", None)
+        if n is None:
+            self.count += 1
+            n = session.analytics_number = self.count
+        return n
+
+
 @dataclass
 class SessionAnalytics:
-    """What a server's `.session/analytics` track carries, and how."""
+    """What a server's `.session/analytics` track carries, and how. A
+    client's sessions are one reporter only when they share one, or its
+    `reporter_id` and `session_number`."""
     # sets(session, n, now_ms): the sets a full report adds for session n.
     sets: Optional[Callable[[Any, int, int], List[Dict[str, Any]]]] = None
     # The transport and requests sets and `sets` too; else the session set
@@ -91,10 +109,15 @@ class SessionAnalytics:
     interval: float = REPORT_INTERVAL_S
     # A report that fits a datagram goes as one, the rest on streams.
     datagrams: bool = False
-    # None makes one, for all of the server's sessions.
+    # None makes one, for all the sessions this serves.
     reporter_id: Optional[str] = None
-    # session_number(session): the session's N; None for 1.
+    # The reporter is a relay: its reports say so (`reporter.relay`).
+    relay: bool = False
+    # session_number(session): the session's N; None, or a None result,
+    # numbers the session with `numbers`.
     session_number: Optional[Callable[[Any], Optional[int]]] = None
+    numbers: SessionNumbers = field(default_factory=SessionNumbers,
+                                    repr=False, compare=False)
     # Set by a server under load, read at each report: intervals times
     # `scale` and at least `floor` seconds; `minimal` sends the session set
     # alone, whatever the peer asks for.
@@ -129,15 +152,14 @@ class AnalyticsTrack(MetricsTrack):
         if serve.reporter_id is None:
             serve.reporter_id = new_reporter_id()
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
-        if not session._is_client:
+        if serve.relay:
             self.reporter["relay"] = True
         number = serve.session_number
-        self.n = (number(session) if number is not None else None) or 1
+        self.n = ((number(session) if number is not None else None)
+                  or serve.numbers(session))
         self._serve = serve
         self._served = session
         self._id = f"session:{self.n}"
-        uid = session.session_uid
-        self._uid = None if uid is None else f"{uid:016x}"
         # The session and transport sets from one path read, made on
         # first use.
         self.sessions: Optional[SessionSets] = None
@@ -311,14 +333,10 @@ class AnalyticsTrack(MetricsTrack):
             own, transport = self.sessions(now_ms)
             sets: List[Dict[str, Any]] = [own, transport]
         else:
-            own = {"type": "session", "id": self._id, "timestamp": now_ms,
-                   "state": ("closed" if session._close_err is not None
-                             else "established")}
-            if self._uid is not None:
-                own["sessionUid"] = self._uid
-            if session._is_client:
-                own.update((k, v) for k, v in lifetime_members(
-                    session).items() if v is not None)
+            own = session_set(session, now_ms, id_=self._id,
+                              transport_id=None, role=session_role(session),
+                              session_uid=session.session_uid,
+                              lifetime=session._is_client)
             sets = [own]
         if self._requests and not minimal:
             sets += request_sets(session, self.n, now_ms)

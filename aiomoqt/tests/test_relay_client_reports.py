@@ -748,6 +748,42 @@ async def test_publish_mode_takes_the_clients_publish(use_quic, draft,
 
 @requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_sessions_sharing_one_setting_are_one_reporter(use_quic,
+                                                             monkeypatch):
+    """Two client sessions with one SessionAnalytics: one reporter id, each
+    session's sets numbered apart, its session set complete with the setup
+    time the session measured."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(own) as a, connect(own) as b:
+                for s in (a, b):
+                    await _Viewer(s).follow()
+                await _until(lambda: len({
+                    at["relay.session.id"]
+                    for at, _ in _client_reports(c)}) == 2)
+        records = _client_reports(c)
+    by_session = collections.defaultdict(set)
+    for at, body in records:
+        report = json.loads(body)
+        assert report["reporter"] == {"id": own.reporter_id}
+        sets = check_report(report)
+        (session,) = sets["session"]
+        by_session[at["relay.session.id"]].add(session["id"])
+        n = session["id"].split(":")[1]
+        assert sets["transport"][0]["id"] == f"transport:{n}"
+        client = a if session["sessionUid"] == f"{a.session_uid:016x}" else b
+        assert session["setupTime"] == client.setup_time > 0
+        assert (session["role"], session["version"], session["binding"]) == (
+            "client", "draft-22", "quic" if use_quic else "webtransport")
+        assert client.analytics_number == int(n)
+    assert sorted(map(sorted, by_session.values())) == [
+        ["session:1"], ["session:2"]]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_subscribe_mode_takes_a_following_clients_reports_by_subscribe(
         use_quic, monkeypatch):
     """The relay's request comes once its SUBSCRIBE is accepted; the client

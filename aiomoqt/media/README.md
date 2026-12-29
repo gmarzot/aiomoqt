@@ -233,11 +233,12 @@ session as the same reporter, `sequence` going on; so does `pub_media --reconnec
 analytics PUBLISH, Redirect included, ends that reporter, and a GOAWAY on its request alone is not
 followed.
 
-Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
+Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1, the same
+on its `--session-analytics` reports: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
 `requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
 `outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
-the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `setupTime` (from the connection's start), `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
 track carry its `namespace` and `trackName`. No final sets go when a session ends.
 
 `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
