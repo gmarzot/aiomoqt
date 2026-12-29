@@ -22,7 +22,10 @@ datagram goes as one, a group of its own.
 A server with a ReportCollector (MOQTPeer.session_analytics_collector)
 takes each peer's PUBLISH of its own `.session/analytics`. A client that
 serves the track and follows the server's reports PUBLISHes it, as an
-AnalyticsOffer, when they ask for its reports without a connectionURI.
+AnalyticsOffer, when they ask for its reports without a connectionURI,
+and takes the server's reporter id and session UID from them. Before
+this end closes the session, session.end_analytics() sends a final
+report, its sets ended.
 """
 import asyncio
 import contextlib
@@ -36,8 +39,9 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .delivery import StreamMapping
 from .media.analytics import (REPORT_VERSION, AnalyticsReporter, SessionSets,
-                              finish, follow_move, new_reporter_id,
-                              redirect_move, request_sets, session_role,
+                              end_moved, final_sets, follow_move,
+                              new_reporter_id, redirect_move, request_sets,
+                              session_role,
                               session_set)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
@@ -78,6 +82,35 @@ def report_request(body: bytes) -> Any:
         return _decode(body[to.end():].decode())[0]
     except ValueError:
         return None
+
+
+_REPORTER_KEY = b'"reporter"'
+_REPORTER_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_SESSION_UID = re.compile(
+    rb'"sessionUid"[ \t\r\n]*:[ \t\r\n]*"([0-9a-f]{16})"')
+
+
+def report_reporter_id(body: bytes) -> Optional[str]:
+    """The `id` of a report's `reporter`, read without parsing the rest;
+    None without a valid one."""
+    at = body.find(_REPORTER_KEY)
+    to = None if at < 0 else _TO_VALUE.match(body, at + len(_REPORTER_KEY))
+    if to is None:
+        return None
+    try:
+        value = _decode(body[to.end():].decode("utf-8", "replace"))[0]
+    except ValueError:
+        return None
+    rid = value.get("id") if value.__class__ is dict else None
+    if rid.__class__ is str and _REPORTER_ID.fullmatch(rid):
+        return rid
+    return None
+
+
+def report_session_uid(body: bytes) -> Optional[int]:
+    """The first `sessionUid` in a report, read without parsing it."""
+    m = _SESSION_UID.search(body)
+    return None if m is None else int(m.group(1), 16)
 
 
 # Sets a report builds itself; any other asked for comes from `sets`.
@@ -153,6 +186,8 @@ class AnalyticsTrack(MetricsTrack):
 
     full_name = ANALYTICS_NAME
     paced = True
+    # finish()'s (error code, reason): no report follows the final one.
+    _final: Optional[Tuple[Any, Any]] = None
 
     def __init__(self, session):
         serve = session._session.session_analytics
@@ -241,9 +276,30 @@ class AnalyticsTrack(MetricsTrack):
 
     def _takes_object(self, out) -> bool:
         # One unsent report at a time: on a full link the next would only
-        # queue behind it.
-        return all(lane.idle and not lane.writer.tx_queued()
-                   for lane in out.lanes)
+        # queue behind it. None after the final one.
+        return self._final is None and all(
+            lane.idle and not lane.writer.tx_queued() for lane in out.lanes)
+
+    async def finish(self, error_code: Any = 0, reason: Any = None) -> bool:
+        """Before this end closes the session: a final report while the
+        peer takes them, its sets ended and the session set with the
+        close's `error_code` and `reason`, then PUBLISH_DONE. True when
+        the report was written."""
+        if self._final is not None:
+            return False
+        self._final = (error_code, reason)
+        out = self._report_out
+        sent = False
+        if out is not None and self.producing:
+            try:
+                await self._before_report()
+                await self._write_report(out, self.payload())
+                self.sent += 1
+                sent = True
+            except Exception as e:
+                logger.debug(f"ANALYTICS: final report not sent: {e}")
+        self.end()
+        return sent
 
     def _next_group(self) -> int:
         return self._group
@@ -325,6 +381,8 @@ class AnalyticsTrack(MetricsTrack):
         sets = self._measure(session, now_ms)
         self._sets = len(sets)
         self._group = max(now_ms, self._group + 1)
+        if self._final is not None:
+            final_sets(sets, *self._final)
         report = {"version": REPORT_VERSION, "reporter": self.reporter,
                   "generatedAt": now_ms, "sequence": self.sent}
         # Every report is complete, so each carries the request.
@@ -340,7 +398,8 @@ class AnalyticsTrack(MetricsTrack):
         if self._transport and not minimal:
             # One path read for both sets.
             own, transport = self.sessions(now_ms)
-            sets: List[Dict[str, Any]] = [own, transport]
+            sets: List[Dict[str, Any]] = [own, transport,
+                                          *self.sessions.ended()]
         else:
             own = session_set(session, now_ms, id_=self._id,
                               transport_id=None, role=session_role(session),
@@ -355,8 +414,6 @@ class AnalyticsTrack(MetricsTrack):
             if wanted is not None:
                 more = [s for s in more if s["type"] in wanted]
             sets += more
-        if session._goaway_sent and own["state"] == "established":
-            own["state"] = "draining"
         return sets
 
 
@@ -611,7 +668,7 @@ class CollectorReports:
                       stack: Optional[contextlib.AsyncExitStack]) -> None:
         if r is not None:
             with contextlib.suppress(Exception):
-                await finish(r)
+                await end_moved(r)
             # Free it without a GC pass: ended while producing, it keeps
             # its priority hold and delivery links; it may stay in its
             # session's tables, so it lets go of ours.

@@ -197,9 +197,10 @@ def check_report(report):
     ids = [s["id"] for s in report["sets"]]
     assert len(set(ids)) == len(ids)
     (own,) = by_type["session"]
+    # Beside the path's, those of paths gone, ended.
+    assert sum(not s.get("ended") for s in by_type["transport"]) <= 1
     if by_type["transport"]:
-        (transport,) = by_type["transport"]
-        assert own["transportId"] == transport["id"]
+        assert own["transportId"] == by_type["transport"][0]["id"]
     else:
         assert "transportId" not in own
     assert all(s["sessionId"] == own["id"]
@@ -440,9 +441,63 @@ async def test_full_has_the_transport_and_the_sets_added():
     assert check_report(track.report(2000))["transport"][0]["id"] == (
         "transport:1")
     pq.update(bytes_sent=100, bytes_received=50, lost=0)
-    assert check_report(track.report(3000))["transport"][0]["id"] == (
-        "transport:1:2")
-    assert len(session.reads) == 3
+    path, gone = check_report(track.report(3000))["transport"]
+    assert path["id"] == "transport:1:2" and "ended" not in path
+    # The path gone ends once, with its last values.
+    assert (gone["id"], gone["ended"], gone["bytesSent"],
+            gone["timestamp"]) == ("transport:1", True, 6000, 2000)
+    assert [t["id"] for t in check_report(track.report(4000))[
+        "transport"]] == ["transport:1:2"]
+    assert len(session.reads) == 4
+
+
+class _Lane:
+    idle, gate, floor = True, False, None
+
+    def __init__(self):
+        self.writer = SimpleNamespace(tx_queued=lambda: 0)
+
+
+class _ReportOut:
+    """What the track writes its reports to."""
+
+    def __init__(self):
+        self.lanes = [_Lane()]
+        self.reports = []
+
+    async def write(self, group, obj, payload, **kw):
+        self.reports.append(json.loads(payload))
+
+
+@pytest.mark.parametrize("client", [True, False])
+async def test_finish_sends_a_final_report_then_ends(client):
+    """finish(): one report with every set ended and the session closed
+    with the close's code and reason, then end(); no report after it, and
+    none at all while the peer does not take them."""
+    session = _fake_session(_PQ, sets=[dict(_SUBSCRIPTION, state="active")],
+                            full=True, request_stats=_request_stats(),
+                            _is_client=client)
+    track = AnalyticsTrack(session)
+    ended = []
+    track.end = lambda: ended.append(1)
+    out = track._report_out = _ReportOut()
+    track.__class__ = type("_Producing", (AnalyticsTrack,),
+                           {"producing": True})
+    assert track._takes_object(out)
+    assert await track.finish(0, "done\x01")
+    (final,) = out.reports
+    sets = check_report(final)
+    assert all(x.get("ended") for x in final["sets"]), final
+    own = sets["session"][0]
+    assert (own["state"], own["errorCode"], own["reason"]) == (
+        "closed", 0, "done?")
+    assert sets["subscription"][0]["state"] == "done"
+    assert ended == [1] and track.sent == 1
+    assert not track._takes_object(out)
+    assert not await track.finish(0, "again") and ended == [1]
+    idle = AnalyticsTrack(_fake_session(full=True))
+    idle.end = lambda: ended.append(2)
+    assert not await idle.finish() and ended == [1, 2]
 
 
 async def test_what_is_not_measured_is_left_out():

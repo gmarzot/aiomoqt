@@ -116,6 +116,7 @@ import signal
 import sys
 import time
 import wave
+import weakref
 from typing import Any, Callable, Dict, Optional, Union
 
 from aiomoqt.client import MOQTClient
@@ -130,7 +131,7 @@ from aiomoqt.media.broadcast import (
 )
 from aiomoqt.media.catalog import (
     MEDIA_PACKAGINGS, PACKAGING_CMAF, PACKAGING_LOC, PACKAGING_LOCMAF,
-    PACKAGING_MEDIA_TIMELINE, PACKAGING_MPEG2TS,
+    PACKAGING_MEDIA_TIMELINE, PACKAGING_MPEG2TS, Catalog,
 )
 from aiomoqt.media.cmaf import init_timescale
 from aiomoqt.media import analytics, msfts, tsplayout
@@ -1340,6 +1341,13 @@ def _session_up(args, session) -> None:
         served.follow(session)
 
 
+async def _end_analytics(session, reason: str = '') -> None:
+    """Before `session` closes with NO_ERROR and `reason`: its own
+    `.session/analytics`, if any, ends with a final report."""
+    if await session.end_analytics(SessionCloseCode.NO_ERROR, reason):
+        await session.wait_delivered()
+
+
 @contextlib.asynccontextmanager
 async def _dial(args):
     relay, client = _client(args, args.url)
@@ -1427,6 +1435,7 @@ async def _start(args, stack, session, sub: MediaSubscriber) -> tuple:
         # Back to the relay just left only when it names no other.
         to = [u for u in to if u != urls[0]] or to
         _status(f"  GOAWAY: going on at {to[0]}")
+        await _end_analytics(session, "GOAWAY received")
         session.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
         try:
             at, session = await _open(args, stack, to,
@@ -1573,6 +1582,8 @@ class _Follow:
         self._key = key
         # The streams cancelled end first.
         await asyncio.wait({closed}, timeout=0.1)
+        if not closed.done():
+            await _end_analytics(old, "GOAWAY received")
         old.close(SessionCloseCode.NO_ERROR, "GOAWAY received")
         return True
 
@@ -1867,6 +1878,8 @@ class _SubMetrics:
         self.playback = playback
         self.inbound = analytics.InboundCounters()
         self._rates: Dict[str, analytics.Rate] = {}
+        # The last catalog with tracks: the closing one has none.
+        self._catalog: Optional[Catalog] = None
         # name -> (track, its counts when this was made or it came, the
         # counts of the name's tracks before it).
         self._base = {name: (t, _track_counts(t), {})
@@ -1927,7 +1940,7 @@ class _SubMetrics:
         await self.sessions.refresh()
 
     def __call__(self, now_ms: int) -> list:
-        sets = self.sessions(now_ms)
+        sets = self.sessions(now_ms) + self.sessions.ended()
         sets += analytics.request_sets(self.session, self.n, now_ms)
         return sets + self.media_sets(now_ms)
 
@@ -1936,6 +1949,9 @@ class _SubMetrics:
         sets = []
         sid, n, sub = self.sessions.id, self.n, self.sub
         catalog = sub.catalog
+        if catalog is not None and catalog.tracks:
+            self._catalog = catalog
+        catalog = self._catalog
         lane, p = self.lane, self.lane.player
         sim = self.simulate
         ext = analytics.ext
@@ -2053,16 +2069,25 @@ class _ServedSets:
         self._metrics: Dict[Any, _SubMetrics] = {}
         self._tasks: set = set()
         self._failed = False
+        # The relay sessions served, while they live.
+        self._sessions: weakref.WeakSet = weakref.WeakSet()
 
     def start(self, sub: MediaSubscriber, lane: _TsLane) -> None:
         self.sub, self.lane = sub, lane
 
     def follow(self, session) -> None:
         """SUBSCRIBE to `session`'s relay reports."""
+        self._sessions.add(session)
         task = asyncio.ensure_future(
             follow_session_analytics(session, {'reports_rx': 0}))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def end(self) -> None:
+        """The run is over: each open session's final report."""
+        await asyncio.gather(*(
+            _end_analytics(s) for s in list(self._sessions)
+            if getattr(s, '_close_err', None) is None))
 
     def record(self, name: str, group: int, obj: int, size: int,
                subgroup: Optional[int]) -> None:
@@ -2301,18 +2326,20 @@ class _Reporting:
         if stack is not None:
             await stack.aclose()
 
-    async def stop(self) -> None:
-        """PUBLISH_DONE on each track, delivered while its session is up;
-        their sequences kept for the next start()."""
+    async def stop(self, reason: str = '') -> None:
+        """Each track's final report and PUBLISH_DONE, delivered while its
+        session is up; `reason`, that of the media session's close. Their
+        sequences are kept for the next start()."""
         tasks = list(self._tasks)
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         on, self._on = self._on, []
         for request, r, stack in on:
-            self._sequences[_request_key(request)] = r.sequence
             with contextlib.suppress(Exception):
-                await analytics.finish(r)
+                await r.finish(SessionCloseCode.NO_ERROR, reason)
+                await r.session.wait_delivered()
+            self._sequences[_request_key(request)] = r.sequence
             if stack is not None:
                 await stack.aclose()
 
@@ -2617,7 +2644,7 @@ async def run(args):
                 metrics.rebind(now_on)
             if reporting is not None:
                 with contextlib.suppress(Exception):
-                    await reporting.stop()
+                    await reporting.stop("GOAWAY received")
                 await _report(now_on, sub.catalog)
         # A track with --fec repair stays with its session.
         if feeds is None and not getattr(args, 'fec', False):
@@ -2673,6 +2700,9 @@ async def run(args):
             if reporting is not None:
                 with contextlib.suppress(Exception):
                     await reporting.stop()
+            if served is not None:
+                with contextlib.suppress(Exception):
+                    await served.end()
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()
