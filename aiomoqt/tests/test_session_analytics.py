@@ -1103,10 +1103,9 @@ async def test_the_session_set_has_its_lifetime_members(full):
         assert (own["startedAt"], own["goawayCount"]) == (
             1_797_800_000_123, 1)
     serve = SessionAnalytics(full=full, session_members=lambda s: {
-        "setupTime": 0.012, "peerReporterId": "c0ffee", "none": None})
+        "peerReporterId": "c0ffee", "none": None})
     own = _own(AnalyticsTrack(_fake_session(serve=serve)).report(1))
-    assert (own["setupTime"], own["peerReporterId"]) == (0.012, "c0ffee")
-    assert "none" not in own
+    assert own["peerReporterId"] == "c0ffee" and "none" not in own
 
 
 # -- through the relay --------------------------------------------------
@@ -1374,7 +1373,6 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
                     "id": connect.server.session_analytics.reporter_id,
                     "relay": True}
                 (own,) = report["sets"]
-                assert 0 < own.pop("setupTime") < 5
                 assert own.pop("startedAt") <= report["generatedAt"]
                 assert own == {
                     "type": "session", "id": f"session:{n}",
@@ -1620,7 +1618,7 @@ async def test_the_view_of_two_tracks_each_way(monkeypatch, draft, use_quic):
         sets = check_report(report)
         assert not sets["inbound-track"]
         own = _own(report)
-        assert 0 < own["setupTime"] < 5 and own["goawayCount"] == 0
+        assert own["goawayCount"] == 0
         assert 0 < report["generatedAt"] - own["startedAt"] < 60_000
         by_rid = {s["requestId"]: s for s in sets["subscription"]}
         outs = {s["id"]: s for s in sets["outbound-track"]}

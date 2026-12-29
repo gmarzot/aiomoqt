@@ -448,9 +448,6 @@ QUEUED_BYTES_SCAN = 1000
 # ended set ids are remembered so none is reported after its final set.
 VIEW_FINAL_MAX = 256
 VIEW_ENDED_MAX = 256
-# --session-analytics: each session's seconds from its connection to the
-# end of MoQT setup.
-_setup_times: Any = weakref.WeakKeyDictionary()
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
 _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
@@ -8905,20 +8902,10 @@ def _analytics_session_number(session) -> int:
     return _report_session_id(session)
 
 
-def _note_setup(ref, since: float, fut) -> None:
-    """MoQT setup ended: its time from the connection, `since`."""
-    session = ref()
-    if (session is not None and not fut.cancelled()
-            and fut.exception() is None and fut.result() is True):
-        _setup_times[session] = round(time.monotonic() - since, 6)
-
-
 def _session_members(session) -> dict:
     """The members the relay adds to a session's `.session/analytics`
-    session set: `setupTime`, and the client's reporter id once read
-    from its reports."""
-    return {"setupTime": _setup_times.get(session),
-            "peerReporterId": (None if _client_reports is None
+    session set: the client's reporter id, once read from its reports."""
+    return {"peerReporterId": (None if _client_reports is None
                                else _client_reports.reporter_id(session))}
 
 
@@ -8927,9 +8914,6 @@ class _RelayServer(MOQTServer):
 
     def _adopt(self, session):
         session.session_uid = secrets.randbits(64)
-        if _session_analytics:
-            session._moqt_session_setup.add_done_callback(partial(
-                _note_setup, weakref.ref(session), time.monotonic()))
         if _events is not None:
             _events.attach(session,
                            local=_addr_text(self.host or "::", self.port))
