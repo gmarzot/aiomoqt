@@ -46,6 +46,8 @@ _RULES = {
     "placement": "reportRequest off a session-level track, or a server's "
                  "field in a client's",
     "track-names": "namespace or trackName missing from a set of one track",
+    "track-id": "media-source or inbound-media without the trackId of a "
+                "track set in its report",
     "with-ended": "errorCode or reason in a set not ended",
     "priority": "outbound-track priority with objects sent at several",
     "histogram": "a histogram of the wrong shape",
@@ -65,7 +67,7 @@ _RULES = {
 class Allowed:
     """A violation known today: `rule` broken at `where`.`member`, for
     each of `members`, by each of `reporters`. `ref` is the gap audit's
-    G-number, or its A-number where it has none."""
+    G-number, its A-number where it has none, or "new" for one it lacks."""
     reporters: Tuple[str, ...]
     rule: str
     where: str
@@ -81,12 +83,10 @@ class Allowed:
 # Each fix deletes its entry; test_each_allowed_violation_still_occurs fails
 # while an entry outlives its violation.
 ALLOWED = (
-    Allowed((PUB_CATALOG, PUB_SESSION), "track-names", "media-source",
-            ("namespace", "trackName"), "A1",
-            "MUST in a set of one track; the CDDL has no place for them"),
-    Allowed((SUB_CATALOG, SUB_SESSION), "track-names", "inbound-media",
-            ("namespace", "trackName"), "A1",
-            "MUST in a set of one track; the CDDL has no place for them"),
+    Allowed((PUB_CATALOG, PUB_SESSION), "track-id", "media-source",
+            ("trackId",), "new",
+            "names an outbound-track set the report lacks while no "
+            "subscriber takes the track"),
     Allowed((RELAY_SESSION,), "track-names", "subscription",
             ("namespace", "trackName"), "A9",
             "left out for a name that is not UTF-8"),
@@ -97,8 +97,6 @@ ALLOWED = (
 PROBES = {
     PUB_CATALOG: "aiomoqt.tests.test_media_analytics:probe_pub_catalog",
     PUB_SESSION: "aiomoqt.tests.test_media_analytics:probe_pub_session",
-    SUB_CATALOG: "aiomoqt.tests.test_media_analytics:probe_sub_catalog",
-    SUB_SESSION: "aiomoqt.tests.test_media_analytics:probe_sub_session",
     RELAY_SESSION: "aiomoqt.tests.test_session_analytics:probe_relay_session",
 }
 
@@ -312,9 +310,9 @@ _REQUIRED = {"requests": ("kind", "direction")}
 _TRACK_NAMES = {"outbound-track": ("namespace", "trackName"),
                 "inbound-track": ("namespace", "trackName"),
                 "subscription": ("namespace", "trackName"),
-                "media-source": ("namespace", "trackName"),
-                "inbound-media": ("namespace", "trackName"),
                 "relay-track": ("namespace",)}
+# Sets that name their track only by trackId; _REFERENCES gives its type.
+_BY_TRACK_ID = frozenset(("media-source", "inbound-media"))
 _ENDED_ONLY = {"session": ("errorCode", "reason"),
                "subscription": ("errorCode", "reason")}
 # (set type, member): the set types it may refer to.
@@ -582,6 +580,12 @@ def _report(found, report, reporter):
         by_id[i] = s
     for s in by_id.values():
         t = s["type"]
+        if t in _BY_TRACK_ID and "sources" not in s:
+            ref = s.get("trackId")
+            if ref is None:
+                found("track-id", t, "trackId", "absent")
+            elif _text(ref) and ref not in by_id:
+                found("track-id", t, "trackId", f"no {ref} in the report")
         for member, ref, targets in _refs(s, t):
             target = by_id.get(ref)
             if target is not None and target["type"] not in targets:

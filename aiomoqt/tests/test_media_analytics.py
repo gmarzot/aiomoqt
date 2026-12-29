@@ -1195,58 +1195,25 @@ def test_pub_media_leaves_out_a_stand_in_bitrate(monkeypatch, explicit):
 
 # -- probes of the known violations (_report_cddl.PROBES) ----------------------
 
-def _pub_parts():
-    """A publisher session of one video track, a subscriber taking it."""
-    session = _Session(stats={'bytes_sent': 10})
-    track = _Stub(namespace='p/q', subscriptions=[
-        _Stub(session=session, delivery=_delivery(4, 400, groups=1))])
+def _unwatched():
+    """A publisher session of one video track nobody takes."""
     catalog = Catalog.from_dict({'version': 1, 'tracks': [
         {'name': 'video', 'packaging': 'loc', 'role': 'video',
          'codec': 'avc1.64001f', 'width': 640, 'height': 360}]})
-    pub = _Stub(tracks={'video': track}, catalog_track=_Stub(catalog=catalog))
-    return session, pub, {'video': pub_media._TrackStats()}
+    return catalog, {'video': pub_media._TrackStats()}
 
 
 def probe_pub_catalog():
-    session, pub, stats = _pub_parts()
-    m = pub_media._PubMetrics(_Stub(session=session, setup_s=0.1), 1, pub,
-                              stats)
+    m = _source_metrics(*_unwatched())
     return [AnalyticsReporter(None, 'p/%reporterId%', 'publisher', m,
                               reporter_id='0123456789abcdef').report(1000)]
 
 
 def probe_pub_session():
-    session, pub, stats = _pub_parts()
-    served = pub_media._ServedSets(_Stub(media=(pub, stats, None)))
-    return [cddl.report_of(served(session, 1, 1000), cddl.PUB_SESSION, 1000)]
-
-
-def _sub_parts():
-    """A subscriber session of one audio track."""
-    session = _Session(session_uid=1, stats={})
-    track = _Stub(order=MediaOrder(), repair_s=0, namespace='c/f',
-                  session=session, request_id=6, end=None, publish_done=None)
-    catalog = Catalog.from_dict({'version': 1, 'tracks': [
-        {'name': 'audio', 'packaging': 'loc', 'role': 'audio',
-         'codec': 'opus'}]})
-    sub = _Stub(catalog=catalog, tracks={'audio': track}, feeds=None,
-                namespace='c/f')
-    return session, sub, _Stub(name=None, player=None)
-
-
-def probe_sub_catalog():
-    session, sub, lane = _sub_parts()
-    m = sub_media._SubMetrics(session, 1, 0.1, sub, lane)
-    m.inbound.record('audio', 0, 0, 100)
-    return [AnalyticsReporter(None, 'c/%reporterId%', 'subscriber', m,
-                              reporter_id='0123456789abcdef').report(1000)]
-
-
-def probe_sub_session():
-    session, sub, lane = _sub_parts()
-    served = sub_media._ServedSets()
-    served.start(sub, lane)
-    return [cddl.report_of(served(session, 1, 1000), cddl.SUB_SESSION, 1000)]
+    m = _source_metrics(*_unwatched())
+    served = pub_media._ServedSets(_Stub(media=(m.pub, m.stats, None)))
+    return [cddl.report_of(served(_Session(), 1, 1000), cddl.PUB_SESSION,
+                           1000)]
 
 
 # -- flags ---------------------------------------------------------------------

@@ -195,12 +195,6 @@ def _found(reports, reporter=cddl.RELAY_OTLP):
             for v in cddl.found_in(reports, reporter)}
 
 
-# A media-source or inbound-media set obeying the CDDL misses the names
-# every set of one track MUST carry (A1).
-_A1 = {("track-names", t, k) for t in ("media-source", "inbound-media")
-       for k in ("namespace", "trackName")}
-
-
 def _at(report, set_id):
     return next(s for s in report["sets"] if s["id"] == set_id)
 
@@ -234,6 +228,11 @@ def _at(report, set_id):
     ("track-names", lambda r: _at(r, "inbound-track:1:6").pop("trackName")),
     ("track-names", lambda r: _at(r, "relay-track:live/show").pop(
         "namespace")),
+    ("track-id", lambda r: _at(r, "media-source:1:video").pop("trackId")),
+    ("track-id", lambda r: _at(r, "inbound-media:1:video").update(
+        trackId="inbound-track:1:9")),
+    ("undefined", lambda r: _at(r, "inbound-media:1:video").update(
+        namespace=["live", "show"], trackName="video")),
     ("with-ended", lambda r: _at(r, "session:1").pop("ended")),
     ("priority", lambda r: _at(r, "outbound-track:1:4").update(
         objectsSentByPriority=[[7, 9], [9, 1]])),
@@ -254,21 +253,14 @@ def _at(report, set_id):
         trackId="media-source:1:video")),
     ("reference", lambda r: _at(r, "relay-track:live/show").update(
         sourceId="transport:1")),
+    ("reference", lambda r: _at(r, "media-source:1:video").update(
+        trackId="inbound-track:1:6")),
 ])
 def test_the_validator_finds(rule, change):
     report = _every()
-    assert _found([report]) == _A1
+    assert _found([report]) == set()
     change(report)
-    assert rule in {v[0] for v in _found([report]) - _A1}
-
-
-def test_a1_names_break_the_cddl_and_their_absence_the_must():
-    report = _every()
-    for t in ("media-source", "inbound-media"):
-        next(s for s in report["sets"] if s["type"] == t).update(
-            namespace=["live", "show"], trackName="video")
-    assert _found([report]) == {("undefined", t, k)
-                                for _, t, k in _A1}
+    assert rule in {v[0] for v in _found([report])}
 
 
 def _open(report):
@@ -295,9 +287,9 @@ def _open(report):
 def test_the_validator_finds_across_reports(rule, change):
     first, then = _open(_every()), _open(_every())
     then.update(generatedAt=2001, sequence=1)
-    assert _found([first, then]) == _A1
+    assert _found([first, then]) == set()
     change(first, then)
-    assert rule in {v[0] for v in _found([first, then]) - _A1}
+    assert rule in {v[0] for v in _found([first, then])}
 
 
 def test_the_relay_view_holds_one_session_alone():
@@ -336,7 +328,7 @@ def test_allowed_entries_name_members():
     for a in cddl.ALLOWED:
         assert a.rule in cddl._RULES and a.members and all(a.members), a
         assert set(a.reporters) <= set(cddl.REPORTERS), a
-        assert re.fullmatch(r"[AG][0-9]+", a.ref), a
+        assert re.fullmatch(r"[AG][0-9]+|new", a.ref), a
 
 
 @pytest.mark.parametrize("entry, reporter, member", [
