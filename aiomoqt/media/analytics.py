@@ -772,10 +772,7 @@ async def finish(r: AnalyticsReporter) -> None:
         r.close()
         return
     r.end()
-    deadline = time.monotonic() + 0.5
-    while time.monotonic() < deadline and not all(
-            s.done or s.request_id is None for s in r.subscriptions):
-        await asyncio.sleep(0.02)
+    await r.wait_done()
     await r.session.wait_delivered()
 
 

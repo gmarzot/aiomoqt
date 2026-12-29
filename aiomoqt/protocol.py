@@ -1622,7 +1622,7 @@ class _MOQTSessionMixin:
         """End `old` with PUBLISH_DONE, then PUBLISH the track again,
         `sequence` going on."""
         old.end()
-        await old.ended()
+        await old.wait_done()
         await self.wait_delivered()
         if (self._analytics_offer is not old
                 or self._moqt_session_closed.done()):

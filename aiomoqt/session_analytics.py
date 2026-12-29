@@ -376,15 +376,8 @@ class AnalyticsOffer(AnalyticsTrack):
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
-    async def ended(self) -> None:
-        """Return once PUBLISH_DONE is sent, or 0.5 s on."""
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline and not all(
-                s.done or s.request_id is None for s in self.subscriptions):
-            await asyncio.sleep(0.02)
-
     async def _close_ended(self) -> None:
-        await self.ended()
+        await self.wait_done()
         self.close()
 
     async def offer(self) -> None:
