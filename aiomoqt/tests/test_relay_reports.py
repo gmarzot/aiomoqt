@@ -61,11 +61,12 @@ def _members(session, request_id, key, sending, sub):
     return None, {"objectsReceived": 40, "bytesReceived": 4000}, {}
 
 
-async def _relay_sets(now_ms, served, turn, dropped):
+async def _relay_sets(now_ms, served, turn, dropped, final=False):
     return {"tracks": 1, "bytesReceived": 4000}, [relay_events.metric_set(
         "relay-track", "relay-track:live/show/video", now_ms,
         namespace=["live", "show"], trackName="video", objectsReceived=40,
-        subscribers=len(served.get((_NS, b"video"), ())))]
+        subscribers=len(served.get((_NS, b"video"), ())),
+        ended=True if final else None)]
 
 
 def _events(**kw):
@@ -152,7 +153,7 @@ def test_the_sets_of_a_relay_and_its_sessions():
         "report.version": "draft-00", "report.sequence": 0, "report.part": 1,
         "report.parts": 1}
     assert report["reporter"] == {"id": events.reports.reporter_id,
-                                  "relay": True}
+                                  "relay": True, "displayName": events.name}
     relay = sets["relay:1"]
     assert (relay["name"], relay["software"], relay["sessions"],
             relay["subscribers"], relay["queuedBytes"], relay["tracks"],
@@ -1029,9 +1030,21 @@ def test_outbound_members_by_delivery_mode():
         "streamsReset": 1}
     assert (sub["bytesDropped"], sub["bytesExpired"],
             sub["totalDeliveryStallTime"]) == (50, 20, 12.75)
+    # One publisher priority: the totals by it; no drops, no pair.
+    assert track["objectsSentByPriority"] == [[7, 9]]
+    assert "objectsDroppedByPriority" not in track
+    track, _ = relay._sub_members(DownRec(
+        sent_objects=9, streams_opened=3, publisher_priority=7, shed=2,
+        expired=1))
+    assert track["objectsDroppedByPriority"] == [[7, 3]]
     track, _ = relay._sub_members(DownRec(sent_objects=4, datagrams=True))
     assert track["deliveryMode"] == "datagram"
     assert "groupsSent" not in track and "priority" not in track
+    assert not {"objectsSentByPriority", "objectsDroppedByPriority"} & set(
+        track)
+    # Several priorities.
+    track, _ = relay._sub_members(DownRec(sent_objects=4, streams_opened=1))
+    assert not {"priority", "objectsSentByPriority"} & set(track)
     # Streams and datagrams arrive: which went to this one is not known.
     track, _ = relay._sub_members(DownRec(sent_objects=4, streams_opened=1,
                                           datagrams=True))
@@ -1053,3 +1066,225 @@ def test_a_response_time_of_one_response():
     assert h["bounds"] == list(RESPONSE_TIME_BOUNDS)
     assert h["counts"] == [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
     assert relay_events._response_time(9.0)["counts"][-1] == 1
+
+
+@pytest.mark.parametrize("draft, wire", [(16, 6), (18, 5), (22, 5)])
+def test_publish_done_codes_as_the_sessions_draft_numbers_them(draft, wire):
+    """A subscription's errorCode is the PUBLISH_DONE code as the session's
+    draft numbers it; the event keeps the numbering of drafts from 18."""
+    events = _events()
+    s, o = _session(events, 1)
+    s._profile = profile_for(draft)
+    _subscribe(s, 4)
+    _report(events)
+    events.exporter._queue.clear()
+    o.sent(s, SubscribeDone(request_id=4,
+                            status_code=SubscribeDoneCode.TOO_FAR_BEHIND,
+                            reason="slow"))
+    (done,) = [r.attributes for r, _ in events.exporter._queue
+               if r.event == "PUBLISH_DONE"]
+    assert done["error_code"] == 5
+    assert _report(events)["subscription:1:4"]["errorCode"] == wire
+
+
+def test_the_last_report_ends_every_set():
+    """At shutdown: a session still open ends with its subscriptions, the
+    relay-wide sets end, and no report follows."""
+    events = _events()
+    s, o = _session(events, 1)
+    _subscribe(s, 4)
+    _report(events)
+    events.exporter._queue.clear()
+    asyncio.run(events.report(final=True))
+    sets = _sets(events)
+    assert {k for k, v in sets.items() if not v.get("ended")} == set()
+    assert (sets["session:1"]["state"], sets["session:1"]["reason"]) == (
+        "closed", "shutdown")
+    assert sets["subscription:1:4"]["state"] == "done"
+    assert sets["outbound-track:1:4"]["subscriptions"] == 0
+    assert {"relay:1", "relay-track:live/show/video"} <= set(sets)
+    assert sets["relay:1"]["sessions"] == 0
+    assert events.finished
+    assert _report(events) == {}
+    assert asyncio.run(_one_turn(events.run())) is None
+
+
+async def _one_turn(coro):
+    """The coroutine's result, or None, after one step."""
+    return await asyncio.wait_for(coro, 1.0)
+
+
+def test_the_final_report_at_exit(monkeypatch):
+    from aiomoqt.tools import moq_interop_relay as relay
+    asked = []
+
+    async def report(final=False):
+        asked.append(final)
+    monkeypatch.setattr(relay, "_events", types.SimpleNamespace(
+        reports=object(), report=report))
+    asyncio.run(relay._final_report())
+    assert asked == [True]
+    monkeypatch.setattr(relay, "_events", None)
+    asyncio.run(relay._final_report())
+    assert asked == [True]
+
+
+def test_the_reporter_display_name():
+    """The relay's name, NFC, without control or format characters, at most
+    128 bytes; in both reporters."""
+    from aiomoqt.tools.relay_events import MAX_DISPLAY_NAME, display_name
+    assert display_name("edge-1:4443") == "edge-1:4443"
+    assert display_name("e\u0301dge\x00\u200b 1") == "\u00e9dge 1"
+    long = display_name("\u00e9" * 100)
+    assert len(long.encode()) <= MAX_DISPLAY_NAME and long == "\u00e9" * 64
+    assert display_name("\x01\x02") is None
+    events = _events()
+    assert events.reports._head.count('"displayName":') == 1
+    head = json.loads(events.reports._head + '0,"sets":[]}')
+    assert head["reporter"] == {"id": events.reports.reporter_id,
+                                "relay": True,
+                                "displayName": display_name(events.name)}
+    plain = RelayReports(events.exporter, "r.1")
+    assert "displayName" not in plain._head
+
+
+def test_moq_fabric_sources_links_and_queue(monkeypatch):
+    """A track the fabric feeds names the link of its newest stream; a
+    fabric link that goes is reported once more, down; what waits toward
+    fabric sessions is in queuedBytes. The last report ends the links."""
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import LinkRec, Sample, TrackRec, names_of
+    key = (_NS, b"t")
+    live = types.SimpleNamespace(upstream=types.SimpleNamespace(
+        feed_session=7))
+    monkeypatch.setattr(relay, "_tracks", {key: live})
+    sample = Sample(wall=1_797_800_000.0)
+    sample.tracks = {key: TrackRec(key=key, ident=id(live), names=names_of(key),
+                                   fabric_fed=True)}
+    sample.links = [LinkRec(kind="fabric", ref=7, state="connected",
+                            rtt=0.012, bytes_sent=900)]
+    sample.fabric_queued = 1234
+    monkeypatch.setattr(relay, "_live_sample", lambda: sample)
+
+    async def turn():
+        pass
+    sets = relay._RelaySets()
+    members, out = asyncio.run(sets(1_797_800_001_000, {}, turn, {}))
+    by_id = {s["id"]: s for s in out}
+    track = by_id["relay-track:live/show/t:0"]
+    assert (track["source"], track["sourceId"]) == ("relay",
+                                                    "relay-link:fabric:7")
+    link = by_id["relay-link:fabric:7"]
+    assert (link["state"], link["bytesSent"]) == ("connected", 900)
+    assert "sessionId" not in link
+    assert members["queuedBytes"] == 1234
+    # A track that goes ends alone.
+    tracks, sample.tracks = sample.tracks, {}
+    members, out = asyncio.run(sets(1_797_800_001_500, {}, turn, {}))
+    assert [s["id"] for s in out if s.get("ended")] == [
+        "relay-track:live/show/t:0"]
+    sample.tracks = tracks
+    sample.links = []
+    members, out = asyncio.run(sets(1_797_800_002_000, {}, turn, {}))
+    gone = {s["id"]: s for s in out}["relay-link:fabric:7"]
+    assert (gone["state"], gone["ended"], gone["bytesSent"]) == (
+        "down", True, 900)
+    members, out = asyncio.run(sets(1_797_800_003_000, {}, turn, {}))
+    assert "relay-link:fabric:7" not in {s["id"] for s in out}
+    sample.links = [LinkRec(kind="fabric", ref=8, state="connecting"),
+                    LinkRec(ref=1, state="connected")]
+    members, out = asyncio.run(sets(1_797_800_004_000, {}, turn, {},
+                                    final=True))
+    assert all(s["ended"] for s in out)
+    assert {s["state"] for s in out if s["type"] == "relay-link"} == {"down"}
+    # Not a track the fabric feeds now, or another track of the name.
+    sample.tracks = {key: TrackRec(key=key, ident=0, names=names_of(key),
+                                   fabric_fed=True)}
+    members, out = asyncio.run(relay._RelaySets()(1, {}, turn, {}))
+    assert "sourceId" not in out[0]
+
+
+def test_queued_payload_toward_moq_fabric_is_sampled(monkeypatch):
+    """Lanes on a moq-fabric link add up their queued payload; others, and
+    a lane past the scan limit, as None, do not."""
+    from collections import deque
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.tools.relay_sampler import RelaySampler
+    from aiomoqt.tests.test_session_uid import _track
+    monkeypatch.setattr(relay, "_sessions", {})
+    monkeypatch.setattr(relay, "_announced", {})
+
+    def lane(link, sizes):
+        return types.SimpleNamespace(
+            shed_bytes=0, shed=0, expired=0, stalled_s=lambda now: 0,
+            link=link, d=object(), items=deque(
+                relay._item(1, True, 0, i, b"x" * n, None, 128, None, None)
+                for i, n in enumerate(sizes)))
+    t = _track()
+    t._lanes = [lane(("fabric", 3), (10, 20)), lane(("fabric", 4), (5,)),
+                lane(("upstream", 1), (100,)), lane(None, (1000,))]
+    monkeypatch.setattr(relay, "_tracks", {((b"a",), b"t"): t})
+    assert RelaySampler(relay).take().fabric_queued == 35
+    monkeypatch.setattr(relay, "QUEUED_BYTES_SCAN", 1)
+    assert RelaySampler(relay).take().fabric_queued is None
+
+
+@pytest.mark.parametrize("status", [
+    False,
+    pytest.param(True, marks=pytest.mark.xfail(
+        strict=True, reason="lane counts take status objects as objects"))])
+async def test_each_object_counts_once_as_sent_dropped_or_queued(status):
+    """Each object accepted for a subscription is in exactly one of
+    objectsSent, objectsDropped and queuedObjects, and a status object in
+    none (draft-marzot-moq-relay-analytics, Relations Between the Counts):
+    while a send is in flight, after a shed and once all is out."""
+    from aiomoqt.delivery import SendLane
+    from aiomoqt.tools import moq_interop_relay as relay
+    from aiomoqt.types import ObjectStatus
+    loop = asyncio.get_running_loop()
+    flight = []
+
+    def forward_one(*args, nowait=False, **kw):
+        flight.append(loop.create_future())
+        return flight[-1]
+    track = types.SimpleNamespace(
+        _objects_out=0, _bytes_out=0, _tx_born={}, _streams={},
+        _ends_due={}, _forward_one=forward_one, _sent_streams={},
+        _tx_queued=lambda session, floor=None: 0,
+        _datagrams=False, _subgroups=False, _prio_in=128,
+        sent=lambda d: (d.objects_sent, d.bytes_sent))
+    d = relay._Downstream(types.SimpleNamespace(), 1, 1)
+    writer = relay._RelayDelivery(track, d)
+    lane = d.lane = writer.lane = SendLane(writer)
+    lane.expired_payload = 0
+    accepted = 0
+    for gid, count in ((1, 3), (2, 2), (3, 1)):
+        for oid in range(count):
+            lane.offer(relay._item(gid, True, 0, oid, b"x" * 10, None, 128,
+                                   None, None))
+            accepted += 1
+        if status:
+            lane.offer(relay._item(gid, True, 0, count, b"", None, 128,
+                                   ObjectStatus.END_OF_GROUP, None))
+
+    async def settle():
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    def counted():
+        _, sub = relay._sub_members(relay._relay_sampler().down(
+            d, track, ((b"a",), b"t"), None))
+        return (sub["objectsSent"] + sub["objectsDropped"]
+                + sub["queuedObjects"])
+    await settle()
+    assert flight and counted() == accepted
+    lane._skip(2)
+    assert lane.shed and counted() == accepted
+    while lane.items or lane.busy:
+        for f in flight:
+            if not f.done():
+                f.set_result(True)
+        await settle()
+    assert counted() == accepted
+    lane.stop()
+    await settle()

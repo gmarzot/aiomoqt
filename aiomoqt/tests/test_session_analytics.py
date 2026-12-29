@@ -1087,6 +1087,11 @@ async def test_the_reporter_is_a_relay_only_as_the_server():
     client = AnalyticsTrack(_fake_session(serve=serve, _is_client=True))
     assert client.reporter == {"id": serve.reporter_id}
     check_report(client.report(1))
+    named = SessionAnalytics(display_name="edge-1:4443")
+    report = AnalyticsTrack(_fake_session(serve=named)).report(1)
+    check_report(report)
+    assert report["reporter"] == {"id": named.reporter_id, "relay": True,
+                                  "displayName": "edge-1:4443"}
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -1263,7 +1268,9 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
             assert v.media > 0
             n = relay._session_id(_server_side(connect, v))
             report = v.reports[-1]
-            assert report["reporter"] == {"id": reporter, "relay": True}
+            assert report["reporter"] == {
+                "id": reporter, "relay": True,
+                "displayName": connect.server.session_analytics.display_name}
             assert _watched(report) == sorted([(ns, "t"), ("an/shared", "t")])
             sets = check_report(report)
             own, (transport,) = _own(report), sets["transport"]
@@ -1370,9 +1377,10 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
             for report in v.reports:
                 assert set(report) == {"version", "reporter", "generatedAt",
                                        "sequence", "sets"}
+                serve = connect.server.session_analytics
                 assert report["reporter"] == {
-                    "id": connect.server.session_analytics.reporter_id,
-                    "relay": True}
+                    "id": serve.reporter_id, "relay": True,
+                    "displayName": serve.display_name}
                 (own,) = report["sets"]
                 assert 0 < own.pop("setupTime") < 5
                 assert own.pop("startedAt") <= report["generatedAt"]
@@ -2102,12 +2110,15 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
                         ("_session_analytics_delivery", "stream")):
         monkeypatch.setattr(relay, name, value)
     relay._take_session_analytics(config)
-    server = relay._build_server("127.0.0.1", free_udp_port(), CERT, KEY,
+    port = free_udp_port()
+    server = relay._build_server("127.0.0.1", port, CERT, KEY,
                                  use_quic=True, draft=22)
     serve = server.session_analytics
     assert (serve.interval, serve.full, serve.datagrams) == (3.5, True, True)
     assert serve.sets is relay._session_view_sets
     assert serve.session_members is relay._session_members
+    from aiomoqt.tools.relay_events import display_name
+    assert serve.display_name == display_name(relay._analytics_name(port))
     assert serve.reporter_id == relay._analytics_reporter_id(0)
     with pytest.raises(SystemExit):
         relay._take_session_analytics(relay.parse_args(

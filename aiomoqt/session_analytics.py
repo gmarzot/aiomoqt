@@ -104,6 +104,8 @@ class SessionAnalytics:
     # session_members(session): members the server adds to the session
     # set; one that is None is left out.
     session_members: Optional[Callable[[Any], Dict[str, Any]]] = None
+    # The reporter's displayName; None for none.
+    display_name: Optional[str] = None
 
 
 class ReportCollector(Protocol):
@@ -134,6 +136,8 @@ class AnalyticsTrack(MetricsTrack):
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
         if not session._is_client:
             self.reporter["relay"] = True
+        if serve.display_name:
+            self.reporter["displayName"] = serve.display_name
         number = serve.session_number
         self.n = (number(session) if number is not None else None) or 1
         self._serve = serve
