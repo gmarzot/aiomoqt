@@ -444,9 +444,12 @@ class AnalyticsOffer(AnalyticsTrack):
         session._analytics_offer_moved(self, msg.new_session_uri or "")
 
     def end(self) -> None:
-        """PUBLISH_DONE, then close() once that is sent: freed without a
-        GC pass while the session stays up."""
+        """PUBLISH_DONE; one no longer the session's offer then closes
+        once that is sent, freed without a GC pass while the session stays
+        up. The session's close closes the one in its slot."""
         super().end()
+        if self._served._analytics_offer is self:
+            return
         tasks = self._served._tasks
         task = asyncio.ensure_future(self._close_ended())
         tasks.add(task)

@@ -1667,6 +1667,7 @@ class _MOQTSessionMixin:
         from .session_analytics import AnalyticsOffer
         offer = self._analytics_offer = AnalyticsOffer(self)
         offer.sent = old.sent
+        old.close()
         control_log.info("MOQT: session analytics moved by GOAWAY, "
                          "PUBLISHing them again")
         await offer.offer()
