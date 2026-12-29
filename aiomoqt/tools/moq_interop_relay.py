@@ -8389,6 +8389,12 @@ async def _serve_fetch_request(session, msg):
         await track.settle()
     largest = None if track is None else track.largest
     start, end = _fetch_range(msg, largest)
+    # d16/d18 (d18 §10.12.3): End equal to Start is a range of no objects;
+    # answered here for a track known to hold Start.
+    empty = (joined is None and not session._profile.fetch_location_filter
+             and bool(msg.end_object)
+             and (msg.end_group, msg.end_object) == start
+             and largest is not None and start <= largest)
     # d20+: the range resolved against the relay's Largest (§3.2) goes
     # upstream; with none known, the filter as sent.
     up_filter, up_msg = None, msg
@@ -8413,7 +8419,7 @@ async def _serve_fetch_request(session, msg):
     end_of_track = 0
     if objs and objs[-1][6] == ObjectStatus.END_OF_TRACK:
         end_of_track = 1
-    if not objs:
+    if not objs and not empty:
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
@@ -8505,6 +8511,8 @@ async def _serve_fetch_request(session, msg):
         whole = (end_loc[1] == U64_MAX
                  and not session._profile.fetch_location_filter)
         end_next = (end_loc[0], 0 if whole else end_loc[1] + 1)
+    elif empty:
+        end_next = start
     else:
         end_next = (up_ok.largest_group_id, up_ok.largest_object_id)
         if not end_next[1] and session._profile.fetch_location_filter:
