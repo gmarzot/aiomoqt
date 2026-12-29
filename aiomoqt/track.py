@@ -964,6 +964,11 @@ class PublishedTrack(Track):
                         if s.state == TrackState.SUBSCRIBED and s.generating)
         return producing, len(self._subs)
 
+    def all_ended(self) -> bool:
+        """True when every peer's subscription has ended or never had a
+        request."""
+        return all(s.done or s.request_id is None for s in self._subs)
+
     def drop_session(self, session) -> None:
         """Forget a peer whose session is gone. The last one stays: the
         track's own state has to live somewhere."""

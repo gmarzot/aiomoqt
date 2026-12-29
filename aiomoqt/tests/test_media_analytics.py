@@ -812,6 +812,18 @@ async def test_end_sends_a_final_report_then_end_of_track():
     assert sent == []
 
 
+def test_finish_waits_until_every_peer_has_ended():
+    """all_ended(): each subscription done or never asked for."""
+    r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                          lambda now: [], reporter_id='0123456789abcdef')
+    assert r.all_ended()
+    peer = r.subscriptions[0]
+    peer.request_id = 4
+    assert not r.all_ended()
+    peer.done = True
+    assert r.all_ended()
+
+
 async def test_a_report_refreshes_its_collectors_path_figures_first():
     """pub_media's and sub_media's collectors refresh their sessions' path
     figures just before each report is collected."""

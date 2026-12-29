@@ -734,6 +734,5 @@ class AnalyticsReporter(PublishedTrack):
         PUBLISH_DONE to go."""
         self.end(error_code, reason)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not all(
-                s.done or s.request_id is None for s in self.subscriptions):
+        while time.monotonic() < deadline and not self.all_ended():
             await asyncio.sleep(0.02)
