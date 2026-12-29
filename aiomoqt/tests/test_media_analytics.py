@@ -1785,7 +1785,8 @@ async def test_each_tracks_members_through_the_relay(monkeypatch, reporters,
     served = {s['trackName']: s['requestId'] for s in pub.values()
               if s['type'] == 'subscription'}
     assert len(set(served.values())) == len(served) == 3
-    assert pub['outbound-track:1:catalog']['objectsSent'] > 0
+    catalog = pub['outbound-track:1:catalog']
+    assert catalog['subscriptions'] == 1 and 'objectsSent' not in catalog
     subscriptions = [s for s in sub.values() if s['type'] == 'subscription']
     assert sorted(s['trackId'] for s in subscriptions) == [
         'inbound-track:1:audio', 'inbound-track:1:video']

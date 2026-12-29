@@ -346,11 +346,11 @@ def test_subscription_times_and_our_publish_done():
 
 def test_the_catalog_tracks_sets():
     """The catalog track published on the session has its outbound-track
-    and subscription sets; one not published there has none."""
+    set, without the counts its own sends keep from the deliveries, and
+    its subscription sets; one not published there has none."""
     session = _Session(stats={})
     mine = _Stub(namespace='p/q', trackname='catalog',
-                 subscriptions=[_peer(session, _delivery(3, 300),
-                                      subscribe_request_id=9,
+                 subscriptions=[_peer(session, None, subscribe_request_id=9,
                                       subscribers={9})],
                  group_order_of=lambda sub: 1)
     other = _Stub(namespace='p/q', trackname='catalog',
@@ -360,7 +360,10 @@ def test_the_catalog_tracks_sets():
                                                members=[other, mine]))
     by_id = {x['id']: x for x in pub_media._PubMetrics(
         _Stub(session=session), 1, pub, {})(1000)}
-    assert by_id['outbound-track:1:catalog']['objectsSent'] == 3
+    assert by_id['outbound-track:1:catalog'] == {
+        'type': 'outbound-track', 'id': 'outbound-track:1:catalog',
+        'timestamp': 1000, 'namespace': ['p', 'q'], 'trackName': 'catalog',
+        'sessionId': 'session:1', 'subscriptions': 1}
     assert by_id['subscription:1:9']['trackId'] == 'outbound-track:1:catalog'
     idle = _Stub(tracks={}, catalog_track=_Stub(
         catalog=None, members=[_Stub(namespace='p/q', trackname='catalog',

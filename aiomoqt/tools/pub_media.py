@@ -2059,6 +2059,20 @@ def _add_counts(acc: list, counts: list) -> None:
         acc[9] = largest
 
 
+def _sent_members(c: list) -> Dict[str, Any]:
+    """The outbound-track members of _delivery_counts() counts `c`."""
+    largest = c[9]
+    return dict(
+        deliveryMode=analytics.DELIVERY_MODES.get(c[5]),
+        # Left out once objects went at more than one.
+        priority=next(iter(c[6])) if len(c[6]) == 1 else None,
+        objectsSent=c[0], objectsSentByPriority=_by_priority(c[7]),
+        bytesSent=c[1], groupsSent=c[2], objectsDropped=c[3],
+        objectsDroppedByPriority=_by_priority(c[8]), streamsReset=c[4],
+        largestLocation=None if largest is None else {
+            'group': largest[0], 'object': largest[1]})
+
+
 def _by_priority(counts: Dict[int, int]) -> Optional[list]:
     """A `*ByPriority` counter map: [priority, count] pairs, ascending,
     non-zero; None when empty."""
@@ -2349,13 +2363,14 @@ async def _feed_mp4_track(track, mp4: _Mp4Pass, args,
 class _PubMetrics:
     """--analytics: the publisher metric sets of the endpoint's session
     `n`, counted from when this is made: session, transport, and per
-    track, the catalog included, outbound-track (what this session was
-    sent) and subscription (one per request this session made of it),
-    and per media track media-source (what the source gives: the catalog entry's codec,
-    bitrate, frame size and rate, `sources`' members over those, and the
-    frames and key frames sent); and the session's requests since it
-    began. With `simulate`, a frame rate modelled from the object rate
-    where the source gives none."""
+    track outbound-track (what this session was sent; the catalog,
+    which sends past the deliveries counted, without counts) and
+    subscription (one per request this session made of it), and per
+    media track media-source (what the source gives: the catalog
+    entry's codec, bitrate, frame size and rate, `sources`' members over
+    those, and the frames and key frames sent); and the session's
+    requests since it began. With `simulate`, a frame rate modelled from
+    the object rate where the source gives none."""
 
     def __init__(self, ep, n: int, pub: FanoutPublisher, stats: dict,
                  simulate: bool = False,
@@ -2400,23 +2415,16 @@ class _PubMetrics:
                 for name, track in tracks.items()}
         counts = {name: c for (name, _), c in self.sent.counts(tracks).items()}
         for name, track in tracks.items():
-            # A track nobody has taken yet has zero counts.
-            c = counts.get(name) or _no_counts()
-            largest = c[9]
+            c = counts.get(name)
+            if c is None and name in self.pub.tracks:
+                # A media track nobody has taken yet has zero counts.
+                c = _no_counts()
+            sent = {} if c is None else _sent_members(c)
             sets.append(analytics.metric_set(
                 'outbound-track', analytics.label('outbound-track', n, name),
                 now_ms, namespace=track.namespace.split('/'),
-                trackName=name, sessionId=sid,
-                deliveryMode=analytics.DELIVERY_MODES.get(c[5]),
-                # Left out once objects went at more than one.
-                priority=next(iter(c[6])) if len(c[6]) == 1 else None,
-                objectsSent=c[0],
-                objectsSentByPriority=_by_priority(c[7]),
-                bytesSent=c[1], groupsSent=c[2], objectsDropped=c[3],
-                objectsDroppedByPriority=_by_priority(c[8]),
-                streamsReset=c[4], subscriptions=subs[name][1],
-                largestLocation=None if largest is None else {
-                    'group': largest[0], 'object': largest[1]}))
+                trackName=name, sessionId=sid, **sent,
+                subscriptions=subs[name][1]))
         for name, (subscriptions, _) in subs.items():
             for s in subscriptions:
                 s['trackId'] = analytics.label('outbound-track', n, name)

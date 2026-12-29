@@ -240,8 +240,9 @@ is a final one: every set but `playback` `ended`, the `session` set `closed` wit
 `errorCode` and `reason`, a subscription still open `done`; then PUBLISH_DONE. A session the relay
 closes gets none.
 
-`pub_media` sends an `outbound-track` set for every track it publishes, the catalog included, its
-counts zero while nobody takes it. `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
+`pub_media` sends an `outbound-track` set for every track it publishes, its counts zero while nobody
+takes it; the catalog's has `subscriptions` and no counts, as its objects go past the counted
+deliveries. `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
 went at more than one), `groupsSent`, `objectsDropped` (shed by the send lane or past the delivery
 timeout), `streamsReset` (streams the publisher reset, not those answering the relay's
 STOP_SENDING), `objectsSentByPriority` and `objectsDroppedByPriority` (each subscription's objects
