@@ -1,4 +1,4 @@
-"""moq-fabric (Quicr/moq-fabric) support: wire codec, hashes, MoQT inner
+"""moq-fabric support: wire codec, hashes, MoQT inner
 framing in the announced encoding (d16, d18, d22), and a FabricNode that
 joins a moq-fabric fabric, originates announces and subscribes, and
 publishes and receives objects; a leaf, or with transit=True a node that

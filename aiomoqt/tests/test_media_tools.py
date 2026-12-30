@@ -1,5 +1,8 @@
 """pub_media/sub_media tool logic: catalog built from an mp4, playable
-Annex-B/.wav writers. Transport paths are covered by test_broadcast."""
+Annex-B/.wav writers, sub_media's exit status when nothing arrives.
+Transport paths are covered by test_broadcast."""
+import asyncio
+import contextlib
 import struct
 import sys
 import wave
@@ -7,13 +10,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from aiomoqt.media import Catalog, LocFrame
+from aiomoqt.client import MOQTClient
+from aiomoqt.media import Catalog, CatalogTrack, LocFrame
+from aiomoqt.media.broadcast import MediaPublisher
 from aiomoqt.media.cmaf import CmafChunker
 from aiomoqt.media.sources import Mp4AvcReader, avcc_param_sets
 from aiomoqt.tools import pub_media, sub_media
 from aiomoqt.tools.pub_media import _build_catalog
 from aiomoqt.tools.sub_media import _Writers
+from aiomoqt.track import PublishedTrack
+from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests._procs import free_udp_port
 from aiomoqt.tests.test_media_sources import _mp4, _AVCC
+from aiomoqt.tests.test_pub_media_service import _serve, _stop, _url
 
 
 def test_build_catalog_from_mp4(tmp_path):
@@ -135,3 +144,43 @@ def test_pub_media_loc_timescale_is_parsed(monkeypatch):
     assert _pub_args(monkeypatch).loc_timescale is None
     assert _pub_args(monkeypatch, '--loc-timescale', '90000').loc_timescale \
         == 90000
+
+
+class _Mute(PublishedTrack):
+    """Takes the SUBSCRIBE, sends nothing."""
+
+    async def produce(self, out):
+        await asyncio.sleep(3600)
+
+
+@requires_certs
+@pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
+async def test_sub_media_fails_when_no_object_arrives(monkeypatch, capsys,
+                                                      tmp_path, use_quic):
+    """A catalog track subscribed that sends nothing: sub_media exits 1,
+    saying so in one line."""
+    port = free_udp_port()
+    ns = f'mute/{port}'
+    srv, handle = await _serve(port, use_quic, 22)
+    try:
+        client = MOQTClient('localhost', port, path='/', use_quic=use_quic,
+                            verify_tls=False, supported_drafts=22)
+        async with contextlib.AsyncExitStack() as stack:
+            session = await stack.enter_async_context(client.connect())
+            await session.client_session_init()
+            pub = MediaPublisher(session, ns, Catalog(tracks=[CatalogTrack(
+                name='audio', packaging='loc', role='audio', isLive=True)]))
+            pub.add_track(_Mute(session, ns, 'audio'))
+            await pub.start(announce_namespace=True, publish_track=False)
+            monkeypatch.setattr(sys, 'argv', [
+                'sub_media', _url(port, use_quic), '-k', '--draft', '22',
+                '-N', ns, '-t', '1', '--out', str(tmp_path)])
+            rc = await asyncio.wait_for(
+                sub_media.run(sub_media.parse_args()), 20)
+    finally:
+        await _stop(srv, handle)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    assert '  audio: 0 frames, 0 rejected' in err.splitlines(), err
+    assert err.splitlines().count(
+        '  FAIL: no objects delivered on audio') == 1, err

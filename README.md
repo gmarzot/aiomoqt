@@ -73,7 +73,7 @@ def on_object(msg, size, recv_time_us, group_id=None, subgroup_id=None):
     print(f"g={group_id} obj={msg.object_id} {size}B payload={msg.payload}")
 
 async def main():
-    client = MOQTClient('relay.example.com', 443, path='moq',
+    client = MOQTClient('relay.example.com', 443, path='/',
                         use_quic=True, supported_drafts=16)
     async with client.connect() as session:
         await session.client_session_init()
@@ -98,7 +98,7 @@ class HelloTrack(PublishedTrack):
             await asyncio.sleep(1)
 
 async def main():
-    client = MOQTClient('relay.example.com', 443, path='moq',
+    client = MOQTClient('relay.example.com', 443, path='/',
                         use_quic=True, supported_drafts=16)
     async with client.connect() as session:
         await session.client_session_init()

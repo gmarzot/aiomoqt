@@ -430,8 +430,7 @@ async def _end_analytics(session) -> None:
         return
     try:
         async with asyncio.timeout(FINAL_REPORT_S):
-            if await session.end_analytics():
-                await session.wait_delivered()
+            await session.end_analytics()
     except TimeoutError:
         logger.debug(f"MOQT: final session analytics report not sent "
                      f"within {FINAL_REPORT_S:g} s, closing")

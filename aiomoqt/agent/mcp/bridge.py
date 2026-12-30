@@ -309,7 +309,7 @@ class Bridge:
 def parse_args(argv=None):
     p = grid.make_parser(
         "Serve a stdio MCP server over MoQT (draft-jennings-agentproto-"
-        "mcp-over-moqt-01; experimental).",
+        "mcp-over-moqt-01, MoQT draft 20 or later; experimental).",
         epilog="Example: python -m aiomoqt.agent.mcp.bridge "
                "moqt://relay.example:4443 --server-id fs -- npx "
                "@modelcontextprotocol/server-filesystem /tmp")
@@ -323,7 +323,7 @@ def parse_args(argv=None):
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')
     grid.add_logging(p)
-    grid.add_session(p)
+    grid.add_session(p, drafts=DRAFTS)
     grid.add_help(p)
     argv = list(sys.argv[1:] if argv is None else argv)
     # The server command is split off first: argparse in early 3.12
@@ -375,6 +375,9 @@ async def main(argv=None) -> None:
             for w in pending:
                 w.cancel()
             mcp.close()
+    except McpError as exc:
+        # One line and exit 1, as connect.
+        raise SystemExit(f"error: {exc}") from None
     finally:
         await stdio.close()
 
