@@ -34,7 +34,7 @@ def parse_args():
                         help='MoQT draft, or a comma list offered in order (default: '
                         f'{",".join(map(str, MOQT_DEFAULT_DRAFTS))})')
     parser.add_argument('--libquicr-compat', action='store_true', help='Use libquicr filter encoding (LAPS)')
-    parser.add_argument('-t', '--duration', type=int, default=0, help='Duration in seconds (default: 120)')
+    parser.add_argument('-t', '--duration', type=int, default=0, help='Run time in seconds; 0 (default): no limit')
     parser.add_argument('--subscribe-options', type=int, default=None,
                         help='d16 subscribe_namespace options: 0=PUBLISH, 1=NAMESPACE, 2=both')
     parser.add_argument('--cc-algo', type=str, default='bbr',
