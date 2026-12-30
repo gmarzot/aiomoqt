@@ -24,7 +24,8 @@ def parse_args():
     parser.add_argument('--draft', type=parse_draft_spec, default=None,
                         help='MoQT draft version: 16, 18, 20 or 22')
     parser.add_argument('-t', '--duration', type=int, default=0,
-                        help='Duration seconds (default: 30)')
+                        help='Unused: the example runs until the session '
+                             'closes or Ctrl-C')
     parser.add_argument('-d', '--debug', action='store_true', help='Enable debug output')
     parser.add_argument('--keylogfile', type=str, default=None, help='TLS secrets file')
     parser.add_argument('--cc-algo', type=str, default='bbr',

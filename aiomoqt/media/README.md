@@ -398,10 +398,14 @@ python -m aiomoqt.tools.pub_media moqt://localhost:4443 -k --pub-ns -N live/x --
 `sub_media` reads the catalog, subscribes every media track it describes, and writes playable
 files to `--out` (default `./media-out`):
 - `video.h264` (Annex B), or `<name>.h264` per track when there are several;
-- `audio.wav` (pcm-s16);
+- `audio.aac` (ADTS) for AAC audio, as from an mp4 or MPEG-TS source, or `audio.wav` for pcm-s16
+  (the tone);
 - `<role>.mp4` for CMAF and LOCMAF tracks;
 - `<name>.ts` for an mpeg2ts track, its packets in Group and Object order; with `--ts-out`, a
   catalog that replaces the track is followed into the next one.
+
+`-t N` stops a run that writes files N + 5 s after its tracks are subscribed; `--analyze` and
+the mpeg2ts outputs stop at N.
 
 Its other options:
 
