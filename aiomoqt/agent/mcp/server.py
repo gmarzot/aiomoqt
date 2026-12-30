@@ -3,7 +3,9 @@
 McpMoqtServer publishes the catalog in the server scope (§2.3, §4) and
 answers each client's request tracks with response tracks in its client
 scope (§3.3). Through a relay it sends SUBSCRIBE_TRACKS for every client
-scope (§3.2); serving clients directly, each client's PUBLISH reaches it.
+scope (§3.2), and SUBSCRIBEs to a request track the relay answers with
+PUBLISH_SKIPPED (§4.2); serving clients directly, each client's PUBLISH
+reaches it.
 Requests run in `handler(client_id, message)`, which returns the final
 JSON-RPC message, or is an async iterator of notifications ending with
 it. Work outlives the request track's session (§3.3.1).
@@ -15,7 +17,8 @@ import inspect
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Optional
 
-from ...types import RequestErrorCode
+from ...messages.params import LocationFilter
+from ...types import MOQTRequestError, RequestErrorCode
 from ...utils.logger import get_logger
 from .names import (
     CATALOG, CONTROL, REQUEST, RESPONSE, TOOLS, ClientTrack,
@@ -98,8 +101,9 @@ class McpMoqtServer:
             lambda msg: self._on_publish(link, msg))
         if via_relay:
             await link.catalog.publish()
-            await session.subscribe_tracks(clients_prefix(self.server_id),
-                                           wait_response=True)
+            await session.subscribe_tracks(
+                clients_prefix(self.server_id), wait_response=True,
+                on_skipped=lambda ns, name: self._on_skipped(link, ns, name))
         else:
             link.catalog.attach()
         logger.info(f"MCP: server {self.server_id.decode(errors='replace')} "
@@ -157,19 +161,43 @@ class McpMoqtServer:
                                     RequestErrorCode.NOT_SUPPORTED,
                                     "not an MCP request track")
             return
-        rt = link.responses.get(ns)
-        if rt is None:
-            rt = link.responses[ns] = ResponseTrack(
-                session, ns, RESPONSE, retain_ms=self.retain_ms)
-            await rt.publish()
+        await self._response_track(link, ns)
         # A relay's PUBLISH reports a Largest: requests published before
         # we attached come from its cache (§5.1.1).
         cached = getattr(msg, "largest_group_id", None) is not None
-        accept_publish(
-            session, msg,
-            lambda obj, _n, _ts, group, _sg: self._on_request_object(
-                link, ns, where, group, obj.object_id, obj.payload),
-            start_group=0 if cached else None)
+        accept_publish(session, msg, self._request_handler(link, ns, where),
+                       start_group=0 if cached else None)
+
+    async def _on_skipped(self, link: _Link, ns: Namespace,
+                          name: bytes) -> None:
+        """§4.2: a request track the relay will not PUBLISH is subscribed
+        explicitly, from group 0 so cached requests come first."""
+        where = parse_client_namespace(self.server_id, ns)
+        if where is None or name != REQUEST:
+            return
+        await self._response_track(link, ns)
+        try:
+            await link.session.subscribe(
+                ns, name, location_filter=LocationFilter.absolute(0),
+                on_object=self._request_handler(link, ns, where),
+                wait_response=True)
+        except MOQTRequestError as exc:
+            logger.warning(f"MCP: SUBSCRIBE to skipped request track "
+                           f"refused: {exc}")
+
+    async def _response_track(self, link: _Link,
+                              ns: Namespace) -> ResponseTrack:
+        rt = link.responses.get(ns)
+        if rt is None:
+            rt = link.responses[ns] = ResponseTrack(
+                link.session, ns, RESPONSE, retain_ms=self.retain_ms)
+            await rt.publish()
+        return rt
+
+    def _request_handler(self, link: _Link, ns: Namespace,
+                         where: ClientTrack) -> Callable:
+        return lambda obj, _n, _ts, group, _sg: self._on_request_object(
+            link, ns, where, group, obj.object_id, obj.payload)
 
     def _on_request_object(self, link: _Link, ns: Namespace,
                            where: ClientTrack, group: int, object_id: int,
