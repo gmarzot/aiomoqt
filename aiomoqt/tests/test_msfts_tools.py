@@ -948,7 +948,9 @@ async def test_initial_group_id_numbers_the_track_and_its_timeline(
     on_frame, timeline = sub_media._TsLane.on_frame, sub_media._TsLane.timeline
 
     def frame_spy(self, name, frame, group_id, object_id):
-        if object_id == 0:
+        # A frame that comes before the track is known is held, then
+        # passed in again.
+        if object_id == 0 and self.track is not None:
             groups.append(group_id)
         on_frame(self, name, frame, group_id, object_id)
 

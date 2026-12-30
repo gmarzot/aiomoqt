@@ -337,11 +337,13 @@ def test_packaging_flag_agrees_across_media_tools():
     ("sub_media", "add_analytics_reporting"),
 ])
 def test_analytics_flags_are_the_grid_group(tool, group):
-    """Every --analytics* flag of a media tool comes from its grid group:
-    catalog publishers ask, catalog subscribers follow."""
+    """Every --analytics* flag of a media tool comes from its grid groups:
+    catalog publishers ask, catalog subscribers follow, and both take
+    --analytics-allow."""
     flags = {o for a in _parser_actions(tool) for o in a.option_strings
              if o.startswith("--analytics")}
-    want = {o for opts in _group_flags(getattr(cli, group)) for o in opts
+    want = {o for g in (getattr(cli, group), cli.add_analytics_allow)
+            for opts in _group_flags(g) for o in opts
             if o.startswith("--analytics")}
     assert flags == want
 
@@ -358,6 +360,32 @@ def test_session_analytics_flag_is_the_grid_group(tool):
              if a.dest == "session_analytics"]
     assert relay[0].option_strings == ["--session-analytics"]
     assert relay[0].nargs == 0
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_ca_file_is_the_grid_group(tool):
+    """--ca-file on the media tools: the grid's, long only, the system's
+    trust store by default, reaching MOQTClient as ca_file."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "ca_file"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_ca_file) == [("--ca-file",)]
+    assert acts[0].default is None
+    args = argparse.Namespace(ca_file=cli.__file__)
+    assert cli.transport_kwargs(args)["ca_file"] == cli.__file__
+    assert "ca_file" not in cli.transport_kwargs(args, listen=True)
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_request_flags_are_the_grid_group(tool):
+    """The client's report request on the media tools: the grid's flags,
+    long only, asking nothing by default."""
+    want = _group_flags(cli.add_session_analytics_request)
+    assert want == [("--session-analytics-request",),
+                    ("--session-analytics-request-interval",)]
+    acts = [a for a in _parser_actions(tool)
+            if a.dest.startswith("session_analytics_request")]
+    assert sorted(tuple(a.option_strings) for a in acts) == want
+    assert all(a.default is None for a in acts)
 
 
 def test_load_sim_draft_takes_a_draft_list():

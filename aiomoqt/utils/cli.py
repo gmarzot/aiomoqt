@@ -54,6 +54,9 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --auth-key --auth-token-file --auth-token-type
                   --client-cert --client-key (long only): the certificate
                   this end presents when it dials (mutual TLS)
+server trust      --ca-file FILE (long only), on pub_media and sub_media:
+                  the CA servers it dials are verified against, in place
+                  of the system's (add_ca_file)
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
@@ -65,7 +68,11 @@ session metrics   --session-metrics (long only): serve this end's `.session`
 session analytics --session-analytics (long only), on clients: serve this
                   end's `.session/analytics` (d18+), as aiomoqt-relay's
                   flag of that name does, follow the relay's and answer
-                  its report request (PUBLISH, or its SUBSCRIBE served)
+                  its report request (PUBLISH, or its SUBSCRIBE served);
+                  --session-analytics-request LIST
+                  --session-analytics-request-interval MS (long only):
+                  ask the relay for its sets
+                  (add_session_analytics_request)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
@@ -73,9 +80,11 @@ analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
                   --analytics --analytics-collector --analytics-namespace
                   --analytics-track --analytics-interval --analytics-sets
                   (add_analytics_request). Catalog subscribers:
-                  --analytics auto|off (default off) --analytics-allow
+                  --analytics auto|off (default off)
                   (add_analytics_reporting). Both: --simulate-player adds
-                  modelled values, marked simulated
+                  modelled values, marked simulated; --analytics-allow
+                  HOST, the collection points reports may go to beyond
+                  the relay's host (add_analytics_allow)
 payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
@@ -538,6 +547,14 @@ def add_client_cert(p):
                    help='Key (PEM, unencrypted) of --client-cert')
 
 
+def add_ca_file(p):
+    """Dialers: the CA the servers they dial are verified against."""
+    p.add_argument('--ca-file', type=str, default=None, metavar='FILE',
+                   help='Verify the servers this end dials against this CA '
+                        '(PEM) instead of the system\'s; -k verifies '
+                        'nothing. Default: the system\'s')
+
+
 def add_client_auth(p):
     """A listener's client-certificate check (mutual TLS)."""
     p.add_argument('--client-ca', type=str, default=None, metavar='FILE',
@@ -556,14 +573,17 @@ def _pem_file(flag, path):
 
 
 def client_cert_kwargs(args) -> dict:
-    """MOQTClient client_cert/client_key from --client-cert/--client-key."""
+    """MOQTClient client_cert/client_key from --client-cert/--client-key,
+    and ca_file from --ca-file."""
     cert = getattr(args, 'client_cert', None)
     key = getattr(args, 'client_key', None)
+    ca = getattr(args, 'ca_file', None)
     if (cert is None) != (key is None):
         raise SystemExit("--client-cert and --client-key: give both")
+    kw = {} if ca is None else {'ca_file': _pem_file('--ca-file', ca)}
     if cert is None:
-        return {}
-    return {'client_cert': _pem_file('--client-cert', cert),
+        return kw
+    return {**kw, 'client_cert': _pem_file('--client-cert', cert),
             'client_key': _pem_file('--client-key', key)}
 
 
@@ -743,6 +763,54 @@ def add_session_analytics(p):
                         'the relay\'s SUBSCRIBE. Default: off')
 
 
+def add_session_analytics_request(p):
+    """Clients serving their `.session/analytics`: the reportRequest their
+    reports carry, asking the server for its metric sets."""
+    from aiomoqt.media import analytics as a
+    p.add_argument('--session-analytics-request', type=str, default=None,
+                   metavar='LIST',
+                   help='With --session-analytics: ask the relay for these '
+                        'comma-separated metric set types on its '
+                        '.session/analytics track (reportRequest '
+                        'metricSets); it sends its session set and those '
+                        'of them its policy allows. Reaches a relay that '
+                        'takes this end\'s reports (aiomoqt-relay '
+                        '--collect-session-analytics). Default: no request')
+    p.add_argument('--session-analytics-request-interval', type=int,
+                   default=None, metavar='MS',
+                   help='With --session-analytics: ask the relay for a '
+                        'report at most every MS ms, at least '
+                        f'{a.MIN_INTERVAL_MS} (reportRequest '
+                        'reportInterval). Default: the relay\'s')
+
+
+def check_session_analytics_request(parser, args) -> None:
+    """`args.report_request`: the map the add_session_analytics_request
+    flags ask for, or None."""
+    from aiomoqt.media import analytics as a
+    sets = args.session_analytics_request
+    ms = args.session_analytics_request_interval
+    args.report_request = None
+    if sets is None and ms is None:
+        return
+    if not args.session_analytics:
+        flag = ('--session-analytics-request' if sets is not None
+                else '--session-analytics-request-interval')
+        parser.error(f'{flag} needs --session-analytics')
+    request = {}
+    if sets is not None:
+        try:
+            request['metricSets'] = list(a.parse_sets(sets))
+        except ValueError as e:
+            parser.error(f'--session-analytics-request: {e}')
+    if ms is not None:
+        if ms < a.MIN_INTERVAL_MS:
+            parser.error(f'--session-analytics-request-interval: at least '
+                         f'{a.MIN_INTERVAL_MS} ms')
+        request['reportInterval'] = ms
+    args.report_request = request
+
+
 def _goaway_follow(value):
     try:
         return parse_goaway_follow(value)
@@ -867,11 +935,18 @@ def add_analytics_reporting(p):
                         'analytics) where and as the catalog asks for them; '
                         'off: never, also when the catalog asks (default: '
                         'off)')
+    _add_simulate_player(p)
+
+
+def add_analytics_allow(p):
+    """Media tools: the collection points Metric Reports may go to."""
     p.add_argument('--analytics-allow', action='append', default=None,
                    metavar='HOST',
-                   help='A collector host the catalog may send reports to '
-                        'besides the relay\'s own; * for any. Repeatable')
-    _add_simulate_player(p)
+                   help='A collection point host Metric Reports may go to '
+                        'besides the relay\'s own, when a catalog, a '
+                        'relay\'s report request (verified sessions only), '
+                        'a REDIRECT or a GOAWAY names it; * for any. '
+                        'Repeatable')
 
 
 def add_split_role(p):
