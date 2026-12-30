@@ -165,6 +165,8 @@ class SessionAnalytics:
     # session_members(session): members the server adds to the session
     # set; one that is None is left out.
     session_members: Optional[Callable[[Any], Dict[str, Any]]] = None
+    # The reporter's displayName; None for none.
+    display_name: Optional[str] = None
     # Client: collector(uri, auth_info) -> (session, the stack that gives
     # it back) at a collection point a server's report request names; it
     # raises where the client's configuration forbids it. None: such a
@@ -202,6 +204,8 @@ class AnalyticsTrack(MetricsTrack):
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
         if serve.relay:
             self.reporter["relay"] = True
+        if serve.display_name:
+            self.reporter["displayName"] = serve.display_name
         number = serve.session_number
         self.n = ((number(session) if number is not None else None)
                   or serve.numbers(session))
@@ -385,8 +389,13 @@ class AnalyticsTrack(MetricsTrack):
         self._group = max(now_ms, self._group + 1)
         if self._final is not None:
             final_sets(sets, *self._final)
+        # One sequence for the session's reports, whichever track carries
+        # them; a report built and not sent leaves a gap.
+        seq = self.sent = max(self.sent, getattr(session, "_analytics_next",
+                                                 0))
+        session._analytics_next = seq + 1
         report = {"version": REPORT_VERSION, "reporter": self.reporter,
-                  "generatedAt": now_ms, "sequence": self.sent}
+                  "generatedAt": now_ms, "sequence": seq}
         # Every report is complete, so each carries the request.
         if session.report_request is not None:
             report["reportRequest"] = session.report_request

@@ -468,7 +468,7 @@ async def test_a_link_counts_the_payload_over_it(fake_tables, monkeypatch):
     fed._bytes_in = 1500
     (link,) = sampler.take().links
     assert (link.bytes_sent, link.bytes_received) == (340, 1500)
-    (out,) = relay._RelaySets._links([link], 5)
+    (out,) = relay._RelaySets()._links([link], 5)
     assert (out["bytesSent"], out["bytesReceived"]) == (340, 1500)
     # Fed by another source now: what follows is not the link's.
     fed.upstream, fed._bytes_in = viewer, 2000

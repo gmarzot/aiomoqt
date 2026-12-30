@@ -261,7 +261,7 @@ class Sample:
 
     __slots__ = ("seq", "t", "wall", "sessions", "tracks", "subs", "held",
                  "index", "by_session", "fed", "spaces", "links", "gone",
-                 "ended", "relay", "health")
+                 "ended", "relay", "health", "fabric_queued")
 
     def __init__(self, t: float = 0.0, wall: float = 0.0) -> None:
         self.seq = 0
@@ -288,6 +288,9 @@ class Sample:
         self.ended: Dict[int, SessionRec] = {}
         self.relay = RelayRec()
         self.health = HealthRec()
+        # Payload queued toward moq-fabric sessions; None past a lane's
+        # scan limit or not read.
+        self.fabric_queued: Optional[int] = 0
 
 
 class _Want(NamedTuple):
@@ -568,6 +571,11 @@ class RelaySampler:
                 b = t.sent(ln.d)[1]
                 relay_out += b
                 link_tx[ln.link] = link_tx.get(ln.link, 0) + b
+                if ln.link[0] == "fabric":
+                    q = R._queued_payload(ln) if want.queued else None
+                    s.fabric_queued = (None if q is None
+                                       or s.fabric_queued is None
+                                       else s.fabric_queued + q)
         owner = R._track_owner(t)
         osid = None
         if owner is not None:
