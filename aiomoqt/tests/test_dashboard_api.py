@@ -34,7 +34,7 @@ def status(now, samples=5):
     track = lambda ns, name, subs, addr: {  # noqa: E731
         "id": f"{ns}\x1f{name}", "namespace": ns, "name": name, "subscribers": len(subs),
         "subscriber_list": subs, "peak": 2, "in_bps": 1000, "out_bps": 2000 * len(subs),
-        "groups_per_s": 1.0, "objects_per_s": 30.0, "state": "live", "cache_seconds": 4.0,
+        "groups_per_s": 1.0, "objects_per_s": 30.0, "state": "live", "cache_s": 4.0,
         "cache_bytes": 5000, "origin": "quic d22", "origin_addr": addr, "origin_session": 1,
         "feeds": [{"peer": addr}]}
     subs = [sub(2, "wt", 18, ADDRS[1]), sub(3, "quic", 22, ADDRS[2])]

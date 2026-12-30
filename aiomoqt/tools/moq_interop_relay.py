@@ -396,9 +396,9 @@ _RATE_MIN_SPAN_S = STATUS_INTERVAL_S / 2
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
-# sessions.json: write period, and the sessions or subscriptions collected
-# per event loop turn.
-SESSIONS_INTERVAL_S = 5.0
+# sessions.json: written on every SESSIONS_EVERY-th status write, and the
+# sessions or subscriptions collected per event loop turn.
+SESSIONS_EVERY = 3
 SESSIONS_SLICE = 200
 # MSF catalog track name (§5.2.3), and the watchdog's own namespace,
 # kept off the dashboard.
@@ -9997,7 +9997,7 @@ def _view_feed_ended(track, session, rid, code, reason) -> None:
 class _Status:
     """The dashboard's status.json, rewritten every STATUS_INTERVAL_S, and
     platform.json, every PLATFORM_INTERVAL_S; and sessions.json, not for
-    the dashboard, every SESSIONS_INTERVAL_S."""
+    the dashboard, every SESSIONS_EVERY status writes."""
 
     def __init__(self, path: str, relay: dict, handles=()) -> None:
         self.path = path
@@ -10037,7 +10037,8 @@ class _Status:
         self._stalled_share = None
         self._late_seen = (0, 0)
         self._last = None
-        self._platform_due = self._sessions_due = 0.0
+        self._platform_due = 0.0
+        self._writes = 0
 
     async def run(self) -> None:
         """Drive the relay's sampler, writing after each sample."""
@@ -10048,6 +10049,7 @@ class _Status:
         await sampler.run(self._write)
 
     async def _write(self, sample) -> None:
+        writes, self._writes = self._writes, self._writes + 1
         try:
             now = sample.t
             _prune_catalogs()
@@ -10060,14 +10062,14 @@ class _Status:
                 self._platform_due = now + PLATFORM_INTERVAL_S
                 await asyncio.to_thread(relay_status.write_json_atomic,
                                         self.platform_path, self.platform)
-            if now >= self._sessions_due:
-                self._sessions_due = now + SESSIONS_INTERVAL_S
+            if writes % SESSIONS_EVERY == 0:
                 rows = await _session_rows(sample)
                 await asyncio.to_thread(
                     relay_status.write_sessions, self.sessions_path,
                     {"generated": time.time(),
                      "started": self.relay["started"],
-                     "interval_s": SESSIONS_INTERVAL_S}, rows)
+                     "interval_s": SESSIONS_EVERY * STATUS_INTERVAL_S},
+                    rows)
         except Exception:
             logger.warning("RELAY: status write failed", exc_info=True)
 
@@ -10190,7 +10192,7 @@ class _Status:
                                else round((up + down) / 2, 1)),
                 "largest": list(t.largest) if t.largest else None,
                 "cache_groups": t.cache_groups,
-                "cache_seconds": t.cache_seconds,
+                "cache_s": t.cache_seconds,
                 "cache_bytes": t.cache_bytes,
                 "state": _track_state(t, t.bytes_in > p_in),
                 "active": t.active,
@@ -12110,12 +12112,12 @@ def _sent_fields(d) -> dict:
             "largest_sent": list(d.largest_sent) if d.largest_sent else None}
 
 
-# GET /sessions: path_quality() fields, in picoquic's units (µs, bytes,
-# bytes/s, packets).
-_PATH_QUALITY_KEYS = ("rtt", "rtt_min", "rtt_max", "cwin", "bytes_in_transit",
-                      "pacing_rate", "sent", "lost", "timer_losses",
-                      "spurious_losses", "bytes_sent", "bytes_received",
-                      "cc_state", "cc_param")
+# GET /sessions: path_quality() fields in picoquic's units (bytes, bytes/s,
+# packets), and its µs RTTs in ms as rtt_ms, rtt_min_ms and rtt_max_ms.
+_PATH_QUALITY_RTTS = ("rtt", "rtt_min", "rtt_max")
+_PATH_QUALITY_KEYS = ("cwin", "bytes_in_transit", "pacing_rate", "sent",
+                      "lost", "timer_losses", "spurious_losses",
+                      "bytes_sent", "bytes_received", "cc_state", "cc_param")
 
 
 def _sessions_report() -> dict:
@@ -12142,6 +12144,8 @@ def _sessions_report() -> dict:
         pq = _path_quality(s)
         row = {"id": info["id"], "addr": relay_status.display_addr(_addr_of(s)),
                "transport": _transport(s), "draft": _draft(s),
+               **{f"{k}_ms": round(pq[k] / 1000, 1) if pq.get(k) else None
+                  for k in _PATH_QUALITY_RTTS},
                **{k: pq.get(k) for k in _PATH_QUALITY_KEYS}}
         if _trace_subscribers:
             row["subscriptions"] = subs.get(id(s), [])

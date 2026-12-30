@@ -42,7 +42,7 @@ NS_KEYS = ("namespace", "announced", "origin", "tracks", "subscribers", "subscri
            "in_bps", "out_bps", "bytes_out", "format", "peak")
 TRACK_KEYS = ("id", "namespace", "name", "subscribers", "forwarding", "peak", "in_bps", "out_bps",
               "bytes_out", "fetches", "drops", "groups_per_s", "objects_per_s", "rtt_up_ms",
-              "rtt_down_ms", "latency_ms", "largest", "cache_groups", "cache_seconds",
+              "rtt_down_ms", "latency_ms", "largest", "cache_groups", "cache_s",
               "cache_bytes", "state", "origin", "since")
 SUB_KEYS = ("transport", "draft", "rtt_ms", "forward", "since")
 SUBS_LISTED = 12
@@ -282,9 +282,9 @@ def relay_view(live):
     if "subscriptions" not in T:
         T["subscriptions"] = T.get("subscribers")
         T["subscribers"] = _mix(sessions, "sub")["n"]
-    reach = [t["cache_seconds"] for t in tracks
+    reach = [t["cache_s"] for t in tracks
              if "video" in (t.get("name") or "").lower() and (t.get("subscribers") or 0) > 0
-             and (t.get("cache_bytes") or 0) > 0 and t.get("cache_seconds") is not None]
+             and (t.get("cache_bytes") or 0) > 0 and t.get("cache_s") is not None]
     return {"generated": live.generated, "interval_s": st.get("interval_s"),
             "relay": pick(st.get("relay"), RELAY_KEYS), "host": pick(st.get("host"), HOST_KEYS),
             "totals": T, "sessions": {r: _mix(sessions, r) for r in ("pub", "sub")},
