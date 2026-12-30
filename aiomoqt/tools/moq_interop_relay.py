@@ -442,7 +442,7 @@ _trace_subscribers = False
 # --session-analytics: serve each session its `.session/analytics` track,
 # with --session-analytics-interval, -sets and -delivery.
 _session_analytics = False
-_session_analytics_interval = 2.0
+_session_analytics_interval_s = 2.0
 _session_analytics_sets = "minimal"
 _session_analytics_delivery = "stream"
 # Queued items up to which its reports add up `queuedBytes`.
@@ -7572,11 +7572,11 @@ def parse_args(argv=None):
                              "subscribes to it a .session/analytics track, "
                              "a JSON report about that session only every "
                              "--session-analytics-interval. Default: off")
-    parser.add_argument("--session-analytics-interval", type=float,
-                        default=_session_analytics_interval, metavar="SEC",
-                        help="--session-analytics: seconds between "
-                             "reports, at least 1. Default: "
-                             f"{_session_analytics_interval:g}")
+    parser.add_argument("--session-analytics-interval", type=int,
+                        default=int(_session_analytics_interval_s * 1000),
+                        metavar="MS",
+                        help="--session-analytics: milliseconds between "
+                             "reports, at least 1000. Default: %(default)s")
     parser.add_argument("--session-analytics-sets",
                         choices=("minimal", "full"),
                         default=_session_analytics_sets,
@@ -9005,7 +9005,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
         serve = server.session_analytics = SessionAnalytics(
             sets=_session_view_sets,
             full=_session_analytics_sets == "full",
-            interval=_session_analytics_interval,
+            interval=_session_analytics_interval_s,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port), relay=True,
             session_number=_analytics_session_number,
@@ -9070,7 +9070,7 @@ def _report_request() -> dict:
         from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
     return {"metricSets": list(sets),
-            "reportInterval": int(_session_analytics_interval * 1000
+            "reportInterval": int(_session_analytics_interval_s * 1000
                                   * slower)}
 
 
@@ -12496,13 +12496,13 @@ def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
 
 def _take_session_analytics(args) -> None:
     """--session-analytics and its settings, for _build_server."""
-    global _session_analytics, _session_analytics_interval
+    global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval < 1:
-        sys.exit("error: --session-analytics-interval must be at least 1")
+    if args.session_analytics_interval < 1000:
+        sys.exit("error: --session-analytics-interval must be at least 1000")
     _session_analytics = args.session_analytics
-    _session_analytics_interval = args.session_analytics_interval
+    _session_analytics_interval_s = args.session_analytics_interval / 1000
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
     _collect_sets = args.collect_session_analytics_sets

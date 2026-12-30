@@ -1093,7 +1093,7 @@ def test_a_level_reaches_every_analytics_part(monkeypatch):
     monkeypatch.setattr(relay, "_events", events)
     monkeypatch.setattr(relay, "_client_reports", reports)
     monkeypatch.setattr(relay, "_session_analytics", True)
-    monkeypatch.setattr(relay, "_session_analytics_interval", 2.0)
+    monkeypatch.setattr(relay, "_session_analytics_interval_s", 2.0)
     monkeypatch.setattr(relay, "_collect_sets", None)
     for level, interval, forward in ((1, 8000, 1), (2, 8000, 1),
                                      (3, 8000, 0), (0, 2000, 1)):

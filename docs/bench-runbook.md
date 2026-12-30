@@ -506,8 +506,8 @@ pass 3 times.
 
 `--viewer-session-analytics` has each viewer also follow the relay's
 `.session/analytics` (aiomoqt-relay `--session-analytics`), and
-`--viewer-serve-session-analytics SEC` has each serve its own every SEC
-seconds, for a relay running `--collect-session-analytics`. Rows and the
+`--viewer-serve-session-analytics MS` has each serve its own every MS
+milliseconds, for a relay running `--collect-session-analytics`. Rows and the
 `--report` CSV give the reports received and served per second.
 
 **Latency comes from the object's LOC timestamp** (property 0x10,

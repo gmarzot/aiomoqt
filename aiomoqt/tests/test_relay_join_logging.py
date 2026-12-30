@@ -73,7 +73,7 @@ async def test_a_viewer_join_logs_five_relay_info_lines(tmp_path, use_quic):
                      port, "--dual", "--cert", CERT, "--key", KEY,
                      "--startup-hold", 0, "--log-level", "info",
                      "--session-analytics", "--session-analytics-interval",
-                     1, "--otlp", c.url, "--collect-session-analytics",
+                     1000, "--otlp", c.url, "--collect-session-analytics",
                      log=log)
         try:
             wait_for(log, "Listening on", proc)

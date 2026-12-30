@@ -25,7 +25,7 @@ cache, its discovery replies nor `status.json`.
 
 | Flag (`--config` key) | Default | |
 |---|---|---|
-| `--session-analytics-interval SEC` | 2 | Seconds between reports, at least 1 |
+| `--session-analytics-interval MS` | 2000 | Milliseconds between reports, at least 1000 |
 | `--session-analytics-sets minimal\|full` | minimal | What a report holds (below) |
 | `--session-analytics-delivery stream\|datagram` | stream | `datagram`: a report that fits one QUIC datagram goes as one, others on a stream |
 
