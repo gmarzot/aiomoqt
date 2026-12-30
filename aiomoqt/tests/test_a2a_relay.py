@@ -17,11 +17,11 @@ from aiomoqt.agent.a2a import (
     CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
     a2a_namespace, parse,
 )
-from aiomoqt.agent.a2a.agent import DIALOG_CONTEXT
+from aiomoqt.agent.a2a.agent import DIALOG_CONTEXT, DONE_GRACE_S
 from aiomoqt.agent.a2a.names import REQUEST, RESPONSE, TASK
 from aiomoqt.agent.mcp import McpError
 from aiomoqt.agent.mcp.pairs import PairTrack
-from aiomoqt.messages import PublishBlocked
+from aiomoqt.messages import LocationFilter, PublishBlocked
 from aiomoqt.tools import moq_interop_relay as relay
 
 from aiomoqt.tests._certs import requires_certs
@@ -331,6 +331,69 @@ async def test_tracks_skipped_by_subscribe_tracks_are_subscribed(
         assert missing["error"]["code"] == -32001
         assert skipped == {(b"client", REQUEST), (b"worker", RESPONSE)}
         assert not client._exchanges
+        assert all(a.session._close_err is None for a in (serving, client))
+
+
+@cases()
+async def test_a_response_partly_filled_ends_with_its_streams(
+        draft, use_quic, monkeypatch):
+    """The client SUBSCRIBEs to a skipped response track after another
+    session drew part of the response into the relay, so that part comes
+    on the fill's stream; PUBLISH_DONE counts that stream, and its end
+    ends the exchange without the grace wait."""
+    offer = relay._offer_track
+
+    async def skip(session, track, key, request_id=None):
+        ns, name = key
+        where = parse(_DIALOG, ns, name)
+        if where is None or where.category != RESPONSE:
+            await offer(session, track, key, request_id)
+            return
+        prefix = next(p for s, p, r in relay._track_subs
+                      if s is session and r == request_id)
+        session._send_on_request_stream(request_id, PublishBlocked(
+            namespace_suffix=ns[len(prefix):], track_name=name))
+    monkeypatch.setattr(relay, "_offer_track", skip)
+    on_skipped = A2aAgent._on_skipped
+
+    async def late(self, ns, name):
+        if self is client:
+            await other.subscribe(
+                ns, name, location_filter=LocationFilter.absolute(0),
+                on_object=lambda *_: None, wait_response=True)
+            await asyncio.sleep(0.3)
+        await on_skipped(self, ns, name)
+    monkeypatch.setattr(A2aAgent, "_on_skipped", late)
+    handlers, filled = A2aAgent._response_handlers, []
+
+    def counting(ex):
+        live, fill = handlers(ex)
+
+        def count(obj, *rest):
+            filled.append(obj.object_id)
+            fill(obj, *rest)
+        return live, count
+    monkeypatch.setattr(A2aAgent, "_response_handlers",
+                        staticmethod(counting))
+    worker = Worker(chunks=6, delay=0.1)
+    async with _relay(port(_BASE, 80, draft, use_quic), use_quic,
+                      draft) as connect:
+        other = await connect()
+        serving, client = await _agents(connect, worker)
+        loop = asyncio.get_running_loop()
+        events, at = [], []
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp["result"])
+                at.append(loop.time())
+        await asyncio.wait_for(stream(), 15)
+        ended = loop.time()
+        assert [_kind(e) for e in events] == (
+            ["task", "statusUpdate"] + ["artifactUpdate"] * 6
+            + ["statusUpdate"])
+        assert 0 in filled and len(filled) < len(events)
+        assert ended - at[-1] < DONE_GRACE_S / 4
         assert all(a.session._close_err is None for a in (serving, client))
 
 

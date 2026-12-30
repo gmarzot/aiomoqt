@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `A2aAgent.send_streaming_message()` ends as soon as the streams the response's PUBLISH_DONE counts have ended, a fill's stream among them; after a fill it waited two seconds more, the fill's stream never being counted.
 - `McpMoqtClient.call()` sends each request with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta` unless the request has them (MCP over MoQT §1.3): `protocol_version=` and `capabilities=`, by default the newest version the catalog lists and `{}`. `McpMoqtServer` answers a request naming a version its catalog's `supportedVersions` lacks with error -32022 and `data` `{supported, requested}` (§3.6.3); a request naming none is served as before.
 - `McpMoqtClient.start()` and `reconnect()` raise `McpError` with the request error's `code` and `reason` when SUBSCRIBE_TRACKS is refused, where the `MOQTRequestError` escaped; refused with NAMESPACE_TOO_LARGE, the client SUBSCRIBEs to each response track as it makes the request track instead (§4.2).
 - MCP subscriptions carry the draft's standalone subscriber priorities (§3.5): 16 for control, tool and prompt request and response tracks, 60 for the catalog (SUBSCRIBE and FETCH); all were 128.

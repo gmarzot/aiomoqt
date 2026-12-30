@@ -189,7 +189,8 @@ class RequestContext:
 class _Exchange:
     """A client's view of one request: the response objects in order,
     complete at the final message (SendMessage) or once PUBLISH_DONE and
-    the streams it counts have arrived (SendStreamingMessage)."""
+    the streams it counts, a fill's included, have arrived
+    (SendStreamingMessage)."""
 
     _END = object()
 
@@ -203,10 +204,8 @@ class _Exchange:
         self.queue: asyncio.Queue = asyncio.Queue()
         self._objects: Dict[int, Dict[str, Any]] = {}
         self._next = 0
-        self._streams_ended = 0
-        self._stream_count: Optional[int] = None
         self._closer: Optional[asyncio.Task] = None
-        self._progress = asyncio.Event()
+        self._received = asyncio.Event()
 
     @property
     def next_missing(self) -> int:
@@ -224,30 +223,17 @@ class _Exchange:
         while self._next in self._objects:
             self.queue.put_nowait(self._objects[self._next])
             self._next += 1
-        self._progress.set()
 
-    def stream_ended(self, *_args, **_kw) -> None:
-        self._streams_ended += 1
-        self._progress.set()
-
-    def publish_done(self, msg: Any) -> None:
-        self._stream_count = getattr(msg, "stream_count", None)
+    def publish_done(self, session: Any, msg: Any) -> None:
         if self._closer is None:
+            session._when_received(msg, self._received.set)
             self._closer = asyncio.ensure_future(self._close())
 
     async def _close(self) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + DONE_GRACE_S
-        while (self._stream_count is not None
-               and self._streams_ended < self._stream_count):
-            self._progress.clear()
-            left = deadline - loop.time()
-            if left <= 0:
-                break
-            try:
-                await asyncio.wait_for(self._progress.wait(), left)
-            except (asyncio.TimeoutError, TimeoutError):
-                break
+        try:
+            await asyncio.wait_for(self._received.wait(), DONE_GRACE_S)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
         self.queue.put_nowait(self._END)
         if self.call is not None:
             self.call.fail(A2aError("response ended without a result"))
@@ -498,9 +484,8 @@ class A2aAgent:
                     _FILL: {_LOCATION_FILTER: LocationFilter.absolute(
                         0, ex.next_missing)},
                     _RENDEZVOUS_TIMEOUT: RENDEZVOUS_MS},
-                on_object=live, on_done=ex.publish_done,
-                on_reply=lambda ok: session.register_stream_end_handler(
-                    ok.track_alias, ex.stream_ended),
+                on_object=live,
+                on_done=lambda done: ex.publish_done(session, done),
                 wait_response=False)
             session.register_fetch_object_handler(msg.request_id, filled)
             waiting = session._await_routed(msg.request_id)
@@ -533,10 +518,9 @@ class A2aAgent:
         session = self.session
         ex = self._exchanges[rid]
         live, filled = self._response_handlers(ex)
-        session.register_stream_end_handler(msg.track_alias,
-                                            ex.stream_ended)
-        accept_publish(session, msg, live, on_done=ex.publish_done,
-                       priority=PRIORITY_EXCHANGE)
+        accept_publish(
+            session, msg, live, priority=PRIORITY_EXCHANGE,
+            on_done=lambda done: ex.publish_done(session, done))
         # What the server sent before this PUBLISH_OK took effect.
         upd = session.request_update(msg.request_id, parameters={
             _FILL: {_LOCATION_FILTER: LocationFilter.absolute(
