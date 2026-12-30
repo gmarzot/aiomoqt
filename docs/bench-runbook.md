@@ -547,12 +547,18 @@ properties but do not drop by them themselves: their per-subscriber
 generator has no send lane, which `produce()` tracks (`--fanout`) and
 relays have.
 
-A viewer whose session ends redials after a back-off: 1 s, doubling to 4 s,
-times 0.5 to 1.5, starting over once a subscription has held 30 s. A
-SUBSCRIBE refused with a Retry Interval is sent again after it on the same
-session. `--rejoin never` leaves a viewer the relay ends (TOO_FAR_BEHIND,
-EXCESSIVE_LOAD) or refuses with EXCESSIVE_LOAD off, counted in `Gone:`; the
-`Rejoins:` line counts redials and the relay's ends for load.
+A viewer whose subscription the relay ends (PUBLISH_DONE, such as
+TOO_FAR_BEHIND) or refuses with EXCESSIVE_LOAD keeps its session and waits
+idle. The controller re-adds idle viewers with a new SUBSCRIBE on their
+sessions, as part of the level it holds: at most one group (`--step-subs`)
+a tick, spaced by the stagger, so never faster than the run's groups first
+joined, and none before a refusal's Retry Interval. The ramp re-adds
+instead of growing on a tick it would neither watch, back off nor drain;
+`--hold` and the join searches re-add every tick. A row with any of it
+ends `[M live, K idle; +E ended, +R refused, +A re-added]` (since the last
+row), and the summary's `Viewers:` line gives the totals. Only a lost
+session redials: after 1 s, doubling to 4 s, times 0.5 to 1.5, starting
+over once a subscription has held 30 s.
 
 ## E — scenario load and churn
 
