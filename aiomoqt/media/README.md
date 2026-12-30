@@ -222,31 +222,62 @@ is opt-in: nothing is sent unless the flags ask for it.
 
 Any of them turns `--analytics` on. `pub_media` reports `session`, `transport` (picoquic path
 stats, as `.session/metrics`), `requests` (the session's requests by kind and direction), and per
-media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows the
-catalog's entry (a catalog that asks does not turn reporting on; the default is `off`): its
-interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests` (those of the
-media session), and per track `inbound-track`, `subscription` and `inbound-media`. A
-`connectionURI` gets a session of its own when it names the relay's host, or a host
+media track `outbound-track` and `media-source`. `sub_media --analytics auto` follows each
+analytics entry of the catalog (a catalog that asks does not turn reporting on; the default is
+`off`), one track per entry, each numbering its own reports, all under the run's reporter id: the
+entry's interval (at least 500 ms), only the sets listed, `session`, `transport`, `requests`
+(those of the media session), and per track `inbound-track`, `subscription` and `inbound-media`.
+A `connectionURI` gets a session of its own when it names the relay's host, or a host
 `--analytics-allow HOST` names (`*` for any), presenting `authInfo.cat` as its CAT (`base64:` and
 `hex:` decode, as token files do). Moved by its relay's GOAWAY, `sub_media` reports on the new
-session as the same reporter, `sequence` going on; so does `pub_media --reconnect`. A refused
-analytics PUBLISH, Redirect included, ends that reporter, and a GOAWAY on its request alone is not
-followed.
+session as the same reporter, `sequence` going on; so does `pub_media --reconnect`.
 
-Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1: `session:N`,
+A collection point can move one analytics track (draft-marzot-moq-client-analytics, "Redirecting
+Analytics"): a REQUEST_ERROR with a Redirect to its PUBLISH, or a GOAWAY on its request stream.
+Either tool goes on where it names, as the same reporter, `sequence` going on, after PUBLISH_DONE
+on the old track when it had been taken: on the same session when it names no URI (a GOAWAY then
+PUBLISHes the track again), else on a session to that URI, which either tool dials when it is on
+the relay's host or `--analytics-allow HOST` names it (`*` for any; both tools take the flag). A
+move to another URI is followed only on a session that verified the server's certificate: with
+`-k` there is one INFO line, and a GOAWAY'd track goes on where it is while a redirected one
+stops. `--ca-file FILE`, on both tools, verifies servers against that CA instead of the system's.
+A Redirect to the same session and track name is a refusal, and a reporter moved four times in a
+row without being taken stops. A plain refusal ends that track. A catalog's own `connectionURI`
+is followed with or without verification, within `--analytics-allow`.
+
+Set ids are the set type and a key, `:`-joined. N counts the reporter's sessions from 1, the same
+on its `--session-analytics` reports: `session:N`,
 `transport:N` (`transport:N:2` on once picoquic starts its counters over on a new path),
 `requests:N:KIND:DIRECTION`, `inbound-track:N:NAME`, `inbound-media:N:NAME`,
 `outbound-track:N:NAME`, `media-source:N:NAME`, `subscription:N:REQUEST_ID`, and `playback:1` for
-the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
-track carry its `namespace` and `trackName`. No final sets go when a session ends.
+the run. Counters count from when their set starts, `requests` from the session's start. `session` carries `role`, `setupTime` (from the connection's start), `startedAt`, `goawayCount` and, when the server's SETUP gave one, `sessionUid`; the sets of a
+track carry its `namespace` and `trackName`. `session` is `draining` once the relay's GOAWAY has
+arrived and, with `--session-analytics`, carries the relay's reporter id as `peerReporterId`, and
+the `sessionUid` of the relay's reports when SETUP had none. A path's `transport` set ends, once more
+with its last values, when picoquic starts a new path.
 
-`outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
+Before the tool closes a session, at the end of the run or leaving it after GOAWAY, its last report
+is a final one: every set but `playback` `ended`, the `session` set `closed` with the close's
+`errorCode` and `reason`, a subscription still open `done`; then PUBLISH_DONE. A session the relay
+closes gets none.
+
+`pub_media` sends an `outbound-track` set for every track it publishes, its counts zero while nobody
+takes it; the catalog's has `subscriptions` and no counts, as its objects go past the counted
+deliveries. `outbound-track` has `deliveryMode`, `priority` (the publisher priority, left out once objects
 went at more than one), `groupsSent`, `objectsDropped` (shed by the send lane or past the delivery
-timeout) and `streamsReset` (streams the publisher reset, not those answering the relay's
-STOP_SENDING). `subscription` has `paused`, `priority` and `groupOrder` in effect (`sub_media`
-sends no REQUEST_UPDATE), `responseTime` (none for a subscription taken from a PUBLISH),
+timeout), `streamsReset` (streams the publisher reset, not those answering the relay's
+STOP_SENDING), `objectsSentByPriority` and `objectsDroppedByPriority` (each subscription's objects
+go at one publisher priority), `subscriptions` (requests of the session being served) and
+`largestLocation`. `sub_media`'s `subscription` has `paused`, `priority` and `groupOrder` in effect
+(`sub_media` sends no REQUEST_UPDATE), `responseTime` (none for a subscription taken from a PUBLISH),
 `firstObjectTime` and `totalPauseTime`; once its subscription has ended, its set is sent once more
-with `ended`, and with `errorCode` and `reason` when a PUBLISH_DONE ended it.
+with `ended`, and with `errorCode` and `reason` when a PUBLISH_DONE ended it. `pub_media` sends a
+`subscription` set per request of the session for one of its tracks, the relay's SUBSCRIBE or its
+own PUBLISH (`pending` until answered): `paused`, `priority` and `groupOrder` in effect,
+`responseTime` from its PUBLISH to the answer, and `totalPauseTime` since the request was
+established; once the request has ended, its set is sent once more with `ended`, with the
+`errorCode` and `reason` of the PUBLISH_DONE it sent or of the refusal of its PUBLISH. It has no
+`firstObjectTime`.
 
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
 which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY
@@ -275,7 +306,13 @@ and `packetsLate` (TS packets past their PCR time).
 `--session-analytics`, on either tool, serves the same sets, without `--simulate-player` values, on
 the session's `.session/analytics` track (d18+, off by default) and answers aiomoqt-relay's request
 for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../docs/session-analytics.md#a-clients-own-track).
-It does not depend on the catalog and works beside `--analytics`.
+It does not depend on the catalog and works beside `--analytics`. With
+`--session-analytics-request LIST` and `--session-analytics-request-interval MS` its reports carry
+a `reportRequest` for those of the relay's metric sets, at most that often; it reaches a relay
+that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`). When the relay's
+request names a collection point (`connectionURI`), the tool reports there instead, on a verified
+session only (not with `-k`) and where `--analytics-allow` permits: see
+[docs/session-analytics.md](../../docs/session-analytics.md#reports-at-a-collection-point).
 
 ## Recipes
 
@@ -372,7 +409,7 @@ Its other options:
 |---|---|
 | `--pipe video\|audio` | Streams one track to stdout for a player |
 | `--ts-out udp://HOST:PORT\|FILE\|-` | Writes the mpeg2ts track's packets as its objects arrive, seven to a UDP datagram; LOC tracks are refused |
-| `--ts-playout MS` | With `--ts-out`: each packet at first PCR arrival + MS + (PCR − first PCR) / 27 MHz; a late one is dropped, or with `--ts-late emit` sent at once; a gap of `--break-ms` (200) is an output break |
+| `--ts-playout MS` | With `--ts-out`: each packet at first live PCR arrival + MS + (PCR − that PCR) / 27 MHz; for the first 2 to 10 s that moves forward as live data the join held up catches up, or back (a re-buffer) if live stays later than MS, and late packets go out at once; after that a late one is dropped, or with `--ts-late emit` sent at once; a pause or missing media of `--break-ms` (200) is an output break |
 | `--repair MS` | FETCHes the mpeg2ts Objects the subscription will not deliver (the rest of a group whose stream was reset, groups skipped over) from the publisher, ahead of live, and holds the in-order output up to MS for them; the publisher needs `--fetch-history` |
 | `--analyze` on an mpeg2ts track | JSON lines per `-i` interval, each followed by the summary so far, and the run's summary: TS packets, CC errors per PID, PCR interval and jitter, delay variation and the cushion for no late packet, late packets and breaks at the `--ts-playout` buffer and at 100–1000 ms, object loss, track switches, and delay from the publisher's wall clock (draft-frindell timing when the track declares it, else the media timeline track; the clocks must agree) |
 | `--arrival-log FILE` | A JSON line per PCR: `pcr`, `arrival_ns`, `release_ns` |
@@ -382,8 +419,11 @@ Its other options:
 | `--analyze` | Measures delivery instead of writing files: latency, jitter, loss and reorder, group integrity, a playout model; `--report` writes them as CSV |
 | `--discover` | Finds the broadcast under a namespace prefix |
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
-| `--analytics auto\|off`, `--analytics-allow HOST`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
+| `--analytics auto\|off`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
+| `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
+| `--analytics-allow HOST` | A collection point host reports may go to besides the relay's own (on `pub_media` too), see [Analytics](#analytics) |
+| `--ca-file FILE` | Verify the servers it dials against this CA instead of the system's (on `pub_media` too) |
 
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv

@@ -286,6 +286,40 @@ def test_a_d18_fetch_serves_up_to_its_end_object():
     assert (ok['largest_group_id'], ok['largest_object_id']) == (0, 2)
 
 
+@pytest.mark.parametrize("draft", [16, 18])
+@pytest.mark.parametrize("live", [True, False], ids=["live", "ended"])
+def test_a_d18_end_equal_to_the_start_is_an_empty_range(draft, live):
+    # d18 §10.12.3: End may equal Start, a range of no objects.
+    s = _session(draft)
+    relay._tracks[((b"live",), b"cam")] = _track(
+        [(1, o) for o in range(4)], live=live)
+    asyncio.run(relay._on_fetch(s, _fetch(start_group=1, start_object=2,
+                                          end_group=1, end_object=2)))
+    assert s._errors == []
+    ok = s._oks[0]
+    assert (ok['largest_group_id'], ok['largest_object_id']) == (1, 2)
+    served, _ = s._served[0]
+    assert served == []
+
+
+def test_an_empty_d18_range_the_cache_lacks_goes_upstream(monkeypatch):
+    s = _session(18)
+    asked = []
+
+    async def _upstream(ns, track_name, msg):
+        asked.append((msg.start_group, msg.start_object, msg.end_group,
+                      msg.end_object))
+        return SimpleNamespace(end_of_track=0, largest_group_id=1,
+                               largest_object_id=2), [], None
+    monkeypatch.setattr(relay, "_fetch_upstream", _upstream)
+    asyncio.run(relay._on_fetch(s, _fetch(start_group=1, start_object=2,
+                                          end_group=1, end_object=2)))
+    assert asked == [(1, 2, 1, 2)]
+    assert s._errors == []
+    served, _ = s._served[0]
+    assert served == []
+
+
 def test_descending_request_serves_groups_in_reverse():
     s = _session()
     relay._tracks[((b"live",), b"cam")] = _track([(1, 0), (2, 0), (3, 0)])
@@ -555,6 +589,25 @@ async def test_a_fetch_only_track_is_served_through_the_relay(draft,
 
 
 @requires_certs
+@pytest.mark.parametrize("draft", [16, 18])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_d16_d18_empty_range_goes_upstream_unheld(draft, use_quic):
+    # A track the relay holds nothing of: the publisher answers the
+    # empty range (§10.12.3) and the relay passes it on.
+    port = _E2E_PORT + 30 + 2 * (draft == 18) + (not use_quic)
+    got = []
+    async with _catalog_relay(port, use_quic, draft) as rx:
+        rx.on_fetch_object = lambda obj, *_: got.append(obj)
+        for name in _SIZES:
+            ok = await rx.fetch(_NS, name, start_group=0, start_object=1,
+                                end_group=0, end_object=1, wait_response=True)
+            assert await rx.await_fetch_done(ok.request_id, timeout=5)
+            assert (ok.largest_group_id, ok.largest_object_id) == (0, 1)
+        assert got == []
+        assert rx._close_err is None
+
+
+@requires_certs
 @pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_fetch_cancelled_before_the_upstream_answers(
@@ -742,6 +795,25 @@ async def test_a_d16_d18_fetch_of_cached_groups_carries_no_object_status(
             assert fin is True, name
             assert got == [(g, 0, f"{name}-{g}-0".encode())
                            for g in range(3)]
+        assert rx._close_err is None
+
+
+@requires_certs
+@pytest.mark.parametrize("draft", [16, 18])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_d16_d18_empty_range_is_answered_from_the_cache(
+        draft, use_quic):
+    # d18 §10.12.3: End equal to Start, no objects; the relay answers.
+    layout = tuple((g, 0, (0, 1, 2), None) for g in range(2))
+    port = _CACHE_PORT + 10 + 2 * (draft == 18) + (not use_quic)
+    async with _cached(port, use_quic, draft,
+                       {"video": layout, "audio": layout}) as rx:
+        for name in ("video", "audio"):
+            ok, got, fin = await _fetched(rx, name, start_group=1,
+                                          start_object=1, end_group=1,
+                                          end_object=1)
+            assert (got, fin) == ([], True), name
+            assert (ok.largest_group_id, ok.largest_object_id) == (1, 1)
         assert rx._close_err is None
 
 

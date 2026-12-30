@@ -15,10 +15,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from aiomoqt import client as client_mod
 from aiomoqt.client import MOQTClient
 from aiomoqt.context import profile_for
 from aiomoqt.media.analytics import CLIENT_SETS
 from aiomoqt.protocol import _MOQTSessionMixin, control_log
+from aiomoqt import session_analytics
 from aiomoqt.session_analytics import (
     AnalyticsOffer, AnalyticsTrack, SessionAnalytics,
 )
@@ -57,10 +59,14 @@ def _asking(ms):
 def _serving(monkeypatch, count=REPORTS, big=(), edit=None):
     """Clients with session_analytics serve `count` reports a session, 50 ms
     apart, those whose index is in `big` padded past MAX_REPORT_BYTES, the
-    others passed through edit(index, body) if given. The bodies served, by
-    serving session."""
+    others passed through edit(index, body) if given, and no final report.
+    The bodies served, by serving session."""
     served = collections.defaultdict(list)
     payload, takes = AnalyticsTrack.payload, AnalyticsTrack._takes_object
+
+    async def no_final(self, error_code=0, reason=None):
+        return False
+    monkeypatch.setattr(AnalyticsTrack, "finish", no_final)
 
     def counted_takes(self, out):
         return (len(served[self._subs[0].session]) < count
@@ -751,6 +757,186 @@ async def test_publish_mode_takes_the_clients_publish(use_quic, draft,
         _check_own(body, own)
     assert {at["relay.session.id"] for at, _ in records} == {1}
     assert sorted(asked) == [1, 2] and not ended
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_sessions_sharing_one_setting_are_one_reporter(use_quic,
+                                                             monkeypatch):
+    """Two client sessions with one SessionAnalytics: one reporter id, each
+    session's sets numbered apart, its session set complete with the setup
+    time the session measured."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(own) as a, connect(own) as b:
+                for s in (a, b):
+                    await _Viewer(s).follow()
+                await _until(lambda: len({
+                    at["relay.session.id"]
+                    for at, _ in _client_reports(c)}) == 2)
+        records = _client_reports(c)
+    by_session = collections.defaultdict(set)
+    for at, body in records:
+        report = json.loads(body)
+        assert report["reporter"] == {"id": own.reporter_id}
+        sets = check_report(report)
+        (session,) = sets["session"]
+        by_session[at["relay.session.id"]].add(session["id"])
+        n = session["id"].split(":")[1]
+        assert sets["transport"][0]["id"] == f"transport:{n}"
+        client = a if session["sessionUid"] == f"{a.session_uid:016x}" else b
+        assert session["setupTime"] == client.setup_time > 0
+        assert (session["role"], session["version"], session["binding"]) == (
+            "client", "draft-22", "quic" if use_quic else "webtransport")
+        assert client.analytics_number == int(n)
+    assert sorted(map(sorted, by_session.values())) == [
+        ["session:1"], ["session:2"]]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_client_ends_its_reports_before_it_closes(use_quic,
+                                                          monkeypatch):
+    """Two clients: end_analytics() on one sends its final report, every
+    set ended and the session closed with the close's code, and nothing
+    after it; the other reports on until its connect() block ends. Both
+    sessions' sets carry the relay's reporter id and the session UID."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(own) as a, connect(own) as b:
+                for s in (a, b):
+                    await _Viewer(s).follow()
+
+                def bodies():
+                    return [json.loads(body) for _, body in _client_reports(c)]
+                await _until(lambda: len({
+                    r["sets"][0]["id"] for r in bodies()}) == 2)
+                assert await a.end_analytics(0, "bye")
+                await a.wait_delivered()
+                await _until(lambda: any(
+                    r["sets"][0].get("ended") for r in bodies()))
+                count = len(bodies())
+                await _until(lambda: len(bodies()) >= count + 2)
+                relay_id = connect.server.session_analytics.reporter_id
+                uids = {f"{s.session_uid:016x}": s for s in (a, b)}
+        reports = [json.loads(body) for _, body in _client_reports(c)]
+    by_session = collections.defaultdict(list)
+    for r in reports:
+        own_set = check_report(r)["session"][0]
+        assert own_set["peerReporterId"] == relay_id
+        by_session[uids[own_set["sessionUid"]]].append(r)
+    *before, final = by_session[a]
+    assert before and not any(s.get("ended") for r in before
+                              for s in r["sets"])
+    assert all(s["ended"] for s in final["sets"]), final
+    own_set = final["sets"][0]
+    assert (own_set["state"], own_set["errorCode"], own_set["reason"]) == (
+        "closed", 0, "bye")
+    assert {s["type"] for s in final["sets"]} >= {"session", "transport",
+                                                  "requests"}
+    # The other's reports went on, its final one at its own close.
+    *going, last = by_session[b]
+    assert len(going) >= 2 and not any(
+        s.get("ended") for r in going for s in r["sets"])
+    assert last["sets"][0]["ended"] and "reason" not in last["sets"][0]
+    assert a._analytics_ended
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_connect_block_left_normally_ends_the_reports(use_quic,
+                                                               monkeypatch):
+    """Two clients: one whose connect() block exits normally sends its
+    final report without being asked; one left by an exception sends
+    none."""
+    own = _own()
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+
+            def sessions():
+                return {json.loads(body)["sets"][0]["sessionUid"]
+                        for _, body in _client_reports(c)}
+            uids = {}
+            async with connect(own) as a:
+                await _Viewer(a).follow()
+                uids["a"] = f"{a.session_uid:016x}"
+                await _until(lambda: uids["a"] in sessions())
+            with pytest.raises(RuntimeError):
+                async with connect(own) as b:
+                    await _Viewer(b).follow()
+                    uids["b"] = f"{b.session_uid:016x}"
+                    await _until(lambda: uids["b"] in sessions())
+                    raise RuntimeError("left")
+            await asyncio.sleep(0.5)
+        reports = [json.loads(body) for _, body in _client_reports(c)]
+    by_uid = collections.defaultdict(list)
+    for r in reports:
+        by_uid[r["sets"][0]["sessionUid"]].append(r)
+    *before, final = by_uid[uids["a"]]
+    assert all(s["ended"] for s in final["sets"]), final
+    assert (final["sets"][0]["state"], final["sets"][0]["errorCode"]) == (
+        "closed", 0)
+    assert "reason" not in final["sets"][0]
+    assert not any(s.get("ended") for r in by_uid[uids["b"]]
+                   for s in r["sets"])
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_final_report_that_cannot_go_does_not_hold_the_exit(
+        use_quic, monkeypatch, caplog):
+    """A final report the session never takes: the connect() block still
+    exits within FINAL_REPORT_S and some, with one DEBUG line."""
+    write = AnalyticsTrack._write_report
+
+    async def stalled(self, out, payload):
+        if self._final is not None:
+            await asyncio.sleep(3600)
+        await write(self, out, payload)
+    with Collector() as c, capture_log(caplog), _debug():
+        async with _relay(c, monkeypatch, use_quic, serve=True,
+                          mode=PUBLISH, interval=0.2) as (_, connect):
+            async with connect(_own()) as a:
+                await _Viewer(a).follow()
+                await _until(lambda: _client_reports(c))
+                monkeypatch.setattr(AnalyticsTrack, "_write_report", stalled)
+                t0 = time.monotonic()
+            took = time.monotonic() - t0
+    assert client_mod.FINAL_REPORT_S <= took < 1.5, took
+    given_up = [r for r in caplog.records
+                if "final session analytics report not sent" in r.getMessage()]
+    assert len(given_up) == 1 and given_up[0].levelno == logging.DEBUG
+
+
+def test_the_servers_reporter_id_and_session_uid_are_taken():
+    """From the first of the server's reports that has them: its reporter
+    id, and the session UID when SETUP gave none."""
+    s = object.__new__(_MOQTSessionMixin)
+    s._peer_report(b'{"reporter":{"id":"a/b"},"sets":[]}')
+    assert s.peer_reporter_id is None and s.session_uid is None
+
+    def body(rid, uid):
+        return json.dumps({
+            "version": "draft-00", "reporter": {"id": rid, "relay": True},
+            "sets": [{"type": "session", "id": "session:4", "timestamp": 1,
+                      "sessionUid": uid}]}).encode()
+    s._peer_report(body("relay-h.0a1b2c3d", "00000000000000ff"))
+    assert (s.peer_reporter_id, s.session_uid) == ("relay-h.0a1b2c3d", 0xff)
+    s._peer_report(body("other", "00000000000000ee"))
+    assert (s.peer_reporter_id, s.session_uid) == ("relay-h.0a1b2c3d", 0xff)
+    given = object.__new__(_MOQTSessionMixin)
+    given.session_uid = 7
+    given._peer_report(body("relay", "00000000000000ff"))
+    assert (given.peer_reporter_id, given.session_uid) == ("relay", 7)
+    assert session_analytics.report_reporter_id(
+        body("x" * 65, "0" * 16)) is None
+    assert session_analytics.report_session_uid(b'{"sessionUid":"AB"}') \
+        is None
 
 
 @requires_certs

@@ -241,7 +241,9 @@ async def test_http_and_stream(store, tmp_path, sock):
             assert first["tracks"]["ns"] == NS and len(first["relay"]["history"]["t"]) == api.TAIL
             server.hub.tick()
             assert await r.readuntil(b"\n\n") == api.Hub.PING
-            write(tmp_path / "status.json", status(time.time() + 2, samples=6))
+            # Two seconds after the fixture's status, whatever the clock reads now.
+            t0 = json.loads((tmp_path / "status.json").read_text())["generated"]
+            write(tmp_path / "status.json", status(t0 + 2, samples=6))
             server.hub.tick()
             nxt = json.loads((await r.readuntil(b"\n\n"))[6:])
             assert nxt["relay"]["history"]["t"][-1] == first["relay"]["history"]["t"][-1] + 2
