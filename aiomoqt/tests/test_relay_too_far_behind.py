@@ -1,7 +1,8 @@
 """aiomoqt-relay drops nothing of a subscriber with no delivery timeout
 (§5.2): where its lane would shed, the subscription ends with PUBLISH_DONE
 TOO_FAR_BEHIND and its streams are reset, FINed ones still unsent too. One
-with a delivery timeout is shed as before."""
+with a delivery timeout is shed, and ended the same way only once it stays
+more than --lag-limit behind for as long."""
 import asyncio
 import logging
 import time
@@ -163,6 +164,81 @@ async def test_with_a_delivery_timeout_it_is_shed(track):
     assert _resets(slow) <= {int(StreamResetCode.DELIVERY_TIMEOUT)}
 
 
+def _timed(track, oldest, timeout_ms=500):
+    """A lane with a delivery timeout, its oldest unsent object arrived at
+    oldest[0]; `calls` gets each on_too_far_behind."""
+    d = track.add_downstream(_Fake(blocked=True), 1, 1)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: timeout_ms})
+    lane = track._lane(d)
+    lane._oldest_born = lambda: oldest[0]
+    lane.calls = []
+    lane.on_too_far_behind = lane.calls.append
+    return lane
+
+
+def _arriving(at):
+    return relay._item(9, True, 0, 1, b"x" * 100, None, 128, None, None,
+                       born=at)
+
+
+def _warned(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "TOO_FAR_BEHIND" in r.getMessage()]
+
+
+async def test_a_timed_viewer_held_past_the_lag_limit_is_ended(
+        track, monkeypatch, caplog):
+    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    assert lane.may_drop and lane.deadline == 0.5
+    assert lane.check_time(1.0) and lane.late
+    # Shed, 1.5 s behind: over the limit from here.
+    assert lane._over(_arriving(1.5))
+    assert lane.check_time(2.0) and not lane.final
+    assert lane.check_time(2.6) is None and lane.final
+    await _settle()
+    assert lane.calls == [lane]
+    (line,) = _warned(caplog)
+    assert ("2.60 s behind (deadline 0.5 s) for 1.1 s" in line
+            and "past --lag-limit 1 s: ending it" in line), line
+    lane.stop()
+
+
+async def test_a_timed_viewer_briefly_behind_is_not_ended(track,
+                                                          monkeypatch):
+    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    lane.late = True
+    assert lane._over(_arriving(1.5))
+    assert lane._far_since == 1.5
+    # The shed caught it up.
+    oldest[0] = 1.8
+    lane.check_time(2.0)
+    assert lane._far_since is None
+    # Behind again: the time over the limit counts from here.
+    oldest[0] = 2.0
+    lane.check_time(3.2)
+    lane.check_time(3.9)
+    assert lane._far_since == 3.2 and not lane.final
+    await _settle()
+    assert not lane.calls
+    lane.stop()
+
+
+async def test_with_no_lag_limit_a_timed_viewer_is_never_ended(
+        track, monkeypatch):
+    monkeypatch.setattr(relay, "_lag_limit", 0)
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    for now in (10.0, 20.0, 30.0):
+        lane.check_time(now)
+        assert lane._over(_arriving(now + 0.1))
+    assert lane._far_since is None and not lane.final
+
+
 async def test_an_update_decides_whether_it_is_shed(track):
     slow = _Fake(blocked=True)
     d = track.add_downstream(slow, 1, 1)
@@ -270,6 +346,38 @@ def _slow_large_writes(session, delay=0.2):
     session.stream_write_nowait = lambda *_a, **_kw: False
 
 
+def _stall_writes(session, seconds):
+    """Object writes to `session` wait until `seconds` from now."""
+    until = time.monotonic() + seconds
+    drain, nowait = session.stream_write_drain, session.stream_write_nowait
+
+    async def stalled(stream_id, data, end_stream=False, **kw):
+        wait = until - time.monotonic()
+        if len(data) > 10_000 and wait > 0:
+            await asyncio.sleep(wait)
+        await drain(stream_id, data, end_stream, **kw)
+    session.stream_write_drain = stalled
+    session.stream_write_nowait = lambda sid, data, *a, **kw: (
+        (len(data) <= 10_000 or time.monotonic() >= until)
+        and nowait(sid, data, *a, **kw))
+
+
+class _Stepped(PublishedTrack):
+    """Writes as many more objects as each step asks, _GROUP to a group."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.steps: asyncio.Queue = asyncio.Queue()
+        self.n = 0
+
+    async def produce(self, out):
+        while True:
+            for _ in range(await self.steps.get()):
+                gid, oid = divmod(self.n, _GROUP)
+                await out.write(gid, oid, b"x" * _OBJ, group_start=oid == 0)
+                self.n += 1
+
+
 def _contiguous(view):
     """Nothing missing between the first object and the last: the first
     group from its join on, whole groups, then a prefix."""
@@ -330,6 +438,53 @@ async def test_a_slow_viewer_loses_its_subscription_not_objects(
     warned = [r.getMessage() for r in caplog.records
               if "no delivery timeout: ending it" in r.getMessage()]
     assert len(warned) == 1 and "track=video request" in warned[0], warned
+
+
+@requires_certs
+@pytest.mark.parametrize("held", [True, False], ids=["held", "brief"])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_timed_viewer_is_ended_only_if_held_behind(
+        use_quic, held, relay_tables, monkeypatch, caplog):  # noqa: F811
+    """A delivery timeout of 300 ms and --lag-limit 0.5 s. Its writes stall
+    with ten objects queued and none to follow: until the end (held), or
+    for 0.6 s (brief)."""
+    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    port = _PORT + 20 + 2 * held + (not use_quic)
+    fast, view = _Viewer(), _Viewer()
+    async with _relay(port, use_quic, 18) as connect:
+        pub = await connect()
+        video = _Stepped(pub, namespace=_NS, trackname="video")
+        video.attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        s_fast, s_view = await connect(), await connect()
+        await fast.subscribe(s_fast, "video")
+        track = relay._tracks[(relay._ns_tuple(_NS), b"video")]
+        known = {id(d.session) for d in track.downstream}
+        await view.subscribe(s_view, "video", timeout_ms=300)
+        (d,) = [d for d in track.downstream if id(d.session) not in known]
+        video.steps.put_nowait(_GROUP)
+        assert await _until(lambda: view.count and fast.count == _GROUP)
+        _stall_writes(d.session, 30.0 if held else 0.6)
+        video.steps.put_nowait(_GROUP)
+        if held:
+            assert await _until(lambda: view.done is not None, 5.0)
+        else:
+            await asyncio.sleep(2.0)
+        video.steps.put_nowait(_GROUP)
+        assert await _until(lambda: fast.count == 3 * _GROUP, 5.0)
+        if not held:
+            assert await _until(lambda: (2, 0) in view.objects, 5.0)
+
+    warned = [w for w in _warned(caplog) if "past --lag-limit" in w]
+    if held:
+        assert view.done == SubscribeDoneCode.TOO_FAR_BEHIND
+        assert len(warned) == 1, warned
+        assert ("(deadline 0.3 s)" in warned[0]
+                and "track=video request" in warned[0]), warned
+    else:
+        assert view.done is None and not warned, warned
+    assert fast.done is None
 
 
 @requires_certs

@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay ends a subscription with a delivery timeout that stays more than `--lag-limit` behind for as long with PUBLISH_DONE TOO_FAR_BEHIND, as it does one without, and refuses a session's first SUBSCRIBE with EXCESSIVE_LOAD and a Retry Interval while its event loop runs over a second late (`SATURATED_LAG_S`), until it is back under 0.25 s.
 - A late send lane's skips, sheds and resumes cost the same at any queue length: groups are dropped from the front of its queue, and an object left below its floor behind a later group's is discarded when the lane reaches it. aiomoqt-relay no longer stalls when thousands of viewers with a delivery timeout fall behind.
 - aiomoqt-relay's `.session/analytics` (full, or asked for) carries the relay's whole view of the session (draft-marzot-moq-relay-analytics): `outbound-track` and `inbound-track` sets, which `metricSets` can name, the relay's own subscriptions on the session, `subscription` `trackId`, `responseTime`, `firstObjectTime`, `totalPauseTime` and a final set when one ends, and `session` `startedAt`, `goawayCount` and `peerReporterId`.
 - A session that closes within a PUBLISH_DONE's grace (`PUBLISH_DONE_GRACE_S`) is freed at once: its pending grace and stream-count timers are cancelled at close instead of holding it until they fire.
