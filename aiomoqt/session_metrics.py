@@ -189,6 +189,23 @@ async def refresh_path_stats(sessions: Iterable[Any],
     return fresh
 
 
+# id(session) -> the one-session poll in flight, which its callers share.
+_polls: Dict[int, "asyncio.Future"] = {}
+
+
+async def refresh_path(session: Any) -> Optional[Dict[str, Any]]:
+    """refresh_path_stats() for one session, its snapshot or None;
+    callers at the same time share one poll."""
+    key = id(session)
+    poll = _polls.get(key)
+    if poll is None:
+        poll = _polls[key] = asyncio.ensure_future(
+            refresh_path_stats((session,)))
+        poll.add_done_callback(
+            lambda done, k=key: _polls.get(k) is done and _polls.pop(k))
+    return (await asyncio.shield(poll)).get(key)
+
+
 def _read_path(session: Any) -> Optional[Dict[str, Any]]:
     """`session`'s path snapshot; None when reading it fails."""
     try:
@@ -366,9 +383,11 @@ class MetricsTrack(PublishedTrack):
             if out is not None and self.producing:
                 if self._takes_object(out):
                     await self._before_report()
-                    payload = self.payload()
-                    await self._write_report(out, payload)
-                    self.sent += 1
+                    # Asked again: a final report may have gone meanwhile.
+                    if self._takes_object(out):
+                        payload = self.payload()
+                        await self._write_report(out, payload)
+                        self.sent += 1
                 self._due = (asyncio.get_running_loop().time()
                              + self._next_interval())
             self._schedule()

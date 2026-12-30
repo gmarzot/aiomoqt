@@ -26,7 +26,7 @@ from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS, RequestStats
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
     ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
-    SessionAnalytics,
+    SessionAnalytics, _DATAGRAM_HEADER, _encode,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -541,6 +541,33 @@ async def test_finish_sends_a_final_report_then_ends(client):
     idle = AnalyticsTrack(_fake_session(full=True))
     idle.end = lambda: ended.append(2)
     assert not await idle.finish() and ended == [1, 2]
+
+
+async def test_finish_while_a_report_waits_sends_one_final_report():
+    """finish() while a scheduled report waits for its figures: the final
+    report goes once, and the waiting report does not follow it."""
+    session = _fake_session(_PQ, full=True, _is_client=True)
+    track = AnalyticsTrack(session)
+    track.end = lambda: None
+    out = track._report_out = _ReportOut()
+    track.__class__ = type("_Producing", (AnalyticsTrack,),
+                           {"producing": True})
+    held = asyncio.get_running_loop().create_future()
+    before = track._before_report
+
+    async def figures():
+        await held
+        await before()
+    track._before_report = figures
+    due = asyncio.ensure_future(track._report_due())
+    await asyncio.sleep(0)
+    finishing = asyncio.ensure_future(track.finish(0, "bye"))
+    await asyncio.sleep(0)
+    held.set_result(None)
+    await asyncio.gather(due, finishing)
+    assert [all(s.get("ended") for s in r["sets"]) for r in out.reports] == [
+        True]
+    assert track.sent == 1
 
 
 async def test_what_is_not_measured_is_left_out():
@@ -1157,6 +1184,11 @@ async def test_the_reporter_is_a_relay_only_when_it_is_one():
         track = AnalyticsTrack(end)
         assert track.reporter == {"id": serve.reporter_id}
         check_report(track.report(1))
+    named = SessionAnalytics(relay=True, display_name="edge-1:4443")
+    report = AnalyticsTrack(_fake_session(serve=named)).report(1)
+    check_report(report)
+    assert report["reporter"] == {"id": named.reporter_id, "relay": True,
+                                  "displayName": "edge-1:4443"}
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -1332,7 +1364,9 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
             assert v.media > 0
             n = relay._session_id(_server_side(connect, v))
             report = v.reports[-1]
-            assert report["reporter"] == {"id": reporter, "relay": True}
+            assert report["reporter"] == {
+                "id": reporter, "relay": True,
+                "displayName": connect.server.session_analytics.display_name}
             assert _watched(report) == sorted([(ns, "t"), ("an/shared", "t")])
             sets = check_report(report)
             own, (transport,) = _own(report), sets["transport"]
@@ -1439,9 +1473,10 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
             for report in v.reports:
                 assert set(report) == {"version", "reporter", "generatedAt",
                                        "sequence", "sets"}
+                serve = connect.server.session_analytics
                 assert report["reporter"] == {
-                    "id": connect.server.session_analytics.reporter_id,
-                    "relay": True}
+                    "id": serve.reporter_id, "relay": True,
+                    "displayName": serve.display_name}
                 (own,) = report["sets"]
                 assert own.pop("startedAt") <= report["generatedAt"]
                 assert own == {
@@ -1458,43 +1493,54 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
 
 
 _LONG = "an/" + "x" * 600
+# Bytes under a datagram that a report meant to fit one keeps.
+_DATAGRAM_MARGIN = 150
 
 
 @requires_certs
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
-    """--session-analytics-delivery datagram, full reports: each of two
-    viewers is sent its reports as datagrams while they fit one, on
-    streams while they do not."""
+    """--session-analytics-delivery datagram: each of two viewers is sent
+    its reports as datagrams while they fit one, on streams while they do
+    not. The sets asked for keep the reports that should fit well under a
+    datagram, on either transport."""
     async with (_relay(monkeypatch, draft, use_quic, sets="full",
                        delivery="datagram") as connect,
                 connect() as pub, connect() as s1, connect() as s2):
         for ns in (_LONG, _LONG + "y", "an/one"):
             await _publish(pub, ns)
         big, small = _Viewer(s1), _Viewer(s2)
+        room = (_server_side(connect, big).datagram_max_payload()
+                - _DATAGRAM_HEADER)
+
+        def fits(report):
+            return len(_encode(report).encode()) <= room - _DATAGRAM_MARGIN
         for v in (big, small):
+            # Full sets come near a datagram's size.
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["session", "transport"]})
             await v.follow()
             await v.next(2)
             # The first report can land before the SUBSCRIBE returns.
             assert len(v.datagrams) >= 2 and all(v.datagrams)
-        limit = _server_side(connect, big).datagram_max_payload()
-        # Full sets would take it past a datagram.
-        _server_side(connect, small).set_peer_report_request(
-            {"metricSets": ["subscription"]})
+            assert all(map(fits, v.reports))
+        for v in (big, small):
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["subscription"]})
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
         await _until(lambda: len(_watched(big.reports[-1])) == 2)
         await asyncio.gather(big.next(2), small.next(2))
-        assert len(json.dumps(big.reports[-1])) > limit
+        assert len(_encode(big.reports[-1])) > room
         assert big.datagrams[-2:] == [False, False]
         assert len(_watched(small.reports[-1])) == 1
-        assert small.datagrams[-1] is True
+        assert small.datagrams[-1] is True and fits(small.reports[-1])
         for t in tracks:
             t.unsubscribe()
         await _until(lambda: not _watched(big.reports[-1]))
         await big.next(2)
-        assert big.datagrams[-1] is True
+        assert big.datagrams[-1] is True and fits(big.reports[-1])
         for v in (big, small):
             _groups_by_delivery(v)
             assert [r["sequence"] for r in v.reports] == list(
@@ -1555,8 +1601,10 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
         await asyncio.sleep(1.3)
         assert served.sent == sent
         again = await _Viewer(session).follow()
-        assert _own(await again.next())["sessionUid"] == (
-            f"{session.session_uid:016x}")
+        report = await again.next()
+        assert _own(report)["sessionUid"] == f"{session.session_uid:016x}"
+        # The track SUBSCRIBEd again numbers on.
+        assert report["sequence"] == sent
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
 
@@ -2189,12 +2237,15 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
                         ("_session_analytics_delivery", "stream")):
         monkeypatch.setattr(relay, name, value)
     relay._take_session_analytics(config)
-    server = relay._build_server("127.0.0.1", free_udp_port(), CERT, KEY,
+    port = free_udp_port()
+    server = relay._build_server("127.0.0.1", port, CERT, KEY,
                                  use_quic=True, draft=22)
     serve = server.session_analytics
     assert (serve.interval, serve.full, serve.datagrams) == (3.5, True, True)
     assert serve.sets is relay._session_view_sets
     assert serve.session_members is relay._session_members
+    from aiomoqt.tools.relay_events import display_name
+    assert serve.display_name == display_name(relay._analytics_name(port))
     assert serve.reporter_id == relay._analytics_reporter_id(0)
     with pytest.raises(SystemExit):
         relay._take_session_analytics(relay.parse_args(

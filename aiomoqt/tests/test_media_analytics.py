@@ -248,17 +248,18 @@ def test_session_sets_ids_role_uid_and_a_new_path():
 
 
 def test_the_session_set_state_and_peer_reporter():
-    """`draining` once the server has sent GOAWAY, as either end sees
-    it: the client once it received one; `closed` over both. The peer's
-    reporter id once the session knows it."""
+    """`draining` once GOAWAY has been sent or received on the session, at
+    either end; `closed` over both. The peer's reporter id once the
+    session knows it."""
     def own(**kw):
         return analytics.SessionSets(_Session(**kw), 1)(0)[0]
     assert own()['state'] == 'established'
-    assert own(goaway_received=object())['state'] == 'draining'
-    assert own(_goaway_sent=True)['state'] == 'established'
-    assert own(_is_client=False, _goaway_sent=True)['state'] == 'draining'
-    assert own(_is_client=False, goaway_received=object())['state'] == \
-        'established'
+    assert own(_is_client=False)['state'] == 'established'
+    for is_client in (True, False):
+        assert own(_is_client=is_client,
+                   goaway_received=object())['state'] == 'draining'
+        assert own(_is_client=is_client,
+                   _goaway_sent=True)['state'] == 'draining'
     assert own(goaway_received=object(), _close_err=(0, ''))['state'] == \
         'closed'
     assert 'peerReporterId' not in own()
