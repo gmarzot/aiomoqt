@@ -136,8 +136,6 @@ class Signal:
     latest_p90_ms: Optional[float] = None
     # subs-mode: slots whose last subscribe the relay refused.
     refusing_subs: int = 0
-    # subs-mode, --too-far-behind: slots past it.
-    behind_subs: int = 0
     # subs-mode: slots not delivering because they lost an object in the
     # keep window, or their p90 is over the threshold.
     lossy_subs: int = 0
@@ -614,7 +612,6 @@ class SubsActuator:
                  stagger: float = 0.1,
                  shortfall_ratio: float = 0.85,
                  transport_options: Optional[dict] = None,
-                 too_far_behind: float = 0.0,
                  slot_latency_ms: float = 0.0,
                  join_burst: bool = False,
                  watchers: float = 0.25,
@@ -626,7 +623,6 @@ class SubsActuator:
                  serve_session_analytics: float = 0.0,
                  delivery_timeout: int = 0,
                  rejoin: str = 'backoff'):
-        self.too_far_behind = too_far_behind
         # Viewers' delivery timeout in ms (0 = none), and whether one the
         # relay ends or refuses for load rejoins ('backoff') or is gone.
         self.delivery_timeout = delivery_timeout
@@ -719,8 +715,6 @@ class SubsActuator:
         # Per-worker refused subscribes, kept after a worker is reaped.
         self._refused: dict = {}
         self.refused_reason = None
-        # Per-worker resubscribes under --too-far-behind, kept the same way.
-        self._resubscribed: dict = {}
         # Per-worker objects received and lost, kept the same way.
         self._objs: dict = {}
         self._lost: dict = {}
@@ -784,8 +778,6 @@ class SubsActuator:
             if msg.get('refused', 0) > 0:
                 self._refused[wid] = msg['refused']
                 self.refused_reason = msg.get('refused_reason')
-            if msg.get('resubscribed', 0) > 0:
-                self._resubscribed[wid] = msg['resubscribed']
             self._objs[wid] = msg.get('total_objs', 0)
             self._lost[wid] = msg.get('loss', 0)
             self._shed[wid] = (msg.get('shed', 0), msg.get('shed_groups', 0),
@@ -820,10 +812,6 @@ class SubsActuator:
     @property
     def refused_total(self) -> int:
         return sum(self._refused.values())
-
-    @property
-    def resubscribed_total(self) -> int:
-        return sum(self._resubscribed.values())
 
     @property
     def lost_total(self) -> tuple:
@@ -869,7 +857,6 @@ class SubsActuator:
             per_sub_mbps=self.per_sub_mbps,
             side_tracks=self.side_tracks,
             keep_window=self.keep_window,
-            too_far_behind=self.too_far_behind,
             slot_latency_ms=self.slot_latency_ms,
             sparse_tracks=self.sparse_tracks,
             lat_min_us=self.lat_min_us,
@@ -1211,8 +1198,6 @@ class SubsActuator:
             latency_known=lat_known or tick_p90 is not None,
             refusing_subs=sum(self._latest_batch.get(wid, {}).get('refusing', 0)
                               for wid in self._workers),
-            behind_subs=sum(self._latest_batch.get(wid, {}).get('behind', 0)
-                            for wid in self._workers),
             lossy_subs=sum(self._latest_batch.get(wid, {}).get('lossy', 0)
                            for wid in self._workers),
             late_subs=sum(self._latest_batch.get(wid, {}).get('late', 0)
@@ -1295,8 +1280,6 @@ class SubsActuator:
 # Controller: scalar P-control over a LoadActuator
 # ---------------------------------------------------------------------------
 
-# --too-far-behind: back off once this share of viewers is past the limit.
-BEHIND_SHARE = 0.05
 # Split hosts: negative latency kept down to this (us), so the skew-safe
 # baseline can cancel a clock offset instead of every sample being dropped.
 SKEW_LAT_MIN_US = -60_000_000
@@ -1351,10 +1334,7 @@ class AIMDController:
                  exit_at_max: bool = False,
                  tick_s: float | None = None,
                  skew_safe: bool = False,
-                 too_far_behind: bool = False,
                  clock: Callable[[], float] = time.monotonic):
-        self.too_far_behind = too_far_behind
-        self.peak_behind = (0, 0)  # most viewers past it, of how many
         self.peak_lossy = self.peak_late = self.peak_starved = (0, 0)
         # Whether any observed interval carried a latency sample.
         self.latency_measured = False
@@ -1462,14 +1442,8 @@ class AIMDController:
             # p90 is more sensitive than p50 — catches queue build-up
             # sooner while being less noisy than p99.
             self._tally(sig)
-            if self.too_far_behind:
-                # The same control over the share of viewers past the limit.
-                share = sig.behind_subs / max(sig.active_subs, 1)
-                headroom = (BEHIND_SHARE - share) / BEHIND_SHARE
-            else:
-                headroom = (self.latency_threshold_ms - self._control_p90(sig)) \
-                    / self.latency_threshold_ms
-            over = "too far behind" if self.too_far_behind else "p90 over"
+            headroom = (self.latency_threshold_ms - self._control_p90(sig)) \
+                / self.latency_threshold_ms
 
             # Back off on sustained p90 overshoot; the first bad interval
             # only watches, so a transient RTT spike is not a cliff. Loss
@@ -1483,7 +1457,7 @@ class AIMDController:
             if over_p90:
                 self.pressure_streak += 1
                 if self.pressure_streak < 2 * self._tpr:
-                    self._emit(sig, f"watch ({over})")
+                    self._emit(sig, "watch (p90 over)")
                     continue
                 if self.exit_at_max:
                     self._end_at_ceiling(sig, "p90 over threshold")
@@ -1494,7 +1468,7 @@ class AIMDController:
                 # Symmetric clamp with ramp: drop at most initial_step.
                 new_level = max(new_level, level - a.initial_step)
                 self.pressure_streak = 0
-                await self._apply(new_level, sig, f"back-off ({over})",
+                await self._apply(new_level, sig, "back-off (p90 over)",
                                   force=True)
                 self.draining = True
                 continue
@@ -1634,8 +1608,6 @@ class AIMDController:
 
     def _tally(self, sig: Signal) -> None:
         """Totals for the summary."""
-        if sig.behind_subs > self.peak_behind[0]:
-            self.peak_behind = (sig.behind_subs, sig.active_subs)
         if sig.lossy_subs > self.peak_lossy[0]:
             self.peak_lossy = (sig.lossy_subs, sig.active_subs)
         if sig.late_subs > self.peak_late[0]:
@@ -2633,11 +2605,6 @@ def parse_args():
                    metavar="MS", dest="latency_threshold",
                    help="p90 latency SLA in ms; back off after 2 intervals "
                         "over (default: 100)")
-    p.add_argument("--too-far-behind", type=float, default=0.0, metavar="SEC",
-                   dest="too_far_behind",
-                   help="subs mode: back off on the share of viewers more than "
-                        "SEC behind, over 5%%, instead of on the worst viewer's "
-                        "p90; a viewer past it resubscribes (default: off)")
     _cli.add_delivery_timeout(p)
     p.add_argument("--rejoin", choices=("backoff", "never"), default="backoff",
                    help="subs mode: a viewer whose subscription the relay ends "
@@ -2786,10 +2753,6 @@ def parse_args():
 
     if args.duration < 0:
         p.error("-t/--duration: seconds, or 0 for no limit")
-    if args.too_far_behind < 0:
-        p.error("--too-far-behind: seconds, or 0 for off")
-    if args.too_far_behind and args.mode != "subs":
-        p.error("--too-far-behind is subs-mode only")
     _cli.check_delivery_timeout(p, args)
     for flag, on in (("--delivery-timeout", args.delivery_timeout),
                      ("--rejoin never", args.rejoin == "never")):
@@ -2854,16 +2817,12 @@ def parse_args():
             p.error(f"{search} runs its own trials; drop --hold")
         if args.exit_on:
             p.error(f"{search} ends with its result; drop --exit")
-        if args.too_far_behind:
-            p.error(f"{search} judges each viewer's p90; drop --too-far-behind")
     if args.hold and args.mode != "subs":
         p.error("--hold is subs-mode only")
     if args.hold and args.exit_on == "max":
         p.error("--hold confirms its own end; use --exit sustained, not max")
     if args.exit_on == "sustained" and not args.hold:
         p.error("--exit sustained needs --hold")
-    if args.hold and args.too_far_behind:
-        p.error("--hold judges each viewer's p90; drop --too-far-behind")
     if args.viewer_serve_session_analytics < 0:
         p.error("--viewer-serve-session-analytics: seconds, or 0 for off")
     if ((args.viewer_session_analytics or args.viewer_serve_session_analytics)
@@ -2890,8 +2849,6 @@ def parse_args():
     # carries their clock offset, so the controller acts on p90 over a
     # running baseline instead (AIMDController skew_safe).
     args.skew_safe_signals = args.role != "both"
-    if args.too_far_behind and args.skew_safe_signals:
-        p.error("--too-far-behind reads absolute latency, so it needs --role both")
 
     args.sub_filter = filter_choices[args.sub_filter]
     if args.sub_filter in (FilterType.ABSOLUTE_START,
@@ -2973,9 +2930,6 @@ def _print_banner(args):
     if args.mode == "subs":
         cli_name = args.sub_filter.name.lower().replace("_", "-")
         print(f"  subscribe filter:   {cli_name}")
-    if args.too_far_behind:
-        print(f"  too far behind:     {args.too_far_behind:g} s, back off over "
-              f"{BEHIND_SHARE:.0%} of viewers")
     if getattr(args, "delivery_timeout", 0):
         print(f"  delivery timeout:   {args.delivery_timeout} ms per viewer; "
               f"what it drops is counted as shed")
@@ -3123,11 +3077,6 @@ def _print_summary(state: BenchState, controller, samples: int, args):
         if getattr(controller.actuator, 'rejoin', 'backoff') == 'never':
             print(f"  Gone:        {gone} viewers ended or refused by the "
                   f"relay for load, not rejoined (--rejoin never)")
-    if controller.too_far_behind:
-        behind, of = controller.peak_behind
-        print(f"  Too far behind: peak {behind} of {of} viewers, "
-              f"{getattr(controller.actuator, 'resubscribed_total', 0)} "
-              f"resubscribes")
     print(f"  Samples:     {samples}")
     print(f"  Host:        {cpu_summary()}")
     print("═" * 68)
@@ -3281,11 +3230,9 @@ async def main():
             stagger=args.stagger,
             shortfall_ratio=args.shortfall_ratio,
             transport_options=_cli.transport_kwargs(args),
-            too_far_behind=args.too_far_behind,
             # Split hosts: absolute latency carries their clock offset.
             slot_latency_ms=(0.0 if args.skew_safe_signals
-                             else args.too_far_behind * 1000
-                             or args.latency_threshold),
+                             else args.latency_threshold),
             join_burst=args.join_burst is not None or args.join_rate is not None,
             watchers=args.watchers,
             join_sizes=args.join_sizes,
@@ -3439,7 +3386,6 @@ async def main():
         exit_at_max=args.exit_on == "max",
         tick_s=(args.group_interval if args.mode == "subs" else None),
         skew_safe=args.skew_safe_signals,
-        too_far_behind=bool(args.too_far_behind),
     )
 
     server = None

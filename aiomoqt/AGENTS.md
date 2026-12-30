@@ -52,7 +52,7 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 `aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
-`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--deadline MS` (default: the delivery timeout) makes each
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--playout-deadline MS` (default: the delivery timeout) makes each
 mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time plus MS on the
 receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
@@ -226,7 +226,7 @@ SIGUSR1.
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
   is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
-  `SubscribedTrack.resubscribe`, or `sub_media --resubscribe`; `--upstream-resubscribe` for the
-  relay's own upstream subscriptions);
+  `SubscribedTrack.resubscribe`, or `sub_media --on-done resubscribe`; `--upstream-resubscribe`
+  for the relay's own upstream subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.

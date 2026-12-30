@@ -446,9 +446,9 @@ python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --rep
 | Flag | Effect |
 |---|---|
 | `--delivery-timeout MS` | Sends OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in every media track SUBSCRIBE: the publisher resets a subgroup MS late instead of delivering it (default 0, none) |
-| `--deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
+| `--playout-deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
 | `--repair MS` | FETCHes the Objects the subscription will not deliver (the rest of a group whose stream was reset other than by `--delivery-timeout`, groups skipped over) while they can still arrive before the output passes them, each FETCH for up to MS; the publisher needs `--fetch-history` |
-| `--resubscribe` | A track the relay ends with TOO_FAR_BEHIND is subscribed again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended; the gap counts as lost. One relay URL; not with `--ha`, `-Q`/`-W` or `--fec` |
+| `--on-done stop\|resubscribe` | What a track does when the relay ends it with TOO_FAR_BEHIND: `stop` (default) leaves it ended; `resubscribe` subscribes it again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended, and the gap counts as lost. `resubscribe` takes one relay URL: not with `--ha` or `-Q`/`-W`, and a track taken with `--fec` stays ended |
 | `URL URL … --ha merge\|failover` | Several relays carrying the broadcast, received as one: its mpeg2ts track, or its LOC, CMAF and LOCMAF tracks. `merge` subscribes through every relay and keeps the first copy of each Object; `failover` subscribes through one, keeps the others standing by in the order given, and on losing it switches and FETCHes what it missed (`--repair` defaults to 2000 ms here). A lost relay is re-dialed and rejoins; `--keepalive` defaults to 10 s |
 
 FEC (experimental, draft-ramadan-moq-fec-core-01, object carriage): `pub_media --msfts

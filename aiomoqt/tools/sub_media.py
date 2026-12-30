@@ -259,8 +259,9 @@ def parse_args():
         help='Experimental. Take the Reed-Solomon repair tracks the '
              'catalog lists for the mpeg2ts track (pub_media --fec-repair; '
              'draft-ramadan-moq-fec-core-01) and rebuild lost objects from '
-             'them before the output passes them. Not with --ha or -Q/-W; '
-             'the run ends with its session, also after a relay GOAWAY')
+             'them before the output passes them. Not with --ha or -Q/-W, '
+             'and --on-done resubscribe leaves that track out; the run '
+             'ends with its session, also after a relay GOAWAY')
     ts_group.add_argument(
         '--ha', choices=HA_MODES, default=None,
         help='Several URLs: relays carrying the same broadcast, its mpeg2ts '
@@ -326,16 +327,9 @@ def parse_args():
                              '--simulate-player; overrides the catalog '
                              'targetLatency (default: catalog, else 500)')
     _cli.add_delivery_timeout(parser)
-    parser.add_argument('--resubscribe', action='store_true',
-                        help='A media track whose subscription the relay '
-                             'ends with TOO_FAR_BEHIND is subscribed again '
-                             'at the live edge on the same session: at '
-                             'once, then while it keeps being ended 1, 2, '
-                             '4 ... up to 30 s later. What it missed counts '
-                             'as lost. One relay URL; not with --ha or '
-                             '-Q/-W, nor a track taken with --fec. Default: '
-                             'the track stops')
-    parser.add_argument('--deadline', type=int, default=None, metavar='MS',
+    _cli.add_on_done(parser)
+    parser.add_argument('--playout-deadline', type=int, default=None,
+                        metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
                              '(and, with --ha, each LOC object behind a '
                              'repair) is due its media time plus MS; a gap is '
@@ -403,14 +397,14 @@ def parse_args():
     if args.fec and (args.ha or args.listen):
         parser.error('--fec takes one relay or publisher: not with --ha '
                      'or -Q/-W')
-    if args.resubscribe and (args.ha or args.listen):
-        parser.error('--resubscribe takes one relay: not with --ha or '
-                     '-Q/-W')
+    if args.on_done == _cli.ON_DONE_RESUBSCRIBE and (args.ha or args.listen):
+        parser.error('--on-done resubscribe takes one relay: not with --ha '
+                     'or -Q/-W')
     _cli.check_delivery_timeout(parser, args)
-    if args.deadline is None:
-        args.deadline = args.delivery_timeout
-    elif args.deadline < 0:
-        parser.error('--deadline: milliseconds, or 0 for none')
+    if args.playout_deadline is None:
+        args.playout_deadline = args.delivery_timeout
+    elif args.playout_deadline < 0:
+        parser.error('--playout-deadline: milliseconds, or 0 for none')
     if args.ts_playout is not None:
         if args.ts_playout <= 0:
             parser.error('--ts-playout must be positive')
@@ -2429,7 +2423,9 @@ async def run(args):
     listen = getattr(args, 'listen', False)
     pub_feeds: Optional[MediaFeeds] = None
     delivery_timeout = getattr(args, 'delivery_timeout', 0)
-    deadline = getattr(args, 'deadline', delivery_timeout)
+    deadline = getattr(args, 'playout_deadline', delivery_timeout)
+    resubscribe = (getattr(args, 'on_done', _cli.ON_DONE_STOP)
+                   == _cli.ON_DONE_RESUBSCRIBE)
 
     def _on_feed(feed_session):
         if lane.player is not None and sub is not None and lane.name:
@@ -2569,7 +2565,7 @@ async def run(args):
             on_catalog=_on_catalog, repair_s=args.repair / 1000,
             feeds=feeds, delivery_timeout=delivery_timeout,
             deadline_ms=deadline, fec=getattr(args, 'fec', False),
-            resubscribe=getattr(args, 'resubscribe', False))
+            resubscribe=resubscribe)
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
                                  wanted=functools.partial(_wanted, args)))
@@ -2690,7 +2686,7 @@ async def run(args):
                 repair_s=args.repair / 1000, on_subscribed=_on_feed,
                 delivery_timeout=delivery_timeout, deadline_ms=deadline,
                 publisher_restarts=True, retry_refused=True,
-                resubscribe=getattr(args, 'resubscribe', False)), _moved,
+                resubscribe=resubscribe), _moved,
                 urls))
         # -Q/-W: the run waits out a lost publisher session.
         closed = (asyncio.get_running_loop().create_future() if listen
@@ -2756,7 +2752,7 @@ async def run(args):
             for t in list(sub.catalog_tasks):
                 t.cancel()
         # Before the session closes: a peer that is gone delays that.
-        if getattr(args, 'resubscribe', False):
+        if resubscribe:
             for name, track in sorted(sub.tracks.items()):
                 _status(f"  {name}: subscribed again {track.resubscribes} "
                         f"times after TOO_FAR_BEHIND")

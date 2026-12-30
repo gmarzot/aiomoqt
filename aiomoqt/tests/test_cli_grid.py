@@ -400,6 +400,25 @@ def test_delivery_timeout_is_the_grid_group(tool):
         a.help for a in _grid_actions(cli.add_delivery_timeout))
 
 
+def test_on_done_is_the_grid_group():
+    """--on-done on sub_media: the grid's, long only, stop by default."""
+    acts = [a for a in _parser_actions("sub_media") if a.dest == "on_done"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_on_done) == [("--on-done",)]
+    assert tuple(acts[0].choices) == cli.ON_DONE == ("stop", "resubscribe")
+    assert acts[0].default == "stop" and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_on_done))
+
+
+@pytest.mark.parametrize("tool,gone", [
+    ("sub_media", ("--deadline", "--resubscribe")),
+    ("adaptive_bench", ("--too-far-behind",)),
+])
+def test_retired_flag_names_are_gone(tool, gone):
+    flags = {f for a in _parser_actions(tool) for f in a.option_strings}
+    assert not flags & set(gone), flags & set(gone)
+
+
 def _grid_actions(fn):
     p = cli.make_parser("t")
     fn(p)

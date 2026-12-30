@@ -599,8 +599,7 @@ def test_summary_names_the_refusals(capsys):
     actuator = SimpleNamespace(unit='subs', max_level=20, refused_total=7,
                                refused_reason='relay overloaded')
     controller = SimpleNamespace(actuator=actuator, high_water=10.0, pivots=[],
-                                 held_at_max=False, eq_level=0.0, wanted_mbps=0.0,
-                                 too_far_behind=False)
+                                 held_at_max=False, eq_level=0.0, wanted_mbps=0.0)
     ab._print_summary(state, controller, 1, None)
     assert '7 subscribes by the relay (relay overloaded)' in capsys.readouterr().out
 
@@ -688,7 +687,7 @@ def test_summary_reports_the_loss(capsys):
                                lost_total=(8, 392))
     controller = SimpleNamespace(actuator=actuator, high_water=10.0, pivots=[],
                                  held_at_max=False, eq_level=0.0, wanted_mbps=0.0,
-                                 too_far_behind=False, peak_lossy=(2, 10),
+                                 peak_lossy=(2, 10),
                                  peak_late=(0, 0), peak_starved=(0, 0),
                                  latency_measured=True)
     ab._print_summary(state, controller, 1, None)
@@ -701,7 +700,6 @@ def test_summary_reports_the_loss(capsys):
 @pytest.mark.parametrize('role, extra, late_ms', [
     ('both', (), 100.0),
     ('both', ('--latency-threshold', '500'), 500.0),
-    ('both', ('--too-far-behind', '2'), 2000.0),
     ('sub', (), 0.0),
 ])
 async def test_slots_judge_latency_only_on_one_host(monkeypatch, role, extra, late_ms):

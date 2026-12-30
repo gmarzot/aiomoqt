@@ -229,7 +229,7 @@ async def test_playout_and_analysis(monkeypatch, capsys, tmp_path, use_quic):
 @requires_certs
 @pytest.mark.parametrize('flags, sent', [
     (['--delivery-timeout', '500'], 500),
-    (['--delivery-timeout', '0', '--deadline', '500'], 0)],
+    (['--delivery-timeout', '0', '--playout-deadline', '500'], 0)],
     ids=['timeout', 'deadline-only'])
 @pytest.mark.parametrize('use_quic', [True, False], ids=['quic', 'wt'])
 async def test_playout_and_analysis_with_a_deadline(monkeypatch, capsys,

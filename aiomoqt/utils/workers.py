@@ -75,10 +75,6 @@ STOP_POLL_S = 0.1
 # REJOIN_RESET_S starts it over.
 REJOIN_BACKOFF_S = (1.0, 4.0)
 REJOIN_RESET_S = 30.0
-# --too-far-behind: seconds a slot stays past it before resubscribing, and
-# the randomized wait between its resubscribes.
-RESUBSCRIBE_AFTER_S = 5.0
-RESUBSCRIBE_EVERY_S = (10.0, 20.0)
 # A slot's delivery is judged this long after its (re)subscribe, and
 # counts while it receives at least DELIVERING_FLOOR of its expected rate.
 SLOT_GRACE_S = 3.0
@@ -621,59 +617,39 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                     state['session'] = session
                 await session.client_session_init()
                 join_mark(state, 'join_setup_ms', time.monotonic())
-                resubscribe = True
-                while resubscribe and not stop_ev.is_set():
-                    resubscribe = False
-                    tracks = []
-                    for name in names:
-                        track = await _subscribe(session, name)
-                        if track is None:
-                            tracks = None
-                            break
-                        tracks.append(track)
-                    if tracks:
-                        join_mark(state, 'join_sub_ms', time.monotonic())
-                        state['active'] = True
-                        state['refusing'] = False
-                        state['since'] = time.monotonic()
-                        if held_from is None:
-                            held_from = state['since']
-                        if follow and followed is None:
-                            followed = asyncio.ensure_future(
-                                follow_session_analytics(session,
-                                                         state['reports']))
-                        # Any track ending, the session's close included,
-                        # reopens the slot.
-                        ends = track_end_waiters(tracks)
-                        try:
-                            while not stop_ev.is_set():
-                                if any(w.done() for w in ends):
-                                    break
-                                if state.get('cycle'):
-                                    redial = True
-                                    break
-                                if state['resubscribe']:
-                                    # On this session, as a player would:
-                                    # its congestion state carries over.
-                                    state['resubscribe'] = False
-                                    state['resubscribed'] += 1
-                                    _cancel_all(ends)
-                                    for t in tracks:
-                                        t.unsubscribe()
-                                        if timeout_ms:
-                                            session.unregister_stream_end_handler(
-                                                t.track_alias)
-                                    if timeout_ms:
-                                        stats.mark_rejoin()
-                                    resubscribe = True
-                                    break
-                                await _poll_wait(state.get('wake'), ends)
-                        finally:
-                            _cancel_all(ends)
-                        state['active'] = False
-                        if any(ended_for_load(t.end) for t in tracks):
-                            state['cut'] += 1
-                            state['gone'] = never
+                tracks = []
+                for name in names:
+                    track = await _subscribe(session, name)
+                    if track is None:
+                        tracks = None
+                        break
+                    tracks.append(track)
+                if tracks:
+                    join_mark(state, 'join_sub_ms', time.monotonic())
+                    state['active'] = True
+                    state['refusing'] = False
+                    state['since'] = held_from = time.monotonic()
+                    if follow:
+                        followed = asyncio.ensure_future(
+                            follow_session_analytics(session,
+                                                     state['reports']))
+                    # Any track ending, the session's close included,
+                    # reopens the slot.
+                    ends = track_end_waiters(tracks)
+                    try:
+                        while not stop_ev.is_set():
+                            if any(w.done() for w in ends):
+                                break
+                            if state.get('cycle'):
+                                redial = True
+                                break
+                            await _poll_wait(state.get('wake'), ends)
+                    finally:
+                        _cancel_all(ends)
+                    state['active'] = False
+                    if any(ended_for_load(t.end) for t in tracks):
+                        state['cut'] += 1
+                        state['gone'] = never
                 session.close()
         except Exception:
             pass
@@ -726,23 +702,6 @@ async def _poll_wait(wake, ends=()) -> None:
         if woke is not None:
             woke.cancel()
             wake.clear()
-
-
-def slot_too_far_behind(state, p90_ms, now: float, limit_ms: float) -> bool:
-    """Whether an active slot's p90 is past `limit_ms`; after
-    RESUBSCRIBE_AFTER_S of that, and no sooner than its next allowed time,
-    asks it to resubscribe."""
-    if not state['active'] or p90_ms is None or p90_ms <= limit_ms:
-        state['behind_since'] = None
-        return False
-    if state['behind_since'] is None:
-        state['behind_since'] = now
-    elif (now - state['behind_since'] >= RESUBSCRIBE_AFTER_S
-            and now >= state['resubscribe_at']):
-        state['resubscribe'] = True
-        state['behind_since'] = None
-        state['resubscribe_at'] = now + random.uniform(*RESUBSCRIBE_EVERY_S)
-    return True
 
 
 def slot_delivering(hist, since: float, now: float, window_s: float,
@@ -835,8 +794,7 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'active': False, 'since': 0.0, 'hist': deque(),
             'lost': 0, 'lost_at': float('-inf'), 'refused': 0,
             'refusing': False, 'refused_reason': None,
-            'behind_since': None, 'resubscribe_at': 0.0,
-            'resubscribe': False, 'resubscribed': 0, 'reopened': 0,
+            'reopened': 0,
             'cut': 0, 'gone': False,
             'carried': {'loss': 0, 'total_bytes': 0, 'total_objs': 0},
             'track_hist': {},
@@ -1066,7 +1024,6 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     per_sub_mbps = config.get('per_sub_mbps') or 0.0
     expected_bps = per_sub_mbps * 1e6 / 8
     window_s = float(config.get('keep_window', 3.0))
-    behind_ms = float(config.get('too_far_behind') or 0.0) * 1000
     late_ms = float(config.get('slot_latency_ms') or 0.0)
     sparse = frozenset(config.get('sparse_tracks') or ())
 
@@ -1103,7 +1060,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
             active = delivering = 0
             refused = refusing = 0
             refused_reason = None
-            behind = resubscribed = lossy = late = judged = ready = 0
+            lossy = late = judged = ready = 0
             starved_n = 0
             shed = shed_groups = shed_streams = cut = reopened = gone = 0
             cycling = trial is not None and trial[0] > 0
@@ -1124,11 +1081,6 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 refused += state['refused']
                 refusing += state['refusing']
                 refused_reason = state['refused_reason'] or refused_reason
-                resubscribed += state['resubscribed']
-                if behind_ms and slot_too_far_behind(
-                        state, snap['lat_p90_ms'] if snap['lat_n'] else None,
-                        now, behind_ms):
-                    behind += 1
                 agg_bytes += snap['rx_bytes']
                 agg_objs += snap['rx_objs']
                 agg_iv_lost += snap['iv_lost']
@@ -1175,7 +1127,6 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'total_bytes': total_bytes, 'total_objs': total_objs,
                 'refused': refused, 'refusing': refusing,
                 'refused_reason': refused_reason,
-                'behind': behind, 'resubscribed': resubscribed,
                 'lossy': lossy, 'late': late, 'track_starved': starved_n,
                 'judged': judged, 'eligible': ready,
                 'head': log.head() if log else None,

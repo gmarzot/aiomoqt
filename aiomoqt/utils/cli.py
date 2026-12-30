@@ -93,6 +93,9 @@ delivery timeout  --delivery-timeout MS (long only), on tools that SUBSCRIBE
                   as viewers: OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each
                   SUBSCRIBE (add_delivery_timeout); the load tools count
                   what it drops as shed, apart from loss
+on done           --on-done {stop,resubscribe} (long only): what a viewer
+                  does when the relay ends its subscription with
+                  TOO_FAR_BEHIND (add_on_done)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
                   moq-fabric; no -k, moq-fabric never verifies certificates.
@@ -448,6 +451,23 @@ def check_delivery_timeout(parser, args):
     """Refuse a negative --delivery-timeout."""
     if args.delivery_timeout < 0:
         parser.error('--delivery-timeout: milliseconds, or 0 for none')
+
+
+ON_DONE_STOP = 'stop'
+ON_DONE_RESUBSCRIBE = 'resubscribe'
+ON_DONE = (ON_DONE_STOP, ON_DONE_RESUBSCRIBE)
+
+
+def add_on_done(p, default=ON_DONE_STOP):
+    """What a viewer does when the relay ends its subscription with
+    TOO_FAR_BEHIND."""
+    p.add_argument('--on-done', choices=ON_DONE, default=default,
+                   help='What a viewer does when the relay ends its '
+                        'subscription with TOO_FAR_BEHIND. stop: it stays '
+                        'ended. resubscribe: it subscribes again at the live '
+                        'edge on the same session, at once, then 1, 2, 4 ... '
+                        'up to 30 s apart while it keeps being ended; what '
+                        'it missed counts as lost. Default: %(default)s')
 
 
 # -- run / session ---------------------------------------------------
