@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay's `.session/analytics` keeps to the session's own data: only `session`, `transport`, `requests`, `outbound-track`, `inbound-track` and `subscription` sets; `inbound-track` counts only while the session has been the track's one feed (another publisher's objects and copies showed in them); set ids carry a random token for the session instead of the relay's session number; no `peerReporterId`.
 - `sub_media` writing files or a pipe exits 1, with `FAIL: no objects delivered on <tracks>`, when it subscribed to tracks and no object arrived on any of them (as `--analyze` and `--ts-out` runs do); it exited 0. A run stopped by Ctrl-C or SIGTERM keeps its status.
 - `aiomoqt-mcp-bridge` refuses a session below draft 20 with one `error:` line and exit 1, as `aiomoqt-mcp-connect` does, instead of a traceback.
 - aiomoqt-relay's `--otlp` reports carry more draft members (docs/otlp.md): the reporter's `displayName` (`.session/analytics` too), a fabric-fed track's `sourceId`, a final `down` set for a moq-fabric link that goes, moq-fabric lanes in `queuedBytes`, a final `transport` set for a path a new one replaces, and a last report at shutdown with every set final, made while sessions close and waited for at most 0.25 s more; a subscription's `errorCode` numbers PUBLISH_DONE codes as its session's draft does, which on d16 sessions it did as d18.

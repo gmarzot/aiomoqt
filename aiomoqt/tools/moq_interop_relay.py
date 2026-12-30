@@ -8951,18 +8951,16 @@ def _analytics_reporter_id(port: int) -> str:
     return _reporter_id
 
 
-def _analytics_session_number(session) -> int:
-    """A session's number in its --session-analytics set ids: the one its
-    --otlp records and the dashboard use, given now if it has none."""
+def _analytics_session_number(session) -> str:
+    """A session's N in its --session-analytics set ids: random, kept
+    while the session lasts, so that it tells nothing of the relay's
+    other sessions."""
     _watch_session(session)
-    return _report_session_id(session)
-
-
-def _session_members(session) -> dict:
-    """The members the relay adds to a session's `.session/analytics`
-    session set: the client's reporter id, once read from its reports."""
-    return {"peerReporterId": (None if _client_reports is None
-                               else _client_reports.reporter_id(session))}
+    info = _sessions[id(session)]
+    n = info.get("view_n")
+    if n is None:
+        n = info["view_n"] = secrets.token_hex(4)
+    return n
 
 
 class _RelayServer(MOQTServer):
@@ -9003,7 +9001,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
         from aiomoqt.session_analytics import SessionAnalytics
         from aiomoqt.tools.relay_events import display_name
         serve = server.session_analytics = SessionAnalytics(
-            sets=_session_view_sets, session_members=_session_members,
+            sets=_session_view_sets,
             full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
@@ -9700,7 +9698,7 @@ def _queued_payload(lane):
                if it[0].__class__ is not str)
 
 
-def _session_view_sets(session, n: int, now_ms: int) -> list[dict]:
+def _session_view_sets(session, n: Any, now_ms: int) -> list[dict]:
     """What the relay's `.session/analytics` reports to session `n` add to
     its session set: the final sets of subscriptions that ended since the
     last report; for each subscription the relay serves on the session,
@@ -9771,7 +9769,7 @@ def _with_end(track_set: dict, sub: dict, end: tuple) -> None:
         sub["reason"] = end[2]
 
 
-def _served_sets(d, n: int, at: int, live=None, end=None, t=None) -> list:
+def _served_sets(d, n: Any, at: int, live=None, end=None, t=None) -> list:
     """The `outbound-track` and `subscription` sets of a subscription the
     relay serves, from `d`, its sampler record, and `live`, its
     _Downstream if still held; `t` its track if known. Final with `end`,
@@ -9842,15 +9840,20 @@ def _live_counts(t) -> tuple:
         t._resets_in, t.largest), t._repairs
 
 
-def _own_sets(t, session, rid, n: int, at: int, counts: dict, repairs: int,
+def _own_sets(t, session, rid, n: Any, at: int, counts: dict, repairs: int,
               end=None) -> list:
     """The `inbound-track` and `subscription` sets of the relay's own
     subscription `rid` on `session`, which feeds track `t`; `counts` its
-    counted inbound-track members. Final with `end`, as _served_sets."""
+    counted inbound-track members and `repairs` its gap FETCHes, kept
+    only while it has been the track's one feed. Final with `end`, as
+    _served_sets."""
     ns, name = _text_name(t.key)
     where = {k: v for k, v in (("namespace", ns), ("trackName", name),
                                ("sessionId", f"session:{n}"))
              if v is not None}
+    if t.merge.multi:
+        # The track's counts hold other feeds' objects too.
+        counts, repairs = {}, None
     track_id = f"inbound-track:{n}:{rid}"
     inbound = {"type": "inbound-track", "id": track_id, "timestamp": at,
                **where, **counts}
@@ -9860,7 +9863,8 @@ def _own_sets(t, session, rid, n: int, at: int, counts: dict, repairs: int,
          "paused": bool(t.paused)}
     s.update((k, v) for k, v in _own_terms(t, session, rid).items()
              if v is not None)
-    s["repairRequestCount"] = repairs
+    if repairs is not None:
+        s["repairRequestCount"] = repairs
     if end is not None:
         _with_end(inbound, s, end)
     return [inbound, s]
