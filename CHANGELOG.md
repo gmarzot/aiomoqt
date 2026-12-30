@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- `A2aAgent` puts the dialog reference (`org.ietf.agentproto/dialog-context`: the dialog ID and generation 0) in the metadata of each A2A Message it sends, in requests and in returned or streamed `message` results (PACE §8.1, §8.5); a reference the caller set is kept.
+- `A2aAgent` SUBSCRIBEs to a request or response track that its SUBSCRIBE_TRACKS gets PUBLISH_SKIPPED for and takes it as a PUBLISHed one; such a request went unserved and such a response unread.
 - `McpMoqtServer` through a relay SUBSCRIBEs to a client's request track that its SUBSCRIBE_TRACKS gets PUBLISH_SKIPPED for, and answers its requests (MCP over MoQT §4.2), which went unanswered; `A2aAgent` tracks take PACE §8.5's tiers as publisher and subscriber priority, 80 for requests and responses and 112 for tasks, where all were 16 (subscribed at 128).
 - Closed sessions, ended tracks and refused PUBLISHes are freed without a GC pass: a WebTransport session closed by its own side runs the close teardown, as over raw QUIC (its awaited requests fail at once); an ended `produce()` track lets go of its subscriber priority, fanout links and request handlers.
 - aiomoqt-relay's `.session/analytics` keeps to the session's own data: only `session`, `transport`, `requests`, `outbound-track`, `inbound-track` and `subscription` sets; `inbound-track` counts only while the session has been the track's one feed (another publisher's objects and copies showed in them); set ids carry a random token for the session instead of the relay's session number; no `peerReporterId`.

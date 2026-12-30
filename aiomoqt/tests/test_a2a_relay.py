@@ -2,7 +2,9 @@
 in-process relay: one agent streams a task's progress to another, a late
 joiner subscribes to the task track with a fill and gets the current Task
 then the rest; SendMessage, GetTask by FETCH and CancelTask; each track's
-priorities in its PACE tier. Raw QUIC and WebTransport, drafts 20 and 22.
+priorities in its PACE tier; the dialog reference in message metadata
+(§8.1); request and response tracks the relay answers with
+PUBLISH_SKIPPED. Raw QUIC and WebTransport, drafts 20 and 22.
 The relay keeps task tracks flowing with --active-tracks, so it holds their
 state with no subscriber."""
 import asyncio
@@ -15,9 +17,11 @@ from aiomoqt.agent.a2a import (
     CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
     a2a_namespace, parse,
 )
+from aiomoqt.agent.a2a.agent import DIALOG_CONTEXT
 from aiomoqt.agent.a2a.names import REQUEST, RESPONSE, TASK
 from aiomoqt.agent.mcp import McpError
 from aiomoqt.agent.mcp.pairs import PairTrack
+from aiomoqt.messages import PublishBlocked
 from aiomoqt.tools import moq_interop_relay as relay
 
 from aiomoqt.tests._certs import requires_certs
@@ -242,6 +246,92 @@ async def test_priorities_follow_the_pace_tiers(draft, use_quic):
         await watched.aclose()
         await client.cancel_task(worker.task_ids[0])
         await asyncio.wait_for(running, 10)
+
+
+@cases()
+async def test_messages_carry_the_dialog_reference(draft, use_quic):
+    """§8.1, §8.5: each Message sent, request or result, has the dialog
+    reference in its metadata; one the caller set is kept."""
+    ours = {"dialog_id": _DIALOG, "generation": 0}
+    theirs = {"dialog_id": _DIALOG, "generation": 4}
+    requests = []
+
+    async def handler(request, ctx):
+        message = request["params"]["message"]
+        requests.append(message)
+        reply = {"role": "ROLE_AGENT", "messageId": "m1",
+                 "parts": [{"text": "hi"}]}
+        if message["parts"][0]["text"] == "kept":
+            reply["metadata"] = {DIALOG_CONTEXT: theirs, "k": 1}
+        if ctx.streaming:
+            ctx.emit({"message": dict(reply, messageId="m0")})
+        return {"message": reply}
+
+    async with _relay(port(_BASE, 60, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, handler)
+        asked = _ask("hello")
+        plain = await client.send_message(asked)
+        assert "metadata" not in asked["message"]
+        assert requests[0]["metadata"] == {DIALOG_CONTEXT: ours}
+        assert plain["result"]["message"]["metadata"] == {
+            DIALOG_CONTEXT: ours}
+        asked = _ask("kept")
+        asked["message"]["metadata"] = {DIALOG_CONTEXT: theirs, "trace": "t"}
+        kept = await client.send_message(asked)
+        assert requests[1]["metadata"] == {DIALOG_CONTEXT: theirs,
+                                           "trace": "t"}
+        assert kept["result"]["message"]["metadata"] == {
+            DIALOG_CONTEXT: theirs, "k": 1}
+        streamed = [resp["result"]["message"] async for resp in
+                    client.send_streaming_message(_ask("stream"))]
+        assert [m["messageId"] for m in streamed] == ["m0", "m1"]
+        assert all(m["metadata"] == {DIALOG_CONTEXT: ours} for m in streamed)
+        assert requests[2]["metadata"] == {DIALOG_CONTEXT: ours}
+
+
+@cases()
+async def test_tracks_skipped_by_subscribe_tracks_are_subscribed(
+        draft, use_quic, monkeypatch):
+    """The relay answers SUBSCRIBE_TRACKS with PUBLISH_SKIPPED for every
+    request and response track; each agent SUBSCRIBEs to those it takes,
+    and SendMessage, a streamed task and CancelTask go as by PUBLISH."""
+    offer, skipped = relay._offer_track, set()
+
+    async def skip(session, track, key, request_id=None):
+        ns, name = key
+        where = parse(_DIALOG, ns, name)
+        if where is None or where.category == TASK:
+            await offer(session, track, key, request_id)
+            return
+        prefix = next(p for s, p, r in relay._track_subs
+                      if s is session and r == request_id)
+        session._send_on_request_stream(request_id, PublishBlocked(
+            namespace_suffix=ns[len(prefix):], track_name=name))
+        skipped.add((where.agent_id, where.category))
+    monkeypatch.setattr(relay, "_offer_track", skip)
+    worker = Worker(chunks=4, delay=0.05)
+    async with _relay(port(_BASE, 70, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, worker)
+        hi = await asyncio.wait_for(client.send_message(_ask("hello")), 10)
+        assert hi["result"]["message"]["parts"] == [{"text": "hi"}]
+        events = []
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp["result"])
+        await asyncio.wait_for(stream(), 15)
+        assert [_kind(e) for e in events] == (
+            ["task", "statusUpdate"] + ["artifactUpdate"] * 4
+            + ["statusUpdate"])
+        assert events[-1]["statusUpdate"]["status"]["state"] == COMPLETED
+        missing = await asyncio.wait_for(
+            client.cancel_task("no-such-task"), 10)
+        assert missing["error"]["code"] == -32001
+        assert skipped == {(b"client", REQUEST), (b"worker", RESPONSE)}
+        assert not client._exchanges
+        assert all(a.session._close_err is None for a in (serving, client))
 
 
 def test_names():
