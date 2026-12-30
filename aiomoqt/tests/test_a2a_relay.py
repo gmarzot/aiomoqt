@@ -3,9 +3,14 @@ in-process relay: one agent streams a task's progress to another, a late
 joiner subscribes to the task track with a fill and gets the current Task
 then the rest; SendMessage, GetTask by FETCH and CancelTask. Raw QUIC and
 WebTransport, drafts 20 and 22. The relay keeps task tracks flowing with
---active-tracks, so it holds their state with no subscriber."""
+--active-tracks, so it holds their state with no subscriber. The shipped
+example runs as a process: all in one, and one role each against an
+aiomoqt-relay process."""
 import asyncio
 import contextlib
+import re
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -19,8 +24,11 @@ from aiomoqt.agent.mcp import McpError
 from aiomoqt.agent.mcp.pairs import PairTrack
 from aiomoqt.tools import moq_interop_relay as relay
 
-from aiomoqt.tests._certs import requires_certs
+from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._mcp import cases, port, until, via_relay
+from aiomoqt.tests._procs import (
+    ENV, REPO, free_udp_port, spawn, stop, wait_for,
+)
 
 pytestmark = requires_certs
 
@@ -235,3 +243,120 @@ async def test_a_refused_get_task_carries_the_request_error(use_quic):
         with pytest.raises(A2aError) as refused:
             await client.get_task("worker", "no-such-task")
         assert refused.value.code is not None and refused.value.reason
+
+
+# -- the shipped example -----------------------------------------------
+
+_EXAMPLE = [sys.executable, "-m", "aiomoqt.examples.a2a_example"]
+_TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
+                                      ids=["quic", "wt"])
+_FIRST = re.compile(r"watcher <- Task (TASK_STATE_\w+) with (\d+) part")
+
+
+def _role_lines(out, role):
+    """The lines `role` printed; fails if there are none."""
+    lines = [ln.strip() for ln in out.splitlines()
+             if ln.strip().startswith(role)]
+    assert lines, f"no {role} line:\n{out}"
+    return lines
+
+
+def _check_watcher(out, chunks):
+    """Both tasks: the Task as it stood, not from its start, then to the
+    terminal state, and GetTask's final Task."""
+    lines = _role_lines(out, "watcher")
+    joins = [i for i, ln in enumerate(lines) if ln.startswith("watcher joins")]
+    assert len(joins) == 2, out
+    first = _FIRST.match(lines[joins[0] + 1])
+    assert first and first.group(1) != "TASK_STATE_SUBMITTED", out
+    assert int(first.group(2)) >= 1, out
+    assert (f"watcher GetTask (FETCH): Task {COMPLETED} with {chunks} "
+            "part(s)") in lines[:joins[1]], out
+    done = lines[joins[1] - 2]
+    assert COMPLETED in done, out
+    assert CANCELED in lines[-2], out
+    assert lines[-1].startswith(
+        f"watcher GetTask (FETCH): Task {CANCELED} with "), out
+
+
+def _check_client(out):
+    lines = _role_lines(out, "client")
+    assert lines.count("client  stream ended (PUBLISH_DONE)") == 2, out
+    assert f"client  <- status {COMPLETED}" in lines, out
+    assert f"client  <- status {CANCELED}" in lines, out
+    assert f"client  CancelTask answered: {CANCELED}" in lines, out
+
+
+@_TRANSPORTS
+def test_example_runs_all_in_one(use_quic):
+    cmd = [*_EXAMPLE, "-Q" if use_quic else "-W", "-p",
+           str(free_udp_port()), "--chunks", "5", "--delay", "0.2",
+           "-t", "60"]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=90,
+                       cwd=REPO, env=ENV)
+    out = p.stdout + p.stderr
+    assert p.returncode == 0, out
+    _check_client(p.stdout)
+    _check_watcher(p.stdout, 5)
+    assert "worker  task demo-task-2 cancelled" in p.stdout, out
+
+
+@_TRANSPORTS
+def test_example_roles_as_processes_through_a_relay(use_quic, tmp_path):
+    """Worker, client and watcher each a process dialing one aiomoqt-relay;
+    the watcher starts once the first task is under way."""
+    relay_port = free_udp_port()
+    url = f"{'moqt' if use_quic else 'https'}://127.0.0.1:{relay_port}"
+    logs = {n: tmp_path / f"{n}.log"
+            for n in ("relay", "worker", "client", "watcher")}
+    procs = {}
+
+    def start(role):
+        cmd = [*_EXAMPLE, url, "-k", "--role", role, "--task-id", "t",
+               "--chunks", "8", "--delay", "0.3", "-t", "60"]
+        with open(logs[role], "w") as f:
+            procs[role] = subprocess.Popen(
+                cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO, env=ENV)
+        return procs[role]
+
+    procs["relay"] = spawn(
+        "moq_interop_relay", "--bind", "127.0.0.1", "--port", relay_port,
+        "--cert", CERT, "--key", KEY, *(["--quic"] if use_quic else []),
+        "--startup-hold", 0, "--active-tracks", TASK_TRACKS,
+        log=logs["relay"])
+    try:
+        wait_for(logs["relay"], "Listening on", procs["relay"])
+        wait_for(logs["worker"], "worker  serving", start("worker"))
+        wait_for(logs["client"], "artifact part 2/8", start("client"))
+        start("watcher")
+        assert procs["client"].wait(60) == 0, logs["client"].read_text()
+        assert procs["watcher"].wait(60) == 0, logs["watcher"].read_text()
+        procs["worker"].terminate()
+        assert procs["worker"].wait(20) == 0, logs["worker"].read_text()
+    finally:
+        for proc in procs.values():
+            stop(proc)
+    _check_client(logs["client"].read_text())
+    _check_watcher(logs["watcher"].read_text(), 8)
+    worker_out = logs["worker"].read_text()
+    assert "worker  task t-1 completed" in worker_out, worker_out
+    assert "worker  task t-2 cancelled" in worker_out, worker_out
+
+
+def test_example_exits_non_zero_when_a_role_sees_nothing(tmp_path):
+    """A client with no worker to answer it."""
+    relay_port = free_udp_port()
+    log = tmp_path / "relay.log"
+    relay_proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port",
+                       relay_port, "--cert", CERT, "--key", KEY, "--quic",
+                       "--startup-hold", 0, log=log)
+    try:
+        wait_for(log, "Listening on", relay_proc)
+        p = subprocess.run(
+            [*_EXAMPLE, f"moqt://127.0.0.1:{relay_port}", "-k", "--role",
+             "client", "-t", "3"], capture_output=True, text=True,
+            timeout=60, cwd=REPO, env=ENV)
+    finally:
+        stop(relay_proc)
+    assert p.returncode != 0, p.stdout + p.stderr
+    assert "stream ended" not in p.stdout
