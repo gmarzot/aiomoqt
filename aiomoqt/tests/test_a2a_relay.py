@@ -1,9 +1,10 @@
 """A2A over MoQT (draft-nandakumar-agentproto-pace-01 §8.5) through the
 in-process relay: one agent streams a task's progress to another, a late
 joiner subscribes to the task track with a fill and gets the current Task
-then the rest; SendMessage, GetTask by FETCH and CancelTask. Raw QUIC and
-WebTransport, drafts 20 and 22. The relay keeps task tracks flowing with
---active-tracks, so it holds their state with no subscriber."""
+then the rest; SendMessage, GetTask by FETCH and CancelTask; each track's
+priorities in its PACE tier. Raw QUIC and WebTransport, drafts 20 and 22.
+The relay keeps task tracks flowing with --active-tracks, so it holds their
+state with no subscriber."""
 import asyncio
 import contextlib
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from aiomoqt.agent.a2a import (
     CANCELED, COMPLETED, WORKING, A2aAgent, A2aError, A2aTrack,
     a2a_namespace, parse,
 )
-from aiomoqt.agent.a2a.names import TASK
+from aiomoqt.agent.a2a.names import REQUEST, RESPONSE, TASK
 from aiomoqt.agent.mcp import McpError
 from aiomoqt.agent.mcp.pairs import PairTrack
 from aiomoqt.tools import moq_interop_relay as relay
@@ -206,6 +207,41 @@ async def test_send_message_and_cancel_task(draft, use_quic):
         assert missing["error"]["code"] == -32001
         assert (await client.get_task("worker", task_id))["status"][
             "state"] == CANCELED
+
+
+@cases()
+async def test_priorities_follow_the_pace_tiers(draft, use_quic):
+    """§8.5: requests and responses in the Interactive tier (64-95), task
+    updates in Standard Operations (96-127): the publisher priority of the
+    objects the relay takes in and the subscriber priority of each
+    subscription it serves."""
+    worker = Worker(chunks=40, delay=0.05)
+    async with _relay(port(_BASE, 50, draft, use_quic), use_quic,
+                      draft) as connect:
+        serving, client = await _agents(connect, worker)
+        events = []
+
+        async def stream():
+            async for resp in client.send_streaming_message(_ask("go")):
+                events.append(resp["result"])
+        running = asyncio.ensure_future(stream())
+        assert await until(lambda: len(events) >= 3)
+        watcher = A2aAgent(await connect(), _DIALOG, "watcher")
+        await watcher.start()
+        watched = watcher.subscribe_to_task("worker", worker.task_ids[0])
+        assert "task" in await asyncio.wait_for(watched.__anext__(), 10)
+        seen = {}
+        for (ns, name), track in relay._tracks.items():
+            where = parse(_DIALOG, ns, name)
+            if where is not None:
+                pub, sub = seen.setdefault(where.category, (set(), set()))
+                pub.update(row[5] for row in track._cache.fetch_rows(0))
+                sub.update(d.priority for d in track.downstream)
+        assert seen == {REQUEST: ({80}, {80}), RESPONSE: ({80}, {80}),
+                        TASK: ({112}, {112})}
+        await watched.aclose()
+        await client.cancel_task(worker.task_ids[0])
+        await asyncio.wait_for(running, 10)
 
 
 def test_names():
