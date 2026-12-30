@@ -228,6 +228,32 @@ async def test_a_timed_viewer_briefly_behind_is_not_ended(track,
     lane.stop()
 
 
+async def test_a_timeout_longer_than_the_lag_limit_is_the_limit(
+        track, monkeypatch, caplog):
+    """A 3 s delivery timeout and --lag-limit 1 s: 2 s behind for long is
+    within its own timeout; 3.5 s behind for 3 s ends it."""
+    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    oldest = [0.0]
+    lane = _timed(track, oldest, timeout_ms=3000)
+    assert lane.deadline == 3.0
+    for now in range(2, 20):
+        oldest[0] = now - 2.0
+        assert lane.check_time(float(now)) is not None
+    assert lane._far_since is None and not lane.final
+    for now in (20.0, 22.0):
+        oldest[0] = now - 3.5
+        assert lane.check_time(now) is not None and not lane.final
+    oldest[0] = 23.1 - 3.5
+    assert lane.check_time(23.1) is None and lane.final
+    await _settle()
+    assert lane.calls == [lane]
+    (line,) = _warned(caplog)
+    assert ("3.50 s behind (deadline 3.0 s) for 3.1 s" in line
+            and "past its 3 s deadline: ending it" in line), line
+    lane.stop()
+
+
 async def test_with_no_lag_limit_a_timed_viewer_is_never_ended(
         track, monkeypatch):
     monkeypatch.setattr(relay, "_lag_limit", 0)

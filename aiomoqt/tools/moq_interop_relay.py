@@ -63,8 +63,9 @@ Limits:
     --lag-limit seconds behind or past LANE_BYTES, its streams are reset,
     FINed ones still unsent included, and its subscription ends with
     PUBLISH_DONE TOO_FAR_BEHIND. One with a delivery timeout ends the
-    same way once its oldest unsent live object has stayed more than
-    --lag-limit old for as long. Past the track's MAX_CACHE_DURATION an
+    same way once its oldest unsent live object has stayed older than
+    --lag-limit, or its delivery timeout if longer, for as long. Past the
+    track's MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
     goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
@@ -430,8 +431,8 @@ STARTUP_HOLD_S = 2.0
 _hold_until = None
 # --lag-limit: seconds behind at which a subscription with no delivery
 # timeout ends with TOO_FAR_BEHIND, and one with a delivery timeout once
-# it stays that far behind for as long; the deadline of live objects with
-# only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
+# it stays that far behind, or its timeout if longer, for as long; the
+# deadline of live objects with only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
 LAG_LIMIT_S = 5.0
 _lag_limit = LAG_LIMIT_S
 # --upstream-resubscribe.
@@ -2262,7 +2263,8 @@ class _RelayLane(SendLane):
     # Bytes held at the last shed, for its log line.
     _held_bytes = 0
     # With a delivery timeout: since when every measure of how far behind
-    # it is has been over --lag-limit; None while not.
+    # it is has been over --lag-limit, or its deadline if longer; None
+    # while not.
     _far_since = None
 
     def __init__(self, track, d):
@@ -2438,9 +2440,10 @@ class _RelayLane(SendLane):
 
     def _stays_behind(self, now, behind) -> bool:
         """With a delivery timeout, `behind` seconds behind at `now`: once
-        every such measure has been over --lag-limit for that long, it is
-        ended with TOO_FAR_BEHIND, True."""
-        if behind <= _lag_limit or not (self.may_drop and _lag_limit):
+        every such measure has been over --lag-limit, or its deadline if
+        longer, for that long, it is ended with TOO_FAR_BEHIND, True."""
+        limit = max(_lag_limit, self._deadline or 0.0)
+        if behind <= limit or not (self.may_drop and _lag_limit):
             if self._far_since is not None:
                 self._far_since = None
             return False
@@ -2448,12 +2451,13 @@ class _RelayLane(SendLane):
         if since is None:
             self._far_since = now
             return False
-        if now - since < _lag_limit:
+        if now - since < limit:
             return False
         self._too_far_behind(
             f"{behind:.2f} s behind (deadline {self._deadline:.1f} s) for "
             f"{now - since:.1f} s, {self.bytes + self.tx_bytes} bytes held",
-            f"past --lag-limit {_lag_limit:g} s")
+            f"past --lag-limit {_lag_limit:g} s" if limit == _lag_limit
+            else f"past its {limit:g} s deadline")
         return True
 
     def _may_shed(self) -> bool:
@@ -7678,7 +7682,8 @@ def parse_args(argv=None):
                              "(§5.2). A moq-fabric peer goes on from the "
                              "next group instead. One with a delivery "
                              "timeout is ended the same way once it stays "
-                             "more than SEC behind for SEC. "
+                             "more than SEC, or its timeout if longer, "
+                             "behind for as long. "
                              "With only a SUBGROUP_DELIVERY_TIMEOUT, "
                              "drop its live objects older than SEC, "
                              "resetting the subgroup with DELIVERY_TIMEOUT, "
