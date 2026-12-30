@@ -232,6 +232,23 @@ aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_
 aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
 ```
 
+**MCP demo.** `python -m aiomoqt.examples.mcp_example` runs an unmodified stdio MCP server ([`mcp_stdio_server.py`](aiomoqt/examples/mcp_stdio_server.py), standard library only), two stdio hosts and an in-process relay, and prints three acts: a tool call sent before the server exists, answered once the bridge starts; two hosts that both send JSON-RPC id 1 with the same progress token and each get only their own progress; and a client that drops its session mid-call, reconnects and gets what it missed, with the call run once. It exits non-zero unless every act produced what it should. The same with a relay and a bridge of your own, in three terminals:
+
+```bash
+aiomoqt-relay --port 4443 --cert certs/cert.pem --key certs/key.pem
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id demo -- python -m aiomoqt.examples.mcp_stdio_server
+python -m aiomoqt.examples.mcp_example https://localhost:4443 -k
+```
+
+Existing programs work the same way. The reference time server behind the bridge, with the MCP Inspector CLI as the host:
+
+```bash
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id time -- uvx mcp-server-time
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time --method tools/list
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time \
+    --method tools/call --tool-name get_current_time --tool-arg timezone=UTC
+```
+
 aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
 
 ### A2A over MoQT (alpha, experimental)
@@ -381,6 +398,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.join_example` | SUBSCRIBE + FETCH (join mid-stream) |
 | `examples.server_example` | WebTransport origin |
 | `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
+| `examples.mcp_example` | a stdio MCP server, two hosts and one relay through the stdio bridges (experimental) |
 
 Common options across clients: `--namespace`, `--trackname`, `--path`, `--draft`, `--debug`, `--keylogfile`.
 
