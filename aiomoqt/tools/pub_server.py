@@ -21,6 +21,7 @@ import sys
 from functools import partial
 from typing import Any, Optional
 
+from aiomoqt.media.broadcast import set_delivery_timeout
 from aiomoqt.server import MOQTServer
 from aiomoqt.types import (D18MessageType, MOQT_DEFAULT_DRAFTS, MOQTMessageType,
                            parse_draft_spec)
@@ -120,7 +121,9 @@ def parse_args():
     _cli.add_help(parser)
     _cli.add_timestamps(parser)
     _cli.add_fetch_history(parser)
+    _cli.add_publisher_delivery_timeout(parser)
     args = parser.parse_args()
+    _cli.check_delivery_timeout(parser, args)
     if not args.quic and not args.wt:
         args.wt = True
     _cli.check_video(parser, args)
@@ -139,17 +142,19 @@ def _make_track(session, args):
                   timestamps=args.timestamps,
                   fetch_history_bytes=args.fetch_history)
     if args.video:
-        return VideoTrack(session, resolution=args.video, fps=args.rate,
-                          gop_size=args.group_size, **common)
-    return (_FanoutTrack if args.fanout else PublishedTrack)(
-        session,
-        object_size=args.object_size,
-        group_size=args.group_size,
-        num_subgroups=args.streams,
-        rate=args.rate,
-        forwarding=(ForwardingPreference.DATAGRAM if args.datagram
-                    else ForwardingPreference.SUBGROUP),
-        **common)
+        track = VideoTrack(session, resolution=args.video, fps=args.rate,
+                           gop_size=args.group_size, **common)
+    else:
+        track = (_FanoutTrack if args.fanout else PublishedTrack)(
+            session,
+            object_size=args.object_size,
+            group_size=args.group_size,
+            num_subgroups=args.streams,
+            rate=args.rate,
+            forwarding=(ForwardingPreference.DATAGRAM if args.datagram
+                        else ForwardingPreference.SUBGROUP),
+            **common)
+    return set_delivery_timeout(track, args.delivery_timeout)
 
 
 class _SharedTrack:

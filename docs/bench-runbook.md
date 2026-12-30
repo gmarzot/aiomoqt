@@ -527,15 +527,25 @@ the banner says so. A clock that drifts during the run still leaks in.
 ### Viewers with a latency budget
 
 `--delivery-timeout MS` (adaptive_bench subs mode, sub_bench with `-T`,
-load_sim) puts OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each viewer's
-SUBSCRIBE, as a player stating its budget does: an overloaded relay sheds
+load_sim, loopback_bench, the sub and join examples) puts OBJECT_ and
+SUBGROUP_DELIVERY_TIMEOUT in each viewer's SUBSCRIBE, as a player stating its budget does: an overloaded relay sheds
 what is late instead of carrying the viewer to its `--lag-limit`. What it
 drops is reported apart from loss: a `shed` column per row, and a `Shed:`
 summary line (objects, whole groups skipped, streams reset with
 DELIVERY_TIMEOUT). adaptive_bench still counts a viewer with objects shed
 in the keep window as not delivering, as one with loss. Objects count once
 their group settles (two newer groups in), so for short runs keep groups
-short (`-g`, `--video`).
+short (`-g`, `--video`). moq-fabric-bench's subscriber puts it in its
+moq-fabric SUBSCRIBE_INFO, 5000 by default as before; 0 asks for none.
+
+On the publishing tools (pub_bench, pub_server, pub_media, the pub example)
+the same flag is the publisher's delivery timeout: OBJECT_ and
+SUBGROUP_DELIVERY_TIMEOUT Track Properties on each track, which every
+subscriber receives and a relay applies, the smaller of it and the
+subscriber's own. pub_bench and pub_server without `--fanout` send the
+properties but do not drop by them themselves: their per-subscriber
+generator has no send lane, which `produce()` tracks (`--fanout`) and
+relays have.
 
 A viewer whose session ends redials after a back-off: 1 s, doubling to 4 s,
 times 0.5 to 1.5, starting over once a subscription has held 30 s. A

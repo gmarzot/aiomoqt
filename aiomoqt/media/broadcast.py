@@ -70,6 +70,15 @@ _DEFAULT_PUBLISHER_PRIORITY = 128
 CATALOG_FETCH_HISTORY = 64 << 10
 
 
+def set_delivery_timeout(track, ms: int):
+    """Give `track` the publisher delivery timeout `ms` (0: none), object
+    and subgroup alike, as its Track Properties carry it; returns it."""
+    if ms:
+        track.object_delivery_timeout = ms
+        track.subgroup_delivery_timeout = ms
+    return track
+
+
 def delivery_timeout_params(session, ms: int) -> Dict[int, int]:
     """SUBSCRIBE parameters asking for delivery timeout `ms` (0: none):
     DELIVERY_TIMEOUT, and from d18 SUBGROUP_DELIVERY_TIMEOUT too."""

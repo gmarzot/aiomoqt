@@ -388,16 +388,31 @@ def test_session_analytics_request_flags_are_the_grid_group(tool):
     assert all(a.default is None for a in acts)
 
 
-@pytest.mark.parametrize("tool", ["sub_media", "sub_bench", "adaptive_bench",
-                                  "load_sim"])
-def test_delivery_timeout_is_the_grid_group(tool):
+@pytest.mark.parametrize("tool,default", [
+    ("sub_media", 0), ("sub_bench", 0), ("adaptive_bench", 0), ("load_sim", 0),
+    ("loopback_bench", 0), ("moq_fabric_bench", 5000),
+    ("aiomoqt.examples.sub_example", 0), ("aiomoqt.examples.join_example", 0),
+])
+def test_delivery_timeout_is_the_grid_group(tool, default):
     """--delivery-timeout on the subscribing tools: the grid's, long only,
-    0 (none) by default."""
+    0 (none) by default; moq-fabric-bench keeps FabricNode's 5000."""
     acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
     assert [tuple(a.option_strings) for a in acts] == _group_flags(
         cli.add_delivery_timeout) == [("--delivery-timeout",)]
-    assert acts[0].default == 0 and acts[0].help == next(
+    assert acts[0].default == default and acts[0].help == next(
         a.help for a in _grid_actions(cli.add_delivery_timeout))
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "pub_bench", "pub_server",
+                                  "aiomoqt.examples.pub_example"])
+def test_publisher_delivery_timeout_is_the_grid_group(tool):
+    """--delivery-timeout on the publishing tools: the grid's publisher
+    group, long only, 0 (none) by default."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_publisher_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == 0 and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_publisher_delivery_timeout))
 
 
 def test_on_done_is_the_grid_group():

@@ -49,6 +49,8 @@ from aiomoqt.utils.payload import counted
 from aiomoqt.utils.stats import SenderStats, TrackStats
 
 DEFAULT_LABEL = "aiomoqt-bench"
+# --delivery-timeout default: FabricNode.subscribe()'s SUBSCRIBE_INFO value.
+SUB_DELIVERY_TIMEOUT_MS = 5000
 # Objects written between yields at -r 0.
 YIELD_EVERY = 64
 
@@ -81,6 +83,7 @@ def parse_args(argv=None):
     grid.add_logging(p)
     grid.add_interval(p)
     grid.add_payload_check(p)
+    grid.add_delivery_timeout(p, default=SUB_DELIVERY_TIMEOUT_MS)
     p.add_argument('-o', '--output-file', default=None, metavar='PATH',
                    help='Report JSON, written on exit')
     p.add_argument('--encoding', type=int, choices=ENCODINGS,
@@ -93,6 +96,7 @@ def parse_args(argv=None):
                         'session, stream, SNS, location, status, size')
     grid.add_help(p)
     args = p.parse_args(argv)
+    grid.check_delivery_timeout(p, args)
     if not args.peer and not args.port:
         p.error('nothing to do: give --peer, or a listen port with -p')
     if args.role == 'both' and not args.peer:
@@ -270,7 +274,8 @@ async def run(args) -> int:
             stats_kw = dict(windowed=False, minimal=args.no_stats)
             rx = sub.receive(args.namespace, args.trackname,
                              verify_every=args.verify_payload,
-                             stats=stats_kw)
+                             stats=stats_kw,
+                             delivery_timeout_ms=args.delivery_timeout)
         if pub is not None and sent is not None:
             track = pub.publish(args.namespace, args.trackname,
                                 encoding=args.encoding)

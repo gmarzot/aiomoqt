@@ -387,7 +387,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.agent_example` | an `aiomoqt.agent` writer and bounded reader over one loopback connection |
 | `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
 
-Common options across the pub, sub and join examples: `-N/--namespace`, `-T/--trackname`, `--draft`, `-d/--debug`, `--keylogfile`; the URL's path selects the endpoint.
+Common options across the pub, sub and join examples: `-N/--namespace`, `-T/--trackname`, `--draft`, `-d/--debug`, `--keylogfile`, `--delivery-timeout MS` (the sub and join examples ask for it in their SUBSCRIBE, the sub example with `-T`; the pub example sets it as its track's Track Properties); the URL's path selects the endpoint.
 
 ```bash
 python -m aiomoqt.examples.pub_example moqt://relay.ex.com

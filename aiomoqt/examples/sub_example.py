@@ -7,7 +7,9 @@ import time
 from aiomoqt.types import (MOQT_DEFAULT_DRAFTS, MOQTException, MOQTRequestError,
                            parse_draft_spec)
 from aiomoqt.client import MOQTClient
-from aiomoqt.utils.cli import add_help, run
+from aiomoqt.media.broadcast import delivery_timeout_params
+from aiomoqt.utils.cli import (add_delivery_timeout, add_help,
+                               check_delivery_timeout, run)
 from aiomoqt.utils.url import parse_relay_url
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.utils.stats import send_time_us
@@ -41,9 +43,14 @@ def parse_args():
     parser.add_argument('--cc-algo', type=str, default='bbr',
                         help='Congestion control (bbr | bbr1 | c4 | cubic | '
                              'dcubic | fast | newreno | prague). Default: bbr')
+    add_delivery_timeout(parser)
 
     add_help(parser)
     args = parser.parse_args()
+    check_delivery_timeout(parser, args)
+    if args.delivery_timeout and args.trackname is None:
+        parser.error('--delivery-timeout needs -T: without it the track is '
+                     'discovered, with no SUBSCRIBE to carry it')
     # One positional URL replaces -h/--port/--path/-q: the scheme
     # selects the transport, exactly like the aiomoqt tools.
     _r = parse_relay_url(args.url)
@@ -152,7 +159,7 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                auth_token: str = None, draft: int = None, libquicr_compat: bool = False,
                duration: int = 0,
                subscribe_options: int = None,
-               cc_algo: str = 'bbr'):
+               cc_algo: str = 'bbr', delivery_timeout: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -183,7 +190,9 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                     on_object=stats.on_object,
                 )
                 await track.subscribe(
-                    subscribe_options=subscribe_options)
+                    subscribe_options=subscribe_options,
+                    parameters=delivery_timeout_params(session,
+                                                       delivery_timeout))
                 logger.info(f"MOQT app: subscribed to {track.fqtn}")
 
                 if not await wait_cond_timeout(
@@ -224,6 +233,7 @@ if __name__ == "__main__":
             duration=args.duration,
             subscribe_options=args.subscribe_options,
             cc_algo=args.cc_algo,
+            delivery_timeout=args.delivery_timeout,
         ), debug=args.debug)
 
     except KeyboardInterrupt:

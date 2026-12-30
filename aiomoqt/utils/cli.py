@@ -89,10 +89,12 @@ payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
                   relay holds the SUBSCRIBE for a late publisher
-delivery timeout  --delivery-timeout MS (long only), on tools that SUBSCRIBE
-                  as viewers: OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each
-                  SUBSCRIBE (add_delivery_timeout); the load tools count
-                  what it drops as shed, apart from loss
+delivery timeout  --delivery-timeout MS (long only). On tools that SUBSCRIBE:
+                  OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each SUBSCRIBE
+                  (add_delivery_timeout); the load tools count what it
+                  drops as shed, apart from loss. On tools that publish:
+                  the same as Track Properties of every track, for every
+                  subscriber (add_publisher_delivery_timeout)
 on done           --on-done {stop,resubscribe} (long only): what a viewer
                   does when the relay ends its subscription with
                   TOO_FAR_BEHIND (add_on_done)
@@ -436,15 +438,32 @@ def check_rendezvous(parser, args):
                      f'(--draft {",".join(map(str, offered))})')
 
 
-def add_delivery_timeout(p):
-    """Subscriber side: the delivery timeout each SUBSCRIBE asks for;
+def add_delivery_timeout(p, default=0):
+    """Subscriber side: the delivery timeout each subscription asks for;
     validate with check_delivery_timeout()."""
+    p.add_argument('--delivery-timeout', type=int, default=default,
+                   metavar='MS',
+                   help='The delivery timeout each subscription asks for '
+                        '(MOQT §5.2): OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT '
+                        'in each SUBSCRIBE, d16 DELIVERY_TIMEOUT; on a '
+                        'moq-fabric node, its SUBSCRIBE_INFO delivery '
+                        'timeout. The publisher or relay drops objects '
+                        'older than MS instead of delivering them late, '
+                        'resetting their subgroup with DELIVERY_TIMEOUT and '
+                        'skipping groups. 0 asks for none. '
+                        'Default: %(default)s')
+
+
+def add_publisher_delivery_timeout(p):
+    """Publisher side: the delivery timeout of every track published, as
+    Track Properties; validate with check_delivery_timeout()."""
     p.add_argument('--delivery-timeout', type=int, default=0, metavar='MS',
-                   help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in every '
-                        'media track SUBSCRIBE (MOQT §8; d16: '
-                        'DELIVERY_TIMEOUT): the publisher or relay resets a '
-                        'subgroup, or skips groups, MS late instead of '
-                        'delivering them. 0 sends none. Default: 0')
+                   help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT Track '
+                        'Properties of each track it publishes (pub_media: '
+                        'each media track; MOQT §5.2; d16: DELIVERY_TIMEOUT '
+                        'only): the delivery timeout '
+                        'of every subscriber, the smaller of it and the '
+                        'subscriber\'s own. 0 sets none. Default: 0')
 
 
 def check_delivery_timeout(parser, args):

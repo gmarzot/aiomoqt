@@ -8,7 +8,8 @@ from aiomoqt.types import MOQT_DEFAULT_DRAFTS, ForwardingPreference, parse_draft
 from aiomoqt.client import MOQTClient
 from aiomoqt.track import PublishedTrack, VideoTrack
 from aiomoqt.utils import class_name, get_logger, set_log_level, wait_cond_timeout
-from aiomoqt.utils.cli import add_help, run
+from aiomoqt.utils.cli import (add_help, add_publisher_delivery_timeout,
+                               check_delivery_timeout, run)
 from aiomoqt.utils.url import parse_relay_url
 
 GROUP_SIZE = 30
@@ -63,12 +64,14 @@ def parse_args():
              'exceed this. Default: aiomoqt default (1 MiB). '
              'Pass 0 to disable.')
 
+    add_publisher_delivery_timeout(parser)
     add_help(parser)
     parser.add_argument(
         '--datagram', action='store_true',
         help='ObjectDatagrams instead of subgroup streams (object '
              'must fit one packet; not valid with --video)')
     args = parser.parse_args()
+    check_delivery_timeout(parser, args)
     # One positional URL replaces -h/--port/--path/-q: the scheme
     # selects the transport, exactly like the aiomoqt tools.
     _r = parse_relay_url(args.url)
@@ -86,7 +89,7 @@ async def main(host: str, port: int, path: str, namespace: str, trackname: str,
                streams: int = 1, object_size: int = 1024, rate: float = 30,
                duration: int = 0, video: str = None, gop_pattern: str = 'ibp',
                cc_algo: str = 'bbr', max_queued_bytes: int = None,
-               max_inflight_bytes: int = None):
+               max_inflight_bytes: int = None, delivery_timeout: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -139,6 +142,10 @@ async def main(host: str, port: int, path: str, namespace: str, trackname: str,
                     forwarding=(ForwardingPreference.DATAGRAM if datagram
                                 else ForwardingPreference.SUBGROUP),
                 )
+            if delivery_timeout:
+                # Track Properties: every subscriber's delivery timeout.
+                track.object_delivery_timeout = delivery_timeout
+                track.subgroup_delivery_timeout = delivery_timeout
             await track.publish()
             logger.info(f"MOQT app: published {track.fqtn}")
 
@@ -175,6 +182,7 @@ if __name__ == "__main__":
             cc_algo=args.cc_algo,
             max_queued_bytes=args.max_queued_bytes,
             max_inflight_bytes=args.max_inflight_bytes,
+            delivery_timeout=args.delivery_timeout,
         ))
 
     except KeyboardInterrupt:

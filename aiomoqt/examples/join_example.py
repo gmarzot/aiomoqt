@@ -4,7 +4,9 @@ import logging
 
 from aiomoqt.types import ParamType, MOQTException, parse_draft_spec
 from aiomoqt.client import MOQTClient
-from aiomoqt.utils.cli import add_help, run
+from aiomoqt.media.broadcast import delivery_timeout_params
+from aiomoqt.utils.cli import (add_delivery_timeout, add_help,
+                               check_delivery_timeout, run)
 from aiomoqt.utils.url import parse_relay_url
 from aiomoqt.messages import RequestError
 from aiomoqt.utils.logger import *
@@ -31,8 +33,10 @@ def parse_args():
     parser.add_argument('--cc-algo', type=str, default='bbr',
                         help='Congestion control (bbr | bbr1 | c4 | cubic | '
                              'dcubic | fast | newreno | prague). Default: bbr')
+    add_delivery_timeout(parser)
     add_help(parser)
     args = parser.parse_args()
+    check_delivery_timeout(parser, args)
     # One positional URL replaces -h/--port/--path/-q: the scheme
     # selects the transport, exactly like the aiomoqt tools.
     _r = parse_relay_url(args.url)
@@ -43,7 +47,8 @@ def parse_args():
 
 async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                use_quic: bool, debug: bool, cc_algo: str = 'bbr',
-               insecure: bool = False, draft=None, duration: int = 0):
+               insecure: bool = False, draft=None, duration: int = 0,
+               delivery_timeout: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -81,7 +86,7 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                     parameters={
                         ParamType.MAX_CACHE_DURATION: 100,
                         ParamType.AUTH_TOKEN: b"auth-token-123",
-                        ParamType.DELIVERY_TIMEOUT: 10,
+                        **delivery_timeout_params(session, delivery_timeout),
                     },
                     joining_start=2,  # 2 groups before live edge
                     wait_response=True
@@ -119,6 +124,7 @@ if __name__ == "__main__":
             insecure=args.insecure,
             draft=args.draft,
             duration=args.duration,
+            delivery_timeout=args.delivery_timeout,
         ), debug=args.debug)
 
     except KeyboardInterrupt:

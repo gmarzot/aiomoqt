@@ -22,6 +22,7 @@ import time
 from aiomoqt.types import MOQTMessageType, parse_draft_spec
 from aiomoqt.client import MOQTClient
 from aiomoqt.delivery import StreamMapping
+from aiomoqt.media.broadcast import delivery_timeout_params
 from aiomoqt.server import MOQTServer
 from aiomoqt.track import (_PACED_YIELD_EVERY, PublishedTrack,
                            SubscribedTrack)
@@ -171,7 +172,9 @@ def parse_args():
     _cli.add_timestamps(parser)
     _cli.add_timestamp_checking(parser)
     _cli.add_payload_check(parser)
+    _cli.add_delivery_timeout(parser)
     args = parser.parse_args()
+    _cli.check_delivery_timeout(parser, args)
     if args.insecure is None:
         # The self-signed test cert cannot verify.
         args.insecure = args.cert is None
@@ -471,7 +474,8 @@ async def run_subscriber(args, stats, tracks):
             print("  Subscriber connected, receiving...\n")
             # Loopback server does not send PUBLISH; use direct SUBSCRIBE.
             # Loopback passes explicit trackname → auto-routes to direct.
-            await track.subscribe()
+            await track.subscribe(parameters=delivery_timeout_params(
+                session, args.delivery_timeout))
             stats.start()
 
             if not await wait_cond_timeout(
