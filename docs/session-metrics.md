@@ -49,8 +49,8 @@ Compact JSON. A field whose source reports nothing is absent.
 | `rtt_us`, `rtt_min_us`, `rtt_var_us` | smoothed, minimum and variation of RTT |
 | `cwnd_bytes`, `bytes_in_flight` | congestion window and bytes in flight |
 | `send_mtu` | the path's send MTU, bytes of UDP payload, when aiopquic reports it |
-| `pacing_rate_bps` | pacing rate |
-| `send_rate_bps`, `recv_rate_bps` | bytes sent and received over the last interval |
+| `pacing_rate_bps` | pacing rate, bits per second |
+| `send_rate_bps`, `recv_rate_bps` | bits per second sent and received over the last interval |
 | `packets_sent`, `packets_lost`, `timer_losses`, `spurious_losses` | QUIC packet counters |
 | `bytes_sent`, `bytes_received` | QUIC byte counters |
 | `objects_sent`, `objects_shed`, `objects_expired`, `streams_expired` | send side, over the tracks this session serves |

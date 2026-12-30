@@ -211,7 +211,7 @@ async def test_refused_sessions_keep_to_their_lanes_on_that_track_only(
     and every viewer gets the bytes it gets with fanout off."""
     monkeypatch.setattr(relay, "_fanout", True)
     monkeypatch.setattr(subgroup_fanout, "RING_FULL", FANOUT_TOO_LARGE)
-    monkeypatch.setattr(relay, "_lag_limit", _LAG)
+    monkeypatch.setattr(relay, "_max_queue_age_s", _LAG)
     joins = _watch_joins(monkeypatch)
     shape = _shape(groups=16, gap=0.01, reset=None, dgram_audio=True,
                    sizes={(2, 3): 100_000})
@@ -398,7 +398,7 @@ async def test_lanes_over_budget_take_every_viewer_out(
 
 async def test_without_a_deadline_only_viewers_with_a_timeout_join(
         fake_relay, monkeypatch, caplog):
-    """--lag-limit 0: a lane with no timeout has a byte bound and never
+    """--max-queue-age 0: a lane with no timeout has a byte bound and never
     joins, which the relay logs as fanout goes on."""
     caplog.set_level(logging.INFO, logger=relay.logger.name)
     t = _FakeTransport()
@@ -415,11 +415,11 @@ async def test_without_a_deadline_only_viewers_with_a_timeout_join(
         assert v.streams() == viewers[0].streams()
     assert not any(v.fanned for v in viewers[2:])
     for lag in (0, 5.0):
-        monkeypatch.setattr(relay, "_lag_limit", lag)
+        monkeypatch.setattr(relay, "_max_queue_age_s", lag)
         relay._set_fanout(True)
     lines = [r.getMessage() for r in caplog.records
              if r.getMessage().startswith("RELAY: fanout on")]
-    assert len(lines) == 2 and "--lag-limit 0" in lines[0], lines
+    assert len(lines) == 2 and "--max-queue-age 0" in lines[0], lines
     assert lines[1] == "RELAY: fanout on", lines
 
 

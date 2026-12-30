@@ -4,6 +4,7 @@ TOO_FAR_BEHIND and its streams are reset, FINed ones still unsent too. One
 with a delivery timeout is shed as before."""
 import asyncio
 import logging
+import re
 import time
 from types import SimpleNamespace
 
@@ -33,7 +34,7 @@ def track(monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "_lag_limit", _LAG)
+    monkeypatch.setattr(relay, "_max_queue_age_s", _LAG)
     t = relay._RelayedTrack(((b"ns",), b"t"))
     yield t
     t.close()
@@ -64,7 +65,7 @@ def _ended(track, d, peer):
             and peer.kinds("done") == [("done", _BEHIND)])
 
 
-async def test_past_the_lag_limit_it_is_ended_and_nothing_dropped(track, caplog):
+async def test_past_the_max_queue_age_it_is_ended_and_nothing_dropped(track, caplog):
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     fast = _Fake()
     track.add_downstream(fast, 1, 1)
@@ -86,7 +87,8 @@ async def test_past_the_lag_limit_it_is_ended_and_nothing_dropped(track, caplog)
     assert len(fast.kinds("data")) == 4 and not fast.kinds("reset")
     (line,) = [r.getMessage() for r in caplog.records
                if "TOO_FAR_BEHIND" in r.getMessage()]
-    assert "s behind (limit 0.1 s)" in line or "(limit 0.0 s)" in line, line
+    assert re.search(r"queue age \d+\.\d\d s \(--max-queue-age 0\.[01] s\)",
+                     line), line
     # Later objects reach only the others.
     await _feed(track, 1, 2)
     assert len(fast.kinds("data")) == 6 and len(slow.kinds("open")) == 1
@@ -132,11 +134,11 @@ async def test_finished_groups_still_unsent_go_only_if_it_is_behind(
 
 
 @pytest.mark.parametrize("over_budget", [False, True],
-                         ids=["no_lag_limit", "over_cache_bytes"])
+                         ids=["no_max_queue_age", "over_cache_bytes"])
 async def test_past_lane_bytes_it_is_ended(track, monkeypatch, over_budget):
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
     monkeypatch.setattr(relay._RelayLane, "_budget_cut", over_budget)
-    monkeypatch.setattr(relay, "_lag_limit", 60.0 if over_budget else 0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 60.0 if over_budget else 0)
     slow, d = await _stalled(track, 1, 1)
     for gid in range(4):
         await _feed(track, gid, 4, start=gid == 0)
@@ -288,7 +290,7 @@ def _contiguous(view):
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_slow_viewer_loses_its_subscription_not_objects(
         use_quic, draft, relay_tables, monkeypatch, caplog):  # noqa: F811
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     port = _PORT + 2 * [16, 18, 22].index(draft) + (not use_quic)
     fast, slow, audio = _Viewer(), _Viewer(), _Viewer()
@@ -339,7 +341,7 @@ async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
     """Two video tracks, each to a fast and a slow viewer session, none
     with a delivery timeout: the slow session's lanes push the total over
     --cache-bytes, and only its subscriptions end."""
-    monkeypatch.setattr(relay, "_lag_limit", 60.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 60.0)
     monkeypatch.setattr(relay, "STATUS_INTERVAL_S", 0.1)
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     # Below one object: a lane cut to it ends at its next queued object.
@@ -394,7 +396,7 @@ async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
 async def test_on_a_slow_link_it_gets_none_of_its_backlog(
         use_quic, draft, relay_tables, monkeypatch):  # noqa: F811
     """Video at twice the link's rate, and audio on the same session."""
-    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
     real, held, left = relay._RelayedTrack.too_far_behind, {}, []
 
     def note(track, lane):

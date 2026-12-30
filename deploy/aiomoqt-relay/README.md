@@ -233,7 +233,8 @@ tar -C examples/dist -cf - assets g5-broadcast g5-player | ssh ubuntu@aiomoqt-re
 
 `relay.toml` holds the relay's flags, mounted read-only and read with `--config`. Its keys are the
 long flag names (`cache-bytes = 2147483648`, `catalog-probe = true`, lists for repeatable flags);
-an unknown key or a wrong type stops the relay with an error naming it. Flags added to the
+an unknown key is ignored with a WARNING naming it at startup, and a wrong type stops the relay
+with an error naming it. Flags added to the
 compose `command:` override the file. Port, certificate and transports stay in the `MOQT_*`
 environment. After editing the host's file, run `docker compose restart relay`.
 
@@ -243,11 +244,11 @@ enforces them; `relay-ban`, under Bans, writes the `access-file`). Per-session c
 session's requests. `status.json` reports `totals.admission` and `totals.queue_ms`, the median and
 p90 viewer backlog in time at the track's rate.
 
-`lag-limit`, 5 s by default, keeps a viewer that close to live, counting what its QUIC streams still
-hold. A viewer with no delivery timeout loses nothing: once its oldest unsent live object is that
-old, its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND, and a player may subscribe again at
+`max-queue-age`, 5000 ms by default, keeps a viewer that close to live, counting what its QUIC
+streams still hold. A viewer with no delivery timeout loses nothing: once its oldest unsent live
+object is that old, its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND, and a player may subscribe again at
 the live edge (`sub_media --resubscribe` does). A viewer with a delivery timeout is shed instead:
-past its deadline (its OBJECT_DELIVERY_TIMEOUT, else the limit) the relay drops whole groups, their
+past its deadline (its OBJECT_DELIVERY_TIMEOUT, else `max-queue-age`) the relay drops whole groups, their
 streams reset, and the viewer sees a freeze of up to one group. `status.json` reports shed data as
 `shed_bytes`; the dashboard shows it on the Drops tile.
 

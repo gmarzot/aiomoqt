@@ -1791,14 +1791,18 @@ class SendLane:
         """_over() held: shed, else the peer is too far behind."""
         return self.may_drop
 
+    def _limit_name(self) -> str:
+        """What sets `deadline`, for log lines."""
+        return "limit"
+
     def _expires(self, item) -> bool:
         """`item` is past the deadline: drop it (§8), else the peer is too
         far behind."""
         if not self.may_expire and not self._too_far:
             self._too_far_behind(
-                f"{time.monotonic() - item[3]:.2f} s behind (limit "
-                f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "
-                f"bytes held")
+                f"queue age {time.monotonic() - item[3]:.2f} s "
+                f"({self._limit_name()} {self._deadline:.1f} s), "
+                f"{self.bytes + self.tx_bytes} bytes held")
         return self.may_expire
 
     def _too_far_behind(self, reason: str) -> None:

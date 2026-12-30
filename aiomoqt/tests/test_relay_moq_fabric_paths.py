@@ -51,7 +51,7 @@ _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
 @pytest.fixture(autouse=True)
 def _relay_knobs(monkeypatch):
     monkeypatch.setattr(relay, "_pause_after", relay.PAUSE_AFTER_S)
-    monkeypatch.setattr(relay, "_lag_limit", relay.LAG_LIMIT_S)
+    monkeypatch.setattr(relay, "_max_queue_age_s", relay.MAX_QUEUE_AGE_MS / 1000)
     yield
     assert relay._fabric is None
 

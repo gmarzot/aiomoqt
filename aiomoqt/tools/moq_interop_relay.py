@@ -14,8 +14,8 @@ Limits:
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
     subscriber that sheds once its oldest unsent live object, queued or
     still in the transport, is past its deadline (its delivery timeout,
-    else --lag-limit). It is held to LANE_BYTES only with no deadline
-    (--lag-limit 0 and no delivery timeout), or while it is among those
+    else --max-queue-age). It is held to LANE_BYTES only with no deadline
+    (--max-queue-age 0 and no delivery timeout), or while it is among those
     furthest behind and the lanes together hold more than --cache-bytes.
     A subscriber that falls further behind loses whole groups, their
     streams reset, or with no delivery timeout its subscription.
@@ -30,7 +30,7 @@ Limits:
     tracks, an eighth of it per track (CACHE_BYTES), and the publisher's
     MAX_CACHE_DURATION. Past the budget the least recently used track
     loses its oldest group, taken first from tracks holding more than
-    their newest CACHE_FLOOR_S seconds (at least --lag-limit plus one
+    their newest CACHE_FLOOR_S seconds (at least --max-queue-age plus one
     group), never the live group of a subscribed track or the newest
     group of a catalog whose publisher is live: enough to answer a
     FETCH, standalone or joining, over what it still holds; a late
@@ -51,7 +51,7 @@ Limits:
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
     and the subscriber's), or with only a SUBGROUP_DELIVERY_TIMEOUT live
-    objects past --lag-limit seconds, resetting the subgroup with
+    objects older than --max-queue-age, resetting the subgroup with
     DELIVERY_TIMEOUT and skipping the rest of the group. A subscriber
     whose oldest unsent live object, in the lane or still in the
     transport, is past that deadline sheds whole groups, also reset with
@@ -60,7 +60,7 @@ Limits:
     arrival first) are also held to LANE_BYTES, as many as it takes to
     bring the lanes back under it, shedding with CANCELLED. A subscriber
     with no delivery timeout loses nothing (§5.2): where it would, at
-    --lag-limit seconds behind or past LANE_BYTES, its streams are reset,
+    a queue age of --max-queue-age or past LANE_BYTES, its streams are reset,
     FINed ones still unsent included, and its subscription ends with
     PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
     object is neither sent nor served from the cache: a request for it
@@ -77,8 +77,8 @@ Limits:
     there on unchanged, its lane has nothing outstanding for that group
     or later and no byte bound, and it has not fallen behind (late, shed
     or its transport ring full) within its deadline. It leaves for its lane
-    at once when any of that ends. A lane with no deadline (--lag-limit 0
-    and no timeout) has a byte bound, as do those held to LANE_BYTES over
+    at once when any of that ends. A lane with no deadline (--max-queue-age
+    0 and no timeout) has a byte bound, as do those held to LANE_BYTES over
     --cache-bytes.
     A subscriber at its link limit may get slightly less video than with
     lanes. Off with --trace-subscribers.
@@ -426,11 +426,12 @@ _fabric_local: tuple = ()
 STARTUP_HOLD_S = 2.0
 # Loop time the startup hold ends, None when off.
 _hold_until = None
-# --lag-limit: seconds behind at which a subscription with no delivery
-# timeout ends with TOO_FAR_BEHIND, and the deadline of live objects with
-# only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
-LAG_LIMIT_S = 5.0
-_lag_limit = LAG_LIMIT_S
+# --max-queue-age (ms): the age of its oldest unsent live object at which a
+# subscription with no delivery timeout ends with TOO_FAR_BEHIND, and the
+# deadline of live objects with only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
+# In seconds: _max_queue_age_s.
+MAX_QUEUE_AGE_MS = 5000
+_max_queue_age_s = MAX_QUEUE_AGE_MS / 1000
 # --upstream-resubscribe.
 _upstream_resubscribe = False
 # A track marks each session's bytes written once per LANE_MARK_S of its
@@ -2266,7 +2267,7 @@ class _RelayLane(SendLane):
         self._oldest = None
         # When check_time() is due, None for never.
         self._time_due = None
-        # Its deadline is a delivery timeout, not --lag-limit.
+        # Its deadline is a delivery timeout, not --max-queue-age.
         self.timed = False
         # The last shed's cause: byte cap, else seconds behind.
         self._capped = False
@@ -2450,9 +2451,16 @@ class _RelayLane(SendLane):
                    else "")
             return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} bytes "
                     f"held")
-        limit = "deadline" if self.may_expire else "limit"
-        return (f"{self._behind:.2f} s behind ({limit} "
-                f"{self._deadline:.1f} s), {self._held_bytes} bytes held")
+        return (f"queue age {self._behind:.2f} s "
+                f"({self._limit_name()} {self._deadline:.1f} s), "
+                f"{self._held_bytes} bytes held")
+
+    def _limit_name(self) -> str:
+        if self.timed:
+            return "delivery timeout"
+        if self._deadline == self.track._max_age_s():
+            return "MAX_CACHE_DURATION"
+        return "--max-queue-age"
 
     def _ended(self, task) -> None:
         super()._ended(task)
@@ -3436,18 +3444,18 @@ class _RelayedTrack(FanoutTrack):
         return ms / 1000 if isinstance(ms, int) and ms else None
 
     def time_lane(self, d) -> None:
-        """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
-        capped by MAX_CACHE_DURATION; whether it may drop; and its subgroup
+        """Set `d`'s lane deadline: its delivery timeout, else
+        --max-queue-age, capped by MAX_CACHE_DURATION; whether it may drop; and its subgroup
         timer."""
         timeout, age = self._timeout_s(d), self._max_age_s()
         subgroup_ms = self._subgroup_ms(d)
         lane = d.lane
         if lane is not None:
             lane.timed = bool(timeout) and (age is None or timeout <= age)
-            lane.deadline = _tightest(timeout or _lag_limit, age)
+            lane.deadline = _tightest(timeout or _max_queue_age_s, age)
             aged = age is not None and lane.deadline == age
             # §5.2: drops only where a delivery timeout applies; with only a
-            # SUBGROUP_DELIVERY_TIMEOUT the deadline is --lag-limit.
+            # SUBGROUP_DELIVERY_TIMEOUT the deadline is --max-queue-age.
             lane.may_drop = (lane.timed or bool(subgroup_ms)
                              or (aged and bool(timeout)))
             # Past MAX_CACHE_DURATION objects are dropped in any case.
@@ -4418,13 +4426,14 @@ class _RelayedTrack(FanoutTrack):
 
     def _above_floor(self) -> bool:
         """Without its oldest group the cache still spans the floor:
-        CACHE_FLOOR_S, or --lag-limit plus one group when longer."""
+        CACHE_FLOOR_S, or --max-queue-age plus one group when longer."""
         cache = self._cache
         n = cache.group_count()
         if n < 2:
             return False
         newest, oldest = cache.born(-1), cache.born(0)
-        floor = max(CACHE_FLOOR_S, _lag_limit + (newest - oldest) / (n - 1))
+        floor = max(CACHE_FLOOR_S,
+                    _max_queue_age_s + (newest - oldest) / (n - 1))
         return newest - cache.born(1) >= floor
 
     def cache_span_s(self) -> float:
@@ -4531,7 +4540,8 @@ class _RelayedTrack(FanoutTrack):
             _replayed += sum(1 for c in objs if not c[6])
         lane = self._lane(d)
         # Replays expire by OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION,
-        # never --lag-limit: stamps shift by that limit minus the deadline.
+        # never --max-queue-age: stamps shift by that limit minus the
+        # deadline.
         limit = _tightest(self._timeout_s(d), self._max_age_s())
         shift = None if limit is None else limit - lane.deadline
         for gid, sgid, oid, payload, exts, prio, status, shape, born, cost \
@@ -7466,7 +7476,9 @@ def parse_args(argv=None):
                         help="Read flags from a TOML file. Keys are long "
                              "flag names: cache-bytes = 268435456, "
                              "catalog-probe = true, upstream = [\"URL\"]. "
-                             "Flags on the command line override it.")
+                             "Flags on the command line override it. An "
+                             "unknown key is ignored with a WARNING; a bad "
+                             "value stops the relay.")
     parser.add_argument("--bind", type=str, default=None,
                         help="Bind address (default: all interfaces, IPv4 and IPv6)")
     parser.add_argument("--port", type=int, default=4443,
@@ -7603,7 +7615,7 @@ def parse_args(argv=None):
                              "lanes. One that falls behind keeps to its lane "
                              "for its deadline; so do those furthest behind "
                              "while the lanes are over --cache-bytes, and "
-                             "with --lag-limit 0 "
+                             "with --max-queue-age 0 "
                              "those with no OBJECT_DELIVERY_TIMEOUT or "
                              "MAX_CACHE_DURATION. A "
                              "subscriber at its link limit may get slightly "
@@ -7612,21 +7624,23 @@ def parse_args(argv=None):
                              "switches it while running. Needs aiopquic "
                              "with fanout(); off with --trace-subscribers. "
                              "Default: off")
-    parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
-                        metavar="SEC",
-                        help="End the subscription of a subscriber with "
-                             "no delivery timeout, with TOO_FAR_BEHIND, "
-                             "once its oldest unsent live object is SEC "
-                             "seconds old; nothing of it is dropped "
-                             "(§5.2). A moq-fabric peer goes on from the "
-                             "next group instead. "
-                             "With only a SUBGROUP_DELIVERY_TIMEOUT, "
-                             "drop its live objects older than SEC, "
-                             "resetting the subgroup with DELIVERY_TIMEOUT, "
-                             "and shed whole groups. Cache replays are "
-                             "exempt. 0 = no time limit: a subscriber with "
-                             "no delivery timeout is ended past 4 MiB "
-                             f"held. Default: {LAG_LIMIT_S:g}")
+    parser.add_argument("--max-queue-age", type=int,
+                        default=MAX_QUEUE_AGE_MS, metavar="MS",
+                        help="Longest a subscriber's queue may get, as the "
+                             "age of its oldest unsent live object, queued "
+                             "or still in the transport. One with no "
+                             "delivery timeout loses nothing (§5.2): past "
+                             "MS its subscription ends with TOO_FAR_BEHIND; "
+                             "a moq-fabric peer goes on from the next group "
+                             "instead. With only a "
+                             "SUBGROUP_DELIVERY_TIMEOUT, its live objects "
+                             "older than MS are dropped, the subgroup reset "
+                             "with DELIVERY_TIMEOUT, and whole groups shed. "
+                             "Each track's cache keeps at least MS plus one "
+                             "group. Cache replays are exempt. 0 = no age "
+                             "limit: a subscriber with no delivery timeout "
+                             "is ended past 4 MiB held. Default: "
+                             f"{MAX_QUEUE_AGE_MS}")
     parser.add_argument("--goaway-uri", type=_goaway_uri, default="",
                         metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
@@ -7862,8 +7876,10 @@ def parse_args(argv=None):
 
 
 def _parse_with_config(parser, argv=None):
-    """Parse `argv`, filling flags it does not give from --config."""
+    """Parse `argv`, filling flags it does not give from --config. Keys
+    naming no flag are skipped and listed in `config_ignored`."""
     args = parser.parse_args(argv)
+    args.config_ignored = []
     if args.config is None:
         return args
     try:
@@ -7875,7 +7891,8 @@ def _parse_with_config(parser, argv=None):
     for key, value in table.items():
         action = _config_action(parser, key)
         if action is None:
-            parser.error(f"--config {args.config}: unknown key '{key}'")
+            args.config_ignored.append(key)
+            continue
         try:
             value = _config_value(action, value)
         except (TypeError, ValueError, argparse.ArgumentTypeError) as e:
@@ -7883,6 +7900,19 @@ def _parse_with_config(parser, argv=None):
         if action.dest not in given:
             setattr(args, action.dest, value)
     return args
+
+
+# Retired --config keys: what replaced each, for the unknown-key WARNING.
+_RETIRED_KEYS = {"lag-limit": "max-queue-age, in ms"}
+
+
+def _log_config_ignored(args) -> None:
+    """One WARNING per --config key that names no flag."""
+    for key in args.config_ignored:
+        now = _RETIRED_KEYS.get(key)
+        hint = f" (now {now}); running at the default" if now else ""
+        logger.warning(f"RELAY: --config {args.config}: unknown key '{key}' "
+                       f"ignored{hint}")
 
 
 def _given_dests(parser, argv) -> set:
@@ -11144,8 +11174,9 @@ def _fanout_on() -> bool:
 
 def _log_fanout_on() -> None:
     logger.info("RELAY: fanout on" + (
-        "" if _lag_limit else ", but --lag-limit 0 keeps subscribers with no "
-        "OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION on their lanes"))
+        "" if _max_queue_age_s else ", but --max-queue-age 0 keeps "
+        "subscribers with no OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION "
+        "on their lanes"))
 
 
 def _set_fanout(on: bool) -> tuple[str, dict]:
@@ -12511,7 +12542,7 @@ def _take_session_analytics(args) -> None:
 
 
 async def main():
-    global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
+    global _catalog_probe, _pause_after, _max_queue_age_s, _trace_subscribers
     global _upstream_resubscribe
     global _active_rules, _fanout, _fabric_local
     global _draining, _drain_args, _status
@@ -12537,9 +12568,9 @@ async def main():
     if args.pause_after < 0:
         sys.exit("error: --pause-after must be 0 or above")
     _pause_after = args.pause_after
-    if args.lag_limit < 0:
-        sys.exit("error: --lag-limit must be 0 or above")
-    _lag_limit = args.lag_limit
+    if args.max_queue_age < 0:
+        sys.exit("error: --max-queue-age must be 0 or above")
+    _max_queue_age_s = args.max_queue_age / 1000
     _upstream_resubscribe = args.upstream_resubscribe
     if args.startup_hold < 0:
         sys.exit("error: --startup-hold must be 0 or above")
@@ -12569,6 +12600,7 @@ async def main():
         except OSError as e:
             sys.exit(f"error: --control {args.control}: {e.strerror or e}")
     logger.info(f"RELAY: start {_versions_line()} pid {os.getpid()}")
+    _log_config_ignored(args)
     if _fanout:
         _log_fanout_on()
 

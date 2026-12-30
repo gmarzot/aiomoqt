@@ -803,7 +803,7 @@ def test_the_deployed_relay_config_parses():
     if not path.exists():
         pytest.skip("source tree only")
     args = relay.parse_args(["--config", str(path)])
-    assert args.lag_limit == relay.LAG_LIMIT_S
+    assert args.max_queue_age == relay.MAX_QUEUE_AGE_MS
 
 
 # -- write-through from offer() -----------------------------------------

@@ -28,7 +28,7 @@ _DT = int(StreamResetCode.DELIVERY_TIMEOUT)
 @pytest.fixture
 def lag(monkeypatch):
     def set_lag(seconds):
-        monkeypatch.setattr(relay, "_lag_limit", seconds)
+        monkeypatch.setattr(relay, "_max_queue_age_s", seconds)
     return set_lag
 
 
