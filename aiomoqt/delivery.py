@@ -1537,6 +1537,9 @@ class SendLane:
     # last empty, -1 for none. in_step() reads them.
     _controls = 0
     _newest = -1
+    # Called with the lane each time its queue has drained and no send is
+    # in progress; None for none.
+    on_idle: Optional[Callable] = None
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -2096,6 +2099,8 @@ class SendLane:
                     self.shedding = False
                     if self._newest != -1:
                         self._newest = -1
+                    if self.on_idle is not None:
+                        self.on_idle(self)
                     self._wake.clear()
                     await self._wake.wait()
                     woke = True
