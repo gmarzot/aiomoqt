@@ -495,12 +495,14 @@ def add_interval(p):
                         f'(default: {DEFAULT_INTERVAL:g})')
 
 
-def add_session(p):
+def add_session(p, drafts=MOQT_DEFAULT_DRAFTS):
+    """`drafts`, newest first: what the --draft help lists, and what the
+    tool offers without --draft."""
     p.add_argument('--draft', type=parse_draft_spec, default=None,
                    help='MoQT draft: '
-                        f'{", ".join(map(str, sorted(MOQT_DEFAULT_DRAFTS)))}; '
+                        f'{", ".join(map(str, sorted(drafts)))}; '
                         'a comma list offers several in order. Default: '
-                        f'offer {",".join(map(str, MOQT_DEFAULT_DRAFTS))}')
+                        f'offer {",".join(map(str, drafts))}')
     p.add_argument('-k', '--insecure', action='store_true',
                    help='Accept any server certificate (self-signed relays)')
     p.add_argument('--keylogfile', type=str, default=None,
@@ -838,7 +840,7 @@ def add_compat(p):
                         'lenient-extensions (truncated trailing-'
                         'extensions block on control messages), '
                         'missing-request-credit (a d16 peer SETUP '
-                        'without MAX_REQUEST_ID), libquicr, all')
+                        'without MAX_REQUEST_ID), all')
 
 
 def add_msf_version(p):

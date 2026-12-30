@@ -1,10 +1,10 @@
 """Common Access Token (CAT) credentials for MoQT session admission.
 
-Tokens follow the profile moqx verifies, which differs from
-draft-ietf-moq-c4m-01: the HMAC covers a COSE "Signature1" structure, the
-moqt claim (key 65000) is a CBOR byte string, the HMAC key is derived from
-the shared secret with HKDF, and a namespace match applies to the whole
-length-prefixed namespace rather than field by field.
+Tokens follow a profile that differs from draft-ietf-moq-c4m-01: the
+HMAC covers a COSE "Signature1" structure, the moqt claim (key 65000) is a
+CBOR byte string, the HMAC key is derived from the shared secret with
+HKDF, and a namespace match applies to the whole length-prefixed namespace
+rather than field by field.
 """
 import base64
 import binascii
