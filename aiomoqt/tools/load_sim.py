@@ -847,7 +847,7 @@ def parse_args(argv=None):
 
 def _no_data_forever(groups, horizon, t) -> bool:
     """With no time limit, nothing else ends a run against a dead relay."""
-    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT
+    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT_S
             and not any(s.stats.get("total_objs", 0)
                         for g in groups.values() for s in g.shards))
 
@@ -1113,7 +1113,7 @@ def main():
 
             # --- end conditions ---
             if _no_data_forever(groups, horizon, t):
-                print(f"  no objects within {_cli.SETUP_TIMEOUT}s; stopping.")
+                print(f"  no objects within {_cli.SETUP_TIMEOUT_S}s; stopping.")
                 no_data = stopping = True
             pubs_done = all(prt.ended for prt in pubs.values()) if pubs \
                 else t >= horizon

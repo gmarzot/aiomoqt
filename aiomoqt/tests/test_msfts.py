@@ -382,7 +382,7 @@ def test_our_catalog_has_moq2ts_fields():
     p, objs = pack(moq2ts_stream())
     assert sum(o.key for o in objs) == 2
     entry = p.catalog_track('program-1', bitrate=20_000_000,
-                            target_latency=1000)
+                            target_latency_ms=1000)
     ours = entry.to_dict()
     theirs = Catalog.from_json(MOQ2TS).find('program-1').to_dict()
     # moq2ts sends accessibleWindowTime; we name the PMT's SCTE-35 PID

@@ -248,7 +248,7 @@ def test_short_flag_has_one_meaning_across_tools():
 
 
 def test_setup_timeout_follows_duration():
-    assert cli.setup_timeout(argparse.Namespace(duration=0)) == cli.SETUP_TIMEOUT
+    assert cli.setup_timeout(argparse.Namespace(duration=0)) == cli.SETUP_TIMEOUT_S
     assert cli.setup_timeout(argparse.Namespace(duration=300)) == 300
 
 

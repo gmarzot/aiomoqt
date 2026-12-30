@@ -50,8 +50,8 @@ async def test_sub_example_asks_for_it(use_quic, ms, tables, monkeypatch):  # no
     async with _Rig(use_quic) as rig:
         task = asyncio.create_task(sub_example.main(
             "localhost", rig.port, "/", _NS, "video", use_quic, False,
-            False, insecure=True, draft=rig.draft, duration=5,
-            delivery_timeout=ms))
+            False, insecure=True, draft=rig.draft, duration_s=5,
+            delivery_timeout_ms=ms))
         try:
             assert await _until(lambda: _timeouts(rig) == {(ms, ms)})
         finally:
@@ -67,7 +67,7 @@ async def test_join_example_asks_for_it(use_quic, ms, tables, monkeypatch):  # n
     async with _Rig(use_quic) as rig:
         task = asyncio.create_task(join_example.main(
             "localhost", rig.port, "/", _NS, "video", use_quic, False,
-            insecure=True, draft=rig.draft, delivery_timeout=ms))
+            insecure=True, draft=rig.draft, delivery_timeout_ms=ms))
         try:
             assert await _until(lambda: _timeouts(rig) == {(ms, ms)})
         finally:
@@ -196,7 +196,7 @@ async def test_pub_example_sends_it(use_quic, ms, tables, monkeypatch):  # noqa:
     async with _Relay(use_quic) as rig:
         task = asyncio.create_task(pub_example.main(
             "localhost", rig.port, "/", _NS, "pe", False, use_quic, False,
-            insecure=True, draft=22, duration=6, delivery_timeout=ms))
+            insecure=True, draft=22, duration_s=6, delivery_timeout_ms=ms))
         try:
             track = await rig.subscribe(_NS, "pe")
             assert _carried(track.track_properties, ms), track.track_properties

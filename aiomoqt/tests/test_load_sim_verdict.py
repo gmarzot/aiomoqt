@@ -15,16 +15,16 @@ from aiomoqt.tools.load_sim import (
     GroupRT, GroupSpec, PubRT, PubSpec, ShardRT, _accrue_expected,
     _no_data_forever, _verdict,
 )
-from aiomoqt.utils.cli import SETUP_TIMEOUT
+from aiomoqt.utils.cli import SETUP_TIMEOUT_S
 
 
 def test_no_time_limit_ends_when_no_data_arrives():
     empty, _ = _group(0, 0, 0)
     busy, _ = _group(3, 10, 1000)
-    assert _no_data_forever(empty, math.inf, SETUP_TIMEOUT)
-    assert not _no_data_forever(empty, math.inf, SETUP_TIMEOUT - 1)
-    assert not _no_data_forever(empty, 300, SETUP_TIMEOUT)
-    assert not _no_data_forever(busy, math.inf, SETUP_TIMEOUT)
+    assert _no_data_forever(empty, math.inf, SETUP_TIMEOUT_S)
+    assert not _no_data_forever(empty, math.inf, SETUP_TIMEOUT_S - 1)
+    assert not _no_data_forever(empty, 300, SETUP_TIMEOUT_S)
+    assert not _no_data_forever(busy, math.inf, SETUP_TIMEOUT_S)
 
 
 def _group(peak, objs, nbytes, subs=3, expected=0.0):

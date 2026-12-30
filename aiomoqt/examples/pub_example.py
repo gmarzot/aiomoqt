@@ -87,9 +87,9 @@ async def main(host: str, port: int, path: str, namespace: str, trackname: str,
                datagram: bool = False,
                insecure: bool = False, auth_token: str = None, draft: int = None,
                streams: int = 1, object_size: int = 1024, rate: float = 30,
-               duration: int = 0, video: str = None, gop_pattern: str = 'ibp',
+               duration_s: int = 0, video: str = None, gop_pattern: str = 'ibp',
                cc_algo: str = 'bbr', max_queued_bytes: int = None,
-               max_inflight_bytes: int = None, delivery_timeout: int = 0):
+               max_inflight_bytes: int = None, delivery_timeout_ms: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -142,14 +142,14 @@ async def main(host: str, port: int, path: str, namespace: str, trackname: str,
                     forwarding=(ForwardingPreference.DATAGRAM if datagram
                                 else ForwardingPreference.SUBGROUP),
                 )
-            if delivery_timeout:
+            if delivery_timeout_ms:
                 # Track Properties: every subscriber's delivery timeout.
-                track.object_delivery_timeout = delivery_timeout
-                track.subgroup_delivery_timeout = delivery_timeout
+                track.object_delivery_timeout = delivery_timeout_ms
+                track.subgroup_delivery_timeout = delivery_timeout_ms
             await track.publish()
             logger.info(f"MOQT app: published {track.fqtn}")
 
-            await wait_cond_timeout(track.wait_closed(), timeout=duration)
+            await wait_cond_timeout(track.wait_closed(), timeout=duration_s)
         except Exception as e:
             logger.error(f"MOQT app: session exception: {e}")
 
@@ -176,13 +176,13 @@ if __name__ == "__main__":
             streams=args.streams,
             object_size=args.object_size,
             rate=args.rate,
-            duration=args.duration,
+            duration_s=args.duration,
             video=args.video,
             gop_pattern=args.gop_pattern,
             cc_algo=args.cc_algo,
             max_queued_bytes=args.max_queued_bytes,
             max_inflight_bytes=args.max_inflight_bytes,
-            delivery_timeout=args.delivery_timeout,
+            delivery_timeout_ms=args.delivery_timeout,
         ))
 
     except KeyboardInterrupt:

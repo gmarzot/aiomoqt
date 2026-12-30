@@ -34,7 +34,7 @@ from typing import Optional, Tuple
 
 from aiomoqt.moq_fabric import (FabricNode, build_report, node_id_format,
                              parse_identity, parse_track, write_report)
-from aiomoqt.moq_fabric.node import KEEPALIVE
+from aiomoqt.moq_fabric.node import KEEPALIVE_S
 from aiomoqt.moq_fabric.report import summary_line
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, ENCODINGS
 from aiomoqt.utils import cli as grid
@@ -132,7 +132,7 @@ def parse_args(argv=None):
     grid.add_run(p)
     grid.add_logging(p)
     grid.add_interval(p)
-    grid.add_keepalive(p, default=KEEPALIVE)
+    grid.add_keepalive(p, default=KEEPALIVE_S)
     p.add_argument('-o', '--output-file', default=None, metavar='PATH',
                    help='Report JSON, written on exit and refreshed every '
                         '-i seconds')
@@ -185,7 +185,7 @@ async def run(args) -> int:
     cert, key = _listener_cert(args)
     node = FabricNode(node_id=node_id, label=label, metric=args.node_metric,
                       peers=args.peer or (), bind=args.bind, port=args.port,
-                      cert=cert, key=key, keepalive=args.keepalive,
+                      cert=cert, key=key, keep_alive_interval=args.keepalive,
                       **({'idle_timeout': args.idle_timeout}
                          if args.idle_timeout is not None else {}))
     cond = args.exit_on

@@ -348,7 +348,7 @@ async def main(argv=None) -> None:
     await stdio.start()
     bridge = Bridge(stdio)
     try:
-        catalog = await asyncio.wait_for(bridge.setup(), grid.SETUP_TIMEOUT)
+        catalog = await asyncio.wait_for(bridge.setup(), grid.SETUP_TIMEOUT_S)
         logger.info(f"MCP bridge: {len(catalog.get('tools', []))} tool(s), "
                     f"{len(catalog.get('prompts', []))} prompt(s)"
                     f"{' (legacy server)' if bridge.legacy else ''}")

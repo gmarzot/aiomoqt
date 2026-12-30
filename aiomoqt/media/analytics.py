@@ -906,10 +906,10 @@ class CollectorSessions:
             del self._open[k]
         await entry[1].aclose()
 
-    async def aclose(self, grace: float = 1.0) -> None:
+    async def aclose(self, grace_s: float = 1.0) -> None:
         """Close every session once the tracks reporting there have given
-        it back, or `grace` s on."""
-        deadline = time.monotonic() + grace
+        it back, or `grace_s` on."""
+        deadline = time.monotonic() + grace_s
         while self._open and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         entries, self._open = list(self._open.values()), {}

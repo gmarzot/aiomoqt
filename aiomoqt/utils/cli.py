@@ -136,8 +136,8 @@ from aiomoqt.utils.url import parse_goaway_follow, parse_relay_url
 # Defaults, one place. Powers of two, same on every tool.
 DEFAULT_OBJECT_SIZE = 4096
 DEFAULT_GROUP_SIZE = 4096
-DEFAULT_INTERVAL = 5.0
-SETUP_TIMEOUT = 30
+DEFAULT_INTERVAL_S = 5.0
+SETUP_TIMEOUT_S = 30
 
 # Conservative universal datagram payload cap: the 1200 B frame ceiling
 # picoquic admits without consulting live path MTU, minus MoQT header
@@ -503,8 +503,8 @@ def add_run(p):
 
 
 def setup_timeout(args):
-    """Seconds to wait for a session or catalog: -t, or SETUP_TIMEOUT."""
-    return args.duration or SETUP_TIMEOUT
+    """Seconds to wait for a session or catalog: -t, or SETUP_TIMEOUT_S."""
+    return args.duration or SETUP_TIMEOUT_S
 
 
 def duration_label(seconds):
@@ -550,9 +550,9 @@ def apply_logging(args, default=logging.WARNING):
 
 
 def add_interval(p):
-    p.add_argument('-i', '--interval', type=float, default=DEFAULT_INTERVAL,
+    p.add_argument('-i', '--interval', type=float, default=DEFAULT_INTERVAL_S,
                    help=f'Report interval seconds '
-                        f'(default: {DEFAULT_INTERVAL:g})')
+                        f'(default: {DEFAULT_INTERVAL_S:g})')
 
 
 def add_session(p, drafts=MOQT_DEFAULT_DRAFTS):

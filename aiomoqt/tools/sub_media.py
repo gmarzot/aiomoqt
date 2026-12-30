@@ -2437,23 +2437,24 @@ async def run(args):
             # The tracks follow the publisher session across reconnects.
             feeds = pub_feeds = MediaFeeds(
                 FAILOVER, [_PUBLISHER], setup_timeout=_cli.setup_timeout(args),
-                repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=delivery_timeout, deadline_ms=deadline,
+                repair_ms=args.repair, on_subscribed=_on_feed,
+                delivery_timeout_ms=delivery_timeout,
+                playout_deadline_ms=deadline,
                 publisher_restarts=True, retry_refused=True)
         elif ts_mode:
             feeds = MsftsFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
                                on_subscribed=_on_feed,
-                               delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline,
+                               delivery_timeout_ms=delivery_timeout,
+                               playout_deadline_ms=deadline,
                                publisher_restarts=True, retry_refused=True)
         else:
             feeds = MediaFeeds(args.ha, args.urls,
                                setup_timeout=_cli.setup_timeout(args),
-                               repair_s=args.repair / 1000,
+                               repair_ms=args.repair,
                                on_subscribed=_on_feed,
-                               delivery_timeout=delivery_timeout,
-                               deadline_ms=deadline,
+                               delivery_timeout_ms=delivery_timeout,
+                               playout_deadline_ms=deadline,
                                publisher_restarts=True, retry_refused=True)
         lane.feeds = feeds
 
@@ -2562,9 +2563,9 @@ async def run(args):
             session, args.namespace, discover=args.discover,
             track_filter=_select,
             timestamp_errors=_timestamp_policy(args),
-            on_catalog=_on_catalog, repair_s=args.repair / 1000,
-            feeds=feeds, delivery_timeout=delivery_timeout,
-            deadline_ms=deadline, fec=getattr(args, 'fec', False),
+            on_catalog=_on_catalog, repair_ms=args.repair,
+            feeds=feeds, delivery_timeout_ms=delivery_timeout,
+            playout_deadline_ms=deadline, fec=getattr(args, 'fec', False),
             resubscribe=resubscribe)
         writers = (None if args.analyze or ts_mode
                    else _Writers(args.out, sub, pipe_role=args.pipe,
@@ -2683,8 +2684,9 @@ async def run(args):
         if feeds is None and not getattr(args, 'fec', False):
             follows.append(_Follow(args, session, sub, MediaFeeds(
                 MERGE, [0], setup_timeout=_cli.setup_timeout(args),
-                repair_s=args.repair / 1000, on_subscribed=_on_feed,
-                delivery_timeout=delivery_timeout, deadline_ms=deadline,
+                repair_ms=args.repair, on_subscribed=_on_feed,
+                delivery_timeout_ms=delivery_timeout,
+                playout_deadline_ms=deadline,
                 publisher_restarts=True, retry_refused=True,
                 resubscribe=resubscribe), _moved,
                 urls))

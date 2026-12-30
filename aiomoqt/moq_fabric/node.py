@@ -68,21 +68,21 @@ from aiomoqt.utils.stats import TrackStats
 LEAF_METRIC = 1 << 32
 DEFAULT_LABEL = "aiomoqt-peer"
 # Peer session transport parameters, as moq-fabric sets them.
-IDLE_TIMEOUT = 20.0
-KEEPALIVE = 1.0
+IDLE_TIMEOUT_S = 20.0
+KEEPALIVE_S = 1.0
 MAX_STREAMS_BIDI = 2048
 MAX_STREAMS_UNI = 4096
 MAX_STREAM_DATA = 1 << 20
 MAX_DATA = 16 << 20
-REDIAL_INTERVAL = 2.0
-CONNECT_TIMEOUT = 5.0
+REDIAL_INTERVAL_S = 2.0
+CONNECT_TIMEOUT_S = 5.0
 MAX_EVENTS = 100_000
 MAX_CLOSED_SESSIONS = 100
 # Samples kept of the gap from a stream's NEW_STREAM header to its first
 # whole object.
 HEADER_GAP_SAMPLES = 10_000
 # Longest a stop waits for its withdraws to be sent and acked.
-WITHDRAW_GRACE = 0.25
+WITHDRAW_GRACE_S = 0.25
 # After a route move the old SNS stays until its streams have been over
 # for SNS_HOLD_S, so that its SNS_WD passes none of their data, and at most
 # DRAIN_MAX_S from the move while one is open.
@@ -804,10 +804,10 @@ class FabricNode:
                  peers: Sequence[Tuple[str, int]] = (),
                  bind: Optional[str] = None, port: int = 0,
                  cert: Optional[str] = None, key: Optional[str] = None,
-                 keepalive: Optional[float] = KEEPALIVE,
-                 idle_timeout: float = IDLE_TIMEOUT,
-                 redial_interval: float = REDIAL_INTERVAL,
-                 connect_timeout: float = CONNECT_TIMEOUT,
+                 keep_alive_interval: Optional[float] = KEEPALIVE_S,
+                 idle_timeout: float = IDLE_TIMEOUT_S,
+                 redial_interval: float = REDIAL_INTERVAL_S,
+                 connect_timeout: float = CONNECT_TIMEOUT_S,
                  engine: Optional[QuicClientEngine] = None,
                  transit: bool = False,
                  subscribe_seq_file: Optional[str] = None,
@@ -824,7 +824,7 @@ class FabricNode:
         self.port = port
         self.cert = cert
         self.key = key
-        self.keepalive = keepalive or None
+        self.keep_alive_interval = keep_alive_interval or None
         self.idle_timeout = idle_timeout
         self.redial_interval = redial_interval
         self.connect_timeout = connect_timeout
@@ -986,7 +986,7 @@ class FabricNode:
     def _quic_config(self, client: bool, host: str = "") -> QuicConfiguration:
         cfg = QuicConfiguration(alpn_protocols=list(ALPNS), is_client=client,
                                 idle_timeout=self.idle_timeout,
-                                keep_alive_interval=self.keepalive,
+                                keep_alive_interval=self.keep_alive_interval,
                                 max_streams_bidi=MAX_STREAMS_BIDI,
                                 max_streams_uni=MAX_STREAMS_UNI,
                                 max_stream_data=MAX_STREAM_DATA,
@@ -1740,9 +1740,10 @@ class FabricNode:
         self._send_all(MsgType.ANNOUNCE_INFO_ADV, ann)
         return ann
 
-    async def withdraw_originated(self, grace: float = WITHDRAW_GRACE) -> None:
+    async def withdraw_originated(self,
+                                  grace_s: float = WITHDRAW_GRACE_S) -> None:
         """Withdraw every announce and subscribe this node originated, on
-        every connected session, and wait up to `grace` seconds for the
+        every connected session, and wait up to `grace_s` for the
         withdraws to be sent and acked."""
         for track in list(self._origins.values()):
             self.unpublish(track)
@@ -1755,7 +1756,7 @@ class FabricNode:
         protos = [p for p in self._protocols.values()
                   if p.session is not None and p.session.state == "connected"]
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + grace
+        deadline = loop.time() + grace_s
         while loop.time() < deadline and any(
                 not p.control_flushed() for p in protos
                 if not p.terminated.is_set()):

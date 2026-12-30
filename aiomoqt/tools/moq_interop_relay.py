@@ -246,8 +246,8 @@ from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              track_hashes)
 from aiomoqt.moq_fabric.inner import draft_encoding
 from aiomoqt.moq_fabric.report import node_type_text
-from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
-from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
+from aiomoqt.moq_fabric.node import IDLE_TIMEOUT_S as FABRIC_IDLE_S
+from aiomoqt.moq_fabric.node import KEEPALIVE_S as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
@@ -6944,7 +6944,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             await session.serve_fetch(
                 request_id, served, group_order=order, place=place,
                 stream_priority=None if band is None else band(),
-                delivery_timeout=timeout)
+                delivery_timeout_ms=round(timeout * 1000) if timeout else None)
         finally:
             if hold is not None:
                 hold(holder, None)
@@ -12042,11 +12042,12 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
 
 
 def _peer_idle_kw(idle) -> dict:
-    """FabricNode idle_timeout and keepalive for --peer-idle-timeout."""
+    """FabricNode idle_timeout and keep_alive_interval for
+    --peer-idle-timeout."""
     if idle is None:
         return {}
     return {"idle_timeout": idle,
-            "keepalive": min(FABRIC_KEEPALIVE_S, idle / 3)}
+            "keep_alive_interval": min(FABRIC_KEEPALIVE_S, idle / 3)}
 
 
 async def _stop_fabric() -> None:

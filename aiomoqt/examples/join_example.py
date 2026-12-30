@@ -47,8 +47,8 @@ def parse_args():
 
 async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                use_quic: bool, debug: bool, cc_algo: str = 'bbr',
-               insecure: bool = False, draft=None, duration: int = 0,
-               delivery_timeout: int = 0):
+               insecure: bool = False, draft=None, duration_s: int = 0,
+               delivery_timeout_ms: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -86,7 +86,7 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                     parameters={
                         ParamType.MAX_CACHE_DURATION: 100,
                         ParamType.AUTH_TOKEN: b"auth-token-123",
-                        **delivery_timeout_params(session, delivery_timeout),
+                        **delivery_timeout_params(session, delivery_timeout_ms),
                     },
                     joining_start=2,  # 2 groups before live edge
                     wait_response=True
@@ -123,8 +123,8 @@ if __name__ == "__main__":
             cc_algo=args.cc_algo,
             insecure=args.insecure,
             draft=args.draft,
-            duration=args.duration,
-            delivery_timeout=args.delivery_timeout,
+            duration_s=args.duration,
+            delivery_timeout_ms=args.delivery_timeout,
         ), debug=args.debug)
 
     except KeyboardInterrupt:

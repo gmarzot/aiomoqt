@@ -247,7 +247,7 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
                   init_ref: Optional[str] = None,
                   role: Optional[str] = None,
                   bitrate: Optional[int] = None,
-                  target_latency: Optional[int] = None) -> CatalogTrack:
+                  target_latency_ms: Optional[int] = None) -> CatalogTrack:
     """A live mpeg2ts track entry; None leaves a field out."""
     extra: Dict[str, Any] = {"mpeg2tsPacketSize": packet_size,
                              "mpeg2tsMode": mode}
@@ -261,7 +261,7 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
         extra["mpeg2tsRandomAccess"] = random_access
     return CatalogTrack(name=name, packaging=PACKAGING_MPEG2TS, isLive=True,
                         role=role, mimeType=MIME_TYPE,
-                        targetLatency=target_latency, bitrate=bitrate,
+                        targetLatency=target_latency_ms, bitrate=bitrate,
                         initRef=init_ref, extra=extra)
 
 
@@ -563,7 +563,7 @@ class TsPackager:
         return mode, program
 
     def catalog_track(self, name: str, *, bitrate: Optional[int] = None,
-                      target_latency: Optional[int] = None) -> CatalogTrack:
+                      target_latency_ms: Optional[int] = None) -> CatalogTrack:
         """The track entry for this stream. A multiplex names no
         reference program, so it claims no random access (§6.9), takes
         no role and names no SCTE-35 PID (§6.11).
@@ -578,7 +578,8 @@ class TsPackager:
             random_access=True if program else None,
             init_ref=init_data_ref(name) if self.ready else None,
             role=(('video' if self.video else 'audio') if program else None),
-            bitrate=bitrate or self.bitrate, target_latency=target_latency)
+            bitrate=bitrate or self.bitrate,
+            target_latency_ms=target_latency_ms)
 
     # -- packets --
 

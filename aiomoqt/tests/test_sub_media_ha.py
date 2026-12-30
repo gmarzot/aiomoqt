@@ -961,8 +961,8 @@ async def test_loc_failover_mid_group_repairs_skipped_groups(
     feeds, raw, landed = {}, {n: (0, 0) for n in names}, {}
     async with _two_sessions(draft, use_quic, _LiveLoc, ns, names) as rx:
         for n in names:
-            tf = feeds[n] = MsftsFeeds(FAILOVER, ['a', 'b'], repair_s=2.0,
-                                       delivery_timeout=delivery_timeout)
+            tf = feeds[n] = MsftsFeeds(FAILOVER, ['a', 'b'], repair_ms=2000,
+                                       delivery_timeout_ms=delivery_timeout)
             on_object = tf._on_object
 
             def drop(f, msg, size, recv_us, g, sg, n=n, on_object=on_object):

@@ -1391,7 +1391,7 @@ class _MsftsRun:
         explicit = _as_list(getattr(self.args, 'catalog_bitrate', None))
         entry = self.packager.catalog_track(
             self.name, bitrate=explicit[0] if explicit else None,
-            target_latency=self.args.target_latency)
+            target_latency_ms=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
         cfg = self.fec

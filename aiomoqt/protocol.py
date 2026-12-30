@@ -7206,7 +7206,7 @@ class _MOQTSessionMixin:
                           fin: bool = True,
                           stream_priority: Optional[int] = None,
                           place: Optional['FillPlace'] = None,
-                          delivery_timeout: Optional[float] = None) -> int:
+                          delivery_timeout_ms: Optional[int] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -7221,10 +7221,11 @@ class _MOQTSessionMixin:
         among its subscription's live streams and gives its band; once it
         has given way to live, an object older than its budget ends the
         stream the same way, CANCELLED unless that budget is a delivery
-        timeout the fill inherits. `delivery_timeout`, in seconds,
-        is a fill's OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
+        timeout the fill inherits. `delivery_timeout_ms` is a fill's
+        OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
         `arrival` is older is not sent, and the stream is reset with
         DELIVERY_TIMEOUT."""
+        timeout_s = delivery_timeout_ms / 1000 if delivery_timeout_ms else None
         stream_id = await self.open_uni_stream()
         if place is not None:
             place.stream_id = stream_id
@@ -7253,7 +7254,7 @@ class _MOQTSessionMixin:
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
                 yielded = place is not None and place.yielded
-                limit = place.budget if yielded else delivery_timeout
+                limit = place.budget if yielded else timeout_s
                 if (limit is not None and obj.arrival is not None
                         and time.monotonic() - obj.arrival > limit):
                     code = (place.reset_code() if yielded
@@ -7382,7 +7383,7 @@ class _MOQTSessionMixin:
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
                          place: Optional['FillPlace'] = None,
-                         delivery_timeout: Optional[float] = None,
+                         delivery_timeout_ms: Optional[int] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -7393,8 +7394,8 @@ class _MOQTSessionMixin:
         FILL_TIMEOUT, Objects the history no longer holds are reported
         as End of Timed-Out Range, else as End of Unknown Range. Returns
         the stream id, None when no fill stream opens (no
-        FILL_PARAMETERS, or an empty range). `delivery_timeout` is the
-        subscription's OBJECT_DELIVERY_TIMEOUT in seconds, which the fill
+        FILL_PARAMETERS, or an empty range). `delivery_timeout_ms` is the
+        subscription's OBJECT_DELIVERY_TIMEOUT, which the fill
         inherits (§3.4, §5.2). Call it only while the subscription is not
         paused."""
         params = getattr(msg, 'parameters', None) or {}
@@ -7417,7 +7418,7 @@ class _MOQTSessionMixin:
                                       group_order=int(order),
                                       stream_priority=stream_priority,
                                       place=place,
-                                      delivery_timeout=delivery_timeout)
+                                      delivery_timeout_ms=delivery_timeout_ms)
 
     def fetch_error(
         self,

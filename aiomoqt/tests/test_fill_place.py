@@ -678,7 +678,7 @@ async def test_one_that_gave_way_ends_at_its_first_stale_object(timed, code):
     place.give_way(1.0, timed)
     s.log.clear()
     await s.serve_fetch(4, _aged(s, 0.2, 0.3, 1.5, 0.1), place=place,
-                        delivery_timeout=5.0)
+                        delivery_timeout_ms=5000)
     assert s.log[-1] == ("reset", code, _head(s))
     assert [x for x in s.log if x[0] == "obj"] == [("obj", k)
                                                    for k in range(3)]
@@ -692,7 +692,7 @@ async def test_before_it_gives_way_only_the_delivery_timeout_counts():
     assert not [x for x in s.log if x[0] == "reset"]
     s.log.clear()
     await s.serve_fetch(4, _aged(s, 0.1, 1.5), place=place,
-                        delivery_timeout=1.0)
+                        delivery_timeout_ms=1000)
     assert s.log[-1] == ("reset", StreamResetCode.DELIVERY_TIMEOUT, _head(s))
 
 

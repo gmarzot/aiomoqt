@@ -157,9 +157,9 @@ class SimpleStats:
 async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                use_quic: bool, debug: bool, quic_debug: bool, insecure: bool = False,
                auth_token: str = None, draft: int = None, libquicr_compat: bool = False,
-               duration: int = 0,
+               duration_s: int = 0,
                subscribe_options: int = None,
-               cc_algo: str = 'bbr', delivery_timeout: int = 0):
+               cc_algo: str = 'bbr', delivery_timeout_ms: int = 0):
     log_level = logging.DEBUG if debug else logging.INFO
     set_log_level(log_level)
     logger = get_logger(__name__)
@@ -192,11 +192,11 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                 await track.subscribe(
                     subscribe_options=subscribe_options,
                     parameters=delivery_timeout_params(session,
-                                                       delivery_timeout))
+                                                       delivery_timeout_ms))
                 logger.info(f"MOQT app: subscribed to {track.fqtn}")
 
                 if not await wait_cond_timeout(
-                        track.wait_closed(), timeout=duration):
+                        track.wait_closed(), timeout=duration_s):
                     track.completed = True
                 logger.info("MOQT app: exiting client session")
 
@@ -230,10 +230,10 @@ if __name__ == "__main__":
             auth_token=args.auth_token,
             draft=args.draft,
             libquicr_compat=args.libquicr_compat,
-            duration=args.duration,
+            duration_s=args.duration,
             subscribe_options=args.subscribe_options,
             cc_algo=args.cc_algo,
-            delivery_timeout=args.delivery_timeout,
+            delivery_timeout_ms=args.delivery_timeout,
         ), debug=args.debug)
 
     except KeyboardInterrupt:
