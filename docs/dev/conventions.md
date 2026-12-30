@@ -95,8 +95,8 @@ Tests (`test_mcp_*.py`) run every case over raw QUIC and WT at d20 and d22. aiom
 not enforce §9 client-scope isolation; docs say so.
 
 **A2A over MoQT (alpha).** `aiomoqt/agent/a2a/` follows the A2A binding of
-draft-nandakumar-agentproto-pace-01 §8.5 (PACE cites MoQT d23; we run it on d20 and d22),
-reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
+draft-nandakumar-agentproto-pace §8.5 (-02 is current; the sections we implement are unchanged
+from -01, which cites MoQT d23; we run it on d20 and d22), reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
 against, so docs say alpha and experimental. `examples/a2a_example.py` is on the grid.
 `test_a2a_relay.py` runs the relay with `--active-tracks` for task tracks.
 

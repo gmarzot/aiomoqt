@@ -101,6 +101,10 @@ LOC options for receivers that need something different:
 - **Audio:** `--audio-frames-per-group N`, 1-100 (default 10; about 1 s with locmaf). With CMAF and
   LOCMAF a group is one fragment of N one-frame chunks. `--audio-subgroups` works as for video.
 - **Datagrams:** `-D` sends audio as object datagrams, one frame per group by default.
+- **MSFTS subgroups (experimental):** `--msfts-subgroup-ms N` (with `--msfts`; default 0, one
+  subgroup per group) starts a new subgroup, on its own stream, every N ms of PCR time within a
+  group, so a delivery timeout or reset loses that subgroup, not the rest of the group. Avoid a
+  few ms together with a delivery timeout: after an outage, delivery may not resume.
 - **Restrictions:** locmaf needs per-group streams, so it takes neither `object` mode nor `-D`.
   `--input` takes none of these options.
 
@@ -168,18 +172,23 @@ Two options refine it:
 
 - **Announcing:** a PUBLISH per track by default. `--pub-ns` sends PUBLISH_NAMESPACE only, and the
   relay forwards each SUBSCRIBE; `--pub-both` sends both.
-- **Forwarding:** `--forward 0|1` sets the initial Forward State in PUBLISH. With 0, the default,
-  nothing is sent until a subscriber asks.
+- **Forwarding:** `--forward 0|1` sets the initial Forward State in PUBLISH: with 0, the default
+  (1 with `--msfts`), nothing is sent until a subscriber asks.
 - **Several relays:** list several URLs to send the same broadcast to each, from one process on
   one timeline. Relays on different drafts need a `--draft` they all accept.
 - **Reconnects:** `--reconnect` redials a lost relay 1, 2, 4 … s apart (at most 30 s) and publishes
   to it again; the media timeline runs on meanwhile. A relay GOAWAY redials at once: the New
   Session URI if it gives one, over the transport in use and then over the other, then the URL given.
+  `--goaway-follow any|none|HOST[,HOST...]` limits the hosts a GOAWAY may send it to (default
+  `any`); a host not allowed is declined, and the tool redials its own relay.
+- **Restarts:** `--initial-group-id N` sets the first Group ID of every media track and its media
+  timeline, so a restarted publisher numbers on above the groups a relay still holds (not with
+  `--timestamp-mapping`, except with `--msfts`).
 - **FETCH:** `--fetch-history BYTES` keeps recent objects per track to answer FETCH (default 0
   refuses FETCH).
-- **Ending:** at the end of `-t` (default 30 s), or on SIGINT/SIGTERM, each track sends End of
-  Track, then PUBLISH_DONE, then PUBLISH_NAMESPACE_DONE for an announced namespace. `-t 0` runs
-  until a signal.
+- **Ending:** at the end of `-t` (default 0, no limit), at the end of the source, or on
+  SIGINT/SIGTERM, a closing catalog (`isComplete`) goes out, then each track sends End of Track,
+  then PUBLISH_DONE, then PUBLISH_NAMESPACE_DONE for an announced namespace.
 - **Keepalive:** `--keepalive SEC` (default 10) keeps a quiet connection, such as one waiting at
   forward 0, from timing out.
 
@@ -398,10 +407,14 @@ python -m aiomoqt.tools.pub_media moqt://localhost:4443 -k --pub-ns -N live/x --
 `sub_media` reads the catalog, subscribes every media track it describes, and writes playable
 files to `--out` (default `./media-out`):
 - `video.h264` (Annex B), or `<name>.h264` per track when there are several;
-- `audio.wav` (pcm-s16);
+- `audio.aac` (ADTS) for AAC audio, as from an mp4 or MPEG-TS source, or `audio.wav` for pcm-s16
+  (the tone);
 - `<role>.mp4` for CMAF and LOCMAF tracks;
 - `<name>.ts` for an mpeg2ts track, its packets in Group and Object order; with `--ts-out`, a
   catalog that replaces the track is followed into the next one.
+
+`-t N` stops a run that writes files N + 5 s after its tracks are subscribed; `--analyze` and
+the mpeg2ts outputs stop at N.
 
 Its other options:
 
@@ -410,7 +423,6 @@ Its other options:
 | `--pipe video\|audio` | Streams one track to stdout for a player |
 | `--ts-out udp://HOST:PORT\|FILE\|-` | Writes the mpeg2ts track's packets as its objects arrive, seven to a UDP datagram; LOC tracks are refused |
 | `--ts-playout MS` | With `--ts-out`: each packet at first live PCR arrival + MS + (PCR − that PCR) / 27 MHz; for the first 2 to 10 s that moves forward as live data the join held up catches up, or back (a re-buffer) if live stays later than MS, and late packets go out at once; after that a late one is dropped, or with `--ts-late emit` sent at once; a pause or missing media of `--break-ms` (200) is an output break |
-| `--repair MS` | FETCHes the mpeg2ts Objects the subscription will not deliver (the rest of a group whose stream was reset, groups skipped over) from the publisher, ahead of live, and holds the in-order output up to MS for them; the publisher needs `--fetch-history` |
 | `--analyze` on an mpeg2ts track | JSON lines per `-i` interval, each followed by the summary so far, and the run's summary: TS packets, CC errors per PID, PCR interval and jitter, delay variation and the cushion for no late packet, late packets and breaks at the `--ts-playout` buffer and at 100–1000 ms, object loss, track switches, and delay from the publisher's wall clock (draft-frindell timing when the track declares it, else the media timeline track; the clocks must agree) |
 | `--arrival-log FILE` | A JSON line per PCR: `pcr`, `arrival_ns`, `release_ns` |
 | `--frame-log FILE` | A JSON line per LOC frame: track, group, object, key, size, `sha1` of the payload, `arrival_ns` |
@@ -428,6 +440,22 @@ Its other options:
 ```bash
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --report run.csv
 ```
+
+### Deadlines, repair and redundancy
+
+| Flag | Effect |
+|---|---|
+| `--delivery-timeout MS` | Sends OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in every media track SUBSCRIBE: the publisher resets a subgroup MS late instead of delivering it (default 0, none) |
+| `--deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
+| `--repair MS` | FETCHes the Objects the subscription will not deliver (the rest of a group whose stream was reset other than by `--delivery-timeout`, groups skipped over) while they can still arrive before the output passes them, each FETCH for up to MS; the publisher needs `--fetch-history` |
+| `--resubscribe` | A track the relay ends with TOO_FAR_BEHIND is subscribed again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended; the gap counts as lost. One relay URL; not with `--ha`, `-Q`/`-W` or `--fec` |
+| `URL URL … --ha merge\|failover` | Several relays carrying the broadcast, received as one: its mpeg2ts track, or its LOC, CMAF and LOCMAF tracks. `merge` subscribes through every relay and keeps the first copy of each Object; `failover` subscribes through one, keeps the others standing by in the order given, and on losing it switches and FETCHes what it missed (`--repair` defaults to 2000 ms here). A lost relay is re-dialed and rejoins; `--keepalive` defaults to 10 s |
+
+FEC (experimental, draft-ramadan-moq-fec-core-01, object carriage): `pub_media --msfts
+--fec-repair M --fec-block N` sends M Reed-Solomon repair objects per block of N objects (default
+16; a block also closes 100 ms after it opens) as datagrams on `<name>/repair`, listed in the
+catalog. `sub_media --fec` takes them and rebuilds up to M lost objects per block before the output
+passes them; not with `--ha` or `-Q`/`-W`.
 
 When the relay sends GOAWAY the run goes on at the New Session URI, whatever its scheme. It keeps the
 transport in use (raw QUIC or WebTransport) and tries the other only if that fails, then its own URL;

@@ -48,8 +48,8 @@ plain ints (`draft=18`, `supported_drafts=[18, 16]`). Clients offer newest-first
 Console scripts: `moq-pub-bench`, `moq-sub-bench`, `moq-loopback-bench`, `moq-adaptive-bench`,
 `moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-fabric-probe` (a leaf node on a
 moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
-`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
-`aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
+`moq-interop-client`, `aiomoqt-relay` (also `moq-interop-relay`), `aiomoqt-versions`,
+`aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
 `--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--deadline MS` (default: the delivery timeout) makes each
@@ -132,8 +132,9 @@ client scope.
 
 ## A2A over MoQT (alpha, experimental)
 
-`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 on
-MoQT draft 20 or 22, without PACE's dialog layer: agents of one dialog ID publish
+`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace §8.5 (-02 is
+current; the sections aiomoqt implements are unchanged from -01) on MoQT draft 20 or 22, without
+PACE's dialog layer: agents of one dialog ID publish
 `(pace, dialogs, D, agent, a2a, request|response|task) -- id`. `A2aAgent(session, dialog_id,
 agent_id, handler=)` sends `send_message()`, `send_streaming_message()` (ends at the response
 track's PUBLISH_DONE), `cancel_task()`, `get_task(agent, id)` (FETCH) and
@@ -174,9 +175,9 @@ SIGUSR1.
 - Congestion control: the default is `bbr` (BBRv3) everywhere: `MOQTClient`, `MOQTServer`,
   `aiomoqt-relay`, the tools and the examples, whichever aiopquic is installed.
   `congestion_control_algorithm=None` defers to a passed `configuration` or to aiopquic's own
-  default. moqx defaults to BBR2. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`,
-  `fast`, `newreno`, `prague` and `reno`. `--cc-options` / `congestion_control_options=`
-  passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
+  default. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`, `fast`, `newreno`,
+  `prague` and `reno` (aiopquic's alias of `newreno`). `--cc-options` /
+  `congestion_control_options=` passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
   `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
   connection, starting from its previous window; False if not applied.
   `--batching` / `batching=True` lets paced sends release up to 10 packets
@@ -208,9 +209,11 @@ SIGUSR1.
 - Ctrl-C under `asyncio.run` cancels the main task wherever the interpreter is, so a callback
   can fail mid-way (an `Event.set()` raising `InvalidStateError`). `aiomoqt.utils.cli.run(main)`
   takes its place and cancels from the event loop instead.
-- `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a bounded
-  recent-object cache (8 groups / 32 MiB per track, all tracks under one `--cache-bytes` budget,
-  least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each request), no rate limiting; a per-stream TX budget
+- `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a recent-object cache
+  bounded by memory only (all tracks under one `--cache-bytes` budget, an eighth of it per track,
+  no group cap, least recently used evicted first; objects charged payload, properties and record
+  overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each
+  request), per-address limits only with `--guard`; a per-stream TX budget
   and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
   behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
   `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link

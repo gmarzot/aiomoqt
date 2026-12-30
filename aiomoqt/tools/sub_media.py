@@ -23,7 +23,9 @@ Reads the catalog track, subscribes every media track it describes
   <out>/video.h264   Annex-B elementary stream (SPS/PPS injected from
                      the catalog/wire decoder config at keyframes);
                      <name>.h264 when several LOC video tracks
-  <out>/audio.wav    pcm-s16 with header from the catalog track entry
+  <out>/audio.aac    ADTS AAC (an mp4 or MPEG-TS source's audio)
+  <out>/audio.wav    pcm-s16 (the tone) with header from the catalog
+                     track entry
   <out>/<role>.mp4   fMP4 for CMAF and LOCMAF tracks (LOCMAF objects
                      rebuilt to CMAF chunks); <name>.mp4 when several
                      tracks share a role
@@ -34,7 +36,10 @@ It exits 1 when no object arrived on any track, unless interrupted.
 A catalog with isComplete, the publisher's end of the broadcast (msf-01
 §11.3), ends the run once the tracks' data has drained.
 
-Play them:  ffplay video.h264   /   ffplay audio.wav
+Play them:  ffplay video.h264   /   ffplay audio.aac (or audio.wav)
+
+-t N stops a run that writes files N + 5 s after its tracks are
+subscribed; --analyze and the mpeg2ts outputs stop at N.
 
 Live piping (--pipe sends that track's raw stream to stdout, status
 goes to stderr; the other track still writes to --out):
@@ -921,7 +926,7 @@ class _TsLane:
 async def _follow_timeline(session, namespace, catalog, lane,
                            name: str) -> None:
     """Feed lane the MSF media timeline of track `name`, if the catalog
-    has one (<name>.timeline, from pub_media or moq2ts): the publisher's
+    has one (<name>.timeline): the publisher's
     wall clock per group."""
     entry = next((t for t in catalog.tracks
                   if t.packaging == PACKAGING_MEDIA_TIMELINE

@@ -4,8 +4,9 @@
 A worker agent serves SendStreamingMessage by streaming a task's progress;
 a client agent sends it one and prints the stream; a watcher joins late,
 subscribes to the task's track with a fill and gets the Task as it stands,
-then the rest. The A2A binding is draft-nandakumar-agentproto-pace-01
-§8.5; no other A2A-over-MoQT implementation exists to interoperate with.
+then the rest. The A2A binding is draft-nandakumar-agentproto-pace §8.5
+(-02 is current; the sections used here are unchanged from -01); no other
+A2A-over-MoQT implementation exists to interoperate with.
 
     python -m aiomoqt.examples.a2a_example            # in-process relay, WT
     python -m aiomoqt.examples.a2a_example -Q -p 4455 # in-process, raw QUIC
@@ -32,7 +33,7 @@ DRAFTS = [22, 20]
 
 def parse_args(argv=None):
     p = cli.make_parser("Two A2A agents and a late joiner over MoQT "
-                        "(PACE -01 §8.5 A2A binding; alpha).")
+                        "(PACE §8.5 A2A binding, -01 and -02; alpha).")
     cli.add_optional_endpoint(p)
     cli.add_listener(p, port=4455)
     p.add_argument('--chunks', type=int, default=6,
