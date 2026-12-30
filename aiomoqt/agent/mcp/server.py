@@ -5,7 +5,8 @@ answers each client's request tracks with response tracks in its client
 scope (§3.3). Through a relay it sends SUBSCRIBE_TRACKS for every client
 scope (§3.2), and SUBSCRIBEs to a request track the relay answers with
 PUBLISH_SKIPPED (§4.2); serving clients directly, each client's PUBLISH
-reaches it.
+reaches it. A request whose _meta names a protocol version the catalog's
+supportedVersions lacks is answered with error -32022 (§3.6.3).
 Requests run in `handler(client_id, message)`, which returns the final
 JSON-RPC message, or is an async iterator of notifications ending with
 it. Work outlives the request track's session (§3.3.1).
@@ -15,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from ...messages.params import LocationFilter
 from ...types import MOQTRequestError, RequestErrorCode
@@ -27,7 +28,7 @@ from .names import (
 )
 from .pairs import (
     CANCELLED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
-    PRIORITY_CATALOG, REQUEST_CANCELLED, RETAIN_MS, PairTrack,
+    PRIORITY_CATALOG, PRIORITY_PAIRS, REQUEST_CANCELLED, RETAIN_MS, PairTrack,
     ResponseTrack, accept_publish, decode, error_response, first_group,
     is_final, require_draft,
 )
@@ -39,6 +40,9 @@ Handler = Callable[[bytes, Dict[str, Any]], Any]
 # Requests remembered per pair, for duplicates a relay replays.
 SEEN_GROUPS = 1024
 CATALOG_TTL_MS = 60 * 60 * 1000
+PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+# MCP's JSON-RPC error for a protocol version the server does not support.
+UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 
 class _Work:
@@ -166,7 +170,8 @@ class McpMoqtServer:
         # we attached come from its cache (§5.1.1).
         cached = getattr(msg, "largest_group_id", None) is not None
         accept_publish(session, msg, self._request_handler(link, ns, where),
-                       start_group=0 if cached else None)
+                       start_group=0 if cached else None,
+                       priority=PRIORITY_PAIRS)
 
     async def _on_skipped(self, link: _Link, ns: Namespace,
                           name: bytes) -> None:
@@ -178,7 +183,8 @@ class McpMoqtServer:
         await self._response_track(link, ns)
         try:
             await link.session.subscribe(
-                ns, name, location_filter=LocationFilter.absolute(0),
+                ns, name, priority=PRIORITY_PAIRS,
+                location_filter=LocationFilter.absolute(0),
                 on_object=self._request_handler(link, ns, where),
                 wait_response=True)
         except MOQTRequestError as exc:
@@ -233,7 +239,7 @@ class McpMoqtServer:
         if not isinstance(msg.get("method"), str) or rid is None:
             return
         rt = link.responses[ns]
-        refusal = self._refusal(where, msg)
+        refusal = self._refusal(where, msg) or self._version_refusal(msg)
         if refusal is not None:
             logger.info(f"MCP: refused {msg['method']} id={rid!r} in group "
                         f"{group}: {refusal[1]}")
@@ -247,6 +253,23 @@ class McpMoqtServer:
         early = self._early_cancels.get(ns, {}).pop(group, None)
         if early is not None and early == rid:
             self._cancel(work)
+
+    def _version_refusal(self, msg: Dict[str, Any]
+                         ) -> Optional[Tuple[int, str, Dict[str, Any]]]:
+        """(code, message, data) when the request names a protocol version
+        the catalog does not list; a request naming none is taken."""
+        params = msg.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if not isinstance(meta, dict) or PROTOCOL_VERSION_META not in meta:
+            return None
+        supported = (self._catalog or {}).get("supportedVersions")
+        if not isinstance(supported, list):
+            return None
+        version = meta[PROTOCOL_VERSION_META]
+        if isinstance(version, str) and version in supported:
+            return None
+        return (UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
+                {"supported": list(supported), "requested": version})
 
     @staticmethod
     def _refusal(where: ClientTrack, msg: Dict[str, Any]):

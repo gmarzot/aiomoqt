@@ -5,15 +5,17 @@ client scope and subscribes to the catalog with a fill (§3.2), then sends
 each request on the pair its method names: tools/call on the tool's,
 prompts/get on the prompt's, everything else on control (§2.4-2.6).
 Responses match their request by JSON-RPC id within the request's group
-(§3.3). After reconnect() on a new session, calls still in flight finish
-from the response tracks' fill (§3.4); nothing is sent again.
+(§3.3). Each request carries its protocol version and client capabilities
+in _meta (§1.3). After reconnect() on a new session, calls still in flight
+finish from the response tracks' fill (§3.4); nothing is sent again.
 """
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from ...messages.params import D20ParamType, LocationFilter
+from ...context import canonical_request_error
 from ...types import MOQTRequestError, RequestErrorCode
 from ...utils.logger import get_logger
 from .names import (
@@ -23,8 +25,8 @@ from .names import (
 )
 from .names import client_id as derive_client_id
 from .pairs import (
-    RETAIN_MS, McpError, PendingCall, RequestTrack, accept_publish, decode,
-    require_draft,
+    PRIORITY_CATALOG, PRIORITY_PAIRS, RETAIN_MS, McpError, PendingCall,
+    RequestTrack, accept_publish, decode, require_draft,
 )
 
 logger = get_logger(__name__)
@@ -35,6 +37,11 @@ _RENDEZVOUS_TIMEOUT = 0x04
 # How long a relay holds a SUBSCRIBE for a track not yet published.
 RENDEZVOUS_MS = 30_000
 DEFAULT_TIMEOUT_S = 60.0
+# Per-request _meta keys of MCP (§1.3, §13.2).
+PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
+# Sent when neither the caller nor a catalog names a version.
+PROTOCOL_VERSION = "2026-07-28"
 
 
 class McpMoqtClient:
@@ -42,6 +49,9 @@ class McpMoqtClient:
 
     `key` derives the client ID (§2.2); without it, `client_id` is used,
     else a random one. Ids of concurrent requests must differ.
+    `protocol_version` and `capabilities` go in each request's _meta
+    unless the request sets them; without `protocol_version`, the newest
+    version the catalog lists.
     """
 
     def __init__(self, session: Any, server_id: Field, *,
@@ -49,7 +59,9 @@ class McpMoqtClient:
                  client_id: Optional[Field] = None,
                  retain_ms: int = RETAIN_MS,
                  timeout: float = DEFAULT_TIMEOUT_S,
-                 on_catalog: Optional[Callable[[Dict[str, Any]], Any]] = None):
+                 on_catalog: Optional[Callable[[Dict[str, Any]], Any]] = None,
+                 protocol_version: Optional[str] = None,
+                 capabilities: Optional[Dict[str, Any]] = None):
         self.session = session
         self.server_id = as_field(server_id)
         if key is not None:
@@ -62,6 +74,11 @@ class McpMoqtClient:
         self.retain_ms = retain_ms
         self.timeout = timeout
         self.on_catalog = on_catalog
+        self.protocol_version = protocol_version
+        self.capabilities = dict(capabilities or {})
+        # Response tracks subscribed explicitly on this session, when the
+        # relay refused the prefix subscription as too large; else None.
+        self._explicit: Optional[Set[Namespace]] = None
         self._requests: Dict[Namespace, RequestTrack] = {}
         self._calls: Dict[Tuple[Namespace, int], PendingCall] = {}
         self._by_id: Dict[Any, Tuple[Namespace, int]] = {}
@@ -88,8 +105,24 @@ class McpMoqtClient:
 
     async def _open(self, session: Any) -> None:
         session.register_publish_route(self.scope, self._on_publish)
-        await session.subscribe_tracks(self.scope, wait_response=True,
-                                       on_skipped=self._on_skipped)
+        self._explicit = None
+        try:
+            await session.subscribe_tracks(self.scope, wait_response=True,
+                                           on_skipped=self._on_skipped)
+        except MOQTRequestError as exc:
+            if canonical_request_error(exc.error_code, session._profile) \
+                    != RequestErrorCode.NAMESPACE_TOO_LARGE:
+                session.unregister_publish_route(self.scope)
+                raise McpError(f"SUBSCRIBE_TRACKS refused: {exc}",
+                               code=exc.error_code,
+                               reason=exc.reason) from exc
+            # §4.2: fall back to explicit SUBSCRIBEs.
+            logger.info(f"MCP: SUBSCRIBE_TRACKS refused as too large "
+                        f"({exc.reason}); subscribing to each response track")
+            self._explicit = set()
+            for ns in {pair for (pair, _), call in self._calls.items()
+                       if not call.done}:
+                self._subscribe_response(ns)
         await self._subscribe_catalog(session)
 
     def close(self) -> None:
@@ -129,7 +162,7 @@ class McpMoqtClient:
             if largest is None:
                 raise McpError("the catalog has no version yet")
             ok = await session.fetch(
-                ns, CATALOG,
+                ns, CATALOG, subscriber_priority=PRIORITY_CATALOG,
                 location_filter=LocationFilter.absolute(
                     largest[0], 0, largest[0]),
                 on_object=lambda obj, *_: got.__setitem__(
@@ -148,7 +181,7 @@ class McpMoqtClient:
 
     async def _subscribe_catalog(self, session: Any) -> None:
         msg = session.subscribe(
-            server_scope(self.server_id), CATALOG,
+            server_scope(self.server_id), CATALOG, priority=PRIORITY_CATALOG,
             location_filter=LocationFilter.next_object(),
             parameters={_FILL: {_LOCATION_FILTER: LocationFilter.relative(1)},
                         _RENDEZVOUS_TIMEOUT: RENDEZVOUS_MS},
@@ -207,7 +240,10 @@ class McpMoqtClient:
                    timeout: Optional[float] = None) -> Dict[str, Any]:
         """Send one JSON-RPC request and return its response message.
         Notifications in its response group, progress among them, go to
-        `on_notification` in order. A timeout cancels the request."""
+        `on_notification` in order. A timeout cancels the request.
+        `message` is sent with the _meta protocol version and client
+        capabilities it lacks; a version the server does not support is
+        answered with error -32022, its data listing those it does."""
         if self._closed:
             raise McpError("client closed")
         rid = message.get("id")
@@ -216,6 +252,7 @@ class McpMoqtClient:
         if rid in self._by_id:
             raise McpError(f"request id {rid!r} is in flight")
         ns = self.namespace_for(message)
+        message = self._with_meta(message)
         track = await self._request_track(ns)
         group = track.request(message)
         call = PendingCall(message, group, on_notification)
@@ -232,6 +269,28 @@ class McpMoqtClient:
         finally:
             self._calls.pop(key, None)
             self._by_id.pop(rid, None)
+
+    def _with_meta(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """A copy of `message` whose params._meta has the protocol version
+        and client capabilities, the caller's own kept."""
+        params = message.get("params")
+        params = dict(params) if isinstance(params, dict) else {}
+        meta = params.get("_meta")
+        meta = dict(meta) if isinstance(meta, dict) else {}
+        meta.setdefault(PROTOCOL_VERSION_META, self._version())
+        meta.setdefault(CLIENT_CAPABILITIES_META, self.capabilities)
+        params["_meta"] = meta
+        return dict(message, params=params)
+
+    def _version(self) -> str:
+        if self.protocol_version is not None:
+            return self.protocol_version
+        listed = (self._catalog or {}).get("supportedVersions")
+        if isinstance(listed, list):
+            versions = [v for v in listed if isinstance(v, str)]
+            if versions:
+                return max(versions)
+        return PROTOCOL_VERSION
 
     def cancel(self, request_id: Any, reason: Optional[str] = None) -> bool:
         """§3.3.3: cancel a request in flight; its response then ends with
@@ -256,6 +315,7 @@ class McpMoqtClient:
         if track is not None and track.session is self.session:
             return track
         track = self._new_request_track(ns)
+        self._subscribe_response(ns)
         await track.publish()
         return track
 
@@ -303,6 +363,14 @@ class McpMoqtClient:
             self._on_response(ns, obj.group_id, obj.object_id, obj.payload)
         return live, filled
 
+    def _subscribe_response(self, ns: Namespace) -> None:
+        """Without a prefix subscription, SUBSCRIBE to the response track
+        of `ns`, once a session."""
+        if self._explicit is None or ns in self._explicit:
+            return
+        self._explicit.add(ns)
+        asyncio.ensure_future(self._on_skipped(ns, RESPONSE))
+
     def _on_publish(self, msg: Any) -> None:
         session = self.session
         ns = tuple(bytes(f) for f in msg.track_namespace)
@@ -312,7 +380,7 @@ class McpMoqtClient:
                                     "not an MCP response track")
             return
         live, filled = self._response_handlers(ns)
-        accept_publish(session, msg, live)
+        accept_publish(session, msg, live, priority=PRIORITY_PAIRS)
         start = self._fill_from(ns)
         if start is not None:
             upd = session.request_update(
@@ -322,8 +390,8 @@ class McpMoqtClient:
             session.register_fetch_object_handler(upd.request_id, filled)
 
     async def _on_skipped(self, ns: Namespace, name: bytes) -> None:
-        """§4.2: a response track the relay will not PUBLISH is subscribed
-        explicitly."""
+        """§4.2: a response track the relay will not PUBLISH, or any when
+        it refused the prefix as too large, is subscribed explicitly."""
         if not self._ours(ns, name):
             return
         session = self.session
@@ -332,7 +400,7 @@ class McpMoqtClient:
         start = self._fill_from(ns)
         if start is not None:
             params[_FILL] = {_LOCATION_FILTER: LocationFilter.absolute(*start)}
-        msg = session.subscribe(ns, name,
+        msg = session.subscribe(ns, name, priority=PRIORITY_PAIRS,
                                 location_filter=LocationFilter.next_object(),
                                 parameters=params, on_object=live,
                                 wait_response=False)
