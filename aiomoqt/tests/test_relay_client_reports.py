@@ -738,13 +738,10 @@ async def test_publish_mode_takes_the_clients_publish(use_quic, draft,
                 assert reports.reporter_id(_end(connect, a)) == \
                     own.reporter_id
                 assert reports.reporter_id(_end(connect, b)) is None
-                # The relay's session set names the client's reporter.
-                await _until(lambda: "peerReporterId"
-                             in viewers[0].reports[-1]["sets"][0])
-                assert viewers[0].reports[-1]["sets"][0][
-                    "peerReporterId"] == own.reporter_id
+                # The relay's view does not echo the client's own id.
+                await viewers[0].next(2, 0.2)
                 assert not any("peerReporterId" in r["sets"][0]
-                               for r in viewers[1].reports)
+                               for v in viewers for r in v.reports)
                 # Only the offer's own PUBLISH passes the reserved names.
                 with pytest.raises(ValueError):
                     a.publish(".session", "analytics")

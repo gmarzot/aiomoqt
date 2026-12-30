@@ -51,13 +51,18 @@ its first report. A report sent as a datagram is a group of its own.
 The reporter is `{"id": ..., "relay": true, "displayName": ...}`. Its id is
 the relay's: that of its `--otlp` Metric Reports, else one made the same
 way (instance name and 8 random hex digits) for the relay's run; its
-`displayName` the instance name, as in those reports. Set ids carry the session's
-number N, the one the relay's `--otlp` records and `sessions.json` use.
-Members the relay cannot measure as defined are absent.
+`displayName` the instance name, as in those reports. Set ids carry N,
+8 random hex digits drawn for the session and kept while it lasts: not
+the session number of the relay's `--otlp` records and `sessions.json`,
+which would tell how many sessions the relay has had. Members the relay
+cannot measure as defined are absent.
+
+The reports describe the session they are sent on alone: they carry only
+the set types below, and any other set is dropped before a report goes.
 
 | Set | Members |
 |---|---|
-| `session:N` | `role` (`server`), `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `setupTime`, `sessionUid`, `startedAt`, `goawayCount` (GOAWAYs received), `peerReporterId` (with `--collect-session-analytics`, once the client's reports name it); with `transport:N` also `transportId` |
+| `session:N` | `role` (`server`), `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `setupTime`, `sessionUid`, `startedAt`, `goawayCount` (GOAWAYs received); with `transport:N` also `transportId`. Not `peerReporterId`, which would only repeat the client's own reporter id |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
 | `outbound-track:N:REQUEST_ID`, full or asked for, one per subscription the relay serves | `namespace` and `trackName` if UTF-8, `sessionId`; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `streamsReset`, `groupsSent`, `deliveryMode`, `priority`, `subscriptions` (1, 0 in the final set) |
@@ -82,7 +87,11 @@ Members the relay cannot measure as defined are absent.
 - The relay's own subscriptions are those feeding a track: its SUBSCRIBE
   to the client, or the client's PUBLISH. `totalPauseTime` of one counts
   the time the relay held it at Forward State 0; `firstObjectTime` and
-  `responseTime` are there only for the relay's SUBSCRIBE.
+  `responseTime` are there only for the relay's SUBSCRIBE. The
+  `inbound-track` counts and `repairRequestCount` are the track's, so
+  they are there only while this session has been its one feed: once
+  another publisher's feed has joined, before or after a failover, they
+  are absent.
 - `firstObjectTime` of a subscription the relay serves is absent while
   its objects go as datagrams through a fanout.
 - `objectsDropped` counts objects the relay shed or let expire before
@@ -130,8 +139,8 @@ follows the `reportRequest` in a client's reports on its own track
   is not a JSON map is ignored, with one DEBUG line per session.
 
 The relay reads only that member, and the reporter's `id` of the
-session's first report that has one (`peerReporterId` in its `session`
-sets); the report goes to the collector as received.
+session's first report that has one (`peerReporterId` in its `--otlp`
+`session` sets); the report goes to the collector as received.
 
 The relay's reports carry its own request for the client's: the
 `--collect-session-analytics-sets` (default every set a client reports:

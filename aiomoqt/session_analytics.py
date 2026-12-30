@@ -115,6 +115,11 @@ def report_session_uid(body: bytes) -> Optional[int]:
 
 # Sets a report builds itself; any other asked for comes from `sets`.
 _OWN_SETS = frozenset(("session", "transport", "requests"))
+# All a relay's reports to a session may hold: sets of that session
+# alone (draft-marzot-moq-relay-analytics, The Relay's View of a Session).
+RELAY_VIEW_SETS = frozenset(("session", "transport", "requests",
+                             "outbound-track", "inbound-track",
+                             "subscription"))
 
 
 class SessionNumbers:
@@ -423,6 +428,10 @@ class AnalyticsTrack(MetricsTrack):
             if wanted is not None:
                 more = [s for s in more if s["type"] in wanted]
             sets += more
+        if self._serve.relay:
+            # The client's own reporter id, echoed.
+            own.pop("peerReporterId", None)
+            sets = [s for s in sets if s["type"] in RELAY_VIEW_SETS]
         return sets
 
 
