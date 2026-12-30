@@ -1290,6 +1290,24 @@ class PublishedTrack(Track):
                 if sub.delivery is not None and not sub.done:
                     self._send_publish_done(sub.session, status,
                                             reason=reason, sub=sub)
+                    self._hold_priority(sub, release=True)
+            self._unwire()
+
+    def _unwire(self) -> None:
+        """Production is over: drop the callbacks and back references
+        that make the track, its fanout, lanes and deliveries a cycle, so
+        it is freed without a GC pass. Deliveries keep their lanes and
+        counts."""
+        out = self._out
+        if out is not None:
+            out.on_write = out.on_sent = None
+            lanes, out.lanes = out.lanes, []
+            for lane in lanes:
+                lane.release()
+        for sub in self._subs:
+            d = sub.delivery
+            if d is not None:
+                d.passes = d.excludes_end = None
 
     @property
     def track_alias(self) -> int:
@@ -1720,7 +1738,9 @@ class PublishedTrack(Track):
                 error_code=int(RequestErrorCode.TIMEOUT),
                 reason="no answer to PUBLISH", retry_interval=0) from None
         if error is not None:
-            raise error
+            # A copy: the one kept would take this frame's traceback.
+            raise MOQTRequestError(error.error_code, error.reason,
+                                   error.retry_interval, error.response)
 
     async def _await_publish_reply(self, request_id: int, sub=None):
         """d18: the PUBLISH acceptance arrives as a REQUEST_OK carrying
@@ -1732,7 +1752,8 @@ class PublishedTrack(Track):
             logger.info(f"TRACK: PUBLISH rejected: {e}")
             if e.response is not None:
                 sub.session._unbind_request(request_id)
-            _answered(sub, e)
+            # Its traceback holds this frame, and so the track.
+            _answered(sub, e.with_traceback(None))
             return
         _answered(sub)
         if self._held_by_subscribe(sub, request_id):
@@ -2255,9 +2276,12 @@ class PublishedTrack(Track):
         # any later restart even if there is no valid id to send on.
         if final:
             sub.done = True
+        # Their cancel handlers hold the track; the peer need never cancel.
+        cancels = getattr(session, '_request_cancel_handlers', None) or {}
         for rid in (*sub.subscribers, sub.request_id,
                     sub.subscribe_request_id):
             session._unbind_request(rid)
+            cancels.pop(rid, None)
         if req_id is None:
             return
         # Streams this peer was actually sent, which is the delivery's

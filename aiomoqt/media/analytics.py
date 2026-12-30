@@ -755,11 +755,6 @@ class AnalyticsReporter(PublishedTrack):
         fut = None if sub is None else (
             sub.session._pending_requests.get(request_id))
         await super()._await_publish_reply(request_id, sub)
-        answer = None if sub is None else sub.answer
-        if (answer is not None and answer.done() and not answer.cancelled()
-                and answer.result() is not None):
-            # Its traceback holds this track: a cycle once refused.
-            answer.result().__traceback__ = None
         if fut is None or not fut.done() or fut.cancelled():
             return
         reply = fut.result()
