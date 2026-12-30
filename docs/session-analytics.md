@@ -166,8 +166,9 @@ track is first made; `reporter_id` and `session_number` (a
 `session_analytics.SessionNumbers`) share the reporter with other reports.
 Its `session` set has `setupTime` from the connection's start, and also
 `startedAt` (when MoQT setup completed) and `goawayCount` (GOAWAYs
-received). Its `state` is `draining` once the server's GOAWAY has
-arrived.
+received). Its `state` is `draining` once either end has sent GOAWAY
+on the session. Its reports about the session are one `sequence`, which
+goes on across a new SUBSCRIBE or PUBLISH of the track.
 
 Before a client closes its session, `await session.end_analytics(code,
 reason)` sends a final report on its track, served or PUBLISHed: every set

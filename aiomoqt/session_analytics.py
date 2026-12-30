@@ -385,8 +385,13 @@ class AnalyticsTrack(MetricsTrack):
         self._group = max(now_ms, self._group + 1)
         if self._final is not None:
             final_sets(sets, *self._final)
+        # One sequence for the session's reports, whichever track carries
+        # them; a report built and not sent leaves a gap.
+        seq = self.sent = max(self.sent, getattr(session, "_analytics_next",
+                                                 0))
+        session._analytics_next = seq + 1
         report = {"version": REPORT_VERSION, "reporter": self.reporter,
-                  "generatedAt": now_ms, "sequence": self.sent}
+                  "generatedAt": now_ms, "sequence": seq}
         # Every report is complete, so each carries the request.
         if session.report_request is not None:
             report["reportRequest"] = session.report_request
