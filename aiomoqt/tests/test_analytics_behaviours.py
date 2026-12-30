@@ -105,6 +105,42 @@ def test_a_redirect_names_the_move():
     assert analytics.redirect_move((b'', (b'\xff',), b't')) is None
 
 
+async def test_end_while_a_report_is_made_sends_one_final_report():
+    """end() while a report waits for its figures: that report goes as
+    the final one, and none follows it."""
+    class _Reporter(AnalyticsReporter):
+        producing = True
+    sent = []
+
+    class _Out:
+        async def write(self, group, obj, payload, **kw):
+            sent.append(json.loads(payload))
+
+    class _Sets:
+        """The session set, its figures taken when `taken` resolves."""
+
+        def __init__(self):
+            self.taken = None
+
+        async def refresh(self):
+            self.taken = asyncio.get_running_loop().create_future()
+            await self.taken
+
+        def __call__(self, now_ms):
+            return [{'type': 'session', 'id': 'session:1',
+                     'timestamp': now_ms}]
+    sets = _Sets()
+    r = _Reporter(None, 'a/%reporterId%', 'subscriber', sets,
+                  reporter_id='0123456789abcdef')
+    r._production = task = asyncio.ensure_future(r.produce(_Out()))
+    await _until(lambda: sets.taken is not None, 2)
+    r.end(0, 'bye')
+    sets.taken.set_result(None)
+    await asyncio.wait_for(task, 2)
+    assert [rep['sets'][0].get('ended') for rep in sent] == [True]
+    assert r.sequence == 1
+
+
 # -- the report request flag ---------------------------------------------------
 
 @pytest.mark.parametrize('tool', ['pub_media', 'sub_media'])
