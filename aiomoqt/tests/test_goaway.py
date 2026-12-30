@@ -61,7 +61,7 @@ async def test_control_goaway_stops_new_requests(draft, use_quic):
                          rx) as session:
         session.on_goaway = lambda msg, rid: seen.append((msg, rid))
         await session.subscribe("ns", "video", wait_response=True)
-        rx["session"].goaway(timeout=500)
+        rx["session"].goaway(timeout=0.5)
         await _until(lambda: seen)
         (msg, rid), = seen
         assert rid is None

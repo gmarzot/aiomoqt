@@ -12349,7 +12349,7 @@ class _Drain:
         try:
             session.drain()
             if not session._goaway_sent:
-                session.goaway(self.uri, timeout=int(timeout * 1000))
+                session.goaway(self.uri, timeout=timeout)
         except Exception:
             logger.debug("RELAY: GOAWAY failed", exc_info=True)
 

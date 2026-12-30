@@ -546,7 +546,7 @@ async def test_a_goaway_soon_after_a_move_goes_back(relay_tables, monkeypatch,
         await asyncio.wait_for(drain.gone.wait(), 2.5)
         drain.cancel()
         (s,) = servers[1][0]._live
-        s.goaway(uri, timeout=1000)
+        s.goaway(uri, timeout=1.0)
         await run.until(lambda: len(run.events("endpoint_up")) == 2, 10)
         await run.end()
     finally:
@@ -585,7 +585,7 @@ async def test_a_move_that_lasts_is_redialled(relay_tables, monkeypatch,
             s.close(SessionCloseCode.NO_ERROR, "lost in test")
         else:
             s.goaway("" if then == "nothing" else "moqt://other.example/",
-                     timeout=1000)
+                     timeout=1.0)
         await run.until(lambda: len(run.events("endpoint_up")) == 2, 10)
         await run.end()
     finally:

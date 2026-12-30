@@ -7938,18 +7938,20 @@ class _MOQTSessionMixin:
         peer may still leave: a GOAWAY cannot be taken back."""
         self._draining = self._turned_away = False
 
-    def goaway(self, new_session_uri: str = "", timeout: int = 0,
+    def goaway(self, new_session_uri: str = "", timeout: float = 0,
                request_id: Optional[int] = None) -> GoAway:
         """Announce imminent session close / migration (§10.4).
 
         Servers MAY carry a New Session URI; clients MUST send an empty
-        one. At d18 the control-stream form names the smallest peer
-        request id that might not have been processed. With `request_id`
-        (d18+) the GOAWAY rides that request's stream and migrates only
-        that request."""
+        one. `timeout`, in seconds, goes out as the d18+ Timeout field in
+        whole milliseconds; 0 sends none. At d18 the control-stream form
+        names the smallest peer request id that might not have been
+        processed. With `request_id` (d18+) the GOAWAY rides that
+        request's stream and migrates only that request."""
         if self._is_client and new_session_uri:
             raise ValueError("clients MUST send an empty New Session URI")
-        msg = GoAway(new_session_uri=new_session_uri, timeout=timeout)
+        msg = GoAway(new_session_uri=new_session_uri,
+                     timeout=round(timeout * 1000))
         if request_id is not None:
             if not self._profile.control_uni_pair:
                 raise ValueError(
