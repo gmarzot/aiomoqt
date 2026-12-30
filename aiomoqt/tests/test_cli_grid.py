@@ -12,6 +12,7 @@ Two kinds of test here:
 """
 import argparse
 import importlib
+import re
 import sys
 
 import pytest
@@ -258,6 +259,32 @@ def test_duration_defaults_to_no_limit(tool):
     for action in _parser_actions(tool, package):
         if "--duration" in action.option_strings:
             assert action.default == 0, tool
+
+
+# A duration flag's metavar names its unit, one spelling per unit.
+TIME_METAVARS = {"MS", "SECONDS"}
+_OTHER_TIME_METAVAR = re.compile(
+    r"^(S|SEC|SECS|SECOND|MSEC|MSECS|MILLIS|MILLISECONDS)$", re.I)
+_TIME_HELP = re.compile(r"(?<!per )\b(seconds|milliseconds|ms)\b", re.I)
+# Flags whose help names a duration that is not their value.
+_TIME_IN_HELP_ONLY = {"--cc-options", "--exit", "--output-file", "--quic-port",
+                      "--fc-window", "--fec-block", "--msfts-packets",
+                      "--max-queued-bytes"}
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_duration_flags_state_their_unit(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for a in _parser_actions(tool, package):
+        if not a.option_strings or a.nargs == 0 or a.choices:
+            continue
+        flag = max(a.option_strings, key=len)
+        assert not _OTHER_TIME_METAVAR.match(str(a.metavar or "")), (
+            tool, flag, a.metavar)
+        timed = (flag.endswith("-ms") or a.metavar in TIME_METAVARS
+                 or flag not in _TIME_IN_HELP_ONLY
+                 and _TIME_HELP.search(a.help or ""))
+        assert not timed or a.metavar in TIME_METAVARS, (tool, flag, a.metavar)
 
 
 @pytest.mark.parametrize("tool", sorted(EXTERNAL_CONTRACT))
