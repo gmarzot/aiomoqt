@@ -229,11 +229,16 @@ async def test_ending_the_fanouts_leaves_every_viewer_on_its_lane():
 async def test_in_step(state, in_step):
     """For group 5: nothing outstanding but live items of earlier groups,
     and no byte bound."""
-    lane = SendLane(SimpleNamespace(session=None), max_bytes=0)
+    lane = SendLane(SimpleNamespace(session=None, tx_queued=lambda _f=None: 0))
+    for item in state.pop("items", ()):
+        if item[0].__class__ is str:
+            lane._put(item)
+        else:
+            lane.offer((*item, None, 0, b"", None, False, None, False))
+    lane.bound = 0
     for name, value in state.items():
         setattr(lane, name, value)
     assert lane.in_step(5) is in_step
-    lane.items = []
     lane.stop()
     await asyncio.sleep(0)
 

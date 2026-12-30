@@ -1533,6 +1533,10 @@ class SendLane:
     # `floor` as set by the lane, -1 for none: _run discards objects below
     # it, ones _drop_below left behind a later group's.
     _discard_below = -1
+    # Control items queued; the newest group queued since the queue was
+    # last empty, -1 for none. in_step() reads them.
+    _controls = 0
+    _newest = -1
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1646,13 +1650,15 @@ class SendLane:
     def in_step(self, group_id: int) -> bool:
         """The peer can take an object of `group_id` ahead of the lane:
         nothing is outstanding but live items of earlier groups, there is
-        no byte bound, and it has not fallen behind within its deadline."""
+        no byte bound, and it has not fallen behind within its deadline.
+        Read from counters, not the queue: a replay's end markers follow
+        its objects, and a group queued since the queue was last empty
+        counts as outstanding."""
         floor = self.floor
         return (not self.busy and not self.bound
                 and (floor is None or floor <= group_id)
-                and not (self.items and any(
-                    it[0].__class__ is str or it[0] >= group_id or not it[2]
-                    for it in self.items))
+                and not (self.items and (self._controls or self.replay_bytes
+                                         or self._newest >= group_id))
                 and not (self._cold_until
                          and self._cold_until > time.monotonic()))
 
@@ -1669,6 +1675,7 @@ class SendLane:
 
     def _put(self, item) -> None:
         self.items.append(item)
+        self._controls += 1
         self._wake.set()
 
     def offer(self, item) -> bool:
@@ -1728,6 +1735,8 @@ class SendLane:
                         self.bytes += cost
                     else:
                         self.replay_bytes += cost
+                if gid > self._newest:
+                    self._newest = gid
                 self.items.append(item)
                 self._held = item
                 asyncio.get_running_loop().call_soon(self._release_held, item)
@@ -1743,6 +1752,8 @@ class SendLane:
                 self.bytes += cost
             else:
                 self.replay_bytes += cost
+        if gid > self._newest:
+            self._newest = gid
         self.items.append(item)
         self._wake.set()
         if live and self._over(item):
@@ -1875,12 +1886,12 @@ class SendLane:
             gid = items[0][0]
             if gid.__class__ is str:
                 item = items.popleft()
-                if not (resets and gid == "RESET_GROUP"
-                        and (item[1] or 0) < floor):
-                    if held is None:
-                        held = [item]
-                    else:
-                        held.append(item)
+                if resets and gid == "RESET_GROUP" and (item[1] or 0) < floor:
+                    self._controls -= 1
+                elif held is None:
+                    held = [item]
+                else:
+                    held.append(item)
                 continue
             if gid >= floor:
                 break
@@ -1922,6 +1933,7 @@ class SendLane:
         if not self._cut:
             self._cut = True
             self.items.appendleft(_CUT)
+            self._controls += 1
             self._wake.set()
         if not self.shedding:
             self.shedding = True
@@ -1960,6 +1972,8 @@ class SendLane:
         self.stopped = True
         lost = self.objects > 0 or self.busy
         self.items.clear()
+        if self._controls:
+            self._controls = 0
         self.bytes = self.replay_bytes = self.objects = self.tx_bytes = 0
         self._wake.set()
         if self.task is not asyncio.current_task():
@@ -2080,6 +2094,8 @@ class SendLane:
                 items = self.items
                 if not items:
                     self.shedding = False
+                    if self._newest != -1:
+                        self._newest = -1
                     self._wake.clear()
                     await self._wake.wait()
                     woke = True
@@ -2091,6 +2107,7 @@ class SendLane:
                 item = items.popleft()
                 gid = item[0]
                 if gid.__class__ is str:
+                    self._controls -= 1
                     if gid == "END_TRACK":
                         await self._end_track(item[1])
                     elif not self._control(item):
@@ -2135,6 +2152,8 @@ class SendLane:
                     end = items.popleft()
                     if end[0].__class__ is not str:
                         self._uncount(end)
+                    else:
+                        self._controls -= 1
                 self.busy = True
                 try:
                     sent = (writer.send(item) if end is None
