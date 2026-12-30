@@ -4325,11 +4325,9 @@ class _MOQTSessionMixin:
               reason_phrase: str = ""
         ) -> None:
         """Session Protocol Close"""
-        if self._close_err is None and self._is_wt:
-            # No SESSION_CLOSED event follows a WT close of ours: run the
-            # close teardown here; it calls back in.
-            self._close_session(error_code, reason_phrase)
-            return
+        # No SESSION_CLOSED event follows a WT close of ours: the close
+        # teardown runs here, after the transport close is under way.
+        teardown = self._close_err is None and self._is_wt
         if self._close_err is not None:
             error_code, reason_phrase = self._close_err
         self._log_close(error_code, reason_phrase, True)
@@ -4384,10 +4382,14 @@ class _MOQTSessionMixin:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and graceful:
-            loop.call_soon(parent_close)
-        else:
-            parent_close()
+        try:
+            if loop is not None and graceful:
+                loop.call_soon(parent_close)
+            else:
+                parent_close()
+        finally:
+            if teardown:
+                self._close_session(error_code, reason_phrase, transmit=False)
 
     async def async_closed(self) -> bool:
         if not self._moqt_session_closed.done():
