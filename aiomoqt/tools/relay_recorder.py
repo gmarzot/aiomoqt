@@ -35,6 +35,12 @@ ROWS_PER_LOOK = 64
 # Entries a cache of shown addresses or namespace texts keeps.
 CACHE_ENTRIES = 4096
 
+# picoquic's path RTTs (µs) as columns in ms.
+_PATH_MS = {"rtt": "rtt_ms", "rtt_min": "rtt_min_ms", "rtt_max": "rtt_max_ms"}
+_PATH_MS_AT = tuple(i for i, k in enumerate(PATH_KEYS) if k in _PATH_MS)
+# The sessions table's columns for PATH_KEYS, in order.
+PATH_COLUMNS = tuple(_PATH_MS.get(k, k) for k in PATH_KEYS)
+
 RELAY = Table("relay", (
     ("lane_bytes", "q"), ("fetches", "q"), ("fetch_cache_bytes", "q"),
     ("fetch_upstream_bytes", "q"), ("cache_efficiency", "d"),
@@ -59,7 +65,7 @@ SESSIONS = Table("sessions", (
     ("subscribing", "q"), ("dgram_drops", "q"), ("reports_too_fast", "q"),
     ("reports_too_big", "q"), ("reports_paused", "q"), ("ended", "?"),
     ("error_code", "q"), ("reason", "s"),
-    *((k, "q") for k in PATH_KEYS)))
+    *((c, "d" if c != k else "q") for c, k in zip(PATH_COLUMNS, PATH_KEYS))))
 TRACKS = Table("tracks", (
     ("ident", "q"), ("namespace", "S"), ("name", "s"), ("created", "d"),
     ("bytes_in", "q"), ("bytes_out", "q"), ("objects_in", "q"),
@@ -76,7 +82,7 @@ TRACKS = Table("tracks", (
     ("paused", "?"), ("active", "?"), ("peak", "q"), ("fetches", "q"),
     ("fetch_cache_bytes", "q"), ("fetch_upstream_bytes", "q"),
     ("largest_group", "q"), ("largest_object", "q"), ("cache_groups", "q"),
-    ("cache_seconds", "d"), ("cache_bytes", "q"), ("gone", "?")))
+    ("cache_s", "d"), ("cache_bytes", "q"), ("gone", "?")))
 SUBSCRIPTIONS = Table("subscriptions", (
     ("track", "q"), ("sid", "q"), ("n", "q"), ("request_id", "q"),
     ("forward", "?"), ("priority", "q"), ("group_order", "q"),
@@ -86,14 +92,14 @@ SUBSCRIPTIONS = Table("subscriptions", (
     ("queued", "q"), ("sent_objects", "q"), ("sent_bytes", "q"),
     ("objects_sent", "q"), ("bytes_sent", "q"), ("largest_group", "q"),
     ("largest_object", "q"), ("dropped_payload", "q"),
-    ("expired_payload", "q"), ("stall_time", "d"), ("streams_opened", "q"),
+    ("expired_payload", "q"), ("stall_time_s", "d"), ("streams_opened", "q"),
     ("streams_reset", "q"), ("publisher_priority", "q"),
     ("datagrams", "?"), ("subgroups", "?")))
 FEEDS = Table("feeds", (
     ("track", "q"), ("session", "q"), ("addr", "s"), ("serving", "?"),
     ("won", "q"), ("copies", "q"), ("lag_ms", "d")))
 LINKS = Table("links", (
-    ("kind", "s"), ("ref", "q"), ("n", "q"), ("state", "s"), ("rtt", "d"),
+    ("kind", "s"), ("ref", "q"), ("n", "q"), ("state", "s"), ("rtt_ms", "d"),
     ("bytes_sent", "q"), ("bytes_received", "q")))
 NAMESPACES = Table("namespaces", (("namespace", "S"), ("format", "s")))
 HOLDERS = Table("holders", (("namespace", "q"), ("sid", "q")))
@@ -353,7 +359,10 @@ class Recorder:
             (sid, n, report_n, listed, since, transport, draft, a, uid,
              relay_peer, namespaces, subscribing, drops, fast, big,
              paused, end, code, reason) = rec[:19]
-            path = rec[19:]
+            path = list(rec[19:])
+            for i in _PATH_MS_AT:
+                v = path[i]
+                path[i] = NAN if v is None else v / 1000
             if None in path:
                 path = [NI if v is None else v for v in path]
             add((sid, NI if n is None else n,
@@ -396,7 +405,7 @@ class Recorder:
                 t.fetch_cache_bytes, t.fetch_upstream_bytes,
                 NI if largest is None else largest[0],
                 NI if largest is None else largest[1], t.cache_groups,
-                t.cache_seconds, t.cache_bytes, i >= live))
+                t.cache_s, t.cache_bytes, i >= live))
         rows.end()
         yield
 
@@ -441,7 +450,8 @@ class Recorder:
         rows = m.table(LINKS)
         for ln in sample.links:
             ref = ln.ref if isinstance(ln.ref, int) else None
-            rows.add((text(ln.kind), ref, ln.n, text(ln.state), ln.rtt,
+            rows.add((text(ln.kind), ref, ln.n, text(ln.state),
+                      NAN if ln.rtt is None else ln.rtt * 1000,
                       ln.bytes_sent, ln.bytes_received))
         rows.end()
 

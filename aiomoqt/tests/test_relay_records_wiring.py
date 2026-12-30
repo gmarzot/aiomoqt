@@ -19,7 +19,8 @@ from aiomoqt.relay_records import rows
 from aiomoqt.relay_sinks import FileSink, InlineRunner
 from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.tools.relay_sampler import PATH_KEYS, RelaySampler
+from aiomoqt.tools.relay_recorder import PATH_COLUMNS
+from aiomoqt.tools.relay_sampler import RelaySampler
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import MOQTRequestError, SessionCloseCode
 from aiomoqt.utils.logger import get_log_level, set_log_handler, set_log_level
@@ -253,7 +254,7 @@ async def test_a_relay_records_its_sessions_tracks_and_reports(
         assert track["owner"] == spub["sid"] and track["subscribers"] == 1
         assert s["request_id"] == subscribes[name]
         assert s["lane"] is True and s["forward"] is True
-    assert sviewer["rtt"] > 0 and sviewer["addr"] == "127.0.0.0/24"
+    assert sviewer["rtt_ms"] > 0 and sviewer["addr"] == "127.0.0.0/24"
     # Clients' reports as served, with the session's ids.
     bodies = [b.decode() for b in served[next(iter(served))]]
     assert [x["body"] for x in reports] == bodies[:len(reports)]
@@ -328,12 +329,12 @@ async def test_a_closing_session_gets_one_final_row(use_quic, closer,
     assert (final["reports_too_fast"], final["reports_too_big"],
             final["reports_paused"]) == (0, 1, 0)
     if closer == "relay":
-        assert final["rtt"] > 0
+        assert final["rtt_ms"] > 0
         assert final["bytes_received"] >= live["bytes_received"] > 0
     else:
         # None left after the peer's close: those of the previous sample.
-        assert final["rtt"] > 0
-        assert all(final[k] == live[k] for k in PATH_KEYS)
+        assert final["rtt_ms"] > 0
+        assert all(final[k] == live[k] for k in PATH_COLUMNS)
     (other,) = _of(tables[at], pub_uid)
     assert (other["ended"], other["error_code"], other["reason"]) == (
         False, None, None)

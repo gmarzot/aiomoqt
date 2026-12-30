@@ -10193,7 +10193,7 @@ class _Status:
                                else round((up + down) / 2, 1)),
                 "largest": list(t.largest) if t.largest else None,
                 "cache_groups": t.cache_groups,
-                "cache_s": t.cache_seconds,
+                "cache_s": t.cache_s,
                 "cache_bytes": t.cache_bytes,
                 "state": _track_state(t, t.bytes_in > p_in),
                 "active": t.active,
