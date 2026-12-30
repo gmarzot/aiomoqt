@@ -9,8 +9,8 @@ a relay and aiomoqt-mcp-connect gives it to stdio hosts. Three acts:
   2. two stdio hosts, each behind its own aiomoqt-mcp-connect and key file,
      send JSON-RPC id 1 with the same progress token; each gets only its own
      progress and result;
-  3. a client drops its session mid-call, reconnects and gets what it
-     missed from the relay; the server ran the call once.
+  3. a client drops its session mid-call, reconnects and asks for what
+     it missed with a fill; the server ran the call once.
 
     python -m aiomoqt.examples.mcp_example            # in-process relay, WT
     python -m aiomoqt.examples.mcp_example -Q -p 4456 # in-process, raw QUIC
@@ -250,7 +250,7 @@ class Demo:
         self.check(len(progress) == seen and not call.done(),
                    "act 3: the call went on without a session")
         await client.reconnect(await self.session())
-        print("  client  reconnected: the relay sends what it missed")
+        print("  client  reconnected: asks for what it missed with a fill")
         resp = await call
         print(f"  client  <- result {text_of(resp)!r}")
         after = call_no(await client.call(tool_call(3, "echo", text="b")))

@@ -3,6 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - `aiomoqt/examples/mcp_example.py`: an unmodified stdio MCP server (`mcp_stdio_server.py`), two stdio hosts and one relay through the stdio bridges, in three checked acts.
+- A fill asked for with `request_update()` on a subscription the peer started with PUBLISH (d20+) is admitted under the update's Request ID, awaited by `await_fetch_done()` and counted toward PUBLISH_DONE; the session refused its stream as a fetch for an unknown request.
 - `McpMoqtServer` through a relay SUBSCRIBEs to a client's request track that its SUBSCRIBE_TRACKS gets PUBLISH_SKIPPED for, and answers its requests (MCP over MoQT §4.2), which went unanswered; `A2aAgent` tracks take PACE §8.5's tiers as publisher and subscriber priority, 80 for requests and responses and 112 for tasks, where all were 16 (subscribed at 128).
 - Closed sessions, ended tracks and refused PUBLISHes are freed without a GC pass: a WebTransport session closed by its own side runs the close teardown, as over raw QUIC (its awaited requests fail at once); an ended `produce()` track lets go of its subscriber priority, fanout links and request handlers.
 - aiomoqt-relay's `.session/analytics` keeps to the session's own data: only `session`, `transport`, `requests`, `outbound-track`, `inbound-track` and `subscription` sets; `inbound-track` counts only while the session has been the track's one feed (another publisher's objects and copies showed in them); set ids carry a random token for the session instead of the relay's session number; no `peerReporterId`.

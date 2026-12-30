@@ -234,7 +234,7 @@ aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_
 aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
 ```
 
-**MCP demo.** `python -m aiomoqt.examples.mcp_example` runs an unmodified stdio MCP server ([`mcp_stdio_server.py`](aiomoqt/examples/mcp_stdio_server.py), standard library only), two stdio hosts and an in-process relay, and prints three acts: a tool call sent before the server exists, answered once the bridge starts; two hosts that both send JSON-RPC id 1 with the same progress token and each get only their own progress; and a client that drops its session mid-call, reconnects and gets what it missed, with the call run once. It exits non-zero unless every act produced what it should. The same with a relay and a bridge of your own, in three terminals:
+**MCP demo.** `python -m aiomoqt.examples.mcp_example` runs an unmodified stdio MCP server ([`mcp_stdio_server.py`](aiomoqt/examples/mcp_stdio_server.py), standard library only), two stdio hosts and an in-process relay, and prints three acts: a tool call sent before the server exists, answered once the bridge starts; two hosts that both send JSON-RPC id 1 with the same progress token and each get only their own progress; and a client that drops its session mid-call, reconnects and gets what it missed by a fill from where it stopped, with the call run once. It exits non-zero unless every act produced what it should. The same with a relay and a bridge of your own, in three terminals:
 
 ```bash
 aiomoqt-relay --port 4443 --cert certs/cert.pem --key certs/key.pem

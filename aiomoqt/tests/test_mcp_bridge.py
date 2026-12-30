@@ -214,6 +214,8 @@ def test_mcp_example_runs_all_three_acts(use_quic, tmp_path):
     assert lines[-2:] == [
         "8 progress notifications in order; the server ran the call 1 "
         "time(s)", "all three acts passed"]
+    assert "client  reconnected: asks for what it missed with a fill" in lines
+    assert "rejecting: fetch stream" not in p.stdout + p.stderr
 
 
 async def _run(*argv):
