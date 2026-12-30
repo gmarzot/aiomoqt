@@ -3272,7 +3272,6 @@ class _RelayedTrack(FanoutTrack):
                 continue
             if lost:
                 self._ds_remove(d)
-                self._ds_ver += 1
                 self._hold_priority(d, release=True)
                 self._end(d, SubscribeDoneCode.INTERNAL_ERROR,
                           StreamResetCode.INTERNAL_ERROR, reason)
@@ -3355,7 +3354,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
                   StreamResetCode.TOO_FAR_BEHIND, reason)
@@ -3401,7 +3399,6 @@ class _RelayedTrack(FanoutTrack):
                 self._close_streams(d.session, StreamResetCode.CANCELLED)
             self._hold_priority(d, release=True)
         self._ds_clear()
-        self._ds_ver += 1
         self._fanout_hist.clear()
         for k in [k for k in self._streams if k[0] not in draining]:
             self._streams.pop(k, None)
@@ -3597,7 +3594,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
             if self._queued(d):
                 d.lane.finish(SubscribeDoneCode.SUBSCRIPTION_ENDED,
@@ -4048,7 +4044,6 @@ class _RelayedTrack(FanoutTrack):
             # A joining FETCH from this subscriber backfills to here.
             d.joined_at = self.largest
         self._ds_append(d)
-        self._ds_ver += 1
         self._peak_subs = max(self._peak_subs, len(self.downstream))
         if replay:
             d.replaying = True
@@ -4067,10 +4062,13 @@ class _RelayedTrack(FanoutTrack):
             d.priority = priority
             self._hold_priority(d)
 
+    # Every change to `downstream` goes through these four, which bump
+    # _ds_ver.
     def _ds_append(self, d) -> None:
         self.downstream.append(d)
         self._ds_of.setdefault(id(d.session), []).append(d)
         _ds_held[id(d.session)] += 1
+        self._fanout_ds_changed(added=d)
 
     def _ds_unlist(self, d) -> None:
         """Take `d` out of `downstream`, found by bisecting on its seq."""
@@ -4088,12 +4086,14 @@ class _RelayedTrack(FanoutTrack):
         if not mine:
             del self._ds_of[id(d.session)]
         _release(_ds_held, d.session)
+        self._fanout_ds_changed(removed=(d,))
 
     def _ds_clear(self) -> None:
         for d in self.downstream:
             _release(_ds_held, d.session)
         self.downstream.clear()
         self._ds_of.clear()
+        self._ds_ver += 1
 
     def _ds_drop_session(self, session) -> bool:
         """Remove the session's entries; False when it had none."""
@@ -4103,6 +4103,7 @@ class _RelayedTrack(FanoutTrack):
         for d in mine:
             self._ds_unlist(d)
         _release(_ds_held, session, len(mine))
+        self._fanout_ds_changed(removed=mine)
         return True
 
     def _hold_priority(self, d, release=False) -> None:
@@ -4159,8 +4160,7 @@ class _RelayedTrack(FanoutTrack):
             for task in list(d.fills):
                 task.cancel()
             self._hold_priority(d, release=True)
-        if self._ds_drop_session(session):
-            self._ds_ver += 1
+        self._ds_drop_session(session)
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
@@ -7304,7 +7304,6 @@ def _update_filters(session, msg, track, d) -> bool:
             retry_interval=0, reason=why))
         if d in track.downstream:
             track._ds_remove(d)
-            track._ds_ver += 1
             track._hold_priority(d, release=True)
         track._end(d, SubscribeDoneCode.UPDATE_FAILED, None, why)
         return False
