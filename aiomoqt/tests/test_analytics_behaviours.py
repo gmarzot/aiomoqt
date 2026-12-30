@@ -940,14 +940,21 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
 
 
 def _ends_once(reports):
-    """The last report ends every set, with the session closed; no report
-    before it ends any."""
-    *before, last = reports
-    assert before and last['sets']
-    assert all(s.get('ended') for s in last['sets']), last['sets']
-    assert {s['state'] for s in last['sets'] if s['type'] == 'session'} == {
-        'closed'}
-    assert not any(s.get('ended') for r in before for s in r['sets'])
+    """Each set ends once and is not reported after its final, as a set
+    whose entity ends mid-run may; the session's ends in the last report,
+    closed, and that report ends every set it has."""
+    ended = {}
+    for i, r in enumerate(reports):
+        for s in r['sets']:
+            assert s['id'] not in ended, (s['id'], ended[s['id']], i)
+            if s.get('ended'):
+                ended[s['id']] = i
+    last = len(reports) - 1
+    assert last > 0 and reports[-1]['sets']
+    assert all(s.get('ended') for s in reports[-1]['sets'])
+    sessions = [s for s in reports[-1]['sets'] if s['type'] == 'session']
+    assert [s['state'] for s in sessions] == ['closed']
+    assert ended[sessions[0]['id']] == last
 
 
 def _never_ended(reports):
