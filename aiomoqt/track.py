@@ -1980,9 +1980,10 @@ class PublishedTrack(Track):
         reply: (start, last, end), each (group, object). `start` and
         `last` bound the objects read from the history, inclusive; `end`
         is FETCH_OK's End Location as the last Object plus one on every
-        draft (object 0, the whole group, at d16 and d18 only). Raise
-        FetchRefused to answer REQUEST_ERROR; any other exception answers
-        INTERNAL_ERROR.
+        draft (object 0, the whole group, at d16 and d18 only). An empty
+        range (d16/d18 End equal to Start) is `end` == `start`, `last`
+        before it: FETCH_OK and no objects. Raise FetchRefused to answer
+        REQUEST_ERROR; any other exception answers INTERNAL_ERROR.
 
         Override to apply your own rules. `msg` carries the negotiated
         draft's fields (session.negotiated_draft); the default resolves
@@ -2011,6 +2012,9 @@ class PublishedTrack(Track):
         end = (msg.end_group or 0, msg.end_object or 0)
         # End Location is the last object plus one; object 0 = whole group.
         last = (end[0], 1 << 62) if end[1] == 0 else (end[0], end[1] - 1)
+        if end == start and end[1]:
+            # §10.12.3: End may equal Start, a range of no objects.
+            return start, last, end
         if last < start:
             raise FetchRefused(RequestErrorCode.INVALID_RANGE,
                                "end before start")
@@ -2050,7 +2054,8 @@ class PublishedTrack(Track):
                 raise FetchRefused(RequestErrorCode.NOT_SUPPORTED,
                                    "track keeps no object history")
             start, last, end = self._fetch_range(session, msg)
-            if start > last:
+            empty = end == start and last < start
+            if start > last and not empty:
                 raise FetchRefused(RequestErrorCode.INVALID_RANGE,
                                    "start after the joining location")
             if session._profile.fetch_location_filter and not end[1]:
@@ -2071,7 +2076,7 @@ class PublishedTrack(Track):
                  else GroupOrder.ASCENDING)
         timed_out = (session._profile.fetch_timed_out_range
                      and D20ParamType.FILL_TIMEOUT in (msg.parameters or {}))
-        objects = self._history.fetch(
+        objects = [] if empty else self._history.fetch(
             start, last, session,
             descending=order == GroupOrder.DESCENDING,
             lost_marker=(FETCH_FLAGS_END_TIMED_OUT if timed_out

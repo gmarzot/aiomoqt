@@ -440,6 +440,38 @@ async def test_a_whole_group_fetch_of_an_evicted_group_completes(use_quic,
 
 @requires_certs
 @_TRANSPORTS
+@pytest.mark.parametrize("draft", [16, 18])
+async def test_an_end_equal_to_the_start_is_an_empty_range(use_quic, draft):
+    # §10.12.3: End is the last Object plus one and may equal Start.
+    async with _loopback(_port(13 + (draft == 18), use_quic), use_quic,
+                         draft=draft) as (tracks, rx, fetched):
+        for name in _SIZES:
+            ok, objs = await _fetch(rx, fetched, rx.fetch(
+                _NS, name, start_group=1, start_object=2, end_group=1,
+                end_object=2, wait_response=True))
+            assert objs == []
+            assert (ok.largest_group_id, ok.largest_object_id) == (1, 2)
+            assert not ok.end_of_track
+            # End before Start is still refused.
+            assert await _refusal(rx.fetch(
+                _NS, name, start_group=1, start_object=2, end_group=1,
+                end_object=1, wait_response=True)) \
+                == RequestErrorCode.INVALID_RANGE
+            # One past Start is its one object.
+            ok, objs = await _fetch(rx, fetched, rx.fetch(
+                _NS, name, start_group=1, start_object=2, end_group=1,
+                end_object=3, wait_response=True))
+            assert _locations(objs) == [(1, 2)]
+            # End object 0 is still the whole group, also from its start.
+            ok, objs = await _fetch(rx, fetched, rx.fetch(
+                _NS, name, start_group=1, start_object=0, end_group=1,
+                end_object=0, wait_response=True))
+            assert _locations(objs) == [(1, o) for o in range(_GROUP)]
+        assert rx._close_err is None
+
+
+@requires_certs
+@_TRANSPORTS
 @pytest.mark.parametrize("draft", [16, 18, 22])
 async def test_a_track_without_history_refuses_fetch(use_quic, draft):
     port = _port(10 + [16, 18, 22].index(draft), use_quic)
