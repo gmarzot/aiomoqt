@@ -12,7 +12,9 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.examples import join_example, pub_example, sub_example
+from aiomoqt.messages.subscribe import Subscribe
 from aiomoqt.moq_fabric import FabricNode
+from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port
 from aiomoqt.tests.test_bench_delivery_timeout import (  # noqa: F401
@@ -25,6 +27,7 @@ from aiomoqt.types import ParamType
 
 _QUIC = pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 _SUBGROUP = 0x06
+_RENDEZVOUS_TIMEOUT = 0x04
 _TIMEOUT = 300
 
 
@@ -60,18 +63,33 @@ async def test_sub_example_asks_for_it(use_quic, ms, tables, monkeypatch):  # no
 
 @requires_certs
 @_QUIC
+@pytest.mark.parametrize("draft", [18, 22])
 @pytest.mark.parametrize("ms", [_TIMEOUT, 0], ids=["flag", "default"])
-async def test_join_example_asks_for_it(use_quic, ms, tables, monkeypatch):  # noqa: F811
+async def test_join_example_asks_for_it(use_quic, draft, ms, tables,  # noqa: F811
+                                        monkeypatch):
+    """Its SUBSCRIBE carries the delivery timeouts asked for and no
+    parameter 0x04, RENDEZVOUS_TIMEOUT from d18 (MAX_CACHE_DURATION is
+    the publisher's Track Property, never a SUBSCRIBE parameter)."""
     monkeypatch.setattr(join_example, "args",
                         SimpleNamespace(keylogfile=None), raising=False)
-    async with _Rig(use_quic) as rig:
+    sent = []
+    real = _MOQTSessionMixin._send_request
+
+    def recorded(self, request_id, msg):
+        if self._is_client and isinstance(msg, Subscribe):
+            sent.append({int(k): v for k, v in (msg.parameters or {}).items()})
+        return real(self, request_id, msg)
+    monkeypatch.setattr(_MOQTSessionMixin, "_send_request", recorded)
+    async with _Rig(use_quic, draft) as rig:
         task = asyncio.create_task(join_example.main(
             "localhost", rig.port, "/", _NS, "video", use_quic, False,
-            insecure=True, draft=rig.draft, delivery_timeout_ms=ms))
+            insecure=True, draft=draft, delivery_timeout_ms=ms))
         try:
             assert await _until(lambda: _timeouts(rig) == {(ms, ms)})
         finally:
             await _stopped(task)
+    (params,) = sent
+    assert _RENDEZVOUS_TIMEOUT not in params, params
 
 
 @requires_certs

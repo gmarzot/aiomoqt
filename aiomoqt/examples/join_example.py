@@ -85,7 +85,6 @@ async def main(host: str, port: int, path: str, namespace: str, track_name: str,
                     namespace=namespace,
                     track_name=track_name,
                     parameters={
-                        ParamType.MAX_CACHE_DURATION: 100,
                         ParamType.AUTH_TOKEN: b"auth-token-123",
                         **delivery_timeout_params(session, delivery_timeout_ms),
                     },
