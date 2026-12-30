@@ -1,5 +1,6 @@
-"""Track names of the A2A binding of draft-nandakumar-agentproto-pace-01
-(§4.1.2, §8.5): under a dialog, each agent publishes
+"""Track names of the A2A binding of draft-nandakumar-agentproto-pace
+(§4.1.2, §8.5; -02 is current, these sections unchanged from -01): under
+a dialog, each agent publishes
 
     (pace, dialogs, <dialog-id>, <agent-id>, a2a, request)  -- <request-id>
     (pace, dialogs, <dialog-id>, <agent-id>, a2a, response) -- <request-id>

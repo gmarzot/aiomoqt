@@ -18,7 +18,7 @@ object. Exit status: 1 when the subscriber got no objects or a bad
 payload (--verify-payload), 130 on a signal, else 0.
 
 Examples:
-  # publish into moqx-a; a MoQT subscriber elsewhere reads aiomoqt/t0
+  # publish into relay A; a MoQT subscriber elsewhere reads aiomoqt/t0
   moq-fabric-bench --peer 10.0.0.11 --role pub -s 1024 -g 30 -r 30 -t 60
 
   # subscribe through a relay, trace every object

@@ -208,7 +208,7 @@ def parse_args():
     parser.add_argument('--msfts', action='store_true',
                         help='With --ts: publish the TS packets unmodified '
                              'as one mpeg2ts track (draft-gregoire-moq-'
-                             'msfts-02, as moq2ts --unmodified), named '
+                             'msfts-02, unmodified carriage), named '
                              'program-<PAT program number>, or mux for a '
                              'multi-program stream (-T NAME prefixes it; '
                              '--msfts-track NAME replaces it), '
@@ -237,7 +237,7 @@ def parse_args():
                              'the longest recent gap between arrivals, so '
                              'a steady or frame-paced feed fills every '
                              f'object (default: {msfts.DEFAULT_PACKETS}, '
-                             '1316 bytes; moq2ts uses 348)')
+                             '1316 bytes)')
     parser.add_argument('--msfts-subgroup-ms', type=int, default=0,
                         metavar='N',
                         help='With --msfts: start a new subgroup, on its '

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""moq-fabric-probe: join a moq-fabric mesh (moqx, LAPS) as a leaf node.
+"""moq-fabric-probe: join a moq-fabric mesh as a leaf node.
 
 Dials each --peer over raw QUIC (ALPN moq-fabric) and, with -p, accepts
 peers' dials. Logs and records every node, announce, subscribe and SNS set

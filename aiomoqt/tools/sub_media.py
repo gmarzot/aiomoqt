@@ -23,17 +23,23 @@ Reads the catalog track, subscribes every media track it describes
   <out>/video.h264   Annex-B elementary stream (SPS/PPS injected from
                      the catalog/wire decoder config at keyframes);
                      <name>.h264 when several LOC video tracks
-  <out>/audio.wav    pcm-s16 with header from the catalog track entry
+  <out>/audio.aac    ADTS AAC (an mp4 or MPEG-TS source's audio)
+  <out>/audio.wav    pcm-s16 (the tone) with header from the catalog
+                     track entry
   <out>/<role>.mp4   fMP4 for CMAF and LOCMAF tracks (LOCMAF objects
                      rebuilt to CMAF chunks); <name>.mp4 when several
                      tracks share a role
   <out>/<name>.ts    the TS packets of an mpeg2ts (MSFTS) track
 
 On exit it prints one line per track: `name: N frames, R rejected`.
+It exits 1 when no object arrived on any track, unless interrupted.
 A catalog with isComplete, the publisher's end of the broadcast (msf-01
 §11.3), ends the run once the tracks' data has drained.
 
-Play them:  ffplay video.h264   /   ffplay audio.wav
+Play them:  ffplay video.h264   /   ffplay audio.aac (or audio.wav)
+
+-t N stops a run that writes files N + 5 s after its tracks are
+subscribed; --analyze and the mpeg2ts outputs stop at N.
 
 Live piping (--pipe sends that track's raw stream to stdout, status
 goes to stderr; the other track still writes to --out):
@@ -920,7 +926,7 @@ class _TsLane:
 async def _follow_timeline(session, namespace, catalog, lane,
                            name: str) -> None:
     """Feed lane the MSF media timeline of track `name`, if the catalog
-    has one (<name>.timeline, from pub_media or moq2ts): the publisher's
+    has one (<name>.timeline): the publisher's
     wall clock per group."""
     entry = next((t for t in catalog.tracks
                   if t.packaging == PACKAGING_MEDIA_TIMELINE
@@ -2474,6 +2480,7 @@ async def run(args):
             metrics.rebind(s)
 
     rc = 0
+    interrupted = False
     moved_to = contextlib.AsyncExitStack()
     urls = [args.url]
     opened = _closing(collectors, _listen(args, pub_feeds, _publisher_back)
@@ -2727,6 +2734,7 @@ async def run(args):
                 except asyncio.CancelledError:
                     # Ctrl-C: frame counts below still print.
                     asyncio.current_task().uncancel()
+                    interrupted = True
         except asyncio.TimeoutError:
             pass
         finally:
@@ -2782,6 +2790,13 @@ async def run(args):
             files += [os.path.basename(fh.name) for fh in writers.ts.values()]
             _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
                     f"play each with ffplay")
+        received = sum(writers.counts.values()) + sum(
+            getattr(t, 'objects_rejected', None) or 0
+            for t in sub.tracks.values())
+        if sub.tracks and not received and not interrupted:
+            _status(f"  FAIL: no objects delivered on "
+                    f"{', '.join(sorted(sub.tracks))}")
+            return 1
         return rc
 
 

@@ -1983,6 +1983,14 @@ class SendLane:
         self._exit()
         return lost
 
+    def release(self) -> None:
+        """Stop for good and let go of the writer and the owner's
+        callbacks, which refer back to the lane; its counts stay."""
+        self.stop()
+        self.on_sent = self.on_fatal = self.on_deadline = None
+        self.on_too_far_behind = None
+        self.writer = self._nowait = self._whole = None
+
     def _exit(self) -> None:
         if self._stalled:
             self._stalled = False

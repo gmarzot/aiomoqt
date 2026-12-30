@@ -252,15 +252,14 @@ def session_set(session, now_ms: int, setup_s: Optional[float] = None,
 
 
 def session_state(session) -> str:
-    """`closed`; `draining` once the server has sent GOAWAY, as either
-    end sees it; else `established`."""
+    """`closed`; `draining` once either end has sent GOAWAY on the
+    session; else `established`."""
     if getattr(session, '_close_err', None) is not None:
         return 'closed'
-    if getattr(session, '_is_client', False):
-        gone = getattr(session, 'goaway_received', None) is not None
-    else:
-        gone = getattr(session, '_goaway_sent', False)
-    return 'draining' if gone else 'established'
+    if (getattr(session, 'goaway_received', None) is not None
+            or getattr(session, '_goaway_sent', False)):
+        return 'draining'
+    return 'established'
 
 
 def lifetime_members(session) -> Dict[str, Any]:
@@ -756,11 +755,6 @@ class AnalyticsReporter(PublishedTrack):
         fut = None if sub is None else (
             sub.session._pending_requests.get(request_id))
         await super()._await_publish_reply(request_id, sub)
-        answer = None if sub is None else sub.answer
-        if (answer is not None and answer.done() and not answer.cancelled()
-                and answer.result() is not None):
-            # Its traceback holds this track: a cycle once refused.
-            answer.result().__traceback__ = None
         if fut is None or not fut.done() or fut.cancelled():
             return
         reply = fut.result()

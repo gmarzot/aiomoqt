@@ -271,19 +271,21 @@ class PendingCall:
 
 def accept_publish(session: Any, msg: Any, on_object: Callable, *,
                    on_done: Optional[Callable] = None,
-                   start_group: Optional[int] = None) -> None:
+                   start_group: Optional[int] = None,
+                   priority: int = 128) -> None:
     """Accept a peer's PUBLISH routed by register_publish_route(): its
     objects go to `on_object`, PUBLISH_DONE to `on_done`. `start_group`
     starts at that group's first object, which a relay serves from its
-    cache; None starts after the PUBLISH's Largest Location."""
+    cache; None starts after the PUBLISH's Largest Location. `priority`
+    is the subscriber priority."""
     alias = msg.track_alias
     session._track_aliases[alias] = msg.request_id
     session.register_object_handler(alias, on_object)
     if on_done is not None:
         session.register_publish_done_handler(msg.request_id, on_done)
     if start_group is None:
-        session.publish_ok(msg, forward=1)
+        session.publish_ok(msg, forward=1, priority=priority)
     else:
-        session.publish_ok(msg, forward=1,
+        session.publish_ok(msg, forward=1, priority=priority,
                            filter_type=FilterType.ABSOLUTE_START,
                            start_group=start_group, start_object=0)

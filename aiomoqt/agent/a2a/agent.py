@@ -1,6 +1,7 @@
 """An A2A agent in a PACE dialog over MoQT: the A2A binding of
-draft-nandakumar-agentproto-pace-01 §8.5, as written, without PACE's
-dialog layer (control operations, generations, invitations, authz).
+draft-nandakumar-agentproto-pace §8.5 (-02 is current; the sections used
+here are unchanged from -01), as written, without PACE's dialog layer
+(control operations, generations, invitations, authz).
 
 Every participant sends SUBSCRIBE_TRACKS for the dialog (§4.1.2) and so
 learns of its peers' tracks. A client publishes each request on its own
@@ -59,6 +60,11 @@ _LOCATION_FILTER = D20ParamType.LOCATION_FILTER
 _RENDEZVOUS_TIMEOUT = 0x04
 RENDEZVOUS_MS = 30_000
 DEFAULT_TIMEOUT_S = 60.0
+# PACE §5.3 tiers (§8.5), publisher and subscriber priority alike:
+# Interactive (64-95) for requests and responses, Standard Operations
+# (96-127) for task updates.
+PRIORITY_EXCHANGE = 80
+PRIORITY_TASK = 112
 # Longest wait for a response's streams after its PUBLISH_DONE.
 DONE_GRACE_S = 2.0
 
@@ -292,7 +298,8 @@ class A2aAgent:
     async def _send(self, request: Dict[str, Any]) -> _Exchange:
         rid = uuid.uuid4().hex.encode()
         ns, name = full_name(self.dialog_id, self.agent_id, REQUEST, rid)
-        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms)
+        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_EXCHANGE)
         ex = _Exchange(request, rid, track)
         self._exchanges[rid] = ex
         track.put(0, request)
@@ -358,7 +365,7 @@ class A2aAgent:
             if largest is None:
                 raise A2aError(f"task {task_id!r} has no state")
             ok = await session.fetch(
-                ns, name,
+                ns, name, subscriber_priority=PRIORITY_TASK,
                 location_filter=LocationFilter.absolute(
                     largest[0], 0, largest[0]),
                 on_object=lambda obj, *_: got.__setitem__(
@@ -383,7 +390,8 @@ class A2aAgent:
         live: asyncio.Queue = asyncio.Queue()
         filled: Dict[Tuple[int, int], bytes] = {}
         msg = session.subscribe(
-            ns, name, location_filter=LocationFilter.next_object(),
+            ns, name, priority=PRIORITY_TASK,
+            location_filter=LocationFilter.next_object(),
             parameters={_FILL: {_LOCATION_FILTER: LocationFilter.relative(1)},
                         _RENDEZVOUS_TIMEOUT: RENDEZVOUS_MS},
             on_object=lambda obj, _n, _ts, group, _sg: live.put_nowait(
@@ -463,7 +471,7 @@ class A2aAgent:
             session, msg,
             lambda obj, _n, _ts, _g, _sg: ex.feed(obj.object_id,
                                                   obj.payload or b""),
-            on_done=ex.publish_done)
+            on_done=ex.publish_done, priority=PRIORITY_EXCHANGE)
         # What the server sent before this PUBLISH_OK took effect.
         upd = session.request_update(msg.request_id, parameters={
             _FILL: {_LOCATION_FILTER: LocationFilter.absolute(
@@ -486,7 +494,8 @@ class A2aAgent:
             if request is not None:
                 asyncio.ensure_future(self._serve(peer, rid, request))
         accept_publish(session, msg, on_object,
-                       start_group=0 if cached else None)
+                       start_group=0 if cached else None,
+                       priority=PRIORITY_EXCHANGE)
 
     # -- server side ------------------------------------------------
 
@@ -495,6 +504,7 @@ class A2aAgent:
         task_id = task_id or uuid.uuid4().hex
         ns, name = full_name(self.dialog_id, self.agent_id, TASK, task_id)
         track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_TASK,
                           mapping=StreamMapping.PER_GROUP)
         task = A2aTask(track, task_id, context_id or uuid.uuid4().hex)
         self.tasks[task_id] = task
@@ -507,7 +517,8 @@ class A2aAgent:
     async def _serve(self, peer: bytes, rid: bytes,
                      request: Dict[str, Any]) -> None:
         ns, name = full_name(self.dialog_id, self.agent_id, RESPONSE, rid)
-        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms)
+        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_EXCHANGE)
         await track.publish()
         jid = request.get("id")
         ctx = RequestContext(self, peer, request, track)

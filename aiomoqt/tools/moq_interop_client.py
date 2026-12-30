@@ -90,7 +90,7 @@ def _is_refusal(code: int, compat: frozenset) -> bool:
     the subscribe probes: any code except INTERNAL_ERROR
     (0x0), which signals a server fault rather than a policy decision —
     unless the endpoint's compat declares 0 as its deliberate refusal
-    code (moq-rs / moq-dev / libquicr)."""
+    code."""
     if code != INTERNAL_ERROR_CODE:
         return True
     return (_compat_active(compat, "moq-rs")
@@ -642,8 +642,8 @@ async def test_subscribe_error(host, port, path, use_quic,
     Interop policy (default): any structured error (SUBSCRIBE_ERROR /
     REQUEST_ERROR, any code) is accepted as a valid "track not found"
     rejection — the assertion is that the relay refused; the exact code
-    is noted, not required (relays use non-spec codes, e.g. 404 for
-    moq-dev, 0 for moq-rs). A timeout or transport error still fails.
+    is noted, not required (relays use non-spec codes, e.g. 404 or
+    0). A timeout or transport error still fails.
     """
     moq_dev_compat = _compat_active(compat, "moq-dev")
     moq_rs_compat = _compat_active(compat, "moq-rs")
@@ -810,9 +810,9 @@ async def test_rendezvous_timeout(host, port, path, use_quic,
 
 async def _serve_forwarded_subscribe(session, msg):
     """Publisher-side handler: serve the relay's forwarded SUBSCRIBE so
-    forward-and-wait relays (e.g. moqtail) complete the downstream
-    SUBSCRIBE_OK. Mirrors loopback_bench's _on_subscribe and moq-rs's
-    serve loop — answer SUBSCRIBE_OK and generate the track. Eager relays
+    forward-and-wait relays complete the downstream SUBSCRIBE_OK.
+    Mirrors loopback_bench's _on_subscribe: answer SUBSCRIBE_OK and
+    generate the track. Eager relays
     that ack the subscriber directly never forward, so this stays unused
     for them."""
     track = PublishedTrack(

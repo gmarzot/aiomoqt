@@ -116,6 +116,11 @@ def report_session_uid(body: bytes) -> Optional[int]:
 
 # Sets a report builds itself; any other asked for comes from `sets`.
 _OWN_SETS = frozenset(("session", "transport", "requests"))
+# All a relay's reports to a session may hold: sets of that session
+# alone (draft-marzot-moq-relay-analytics, The Relay's View of a Session).
+RELAY_VIEW_SETS = frozenset(("session", "transport", "requests",
+                             "outbound-track", "inbound-track",
+                             "subscription"))
 
 
 class SessionNumbers:
@@ -165,6 +170,8 @@ class SessionAnalytics:
     # session_members(session): members the server adds to the session
     # set; one that is None is left out.
     session_members: Optional[Callable[[Any], Dict[str, Any]]] = None
+    # The reporter's displayName; None for none.
+    display_name: Optional[str] = None
     # Client: collector(uri, auth_info) -> (session, the stack that gives
     # it back) at a collection point a server's report request names; it
     # raises where the client's configuration forbids it. None: such a
@@ -202,6 +209,8 @@ class AnalyticsTrack(MetricsTrack):
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
         if serve.relay:
             self.reporter["relay"] = True
+        if serve.display_name:
+            self.reporter["displayName"] = serve.display_name
         number = serve.session_number
         self.n = ((number(session) if number is not None else None)
                   or serve.numbers(session))
@@ -385,8 +394,13 @@ class AnalyticsTrack(MetricsTrack):
         self._group = max(now_ms, self._group + 1)
         if self._final is not None:
             final_sets(sets, *self._final)
+        # One sequence for the session's reports, whichever track carries
+        # them; a report built and not sent leaves a gap.
+        seq = self.sent = max(self.sent, getattr(session, "_analytics_next",
+                                                 0))
+        session._analytics_next = seq + 1
         report = {"version": REPORT_VERSION, "reporter": self.reporter,
-                  "generatedAt": now_ms, "sequence": self.sent}
+                  "generatedAt": now_ms, "sequence": seq}
         # Every report is complete, so each carries the request.
         if session.report_request is not None:
             report["reportRequest"] = session.report_request
@@ -420,6 +434,10 @@ class AnalyticsTrack(MetricsTrack):
             if wanted is not None:
                 more = [s for s in more if s["type"] in wanted]
             sets += more
+        if self._serve.relay:
+            # The client's own reporter id, echoed.
+            own.pop("peerReporterId", None)
+            sets = [s for s in sets if s["type"] in RELAY_VIEW_SETS]
         return sets
 
 

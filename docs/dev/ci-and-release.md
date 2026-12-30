@@ -53,7 +53,8 @@ test with at least two tracks on one session, over raw QUIC and WebTransport
 - `ci.yml` (pull requests, push to main): `pin-guard`; `lint` (ruff); `types` (ty, report only);
   `core` = unit + integration on the full
   matrix, macOS adding `--skip-suite loopback-fetch` (the native QUIC close stalls ~10 s on an
-  un-drained fetch stream); `multi-proc` = `pub_server` against `sub_bench`; `peer-interop` =
+  un-drained fetch stream); `srt-input` = `pub_media --ts srt://` against an FFmpeg with SRT
+  (`test_srt_input.py`); `multi-proc` = `pub_server` against `sub_bench`; `peer-interop` =
   cloudflare `moq-rs` plus the `ghcr.io/openmoq/moqx` image; `microbenchmark`
   (continue-on-error).
 - `moq-conformance.yml` (push to `gmarzot-*` dev branches, dispatch): moxygen's moq-test client
@@ -102,6 +103,6 @@ the cases and limits, `run.py` runs them, `report.py` gives pass, worse or uncle
    its tracking PR.
 
 Versions: setuptools_scm describes from the last final tag (rc, a and b tags are ignored) with
-`release-branch-semver`, so a dev build reports the next minor, e.g. `0.14.0.devN` after 0.13.3;
+`release-branch-semver`, so a dev build reports the next minor, e.g. `0.15.0.devN` after 0.14.1;
 N is not meaningful. Release tags sit on squash commits that are not ancestors of the dev
 branch: check releases with `git diff <commit> <tag>`, not ancestry.
