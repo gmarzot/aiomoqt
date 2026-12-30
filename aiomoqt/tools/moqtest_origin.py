@@ -4,10 +4,10 @@
 A moq-test track is a deterministic function of its 16-field namespace
 tuple, so an origin can compute any group, object, or range on demand —
 no relay, no cache, no fan-out. This makes the plain aiomoqt server-role
-API the SUT for moxygen's moqtest_client (subscribe modes; publish mode
-needs aiomoqt-relay).
+API the SUT for a moq-test conformance client (subscribe modes; publish
+mode needs aiomoqt-relay).
 
-Parameter tuple (mirrors moxygen moqtest/Utils.cpp):
+Parameter tuple:
   [0]  "moq-test-00"
   [1]  forwarding preference 0-3 (subgroup-per-group / per-object /
        two-subgroups / datagram)
