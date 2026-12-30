@@ -165,6 +165,10 @@ SIGUSR1.
 
 ## Known traps
 
+- Time units: `timeout=` and `interval=` (and names ending in `_timeout`/`_interval`) are float
+  seconds, `session.goaway(timeout=)` included; other time keywords say their unit (`repair_ms`,
+  `delivery_timeout_ms`, `grace_s`). Draft-defined names keep the draft's ms
+  (`object_delivery_timeout`, `MOQTRequestError.retry_interval`). Tool flags show `MS` or `SECONDS`.
 - TLS: clients verify the relay's certificate by default. A self-signed relay needs `-k` /
   `verify_tls=False`; a private CA goes in `ca_file=`.
 - Mutual TLS: `MOQTServer(client_ca=)` refuses clients without a certificate it signed
