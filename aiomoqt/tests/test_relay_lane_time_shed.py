@@ -412,7 +412,7 @@ async def test_the_shed_warning_states_the_time_behind(lanes, caplog):
     warn = [r.getMessage() for r in caplog.records
             if r.levelno == logging.WARNING and "resetting" in r.getMessage()]
     assert len(warn) == 1, warn
-    assert re.search(r"queue age \d+\.\d\d s \(delivery timeout 5\.0 s\), ",
+    assert re.search(r"queue age \d+ ms \(delivery timeout 5000 ms\), ",
                      warn[0]), warn[0]
     assert "bytes held: resetting groups below " in warn[0], warn[0]
     assert warn[0].startswith("RELAY: sub "), warn[0]

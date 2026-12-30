@@ -1800,8 +1800,8 @@ class SendLane:
         far behind."""
         if not self.may_expire and not self._too_far:
             self._too_far_behind(
-                f"queue age {time.monotonic() - item[3]:.2f} s "
-                f"({self._limit_name()} {self._deadline:.1f} s), "
+                f"queue age {round((time.monotonic() - item[3]) * 1000)} ms "
+                f"({self._limit_name()} {round(self._deadline * 1000)} ms), "
                 f"{self.bytes + self.tx_bytes} bytes held")
         return self.may_expire
 

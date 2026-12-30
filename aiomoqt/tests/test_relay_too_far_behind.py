@@ -87,8 +87,7 @@ async def test_past_the_max_queue_age_it_is_ended_and_nothing_dropped(track, cap
     assert len(fast.kinds("data")) == 4 and not fast.kinds("reset")
     (line,) = [r.getMessage() for r in caplog.records
                if "TOO_FAR_BEHIND" in r.getMessage()]
-    assert re.search(r"queue age \d+\.\d\d s \(--max-queue-age 0\.[01] s\)",
-                     line), line
+    assert re.search(r"queue age \d+ ms \(--max-queue-age 50 ms\)", line), line
     # Later objects reach only the others.
     await _feed(track, 1, 2)
     assert len(fast.kinds("data")) == 6 and len(slow.kinds("open")) == 1

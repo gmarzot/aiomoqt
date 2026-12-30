@@ -2451,8 +2451,8 @@ class _RelayLane(SendLane):
                    else "")
             return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} bytes "
                     f"held")
-        return (f"queue age {self._behind:.2f} s "
-                f"({self._limit_name()} {self._deadline:.1f} s), "
+        return (f"queue age {round(self._behind * 1000)} ms "
+                f"({self._limit_name()} {round(self._deadline * 1000)} ms), "
                 f"{self._held_bytes} bytes held")
 
     def _limit_name(self) -> str:
