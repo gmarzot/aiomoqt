@@ -25,8 +25,8 @@ from aiomoqt.media.analytics import request_sets
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS, RequestStats
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
-    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
-    SessionAnalytics, _DATAGRAM_HEADER, _encode,
+    ANALYTICS_NAME, RELAY_VIEW_SETS, REPORT_INTERVAL_S, AnalyticsOffer,
+    AnalyticsTrack, SessionAnalytics, _DATAGRAM_HEADER, _encode,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -996,9 +996,14 @@ _INBOUND = {"type": "inbound-track", "id": "inbound-track:1:2",
 
 async def test_a_request_gets_the_sets_it_names_and_no_others():
     """Of what `sets` gives, only the types asked for, with the session
-    set always; without metricSets, all of a full report's."""
+    set always; without metricSets, all of a full report's. A relay's
+    reports hold no type outside its view of the session."""
     given = [_SUBSCRIPTION, _PLAYBACK, _INBOUND]
-    session = _fake_session(pq=_PQ, sets=given, full=True)
+    relay_view = AnalyticsTrack(_fake_session(pq=_PQ, sets=given, full=True))
+    assert _kinds(relay_view.report(1)) == [
+        "session", "transport", "subscription", "inbound-track"]
+    session = _fake_session(pq=_PQ, serve=SessionAnalytics(
+        sets=lambda *_: [dict(x) for x in given], full=True))
     track = AnalyticsTrack(session)
     assert _kinds(track.report(1)) == [
         "session", "transport", "subscription", "playback", "inbound-track"]
@@ -1362,7 +1367,7 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         assert reporter == relay._analytics_reporter_id(0)
         for v, ns in ((one, "an/one"), (two, "an/two")):
             assert v.media > 0
-            n = relay._session_id(_server_side(connect, v))
+            n = _server_side(connect, v)._analytics_track.n
             report = v.reports[-1]
             assert report["reporter"] == {
                 "id": reporter, "relay": True,
@@ -1431,7 +1436,7 @@ async def test_a_viewer_sees_its_requests(monkeypatch, draft, use_quic):
         with pytest.raises(MOQTRequestError) as err:
             await session.subscribe("rq/none", "t", wait_response=True)
         assert err.value.error_code == RequestErrorCode.DOES_NOT_EXIST
-        n = relay._session_id(_server_side(connect, v))
+        n = _server_side(connect, v)._analytics_track.n
         want = {"id": f"requests:{n}:subscribe:incoming", "count": 4,
                 "succeeded": 3, "failed": 1, "cancelled": 0, "active": 0,
                 "errorCodes": [[int(RequestErrorCode.DOES_NOT_EXIST), 1]]}
@@ -1469,7 +1474,7 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
         for v in viewers:
             end = _server_side(connect, v)
             assert end._analytics_track.interval == 1.0
-            n = relay._session_id(end)
+            n = end._analytics_track.n
             for report in v.reports:
                 assert set(report) == {"version", "reporter", "generatedAt",
                                        "sequence", "sets"}
@@ -1745,8 +1750,8 @@ async def test_the_view_of_two_tracks_each_way(monkeypatch, draft, use_quic):
         subs = {name: await v.watch("view/a", name) for name in tracks}
         await _until(lambda: v.media > 60)
         await asyncio.gather(v.next(2, 0.3), p.next(2, 0.3))
-        nv = relay._session_id(_server_side(connect, v))
-        npub = relay._session_id(_server_side(connect, p))
+        nv = _server_side(connect, v)._analytics_track.n
+        npub = _server_side(connect, p)._analytics_track.n
         # The relay's SUBSCRIBE to the publisher for each.
         asked = {relay._name_str(key[1]): relay._upstream_request(t)[1]
                  for key, t in relay._tracks.items()}
@@ -1857,7 +1862,7 @@ async def test_the_view_of_tracks_published_to_the_relay(monkeypatch, draft,
                                  rate=50).publish()
         await _until(lambda: len(relay._tracks) == 2)
         await p.next(3, 0.3)
-        npub = relay._session_id(_server_side(connect, p))
+        npub = _server_side(connect, p)._analytics_track.n
 
         def mine():
             sets = check_report(p.reports[-1])
@@ -1888,6 +1893,85 @@ async def test_the_view_of_tracks_published_to_the_relay(monkeypatch, draft,
                 == now["t1"][0]["totalPauseTime"] > 0)
         assert (later["t2"][0]["totalPauseTime"]
                 > now["t2"][0]["totalPauseTime"])
+
+
+def _inbound(v):
+    return check_report(v.reports[-1])["inbound-track"]
+
+
+# Counted members of an inbound-track set.
+_COUNTED = ("objectsReceived", "bytesReceived", "groupsReceived",
+            "groupsCompleted", "duplicateCount", "streamsReset",
+            "deliveryMode", "largestLocation")
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_each_session_sees_only_its_own(monkeypatch, use_quic):
+    """Two publishers of one track, serving and standby, and a viewer,
+    each following its full reports: each report holds sets of the allowed
+    types about its own session alone, under an id that tells no session
+    count. The track's counts show only while one publisher has fed it;
+    a failover moves nothing of one publisher into the other's view."""
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pa, connect() as pb, connect() as sv):
+        a, b = await _Viewer(pa).follow(), await _Viewer(pb).follow()
+        ta = PublishedTrack(pa, namespace="ha/x", trackname="t",
+                            object_size=100, group_size=10, rate=50)
+        await ta.publish()
+        await _until(lambda: relay._tracks)
+        (track,) = relay._tracks.values()
+        viewer = await _Viewer(sv).follow()
+        await viewer.watch("ha/x")
+        await _until(lambda: viewer.media > 10)
+        await a.next(2, 0.3)
+        # The one feed: the track's counts are its own.
+        (mine,) = _inbound(a)
+        assert mine["objectsReceived"] > 0 and mine["duplicateCount"] == 0
+        assert not _inbound(b)
+        tb = PublishedTrack(pb, namespace="ha/x", trackname="t",
+                            object_size=100, group_size=10, rate=50)
+        await tb.publish()
+        await _until(lambda: track.standby and track.merge.multi)
+        await a.next(2, 0.3)
+        (mine,) = _inbound(a)
+        assert not set(_COUNTED) & set(mine), mine
+        sub_a = check_report(a.reports[-1])["subscription"][0]
+        assert "repairRequestCount" not in sub_a
+        # A standby is not a feed of the track.
+        assert not _inbound(b)
+        since = len(a.reports)
+        ta.end()
+        await _until(lambda: track.feed is not None and not track.standby)
+        await _until(lambda: _inbound(b))
+        await asyncio.gather(a.next(1, 0.3), b.next(2, 0.3))
+        (theirs,) = _inbound(b)
+        assert not set(_COUNTED) & set(theirs), theirs
+        assert theirs["id"].split(":")[2] == str(relay._upstream_request(
+            track)[1])
+        # A's subscription ended, with nothing counted.
+        final = _final(a, sub_a["id"], since)
+        assert final["state"] == "done"
+        assert not set(_COUNTED) & set(_final(a, final["trackId"], since))
+        await viewer.next(1, 0.3)
+        ends = {v: _server_side(connect, v) for v in (a, b, viewer)}
+        tokens = {v: e._analytics_track.n for v, e in ends.items()}
+        numbers = {v: str(relay._session_id(e)) for v, e in ends.items()}
+    uids = {v: f"{v.session.session_uid:016x}" for v in tokens}
+    for v, tok in tokens.items():
+        assert re.fullmatch("[0-9a-f]{8}", tok)
+        assert tok != numbers[v]
+        others = [x for u in tokens if u is not v
+                  for x in (tokens[u], uids[u])]
+        for r in v.reports:
+            check_report(r)
+            for s in r["sets"]:
+                assert s["type"] in RELAY_VIEW_SETS, s
+                assert s["id"].split(":")[1] == tok, s
+                assert "peerReporterId" not in s
+            text = json.dumps(r)
+            assert not any(x in text for x in others)
 
 
 def _streams_served(connect, v):
@@ -2026,10 +2110,10 @@ async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
                        sets="full") as connect,
                 connect() as s1, connect() as s2):
         connect.server.session_analytics.sets = (
-            lambda *_: [dict(_SUBSCRIPTION), dict(_PLAYBACK)])
+            lambda *_: [dict(_SUBSCRIPTION), dict(_INBOUND)])
         viewers = [await _Viewer(s).follow() for s in (s1, s2)]
         await asyncio.gather(*(v.next(1, 0.1) for v in viewers))
-        asked = (["playback"], ["transport", "subscription"])
+        asked = (["inbound-track"], ["transport", "subscription"])
         for v, sets in zip(viewers, asked):
             _server_side(connect, v).set_peer_report_request(
                 {"metricSets": sets})
@@ -2038,7 +2122,7 @@ async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
         await asyncio.gather(*(v.next(3, 0.1) for v in viewers))
         got = [{tuple(_kinds(r)) for r in v.reports[k + 1:]}
                for v, k in zip(viewers, marks)]
-        assert got == [{("session", "playback")},
+        assert got == [{("session", "inbound-track")},
                        {("session", "transport", "subscription")}], got
 
 
@@ -2243,7 +2327,7 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
     serve = server.session_analytics
     assert (serve.interval, serve.full, serve.datagrams) == (3.5, True, True)
     assert serve.sets is relay._session_view_sets
-    assert serve.session_members is relay._session_members
+    assert serve.session_members is None
     from aiomoqt.tools.relay_events import display_name
     assert serve.display_name == display_name(relay._analytics_name(port))
     assert serve.reporter_id == relay._analytics_reporter_id(0)
