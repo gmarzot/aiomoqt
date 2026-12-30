@@ -2530,7 +2530,7 @@ class PublishedTrack(Track):
             dur = time.monotonic() - start_time
             logger.info(
                 f"TRACK: datagram generation ended: {self._total_sent} "
-                f"objects, {self._total_bytes} bytes in {dur:.1f}s")
+                f"objects, {self._total_bytes} bytes in {dur:.1f} s")
 
     async def _generate_subgroup(self, session, subgroup_id: int,
                                   track_alias: int, priority: int,

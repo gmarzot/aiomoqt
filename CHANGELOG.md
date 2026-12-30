@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Log lines print durations with a space before the unit (`lane stalled 12 s`, `RELAY: draining 3 sessions ..., up to 5 s`), as the rest already did; nothing else in them changed.
 - Duration flags state their unit in one form, `MS` or `SECONDS` (no `SEC`, `SECS` or `S`), the grid's `-t` and `-i` included; latency budgets and thresholds take whole ms (`sub_media --target-latency`, adaptive_bench `--latency-threshold` and `--join-bound`, aiomoqt-relay `--stall-trace`), adaptive_bench `-t` whole seconds as the grid's does, and relay_probe `--timeout` and `--interval` fractional seconds; `pub_media --msfts-subgroup-ms` shows `MS`, and the dashboard API's `--peers-refresh SECONDS` has help.
 - aiomoqt-relay's JSON durations carry their unit: the control socket's `GET /sessions` gives `rtt_ms`, `rtt_min_ms` and `rtt_max_ms` in ms, as `status.json` does (it gave picoquic's `rtt`, `rtt_min` and `rtt_max` in µs); `status.json` `tracks[].cache_seconds` is `cache_s`; and `sessions.json` is written every third status write, so its `interval_s` says 6, not 5.
 - **Upgrade:** `session.goaway(timeout=)` takes float seconds, like every other `timeout=`; 0.14.1 took milliseconds. The GOAWAY Timeout field still goes out in milliseconds: `goaway(uri, timeout=5000)` becomes `goaway(uri, timeout=5)`.

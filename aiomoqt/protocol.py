@@ -2651,13 +2651,13 @@ class _MOQTSessionMixin:
                 self._reject_stream(
                     sid, StreamResetCode.DELIVERY_TIMEOUT,
                     f"no stream header within "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s ({held} bytes held)")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s ({held} bytes held)")
             elif (isinstance(parser, SubgroupHeader)
                   and self._alias_unbound(parser.track_alias)):
                 self._reject_stream(
                     sid, StreamResetCode.CANCELLED,
                     f"track_alias={parser.track_alias} unbound after "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s")
         records = getattr(self, '_unbound_aliases', None)
         if records:
             self._expire_unbound_aliases()
@@ -3259,7 +3259,7 @@ class _MOQTSessionMixin:
             self._note_alias_state(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
-                f"{streams} data streams over {age:.1f}s — the "
+                f"{streams} data streams over {age:.1f} s — the "
                 f"{self._remote_role} is sending under an alias no control "
                 f"message assigned. "
                 f"Objects still deliver (delivery does not consult the "
@@ -3275,7 +3275,7 @@ class _MOQTSessionMixin:
             first_seen, streams = st[0], st[1]
             data_log.debug(
                 f"MOQT: track_alias={alias} bound after "
-                f"{(time.monotonic() - first_seen) * 1000:.0f}ms "
+                f"{(time.monotonic() - first_seen) * 1000:.0f} ms "
                 f"and {streams} early stream(s) — data/control race "
                 f"resolved")
 
@@ -5171,7 +5171,7 @@ class _MOQTSessionMixin:
                 self._tx_deferred.pop(key, None)
             elif now - since > self.TX_RETRY_GIVE_UP_S:
                 logger.warning(f"MOQT stream({key[0]}): {kind} dropped: TX ring "
-                               f"full for {self.TX_RETRY_GIVE_UP_S:g}s")
+                               f"full for {self.TX_RETRY_GIVE_UP_S:g} s")
                 self._tx_deferred.pop(key, None)
 
     async def _tx_retry(self) -> None:

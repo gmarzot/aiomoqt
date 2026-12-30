@@ -1115,7 +1115,7 @@ def main():
 
             # --- end conditions ---
             if _no_data_forever(groups, horizon, t):
-                print(f"  no objects within {_cli.SETUP_TIMEOUT_S}s; stopping.")
+                print(f"  no objects within {_cli.SETUP_TIMEOUT_S} s; stopping.")
                 no_data = stopping = True
             pubs_done = all(prt.ended for prt in pubs.values()) if pubs \
                 else t >= horizon

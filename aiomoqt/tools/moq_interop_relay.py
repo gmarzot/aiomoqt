@@ -577,7 +577,7 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
             if goaway.done():
                 at = goaway.result() or at
                 wait = max(0.0, dialled + wait - loop.time())
-            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g}s"
+            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g} s"
                         + (f" at {at[0]}" if at[0] != url else ""))
             await asyncio.sleep(wait)
     finally:
@@ -3026,7 +3026,7 @@ class _RelayedTrack(FanoutTrack):
         nxt.until = now + max(span, PROBE_MIN_S)
         nxt.update(1)
         logger.info(f"RELAY: upstream {track_text(self.key)} silent "
-                    f"{now - last:.2f}s: probing the standby on {nxt.url}")
+                    f"{now - last:.2f} s: probing the standby on {nxt.url}")
 
     def _end_probe(self, why) -> None:
         p, self._probe = self._probe, None
@@ -3307,7 +3307,7 @@ class _RelayedTrack(FanoutTrack):
             UPSTREAM_HOLD_S, self._hold_expired, key)
         logger.info(f"RELAY: upstream {track_text(key)} lost: {len(self.downstream)} "
                     f"subscriber(s) with a delivery timeout held up to "
-                    f"{UPSTREAM_HOLD_S:g}s for an origin, {ended} without "
+                    f"{UPSTREAM_HOLD_S:g} s for an origin, {ended} without "
                     f"one ended")
         for up in _dialled():
             if _session_live(up):
@@ -3339,7 +3339,7 @@ class _RelayedTrack(FanoutTrack):
         if self._closed or self._finished:
             return
         logger.info(f"RELAY: upstream {track_text(key)} not back in "
-                    f"{UPSTREAM_HOLD_S:g}s: ending the track")
+                    f"{UPSTREAM_HOLD_S:g} s: ending the track")
         status = SubscribeDoneCode.INTERNAL_ERROR
         if self.task is None and not self.attaching:
             self.finish(status_code=status, reason="upstream lost")
@@ -5789,7 +5789,7 @@ async def _subscribe_publishers(entry):
                                            PUBLISH_WAIT_S)
                 except asyncio.TimeoutError:
                     logger.info(f"RELAY: no PUBLISH of {track_text(key)} within "
-                                f"{PUBLISH_WAIT_S}s of the refusal")
+                                f"{PUBLISH_WAIT_S} s of the refusal")
             continue
         _tell_admission(pub, "note_published")
         if entry.fut.done():
@@ -6555,7 +6555,7 @@ async def _take_live_largest(track, reply, paused_at=None,
         ok = await asyncio.wait_for(reply, RESUME_REPLY_S)
     except TimeoutError:
         logger.warning(f"RELAY: resume {track_text(track.key)}: no REQUEST_OK "
-                       f"within {RESUME_REPLY_S:g}s; answering with the "
+                       f"within {RESUME_REPLY_S:g} s; answering with the "
                        f"cached Largest {track.largest}")
         return
     except MOQTRequestError as e:
@@ -6620,7 +6620,7 @@ def _pause_upstream(track) -> None:
     track.pause_reply = asyncio.ensure_future(
         _take_pause_largest(track, reply))
     logger.info(f"RELAY: paused {track_text(track.key)} upstream, no forwarding "
-                f"subscriber for {_pause_after:g}s: REQUEST_UPDATE "
+                f"subscriber for {_pause_after:g} s: REQUEST_UPDATE "
                 f"forward=0 request {rid}")
 
 
@@ -7341,7 +7341,7 @@ async def _relay_subscribe(session, msg):
     rendezvous_s = _rendezvous_s(session, msg)
     wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
-        logger.debug("RELAY: subscribe %s track=%s held up to %.3fs for "
+        logger.debug("RELAY: subscribe %s track=%s held up to %.3f s for "
                      "a publisher%s", _Lazy(ns_text, ns),
                      _Lazy(name_text, msg.track_name), wait_s,
                      "" if rendezvous_s else " (startup hold)")
@@ -7659,7 +7659,7 @@ def parse_args(argv=None):
                              "&host=H&port=P[&metric=M] changes its peers")
     parser.add_argument("--status-dir", type=str, default=None, metavar="DIR",
                         help="Write DIR/status.json every "
-                             f"{STATUS_INTERVAL_S:g}s for the dashboard: "
+                             f"{STATUS_INTERVAL_S:g} s for the dashboard: "
                              "namespaces, tracks, subscribers, bandwidth, "
                              "host metrics. Also DIR/sessions.json (mode "
                              "0640), each session with its session_uid: "
@@ -12337,7 +12337,7 @@ class _Drain:
                     srv.refuse(s)
         logger.info(f"RELAY: draining {len(self.held)} sessions on {why}, "
                     f"GOAWAY {'to ' + self.uri if self.uri else 'to this address'}"
-                    f", up to {self.timeout:g}s")
+                    f", up to {self.timeout:g} s")
         for s in list(self.held):
             s._moqt_session_closed.add_done_callback(partial(self._left, s))
             self._send_away(s, self.timeout)
@@ -12750,8 +12750,8 @@ async def main():
         print(f"Listening on {_listen_desc(args.bind)}, UDP port {port} "
               f"({label}, draft-{args.draft})", file=sys.stderr)
     if args.watchdog > 0:
-        print(f"Watchdog: self-probe every {args.watchdog:g}s, exit after "
-              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g}s stall",
+        print(f"Watchdog: self-probe every {args.watchdog:g} s, exit after "
+              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g} s stall",
               file=sys.stderr)
 
     # SIGTERM or SIGINT drains; a second one exits at once.

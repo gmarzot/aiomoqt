@@ -243,7 +243,7 @@ async def probe_all(relays, last_probed, cached_results):
             to_probe.append(relay)
         else:
             remaining = int(interval - elapsed)
-            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining}s")
+            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining} s")
             skipped.append(relay)
 
     if to_probe:
@@ -312,7 +312,7 @@ async def run_loop():
         if PROBE_INTERVAL <= 0:
             break  # interval 0 = probe once and exit
 
-        logger.info(f"PROBE: next probe in {PROBE_INTERVAL}s")
+        logger.info(f"PROBE: next probe in {PROBE_INTERVAL:g} s")
         await asyncio.sleep(PROBE_INTERVAL)
 
 

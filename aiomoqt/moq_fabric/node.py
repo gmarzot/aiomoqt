@@ -599,7 +599,7 @@ class FabricTrack:
         self.drain_cut += cut
         log.warning(f"MESH: track 0x{self.fullname_hash:016x} session "
                     f"{session_id}: {cut} stream(s) still open "
-                    f"{DRAIN_MAX_S:g}s after its subscribers moved; reset")
+                    f"{DRAIN_MAX_S:g} s after its subscribers moved; reset")
         self._take_over(session_id, sns)
         self._release(session_id, sns_id)
 
@@ -1014,7 +1014,7 @@ class FabricNode:
                 if not failing:
                     log.info(f"MESH: dial {peer} failed: "
                              f"{type(e).__name__}: {e}; retrying every "
-                             f"{self.redial_interval:g}s")
+                             f"{self.redial_interval:g} s")
                     self._record("dial_failed", peer=peer,
                                  error=f"{type(e).__name__}: {e}")
                 else:

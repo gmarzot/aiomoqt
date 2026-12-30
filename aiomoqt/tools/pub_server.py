@@ -205,7 +205,7 @@ async def _on_subscribe(session, msg, args):
     track.track_alias = ok.track_alias
     track._generating = True
     logger.info(f"PUB: subscriber connected, generating data "
-                f"({args.object_size}B x {args.streams} streams)")
+                f"({args.object_size} B x {args.streams} streams)")
     try:
         await track.generate(session, ok.track_alias)
     except BaseException as e:
@@ -343,7 +343,7 @@ async def main():
         print(f"  objects:   video {args.video}, mean {args.object_size}B,"
               f" 1 stream")
     else:
-        print(f"  objects:   {args.object_size}B x {args.streams} streams")
+        print(f"  objects:   {args.object_size} B x {args.streams} streams")
     print(f"  groups:    {args.group_size} objects/group")
     print(f"  rate:      {rate_s}")
     if args.fanout:
