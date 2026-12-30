@@ -86,6 +86,7 @@ from aiomoqt.utils.workers import (
     _bridge_stop_event,
     _post,
     _setup_quiet_logging,
+    _stats_options,
     _transport_options,
     apply_compat,
     pub_worker_entry,
@@ -303,7 +304,8 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
         sid = next_sid
         next_sid += 1
         slot = {"stop": asyncio.Event(),
-                "stats": {n: TrackStats() for n in cfg["tracknames"]},
+                "stats": {n: TrackStats(**_stats_options(cfg))
+                          for n in cfg["tracknames"]},
                 "live": False, "done": False, "task": None}
         slot["task"] = asyncio.create_task(
             _slot_task(cfg, relay, slot, events_q, group, shard, delay))
