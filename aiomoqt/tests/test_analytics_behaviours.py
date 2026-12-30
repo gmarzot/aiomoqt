@@ -7,6 +7,7 @@ client's own report request from the media tools' flag. Raw QUIC and
 WebTransport, two tracks on one session."""
 import asyncio
 import contextlib
+import contextvars
 import gc
 import json
 import logging
@@ -14,11 +15,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import weakref
-from collections import Counter
+from collections import Counter, defaultdict
 
 import pytest
 
+from aiomoqt import client as client_mod
+from aiomoqt import session_metrics
 from aiomoqt.client import MOQTClient
 from aiomoqt.media import analytics
 from aiomoqt.media.analytics import AnalyticsReporter, Move
@@ -925,13 +929,16 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
                                                            pki, use_quic):
     """The relay SUBSCRIBEs to the client's track and asks for its reports
     at B too: both get them. The client leaving its session normally sends
-    B one final report, every set ended, then PUBLISH_DONE, and gives B's
-    session back; raw QUIC leaves no cyclic garbage."""
+    B and the relay one final report each at once, B's with every set
+    ended, then PUBLISH_DONE, waits once on each session, both at once,
+    after one path poll, and gives B's session back; raw QUIC leaves no
+    cyclic garbage."""
     _verified_relay(monkeypatch, pki)
     ca = pki[0]
     garbage = Counter()
     hook = _Hook(use_quic, ca)
     own = SessionAnalytics(interval=0.2, collector=hook)
+    spy = _ExitSpy(monkeypatch, exits=(('lib', client_mod, '_end_analytics'),))
 
     async def run(connect, b, c):
         async with _client(connect.server.port, use_quic, own, ca) as a:
@@ -954,7 +961,7 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
                 gc.collect()
                 gc.disable()
                 try:
-                    key = await run(connect, b, c)
+                    key = await _run_as('lib', run(connect, b, c))
                     await _until(lambda: key in b.done
                                  and not hook.pool._open
                                  and not relay._sessions, 6)
@@ -967,8 +974,12 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
                     gc.set_debug(0)
                     gc.garbage.clear()
                     gc.enable()
+            at_relay = [json.loads(body) for _, body in _client_reports(c)]
     assert key in b.done and not hook.pool._open
     _ends_once(b.reports[key])
+    spy.check('lib', 2, 1)
+    final, = spy.finals['lib']
+    assert at_relay.count(final) == 1 and at_relay[-1] == final
     if use_quic:
         # A WT client session the server closes stays in a cycle with its
         # reports, with or without this.
@@ -991,6 +1002,84 @@ def _ends_once(reports):
     sessions = [s for s in reports[-1]['sets'] if s['type'] == 'session']
     assert [s['state'] for s in sessions] == ['closed']
     assert ended[sessions[0]['id']] == last
+
+
+# What a task runs as (_run_as()), or None.
+_TOOL: contextvars.ContextVar = contextvars.ContextVar('tool', default=None)
+
+
+def _run_as(tool, coro):
+    ctx = contextvars.copy_context()
+    ctx.run(_TOOL.set, tool)
+    return asyncio.get_running_loop().create_task(coro, context=ctx)
+
+
+_TOOL_EXITS = (('sub', sub_media, '_end_reports'),
+               ('pub', pub_media, '_shutdown'))
+
+
+class _ExitSpy:
+    """What runs as a tool (_run_as()), from its exit on, the call of its
+    function in `exits`: each wait_delivered() it makes, (session id,
+    start, end); the sessions whose path it polls; the final reports its
+    `.session/analytics` writes."""
+
+    def __init__(self, monkeypatch, exits=_TOOL_EXITS):
+        self.at = {}
+        self.waits = defaultdict(list)
+        self.polls = defaultdict(Counter)
+        self.finals = defaultdict(list)
+        wait = _MOQTSessionMixin.wait_delivered
+        poll = session_metrics.refresh_path_stats
+        write = AnalyticsTrack._write_report
+
+        def exiting():
+            tool = _TOOL.get()
+            return tool if tool in self.at else None
+
+        async def timed(s, *a, **kw):
+            tool, t0 = exiting(), time.monotonic()
+            try:
+                return await wait(s, *a, **kw)
+            finally:
+                if tool is not None:
+                    self.waits[tool].append((id(s), t0, time.monotonic()))
+
+        async def counted(sessions, *a, **kw):
+            sessions = list(sessions)
+            tool = exiting()
+            if tool is not None:
+                self.polls[tool].update(id(s) for s in sessions)
+            return await poll(sessions, *a, **kw)
+
+        async def final(track, out, payload):
+            if track._final is not None and _TOOL.get():
+                self.finals[_TOOL.get()].append(json.loads(payload))
+            await write(track, out, payload)
+        monkeypatch.setattr(_MOQTSessionMixin, 'wait_delivered', timed)
+        monkeypatch.setattr(session_metrics, 'refresh_path_stats', counted)
+        monkeypatch.setattr(AnalyticsTrack, '_write_report', final)
+        for tool, module, name in exits:
+            monkeypatch.setattr(module, name, self._marks(
+                tool, getattr(module, name)))
+
+    def _marks(self, tool, fn):
+        async def marked(*a, **kw):
+            self.at.setdefault(tool, time.monotonic())
+            return await fn(*a, **kw)
+        return marked
+
+    def check(self, tool, sessions, polled):
+        """One wait for each of `sessions` sessions, all at once, and one
+        path poll for each of `polled` sessions."""
+        waits = self.waits[tool]
+        per = Counter(sid for sid, _, _ in waits)
+        assert len(per) == sessions and set(per.values()) <= {1}, waits
+        if waits:
+            assert max(t0 for _, t0, _ in waits) < min(
+                t1 for *_, t1 in waits)
+        polls = self.polls[tool]
+        assert len(polls) == polled and set(polls.values()) <= {1}, polls
 
 
 def _never_ended(reports):
@@ -1119,9 +1208,12 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
     under its own id with its own sets; sub_media's two catalog tracks to
     the same collector share its session there. On exit each of those
     tracks sends its final report once. Without --analytics-allow for that
-    host they report nothing there."""
+    host they report nothing there. Each tool's exit sends every final
+    report at once, then waits once on each session they went on, all at
+    once, after one path poll for them."""
     _verified_relay(monkeypatch, pki)
     _second_entry(monkeypatch)
+    spy = _ExitSpy(monkeypatch)
     monkeypatch.setattr(AnalyticsTrack, '_next_interval', lambda self: 0.3)
     allow = ['--ca-file', pki[0]]
     if allowed:
@@ -1151,16 +1243,20 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
                                  '22', '-N', ns, '--analyze', '-t', '5',
                                  '-i', '1', '--session-analytics',
                                  '--analytics', 'auto', *allow)
-                pub = asyncio.ensure_future(pub_media.run(pub_args))
+                pub = _run_as('pub', pub_media.run(pub_args))
                 try:
                     await _until(lambda: relay._announced or pub.done(), 10)
-                    sub = asyncio.ensure_future(sub_media.run(sub_args))
+                    sub = _run_as('sub', sub_media.run(sub_args))
                     assert await asyncio.wait_for(sub, 25) == 0
                     await asyncio.wait_for(pub, 25)
                 finally:
                     if not pub.done():
                         pub.cancel()
                         await asyncio.gather(pub, return_exceptions=True)
+    # pub: the relay session, which _shutdown() waits on, and B; sub: B,
+    # the only one its finals go on. One path poll for those at B.
+    spy.check('pub', 2 if allowed else 1, 1 if allowed else 0)
+    spy.check('sub', 1 if allowed else 0, 1 if allowed else 0)
     if not allowed:
         assert b.publishes == []
         return

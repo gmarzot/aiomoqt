@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..cat import DEFAULT_TOKEN_TYPE, decode_token_file
 from ..messages import AuthToken
-from ..session_metrics import refresh_path_stats
+from ..session_metrics import refresh_path
 from ..track import PublishedTrack, TrackEndKind
 from ..types import MOQTRequestError
 from ..utils.url import parse_relay_url
@@ -380,7 +380,7 @@ class SessionSets:
     async def refresh(self) -> None:
         """Have the next transport set's figures taken just before."""
         s = self.session
-        self._fresh = (await refresh_path_stats((s,))).get(id(s))
+        self._fresh = await refresh_path(s)
 
     def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
         s = self.session

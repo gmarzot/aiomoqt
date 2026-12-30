@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A client's exit sends every analytics track's final report and PUBLISH_DONE at once, then waits once for each session they went on, all sessions together (`session.end_analytics()`, a `MOQTClient.connect()` block, pub_media, sub_media); reports ended together share one path reading per session. They ended one after another, each waiting for its session in turn.
 - A client's reports at a collection point (a server's `reportRequest` with `connectionURI`) end with a final report there, every set `ended`, when the client ends its session with `session.end_analytics()` (a `MOQTClient.connect()` block left normally), as its `.session/analytics` does; they ended with PUBLISH_DONE alone.
 - A d16/d18 FETCH whose End Location equals its Start (§10.12.3, a range of no objects) gets FETCH_OK and an empty fetch stream from a `PublishedTrack` and from aiomoqt-relay, instead of INVALID_RANGE ("end before start") or the relay's DOES_NOT_EXIST.
 - aiomoqt-relay `--fabric-local NS` keeps namespace NS and those under it off the moq-fabric: not announced or served to peers, and no peer's announce routes them; a peer announcing a broader namespace could take a local publisher's track and drop its PUBLISH_DONE.
