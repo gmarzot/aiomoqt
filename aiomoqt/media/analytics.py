@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..cat import DEFAULT_TOKEN_TYPE, decode_token_file
 from ..messages import AuthToken
-from ..session_metrics import refresh_path_stats
+from ..session_metrics import refresh_path
 from ..track import PublishedTrack, TrackEndKind
 from ..types import MOQTRequestError
 from ..utils.url import parse_relay_url
@@ -379,7 +379,7 @@ class SessionSets:
     async def refresh(self) -> None:
         """Have the next transport set's figures taken just before."""
         s = self.session
-        self._fresh = (await refresh_path_stats((s,))).get(id(s))
+        self._fresh = await refresh_path(s)
 
     def __call__(self, now_ms: int) -> List[Dict[str, Any]]:
         s = self.session
@@ -693,7 +693,9 @@ class AnalyticsReporter(PublishedTrack):
             if self._note_paused(not self.producing):
                 await self._kick.wait()
                 continue
-            await self._send(out)
+            if await self._send(out):
+                # end() came while it was being made: it was the final one.
+                return
             due = loop.time() + self.interval
             # A pause wakes the wait; the resume reports at once.
             while self.producing and self._final is None:
@@ -706,18 +708,20 @@ class AnalyticsReporter(PublishedTrack):
                 except TimeoutError:
                     break
 
-    async def _send(self, out) -> None:
+    async def _send(self, out) -> bool:
+        """Write the next report; True when it was the final one."""
         refresh = getattr(self.collect, 'refresh', None)
         try:
             if refresh is not None:
                 await refresh()
             now_ms = int(time.time() * 1000)
+            final = self._final is not None
             payload = json.dumps(self.report(now_ms),
                                  separators=(',', ':')).encode()
         except Exception:
             logger.warning("ANALYTICS: collecting metric sets failed",
                            exc_info=True)
-            return
+            return False
         group = max(now_ms, self._last_group + 1)
         # Taken before the write: a write cut short leaves a gap, never a
         # repeat.
@@ -725,6 +729,7 @@ class AnalyticsReporter(PublishedTrack):
         self._last_group = group
         await out.write(group, 0, payload, group_start=True,
                         end_of_group=True)
+        return final
 
     def _note_paused(self, paused: bool) -> bool:
         if paused != self._paused and self._paused is not None:
