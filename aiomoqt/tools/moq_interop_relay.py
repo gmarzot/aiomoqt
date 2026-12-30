@@ -2343,8 +2343,10 @@ class _RelayLane(SendLane):
                         else track._tx_born).get(sid)
             if born is not None:
                 return born
+        low = self._discard_below
         for it in self.items:
-            if it[0].__class__ is not str and it[3] is not None and it[2]:
+            if (it[0].__class__ is not str and it[3] is not None and it[2]
+                    and it[0] >= low):
                 return it[3]
         return None
 

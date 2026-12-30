@@ -1530,6 +1530,9 @@ class SendLane:
     # loads.
     dropped_payload = 0          # payload of the objects shed
     stall_time = 0.0             # seconds in stall episodes that ended
+    # `floor` as set by the lane, -1 for none: _run discards objects below
+    # it, ones _drop_below left behind a later group's.
+    _discard_below = -1
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1828,25 +1831,17 @@ class SendLane:
         writer's open group reset: the peer's joining FETCH covers them.
         With `rejoin` the lane continues `group_id` from its next object
         on a new stream (FIRST_OBJECT clear), unless the group was shed,
-        expired or failed; otherwise it waits for the next group."""
+        expired or failed; otherwise it waits for the next group. Items
+        of `group_id` or earlier queued behind a later group's stay
+        unless below the floor."""
         if self.stopped or self.final:
             return
-        kept = deque()
-        for item in self.items:
-            gid = item[0]
-            if gid.__class__ is not str:
-                if gid > group_id:
-                    kept.append(item)
-                else:
-                    self._uncount(item)
-            elif gid != "RESET_GROUP" or (item[1] or 0) > group_id:
-                kept.append(item)
-        self.items = kept
+        self._drop_below(group_id + 1, count=False, resets=True)
         self.writer.reset_group()
         if not rejoin or self._lost == group_id:
             self._skip(group_id, count=False)
         elif self.floor == group_id + 1:
-            self.floor = group_id
+            self.floor = self._discard_below = group_id
 
     def _uncount(self, item) -> None:
         cost = item[1]
@@ -1857,26 +1852,50 @@ class SendLane:
             else:
                 self.replay_bytes -= cost
 
-    def _drop_below(self, floor, count: bool = True) -> None:
-        kept = deque()
-        for item in self.items:
-            if item[0].__class__ is str or item[0] >= floor:
-                kept.append(item)
+    def _count_shed(self, item) -> None:
+        cost = item[1]
+        if cost:
+            self.shed += 1
+            self.shed_bytes += cost
+            at = self.payload_at
+            if at is not None:
+                self.dropped_payload += len(item[at] or b"")
+
+    def _drop_below(self, floor, count: bool = True,
+                    resets: bool = False) -> None:
+        """Drop the objects of groups below `floor` from the front of the
+        queue up to the first object at or above it, keeping control
+        items in order; with `resets`, RESET_GROUPs of those groups too.
+        Objects below `floor` further back stay counted until _run
+        discards them."""
+        items = self.items
+        held = None
+        while items:
+            gid = items[0][0]
+            if gid.__class__ is str:
+                item = items.popleft()
+                if not (resets and gid == "RESET_GROUP"
+                        and (item[1] or 0) < floor):
+                    if held is None:
+                        held = [item]
+                    else:
+                        held.append(item)
                 continue
+            if gid >= floor:
+                break
+            item = items.popleft()
             self._uncount(item)
-            if count and item[1]:
-                self.shed += 1
-                self.shed_bytes += item[1]
-                at = self.payload_at
-                if at is not None:
-                    self.dropped_payload += len(item[at] or b"")
-        self.items = kept
+            if count:
+                self._count_shed(item)
+        if held is not None:
+            held.reverse()
+            items.extendleft(held)
 
     def _skip(self, gid, count: bool = True) -> None:
         """Send nothing more of groups up to `gid`."""
         floor = gid + 1
         if self.floor is None or floor > self.floor:
-            self.floor = floor
+            self.floor = self._discard_below = floor
             self._drop_below(floor, count)
 
     def _shed(self, item) -> None:
@@ -1893,6 +1912,7 @@ class SendLane:
             self._probe(floor)
         self.shed_bytes += max(held - self.tx_bytes, 0)
         self.floor = floor if self.floor is None else max(self.floor, floor)
+        self._discard_below = self.floor
         self._lost = self.floor - 1
         if self.busy and self.opening:
             # A parked header write waits on this session's transport
@@ -2083,6 +2103,11 @@ class SendLane:
                         self.bytes -= cost
                     else:
                         self.replay_bytes -= cost
+                if gid < self._discard_below:
+                    if self.gate:
+                        self._count_shed(item)
+                    self.done += 1
+                    continue
                 if not self.gate:
                     # Forward State 0: send nothing, reset the open group,
                     # and resume at a later group.
