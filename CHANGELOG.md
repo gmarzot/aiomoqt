@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `McpMoqtServer` through a relay SUBSCRIBEs to a client's request track that its SUBSCRIBE_TRACKS gets PUBLISH_SKIPPED for, and answers its requests (MCP over MoQT §4.2), which went unanswered; `A2aAgent` tracks take PACE §8.5's tiers as publisher and subscriber priority, 80 for requests and responses and 112 for tasks, where all were 16 (subscribed at 128).
 - aiomoqt-relay's `.session/analytics` (full, or asked for) carries the relay's whole view of the session (draft-marzot-moq-relay-analytics): `outbound-track` and `inbound-track` sets, which `metricSets` can name, the relay's own subscriptions on the session, `subscription` `trackId`, `responseTime`, `firstObjectTime`, `totalPauseTime` and a final set when one ends, and `session` `startedAt`, `goawayCount` and `peerReporterId`.
 - A session that closes within a PUBLISH_DONE's grace (`PUBLISH_DONE_GRACE_S`) is freed at once: its pending grace and stream-count timers are cancelled at close instead of holding it until they fire.
 - A d16/d18 FETCH whose End Location equals its Start (§10.12.3, a range of no objects) gets FETCH_OK and an empty fetch stream from a `PublishedTrack` and from aiomoqt-relay, instead of INVALID_RANGE ("end before start") or the relay's DOES_NOT_EXIST.
