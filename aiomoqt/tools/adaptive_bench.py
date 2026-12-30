@@ -2563,7 +2563,7 @@ def parse_args():
                           help="publish via PUB_NS only")
     pub_mode.add_argument("--pub-both", action="store_true",
                           dest="pub_both",
-                          help="publish via PUB_NS+PUBLISH (moqx/moq-rs default)")
+                          help="publish via PUB_NS+PUBLISH")
     p.add_argument("relay_url", metavar="URL", nargs="?", default=None,
                    type=endpoint_url,
                    help="Relay URL — moqt://host[:port] = raw QUIC, "

@@ -7,8 +7,8 @@ control channel: QMUX records carrying transport parameters, every
 bidirectional stream, the end's MoQT control stream and flow control.
 Each FETCH response the server opens goes on a channel of its own.
 Streams are numbered as in QUIC: bit 0 set for the server's, bit 1 for a
-unidirectional one. The format is described in docs/peering-fetch.md of
-the LAPS relay; the client runs draft-18, which every relay answers, and
+unidirectional one. The format is the one moq-fabric relays document as
+peering-fetch.md; the client runs draft-18, which every relay answers, and
 the server takes the draft the client's preamble names.
 
 ChannelConnection stands in for the QUIC connection under a
