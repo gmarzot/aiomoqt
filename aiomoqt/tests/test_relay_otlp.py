@@ -598,7 +598,7 @@ async def test_each_track_has_its_own_counts(use_quic, monkeypatch):
             "deliveryMode", "priority", "groupsSent", "streamsReset")} == {
             "deliveryMode": "subgroup", "priority": prio,
             "groupsSent": groups, "streamsReset": resets}, name
-        assert out["objectsSentByPriority"] == [[prio, out["objectsSent"]]]
+        assert "objectsSentByPriority" not in out
         assert final[f"subscription:2:{rid}"]["state"] == "done"
         sent = sets[f"subscription:2:{rid}"]
         assert (sent["bytesDropped"], sent["bytesExpired"],

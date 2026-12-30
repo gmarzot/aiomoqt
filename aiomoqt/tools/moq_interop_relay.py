@@ -514,6 +514,9 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# At shutdown the final report runs beside the session closes, and the
+# exit waits this long more for it at most.
+FINAL_REPORT_GRACE_S = 0.25
 # --gc-freeze: seconds without a subscriber before the full pass that
 # reclaims cycles a freeze kept.
 GC_IDLE_COLLECT_S = 300.0
@@ -10692,14 +10695,23 @@ def _start_otlp(args) -> None:
                 f"{'off' if _client_reports is None else _client_reports.mode}")
 
 
-async def _final_report(timeout: float = OTLP_FLUSH_S) -> None:
+async def _final_report() -> None:
     """--otlp: the last Metric Report, every set in it final."""
     if _events is None or _events.reports is None:
         return
     try:
-        await asyncio.wait_for(_events.report(final=True), timeout)
+        await _events.report(final=True)
     except Exception:
         logger.warning("RELAY otlp: the final report failed", exc_info=True)
+
+
+async def _final_report_done(task, grace: float = FINAL_REPORT_GRACE_S
+                             ) -> None:
+    """Wait at most `grace` more for the final report, else drop it."""
+    done, _ = await asyncio.wait({task}, timeout=grace)
+    if not done:
+        task.cancel()
+        logger.info("RELAY otlp: final report dropped, not done in time")
 
 
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
@@ -10815,15 +10827,8 @@ def _sub_members(d) -> tuple:
             track["groupsSent"] = opened
         if sent:
             track["deliveryMode"] = "subgroup"
-            prio = d.publisher_priority
-            if prio is not None:
-                track["priority"] = prio
-                # All at one priority: the totals.
-                if d.sent_objects:
-                    track["objectsSentByPriority"] = [[prio,
-                                                       d.sent_objects]]
-                if dropped:
-                    track["objectsDroppedByPriority"] = [[prio, dropped]]
+            if d.publisher_priority is not None:
+                track["priority"] = d.publisher_priority
     elif sent and not opened:
         # Objects go out as they arrived: none on a stream, all datagrams.
         track["deliveryMode"] = "datagram"
@@ -12771,6 +12776,7 @@ async def main():
     except asyncio.CancelledError:
         wait = 0
     finally:
+        final = asyncio.ensure_future(_final_report()) if wait else None
         if _fabric is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(_stop_fabric(), 1.0)
@@ -12783,8 +12789,8 @@ async def main():
                                for server in servers))
         for h in handles:
             h.close()
-        if wait:
-            await _final_report()
+        if final is not None:
+            await _final_report_done(final)
         logger.info("RELAY: exit")
         _stop_otlp(OTLP_FLUSH_S if wait else 0)
         _stop_records(OTLP_FLUSH_S if wait else 0)

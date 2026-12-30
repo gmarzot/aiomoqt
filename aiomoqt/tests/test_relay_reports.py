@@ -1030,13 +1030,9 @@ def test_outbound_members_by_delivery_mode():
         "streamsReset": 1}
     assert (sub["bytesDropped"], sub["bytesExpired"],
             sub["totalDeliveryStallTime"]) == (50, 20, 12.75)
-    # One publisher priority: the totals by it; no drops, no pair.
-    assert track["objectsSentByPriority"] == [[7, 9]]
-    assert "objectsDroppedByPriority" not in track
-    track, _ = relay._sub_members(DownRec(
-        sent_objects=9, streams_opened=3, publisher_priority=7, shed=2,
-        expired=1))
-    assert track["objectsDroppedByPriority"] == [[7, 3]]
+    # One publisher priority: the maps would repeat the totals.
+    assert not {"objectsSentByPriority", "objectsDroppedByPriority"} & set(
+        track)
     track, _ = relay._sub_members(DownRec(sent_objects=4, datagrams=True))
     assert track["deliveryMode"] == "datagram"
     assert "groupsSent" not in track and "priority" not in track
@@ -1115,6 +1111,8 @@ async def _one_turn(coro):
 
 
 def test_the_final_report_at_exit(monkeypatch):
+    """Asked for once at exit; one not done within the grace after the
+    closes is dropped."""
     from aiomoqt.tools import moq_interop_relay as relay
     asked = []
 
@@ -1127,6 +1125,17 @@ def test_the_final_report_at_exit(monkeypatch):
     monkeypatch.setattr(relay, "_events", None)
     asyncio.run(relay._final_report())
     assert asked == [True]
+
+    async def bounded(seconds):
+        task = asyncio.ensure_future(asyncio.sleep(seconds))
+        t0 = time.monotonic()
+        await relay._final_report_done(task, grace=0.05)
+        await asyncio.sleep(0)
+        return task.cancelled(), time.monotonic() - t0
+    cancelled, took = asyncio.run(bounded(5.0))
+    assert cancelled and took < 0.5
+    cancelled, took = asyncio.run(bounded(0.0))
+    assert not cancelled and took < 0.05
 
 
 def test_the_reporter_display_name():

@@ -26,7 +26,7 @@ from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS, RequestStats
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
     ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
-    SessionAnalytics,
+    SessionAnalytics, _DATAGRAM_HEADER, _encode,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -1466,43 +1466,54 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
 
 
 _LONG = "an/" + "x" * 600
+# Bytes under a datagram that a report meant to fit one keeps.
+_DATAGRAM_MARGIN = 150
 
 
 @requires_certs
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
-    """--session-analytics-delivery datagram, full reports: each of two
-    viewers is sent its reports as datagrams while they fit one, on
-    streams while they do not."""
+    """--session-analytics-delivery datagram: each of two viewers is sent
+    its reports as datagrams while they fit one, on streams while they do
+    not. The sets asked for keep the reports that should fit well under a
+    datagram, on either transport."""
     async with (_relay(monkeypatch, draft, use_quic, sets="full",
                        delivery="datagram") as connect,
                 connect() as pub, connect() as s1, connect() as s2):
         for ns in (_LONG, _LONG + "y", "an/one"):
             await _publish(pub, ns)
         big, small = _Viewer(s1), _Viewer(s2)
+        room = (_server_side(connect, big).datagram_max_payload()
+                - _DATAGRAM_HEADER)
+
+        def fits(report):
+            return len(_encode(report).encode()) <= room - _DATAGRAM_MARGIN
         for v in (big, small):
+            # Full sets come near a datagram's size.
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["session", "transport"]})
             await v.follow()
             await v.next(2)
             # The first report can land before the SUBSCRIBE returns.
             assert len(v.datagrams) >= 2 and all(v.datagrams)
-        limit = _server_side(connect, big).datagram_max_payload()
-        # Full sets would take it past a datagram.
-        _server_side(connect, small).set_peer_report_request(
-            {"metricSets": ["subscription"]})
+            assert all(map(fits, v.reports))
+        for v in (big, small):
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["subscription"]})
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
         await _until(lambda: len(_watched(big.reports[-1])) == 2)
         await asyncio.gather(big.next(2), small.next(2))
-        assert len(json.dumps(big.reports[-1])) > limit
+        assert len(_encode(big.reports[-1])) > room
         assert big.datagrams[-2:] == [False, False]
         assert len(_watched(small.reports[-1])) == 1
-        assert small.datagrams[-1] is True
+        assert small.datagrams[-1] is True and fits(small.reports[-1])
         for t in tracks:
             t.unsubscribe()
         await _until(lambda: not _watched(big.reports[-1]))
         await big.next(2)
-        assert big.datagrams[-1] is True
+        assert big.datagrams[-1] is True and fits(big.reports[-1])
         for v in (big, small):
             _groups_by_delivery(v)
             assert [r["sequence"] for r in v.reports] == list(

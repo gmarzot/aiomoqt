@@ -175,9 +175,10 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   has gone, its `state` `down`, and the `transport` set of a path that a
   new path has replaced, with its last values. A session's last transport
   counters are those last read when its connection has none left.
-- At shutdown, once its sessions have closed, the relay sends a last
-  report in which every set is final, the `relay` set included. A session
-  still open then ends with `reason` `shutdown`. No report follows it.
+- At shutdown the relay sends a last report in which every set is final,
+  the `relay` set included, a session still open ending with `reason`
+  `shutdown`. It is made while the sessions close and waited for at most
+  0.25 s more; one not done by then is not sent. No report follows it.
 - A set's `timestamp` is when its members were read, which can be up to a
   sample interval before the report's `generatedAt`: rates between two values
   of a set are taken over their timestamps.
@@ -191,7 +192,7 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 | `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `state`, `smoothedRtt`, `bytesSent` (object payload sent on the link); an `--upstream`'s `sessionId` and `bytesReceived`, of the tracks it feeds, each sample's increase counted to the link feeding the track then; the final set of a moq-fabric session that has gone, `state` `down` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above), `peerReporterId` (the reporter id of the client's reports, once one is read; see [Clients' reports](#clients-reports)); ended, `errorCode` of a MoQT close and `reason` |
 | `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsSent`, `packetsReceived` (aiopquic 0.8.0rc7 on), `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
-| `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsSent`, `bytesSent`, `objectsDropped`, `subscriptions`, `streamsReset` (subgroup streams reset toward the subscriber), and once objects are sent `deliveryMode`: `subgroup`, or `datagram` when none went on a stream; for a track with no datagrams `groupsSent` (subgroup streams opened to the subscriber, given while each group of the track comes on one; a group continued after a pause counts again) and `priority` (the publisher priority its objects go out with, as they arrived), absent once the track has had two, and with it `objectsSentByPriority` and `objectsDroppedByPriority`, one pair at that priority; with `--trace-subscribers` `largestLocation` |
+| `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsSent`, `bytesSent`, `objectsDropped`, `subscriptions`, `streamsReset` (subgroup streams reset toward the subscriber), and once objects are sent `deliveryMode`: `subgroup`, or `datagram` when none went on a stream; for a track with no datagrams `groupsSent` (subgroup streams opened to the subscriber, given while each group of the track comes on one; a group continued after a pause counts again) and `priority` (the publisher priority its objects go out with, as they arrived), absent once the track has had two; with `--trace-subscribers` `largestLocation` |
 | `inbound-track` | `inbound-track:N:R`, one whose objects it receives | `namespace`, `trackName`, `sessionId`; while the request feeds the track, the track's `objectsReceived`, `bytesReceived`, `groupsReceived` (distinct groups, told apart over the newest 64), `duplicateCount` (copies of objects already taken from another publisher), `streamsReset` (subgroup streams its publishers reset), `deliveryMode`, `largestLocation` (its Largest Location once objects arrive), and for a track with no datagrams `groupsCompleted` (groups whose Object 0 and end arrived: END_OF_GROUP, or the FIN of a stream whose header says it holds the end) |
 | `requests` | `requests:N:KIND:DIRECTION`, one per request kind and direction the session has had | `kind`, `direction`, `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes`, as in `.session/analytics` (docs/session-analytics.md); ended, the counts at the close, requests unanswered then `active` |
 | `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sent the request, `responseTime` (its one response); where it receives, `repairRequestCount` (gap FETCHes after a failover, on the request feeding the track); where it sends, `firstObjectTime`, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime` (each stall from the last progress to the lane check, every 2 s, that sees delivery resume, or to the lane's end), `deliveryStallThreshold`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR, a PUBLISH_DONE's code as the session's draft numbers it |
@@ -199,10 +200,11 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 Not measured, so never sent: `relay-link`'s `peer`, and a moq-fabric
 link's `bytesReceived` (the fabric is one source for all its sessions) and
 `sessionId` (not a MoQT session); `requests` sets without a `sessionId`,
-over all sessions; `outbound-track`'s `priority`, `objectsSentByPriority`
-and `objectsDroppedByPriority` for a track with datagrams or at several
-publisher priorities, its `groupsSent` for a track with datagrams or a
-group on several subgroup streams, and its `deliveryMode` when both
+over all sessions; `outbound-track`'s `objectsSentByPriority` and
+`objectsDroppedByPriority` (at one priority they repeat the totals; at
+several the relay keeps no counts by priority), its `priority` for a
+track with datagrams or at several publisher priorities, its `groupsSent`
+for a track with datagrams or a group on several subgroup streams, and its `deliveryMode` when both
 streams and datagrams reached the track (which went to each subscriber is
 not counted);
 `inbound-track`'s `objectsLost`, `objectsLate`, `interarrival`, `latency`
