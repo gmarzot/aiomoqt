@@ -54,8 +54,8 @@ python -m aiomoqt.tools.relay_probe --url moqt://relay.example.com:4433
 Probe the same relay over H3/WebTransport:
 
 ```bash
-python -m aiomoqt.tools.relay_probe --url https://relay.example.com:4433/moq
-# https://relay.example.com:4433/moq                H3/WT  ✓  draft-16,draft-18,draft-20,draft-22  (435ms)
+python -m aiomoqt.tools.relay_probe --url https://relay.example.com:4433/
+# https://relay.example.com:4433/                   H3/WT  ✓  draft-16,draft-18,draft-20,draft-22  (435ms)
 ```
 
 The probe exits 0 if any draft handshakes, so it drops straight into a shell conditional.
