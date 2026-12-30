@@ -23,7 +23,8 @@ Limits:
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
     request is refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16).
-  * At --max-subscribers, a session's first SUBSCRIBE is refused the same
+  * At --max-subscribers, or while the event loop runs over a second late
+    (SATURATED_LAG_S), a session's first SUBSCRIBE is refused the same
     way, with a randomized Retry Interval. Sessions already subscribed may
     add tracks.
   * A recent-object cache bounded by memory: --cache-bytes across all
@@ -62,9 +63,11 @@ Limits:
     with no delivery timeout loses nothing (§5.2): where it would, at
     a queue age of --max-queue-age or past LANE_BYTES, its streams are reset,
     FINed ones still unsent included, and its subscription ends with
-    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
-    object is neither sent nor served from the cache: a request for it
-    goes upstream.
+    PUBLISH_DONE TOO_FAR_BEHIND. One with a delivery timeout ends the
+    same way once its queue age has stayed over --max-queue-age, or its
+    delivery timeout if longer, for as long. Past the track's
+    MAX_CACHE_DURATION an object is neither sent nor served from the
+    cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
@@ -427,9 +430,10 @@ STARTUP_HOLD_S = 2.0
 # Loop time the startup hold ends, None when off.
 _hold_until = None
 # --max-queue-age (ms): the age of its oldest unsent live object at which a
-# subscription with no delivery timeout ends with TOO_FAR_BEHIND, and the
-# deadline of live objects with only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
-# In seconds: _max_queue_age_s.
+# subscription with no delivery timeout ends with TOO_FAR_BEHIND, and one
+# with a delivery timeout once it stays that old, or its timeout if longer,
+# for as long; the deadline of live objects with only a
+# SUBGROUP_DELIVERY_TIMEOUT; 0 = none. In seconds: _max_queue_age_s.
 MAX_QUEUE_AGE_MS = 5000
 _max_queue_age_s = MAX_QUEUE_AGE_MS / 1000
 # --upstream-resubscribe.
@@ -501,8 +505,8 @@ SESSION_REPORTS_AT = ((1.0, 0.0, False), (4.0, 0.0, False),
 COLLECT_SLOWER = 4
 COLLECT_PAUSE_LEVEL = 3
 _analytics_level = 0
-# The loop-lag timer status.json and the guard share; None while the guard
-# is off.
+# The loop-lag timer admission, status.json and the guard share; None until
+# main() starts it.
 _loop_lag: Any = None
 # The running _AnalyticsGuard; None while off.
 _analytics_guard: Any = None
@@ -863,6 +867,12 @@ CAP_RETRY_MS = 1000
 ADMISSION_RETRY_MS = (5000, 15000)
 MAX_SUBSCRIBERS = 0
 _admission_refused = 0
+# A first SUBSCRIBE is refused the same way while the event loop is
+# saturated: from when the median of its last SATURATED_SAMPLES lag
+# samples is over the first value, in seconds, until it is under the second.
+SATURATED_LAG_S = (1.0, 0.25)
+SATURATED_SAMPLES = 5
+_saturated_now = False
 # Admission guards keeping per-address totals of the _Tally counts.
 _count_watchers: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
@@ -2256,6 +2266,10 @@ class _RelayLane(SendLane):
     expired_payload = 0
     # Bytes held at the last shed, for its log line.
     _held_bytes = 0
+    # With a delivery timeout: since when every measure of how far behind
+    # it is has been over --max-queue-age, or its deadline if longer; None
+    # while not.
+    _far_since = None
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2375,6 +2389,8 @@ class _RelayLane(SendLane):
             return None
         self._probe(self.floor)
         oldest = self._oldest
+        if self._stays_behind(now, 0.0 if oldest is None else now - oldest):
+            return None
         if oldest is None:
             at = now + deadline
         else:
@@ -2419,9 +2435,37 @@ class _RelayLane(SendLane):
         _due_lane(self, item[3])
         self._capped, self._held_bytes = False, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
+        if self._stays_behind(item[3], self._behind):
+            return False
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
         self.cool(time.monotonic())
+        return True
+
+    def _stays_behind(self, now, behind) -> bool:
+        """With a delivery timeout, a queue age of `behind` seconds at `now`:
+        once every such measure has been over --max-queue-age, or its
+        deadline if longer, for that long, it is ended with TOO_FAR_BEHIND,
+        True."""
+        limit = max(_max_queue_age_s, self._deadline or 0.0)
+        if behind <= limit or not (self.may_drop and _max_queue_age_s):
+            if self._far_since is not None:
+                self._far_since = None
+            return False
+        since = self._far_since
+        if since is None:
+            self._far_since = now
+            return False
+        if now - since < limit:
+            return False
+        self._too_far_behind(
+            f"queue age {round(behind * 1000)} ms (delivery timeout "
+            f"{round(self._deadline * 1000)} ms) for "
+            f"{round((now - since) * 1000)} ms, "
+            f"{self.bytes + self.tx_bytes} bytes held",
+            f"past --max-queue-age {round(_max_queue_age_s * 1000)} ms"
+            if limit == _max_queue_age_s
+            else f"past its {round(limit * 1000)} ms delivery timeout")
         return True
 
     def _may_shed(self) -> bool:
@@ -5272,13 +5316,37 @@ def _admits_new_subscriber() -> bool:
     return not MAX_SUBSCRIBERS or _subscriber_sessions() < MAX_SUBSCRIBERS
 
 
+def _saturated() -> bool:
+    """The event loop is saturated, by SATURATED_LAG_S."""
+    global _saturated_now
+    lag = _loop_lag
+    if lag is None or len(lag.samples) < SATURATED_SAMPLES:
+        return _saturated_now
+    recent = sorted(itertools.islice(reversed(lag.samples),
+                                     SATURATED_SAMPLES))
+    late = recent[SATURATED_SAMPLES // 2]
+    high, low = SATURATED_LAG_S
+    if not _saturated_now and late > high:
+        _saturated_now = True
+        logger.warning(f"RELAY: event loop {late:.2f} s late: refusing new "
+                       f"subscribers with EXCESSIVE_LOAD")
+    elif _saturated_now and late < low:
+        _saturated_now = False
+        logger.info(f"RELAY: event loop {late:.2f} s late: admitting new "
+                    f"subscribers")
+    return _saturated_now
+
+
 def _refused_by_load(session, msg) -> bool:
-    """Refuse a session's first SUBSCRIBE at --max-subscribers. The
-    watchdog's probe is exempt: refusing it would exit the relay."""
-    if (not MAX_SUBSCRIBERS or _internal_ns(_ns_tuple(msg.track_namespace))
+    """Refuse a session's first SUBSCRIBE at --max-subscribers or while
+    the event loop is saturated. The watchdog's probe is exempt: refusing
+    it would exit the relay."""
+    saturated = _saturated()
+    if (not (MAX_SUBSCRIBERS or saturated)
+            or _internal_ns(_ns_tuple(msg.track_namespace))
             or _session_subscriptions(session)):
         return False
-    if _admits_new_subscriber():
+    if not saturated and _admits_new_subscriber():
         return False
     global _admission_refused
     _admission_refused += 1
@@ -7632,7 +7700,10 @@ def parse_args(argv=None):
                              "delivery timeout loses nothing (§5.2): past "
                              "MS its subscription ends with TOO_FAR_BEHIND; "
                              "a moq-fabric peer goes on from the next group "
-                             "instead. With only a "
+                             "instead. One with a delivery timeout is "
+                             "ended the same way once its queue age stays "
+                             "over MS, or its timeout if longer, for as "
+                             "long. With only a "
                              "SUBGROUP_DELIVERY_TIMEOUT, its live objects "
                              "older than MS are dropped, the subgroup reset "
                              "with DELIVERY_TIMEOUT, and whole groups shed. "
@@ -9266,11 +9337,18 @@ class _RelayHealth:
         return out
 
 
+def _start_loop_lag() -> None:
+    """Start the loop-lag timer, once."""
+    global _loop_lag
+    if _loop_lag is None:
+        _loop_lag = relay_status.LoopLag()
+        _background.add(asyncio.create_task(_loop_lag.run()))
+
+
 def _start_analytics_guard() -> None:
     """Start the loop-lag timer and the guard that reads it."""
-    global _loop_lag, _analytics_guard
-    _loop_lag = relay_status.LoopLag()
-    _background.add(asyncio.create_task(_loop_lag.run()))
+    global _analytics_guard
+    _start_loop_lag()
     _analytics_guard = _AnalyticsGuard(_loop_lag, _set_analytics_level,
                                        inputs=_RelayHealth())
     _background.add(asyncio.create_task(_analytics_guard.run()))
@@ -12742,6 +12820,8 @@ async def main():
     if (_session_analytics or _client_reports is not None
             or (_events is not None and _events.reports is not None)):
         _start_analytics_guard()
+    # Admission reads it.
+    _start_loop_lag()
 
     if args.status_dir:
         os.makedirs(args.status_dir, exist_ok=True)

@@ -1805,12 +1805,13 @@ class SendLane:
                 f"{self.bytes + self.tx_bytes} bytes held")
         return self.may_expire
 
-    def _too_far_behind(self, reason: str) -> None:
+    def _too_far_behind(self, reason: str,
+                        why: str = "no delivery timeout") -> None:
         if self._too_far or self.task.done():
             return
         self._too_far = self.final = True
-        self.log.warning(f"{self.prefix}{self._who()} {reason}, no delivery "
-                         f"timeout: ending it with TOO_FAR_BEHIND")
+        self.log.warning(f"{self.prefix}{self._who()} {reason}, {why}: "
+                         f"ending it with TOO_FAR_BEHIND")
         if self.on_too_far_behind is not None:
             asyncio.get_running_loop().call_soon(self.on_too_far_behind, self)
 
