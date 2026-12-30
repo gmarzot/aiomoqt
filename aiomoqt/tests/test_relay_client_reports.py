@@ -1244,6 +1244,88 @@ async def test_a_clients_own_request_keeps_its_publish(use_quic, monkeypatch):
             "session", "transport", "requests"} for r in got)
 
 
+def _sequences(c, own):
+    return [r["sequence"] for r in _reports_of(c, own)]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_new_publish_goes_on_with_the_sequence(use_quic,
+                                                      monkeypatch):
+    """The relay withdraws its request, ending the client's PUBLISH, then
+    asks again: the new PUBLISH's reports number on from the first's."""
+    own = _own(0.2)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (_, connect), \
+                connect(own) as a:
+            await _Viewer(a).follow()
+            end = _end(connect, a)
+            asked = end.report_request
+            await _until(lambda: len(_sequences(c, own)) >= 2)
+            end.report_request = {}
+            await _until(lambda: a._analytics_offer is None
+                         and end._analytics_publish is None)
+            first = _sequences(c, own)
+            end.report_request = asked
+            await _until(lambda: len(_sequences(c, own)) >= len(first) + 2)
+            seqs = _sequences(c, own)
+    assert seqs == sorted(set(seqs)) and seqs[:len(first)] == first
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_subscribe_after_the_publish_goes_on_with_the_sequence(
+        use_quic, monkeypatch):
+    """The client's PUBLISH ends at the relay's `{}`, then the relay
+    SUBSCRIBEs to the track: those reports number on from the
+    PUBLISHed ones."""
+    own = _own(0.2)
+    got = []
+
+    def on_object(msg, *_):
+        if msg.payload:
+            got.append(json.loads(bytes(msg.payload))["sequence"])
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (_, connect), \
+                connect(own) as a:
+            await _Viewer(a).follow()
+            end = _end(connect, a)
+            await _until(lambda: len(_sequences(c, own)) >= 2)
+            end.report_request = {}
+            await _until(lambda: a._analytics_offer is None
+                         and end._analytics_publish is None)
+            published = _sequences(c, own)
+            await end.subscribe(*session_analytics.ANALYTICS_NAME,
+                                wait_response=True, on_object=on_object)
+            await _until(lambda: len(got) >= 2)
+    assert got == sorted(set(got)) and got[0] > published[-1]
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_client_goaway_drains_the_session_at_both_ends(use_quic,
+                                                              monkeypatch):
+    """A client sends GOAWAY: its own session set and the relay's about
+    the session are `draining` from then on."""
+    own = _own(0.2)
+    with Collector() as c:
+        async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
+                          interval=0.2) as (_, connect), \
+                connect(own) as a:
+            viewer = await _Viewer(a).follow()
+            await _until(lambda: _reports_of(c, own) and viewer.reports)
+            assert {_reports_of(c, own)[-1]["sets"][0]["state"],
+                    viewer.reports[-1]["sets"][0]["state"]} == {
+                "established"}
+            a.goaway()
+            await _until(lambda: viewer.reports[-1]["sets"][0]["state"]
+                         == "draining")
+            await _until(lambda: _reports_of(c, own)[-1]["sets"][0]["state"]
+                         == "draining")
+
+
 # -- ClientReports alone ---------------------------------------------------
 
 class _Sink:

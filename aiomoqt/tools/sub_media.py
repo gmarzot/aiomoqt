@@ -30,6 +30,7 @@ Reads the catalog track, subscribes every media track it describes
   <out>/<name>.ts    the TS packets of an mpeg2ts (MSFTS) track
 
 On exit it prints one line per track: `name: N frames, R rejected`.
+It exits 1 when no object arrived on any track, unless interrupted.
 A catalog with isComplete, the publisher's end of the broadcast (msf-01
 §11.3), ends the run once the tracks' data has drained.
 
@@ -119,10 +120,11 @@ import wave
 import weakref
 from typing import Any, Callable, Dict, Optional, Union
 
-from aiomoqt.client import MOQTClient
+from aiomoqt.client import FINAL_REPORT_S, MOQTClient
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
 from aiomoqt.server import MOQTServer
-from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
+from aiomoqt.session_analytics import (FinalDelivery, SessionAnalytics,
+                                       SessionNumbers)
 from aiomoqt.session_metrics import SNAPSHOT_FIELDS
 from aiomoqt.track import SubscribedTrack, TrackEndKind
 from aiomoqt.media import MediaSubscriber, MsftsTrackSubscriber
@@ -1347,11 +1349,28 @@ def _session_up(args, session) -> None:
         served.follow(session)
 
 
-async def _end_analytics(session, reason: str = '') -> None:
+async def _end_analytics(session, reason: str = '',
+                         delivery: Optional[FinalDelivery] = None) -> None:
     """Before `session` closes with NO_ERROR and `reason`: its own
-    `.session/analytics`, if any, ends with a final report."""
-    if await session.end_analytics(SessionCloseCode.NO_ERROR, reason):
-        await session.wait_delivered()
+    `.session/analytics`, if any, ends with a final report, delivered
+    before it returns or by `delivery`."""
+    await session.end_analytics(SessionCloseCode.NO_ERROR, reason, delivery)
+
+
+async def _end_reports(reporting: Optional['_Reporting'], sessions) -> None:
+    """The run is over: the final report and PUBLISH_DONE of every
+    analytics track and of `sessions`' `.session/analytics` at once, then
+    one wait for each session they went on; within FINAL_REPORT_S."""
+    try:
+        async with asyncio.timeout(FINAL_REPORT_S):
+            async with FinalDelivery() as delivery:
+                ends = [_end_analytics(s, '', delivery) for s in sessions]
+                if reporting is not None:
+                    ends.append(reporting.stop('', delivery))
+                await asyncio.gather(*ends, return_exceptions=True)
+    except TimeoutError:
+        logger.debug(f"ANALYTICS: final reports not delivered within "
+                     f"{FINAL_REPORT_S:g} s")
 
 
 @contextlib.asynccontextmanager
@@ -2089,11 +2108,10 @@ class _ServedSets:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def end(self) -> None:
-        """The run is over: each open session's final report."""
-        await asyncio.gather(*(
-            _end_analytics(s) for s in list(self._sessions)
-            if getattr(s, '_close_err', None) is None))
+    def open_sessions(self) -> list:
+        """The relay sessions served that are still open."""
+        return [s for s in self._sessions
+                if getattr(s, '_close_err', None) is None]
 
     def record(self, name: str, group: int, obj: int, size: int,
                subgroup: Optional[int]) -> None:
@@ -2332,22 +2350,35 @@ class _Reporting:
         if stack is not None:
             await stack.aclose()
 
-    async def stop(self, reason: str = '') -> None:
-        """Each track's final report and PUBLISH_DONE, delivered while its
-        session is up; `reason`, that of the media session's close. Their
-        sequences are kept for the next start()."""
+    async def stop(self, reason: str = '',
+                   delivery: Optional[FinalDelivery] = None) -> None:
+        """Every track's final report and PUBLISH_DONE at once, delivered
+        while its session is up: before it returns, or by `delivery`,
+        which then closes their own sessions. `reason`, that of the media
+        session's close. Their sequences are kept for the next start()."""
+        if delivery is None:
+            async with FinalDelivery() as delivery:
+                await self.stop(reason, delivery)
+            return
         tasks = list(self._tasks)
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         on, self._on = self._on, []
-        for request, r, stack in on:
-            with contextlib.suppress(Exception):
-                await r.finish(SessionCloseCode.NO_ERROR, reason)
-                await r.session.wait_delivered()
-            self._sequences[_request_key(request)] = r.sequence
-            if stack is not None:
-                await stack.aclose()
+        try:
+            await asyncio.gather(*(_final_report(r, reason, delivery)
+                                   for _, r, _ in on),
+                                 return_exceptions=True)
+        finally:
+            for request, r, stack in on:
+                self._sequences[_request_key(request)] = r.sequence
+                if stack is not None:
+                    delivery.then(stack.aclose)
+
+
+async def _final_report(r, reason: str, delivery: FinalDelivery) -> None:
+    await r.finish(SessionCloseCode.NO_ERROR, reason)
+    delivery.add(r.session)
 
 
 async def run(args):
@@ -2444,6 +2475,7 @@ async def run(args):
             metrics.rebind(s)
 
     rc = 0
+    interrupted = False
     moved_to = contextlib.AsyncExitStack()
     urls = [args.url]
     opened = _closing(collectors, _listen(args, pub_feeds, _publisher_back)
@@ -2697,18 +2729,21 @@ async def run(args):
                 except asyncio.CancelledError:
                     # Ctrl-C: frame counts below still print.
                     asyncio.current_task().uncancel()
+                    interrupted = True
         except asyncio.TimeoutError:
             pass
         finally:
             for fut in (closed, ending, stop):
                 if not fut.done():
                     fut.cancel()
-            if reporting is not None:
-                with contextlib.suppress(Exception):
-                    await reporting.stop()
-            if served is not None:
-                with contextlib.suppress(Exception):
-                    await served.end()
+            # The sessions whose connect() block would end their reports.
+            ending_on = {} if served is None else {
+                id(s): s for s in served.open_sessions()}
+            if feeds is None and getattr(sub.session, '_close_err',
+                                         None) is None:
+                ending_on.setdefault(id(sub.session), sub.session)
+            with contextlib.suppress(Exception):
+                await _end_reports(reporting, list(ending_on.values()))
             for track in sub.tracks.values():
                 if isinstance(track, MsftsTrackSubscriber):
                     track.flush()
@@ -2750,6 +2785,13 @@ async def run(args):
             files += [os.path.basename(fh.name) for fh in writers.ts.values()]
             _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
                     f"play each with ffplay")
+        received = sum(writers.counts.values()) + sum(
+            getattr(t, 'objects_rejected', None) or 0
+            for t in sub.tracks.values())
+        if sub.tracks and not received and not interrupted:
+            _status(f"  FAIL: no objects delivered on "
+                    f"{', '.join(sorted(sub.tracks))}")
+            return 1
         return rc
 
 

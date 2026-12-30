@@ -543,6 +543,33 @@ async def test_finish_sends_a_final_report_then_ends(client):
     assert not await idle.finish() and ended == [1, 2]
 
 
+async def test_finish_while_a_report_waits_sends_one_final_report():
+    """finish() while a scheduled report waits for its figures: the final
+    report goes once, and the waiting report does not follow it."""
+    session = _fake_session(_PQ, full=True, _is_client=True)
+    track = AnalyticsTrack(session)
+    track.end = lambda: None
+    out = track._report_out = _ReportOut()
+    track.__class__ = type("_Producing", (AnalyticsTrack,),
+                           {"producing": True})
+    held = asyncio.get_running_loop().create_future()
+    before = track._before_report
+
+    async def figures():
+        await held
+        await before()
+    track._before_report = figures
+    due = asyncio.ensure_future(track._report_due())
+    await asyncio.sleep(0)
+    finishing = asyncio.ensure_future(track.finish(0, "bye"))
+    await asyncio.sleep(0)
+    held.set_result(None)
+    await asyncio.gather(due, finishing)
+    assert [all(s.get("ended") for s in r["sets"]) for r in out.reports] == [
+        True]
+    assert track.sent == 1
+
+
 async def test_what_is_not_measured_is_left_out():
     def transport(**kw):
         return check_report(AnalyticsTrack(
@@ -1579,8 +1606,10 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
         await asyncio.sleep(1.3)
         assert served.sent == sent
         again = await _Viewer(session).follow()
-        assert _own(await again.next())["sessionUid"] == (
-            f"{session.session_uid:016x}")
+        report = await again.next()
+        assert _own(report)["sessionUid"] == f"{session.session_uid:016x}"
+        # The track SUBSCRIBEd again numbers on.
+        assert report["sequence"] == sent
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
 

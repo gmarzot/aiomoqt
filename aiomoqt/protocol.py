@@ -77,7 +77,8 @@ from aiopquic.asyncio.webtransport import (
 
 if TYPE_CHECKING:
     from .delivery import FillPlace
-    from .session_analytics import ReportCollector, SessionAnalytics
+    from .session_analytics import (FinalDelivery, ReportCollector,
+                                    SessionAnalytics)
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -554,6 +555,9 @@ class _MOQTSessionMixin:
     _remote_declined = False
     # end_analytics() ran: the server's requests are no longer followed.
     _analytics_ended = False
+    # The next `sequence` of this end's reports about the session, on
+    # `.session/analytics` or at a collection point.
+    _analytics_next = 0
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -1569,6 +1573,7 @@ class _MOQTSessionMixin:
         """Report at `target` (URI, namespace, track name), going on from
         the reports for the server's request so far."""
         from .session_analytics import CollectorReports
+        sequence = max(sequence, self._analytics_next)
         if self._analytics_remote is not None:
             sequence = max(sequence, self._end_remote_reports(None))
         offer = self._analytics_offer
@@ -1590,7 +1595,9 @@ class _MOQTSessionMixin:
         if why:
             control_log.info(f"MOQT: {why}, ending our PUBLISH at "
                              f"{remote.target[0] or 'this session'}")
-        return remote.end()
+        sequence = remote.end()
+        self._analytics_next = max(self._analytics_next, sequence)
+        return sequence
 
     def _analytics_offer_redirected(self, offer, redirect) -> bool:
         """A REDIRECT to our AnalyticsOffer naming another track: the
@@ -1612,19 +1619,37 @@ class _MOQTSessionMixin:
         self._report_at(target, asked, offer.sent, redirected=True)
         return True
 
-    async def end_analytics(self, error_code: int = 0,
-                            reason: str = "") -> bool:
+    async def end_analytics(self, error_code: int = 0, reason: str = "",
+                            delivery: Optional["FinalDelivery"] = None
+                            ) -> bool:
         """Before this end closes the session: its own `.session/analytics`,
-        served or PUBLISHed, sends a final report, its sets ended and the
-        session set with the close's `error_code` and `reason`, then
-        PUBLISH_DONE. True when a report was written; wait_delivered()
-        before the close lets it arrive."""
+        served or PUBLISHed, and its reports at a collection point each
+        send a final report at once, their sets ended and the session set
+        with the close's `error_code` and `reason`, then PUBLISH_DONE.
+        True when a report was written on this session. Returns once each
+        session written on has delivered it, or, given `delivery`, leaves
+        that wait to it."""
+        if delivery is None:
+            from .session_analytics import FinalDelivery
+            async with FinalDelivery() as delivery:
+                return await self.end_analytics(error_code, reason, delivery)
         self._analytics_ended = True
-        sent = False
         # Both stay in their slots: the close unlinks them.
-        for track in (self._analytics_track, self._analytics_offer):
-            if track is not None:
-                sent = await track.finish(error_code, reason) or sent
+        tracks = [t for t in (self._analytics_track, self._analytics_offer)
+                  if t is not None]
+        # Cleared after the finals: while it is set, the offer's has no sets.
+        remote = self._analytics_remote
+        ends = [t.finish(error_code, reason) for t in tracks]
+        if remote is not None:
+            ends.append(remote.finish(error_code, reason, delivery))
+        try:
+            done = await asyncio.gather(*ends)
+        finally:
+            if self._analytics_remote is remote:
+                self._analytics_remote = None
+        sent = any(done[:len(tracks)])
+        if sent:
+            delivery.add(self)
         return sent
 
     def _end_analytics_offer(self, why: str) -> None:
