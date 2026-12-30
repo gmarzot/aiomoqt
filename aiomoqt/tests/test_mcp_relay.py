@@ -1,12 +1,16 @@
 """MCP over MoQT through the in-process relay (draft-jennings-agentproto-
-mcp-over-moqt-01 §3.2-3.4): a server and two clients, two tools each,
+mcp-over-moqt-01 §3.2-3.4, §4.2): a server and two clients, two tools each,
 nothing delivered across client scopes; a server that attaches after a
 client has sent its request; a client that drops mid-response and gets the
-rest by fill after reconnecting, with nothing sent twice. Raw QUIC and
+rest by fill after reconnecting, with nothing sent twice; a client whose
+request tracks the relay answers with PUBLISH_SKIPPED. Raw QUIC and
 WebTransport, drafts 20 and 22."""
 import asyncio
 
 from aiomoqt.agent.mcp import McpMoqtClient, McpMoqtServer, tool_namespace
+from aiomoqt.agent.mcp.names import REQUEST
+from aiomoqt.messages import PublishBlocked
+from aiomoqt.tools import moq_interop_relay as relay
 
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests._mcp import (
@@ -113,3 +117,65 @@ async def test_reconnect_recovers_the_rest_by_fill(draft, use_quic):
         assert list(client._requests[ns]._next.values()) == [1]
         # The new session sends new requests.
         assert _text(await client.call(_call(8, "echo", text="y"))) == "y"
+
+
+@cases()
+async def test_a_client_skipped_by_subscribe_tracks_is_served(
+        draft, use_quic, monkeypatch):
+    """The relay answers the server's SUBSCRIBE_TRACKS with PUBLISH_SKIPPED
+    for one client's request tracks, those published before the server
+    attached and after; the server SUBSCRIBEs to them and serves that
+    client as it does the one whose tracks come by PUBLISH."""
+    handler = Handler()
+    offer, skipped, offered = relay._offer_track, [], []
+
+    async def offer_or_skip(session, track, key, request_id=None):
+        ns, name = key
+        if name == REQUEST and ns[:len(skip.scope)] == skip.scope:
+            prefix = next(p for s, p, r in relay._track_subs
+                          if s is session and r == request_id)
+            session._send_on_request_stream(request_id, PublishBlocked(
+                namespace_suffix=ns[len(prefix):], track_name=name))
+            skipped.append(ns)
+            return
+        if name == REQUEST:
+            offered.append(ns)
+        await offer(session, track, key, request_id)
+    monkeypatch.setattr(relay, "_offer_track", offer_or_skip)
+    async with via_relay(port(_BASE, 30, draft, use_quic), use_quic,
+                         draft) as connect:
+        skip = McpMoqtClient(await connect(), SERVER_ID, key=b"s" * 32)
+        started = asyncio.ensure_future(skip.start())
+        early = asyncio.ensure_future(skip.call(_call(1, "echo", text="e")))
+        await asyncio.sleep(0.3)
+        assert not early.done()
+        mcp = McpMoqtServer(SERVER_ID, handler, catalog=CATALOG)
+        await mcp.attach(await connect())
+        assert _text(await asyncio.wait_for(early, 10)) == "e"
+        await asyncio.wait_for(started, 10)
+        pub = McpMoqtClient(await connect(), SERVER_ID, key=b"p" * 32)
+        await pub.start()
+        progress = {0: [], 1: []}
+
+        async def run(i, client):
+            echo, slow = await asyncio.gather(
+                client.call(_call(2, "echo", text=f"c{i}")),
+                client.call(_call(3, "files/slow", token="p", steps=3,
+                                  text=f"s{i}"),
+                            on_notification=progress[i].append))
+            return _text(echo), _text(slow)
+        got = await asyncio.wait_for(asyncio.gather(
+            run(0, skip), run(1, pub)), 10)
+        assert got == [("c0", "s0"), ("c1", "s1")]
+        assert all([p["params"]["progress"] for p in progress[i]]
+                   == [1, 2, 3] for i in progress)
+        tools = {tool_namespace(SERVER_ID, c.client_id, t)
+                 for c in (skip, pub) for t in ("echo", "files/slow")}
+        assert sorted(skipped) == sorted(t for t in tools
+                                         if t[:len(skip.scope)] == skip.scope)
+        assert sorted(offered) == sorted(t for t in tools
+                                         if t[:len(pub.scope)] == pub.scope)
+        assert sorted((cid, rid) for cid, _, rid in handler.calls) == sorted(
+            [(skip.client_id, 1)] + [(c.client_id, rid) for c in (skip, pub)
+                                     for rid in (2, 3)])
+        assert all(c.session._close_err is None for c in (skip, pub))

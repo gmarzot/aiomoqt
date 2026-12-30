@@ -392,9 +392,10 @@ async def test_moves_to_another_uri_need_a_verified_server(pki, caplog,
             two = await rs.start('two')
             key = (f'an/{rs.id}', 'two')
             await _until(lambda: len(a.reports.get(key, ())) >= 4, 10)
+            # Before rs.close(), whose PUBLISH_DONE can reach A.
+            assert not b.publishes and key not in a.done
         finally:
             await rs.close()
-    assert not b.publishes and key not in a.done
     assert rs.now == {'one': one, 'two': two}
     assert one.refused is not None and one.moved is None
     assert two.moved is None and _seqs(a.reports[key])[:4] == [0, 1, 2, 3]
@@ -644,8 +645,8 @@ async def test_session_track_goaway(monkeypatch, use_quic):
     request. A GOAWAY naming no URI on the first's request stream: it
     ends that PUBLISH and PUBLISHes again, its reports numbering on. One
     naming a URI on the second's: it ends its PUBLISH, not offered
-    again, as the track describes this session. Closed, both raw QUIC
-    sessions are freed without a GC pass."""
+    again, as the track describes this session. Closed, both sessions
+    are freed without a GC pass."""
     own_a, own_b = _own(0.2), _own(0.2)
     garbage = Counter()
 
@@ -692,10 +693,7 @@ async def test_session_track_goaway(monkeypatch, use_quic):
     mine = [r['sequence'] for r in reports
             if r['reporter']['id'] == own_a.reporter_id]
     assert mine == sorted(set(mine)) and len(mine) >= 4
-    if use_quic:
-        # A WT client session the server closes stays in a cycle with its
-        # offer, GOAWAY or not.
-        assert not garbage, garbage.most_common(12)
+    assert not garbage, garbage.most_common(12)
 
 
 # -- the media tools ask for the relay's sets ----------------------------------
@@ -931,8 +929,8 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
     at B too: both get them. The client leaving its session normally sends
     B and the relay one final report each at once, B's with every set
     ended, then PUBLISH_DONE, waits once on each session, both at once,
-    after one path poll, and gives B's session back; raw QUIC leaves no
-    cyclic garbage."""
+    after one path poll, and gives B's session back, leaving no cyclic
+    garbage."""
     _verified_relay(monkeypatch, pki)
     ca = pki[0]
     garbage = Counter()
@@ -980,10 +978,7 @@ async def test_collection_point_track_ends_with_the_session(monkeypatch,
     spy.check('lib', 2, 1)
     final, = spy.finals['lib']
     assert at_relay.count(final) == 1 and at_relay[-1] == final
-    if use_quic:
-        # A WT client session the server closes stays in a cycle with its
-        # reports, with or without this.
-        assert not garbage, garbage.most_common(12)
+    assert not garbage, garbage.most_common(12)
 
 
 def _ends_once(reports):

@@ -1,7 +1,7 @@
 """moq-fabric track hashes and node ids.
 
 city64 is Google CityHash64 v1.1 with every 32- and 64-bit fetch loaded
-big-endian, as moq-fabric's cityhash.h does (it matches libquicr), so it
+big-endian, as moq-fabric's cityhash.h does, so it
 differs from Google's for inputs longer than 3 bytes. The namespace hash
 chains the tuples: city64 of the first, then city64 of the previous hash
 (8 bytes, big-endian) followed by the next tuple.

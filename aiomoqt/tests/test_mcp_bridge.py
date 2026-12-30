@@ -216,6 +216,40 @@ def test_mcp_example_runs_all_three_acts(use_quic, tmp_path):
         "time(s)", "all three acts passed"]
 
 
+async def _run(*argv):
+    """Exit status and stderr; stdin stays open, as a host's would."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", *argv, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    try:
+        err = await asyncio.wait_for(proc.stderr.read(), 30)
+        await proc.wait()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    return proc.returncode, err.decode()
+
+
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_bridge_and_connect_refuse_draft_18_alike(use_quic):
+    """On a draft-18 session the bridge exits as connect does: status 1
+    and one error line, no traceback."""
+    p = _BASE + 40 + (not use_quic)
+    url = (f"moqt://localhost:{p}" if use_quic else f"https://localhost:{p}")
+    common = ["--server-id", _SID, "-k", "--draft", "18", "-t", "10"]
+    line = ("error: MCP over MoQT needs draft 20 or later; the session "
+            "negotiated draft 18")
+    async with via_relay(p, use_quic, 18):
+        bridge = await _run("aiomoqt.agent.mcp.bridge", url, *common,
+                            "--", sys.executable, _FAKE, "--legacy")
+        connect = await _run("aiomoqt.agent.mcp.connect", url, *common)
+    for rc, err in (bridge, connect):
+        assert rc == 1, err
+        assert "Traceback" not in err, err
+        assert err.splitlines().count(line) == 1, err
+
+
 def test_bridge_needs_a_command():
     from aiomoqt.agent.mcp import bridge
     with pytest.raises(SystemExit):

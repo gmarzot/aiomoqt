@@ -555,6 +555,9 @@ class _MOQTSessionMixin:
     _remote_declined = False
     # end_analytics() ran: the server's requests are no longer followed.
     _analytics_ended = False
+    # The next `sequence` of this end's reports about the session, on
+    # `.session/analytics` or at a collection point.
+    _analytics_next = 0
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -1570,6 +1573,7 @@ class _MOQTSessionMixin:
         """Report at `target` (URI, namespace, track name), going on from
         the reports for the server's request so far."""
         from .session_analytics import CollectorReports
+        sequence = max(sequence, self._analytics_next)
         if self._analytics_remote is not None:
             sequence = max(sequence, self._end_remote_reports(None))
         offer = self._analytics_offer
@@ -1591,7 +1595,9 @@ class _MOQTSessionMixin:
         if why:
             control_log.info(f"MOQT: {why}, ending our PUBLISH at "
                              f"{remote.target[0] or 'this session'}")
-        return remote.end()
+        sequence = remote.end()
+        self._analytics_next = max(self._analytics_next, sequence)
+        return sequence
 
     def _analytics_offer_redirected(self, offer, redirect) -> bool:
         """A REDIRECT to our AnalyticsOffer naming another track: the
@@ -4276,6 +4282,8 @@ class _MOQTSessionMixin:
             table = getattr(self, name, None)
             if table:
                 table.clear()
+        # Its keys hold this session; nothing sends under them now.
+        self._prio_holders = None
         self._reset_early_objects()
 
         if not self._wt_session_setup.done():
@@ -4317,6 +4325,9 @@ class _MOQTSessionMixin:
               reason_phrase: str = ""
         ) -> None:
         """Session Protocol Close"""
+        # No SESSION_CLOSED event follows a WT close of ours: the close
+        # teardown runs here, after the transport close is under way.
+        teardown = self._close_err is None and self._is_wt
         if self._close_err is not None:
             error_code, reason_phrase = self._close_err
         self._log_close(error_code, reason_phrase, True)
@@ -4371,10 +4382,14 @@ class _MOQTSessionMixin:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and graceful:
-            loop.call_soon(parent_close)
-        else:
-            parent_close()
+        try:
+            if loop is not None and graceful:
+                loop.call_soon(parent_close)
+            else:
+                parent_close()
+        finally:
+            if teardown:
+                self._close_session(error_code, reason_phrase, transmit=False)
 
     async def async_closed(self) -> bool:
         if not self._moqt_session_closed.done():

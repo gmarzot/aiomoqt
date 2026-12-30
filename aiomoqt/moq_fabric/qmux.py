@@ -3,8 +3,8 @@
 Each node channel opens with a preamble that binds it to a session. A
 session's control channels carry QMUX records (draft-ietf-quic-qmux): a
 size, then QUIC frames. All integers here are QUIC variable-length
-integers, not the MoQT ones in wire.py. The format is described in
-docs/peering-fetch.md of the LAPS relay.
+integers, not the MoQT ones in wire.py. The format is the one moq-fabric
+relays document as peering-fetch.md.
 """
 from dataclasses import dataclass
 from typing import Iterator, List, Optional, Tuple, Union
