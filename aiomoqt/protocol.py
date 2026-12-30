@@ -1617,14 +1617,18 @@ class _MOQTSessionMixin:
         """Before this end closes the session: its own `.session/analytics`,
         served or PUBLISHed, sends a final report, its sets ended and the
         session set with the close's `error_code` and `reason`, then
-        PUBLISH_DONE. True when a report was written; wait_delivered()
-        before the close lets it arrive."""
+        PUBLISH_DONE; so do its reports at a collection point, delivered
+        there. True when a report was written on this session;
+        wait_delivered() before the close lets it arrive."""
         self._analytics_ended = True
         sent = False
         # Both stay in their slots: the close unlinks them.
         for track in (self._analytics_track, self._analytics_offer):
             if track is not None:
                 sent = await track.finish(error_code, reason) or sent
+        remote, self._analytics_remote = self._analytics_remote, None
+        if remote is not None:
+            await remote.finish(error_code, reason)
         return sent
 
     def _end_analytics_offer(self, why: str) -> None:
