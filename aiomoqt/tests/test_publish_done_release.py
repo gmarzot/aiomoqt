@@ -2,10 +2,14 @@
 many in turn on one session, two at a time, leave no per-track state once the
 grace ends. An await_publish() user, a register_publish_route() handler, a
 SUBSCRIBE-started control and an alias reused within the grace, over raw QUIC
-and WebTransport at d18 and d22."""
+and WebTransport at d18 and d22. A session that closes within the grace is
+freed at once."""
 import asyncio
 import contextlib
+import gc
+import weakref
 from collections import defaultdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -260,3 +264,51 @@ async def test_reused_alias_survives_the_old_release(draft, use_quic,
         await _until(lambda: rid in recv.done)
         await asyncio.sleep(rx.PUBLISH_DONE_GRACE_S)
         await _assert_released(rx, recv)
+
+
+
+@_CASES
+async def test_a_session_closed_within_the_grace_is_freed_at_once(
+        draft, use_quic):
+    # Pending grace and stream-count timers end with the session: freed
+    # without a GC pass or a wait for them.
+    port = _port(5, draft, use_quic)
+    seen = []
+    ready = asyncio.Event()
+
+    def on_session(s):
+        seen.append(weakref.ref(s))
+        ready.set()
+    server = MOQTServer(host="localhost", port=port, certificate=CERT,
+                        private_key=KEY, path="/", use_quic=use_quic,
+                        supported_drafts=draft)
+    server.register_session_handler(on_session)
+    handle = await server.serve()
+    gc.collect()
+    gc.disable()
+    try:
+        client = MOQTClient("localhost", port, path="/", use_quic=use_quic,
+                            verify_tls=False, supported_drafts=draft)
+        async with client.connect() as tx:
+            await tx.client_session_init()
+            await asyncio.wait_for(ready.wait(), 5.0)
+            rx = seen[0]()
+            rx.PUBLISH_DONE_GRACE_S = rx.UNKNOWN_STREAM_COUNT_S = 30.0
+            recv = _Receiver(rx)
+            await _Short(tx, "churn/close", "t").publish()
+            msg = await rx.await_publish(timeout=5.0)
+            recv.accept(msg)
+            rid = msg.request_id
+            await _until(lambda r=recv: r.finished([rid]))
+            rx._when_received(
+                SimpleNamespace(request_id=rid,
+                                stream_count=rx.UNKNOWN_STREAM_COUNT),
+                lambda: None)
+            timers = list(rx._timers.values())
+            assert len(timers) == 2
+            del rx, recv, msg
+        await _until(lambda: seen[0]() is None, timeout=2.0)
+        assert all(t.cancelled() for t in timers)
+    finally:
+        gc.enable()
+        handle.close()
