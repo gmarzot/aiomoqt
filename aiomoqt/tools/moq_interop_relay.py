@@ -417,6 +417,8 @@ _pause_after = PAUSE_AFTER_S
 # --active-tracks: (namespace fields, track glob) rules; a matching track
 # keeps flowing with no subscriber.
 _active_rules: list = []
+# --fabric-local: namespace prefixes kept off the moq-fabric.
+_fabric_local: tuple = ()
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
@@ -5515,6 +5517,15 @@ def _goaway_uri(text):
     return text
 
 
+def _namespace_arg(text: str) -> tuple:
+    """A /-separated namespace as its fields."""
+    fields = tuple(f.encode() for f in text.strip().split("/"))
+    if not all(fields):
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: namespace needs non-empty fields")
+    return fields
+
+
 def _active_rule(text):
     """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
     field and a final ** any remaining ones; an empty TRACK matches every
@@ -7760,6 +7771,12 @@ def parse_args(argv=None):
                              "ends', so a peer's loss is noticed within it. "
                              "Keep-alive: the lower of 1 s and a third of it. "
                              f"Default: {FABRIC_IDLE_S:g}")
+    parser.add_argument("--fabric-local", action="append", default=[],
+                        type=_namespace_arg, metavar="NS",
+                        help="Keep namespace NS, and those under it, off the "
+                             "moq-fabric: not announced or served to peers, "
+                             "and no peer's announce routes them. "
+                             "/-separated. Repeat for several.")
     add_auth(parser)
     add_client_auth(parser)
     add_client_cert(parser)
@@ -8816,6 +8833,27 @@ def _answered(handler):
                 logger.debug("RELAY: error reply failed", exc_info=True)
     _wrapped.__name__ = getattr(handler, "__name__", "handler")
     return _wrapped if _events is None else _events.handling(_wrapped)
+
+
+def _peer_request(handler):
+    """Another node's FETCH or TRACK_STATUS of a --fabric-local namespace
+    is answered DOES_NOT_EXIST."""
+    async def _wrapped(session, msg):
+        ns = _ns_tuple(getattr(msg, "namespace", None)
+                       or getattr(msg, "track_namespace", None) or ())
+        if not _fabric_excluded(ns):
+            await handler(session, msg)
+            return
+        logger.info(f"RELAY: {type(msg).__name__} {ns_text(ns)} "
+                    f"track={name_text(msg.track_name)} from a fabric node "
+                    f"-> DOES_NOT_EXIST (fabric-local)")
+        session._send_reply(msg.request_id, RequestError(
+            request_id=msg.request_id,
+            error_code=request_error_code(RequestErrorCode.DOES_NOT_EXIST,
+                                          session._profile),
+            retry_interval=0, reason="track not served here"), fin=True)
+    _wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return _wrapped
 
 
 # --session-analytics without --otlp: the relay's reporter id for this run.
@@ -10778,6 +10816,11 @@ def _fabric_covers(ns: tuple, name=None) -> bool:
     return _fabric is not None and _fabric.covers(ns, name)
 
 
+def _fabric_excluded(ns) -> bool:
+    """`ns` is a --fabric-local namespace or under one."""
+    return any(_prefix_covers(p, ns) for p in _fabric_local)
+
+
 def _fabric_fed(track) -> bool:
     return isinstance(_upstream_session(track), FabricSource)
 
@@ -10943,8 +10986,9 @@ class _Fabric:
         # MoQT sessions with other nodes over node channels: FETCH and
         # TRACK_STATUS to the node that originates a track.
         self.peers = (PeerSessions(node, {
-            MOQTMessageType.FETCH: _answered(_on_fetch),
-            MOQTMessageType.TRACK_STATUS: _answered(_on_track_status),
+            MOQTMessageType.FETCH: _answered(_peer_request(_on_fetch)),
+            MOQTMessageType.TRACK_STATUS:
+                _answered(_peer_request(_on_track_status)),
         }) if node.channels is not None else None)
 
     async def start(self) -> None:
@@ -10971,6 +11015,8 @@ class _Fabric:
 
     def _covering(self, ns: tuple, name=None):
         """The learned announces of `ns` (with `name`, that track)."""
+        if _fabric_excluded(ns):
+            return
         if name is not None and not isinstance(name, bytes):
             name = str(name).encode()
         for ann in self.announced.values():
@@ -11037,7 +11083,8 @@ class _Fabric:
                      and _prefix_covers(prefix, a.namespace)})
 
     def _on_announce(self, ann, present) -> None:
-        if ann.source == self.node.node_id or ann.scope_id:
+        if (ann.source == self.node.node_id or ann.scope_id
+                or _fabric_excluded(ann.namespace)):
             return
         key = ann.key
         if present:
@@ -11145,10 +11192,11 @@ class _Fabric:
         want = {}
         for ns, holders in _announced.items():
             live = [s for s in holders if _session_live(s)]
-            if live and not _internal_ns(ns):
+            if live and not _internal_ns(ns) and not _fabric_excluded(ns):
                 want[(ns, b"", True)] = _publisher_encoding(live[0])
         for key, track in _tracks.items():
-            if not _internal_ns(key[0]) and _local_published(track):
+            if (not _internal_ns(key[0]) and not _fabric_excluded(key[0])
+                    and _local_published(track)):
                 pub = (track.pending_publish[0]
                        if track.pending_publish is not None
                        else track.upstream)
@@ -11178,7 +11226,7 @@ class _Fabric:
         out: dict = {}
         for sub in self.node.remote_subscribes():
             if (sub.source == self.node.node_id or not sub.forward
-                    or sub.scope_id):
+                    or sub.scope_id or _fabric_excluded(sub.namespace)):
                 continue
             key = (sub.namespace, sub.name)
             out[key] = _min_nonzero(out.get(key, 0), sub.delivery_timeout_ms)
@@ -12077,7 +12125,7 @@ def _take_session_analytics(args) -> None:
 async def main():
     global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
     global _upstream_resubscribe
-    global _active_rules, _fanout
+    global _active_rules, _fanout, _fabric_local
     global _draining, _drain_args, _status
     args = parse_args()
     if (args.collect_session_analytics and args.otlp is None
@@ -12097,6 +12145,7 @@ async def main():
     _fanout = args.fanout and not _trace_subscribers
     _catalog_probe = args.catalog_probe
     _active_rules = args.active_tracks
+    _fabric_local = tuple(args.fabric_local)
     if args.pause_after < 0:
         sys.exit("error: --pause-after must be 0 or above")
     _pause_after = args.pause_after
