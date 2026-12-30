@@ -6,6 +6,7 @@ by JSON-RPC id; the per-request protocol version (§1.3, §3.6.3). Through
 the in-process relay: a refused SUBSCRIBE_TRACKS (§4.2) and the subscriber
 priorities (§3.5). Raw QUIC and WebTransport, drafts 20 and 22."""
 import asyncio
+import logging
 
 import pytest
 
@@ -26,7 +27,7 @@ from aiomoqt.types import MOQTRequestError, RequestErrorCode
 
 from aiomoqt.tests._certs import requires_certs
 from aiomoqt.tests._mcp import (
-    CATALOG, SERVER_ID, Handler, cases, direct, port, via_relay,
+    CATALOG, SERVER_ID, Handler, cases, direct, port, until, via_relay,
 )
 
 pytestmark = requires_certs
@@ -337,6 +338,49 @@ async def test_namespace_too_large_falls_back_to_explicit_subscribes(
         assert sorted(ns for ns, _ in taken) == sorted(pairs)
         assert all(len(relay._tracks[key].downstream) == 1 for key in taken)
         assert client.session._close_err is None
+
+
+@cases()
+async def test_the_fallback_recovers_a_call_in_flight_after_a_reconnect(
+        draft, use_quic, monkeypatch, caplog):
+    """Refused NAMESPACE_TOO_LARGE on the new session too, the client
+    SUBSCRIBEs with a fill to the response track of the call in flight:
+    what it missed while away comes by the fill, the rest live."""
+    _refuse_client_scopes(monkeypatch, RequestErrorCode.NAMESPACE_TOO_LARGE,
+                          "too many tracks")
+    handler = Handler()
+    caplog.set_level(logging.INFO)
+    async with via_relay(port(_BASE, 100, draft, use_quic), use_quic,
+                         draft) as connect:
+        mcp = McpMoqtServer(SERVER_ID, handler, catalog=CATALOG)
+        await mcp.attach(await connect())
+        first, stack = await connect(own=True)
+        client = McpMoqtClient(first, SERVER_ID, key=b"k" * 32)
+        await asyncio.wait_for(client.start(), 10)
+        progress = []
+        call = asyncio.ensure_future(client.call(
+            _call(1, "files/slow", steps=10, delay=0.1),
+            on_notification=progress.append))
+        assert await until(lambda: len(progress) >= 3)
+        await stack.aclose()
+        dropped_at = len(progress)
+        await asyncio.sleep(0.3)
+        assert len(progress) == dropped_at and not call.done()
+
+        await asyncio.wait_for(client.reconnect(await connect()), 10)
+        ns = tool_namespace(SERVER_ID, client.client_id, "files/slow")
+        assert client._explicit == {ns}
+        assert _text(await asyncio.wait_for(call, 10)) == "slow"
+        assert [p["params"]["progress"] for p in progress] == list(
+            range(1, 11))
+        assert handler.calls == [(client.client_id, "tools/call", 1)]
+        assert _text(await client.call(_call(2, "echo", text="y"))) == "y"
+        assert client.session._close_err is None
+    said = [r.getMessage() for r in caplog.records]
+    assert not any("rejecting: fetch stream" in m for m in said)
+    refused = [m for m in said if "refused" in m or "REQUEST_ERROR" in m]
+    assert len(refused) == 2 and all(
+        "SUBSCRIBE_TRACKS refused as too large" in m for m in refused)
 
 
 @cases()
