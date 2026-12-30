@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `accept_publish()` (MCP and A2A tracks) counts the data streams that ended before the PUBLISH was accepted, as a peer publishing with forward=1 can send them; PUBLISH_DONE's Stream Count was then never met and the track's end waited out the grace.
 - `aiomoqt-mcp-connect` sends a host's requests under the protocol version it answered that host's `initialize` with; they went out under the catalog's newest, which the host had not agreed to. A version the server does not list comes back to the host as the server's error -32022.
 - `A2aAgent.send_streaming_message()` ends as soon as the streams the response's PUBLISH_DONE counts have ended, a fill's stream among them; after a fill it waited two seconds more, the fill's stream never being counted.
 - `McpMoqtClient.call()` sends each request with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta` unless the request has them (MCP over MoQT §1.3): `protocol_version=` and `capabilities=`, by default the newest version the catalog lists and `{}`. `McpMoqtServer` answers a request naming a version its catalog's `supportedVersions` lacks with error -32022 and `data` `{supported, requested}` (§3.6.3); a request naming none is served as before.
