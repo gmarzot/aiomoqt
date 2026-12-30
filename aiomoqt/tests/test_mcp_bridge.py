@@ -206,16 +206,17 @@ class _Out:
 @cases()
 async def test_connect_sends_under_the_version_it_answered(draft, use_quic):
     """After initialize, the host's requests reach the server under the
-    version connect answered, not the catalog's newest; a version the
-    server lacks comes back to the host as the server's -32022. A host
-    that never sends initialize keeps the version it names, and gets the
-    newest for a request naming none."""
+    version connect answered: the host's own when the catalog lists it,
+    else the newest listed, and the request is served. A host that never
+    sends initialize keeps the version it names, and gets the newest for
+    a request naming none."""
     seen = []
 
     async def handler(client_id, msg):
         seen.append(msg["params"]["_meta"][PROTOCOL_VERSION_META])
         return result("ok")
-    catalog = dict(CATALOG, supportedVersions=["2025-11-25", "2026-07-28"])
+    catalog = dict(CATALOG, supportedVersions=["2026-07-28", "2025-11-25",
+                                               "2025-06-18"])
 
     async def host_on(connect):
         ready = asyncio.Event()
@@ -240,20 +241,41 @@ async def test_connect_sends_under_the_version_it_answered(draft, use_quic):
         assert "result" in await ask(legacy, _call(2, "echo"))
         assert seen == ["2025-11-25"]
         answered = await ask(legacy, init("2024-11-05"))
-        assert answered["result"]["protocolVersion"] == "2024-11-05"
-        refused = await ask(legacy, _call(3, "echo"))
-        assert refused["id"] == 3 and refused["error"]["code"] == -32022
-        assert refused["error"]["data"] == {
-            "supported": catalog["supportedVersions"],
-            "requested": "2024-11-05"}
-        assert seen == ["2025-11-25"]
+        assert answered["result"]["protocolVersion"] == "2026-07-28"
+        assert "result" in await ask(legacy, _call(3, "echo"))
+        assert seen == ["2025-11-25", "2026-07-28"]
 
         modern = await host_on(connect)
         own = _call(4, "echo")
         own["params"]["_meta"] = {PROTOCOL_VERSION_META: "2025-11-25"}
         assert "result" in await ask(modern, own)
         assert "result" in await ask(modern, _call(5, "echo"))
-        assert seen == ["2025-11-25", "2025-11-25", "2026-07-28"]
+        assert seen == ["2025-11-25", "2026-07-28", "2025-11-25",
+                        "2026-07-28"]
+
+
+async def test_connect_answers_initialize_once_there_is_a_catalog():
+    class Client:
+        catalog = protocol_version = None
+        waited = 0
+
+        async def wait_catalog(self):
+            self.waited += 1
+            if self.waited == 1:
+                raise TimeoutError
+            self.catalog = {"supportedVersions": ["2025-11-25"]}
+
+    ready = asyncio.Event()
+    ready.set()
+    host = Host(_Out(), ready)
+    host.client = Client()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"}}
+    await host._request(init)
+    assert "no catalog" in host.out.messages[-1]["error"]["message"]
+    await host._request(init)
+    assert host.out.messages[-1]["result"]["protocolVersion"] == "2025-11-25"
+    assert host.client.protocol_version == "2025-11-25"
 
 
 async def _run(*argv):
