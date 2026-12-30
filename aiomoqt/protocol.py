@@ -554,6 +554,9 @@ class _MOQTSessionMixin:
     _remote_declined = False
     # end_analytics() ran: the server's requests are no longer followed.
     _analytics_ended = False
+    # The next `sequence` of this end's reports about the session, on
+    # `.session/analytics` or at a collection point.
+    _analytics_next = 0
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -1569,6 +1572,7 @@ class _MOQTSessionMixin:
         """Report at `target` (URI, namespace, track name), going on from
         the reports for the server's request so far."""
         from .session_analytics import CollectorReports
+        sequence = max(sequence, self._analytics_next)
         if self._analytics_remote is not None:
             sequence = max(sequence, self._end_remote_reports(None))
         offer = self._analytics_offer
@@ -1590,7 +1594,9 @@ class _MOQTSessionMixin:
         if why:
             control_log.info(f"MOQT: {why}, ending our PUBLISH at "
                              f"{remote.target[0] or 'this session'}")
-        return remote.end()
+        sequence = remote.end()
+        self._analytics_next = max(self._analytics_next, sequence)
+        return sequence
 
     def _analytics_offer_redirected(self, offer, redirect) -> bool:
         """A REDIRECT to our AnalyticsOffer naming another track: the

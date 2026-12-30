@@ -1555,8 +1555,10 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
         await asyncio.sleep(1.3)
         assert served.sent == sent
         again = await _Viewer(session).follow()
-        assert _own(await again.next())["sessionUid"] == (
-            f"{session.session_uid:016x}")
+        report = await again.next()
+        assert _own(report)["sessionUid"] == f"{session.session_uid:016x}"
+        # The track SUBSCRIBEd again numbers on.
+        assert report["sequence"] == sent
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
 

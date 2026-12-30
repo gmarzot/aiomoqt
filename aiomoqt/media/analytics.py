@@ -252,15 +252,14 @@ def session_set(session, now_ms: int, setup_s: Optional[float] = None,
 
 
 def session_state(session) -> str:
-    """`closed`; `draining` once the server has sent GOAWAY, as either
-    end sees it; else `established`."""
+    """`closed`; `draining` once either end has sent GOAWAY on the
+    session; else `established`."""
     if getattr(session, '_close_err', None) is not None:
         return 'closed'
-    if getattr(session, '_is_client', False):
-        gone = getattr(session, 'goaway_received', None) is not None
-    else:
-        gone = getattr(session, '_goaway_sent', False)
-    return 'draining' if gone else 'established'
+    if (getattr(session, 'goaway_received', None) is not None
+            or getattr(session, '_goaway_sent', False)):
+        return 'draining'
+    return 'established'
 
 
 def lifetime_members(session) -> Dict[str, Any]:
