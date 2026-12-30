@@ -30,6 +30,7 @@ Reads the catalog track, subscribes every media track it describes
   <out>/<name>.ts    the TS packets of an mpeg2ts (MSFTS) track
 
 On exit it prints one line per track: `name: N frames, R rejected`.
+It exits 1 when no object arrived on any track, unless interrupted.
 A catalog with isComplete, the publisher's end of the broadcast (msf-01
 §11.3), ends the run once the tracks' data has drained.
 
@@ -2474,6 +2475,7 @@ async def run(args):
             metrics.rebind(s)
 
     rc = 0
+    interrupted = False
     moved_to = contextlib.AsyncExitStack()
     urls = [args.url]
     opened = _closing(collectors, _listen(args, pub_feeds, _publisher_back)
@@ -2727,6 +2729,7 @@ async def run(args):
                 except asyncio.CancelledError:
                     # Ctrl-C: frame counts below still print.
                     asyncio.current_task().uncancel()
+                    interrupted = True
         except asyncio.TimeoutError:
             pass
         finally:
@@ -2782,6 +2785,13 @@ async def run(args):
             files += [os.path.basename(fh.name) for fh in writers.ts.values()]
             _status(f"  wrote {args.out}/{{{', '.join(files)}}} — "
                     f"play each with ffplay")
+        received = sum(writers.counts.values()) + sum(
+            getattr(t, 'objects_rejected', None) or 0
+            for t in sub.tracks.values())
+        if sub.tracks and not received and not interrupted:
+            _status(f"  FAIL: no objects delivered on "
+                    f"{', '.join(sorted(sub.tracks))}")
+            return 1
         return rc
 
 

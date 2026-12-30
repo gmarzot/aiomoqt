@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media` writing files or a pipe exits 1, with `FAIL: no objects delivered on <tracks>`, when it subscribed to tracks and no object arrived on any of them (as `--analyze` and `--ts-out` runs do); it exited 0. A run stopped by Ctrl-C or SIGTERM keeps its status.
+- `aiomoqt-mcp-bridge` refuses a session below draft 20 with one `error:` line and exit 1, as `aiomoqt-mcp-connect` does, instead of a traceback.
 - A client's exit sends every analytics track's final report and PUBLISH_DONE at once, then waits once for each session they went on, all sessions together (`session.end_analytics()`, a `MOQTClient.connect()` block, pub_media, sub_media); reports ended together share one path reading per session. They ended one after another, each waiting for its session in turn.
 - A client's reports at a collection point (a server's `reportRequest` with `connectionURI`) end with a final report there, every set `ended`, when the client ends its session with `session.end_analytics()` (a `MOQTClient.connect()` block left normally), as its `.session/analytics` does; they ended with PUBLISH_DONE alone.
 - aiomoqt-relay's `.session/analytics` (full, or asked for) carries the relay's whole view of the session (draft-marzot-moq-relay-analytics): `outbound-track` and `inbound-track` sets, which `metricSets` can name, the relay's own subscriptions on the session, `subscription` `trackId`, `responseTime`, `firstObjectTime`, `totalPauseTime` and a final set when one ends, and `session` `startedAt`, `goawayCount` and `peerReporterId`.
