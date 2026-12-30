@@ -2137,14 +2137,46 @@ class _MOQTSessionMixin:
         self._retire_published_alias(request_id)
         if not replies_pending:
             self._publish_done_handlers.pop(request_id, None)
-        # The close line covers requests the close ends.
-        (logger.debug if self._close_err is not None else logger.info)(
-            "MOQT: request %s cancelled by %s", request_id, why)
+        self._log_request_end(logger, "MOQT: request %s cancelled by %s",
+                              request_id, why)
         if cb is not None:
             try:
                 cb(request_id)
             except Exception:
                 logger.debug("MOQT: request-cancel handler raised", exc_info=True)
+
+    # A WT peer leaving ends its request streams just before the session
+    # close; lines about them wait this long for a close that covers them.
+    REQUEST_END_HOLD_S = 0.1
+    # Lines waiting for it, oldest first: (logger, msg, args).
+    _held_lines: Optional[deque] = None
+
+    def _log_request_end(self, log: logging.Logger, msg: str,
+                         *args: Any) -> None:
+        """A request ended by the peer: INFO, or DEBUG when the session's
+        close line covers it. On WT the line waits REQUEST_END_HOLD_S for
+        that close."""
+        if self._close_err is not None:
+            log.debug(msg, *args)
+        elif not self._is_wt:
+            log.info(msg, *args)
+        else:
+            if self._held_lines is None:
+                self._held_lines = deque()
+            self._held_lines.append((log, msg, args))
+            self._call_later(self.REQUEST_END_HOLD_S, self._release_held_line)
+
+    def _release_held_line(self) -> None:
+        """The oldest held line, no close having come: INFO."""
+        if self._held_lines:
+            log, msg, args = self._held_lines.popleft()
+            log.info(msg, *args)
+
+    def _release_held_lines(self) -> None:
+        """Every held line, under the close line: DEBUG."""
+        held, self._held_lines = self._held_lines, None
+        for log, msg, args in held or ():
+            log.debug(msg, *args)
 
     def register_stream_end_handler(self, track_alias: int,
                                     callback: Callable) -> None:
@@ -4246,6 +4278,7 @@ class _MOQTSessionMixin:
         if self._credit_recheck is not None:
             self._credit_recheck.cancel()
             self._credit_recheck = None
+        self._release_held_lines()
         timers, self._timers = self._timers, None
         for handle in (timers or {}).values():
             handle.cancel()

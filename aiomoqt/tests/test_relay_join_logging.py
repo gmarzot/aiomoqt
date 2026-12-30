@@ -1,6 +1,7 @@
 """A viewer's join at aiomoqt-relay logs 5 INFO lines: its setup with
 its address, one outcome per SUBSCRIBE (catalog, video, audio) and its
-close, with session analytics both ways. Raw QUIC and WebTransport."""
+close, with session analytics both ways; a SUBSCRIBE it cancels while
+staying logs one. Raw QUIC and WebTransport."""
 import asyncio
 import contextlib
 import re
@@ -119,3 +120,39 @@ async def test_a_viewer_join_logs_five_relay_info_lines(tmp_path, use_quic):
               and f"127.0.0.1:{viewer}" in m]
     assert len(closes) == 1, info
     assert len(info) == 5, info
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_viewer_cancel_logs_one_relay_info_line(tmp_path, use_quic):
+    """A SUBSCRIBE the viewer cancels while its session stays up logs one
+    relay INFO line, the cancel."""
+    port, log = free_udp_port(), tmp_path / "relay.log"
+    proc = spawn("moq_interop_relay", "--bind", "127.0.0.1", "--port", port,
+                 "--dual", "--cert", CERT, "--key", KEY, "--startup-hold", 0,
+                 "--log-level", "info", log=log)
+    try:
+        wait_for(log, "Listening on", proc)
+        async with _client(port, True) as pub, \
+                _client(port, use_quic) as v:
+            PublishedTrack(pub, namespace=_NS, trackname="video",
+                           object_size=100, group_size=10, rate=50).attach()
+            await pub.publish_namespace(namespace=_NS, wait_response=True)
+            got = []
+            track = SubscribedTrack(v, _NS, "video",
+                                    on_object=lambda *x: got.append(1))
+            await track.subscribe(timeout=5)
+            await _until(lambda: got)
+            mark = await _settled(log)
+            track.unsubscribe()
+            await _until(lambda: "cancelled by" in log.read_bytes()[mark:]
+                         .decode(errors="replace"))
+            end = await _settled(log)
+            assert not v._moqt_session_closed.done()
+    finally:
+        stop(proc)
+    window = log.read_bytes()[mark:end].decode(errors="replace")
+    info = [m.group(1) for m in map(_INFO.match, window.splitlines()) if m]
+    assert len(info) == 1, info
+    assert info[0].startswith(
+        f"MOQT: request {track.request_id} cancelled by "), info
