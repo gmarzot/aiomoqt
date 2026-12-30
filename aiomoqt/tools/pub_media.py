@@ -88,7 +88,7 @@ from fractions import Fraction
 from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 from aiomoqt.cat import DEFAULT_TOKEN_TYPE
-from aiomoqt.client import MOQTClient
+from aiomoqt.client import FINAL_REPORT_S, MOQTClient
 from aiomoqt.delivery import DatagramTooLarge
 from aiomoqt.fanout import FanoutPublisher
 from aiomoqt.media import (
@@ -118,7 +118,8 @@ from aiomoqt.media.sources import (
 )
 from aiomoqt.messages import SubscribeDone
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
-from aiomoqt.session_analytics import SessionAnalytics, SessionNumbers
+from aiomoqt.session_analytics import (FinalDelivery, SessionAnalytics,
+                                       SessionNumbers)
 from aiomoqt.track import TrackState
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils import cli as _cli
@@ -2898,14 +2899,19 @@ class _Endpoint:
             move.cancel()
             await asyncio.gather(move, return_exceptions=True)
         r, self.analytics = self.analytics, None
-        if session is not None and _session_open(session):
-            if r is not None:
-                await r.finish()
-            if await session.end_analytics() or r is not None:
-                await session.wait_delivered()
-            if r is not None and r.session is not session:
-                # Moved to a collection point: its final report goes there.
-                await r.session.wait_delivered()
+        # _shutdown() ended them and waited.
+        if (session is not None and _session_open(session)
+                and not session._analytics_ended):
+            try:
+                async with asyncio.timeout(FINAL_REPORT_S):
+                    async with FinalDelivery() as delivery:
+                        await asyncio.gather(
+                            _final_report(r, session, delivery),
+                            session.end_analytics(delivery=delivery),
+                            return_exceptions=True)
+            except TimeoutError:
+                log.debug(f"{self.url}: final reports not delivered within "
+                          f"{FINAL_REPORT_S:g} s")
         if r is not None:
             self.sequence = r.sequence
             r.close()
@@ -2915,6 +2921,16 @@ class _Endpoint:
         if stack is not None:
             await stack.aclose()
         await self.collectors.aclose()
+
+
+async def _final_report(r, session, delivery: FinalDelivery) -> None:
+    """The catalog-route reporter `r`'s final report, delivered on
+    `session` and, moved to a collection point, there."""
+    if r is None:
+        return
+    await r.finish()
+    delivery.add(session)
+    delivery.add(r.session)
 
 
 async def _close_endpoints(endpoints) -> None:
@@ -3233,25 +3249,28 @@ async def _shutdown(pub: FanoutPublisher, sessions: list,
             track.end()
     for r in reporters:
         r.end()
-    await asyncio.gather(*(s.end_analytics() for s in sessions))
-    await pub.catalog_track.finish()
-    catalogs = getattr(pub.catalog_track, "members", [pub.catalog_track])
-    tracks = [*pub.tracks.values(), *catalogs, *reporters]
-    # A reporter the relay moved to a session of its own ends there.
-    waits = [*sessions, *(r.session for r in reporters
-                          if r.session not in sessions)]
-    # A subscription's PUBLISH_DONE follows its End of Track.
-    deadline = time.monotonic() + _SHUTDOWN_DRAIN_S
-    while time.monotonic() < deadline and not all(
-            sub.done or (sub.request_id is None
-                         and sub.subscribe_request_id is None)
-            for track in tracks for sub in track.subscriptions
-            if sub.session in waits):
-        await asyncio.sleep(0.02)
-    if announced:
-        for s in sessions:
-            s.publish_namespace_done(namespace=pub.namespace)
-    await asyncio.gather(*(s.wait_delivered() for s in waits))
+    async with FinalDelivery() as delivery:
+        await asyncio.gather(*(s.end_analytics(delivery=delivery)
+                               for s in sessions))
+        await pub.catalog_track.finish()
+        catalogs = getattr(pub.catalog_track, "members", [pub.catalog_track])
+        tracks = [*pub.tracks.values(), *catalogs, *reporters]
+        # A reporter the relay moved to a session of its own ends there.
+        waits = [*sessions, *(r.session for r in reporters
+                              if r.session not in sessions)]
+        # A subscription's PUBLISH_DONE follows its End of Track.
+        deadline = time.monotonic() + _SHUTDOWN_DRAIN_S
+        while time.monotonic() < deadline and not all(
+                sub.done or (sub.request_id is None
+                             and sub.subscribe_request_id is None)
+                for track in tracks for sub in track.subscriptions
+                if sub.session in waits):
+            await asyncio.sleep(0.02)
+        if announced:
+            for s in sessions:
+                s.publish_namespace_done(namespace=pub.namespace)
+        for s in waits:
+            delivery.add(s)
     for s in sessions:
         s.close()
 

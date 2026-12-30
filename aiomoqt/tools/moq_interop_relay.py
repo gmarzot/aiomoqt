@@ -514,6 +514,9 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# At shutdown the final report runs beside the session closes, and the
+# exit waits this long more for it at most.
+FINAL_REPORT_GRACE_S = 0.25
 # --gc-freeze: seconds without a subscriber before the full pass that
 # reclaims cycles a freeze kept.
 GC_IDLE_COLLECT_S = 300.0
@@ -8923,6 +8926,16 @@ def _peer_request(handler):
 _reporter_id: str | None = None
 
 
+def _analytics_name(port: int) -> str:
+    """The relay's instance name, as its --otlp reports give it."""
+    if _events is not None:
+        return _events.name
+    from aiomoqt.utils.otlp import resource_attributes
+    found = resource_attributes({"service.instance.id": None,
+                                 "host.name": socket.gethostname()})
+    return str(found["service.instance.id"] or f"{found['host.name']}:{port}")
+
+
 def _analytics_reporter_id(port: int) -> str:
     """The reporter id of the relay's --otlp reports; without them, one
     made the same way, from the instance name, once a run."""
@@ -8933,26 +8946,21 @@ def _analytics_reporter_id(port: int) -> str:
         return (reports.reporter_id if reports is not None
                 else reporter_id(_events.name, _events.boot_id[:8]))
     if _reporter_id is None:
-        from aiomoqt.utils.otlp import resource_attributes
-        found = resource_attributes({"service.instance.id": None,
-                                     "host.name": socket.gethostname()})
-        name = found["service.instance.id"] or f"{found['host.name']}:{port}"
-        _reporter_id = reporter_id(str(name), secrets.token_hex(4))
+        _reporter_id = reporter_id(_analytics_name(port),
+                                   secrets.token_hex(4))
     return _reporter_id
 
 
-def _analytics_session_number(session) -> int:
-    """A session's number in its --session-analytics set ids: the one its
-    --otlp records and the dashboard use, given now if it has none."""
+def _analytics_session_number(session) -> str:
+    """A session's N in its --session-analytics set ids: random, kept
+    while the session lasts, so that it tells nothing of the relay's
+    other sessions."""
     _watch_session(session)
-    return _report_session_id(session)
-
-
-def _session_members(session) -> dict:
-    """The members the relay adds to a session's `.session/analytics`
-    session set: the client's reporter id, once read from its reports."""
-    return {"peerReporterId": (None if _client_reports is None
-                               else _client_reports.reporter_id(session))}
+    info = _sessions[id(session)]
+    n = info.get("view_n")
+    if n is None:
+        n = info["view_n"] = secrets.token_hex(4)
+    return n
 
 
 class _RelayServer(MOQTServer):
@@ -8991,13 +8999,15 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
+        from aiomoqt.tools.relay_events import display_name
         serve = server.session_analytics = SessionAnalytics(
-            sets=_session_view_sets, session_members=_session_members,
+            sets=_session_view_sets,
             full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port), relay=True,
-            session_number=_analytics_session_number)
+            session_number=_analytics_session_number,
+            display_name=display_name(_analytics_name(port)))
         serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[
             _analytics_level]
         _analytics_serves[:] = [r for r in _analytics_serves
@@ -9688,7 +9698,7 @@ def _queued_payload(lane):
                if it[0].__class__ is not str)
 
 
-def _session_view_sets(session, n: int, now_ms: int) -> list[dict]:
+def _session_view_sets(session, n: Any, now_ms: int) -> list[dict]:
     """What the relay's `.session/analytics` reports to session `n` add to
     its session set: the final sets of subscriptions that ended since the
     last report; for each subscription the relay serves on the session,
@@ -9759,7 +9769,7 @@ def _with_end(track_set: dict, sub: dict, end: tuple) -> None:
         sub["reason"] = end[2]
 
 
-def _served_sets(d, n: int, at: int, live=None, end=None, t=None) -> list:
+def _served_sets(d, n: Any, at: int, live=None, end=None, t=None) -> list:
     """The `outbound-track` and `subscription` sets of a subscription the
     relay serves, from `d`, its sampler record, and `live`, its
     _Downstream if still held; `t` its track if known. Final with `end`,
@@ -9830,15 +9840,20 @@ def _live_counts(t) -> tuple:
         t._resets_in, t.largest), t._repairs
 
 
-def _own_sets(t, session, rid, n: int, at: int, counts: dict, repairs: int,
+def _own_sets(t, session, rid, n: Any, at: int, counts: dict, repairs: int,
               end=None) -> list:
     """The `inbound-track` and `subscription` sets of the relay's own
     subscription `rid` on `session`, which feeds track `t`; `counts` its
-    counted inbound-track members. Final with `end`, as _served_sets."""
+    counted inbound-track members and `repairs` its gap FETCHes, kept
+    only while it has been the track's one feed. Final with `end`, as
+    _served_sets."""
     ns, name = _text_name(t.key)
     where = {k: v for k, v in (("namespace", ns), ("trackName", name),
                                ("sessionId", f"session:{n}"))
              if v is not None}
+    if t.merge.multi:
+        # The track's counts hold other feeds' objects too.
+        counts, repairs = {}, None
     track_id = f"inbound-track:{n}:{rid}"
     inbound = {"type": "inbound-track", "id": track_id, "timestamp": at,
                **where, **counts}
@@ -9848,7 +9863,8 @@ def _own_sets(t, session, rid, n: int, at: int, counts: dict, repairs: int,
          "paused": bool(t.paused)}
     s.update((k, v) for k, v in _own_terms(t, session, rid).items()
              if v is not None)
-    s["repairRequestCount"] = repairs
+    if repairs is not None:
+        s["repairRequestCount"] = repairs
     if end is not None:
         _with_end(inbound, s, end)
     return [inbound, s]
@@ -10683,6 +10699,25 @@ def _start_otlp(args) -> None:
                 f"{'off' if _client_reports is None else _client_reports.mode}")
 
 
+async def _final_report() -> None:
+    """--otlp: the last Metric Report, every set in it final."""
+    if _events is None or _events.reports is None:
+        return
+    try:
+        await _events.report(final=True)
+    except Exception:
+        logger.warning("RELAY otlp: the final report failed", exc_info=True)
+
+
+async def _final_report_done(task, grace: float = FINAL_REPORT_GRACE_S
+                             ) -> None:
+    """Wait at most `grace` more for the final report, else drop it."""
+    done, _ = await asyncio.wait({task}, timeout=grace)
+    if not done:
+        task.cancel()
+        logger.info("RELAY otlp: final report dropped, not done in time")
+
+
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
     """Send what is queued, for up to `timeout` seconds."""
     if _events is not None and _events.exporter is not None:
@@ -10943,7 +10978,9 @@ class _RelaySets:
     `live_drops` to the objects its live subscriptions dropped and
     expired, then their payload bytes. A track gone since the last report
     is reported once more, ended, from the track if it is still about,
-    else as last reported; its payload counts stay in the relay's."""
+    else as last reported; its payload counts stay in the relay's. So is
+    a moq-fabric link that has gone, `down`. Its `queuedBytes` is what
+    waits toward moq-fabric sessions. `final`: every set ended."""
 
     # Members of a track set that the relay's totals keep when it goes.
     KEPT = ("bytesReceived", "bytesSent", "objectsDropped", "objectsExpired",
@@ -10954,10 +10991,12 @@ class _RelaySets:
         self.held: dict = {}
         # KEPT member -> its total over tracks gone.
         self.gone = dict.fromkeys(self.KEPT, 0)
+        # Relay-link set id -> its set as last reported.
+        self.links: dict = {}
         self.cpus = _cpu_capacity()
 
     async def __call__(self, now_ms: int, served: dict, turn,
-                       live_drops: dict) -> tuple:
+                       live_drops: dict, final: bool = False) -> tuple:
         sample = _live_sample() or _relay_sampler().take()
         at = _sample_ms(sample, now_ms)
         found = sample.sessions
@@ -10969,6 +11008,8 @@ class _RelaySets:
             await turn()
             s = self._track_set(t, found, at, len(served.get(key, ())),
                                 live_drops.get(key, _NO_DROPS))
+            if final:
+                s["ended"] = True
             held[t.ident] = (t.created, s)
             sets.append(s)
             for m in self.KEPT:
@@ -10985,24 +11026,24 @@ class _RelaySets:
             if now is not None and now[0] == created:
                 continue
             t = sample.gone.get(k)
-            final = (dict(last, subscribers=0)
-                     if t is None or t.created != created
-                     else self._track_set(t, found, at, 0, _NO_DROPS))
-            final["ended"] = True
+            last_set = (dict(last, subscribers=0)
+                        if t is None or t.created != created
+                        else self._track_set(t, found, at, 0, _NO_DROPS))
+            last_set["ended"] = True
             for m in self.KEPT:
-                gone[m] += final.get(m, 0)
-            sets.append(final)
-        self.held = held
+                gone[m] += last_set.get(m, 0)
+            sets.append(last_set)
+        self.held = {} if final else held
         for space in sample.spaces:
             await turn()
             publishers.update(sid for sid in space.holders
                               if not found[sid].relay_peer)
-        sets.extend(self._links(sample.links, at))
+        sets.extend(self._links(sample.links, at, final))
         relay = sample.relay
         return {
             "timestamp": at,
             "subscriptions": subscriptions, "publishers": len(publishers),
-            "tracks": len(held),
+            "tracks": len(held), "queuedBytes": sample.fabric_queued,
             **{m: gone[m] + totals[m] for m in self.KEPT},
             "cacheHits": relay.cache_hits, "cacheMisses": relay.cache_misses,
             "cachedBytes": cached,
@@ -11022,6 +11063,12 @@ class _RelaySets:
         source = source_id = None
         if t.fabric_fed:
             source = "relay"
+            # The fabric session that brought its newest stream.
+            track = _tracks.get(t.key)
+            fed = (None if track is None or id(track) != t.ident
+                   else getattr(track.upstream, "feed_session", None))
+            if fed is not None:
+                source_id = label("relay-link", "fabric", fed)
         elif t.owner is not None:
             owner = found[t.owner]
             source = "relay" if owner.relay_peer else "publisher"
@@ -11041,25 +11088,39 @@ class _RelaySets:
             bytesDropped=t.dropped_payload_done + live[2],
             bytesExpired=t.expired_payload_done + live[3])
 
-    @staticmethod
-    def _links(links, now_ms: int) -> list:
-        """One set per --upstream, and per moq-fabric session."""
+    def _links(self, links, now_ms: int, final: bool = False) -> list:
+        """One set per --upstream, and per moq-fabric session; a fabric
+        session gone since the last report once more, `down` and ended."""
         from aiomoqt.media.analytics import label, metric_set
-        out = []
+        out, held = [], {}
         for ln in links:
             if ln.kind == "upstream":
-                out.append(metric_set(
+                s = metric_set(
                     "relay-link", label("relay-link", ln.ref), now_ms,
                     sessionId=None if ln.n is None else label("session", ln.n),
                     state=ln.state, smoothedRtt=ln.rtt,
-                    bytesSent=ln.bytes_sent, bytesReceived=ln.bytes_received))
+                    bytesSent=ln.bytes_sent, bytesReceived=ln.bytes_received)
             else:
                 # The fabric is one source for all its sessions: what each
-                # brought in is not told apart.
-                out.append(metric_set(
+                # brought in is not told apart. Not a MoQT session: no
+                # session set to name.
+                s = metric_set(
                     "relay-link", label("relay-link", "fabric", ln.ref),
                     now_ms, state=ln.state, smoothedRtt=ln.rtt,
-                    bytesSent=ln.bytes_sent))
+                    bytesSent=ln.bytes_sent)
+                held[s["id"]] = s
+            out.append(s)
+        for k, last in self.links.items():
+            if k not in held:
+                gone = dict(last, timestamp=now_ms, state="down", ended=True)
+                gone.pop("smoothedRtt", None)
+                out.append(gone)
+        if final:
+            for s in out:
+                if not s.get("ended"):
+                    s.update(state="down", ended=True)
+            held = {}
+        self.links = held
         return out
 
 
@@ -12719,6 +12780,7 @@ async def main():
     except asyncio.CancelledError:
         wait = 0
     finally:
+        final = asyncio.ensure_future(_final_report()) if wait else None
         if _fabric is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(_stop_fabric(), 1.0)
@@ -12731,6 +12793,8 @@ async def main():
                                for server in servers))
         for h in handles:
             h.close()
+        if final is not None:
+            await _final_report_done(final)
         logger.info("RELAY: exit")
         _stop_otlp(OTLP_FLUSH_S if wait else 0)
         _stop_records(OTLP_FLUSH_S if wait else 0)
