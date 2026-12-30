@@ -43,6 +43,9 @@ class _Rig:
                 return False
 
         class Track:
+            end = None              # SubscribedTrack's, until it ends
+            track_alias = 0
+
             def __init__(self, *args, **kwargs):
                 self.ended = asyncio.Event()
                 rig.tracks.append(self)
