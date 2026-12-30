@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.context import profile_for
 from aiomoqt.session_analytics import SessionAnalytics
 from aiomoqt.tools import adaptive_bench as ab
 from aiomoqt.tools import moq_interop_relay as relay
@@ -76,8 +77,17 @@ def _processes(monkeypatch, *, receive=True, fixed=False, published=True,
             self.exitcode = -15
 
     monkeypatch.setattr(workers, 'MP_CTX', SimpleNamespace(
-        Queue=_Queue, Event=threading.Event, Process=Process))
+        Queue=_Queue, Event=threading.Event, Process=Process, Array=_Array))
     return configs
+
+
+class _Array(list):
+    def __init__(self, typ, n):
+        super().__init__([0.0] * n)
+        self._lock = threading.Lock()
+
+    def get_lock(self):
+        return self._lock
 
 
 def _argv(monkeypatch, *extra):
@@ -382,8 +392,13 @@ async def test_report_csv_keeps_its_columns(monkeypatch, tmp_path, mode, has_tic
 
 
 class _Session:
+    _profile = profile_for(18)
+
     async def client_session_init(self):
         pass
+
+    async def async_closed(self):
+        await asyncio.Event().wait()
 
     def close(self):
         pass
@@ -412,6 +427,8 @@ def _slot_state():
 
 
 async def test_slot_counts_a_refusal_until_it_subscribes(monkeypatch):
+    """Refused with EXCESSIVE_LOAD, the slot waits idle on its session to
+    be re-added, no sooner than the Retry Interval."""
     stop = asyncio.Event()
     state = _slot_state()
     seen = []
@@ -438,10 +455,15 @@ async def test_slot_counts_a_refusal_until_it_subscribes(monkeypatch):
     monkeypatch.setattr(_Client, 'connects', 0)
     relay = SimpleNamespace(host='127.0.0.1', port=4433, path='', use_quic=True)
     t0 = time.monotonic()
-    await workers._slot_supervisor(dict(namespace='ns', trackname='t'), relay,
-                                   stop, None, state, 0)
-    assert time.monotonic() - t0 >= 0.19
-    assert _Client.connects == 1
+    task = asyncio.create_task(workers._slot_supervisor(
+        dict(namespace='ns', trackname='t'), relay, stop, None, state, 0))
+    async with asyncio.timeout(5):
+        while not workers.readd_ready(state, time.monotonic()):
+            await asyncio.sleep(0.01)
+    assert time.monotonic() - t0 >= 0.19 and state['idle']
+    state['readd'] = True
+    await asyncio.wait_for(task, 5)
+    assert _Client.connects == 1 and state['readds'] == 1
     assert seen[0]['refusing'] and seen[0]['refused'] == 1
     assert seen[0]['refused_reason'] == 'relay overloaded'
     assert state['refused'] == 1 and not state['refusing']

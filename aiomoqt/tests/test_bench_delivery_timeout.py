@@ -1,26 +1,22 @@
 """Load-tool viewers with --delivery-timeout: the parameter in each
-SUBSCRIBE, what it drops counted as shed apart from loss; and a viewer's
-rejoin once the relay ends or refuses it for load (back-off, --rejoin
-never). Through aiomoqt-relay, raw QUIC and WebTransport."""
+SUBSCRIBE, and what it drops counted as shed apart from loss. Through
+aiomoqt-relay, raw QUIC and WebTransport."""
 import asyncio
 import contextlib
 import queue
-import random
 import sys
 import time
 
 import pytest
 
 from aiomoqt.client import MOQTClient
-from aiomoqt.context import profile_for
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._procs import free_udp_port
 from aiomoqt.tests.test_stats import Obj, _feed_groups, _now_us
 from aiomoqt.tools import adaptive_bench as ab
 from aiomoqt.tools import load_sim, sub_bench
 from aiomoqt.tools import moq_interop_relay as relay
-from aiomoqt.track import PublishedTrack, TrackEnd, TrackEndKind
-from aiomoqt.types import MOQTRequestError, SubscribeDoneCode
+from aiomoqt.track import PublishedTrack
 from aiomoqt.utils import workers
 from aiomoqt.utils.stats import TrackStats, ViewerStats
 from aiomoqt.utils.url import parse_relay_url
@@ -116,39 +112,6 @@ def test_renewed_stats_carry_shed_only_when_counted():
     assert state['carried']['shed_streams'] == 1
 
 
-# -- rejoin back-off -------------------------------------------------
-
-def test_the_rejoin_wait_doubles_with_jitter_to_its_cap():
-    first, cap = workers.REJOIN_BACKOFF_S
-    rng = random.Random(1)
-    for step, base in ((0, first), (1, 2 * first), (2, cap), (9, cap)):
-        waits = [workers.rejoin_wait(step, rng) for _ in range(200)]
-        assert min(waits) >= 0.5 * base and max(waits) <= 1.5 * base
-        assert max(waits) - min(waits) > 0.5 * base
-
-
-class _Session:
-    _profile = profile_for(18)
-
-
-def test_load_ends_and_refusals():
-    assert workers.ended_for_load(TrackEnd(TrackEndKind.DONE,
-                                           SubscribeDoneCode.TOO_FAR_BEHIND))
-    assert workers.ended_for_load(TrackEnd(TrackEndKind.DONE,
-                                           SubscribeDoneCode.EXCESSIVE_LOAD))
-    assert not workers.ended_for_load(TrackEnd(TrackEndKind.DONE,
-                                               SubscribeDoneCode.TRACK_ENDED))
-    assert not workers.ended_for_load(TrackEnd(TrackEndKind.SESSION_CLOSED))
-    assert not workers.ended_for_load(None)
-
-
-def test_refusals_for_load_are_told_apart():
-    s = _Session()
-    assert workers.refused_for_load(MOQTRequestError(0x09, "relay overloaded"), s)
-    assert not workers.refused_for_load(MOQTRequestError(0x10, "no track"), s)
-    assert not workers.refused_for_load(TimeoutError(), s)
-
-
 # -- flags -----------------------------------------------------------
 
 def _ab(monkeypatch, *argv):
@@ -157,17 +120,16 @@ def _ab(monkeypatch, *argv):
 
 
 def test_adaptive_bench_flags(monkeypatch):
-    args = _ab(monkeypatch, "--mode", "subs", "--sub-mbps", "1")
-    assert (args.delivery_timeout, args.rejoin) == (0, "backoff")
+    assert _ab(monkeypatch, "--mode", "subs", "--sub-mbps", "1").delivery_timeout == 0
     args = _ab(monkeypatch, "--mode", "subs", "--sub-mbps", "1", "--role", "sub",
-               "--delivery-timeout", "500", "--rejoin", "never")
-    assert (args.delivery_timeout, args.rejoin) == (500, "never")
+               "--delivery-timeout", "500")
+    assert args.delivery_timeout == 500
 
 
 @pytest.mark.parametrize("argv,expected", [
     (["--mode", "bw", "--delivery-timeout", "500"], "subs-mode viewers"),
-    (["--mode", "subs", "--sub-mbps", "1", "--role", "pub", "--rejoin", "never"],
-     "subs-mode viewers"),
+    (["--mode", "subs", "--sub-mbps", "1", "--role", "pub", "--delivery-timeout",
+      "500"], "subs-mode viewers"),
     (["--mode", "subs", "--sub-mbps", "1", "--delivery-timeout", "-1"],
      "milliseconds"),
 ])
@@ -376,106 +338,6 @@ async def test_a_viewer_held_behind_counts_shed_not_lost(use_quic, tables):
             assert stats.total_shed > 0, vars(stats)
             assert stats.groups_shed + stats.streams_shed > 0
             assert stats.total_lost == 0
-            assert slot.state['cut'] == slot.state['reopened'] == 0
+            assert slot.state['ended'] == slot.state['reopened'] == 0
         finally:
             await slot.close()
-
-
-@requires_certs
-@_QUIC
-async def test_a_viewer_ended_too_far_behind_waits_before_its_redial(
-        use_quic, tables, monkeypatch):
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
-    waits = []
-
-    def wait(step, rng=random):
-        waits.append((step, time.monotonic()))
-        return 0.6
-    monkeypatch.setattr(workers, "rejoin_wait", wait)
-    async with _Rig(use_quic, object_size=20_000, rate=30) as rig:
-        slot = _Slot(rig)
-        try:
-            state = slot.state
-            assert await _until(lambda: state['active']
-                                and slot.stats.total_objects > 3)
-            (d,) = rig.downstream()
-            _stall(d.session)
-            assert await _until(lambda: state['cut'] == 1, 6)
-            assert await _until(lambda: waits, 3)
-            await asyncio.sleep(0.4)
-            assert not state['active']
-            assert await _until(lambda: state['active'], 4)
-            redialled = time.monotonic()
-            assert redialled - waits[0][1] >= 0.55
-            assert waits[0][0] == 0 and state['reopened'] == 1
-            got = slot.stats.total_objects
-            assert await _until(lambda: slot.stats.total_objects > got + 3)
-        finally:
-            await slot.close()
-
-
-@requires_certs
-@_QUIC
-async def test_rejoin_never_counts_a_cut_viewer_gone(use_quic, tables,
-                                                     monkeypatch):
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
-    async with _Rig(use_quic, object_size=20_000, rate=30) as rig:
-        slot = _Slot(rig, rejoin="never")
-        try:
-            assert await _until(lambda: slot.state['active']
-                                and slot.stats.total_objects > 3)
-            (d,) = rig.downstream()
-            _stall(d.session)
-            await asyncio.wait_for(slot.task, 8)
-            assert slot.state['gone'] and slot.state['cut'] == 1
-            assert slot.state['reopened'] == 0 and not slot.state['active']
-        finally:
-            await slot.close()
-
-
-@requires_certs
-@_QUIC
-async def test_a_refused_viewer_waits_out_the_retry_interval(use_quic, tables,
-                                                             monkeypatch):
-    monkeypatch.setattr(relay, "MAX_SUBSCRIBERS", 1)
-    monkeypatch.setattr(relay, "ADMISSION_RETRY_MS", (500, 500))
-    async with _Rig(use_quic) as rig:
-        first = _Slot(rig)
-        second = None
-        try:
-            assert await _until(lambda: first.state['active'])
-            second = _Slot(rig)
-            seen = []
-
-            def refused():
-                n = second.state['refused']
-                if n and (not seen or seen[-1][0] != n):
-                    seen.append((n, time.monotonic()))
-                return n >= 2
-            assert await _until(refused, 4)
-            assert seen[1][1] - seen[0][1] >= 0.45
-            assert second.state['refusing'] and not second.state['active']
-            assert second.state['reopened'] == 0
-            await first.close()
-            assert await _until(lambda: second.state['active'], 4)
-        finally:
-            await first.close()
-            if second is not None:
-                await second.close()
-
-
-@requires_certs
-@_QUIC
-async def test_rejoin_never_counts_a_refused_viewer_gone(use_quic, tables,
-                                                         monkeypatch):
-    monkeypatch.setattr(relay, "MAX_SUBSCRIBERS", 1)
-    async with _Rig(use_quic) as rig:
-        first = _Slot(rig)
-        try:
-            assert await _until(lambda: first.state['active'])
-            second = _Slot(rig, rejoin="never")
-            await asyncio.wait_for(second.task, 5)
-            assert second.state['gone'] and second.state['refused'] == 1
-            assert second.state['cut'] == 0 and second.state['reopened'] == 0
-        finally:
-            await first.close()
