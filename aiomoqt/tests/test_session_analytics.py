@@ -95,6 +95,11 @@ def _histogram(v):
     return True
 
 
+def _location(v):
+    return (type(v) is dict and set(v) == {"group", "object"}
+            and _uint(v["group"]) and _uint(v["object"]))
+
+
 def _counter_map(v):
     """Pairs of key and count, keys ascending."""
     return (type(v) is list
@@ -134,6 +139,7 @@ _CDDL = {
         "state": _one_of("pending", "active", "done", "error"),
         "paused": _bool, "priority": lambda v: _uint(v) and v <= 255,
         "groupOrder": _one_of("ascending", "descending"),
+        "responseTime": _histogram,
         "firstObjectTime": _number, "totalPauseTime": _number,
         "repairRequestCount": _uint, "errorCode": _uint, "reason": _text,
         **dict.fromkeys((
@@ -142,6 +148,26 @@ _CDDL = {
             "deliveryStallCount"), _uint),
         **dict.fromkeys(("totalDeliveryStallTime",
                          "deliveryStallThreshold"), _number)},
+    "outbound-track": {
+        "namespace": _texts, "trackName": _text, "sessionId": _text,
+        "deliveryMode": _one_of("subgroup", "datagram", "mixed"),
+        "priority": lambda v: _uint(v) and v <= 255,
+        "objectsSentByPriority": _counter_map,
+        "objectsDroppedByPriority": _counter_map,
+        "largestLocation": lambda v: _location(v),
+        **dict.fromkeys((
+            "objectsSent", "bytesSent", "groupsSent", "objectsDropped",
+            "streamsReset", "subscriptions"), _uint)},
+    "inbound-track": {
+        "namespace": _texts, "trackName": _text, "sessionId": _text,
+        "deliveryMode": _one_of("subgroup", "datagram", "mixed"),
+        "largestLocation": lambda v: _location(v),
+        "interarrival": _histogram, "latency": _histogram,
+        "groupDuration": _histogram,
+        **dict.fromkeys((
+            "objectsReceived", "bytesReceived", "groupsReceived",
+            "groupsCompleted", "objectsLost", "objectsLate",
+            "duplicateCount", "streamsReset"), _uint)},
     "requests": {
         "sessionId": _text,
         **dict.fromkeys(("count", "succeeded", "failed", "cancelled",
@@ -189,7 +215,7 @@ def check_report(report):
     relay may send its peer about their session; returns them by type."""
     check_shape(report)
     by_type = {"session": [], "transport": [], "subscription": [],
-               "requests": []}
+               "requests": [], "outbound-track": [], "inbound-track": []}
     for s in report["sets"]:
         _conforms(s, {**_SET_COMMON, **_REQUIRED.get(s["type"], {})},
                   {**_SET_OPTIONAL, **_CDDL[s["type"]]})
@@ -203,9 +229,23 @@ def check_report(report):
         assert own["transportId"] == by_type["transport"][0]["id"]
     else:
         assert "transportId" not in own
+    tracks = by_type["outbound-track"] + by_type["inbound-track"]
     assert all(s["sessionId"] == own["id"]
                for s in by_type["transport"] + by_type["subscription"]
-               + by_type["requests"])
+               + by_type["requests"] + tracks)
+    n = own["id"].split(":")[1]
+    for s in by_type["subscription"]:
+        assert s["id"] == f"subscription:{n}:{s['requestId']}", s
+        if "trackId" in s:
+            kind = s["trackId"].rsplit(":", 2)[0]
+            assert s["trackId"] == f"{kind}:{n}:{s['requestId']}", s
+        # Only in a final set.
+        assert s.get("ended") or not {"errorCode", "reason"} & set(s), s
+    # A subscription's track set is in the same report, ended with it.
+    ended = {s["id"]: s.get("ended", False) for s in tracks}
+    for s in by_type["subscription"]:
+        if s.get("trackId") in ended:
+            assert ended[s["trackId"]] == s.get("ended", False), s
     for s in by_type["requests"]:
         n = own["id"].split(":")[1]
         assert s["id"] == f"requests:{n}:{s['kind']}:{s['direction']}"
@@ -216,8 +256,11 @@ def check_report(report):
 
 
 def _watched(report):
+    """The tracks of the live subscriptions the relay serves."""
     return sorted(("/".join(s["namespace"]), s["trackName"])
-                  for s in check_report(report)["subscription"])
+                  for s in check_report(report)["subscription"]
+                  if not s.get("ended")
+                  and s.get("trackId", "").startswith("outbound-track:"))
 
 
 def _own(report):
@@ -538,38 +581,55 @@ async def test_the_subscription_sets(monkeypatch):
                _lane(items=deque(items * 3), objects=6))
     session._prio_holders = {("fetch", 1, 9): 0, video: 0, held: 0,
                              sub(6, ((b"a",), "new")): 0}
-    sets = relay._subscription_sets(session, 3, 5)
+    sets = relay._session_view_sets(session, 3, 5)
+    tracks, subs = sets[0::2], sets[1::2]
+    # Paused since it was made.
+    assert 0 <= subs[0].pop("totalPauseTime") < 5
     common = {"type": "subscription", "timestamp": 5,
               "sessionId": "session:3", "state": "active",
               "objectsSent": 0, "bytesSent": 0, "bytesDropped": 0,
               "bytesExpired": 0, "totalDeliveryStallTime": 0.0,
               "deliveryStallThreshold": relay.LANE_STALL_S}
-    assert sets == [
+    assert subs == [
         {**common, "id": "subscription:3:2", "namespace": ["a", "b"],
          "trackName": "video", "requestId": 2, "paused": True, "priority": 7,
+         "trackId": "outbound-track:3:2",
          "groupOrder": "descending", "objectsDropped": 5,
          "objectsExpired": 1, "queuedObjects": 2, "queuedBytes": 30,
          "deliveryStallCount": 3},
         # Neither a name that is not text nor a queue too long to add up.
         {**common, "id": "subscription:3:4", "requestId": 4, "paused": False,
+         "trackId": "outbound-track:3:4", "totalPauseTime": 0.0,
          "priority": 128, "objectsDropped": 0, "objectsExpired": 0,
          "queuedObjects": 6, "deliveryStallCount": 0},
         {**common, "id": "subscription:3:6", "namespace": ["a"],
          "trackName": "new", "requestId": 6, "paused": False,
+         "trackId": "outbound-track:3:6", "totalPauseTime": 0.0,
          "priority": 128, "objectsDropped": 0, "objectsExpired": 0,
          "queuedObjects": 0, "queuedBytes": 0, "deliveryStallCount": 0}]
+    outbound = {"type": "outbound-track", "timestamp": 5,
+                "sessionId": "session:3", "objectsSent": 0, "bytesSent": 0,
+                "groupsSent": 0, "streamsReset": 0, "subscriptions": 1}
+    assert tracks == [
+        {**outbound, "id": "outbound-track:3:2", "namespace": ["a", "b"],
+         "trackName": "video", "objectsDropped": 5},
+        {**outbound, "id": "outbound-track:3:4", "objectsDropped": 0},
+        {**outbound, "id": "outbound-track:3:6", "namespace": ["a"],
+         "trackName": "new", "objectsDropped": 0}]
     # The members --otlp reports carry, from the same reader.
-    for s, d in zip(sets, (video, held)):
-        _, _, members = relay._report_members(session, d.request_id, d.key,
-                                              True, d)
+    for t, s, d in zip(tracks, subs, (video, held)):
+        _, track, members = relay._report_members(
+            session, d.request_id, d.key, True, d)
+        assert {k: t[k] for k in track} == track
         assert {k: s[k] for k in members if k in s} == {
             k: v for k, v in members.items() if v is not None}
     # Fixed members are made once.
     assert video.report_fixed[0] == "subscription:3:2"
-    video.forward, video.priority = True, 9
-    again = relay._subscription_sets(session, 3, 6)[0]
+    video.set_forward(True)
+    video.priority = 9
+    again = relay._session_view_sets(session, 3, 6)[1]
     assert again["paused"] is False and again["priority"] == 9
-    assert again["namespace"] is sets[0]["namespace"]
+    assert again["namespace"] is subs[0]["namespace"]
     check_report(AnalyticsTrack(_fake_session(
         full=True, number=lambda s: 3, sets=sets)).report(5))
 
@@ -598,7 +658,7 @@ async def test_the_priority_and_group_order_in_effect(monkeypatch):
 
     def in_effect():
         return [(s["priority"], s.get("groupOrder"))
-                for s in relay._subscription_sets(session, 1, 5)]
+                for s in relay._session_view_sets(session, 1, 5)[1::2]]
     assert in_effect() == [(128, "descending"), (7, "ascending"),
                            (200, "ascending"), (128, "descending"),
                            (128, None)]
@@ -613,8 +673,9 @@ async def test_sent_counts_with_trace_subscribers(monkeypatch):
     d = relay._Downstream(session, 2, 2)
     d.key, d.objects_sent, d.bytes_sent = ((b"a",), b"t"), 7, 700
     session._prio_holders = {d: 0}
-    (s,) = relay._subscription_sets(session, 1, 5)
+    track, s = relay._session_view_sets(session, 1, 5)
     assert (s["objectsSent"], s["bytesSent"]) == (7, 700)
+    assert (track["objectsSent"], track["bytesSent"]) == (7, 700)
     assert s["objectsDropped"] == s["queuedObjects"] == 0
 
 
@@ -627,17 +688,20 @@ async def test_subscription_sets_from_the_sample_have_its_time(monkeypatch):
     d.key = ((b"a",), b"t")
     session._prio_holders = {d: 0}
     now = 1_797_800_002_000
-    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    assert {s["timestamp"] for s in relay._session_view_sets(
+        session, 1, now)} == {now}
     sample = Sample(t=50.0, wall=1_797_800_000.25)
     sample.by_session[id(session)] = [DownRec(
         key=d.key, sid=id(session), n=1, request_id=2, objects=4,
         fixed=("subscription:1:2", {"sessionId": "session:1",
                                     "requestId": 2}))]
     monkeypatch.setattr(relay, "_live_sample", lambda: sample)
-    (s,) = relay._subscription_sets(session, 1, now)
+    track, s = relay._session_view_sets(session, 1, now)
     assert (s["timestamp"], s["queuedObjects"]) == (1_797_800_000_250, 4)
+    assert track["timestamp"] == s["timestamp"]
     sample.wall = now / 1000 + 1
-    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    assert {s["timestamp"] for s in relay._session_view_sets(
+        session, 1, now)} == {now}
 
 
 async def test_pacing():
@@ -1096,19 +1160,22 @@ async def test_the_reporter_is_a_relay_only_when_it_is_one():
 
 
 @pytest.mark.parametrize("full", [False, True])
-async def test_a_clients_session_set_has_its_lifetime_members(full):
-    """A client's own track: startedAt and goawayCount in its session
-    set, minimal or full. The relay's has neither: its --otlp reports
-    carry them."""
+async def test_the_session_set_has_its_lifetime_members(full):
+    """startedAt and goawayCount in the session set, minimal or full, of
+    a client's own track and of a relay's; the relay adds its own
+    members."""
     lifetime = {"started_at": 1_797_800_000_123, "goaways_received": 1}
-    client = AnalyticsTrack(_fake_session(full=full, _is_client=True,
-                                          **lifetime))
-    report = client.report(1)
-    check_report(report)
-    own = _own(report)
-    assert (own["startedAt"], own["goawayCount"]) == (1_797_800_000_123, 1)
-    relay = AnalyticsTrack(_fake_session(full=full, **lifetime))
-    assert not {"startedAt", "goawayCount"} & set(_own(relay.report(1)))
+    for kw in ({"_is_client": True}, {}):
+        report = AnalyticsTrack(_fake_session(full=full, **kw,
+                                              **lifetime)).report(1)
+        check_report(report)
+        own = _own(report)
+        assert (own["startedAt"], own["goawayCount"]) == (
+            1_797_800_000_123, 1)
+    serve = SessionAnalytics(full=full, session_members=lambda s: {
+        "peerReporterId": "c0ffee", "none": None})
+    own = _own(AnalyticsTrack(_fake_session(serve=serve)).report(1))
+    assert own["peerReporterId"] == "c0ffee" and "none" not in own
 
 
 # -- through the relay --------------------------------------------------
@@ -1375,13 +1442,16 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
                 assert report["reporter"] == {
                     "id": connect.server.session_analytics.reporter_id,
                     "relay": True}
-                assert report["sets"] == [{
+                (own,) = report["sets"]
+                assert own.pop("startedAt") <= report["generatedAt"]
+                assert own == {
                     "type": "session", "id": f"session:{n}",
                     "timestamp": report["generatedAt"], "role": "server",
                     "version": f"draft-{draft}",
                     "binding": "quic" if use_quic else "webtransport",
                     "state": "established", "setupTime": end.setup_time,
-                    "sessionUid": f"{v.session.session_uid:016x}"}]
+                    "goawayCount": 0,
+                    "sessionUid": f"{v.session.session_uid:016x}"}
             assert 0 < end.setup_time < 5
             assert all(b - a >= 990 for a, b in zip(v.times, v.times[1:]))
             assert v.media > 0 and not any(v.datagrams)
@@ -1585,6 +1655,191 @@ async def test_each_subscription_has_the_values_in_effect(monkeypatch, draft,
             down.request_id: (128, "descending"),
             up.request_id: (9, "ascending")}
         assert v.media > 0
+
+
+def _final(v, set_id, since=0):
+    """The final set `set_id` in the viewer's reports from `since`."""
+    return next((s for r in v.reports[since:] for s in r["sets"]
+                 if s["id"] == set_id and s.get("ended")), None)
+
+
+def _after_final(v, *set_ids):
+    """Sets with these ids in reports after the one with their final
+    sets."""
+    i = next(i for i, r in enumerate(v.reports)
+             if any(s["id"] == set_ids[0] and s.get("ended")
+                    for s in r["sets"]))
+    return [s for r in v.reports[i + 1:] for s in r["sets"]
+            if s["id"] in set_ids]
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_the_view_of_two_tracks_each_way(monkeypatch, draft, use_quic):
+    """Full reports to a publisher of two tracks the relay subscribes to,
+    and to a viewer of both: each track and subscription in its own
+    sets, the viewer's outbound-track sets and the publisher's
+    inbound-track sets with the relay's own subscriptions. A pause, an
+    UNSUBSCRIBE and a PUBLISH_DONE end in final sets."""
+    async with (_relay(monkeypatch, draft, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pub, connect() as session):
+        tracks = {}
+        for name, rate in (("t1", 60), ("t2", 20)):
+            tracks[name] = PublishedTrack(
+                pub, namespace="view/a", trackname=name, object_size=100,
+                group_size=10, rate=rate)
+            tracks[name].attach()
+        await pub.publish_namespace(namespace="view/a", wait_response=True)
+        p = await _Viewer(pub).follow()
+        v = await _Viewer(session).follow()
+        subs = {name: await v.watch("view/a", name) for name in tracks}
+        await _until(lambda: v.media > 60)
+        await asyncio.gather(v.next(2, 0.3), p.next(2, 0.3))
+        nv = relay._session_id(_server_side(connect, v))
+        npub = relay._session_id(_server_side(connect, p))
+        # The relay's SUBSCRIBE to the publisher for each.
+        asked = {relay._name_str(key[1]): relay._upstream_request(t)[1]
+                 for key, t in relay._tracks.items()}
+
+        report = v.reports[-1]
+        sets = check_report(report)
+        assert not sets["inbound-track"]
+        own = _own(report)
+        assert own["goawayCount"] == 0
+        assert 0 < report["generatedAt"] - own["startedAt"] < 60_000
+        by_rid = {s["requestId"]: s for s in sets["subscription"]}
+        outs = {s["id"]: s for s in sets["outbound-track"]}
+        sent = {}
+        for name, sub in subs.items():
+            s = by_rid[sub.request_id]
+            t = outs[s["trackId"]]
+            assert s["trackId"] == f"outbound-track:{nv}:{sub.request_id}"
+            assert (t["namespace"], t["trackName"]) == (["view", "a"], name)
+            assert t["subscriptions"] == 1 and t["deliveryMode"] == "subgroup"
+            assert t["objectsSent"] == s["objectsSent"] > 0
+            sent[name] = t["objectsSent"]
+            assert s["paused"] is False and s["totalPauseTime"] == 0.0
+            assert 0 <= s["firstObjectTime"] < 5
+            # The viewer sent the request.
+            assert "responseTime" not in s
+        assert sent["t1"] > sent["t2"]
+
+        report = p.reports[-1]
+        sets = check_report(report)
+        assert not sets["outbound-track"]
+        ins = {s["id"]: s for s in sets["inbound-track"]}
+        mine = {s["trackName"]: s for s in sets["subscription"]}
+        assert set(mine) == set(tracks)
+        got = {}
+        for name, s in mine.items():
+            t = ins[s["trackId"]]
+            assert s["requestId"] == asked[name]
+            assert s["trackId"] == f"inbound-track:{npub}:{asked[name]}"
+            assert t["trackName"] == name and t["deliveryMode"] == "subgroup"
+            got[name] = t["objectsReceived"]
+            assert s["state"] == "active" and s["paused"] is False
+            assert (s["priority"], s["groupOrder"]) == (128, "ascending")
+            assert s["responseTime"]["count"] == 1
+            assert 0 <= s["responseTime"]["sum"] < 5
+            assert 0 <= s["firstObjectTime"] < 5
+            assert s["totalPauseTime"] == 0.0
+            assert s["repairRequestCount"] == 0
+        assert got["t1"] > got["t2"] > 0
+
+        await session.request_update(subs["t2"].request_id, forward=0,
+                                     wait_response=True)
+        await v.next(3, 0.3)
+        by_rid = {s["requestId"]: s for s in check_report(
+            v.reports[-1])["subscription"]}
+        assert by_rid[subs["t2"].request_id]["paused"] is True
+        assert by_rid[subs["t2"].request_id]["totalPauseTime"] > 0
+        assert by_rid[subs["t1"].request_id]["paused"] is False
+        assert by_rid[subs["t1"].request_id]["totalPauseTime"] == 0.0
+
+        since = len(v.reports)
+        subs["t1"].unsubscribe()
+        rid = subs["t1"].request_id
+        sid, tid = f"subscription:{nv}:{rid}", f"outbound-track:{nv}:{rid}"
+        await _until(lambda: _final(v, sid, since))
+        await v.next(2, 0.3)
+        s, t = _final(v, sid, since), _final(v, tid, since)
+        assert s["state"] == "done" and "errorCode" not in s
+        assert t["subscriptions"] == 0 and t["objectsSent"] > 0
+        assert not _after_final(v, sid, tid)
+        assert _watched(v.reports[-1]) == [("view/a", "t2")]
+
+        since_v, since_p = len(v.reports), len(p.reports)
+        tracks["t2"].end()
+        mine_id = f"subscription:{npub}:{asked['t2']}"
+        rid = subs["t2"].request_id
+        sid = f"subscription:{nv}:{rid}"
+        await _until(lambda: _final(p, mine_id, since_p)
+                     and _final(v, sid, since_v))
+        await asyncio.gather(v.next(2, 0.3), p.next(2, 0.3))
+        for viewer, set_id, kind in (
+                (p, mine_id, "inbound-track"), (v, sid, "outbound-track")):
+            s = _final(viewer, set_id, 0)
+            # TRACK_ENDED.
+            assert (s["state"], s["errorCode"]) == ("done", 2), s
+            assert _final(viewer, s["trackId"], 0)["type"] == kind
+            assert not _after_final(viewer, set_id, s["trackId"])
+        # The other track goes on.
+        live = {s["trackName"] for s in check_report(
+            p.reports[-1])["subscription"] if not s.get("ended")}
+        assert live == {"t1"}
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_the_view_of_tracks_published_to_the_relay(monkeypatch, draft,
+                                                         use_quic):
+    """A publisher PUBLISHes two tracks nobody subscribes to: the relay
+    takes both paused, and its subscription sets say so and count the
+    time until a viewer raises one."""
+    async with (_relay(monkeypatch, draft, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pub, connect() as session):
+        p = await _Viewer(pub).follow()
+        for name in ("t1", "t2"):
+            await PublishedTrack(pub, namespace="pubd/a", trackname=name,
+                                 object_size=100, group_size=10,
+                                 rate=50).publish()
+        await _until(lambda: len(relay._tracks) == 2)
+        await p.next(3, 0.3)
+        npub = relay._session_id(_server_side(connect, p))
+
+        def mine():
+            sets = check_report(p.reports[-1])
+            ins = {s["id"]: s for s in sets["inbound-track"]}
+            return {s["trackName"]: (s, ins[s["trackId"]])
+                    for s in sets["subscription"]}
+        held = mine()
+        assert set(held) == {"t1", "t2"}
+        for s, t in held.values():
+            assert s["paused"] is True and s["totalPauseTime"] > 0
+            assert s["trackId"] == f"inbound-track:{npub}:{s['requestId']}"
+            # The publisher sent the request; no object yet.
+            assert not {"responseTime", "firstObjectTime"} & set(s)
+            assert (s["priority"], s["groupOrder"]) == (128, "ascending")
+            assert t["objectsReceived"] == 0
+        assert held["t1"][0]["requestId"] != held["t2"][0]["requestId"]
+        v = _Viewer(session)
+        await v.watch("pubd/a", "t1")
+        await _until(lambda: v.media > 10)
+        await p.next(2, 0.3)
+        now = mine()
+        assert now["t1"][0]["paused"] is False and now["t2"][0]["paused"]
+        assert now["t1"][1]["objectsReceived"] > 0
+        assert now["t2"][1]["objectsReceived"] == 0
+        await p.next(2, 0.3)
+        later = mine()
+        assert (later["t1"][0]["totalPauseTime"]
+                == now["t1"][0]["totalPauseTime"] > 0)
+        assert (later["t2"][0]["totalPauseTime"]
+                > now["t2"][0]["totalPauseTime"])
 
 
 def _streams_served(connect, v):
@@ -1938,7 +2193,8 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
                                  use_quic=True, draft=22)
     serve = server.session_analytics
     assert (serve.interval, serve.full, serve.datagrams) == (3.5, True, True)
-    assert serve.sets is relay._subscription_sets
+    assert serve.sets is relay._session_view_sets
+    assert serve.session_members is relay._session_members
     assert serve.reporter_id == relay._analytics_reporter_id(0)
     with pytest.raises(SystemExit):
         relay._take_session_analytics(relay.parse_args(
