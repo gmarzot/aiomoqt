@@ -368,10 +368,10 @@ drawtext.
   ```
   git clone https://github.com/openmoq/moq-test-tracks && cd moq-test-tracks
   python3 -m venv .venv && . .venv/bin/activate
-  pip install -e . "aiomoqt @ git+https://github.com/gmarzot/aiomoqt@22fb07187fa8bcf5571d41936782bd3df0261bb3"
+  pip install -e . "aiomoqt>=0.15.0rc8"
   ```
-  That is 0.15.0's development build: it sends LOC as the bare frame, which
-  the G5 player reads; 0.14.x prepends a block G5 no longer strips.
+  aiomoqt 0.15.0 sends LOC as the bare frame, which the G5 player reads;
+  0.14.x prepends a block G5 no longer strips.
 - SHELL 1, in that venv:
   `mtt run --relay "$RELAY_QUIC" --ns $USER-demo/mtt_00/clock/loc/h264/720/30/aac/2 --ttl 3600`
   (`$RELAY_QUIC` from Other relays above). The first field is your own
