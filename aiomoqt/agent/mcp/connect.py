@@ -4,8 +4,9 @@
 
 The host launches this as a stdio MCP server. It answers server/discover,
 initialize (for a host older than 2026-07-28) and the list requests from
-the catalog, sends every other request through McpMoqtClient and passes
-the host's cancellations on. When the session drops it reconnects, and
+the catalog, sends every other request through McpMoqtClient, under the
+protocol version it answered initialize with, and passes the host's
+cancellations on. When the session drops it reconnects, and
 calls in flight finish from the response tracks' fill (§3.4).
 
 Experimental. Standard output carries only JSON-RPC; logs go to stderr.
@@ -138,8 +139,11 @@ class Host:
         if method == "initialize":
             params = msg.get("params") or {}
             meta = catalog.get("_meta") or {}
-            out = {"protocolVersion": params.get("protocolVersion")
-                   or catalog.get("supportedVersions", ["2025-11-25"])[0],
+            version = (params.get("protocolVersion")
+                       or catalog.get("supportedVersions", ["2025-11-25"])[0])
+            # The host's later requests go out under the version answered.
+            self.client.protocol_version = version
+            out = {"protocolVersion": version,
                    "capabilities": catalog.get("capabilities", {}),
                    "serverInfo": meta.get(
                        "io.modelcontextprotocol/serverInfo",

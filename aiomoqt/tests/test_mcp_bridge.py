@@ -13,9 +13,13 @@ import pytest
 
 from aiomoqt.agent.mcp import McpMoqtClient, McpMoqtServer
 from aiomoqt.agent.mcp.bridge import Bridge, StdioServer
+from aiomoqt.agent.mcp.client import PROTOCOL_VERSION_META
+from aiomoqt.agent.mcp.connect import Host
 
 from aiomoqt.tests._certs import requires_certs
-from aiomoqt.tests._mcp import cases, port, until, via_relay
+from aiomoqt.tests._mcp import (
+    CATALOG, SERVER_ID, cases, direct, port, result, until, via_relay,
+)
 
 pytestmark = requires_certs
 
@@ -184,6 +188,72 @@ async def test_host_connect_relay_bridge_server(draft, use_quic):
                 if proc.returncode is None:
                     proc.kill()
                 await proc.wait()
+
+
+class _Out:
+    """Connect's output: the JSON-RPC messages written to the host."""
+
+    def __init__(self):
+        self.messages = []
+
+    def write(self, line):
+        self.messages.append(json.loads(line))
+
+    def flush(self):
+        pass
+
+
+@cases()
+async def test_connect_sends_under_the_version_it_answered(draft, use_quic):
+    """After initialize, the host's requests reach the server under the
+    version connect answered, not the catalog's newest; a version the
+    server lacks comes back to the host as the server's -32022. A host
+    that never sends initialize keeps the version it names, and gets the
+    newest for a request naming none."""
+    seen = []
+
+    async def handler(client_id, msg):
+        seen.append(msg["params"]["_meta"][PROTOCOL_VERSION_META])
+        return result("ok")
+    catalog = dict(CATALOG, supportedVersions=["2025-11-25", "2026-07-28"])
+
+    async def host_on(connect):
+        ready = asyncio.Event()
+        host = Host(_Out(), ready)
+        host.client = McpMoqtClient(await connect(), SERVER_ID)
+        await host.client.start()
+        ready.set()
+        return host
+
+    async def ask(host, msg):
+        await asyncio.wait_for(host._request(msg), 10)
+        return host.out.messages[-1]
+
+    def init(version):
+        return {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": version, "capabilities": {}}}
+    async with direct(port(_BASE, 40, draft, use_quic), use_quic, draft,
+                      handler, catalog) as (connect, _):
+        legacy = await host_on(connect)
+        answered = await ask(legacy, init("2025-11-25"))
+        assert answered["result"]["protocolVersion"] == "2025-11-25"
+        assert "result" in await ask(legacy, _call(2, "echo"))
+        assert seen == ["2025-11-25"]
+        answered = await ask(legacy, init("2024-11-05"))
+        assert answered["result"]["protocolVersion"] == "2024-11-05"
+        refused = await ask(legacy, _call(3, "echo"))
+        assert refused["id"] == 3 and refused["error"]["code"] == -32022
+        assert refused["error"]["data"] == {
+            "supported": catalog["supportedVersions"],
+            "requested": "2024-11-05"}
+        assert seen == ["2025-11-25"]
+
+        modern = await host_on(connect)
+        own = _call(4, "echo")
+        own["params"]["_meta"] = {PROTOCOL_VERSION_META: "2025-11-25"}
+        assert "result" in await ask(modern, own)
+        assert "result" in await ask(modern, _call(5, "echo"))
+        assert seen == ["2025-11-25", "2025-11-25", "2026-07-28"]
 
 
 async def _run(*argv):
