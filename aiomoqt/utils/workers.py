@@ -190,12 +190,30 @@ def rejoin_wait(step: int, rng=random) -> float:
     return min(cap, first * 2 ** min(step, 16)) * rng.uniform(0.5, 1.5)
 
 
-def ended_for_load(end) -> bool:
-    """A track end the relay sent for load: PUBLISH_DONE TOO_FAR_BEHIND
-    or EXCESSIVE_LOAD."""
-    return (end is not None and end.kind is TrackEndKind.DONE
-            and end.code in (SubscribeDoneCode.TOO_FAR_BEHIND,
-                             SubscribeDoneCode.EXCESSIVE_LOAD))
+# _slot_supervisor's _subscribe(): refused for load, so the slot goes idle.
+_IDLE = object()
+
+
+def _done_name(code) -> Optional[str]:
+    """A PUBLISH_DONE status code's name."""
+    try:
+        return SubscribeDoneCode(code).name
+    except (ValueError, TypeError):
+        return None if code is None else str(code)
+
+
+def _wake(state) -> None:
+    """Have a slot act on a flag set from outside it now."""
+    wake = state.get('wake')
+    if wake is None:
+        wake = state['wake'] = asyncio.Event()
+    wake.set()
+
+
+def readd_ready(state, now: float) -> bool:
+    """An idle slot past its Retry Interval, not yet asked to re-add."""
+    return bool(state.get('idle') and not state.get('readd')
+                and state.get('readd_at', 0.0) <= now)
 
 
 def refused_for_load(exc, session) -> bool:
@@ -416,7 +434,8 @@ def sub_worker_entry(config: Dict[str, Any], mp_stop_event, events_queue):
 
 # ---------------------------------------------------------------------------
 # Batched subscriber worker — one process hosts K subscriptions, each
-# self-healing (reopened on close/reset). Reports ONE aggregate
+# self-healing (redialed when its session is lost; idle on it, until
+# re-added, when the relay ends or refuses it). Reports ONE aggregate
 # batch_stats per interval. Lets adaptive_bench drive thousands of subs
 # without one OS process per sub, while keeping the relay's view at N
 # connections.
@@ -510,11 +529,12 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     join, timed into state['tally'] (see join_begin). state['cycle'] asks
     the slot to close its session and redial at once as a new viewer.
 
-    A redial waits rejoin_wait(); a refused SUBSCRIBE's Retry Interval is
-    waited out on the session instead. state['cut'] counts tracks the
-    relay ended for load (ended_for_load); with config 'rejoin' 'never'
-    such an end, or a SUBSCRIBE refused with EXCESSIVE_LOAD, sets
-    state['gone'] and the slot stops.
+    A track the relay ends with PUBLISH_DONE, or a SUBSCRIBE it refuses
+    with EXCESSIVE_LOAD, leaves the slot idle on its session
+    (state['idle'], counted in state['ended'] or state['refused']) until
+    state['readd'] asks for a new SUBSCRIBE there, no sooner than the
+    refusal's Retry Interval (state['readd_at']); state['readds'] counts
+    them. Only a lost session redials, after rejoin_wait().
 
     config 'delivery_timeout' (ms): sent in each SUBSCRIBE, and the
     streams it resets counted as shed (follow_shed).
@@ -539,10 +559,10 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     follow = config.get('session_analytics')
     serve = config.get('serve_session_analytics')
     timeout_ms = config.get('delivery_timeout') or 0
-    never = config.get('rejoin') == 'never'
-    for key in ('cut', 'reopened'):
-        state.setdefault(key, 0)
-    state.setdefault('gone', False)
+    for key, value in (('ended', 0), ('readds', 0), ('reopened', 0),
+                       ('idle', False), ('idle_at', 0.0), ('readd', False),
+                       ('readd_at', 0.0), ('ended_reason', None)):
+        state.setdefault(key, value)
 
     def _on_cached(msg, *_args):
         if state['join_t0'] is not None and msg.status in _NORMAL:
@@ -561,7 +581,8 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         return _on_object
 
     async def _subscribe(session, name):
-        """The subscribed track, or None to reopen the whole slot."""
+        """The subscribed track; _IDLE when refused for load; None to
+        reopen the whole slot."""
         deadline = time.monotonic() + SUBSCRIBE_RETRY_WINDOW_S
         while time.monotonic() < deadline and not stop_ev.is_set():
             track = SubscribedTrack(session, config['namespace'],
@@ -592,9 +613,11 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                     state['refused'] += 1
                     state['refusing'] = True
                     state['refused_reason'] = e.reason
-                if never and refused_for_load(e, session):
-                    state['gone'] = True
-                    return None
+                if refused_for_load(e, session):
+                    # The Retry Interval is milliseconds plus one.
+                    retry = max(getattr(e, 'retry_interval', 0) - 1, 0)
+                    state['readd_at'] = time.monotonic() + retry / 1000
+                    return _IDLE
                 if await retry_wait(e, stop_ev):
                     deadline = time.monotonic() + SUBSCRIBE_RETRY_WINDOW_S
                     continue
@@ -603,6 +626,41 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                     continue
                 return None
         return None
+
+    # Ended or refused by the relay: idle on the session until re-added.
+    def _relay_ended(session, live) -> bool:
+        """Count and drop the tracks of `live` the relay ended with
+        PUBLISH_DONE; True when there are some and nothing else ended."""
+        ended = {n: t.end for n, t in live.items() if t.end is not None}
+        if not ended or any(end.kind is not TrackEndKind.DONE
+                            for end in ended.values()):
+            return False
+        state['ended'] += 1
+        state['ended_reason'] = _done_name(next(iter(ended.values())).code)
+        for name in ended:
+            if timeout_ms:
+                session.unregister_stream_end_handler(live[name].track_alias)
+            del live[name]
+        if timeout_ms:
+            stats.mark_rejoin()
+        return True
+
+    async def _idle(session) -> bool:
+        """Wait on the session for state['readd']; False when the session,
+        the run or a cycle ends it first."""
+        state['idle'], state['idle_at'] = True, time.monotonic()
+        closed = asyncio.ensure_future(session.async_closed())
+        try:
+            while not (stop_ev.is_set() or closed.done()
+                       or state.get('cycle')):
+                if state['readd']:
+                    state['readds'] += 1
+                    return True
+                await _poll_wait(state.get('wake'), (closed,))
+            return False
+        finally:
+            closed.cancel()
+            state['idle'] = state['readd'] = False
 
     reports = SessionAnalytics(interval=serve) if serve else None
     step = 0
@@ -621,17 +679,24 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                     state['session'] = session
                 await session.client_session_init()
                 join_mark(state, 'join_setup_ms', time.monotonic())
-                resubscribe = True
-                while resubscribe and not stop_ev.is_set():
-                    resubscribe = False
-                    tracks = []
+                live = {}
+                while not stop_ev.is_set():
+                    idle = False
                     for name in names:
+                        if name in live:
+                            continue
                         track = await _subscribe(session, name)
-                        if track is None:
-                            tracks = None
+                        if track is _IDLE:
+                            idle = True
                             break
-                        tracks.append(track)
-                    if tracks:
+                        if track is None:
+                            live = None
+                            break
+                        live[name] = track
+                    if live is None:
+                        break
+                    if not idle:
+                        tracks = list(live.values())
                         join_mark(state, 'join_sub_ms', time.monotonic())
                         state['active'] = True
                         state['refusing'] = False
@@ -642,8 +707,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                             followed = asyncio.ensure_future(
                                 follow_session_analytics(session,
                                                          state['reports']))
-                        # Any track ending, the session's close included,
-                        # reopens the slot.
+                        resubscribe = False
                         ends = track_end_waiters(tracks)
                         try:
                             while not stop_ev.is_set():
@@ -671,9 +735,15 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                         finally:
                             _cancel_all(ends)
                         state['active'] = False
-                        if any(ended_for_load(t.end) for t in tracks):
-                            state['cut'] += 1
-                            state['gone'] = never
+                        if resubscribe:
+                            live = {}
+                            continue
+                        if (redial or stop_ev.is_set()
+                                or not _relay_ended(session, live)):
+                            break
+                    if not await _idle(session):
+                        redial = bool(state.get('cycle'))
+                        break
                 session.close()
         except Exception:
             pass
@@ -685,10 +755,6 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         if stop_ev.is_set():
             break
         join_fail(state)
-        if state['gone']:
-            control_log.debug("SUB: viewer gone, not rejoining: the relay "
-                              "ended or refused it for load")
-            break
         if redial:
             stats = renew_stats(state, stats)
             if reports is not None:
@@ -837,7 +903,8 @@ def new_slot_state(tally: dict, watcher: bool = True) -> dict:
             'refusing': False, 'refused_reason': None,
             'behind_since': None, 'resubscribe_at': 0.0,
             'resubscribe': False, 'resubscribed': 0, 'reopened': 0,
-            'cut': 0, 'gone': False,
+            'ended': 0, 'ended_reason': None, 'readds': 0, 'idle': False,
+            'idle_at': 0.0, 'readd': False, 'readd_at': 0.0,
             'carried': {'loss': 0, 'total_bytes': 0, 'total_objs': 0},
             'track_hist': {},
             'tally': tally, 'join_t0': None, 'join_setup_ms': None,
@@ -1034,9 +1101,16 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
        "reports_rx", "reports_served" (session analytics reports received
        and served over dt), "shed", "shed_groups", "shed_streams" (with
        config 'delivery_timeout': objects, whole groups and streams the
-       delivery timeout dropped, apart from "loss"), "cut", "reopened",
-       "gone" (every slot's tracks ended by the relay for load, redials,
-       slots gone), and new_join_tally()'s fields}
+       delivery timeout dropped, apart from "loss"), "ended", "readds",
+       "reopened" (every slot's subscriptions the relay ended, re-adds,
+       redials after a lost session), "ended_reason", "idle", "idle_ready"
+       (slots idle now, and those of them re-addable), "readd_used"
+       (re-adds config 'readd' granted that were taken or lapsed), and
+       new_join_tally()'s fields}
+
+    config 'readd' (a shared Array: re-adds granted so far, the time the
+    latest grant starts) re-adds idle slots, longest idle first, one per
+    config 'stagger' seconds; a grant no slot is ready for lapses.
 
     "loss" counts whole groups and group tails a slot never got. A slot
     is delivering per slot_delivering() against config 'per_sub_mbps'
@@ -1071,6 +1145,8 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     sparse = frozenset(config.get('sparse_tracks') or ())
 
     trial = config.get('trial')
+    readd = config.get('readd')
+    granted = {'used': 0}
     tally = new_join_tally()
     # (stats, state) per slot; stats persist across a slot's reopens, and
     # state['stats'] replaces them once it cycles.
@@ -1105,7 +1181,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
             refused_reason = None
             behind = resubscribed = lossy = late = judged = ready = 0
             starved_n = 0
-            shed = shed_groups = shed_streams = cut = reopened = gone = 0
+            shed = shed_groups = shed_streams = 0
+            ended = readds = reopened = idle = idle_ready = 0
+            ended_reason = None
             cycling = trial is not None and trial[0] > 0
             for stats, state in slots:
                 ready += eligible(state, now)
@@ -1115,9 +1193,12 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 carried = state['carried']
                 total_bytes += snap['total_bytes'] + carried['total_bytes']
                 total_objs += snap['total_objs'] + carried['total_objs']
-                cut += state['cut']
+                ended += state['ended']
+                ended_reason = state['ended_reason'] or ended_reason
+                readds += state['readds']
                 reopened += state['reopened']
-                gone += state['gone']
+                idle += state['idle']
+                idle_ready += readd_ready(state, now)
                 if cycling and not state['watcher']:
                     continue
                 judged += 1
@@ -1183,7 +1264,9 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'reports_served': served - served_before,
                 'shed': shed, 'shed_groups': shed_groups,
                 'shed_streams': shed_streams,
-                'cut': cut, 'reopened': reopened, 'gone': gone,
+                'ended': ended, 'ended_reason': ended_reason,
+                'readds': readds, 'reopened': reopened, 'idle': idle,
+                'idle_ready': idle_ready, 'readd_used': granted['used'],
                 **take_join_tally(tally),
             })
             last_t, served_before = now, served
@@ -1208,6 +1291,25 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 paced = None
             await asyncio.sleep(TRIAL_POLL_S)
 
+    async def _readd_loop():
+        states = [state for _, state in slots]
+        while not stop_ev.is_set():
+            with readd.get_lock():
+                total, start = int(readd[0]), readd[1]
+            now = time.monotonic()
+            if total > granted['used'] and now >= start:
+                ready = [s for s in states if readd_ready(s, now)]
+                if not ready:
+                    granted['used'] = total
+                else:
+                    s = min(ready, key=lambda s: s['idle_at'])
+                    s['readd'] = True
+                    _wake(s)
+                    granted['used'] += 1
+                    await asyncio.sleep(stagger)
+                    continue
+            await asyncio.sleep(STOP_POLL_S)
+
     # One picoquic thread; one source port per sub, so a relay hashing them
     # spreads them like viewers.
     shared = SharedTransport(ring_capacity=min(SHARED_RING_MAX, SHARED_RING_PER_SUB * K),
@@ -1225,6 +1327,8 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
             events_queue)))
     elif trial is not None:
         supervisors.append(asyncio.create_task(_trial_loop()))
+    if readd is not None:
+        supervisors.append(asyncio.create_task(_readd_loop()))
     stop_task = asyncio.create_task(stop_ev.wait())
     try:
         await stop_task
