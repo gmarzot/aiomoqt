@@ -25,6 +25,7 @@ import re
 import secrets
 import socket
 import time
+import unicodedata
 import weakref
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -102,7 +103,7 @@ _ENDS = {
                          ("SUBSCRIBE_TRACKS_DONE", "reset"))}
 # Requests that make a subscription.
 _SUBSCRIPTIONS = frozenset(("SUBSCRIBE", "PUBLISH"))
-# PUBLISH_DONE codes as drafts from 18 number them.
+# PUBLISH_DONE codes in events, as drafts from 18 number them.
 _DONE_CODES = {SubscribeDoneCode.EXPIRED: 6,
                SubscribeDoneCode.TOO_FAR_BEHIND: 5}
 # End reasons of a subscription in state `error`; a session's close also
@@ -179,6 +180,20 @@ def reporter_id(name: str, boot_id: str) -> str:
     """`name`.`boot_id` as a reporter id: other characters of `name` as
     `_`, and `name` cut to fit 64 characters."""
     return f"{_NOT_ID.sub('_', name)[:63 - len(boot_id)]}.{boot_id}"
+
+
+# Longest reporter displayName, in UTF-8 bytes.
+MAX_DISPLAY_NAME = 128
+
+
+def display_name(name: str) -> Optional[str]:
+    """`name` as a reporter's displayName: NFC, without control or format
+    characters, cut to MAX_DISPLAY_NAME bytes; None when nothing is
+    left."""
+    text = "".join(c for c in unicodedata.normalize("NFC", name)
+                   if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    cut = text.encode()[:MAX_DISPLAY_NAME].decode(errors="ignore")
+    return unicodedata.normalize("NFC", cut) or None
 
 
 def track_names(key: Tuple[Tuple[bytes, ...], Any]) -> Tuple[List[str], str]:
@@ -329,6 +344,8 @@ class _Observer:
         self.draining = False
         self.sets: Optional[SessionSets] = None
         self.transport: Optional[Dict[str, Any]] = None
+        # Transport sets of paths gone, ended, for the next report.
+        self.paths_gone: List[Dict[str, Any]] = []
         self.close_error = False
         # The client's reporter id, once read from its reports.
         self.peer_id: Optional[str] = None
@@ -497,6 +514,8 @@ class _Observer:
                 self._end(session, r, "PUBLISH_DONE",
                           _code_name(SubscribeDoneCode, code) or "?",
                           _DONE_CODES.get(code, code), msg.reason,
+                          wire=int(SubscribeDone.wire_code(
+                              code, session._profile)),
                           stream_count=msg.stream_count)
         elif kind in (PublishNamespaceDone, PublishNamespaceCancel):
             r = self.requests.get(msg.request_id)
@@ -643,7 +662,9 @@ class _Observer:
 
     def _end(self, session: Any, r: _Request, event: str,
              why: Optional[str], code: Any = None, reason: Any = None,
-             **counts: Any) -> None:
+             wire: Optional[int] = None, **counts: Any) -> None:
+        """`wire`: the code as the session's draft numbers it, for the
+        reports, where it differs from the event's."""
         self.requests.pop(r.req, None)
         if r.established is None:
             # Never answered.
@@ -671,7 +692,8 @@ class _Observer:
         self._write_request(r, out, event)
         if (r.event in _SUBSCRIPTIONS and r.key is not None
                 and self.events.session_sets):
-            self._report_ended(session, r, why, code, reason)
+            self._report_ended(session, r, why,
+                               code if wire is None else wire, reason)
 
     @_guarded
     def fetched(self, session: Any, request_id: int, objects: int,
@@ -735,6 +757,11 @@ class _Observer:
         if self.peer_id is not None:
             s["peerReporterId"] = self.peer_id
         if "bytesSent" in transport:
+            last = self.transport
+            if last is not None and last["id"] != transport["id"]:
+                # A new path: the one before, once more with its last
+                # values.
+                self.paths_gone.append(dict(last, ended=True))
             self.transport = transport
         return [s, transport]
 
@@ -795,6 +822,18 @@ class _Observer:
         except Exception:
             self.events.failed()
 
+    @_guarded
+    def final(self, session: Any) -> None:
+        """The relay shuts down with the session open: queue its final
+        sets and its subscriptions' for the last report, which then has
+        none of its live ones."""
+        self.events.sessions.pop(self.id, None)
+        for r in list(self.requests.values()):
+            if (r.event in _SUBSCRIPTIONS and r.established is not None
+                    and r.key is not None):
+                self._report_ended(session, r, "shutdown", None, None)
+        self._report_end(session, None, "shutdown")
+
     def _report_end(self, session: Any, code: Optional[int],
                     reason: Any) -> None:
         """Queue the final sets of the session and its requests, ahead of
@@ -812,8 +851,10 @@ class _Observer:
             # The connection's counters are gone: those last read.
             transport = dict(self.transport)
         transport["ended"] = True
+        gone, self.paths_gone = self.paths_gone, []
         self.events.reports.ended.setdefault(self.id, [])[0:0] = [
-            s, transport, *request_sets(session, self.id, now_ms, ended=True)]
+            s, transport, *gone,
+            *request_sets(session, self.id, now_ms, ended=True)]
 
     # -- records
 
@@ -877,7 +918,8 @@ def _no_members(session: Any, request_id: int, key: Any, sending: bool,
 
 
 async def _no_relay_sets(now_ms: int, served: Dict[Any, set],
-                         turn: Callable, dropped: Dict[Any, list]) -> tuple:
+                         turn: Callable, dropped: Dict[Any, list],
+                         final: bool = False) -> tuple:
     return {}, []
 
 
@@ -896,8 +938,11 @@ class RelayEvents:
     measures and its other relay-wide sets; `served` maps a track's key to
     the sessions it is sent to, other relays' aside, `dropped` to the
     objects its live subscriptions dropped and of them expired, then their
-    payload bytes, and `turn()` is awaited between its steps. Members read
-    before the report carry their time in ms as `timestamp`: their set's.
+    payload bytes, and `turn()` is awaited between its steps. Its
+    `queuedBytes` is what waits toward sessions other than those observed
+    here, which the report adds. For the last report it is called with
+    `final=True`, and its sets are final. Members read before the report
+    carry their time in ms as `timestamp`: their set's.
     `client_address` is "full", "prefix" or "none"; `session_uid` puts each
     session's SESSION_UID on its events and in its `session` set. `level`,
     the relay's analytics level, spaces and trims the reports.
@@ -952,10 +997,14 @@ class RelayEvents:
         self.region = None if region is None else str(region)
         # No address of any kind goes in a report.
         self.report_scrub = scrubber("none")
-        self.reports = (RelayReports(self.exporter, reporter_id(
-            self.name, self.boot_id[:8]))
+        self.reports = (RelayReports(
+            self.exporter, reporter_id(self.name, self.boot_id[:8]),
+            display_name=display_name(self.name))
             if interval > 0 and self.exporter is not None else None)
         self._until = 0.0
+        # The last report, at shutdown, has gone: no other follows.
+        self.finished = False
+        self._reporting = asyncio.Lock()
 
     def log_handler(self, level: int,
                     then: Optional[logging.Handler] = None) -> LogHandler:
@@ -1089,8 +1138,8 @@ class RelayEvents:
 
     async def run(self) -> None:
         """Report at each wall-clock multiple of the interval, times
-        LEVEL_INTERVALS at the level."""
-        while True:
+        LEVEL_INTERVALS at the level, until the last report."""
+        while not self.finished:
             interval = self.interval * LEVEL_INTERVALS[self.level]
             wait = interval - time.time() % interval
             if wait < interval / 10:
@@ -1109,18 +1158,33 @@ class RelayEvents:
             await asyncio.sleep(0)
             self._until = time.monotonic() + SWEEP_SLICE_S
 
-    async def report(self) -> None:
+    async def report(self, final: bool = False) -> None:
         """Send one Metric Report: each session's sets with those of its
         subscriptions, the final sets of what ended since the last, and the
         relay-wide sets, letting the event loop in between subscriptions,
         sets and parts. From SESSIONS_OFF_LEVEL only the relay-wide sets,
-        and final sets queued before."""
+        and final sets queued before. `final`, at shutdown: the last
+        report, every set in it final."""
+        async with self._reporting:
+            if not self.finished:
+                await self._report(final)
+                self.finished = final
+
+    async def _report(self, final: bool) -> None:
         reports = self.reports
         detail = self.level < SESSIONS_OFF_LEVEL
         observers = list(self.sessions.values())
         await refresh_path_stats(
             s for o in observers
             if (s := o.session()) is not None and s._observer is o)
+        if final and detail:
+            # Their final sets read the figures just taken.
+            for o in observers:
+                session = o.session()
+                if (session is not None and session._observer is o
+                        and o.ready):
+                    o.final(session)
+            observers = list(self.sessions.values())
         generated = int(time.time() * 1000)
         self._until = time.monotonic() + SWEEP_SLICE_S
         ended, reports.ended = reports.ended, {}
@@ -1155,6 +1219,9 @@ class RelayEvents:
             try:
                 now_ms = int(time.time() * 1000)
                 group = _Group(o._session_sets(session, now_ms))
+                if o.paths_gone:
+                    group.add(o.paths_gone)
+                    o.paths_gone = []
                 group.add(request_sets(session, o.id, now_ms))
                 for r in list(o.requests.values()):
                     if (r.event not in _SUBSCRIPTIONS or r.established is None
@@ -1201,12 +1268,18 @@ class RelayEvents:
             groups.append((group.sets, group.size))
         now_ms = int(time.time() * 1000)
         try:
-            members, relay_sets = await self.relay_sets(now_ms, served,
-                                                        self.turn, dropped)
+            members, relay_sets = await (
+                self.relay_sets(now_ms, served, self.turn, dropped,
+                                final=True) if final
+                else self.relay_sets(now_ms, served, self.turn, dropped))
         except Exception:
             self.failed()
             members, relay_sets = {}, []
         await self.turn()
+        # The relay's sets give what is queued toward moq-fabric sessions.
+        fabric = members.pop("queuedBytes", 0)
+        if queued is not None:
+            queued = None if fabric is None else queued + fabric
         relay = _Group((metric_set(
             "relay", "relay:1", min(now_ms, members.pop("timestamp", now_ms)),
             name=self.name,
@@ -1214,7 +1287,8 @@ class RelayEvents:
             region=self.region, startedAt=int(self.started * 1000),
             sessions=sessions, subscribers=len(viewers), queuedBytes=queued,
             **members,
-            **{LEVEL_MEMBER: self.level or None}),))
+            **{LEVEL_MEMBER: self.level or None},
+            ended=True if final else None),))
         for x in relay_sets:
             await self.turn()
             relay.add((x,))
@@ -1253,20 +1327,25 @@ async def _no_turn(now: bool = False) -> None:
 
 class RelayReports:
     """The relay's Metric Reports, each part one record on `exporter`, as
-    `reporter_id`. `sequence` numbers the parts; `ended` holds, by session
-    ID, the final sets of what ended since the last report."""
+    `reporter_id`, with `display_name` if given. `sequence` numbers the
+    parts; `ended` holds, by session ID, the final sets of what ended
+    since the last report."""
 
     def __init__(self, exporter: LogExporter, reporter_id: str,
-                 limit: int = MAX_REPORT_BYTES):
+                 limit: int = MAX_REPORT_BYTES,
+                 display_name: Optional[str] = None):
         self.exporter = exporter
         self.reporter_id = reporter_id
         self.limit = limit
         self.sequence = 0
         self.ended: Dict[int, List[Dict[str, Any]]] = {}
+        reporter: Dict[str, Any] = {"id": reporter_id, "relay": True}
+        if display_name:
+            reporter["displayName"] = display_name
         self._head = ('{"version":' + json.dumps(REPORT_VERSION)
                       + ',"reporter":' + json.dumps(
-                          {"id": reporter_id, "relay": True},
-                          separators=(",", ":")) + ',"generatedAt":')
+                          reporter, separators=(",", ":"))
+                      + ',"generatedAt":')
 
     async def parts(self, relay: List[str],
                     groups: List[Tuple[List[str], int]],

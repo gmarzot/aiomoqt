@@ -53,7 +53,7 @@ track's natural close.
 | `-g, --group-size` | Objects per group (each group = fresh stream per subgroup) | tool-specific |
 | `-P, --streams` | Parallel subgroup streams | 1 |
 | `-r, --rate` | Aggregate objects/sec across all streams (0 = max) | 0 |
-| `-t, --duration` | Duration seconds (publisher side) | tool-specific |
+| `-t, --duration` | Duration seconds (publisher side) | 0, no limit |
 | `-i, --interval` | Report interval seconds | 5 |
 | `--cc-algo` | Congestion control (bbr, bbr1, c4, cubic, newreno, ...) | bbr |
 | `--draft` | MoQT draft version | tool-specific |
