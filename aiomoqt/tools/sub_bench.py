@@ -27,12 +27,13 @@ from aiomoqt.types import (
     MOQTException, MOQTRequestError,
 )
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import delivery_timeout_params
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.utils import wait_cond_timeout
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils.hostinfo import cpu_summary
 from aiomoqt.utils.payload import PayloadCheck
-from aiomoqt.utils.stats import TrackStats
+from aiomoqt.utils.stats import TrackStats, follow_shed
 from aiomoqt.utils.logger import get_logger
 from aiomoqt.utils.url import parse_relay_url
 
@@ -51,9 +52,10 @@ class BenchReporter:
     """
 
     def __init__(self, report_interval: float = 5.0,
-                 minimal: bool = False, verify_payload: int = 0):
+                 minimal: bool = False, verify_payload: int = 0,
+                 shed: bool = False):
         self.stats = TrackStats(windowed=False, minimal=minimal,
-                                group_loss=True)
+                                group_loss=True, shed=shed)
         self.payload_check = (PayloadCheck(verify_payload)
                               if verify_payload else None)
         self.report_interval = report_interval
@@ -66,8 +68,9 @@ class BenchReporter:
         object, which raced whatever the caller printed around
         subscribe() and produced out-of-order banners."""
         if not self._header_printed:
-            print(TrackStats.header())
-            print("  " + "─" * 101)
+            shed = self.stats.counts_shed
+            print(TrackStats.header(shed))
+            print("  " + "─" * (117 if shed else 101))
             self._header_printed = True
         self._last_report = time.monotonic()
 
@@ -139,6 +142,10 @@ class BenchReporter:
         else:
             print(f"  Jitter:      {s['jitter_ms']:.2f} ms")
             print(f"  Lost:        {s['lost']} ({s['loss_pct']:.2f}%)")
+            if self.stats.counts_shed:
+                print(f"  Shed:        {s['shed']} ({s['shed_pct']:.2f}%): "
+                      f"{s['shed_groups']} whole groups skipped, "
+                      f"{s['shed_streams']} streams reset DELIVERY_TIMEOUT")
             print(f"  Out-of-order:   {s['ooo']}")
             print(f"  Duplicates:     {s['dups']}")
         check = self.payload_check
@@ -165,6 +172,7 @@ examples:
   moq-sub-bench moqt://relay.example.com:4433
   moq-sub-bench https://relay.example.com/moq -t 60 -i 10
   moq-sub-bench moqt://relay.example.com -T live --rendezvous-timeout 10
+  moq-sub-bench moqt://relay.example.com -T live --delivery-timeout 500
 """)
     _cli.add_endpoint(parser)
     _cli.add_identity(parser)
@@ -180,13 +188,17 @@ examples:
         help='Send this token as AUTH_TOKEN parameter on SUBSCRIBE '
              '(required by some relays)')
     _cli.add_rendezvous(parser)
+    _cli.add_delivery_timeout(parser)
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
     _cli.check_rendezvous(parser, args)
-    if args.rendezvous_timeout is not None and args.trackname is None:
-        parser.error('--rendezvous-timeout needs -T: without it the track '
-                     'is discovered, with no SUBSCRIBE to carry it')
+    _cli.check_delivery_timeout(parser, args)
+    for flag, on in (('--rendezvous-timeout', args.rendezvous_timeout is not None),
+                     ('--delivery-timeout', args.delivery_timeout)):
+        if on and args.trackname is None:
+            parser.error(f'{flag} needs -T: without it the track is '
+                         'discovered, with no SUBSCRIBE to carry it')
     return args
 
 
@@ -204,6 +216,9 @@ def print_banner(relay, args):
         print(f"  payload:     checked (every {args.verify_payload})")
     if args.rendezvous_timeout is not None:
         print(f"  rendezvous:  {args.rendezvous_timeout:g}s")
+    if args.delivery_timeout:
+        print(f"  delivery timeout: {args.delivery_timeout} ms; what it "
+              f"drops is counted as shed")
     print(f"  cpu:         {cpu_summary()}")
     print("─" * 56)
 
@@ -221,7 +236,8 @@ async def run(args):
         args.url)
     stats = BenchReporter(report_interval=args.interval,
                           minimal=args.no_stats,
-                          verify_payload=args.verify_payload)
+                          verify_payload=args.verify_payload,
+                          shed=bool(args.delivery_timeout))
     print_banner(relay, args)
 
     client = MOQTClient(
@@ -252,7 +268,8 @@ async def run(args):
             try:
                 async with asyncio.timeout(sub_limit):
                     await session.client_session_init()
-                    params = {}
+                    params = delivery_timeout_params(
+                        session, args.delivery_timeout)
                     if rendezvous_ms is not None:
                         if session.negotiated_draft >= 18:
                             params[_RENDEZVOUS_TIMEOUT] = rendezvous_ms
@@ -271,6 +288,8 @@ async def run(args):
                     )
                     stats.stats.timing = track.timing
                     await track.subscribe(parameters=params)
+                    if args.delivery_timeout:
+                        follow_shed(track, stats.stats)
                 print(f"  Subscribed to '{track.fqtn}', receiving...\n")
                 stats.start()
 

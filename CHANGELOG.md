@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `--delivery-timeout MS` (grid; adaptive_bench subs mode, sub_bench, load_sim; sub_media's moves onto it) sends OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each viewer's SUBSCRIBE and reports what it drops as shed, apart from loss; adaptive_bench viewers redial after a back-off (the Retry Interval, else 1 s doubling to 4 s, with jitter) instead of 0.5 s, and `--rejoin never` counts one the relay ends or refuses for load as gone.
 - aiomoqt-relay's `.session/analytics` keeps to the session's own data: only `session`, `transport`, `requests`, `outbound-track`, `inbound-track` and `subscription` sets; `inbound-track` counts only while the session has been the track's one feed (another publisher's objects and copies showed in them); set ids carry a random token for the session instead of the relay's session number; no `peerReporterId`.
 - `sub_media` writing files or a pipe exits 1, with `FAIL: no objects delivered on <tracks>`, when it subscribed to tracks and no object arrived on any of them (as `--analyze` and `--ts-out` runs do); it exited 0. A run stopped by Ctrl-C or SIGTERM keeps its status.
 - `aiomoqt-mcp-bridge` refuses a session below draft 20 with one `error:` line and exit 1, as `aiomoqt-mcp-connect` does, instead of a traceback.

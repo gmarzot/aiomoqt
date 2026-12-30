@@ -434,7 +434,7 @@ async def test_slot_counts_a_refusal_until_it_subscribes(monkeypatch):
 
     monkeypatch.setattr(workers, 'MOQTClient', _Client)
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
-    monkeypatch.setattr(workers, 'SELF_HEAL_BACKOFF_S', 0.0)
+    monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (0.0, 0.0))
     monkeypatch.setattr(_Client, 'connects', 0)
     relay = SimpleNamespace(host='127.0.0.1', port=4433, path='', use_quic=True)
     t0 = time.monotonic()
@@ -483,7 +483,7 @@ async def test_a_viewer_is_one_reporter_until_its_slot_cycles(monkeypatch):
 
     monkeypatch.setattr(workers, 'viewer_client', lambda *a: Client())
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
-    monkeypatch.setattr(workers, 'SELF_HEAL_BACKOFF_S', 0.0)
+    monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (0.0, 0.0))
     config = dict(namespace='ns', trackname='t', serve_session_analytics=1.0)
     await asyncio.wait_for(workers._slot_supervisor(
         config, None, stop, workers.new_viewer_stats(config), state, 0), 5)

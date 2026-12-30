@@ -512,6 +512,26 @@ percentile once it has 100 samples — which cancels a constant offset.
 The threshold is then the queueing delay allowed over that baseline, and
 the banner says so. A clock that drifts during the run still leaks in.
 
+### Viewers with a latency budget
+
+`--delivery-timeout MS` (adaptive_bench subs mode, sub_bench with `-T`,
+load_sim) puts OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each viewer's
+SUBSCRIBE, as a player stating its budget does: an overloaded relay sheds
+what is late instead of carrying the viewer to its `--lag-limit`. What it
+drops is reported apart from loss: a `shed` column per row, and a `Shed:`
+summary line (objects, whole groups skipped, streams reset with
+DELIVERY_TIMEOUT). adaptive_bench still counts a viewer with objects shed
+in the keep window as not delivering, as one with loss. Objects count once
+their group settles (two newer groups in), so for short runs keep groups
+short (`-g`, `--video`).
+
+A viewer whose session ends redials after a back-off: 1 s, doubling to 4 s,
+times 0.5 to 1.5, starting over once a subscription has held 30 s. A
+SUBSCRIBE refused with a Retry Interval is sent again after it on the same
+session. `--rejoin never` leaves a viewer the relay ends (TOO_FAR_BEHIND,
+EXCESSIVE_LOAD) or refuses with EXCESSIVE_LOAD off, counted in `Gone:`; the
+`Rejoins:` line counts redials and the relay's ends for load.
+
 ## E — scenario load and churn
 
 `load_sim` is the shaped counterpart to the ramp: namespaces by tracks,

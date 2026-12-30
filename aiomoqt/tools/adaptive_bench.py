@@ -148,6 +148,9 @@ class Signal:
     # served; None when not asked for.
     reports_rx_per_s: Optional[float] = None
     reports_served_per_s: Optional[float] = None
+    # subs-mode, --delivery-timeout: worst share of objects shed, which
+    # loss_pct then leaves out; None without one.
+    shed_pct: Optional[float] = None
 
 
 @dataclass
@@ -620,8 +623,14 @@ class SubsActuator:
                  sparse_tracks: tuple = (),
                  lat_min_us: Optional[int] = None,
                  session_analytics: bool = False,
-                 serve_session_analytics: float = 0.0):
+                 serve_session_analytics: float = 0.0,
+                 delivery_timeout: int = 0,
+                 rejoin: str = 'backoff'):
         self.too_far_behind = too_far_behind
+        # Viewers' delivery timeout in ms (0 = none), and whether one the
+        # relay ends or refuses for load rejoins ('backoff') or is gone.
+        self.delivery_timeout = delivery_timeout
+        self.rejoin = rejoin
         # Viewers follow the relay's `.session/analytics`, and serve their
         # own every serve_session_analytics seconds (0 = off).
         self.session_analytics = session_analytics
@@ -715,6 +724,10 @@ class SubsActuator:
         # Per-worker objects received and lost, kept the same way.
         self._objs: dict = {}
         self._lost: dict = {}
+        # Per-worker (shed objects, groups, streams) and (relay ends for
+        # load, redials, slots gone), kept the same way.
+        self._shed: dict = {}
+        self._rejoins: dict = {}
         # Lifecycle counters for summary + shortfall detection:
         self._subscribed_ever: set = set()
         self._failed_window = 0     # resets each observe()
@@ -775,6 +788,10 @@ class SubsActuator:
                 self._resubscribed[wid] = msg['resubscribed']
             self._objs[wid] = msg.get('total_objs', 0)
             self._lost[wid] = msg.get('loss', 0)
+            self._shed[wid] = (msg.get('shed', 0), msg.get('shed_groups', 0),
+                               msg.get('shed_streams', 0))
+            self._rejoins[wid] = (msg.get('cut', 0), msg.get('reopened', 0),
+                                  msg.get('gone', 0))
             tr = self._trial
             if tr is not None:
                 t = tr['t']
@@ -810,8 +827,20 @@ class SubsActuator:
 
     @property
     def lost_total(self) -> tuple:
-        """Objects (lost, received) over the run, whole groups included."""
+        """Objects (lost, received) over the run, whole groups included;
+        with a delivery timeout, shed ones are in shed_total instead."""
         return sum(self._lost.values()), sum(self._objs.values())
+
+    @property
+    def shed_total(self) -> tuple:
+        """(objects, whole groups, streams) the viewers' delivery timeout
+        dropped over the run."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._shed.values()))
+
+    @property
+    def rejoin_total(self) -> tuple:
+        """(tracks the relay ended for load, redials, viewers gone)."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._rejoins.values()))
 
     async def _drain_loop(self) -> None:
         while True:
@@ -847,6 +876,8 @@ class SubsActuator:
             join_cached=self.join_cached,
             session_analytics=self.session_analytics,
             serve_session_analytics=self.serve_session_analytics,
+            delivery_timeout=self.delivery_timeout,
+            rejoin=self.rejoin,
             **self.transport_options,
         )
 
@@ -1068,7 +1099,7 @@ class SubsActuator:
         tick_p90 = None
         worst_mean = 0.0
         lat_known = False
-        max_loss_pct = 0.0
+        max_loss_pct = max_shed_pct = 0.0
         jitter_sum = 0.0
         jitter_n = 0
         active_subs = delivering_subs = 0
@@ -1097,9 +1128,11 @@ class SubsActuator:
                     worst_mean = mean if not lat_known else max(worst_mean, mean)
                     lat_known = True
             loss_ct = s.get('loss', 0)
+            shed_ct = s.get('shed', 0)
             total = s.get('total_objs', 0) or 1
-            lpct = 100.0 * loss_ct / (loss_ct + total) if (loss_ct + total) else 0.0
-            max_loss_pct = max(max_loss_pct, lpct)
+            seen = loss_ct + shed_ct + total
+            max_loss_pct = max(max_loss_pct, 100.0 * loss_ct / seen)
+            max_shed_pct = max(max_shed_pct, 100.0 * shed_ct / seen)
             jit = s.get('jitter_ms')
             if jit is not None:
                 jitter_sum += jit
@@ -1189,6 +1222,7 @@ class SubsActuator:
                 for wid in self._workers),
             reports_rx_per_s=reports_rx,
             reports_served_per_s=reports_served,
+            shed_pct=max_shed_pct if self.delivery_timeout else None,
         )
 
     def _report_rates(self) -> tuple:
@@ -1662,6 +1696,7 @@ class AIMDController:
                 *([] if sig.latest_p90_ms is None else [ms(sig.latency_p90_ms)]),
                 *([] if rates == (None, None)
                   else ["" if v is None else f"{v:.2f}" for v in rates]),
+                *([] if sig.shed_pct is None else [f"{sig.shed_pct:.3f}"]),
             ])
         self._print_row(sig, action)
 
@@ -1709,12 +1744,13 @@ class AIMDController:
         if has_subs:
             reports = ("" if _report_cells(sig) is None
                        else f"{'rpt in/s':<8}  {'rpt out/s':<9}  ")
+            shed = "" if sig.shed_pct is None else "shed   "
             print(
                 f"  {'time':>6}      "
                 f"{'BW':<7}   {'Nsub':<5}  │  "
                 f"{'Tx':<7}  {'Rx':<7}   {'Nsub':<5}  │  "
                 f"{'mean':<6}  {'p90':<6}  {'jitter':<6}  │  "
-                f"loss   {reports}action"
+                f"loss   {shed}{reports}action"
             )
         else:
             print(
@@ -1747,12 +1783,14 @@ class AIMDController:
             cells = _report_cells(sig)
             reports = ("" if cells is None
                        else f"{cells[0]:<8}  {cells[1]:<9}  ")
+            shed = ("" if sig.shed_pct is None
+                    else f"{f'{sig.shed_pct:.1f}%':<5}  ")
             print(
                 f"  {int(round(t_rel)):>5d}s     "
                 f"{bw:<7}    {sig.target_subs:<5}  │  "
                 f"{tx:<7}  {rx:<7}   {sig.delivering_subs:<5}  │  "
                 f"{mean:<6}  {p90:<6}  {jit:<6}  │  "
-                f"{f'{sig.loss_pct:.1f}%':<5}  {reports}{action}",
+                f"{f'{sig.loss_pct:.1f}%':<5}  {shed}{reports}{action}",
                 flush=True,
             )
         else:
@@ -2600,6 +2638,14 @@ def parse_args():
                    help="subs mode: back off on the share of viewers more than "
                         "SEC behind, over 5%%, instead of on the worst viewer's "
                         "p90; a viewer past it resubscribes (default: off)")
+    _cli.add_delivery_timeout(p)
+    p.add_argument("--rejoin", choices=("backoff", "never"), default="backoff",
+                   help="subs mode: a viewer whose subscription the relay ends "
+                        "(TOO_FAR_BEHIND) or refuses (EXCESSIVE_LOAD). backoff: "
+                        "it subscribes again after the refusal's Retry "
+                        "Interval, else redials after 1 s, doubling to 4 s, "
+                        "with jitter, as after any lost session. never: it is "
+                        "counted gone and stays off (default: backoff)")
     p.add_argument("--backoff-factor", type=float, default=0.9,
                    dest="backoff_factor", metavar="F",
                    help="multiplicative back-off factor on ceiling signal "
@@ -2744,6 +2790,12 @@ def parse_args():
         p.error("--too-far-behind: seconds, or 0 for off")
     if args.too_far_behind and args.mode != "subs":
         p.error("--too-far-behind is subs-mode only")
+    _cli.check_delivery_timeout(p, args)
+    for flag, on in (("--delivery-timeout", args.delivery_timeout),
+                     ("--rejoin never", args.rejoin == "never")):
+        if on and (args.mode != "subs" or args.role == "pub"):
+            p.error(f"{flag} is for subs-mode viewers: --mode subs, not "
+                    f"--role pub")
     if args.exit_on == "max" and args.role == "pub":
         p.error("--exit max: --role pub has no max to reach")
     if args.hold < 0 or args.confirm <= 0:
@@ -2924,6 +2976,12 @@ def _print_banner(args):
     if args.too_far_behind:
         print(f"  too far behind:     {args.too_far_behind:g} s, back off over "
               f"{BEHIND_SHARE:.0%} of viewers")
+    if getattr(args, "delivery_timeout", 0):
+        print(f"  delivery timeout:   {args.delivery_timeout} ms per viewer; "
+              f"what it drops is counted as shed")
+    if getattr(args, "rejoin", "backoff") == "never":
+        print("  rejoin:             never: a viewer the relay ends or "
+              "refuses for load is gone")
     if getattr(args, "hold", 0):
         print(f"  step and hold:      {args.hold:g} s per step, "
               f"{args.confirm:g} s to confirm")
@@ -3036,10 +3094,19 @@ def _print_summary(state: BenchState, controller, samples: int, args):
     lost_total = getattr(controller.actuator, 'lost_total', None)
     if lost_total is not None:
         lost, got = lost_total
-        pct = 100 * lost / (lost + got) if lost + got else 0.0
+        shed = (getattr(controller.actuator, 'shed_total', None)
+                if getattr(controller.actuator, 'delivery_timeout', 0) else None)
+        seen = lost + got + (shed[0] if shed else 0)
+        pct = 100 * lost / seen if seen else 0.0
         print(f"  Lost:        {lost} objects ({pct:.2f}%), whole groups "
-              f"included")
-        for what, (n, of) in (("losing objects", controller.peak_lossy),
+              f"included" + ("; shed apart" if shed else ""))
+        if shed:
+            n, groups, streams = shed
+            print(f"  Shed:        {n} objects ({100 * n / seen if seen else 0.0:.2f}%) "
+                  f"under the delivery timeout: {groups} whole groups "
+                  f"skipped, {streams} streams reset DELIVERY_TIMEOUT")
+        losing = "losing objects" + (" (lost or shed)" if shed else "")
+        for what, (n, of) in ((losing, controller.peak_lossy),
                               ("over the threshold", controller.peak_late),
                               ("missing a track", controller.peak_starved)):
             if n:
@@ -3048,6 +3115,14 @@ def _print_summary(state: BenchState, controller, samples: int, args):
         print(f"  Delivered:   "
               f"{100 * controller.delivered_mbps / controller.wanted_mbps:.1f}% "
               f"of the subscribed viewers' rate")
+    rejoins = getattr(controller.actuator, 'rejoin_total', None)
+    if rejoins and any(rejoins):
+        cut, reopened, gone = rejoins
+        print(f"  Rejoins:     {reopened} redials after a lost session, "
+              f"{cut} subscriptions ended by the relay for load")
+        if getattr(controller.actuator, 'rejoin', 'backoff') == 'never':
+            print(f"  Gone:        {gone} viewers ended or refused by the "
+                  f"relay for load, not rejoined (--rejoin never)")
     if controller.too_far_behind:
         behind, of = controller.peak_behind
         print(f"  Too far behind: peak {behind} of {of} viewers, "
@@ -3173,6 +3248,7 @@ async def main():
             *(["reports_rx_per_s", "reports_served_per_s"]
               if args.viewer_session_analytics
               or args.viewer_serve_session_analytics else []),
+            *(["shed_pct"] if args.delivery_timeout else []),
         ])
 
     mp_cleanup_queues: list = []
@@ -3218,6 +3294,8 @@ async def main():
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
             session_analytics=args.viewer_session_analytics,
             serve_session_analytics=args.viewer_serve_session_analytics,
+            delivery_timeout=args.delivery_timeout,
+            rejoin=args.rejoin,
         )
     else:
         # BW mode. SP loopback runs publisher + subscriber as in-process
