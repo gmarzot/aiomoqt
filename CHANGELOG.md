@@ -2,6 +2,8 @@
 
 ## v0.15.0 (unreleased)
 
+- `sub_media` writing files or a pipe exits 1, with `FAIL: no objects delivered on <tracks>`, when it subscribed to tracks and no object arrived on any of them (as `--analyze` and `--ts-out` runs do); it exited 0. A run stopped by Ctrl-C or SIGTERM keeps its status.
+- `aiomoqt-mcp-bridge` refuses a session below draft 20 with one `error:` line and exit 1, as `aiomoqt-mcp-connect` does, instead of a traceback.
 - aiomoqt-relay's `--otlp` reports carry more draft members (docs/otlp.md): the reporter's `displayName` (`.session/analytics` too), a fabric-fed track's `sourceId`, a final `down` set for a moq-fabric link that goes, moq-fabric lanes in `queuedBytes`, a final `transport` set for a path a new one replaces, and a last report at shutdown with every set final, made while sessions close and waited for at most 0.25 s more; a subscription's `errorCode` numbers PUBLISH_DONE codes as its session's draft does, which on d16 sessions it did as d18.
 - A `session` metric set is `draining` once GOAWAY has been sent or received on the session, at either end; a client's followed only a received GOAWAY and a server's only a sent one. A session's `.session/analytics` reports keep one `sequence` across a new SUBSCRIBE or PUBLISH of the track (the client's PUBLISH after the server's `{}` and a new request, the server's SUBSCRIBE after it), where they started again at 0.
 - A client's exit sends every analytics track's final report and PUBLISH_DONE at once, then waits once for each session they went on, all sessions together (`session.end_analytics()`, a `MOQTClient.connect()` block, pub_media, sub_media); reports ended together share one path reading per session. They ended one after another, each waiting for its session in turn.

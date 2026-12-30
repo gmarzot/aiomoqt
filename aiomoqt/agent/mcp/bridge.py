@@ -375,6 +375,9 @@ async def main(argv=None) -> None:
             for w in pending:
                 w.cancel()
             mcp.close()
+    except McpError as exc:
+        # One line and exit 1, as connect.
+        raise SystemExit(f"error: {exc}") from None
     finally:
         await stdio.close()
 
