@@ -1,6 +1,7 @@
 """An A2A agent in a PACE dialog over MoQT: the A2A binding of
-draft-nandakumar-agentproto-pace-01 §8.5, as written, without PACE's
-dialog layer (control operations, generations, invitations, authz).
+draft-nandakumar-agentproto-pace §8.5 (-02 is current; the sections used
+here are unchanged from -01), as written, without PACE's dialog layer
+(control operations, generations, invitations, authz).
 
 Every participant sends SUBSCRIBE_TRACKS for the dialog (§4.1.2) and so
 learns of its peers' tracks. A client publishes each request on its own
