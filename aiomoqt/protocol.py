@@ -6591,13 +6591,22 @@ class _MOQTSessionMixin:
         message = RequestUpdate(request_id=request_id,
                                 existing_request_id=existing_request_id,
                                 parameters=params)
-        sub = next((m for m in self._subscriptions.get(existing_request_id, ())
-                    if isinstance(m, Subscribe)), None)
+        held = self._subscriptions.get(existing_request_id, ())
+        sub = next((m for m in held if isinstance(m, (Subscribe, Publish))),
+                   None)
         if sub is not None:
-            lf = params.get(ParamType.LOCATION_FILTER, self._sent_filter(sub))
+            if isinstance(sub, Subscribe):
+                lf, order = self._sent_filter(sub), sub.group_order
+            else:
+                # A PUBLISH this end accepted (d20+).
+                lf = self._accepted_filter(held)
+                order = ((sub.parameters or {}).get(ParamType.GROUP_ORDER)
+                         or sub.group_order)
+                if ParamType.LOCATION_FILTER in params:
+                    held[1:] = [message]
+            lf = params.get(ParamType.LOCATION_FILTER, lf)
             self._register_fill(request_id, existing_request_id, params, lf,
-                                sub.group_order,
-                                params.get(ParamType.FORWARD))
+                                order, params.get(ParamType.FORWARD))
         if self._profile.control_uni_pair:
             sid = self._bidi_streams.get(existing_request_id)
             unbound = (self._unbound_updates or {}).get(existing_request_id)
@@ -6647,6 +6656,8 @@ class _MOQTSessionMixin:
                                   request_msg.request_id)
             self._bind_track_alias(alias, request_msg.request_id)
         if self._profile.publish_ok_expires_only:
+            # Held like a SUBSCRIBE of ours, for request_update()'s fills.
+            self._subscriptions[request_msg.request_id] = [request_msg]
             message = PublishOk(request_id=request_msg.request_id,
                                 parameters=dict(parameters or {}))
             self._send_reply(request_msg.request_id, message)
@@ -6716,6 +6727,16 @@ class _MOQTSessionMixin:
             return msg.location_filter
         return LocationFilter.from_subscription_filter(
             msg.filter_type, msg.start_group, msg.start_object, msg.end_group)
+
+    @staticmethod
+    def _accepted_filter(held: list) -> Optional[LocationFilter]:
+        """The Location Filter of a PUBLISH this end accepted: the last
+        REQUEST_UPDATE of ours that set one, else the PUBLISH's own."""
+        for m in reversed(held):
+            lf = (m.parameters or {}).get(ParamType.LOCATION_FILTER)
+            if lf is not None:
+                return lf
+        return None
 
     def _register_fill(self, request_id: int, subscription: int,
                        params: Dict[int, Any],
