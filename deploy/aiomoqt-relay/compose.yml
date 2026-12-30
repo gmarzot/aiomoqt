@@ -13,8 +13,8 @@ services:
     # Past the relay's --drain-timeout (2 s, 5 s with --goaway-uri): SIGTERM
     # drains with GOAWAY.
     stop_grace_period: 15s
-    # The 2 GiB cache (relay.toml) plus the heap it keeps.
-    mem_limit: 6g
+    # The 2 GiB cache (relay.toml) plus per-viewer QUIC buffers: ~6 GB at 1,220 viewers.
+    mem_limit: 10g
     # All four CPUs for the loop and its three workers, at the top CPU weight (cgroup cpu.weight 10000),
     # so the relay wins any contention with the other services and admin work.
     cpuset: "0,1,2,3"

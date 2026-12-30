@@ -58,7 +58,7 @@ produces a plausible-looking result.
 
 The settings for relay and load hosts alike (kernel buffers, NIC queues and
 qdisc, MTU, connection tracking, CPU placement, load-host limits) are in
-moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). Its
+moq-test-harness's [HOST-TUNING.md](https://github.com/gmarzot/moq-test-harness/blob/main/HOST-TUNING.md). Its
 `bin/testbed-tune.sh` applies them, and `--check` reports them. Two matter
 most here: `fq_codel`, not `fq`, because a relay serves every subscriber from
 one UDP socket; and checking again after every reboot or resize.
@@ -281,7 +281,7 @@ python -m aiomoqt.tools.loopback_bench -Q --draft 18 --rtt-ms 50 -r 200 -t 10
 ```
 
 - `-Q` raw QUIC, else H3/WebTransport. `--draft` applies to both ends
-  (default 14, deprecated: pass 18, 20 or 22).
+  (default: the default offer, which negotiates draft 22).
 - `-s` object size, `-r` aggregate objects/s (0 = as fast as it goes),
   `-P` parallel subgroup streams, `-g` objects per group, `-t` seconds
   (0 or absent: no limit), `-i` report interval.
@@ -497,6 +497,21 @@ relay's side of it, sample `loop_lag_ms` and `send_late_ms` from the relay's
 `--join-cached`, with one size or a list, has the joiners also ask for the
 current group's cached media, as `session.join()` does: a joining FETCH on
 drafts 16 and 18, a fill from draft 20.
+
+`--join-rate R0` measures the most new sessions per second a relay sustains
+over a held audience. After `--max-subs` has held for `--base-s`, joiners
+leave and redial as new sessions at R per second for `--join-rate-s` (30)
+seconds, each also asking for the current group's cached media. A rate
+passes when 99% of its joins get a first object within `--join-bound` of
+their redial and the `--watchers` stay clean. R grows from R0 to `--join-max`
+or what the joiner pool allows, bisects after the first failure and must
+pass 3 times.
+
+`--viewer-session-analytics` has each viewer also follow the relay's
+`.session/analytics` (aiomoqt-relay `--session-analytics`), and
+`--viewer-serve-session-analytics SEC` has each serve its own every SEC
+seconds, for a relay running `--collect-session-analytics`. Rows and the
+`--report` CSV give the reports received and served per second.
 
 **Latency comes from the object's LOC timestamp** (property 0x10,
 wall-clock µs): pub_bench and pub_media both stamp it, so an audience run

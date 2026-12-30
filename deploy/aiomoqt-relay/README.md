@@ -125,7 +125,7 @@ ssh ubuntu@aiomoqt-relay.marzresearch.net 'cd ~/aiomoqt-relay && docker compose 
 ## Host tuning
 
 Settings for any relay host (kernel buffers, NIC queues and qdisc, MTU, SR-IOV) are in
-moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). What follows is specific to this deployment.
+moq-test-harness's [HOST-TUNING.md](https://github.com/gmarzot/moq-test-harness/blob/main/HOST-TUNING.md). What follows is specific to this deployment.
 
 The relay's picoquic worker threads are the bottleneck under fan-out, mostly per-packet kernel work,
 so the host keeps other work from competing with them:
@@ -180,9 +180,9 @@ relay-ban list
 
 ## Relay image
 
-The relay runs the newest aiomoqt (`gmarzot-0.13.2`) and aiopquic (`gmarzot-0.7.0`) code, built on
-the host from the repo's `Dockerfile`. The build context has no `.git`, so pass the version
-explicitly. Run `python -m setuptools_scm` in the checkout to get it.
+The relay runs aiomoqt from a checkout, usually the dev branch, built on the host from the repo's
+`Dockerfile`, which installs the aiopquic it requires from PyPI. The build context has no `.git`, so
+pass the version explicitly. Run `python -m setuptools_scm` in the checkout to get it.
 
 ```sh
 tar --exclude=.git --exclude=certs -cf - . | ssh ubuntu@aiomoqt-relay.marzresearch.net 'rm -rf ~/aiomoqt-relay/build && mkdir -p ~/aiomoqt-relay/build && tar -C ~/aiomoqt-relay/build -xf -'
@@ -237,15 +237,23 @@ an unknown key or a wrong type stops the relay with an error naming it. Flags ad
 compose `command:` override the file. Port, certificate and transports stay in the `MOQT_*`
 environment. After editing the host's file, run `docker compose restart relay`.
 
-New subscribers are not refused for load; past saturation the relay sheds instead. `lag-limit`
-(below) keeps each viewer near live by skipping groups, and per-session caps bound its requests.
-`max-subscribers = N` sets a fixed limit, not set here. `status.json` reports `totals.admission`
-and `totals.queue_ms`, the median and p90 viewer backlog in time at the track's rate.
+New subscribers are not refused for load. `max-subscribers = N` sets a fixed limit, not set here,
+and `guard = "observe"` only logs and counts what the per-address limits would refuse (`on`
+enforces them; `relay-ban`, under Bans, writes the `access-file`). Per-session caps bound each
+session's requests. `status.json` reports `totals.admission` and `totals.queue_ms`, the median and
+p90 viewer backlog in time at the track's rate.
 
-`lag-limit`, 5 s by default, keeps a viewer that close to live: past that, counting what its queue and
-its QUIC streams hold at the track's input rate, it skips to a newer group. It sees a freeze of up to
-one group instead of falling further behind. A subscriber's own delivery timeout replaces the limit.
-`status.json` reports skipped data as `shed_bytes`; the dashboard shows it on the Drops tile.
+`lag-limit`, 5 s by default, keeps a viewer that close to live, counting what its QUIC streams still
+hold. A viewer with no delivery timeout loses nothing: once its oldest unsent live object is that
+old, its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND, and a player may subscribe again at
+the live edge (`sub_media --resubscribe` does). A viewer with a delivery timeout is shed instead:
+past its deadline (its OBJECT_DELIVERY_TIMEOUT, else the limit) the relay drops whole groups, their
+streams reset, and the viewer sees a freeze of up to one group. `status.json` reports shed data as
+`shed_bytes`; the dashboard shows it on the Drops tile.
+
+`workers = 3` runs three picoquic worker threads beside the event loop (Host tuning gives them the
+CPUs), `gc-freeze = 10` freezes the heap every 10 s so full GC passes stay short, and
+`stall-trace = 100` logs the loop's Python stack for any stall over 100 ms.
 
 ## nginx config
 

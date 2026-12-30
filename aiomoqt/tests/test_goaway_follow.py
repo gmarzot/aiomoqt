@@ -5,6 +5,7 @@ the same video and audio tracks from one hub."""
 import asyncio
 import json
 import signal
+import socket
 
 import pytest
 
@@ -215,22 +216,25 @@ async def test_the_other_transport_is_tried(net, h264_aac):  # noqa: F811
 async def test_the_relay_in_use_is_tried_last(net, h264_aac):  # noqa: F811
     """Nothing answers at the URI: both go back to the relay they came
     from, once it is up again."""
-    uri = f"moqt://127.0.0.1:{free_udp_port()}/"
-    a = net.relay("a", "--goaway-uri", uri, "--drain-timeout", 1)
-    _publish(net, h264_aac, "--reconnect", to="a")
-    await net.until("pub", "publishing")
-    sub, frames = await _receive(net, net.url("a"), 18, 30)
-    a.send_signal(signal.SIGTERM)
-    await asyncio.to_thread(a.wait, 5)
-    net.relay("a")
-    await net.until("pub", f"reconnected: {net.url('a')} (draft-", 30)
-    await net.until("sub", f"relay: {net.url('a')}\n", 30)
-    size = frames.stat().st_size
-    for _ in range(200):
-        if frames.stat().st_size > size + 4000:
-            break
-        await asyncio.sleep(0.05)
-    assert frames.stat().st_size > size + 4000, net.log("sub")
+    # Bound and never read: no other socket can be given the port.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as held:
+        held.bind(("127.0.0.1", 0))
+        uri = f"moqt://127.0.0.1:{held.getsockname()[1]}/"
+        a = net.relay("a", "--goaway-uri", uri, "--drain-timeout", 1)
+        _publish(net, h264_aac, "--reconnect", to="a")
+        await net.until("pub", "publishing")
+        sub, frames = await _receive(net, net.url("a"), 18, 30)
+        a.send_signal(signal.SIGTERM)
+        await asyncio.to_thread(a.wait, 5)
+        net.relay("a")
+        await net.until("pub", f"reconnected: {net.url('a')} (draft-", 30)
+        await net.until("sub", f"relay: {net.url('a')}\n", 30)
+        size = frames.stat().st_size
+        for _ in range(200):
+            if frames.stat().st_size > size + 4000:
+                break
+            await asyncio.sleep(0.05)
+        assert frames.stat().st_size > size + 4000, net.log("sub")
 
 
 @requires_certs
