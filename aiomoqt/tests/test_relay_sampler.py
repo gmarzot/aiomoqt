@@ -49,8 +49,8 @@ def _lanes_up():
 @contextlib.asynccontextmanager
 async def _two_tracks(use_quic, follow=False):
     """A relay in this process, a publisher of video and audio, and viewers
-    of both, of video and of audio; with `follow`, the viewer of both
-    follows its `.session/analytics`."""
+    of both, of video and of audio; with `follow`, the viewer of both and
+    the publisher follow their `.session/analytics`."""
     port = free_udp_port()
     server = relay._build_server("127.0.0.1", port, CERT, KEY,
                                  use_quic=use_quic, draft=22)
@@ -77,8 +77,9 @@ async def _two_tracks(use_quic, follow=False):
                 for name in names:
                     await SubscribedTrack(s, _NS, name).subscribe(timeout=5)
             if follow:
-                await SubscribedTrack(both, ".session", "analytics"
-                                      ).subscribe(timeout=5)
+                for s in (both, pub):
+                    await SubscribedTrack(s, ".session", "analytics"
+                                          ).subscribe(timeout=5)
             await _until(_lanes_up)
 
             def end_of(viewer):
@@ -194,9 +195,10 @@ async def test_outputs_from_the_live_sample_match_a_read_at_once(
         async def outputs():
             out = {"sets": [], "members": [], "inbound": []}
             stamps = set()
-            for end in ends:
+            for end in (*ends, pub):
                 n = relay._analytics_session_number(end)
-                out["sets"].append(relay._subscription_sets(end, n, 5))
+                out["sets"].append(relay._session_view_sets(end, n, 5))
+            for end in ends:
                 for d in list(end._prio_holders):
                     if d.__class__ is relay._Downstream:
                         out["members"].append(untimed(relay._report_members(
@@ -235,6 +237,10 @@ async def test_outputs_from_the_live_sample_match_a_read_at_once(
         monkeypatch.setattr(relay._relay_sampler(), "take", real_take)
         read, read_at = await outputs()
     assert from_sample["sets"][0] and from_sample["members"]
+    # The publisher's: the relay's own subscriptions, from the sample.
+    assert sample.fed[id(pub)]
+    assert {s["type"] for s in from_sample["sets"][-1]} == {
+        "inbound-track", "subscription"}
     assert sampled == {int(sample.wall * 1000)} and not read_at
     for k in read:
         assert from_sample[k] == read[k], k

@@ -56,10 +56,12 @@ Members the relay cannot measure as defined are absent.
 
 | Set | Members |
 |---|---|
-| `session:N` | `role` (`server`), `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `setupTime`, `sessionUid`; with `transport:N` also `transportId` |
+| `session:N` | `role` (`server`), `version`, `binding`, `state` (`established`, or `draining` after GOAWAY), `setupTime`, `sessionUid`, `startedAt`, `goawayCount` (GOAWAYs received), `peerReporterId` (with `--collect-session-analytics`, once the client's reports name it); with `transport:N` also `transportId` |
 | `transport:N`, full or asked for | `bytesSent`, `bytesReceived`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar`, `congestionWindow`, `bytesInFlight`, `availableBitrate` (the pacing rate), `maxDatagramSize` (the path's send MTU in bytes of UDP payload, when aiopquic reports it) |
 | `requests:N:KIND:DIRECTION`, full or asked for, one per request kind and direction the session has had | `kind` (`subscribe`, `fetch`, `publish`, `publish-namespace`, `subscribe-namespace`, `track-status`, `subscribe-tracks`), `direction` (`incoming`: the peer's), `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes` |
-| `subscription:N:REQUEST_ID`, full or asked for, one per subscription of the peer | `namespace` and `trackName` if UTF-8, `sessionId`, `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (their payload), `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime`, `deliveryStallThreshold` |
+| `outbound-track:N:REQUEST_ID`, full or asked for, one per subscription the relay serves | `namespace` and `trackName` if UTF-8, `sessionId`; as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `streamsReset`, `groupsSent`, `deliveryMode`, `priority`, `subscriptions` (1, 0 in the final set) |
+| `inbound-track:N:REQUEST_ID`, full or asked for, one per track the relay receives on the session | `namespace` and `trackName` if UTF-8, `sessionId`; as in `--otlp` reports, `objectsReceived`, `bytesReceived`, `groupsReceived`, `groupsCompleted`, `duplicateCount`, `streamsReset`, `deliveryMode`, `largestLocation` |
+| `subscription:N:REQUEST_ID`, full or asked for, one per subscription the relay serves and one per subscription of its own on the session | `namespace` and `trackName` if UTF-8, `sessionId`, `trackId` (the set above), `requestId`, `state`, `paused`, `priority` and `groupOrder` in effect, `responseTime` (of a request the relay sent), `firstObjectTime`, `totalPauseTime`; one the relay serves, as in `--otlp` reports, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (their payload), `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime`, `deliveryStallThreshold`; one of its own, `repairRequestCount` |
 
 - `setupTime` is the seconds from the connection's start, when the relay
   first heard of it, to MoQT setup complete.
@@ -69,6 +71,19 @@ Members the relay cannot measure as defined are absent.
 - The transport figures are taken for each report, just before it is built;
   the set's `timestamp` is when picoquic took them. If they do not come
   within 20 ms, the report carries the last ones, with their own time.
+- A subscription that ends while the session goes on is reported once
+  more, with its track set, in the next report: `ended`, `state` `done`
+  (an UNSUBSCRIBE, or PUBLISH_DONE TRACK_ENDED, SUBSCRIPTION_ENDED or
+  GOING_AWAY) or `error`, and `errorCode` (the PUBLISH_DONE code as the
+  session's draft numbers it) and `reason` when a PUBLISH_DONE ended it.
+  The relay's own subscriptions get these when the client's PUBLISH_DONE
+  ends them. Neither set is reported after that.
+- The relay's own subscriptions are those feeding a track: its SUBSCRIBE
+  to the client, or the client's PUBLISH. `totalPauseTime` of one counts
+  the time the relay held it at Forward State 0; `firstObjectTime` and
+  `responseTime` are there only for the relay's SUBSCRIBE.
+- `firstObjectTime` of a subscription the relay serves is absent while
+  its objects go as datagrams through a fanout.
 - `objectsDropped` counts objects the relay shed or let expire before
   writing them to the transport, not those in a stream it reset later.
 - `totalDeliveryStallTime` adds up each stall from the last progress to
@@ -103,9 +118,9 @@ With `--collect-session-analytics` too (see `docs/otlp.md`), the relay
 follows the `reportRequest` in a client's reports on its own track
 (draft-marzot-moq-client-analytics, "Report Requests"), for that session:
 
-- `metricSets`: the `session` set, and of `transport`, `requests` and
-  `subscription` those named; other names are ignored. Without it, as
-  `--session-analytics-sets` sets.
+- `metricSets`: the `session` set, and of `transport`, `requests`,
+  `outbound-track`, `inbound-track` and `subscription` those named; other
+  names are ignored. Without it, as `--session-analytics-sets` sets.
 - `reportInterval` (ms): used when longer than
   `--session-analytics-interval`, never when shorter.
 - `deltaReports` is ignored: every report is complete.
@@ -113,8 +128,8 @@ follows the `reportRequest` in a client's reports on its own track
   is not a JSON map is ignored, with one DEBUG line per session.
 
 The relay reads only that member, and the reporter's `id` of the
-session's first report that has one (`peerReporterId` in its `--otlp`
-`session` set); the report goes to the collector as received.
+session's first report that has one (`peerReporterId` in its `session`
+sets); the report goes to the collector as received.
 
 The relay's reports carry its own request for the client's: the
 `--collect-session-analytics-sets` (default every set a client reports:
@@ -151,9 +166,8 @@ track is first made; `reporter_id` and `session_number` (a
 `session_analytics.SessionNumbers`) share the reporter with other reports.
 Its `session` set has `setupTime` from the connection's start, and also
 `startedAt` (when MoQT setup completed) and `goawayCount` (GOAWAYs
-received); the relay's has neither of these two here, as its `--otlp`
-reports carry them. Its `state` is `draining` once the server's GOAWAY
-has arrived.
+received). Its `state` is `draining` once the server's GOAWAY has
+arrived.
 
 Before a client closes its session, `await session.end_analytics(code,
 reason)` sends a final report on its track, served or PUBLISHed: every set

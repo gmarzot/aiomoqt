@@ -229,9 +229,10 @@ from aiomoqt.messages.params import (RANGE_FILTERS, U64_MAX, D20ParamType,
                                      uses_location_filter)
 from aiomoqt.messages.publish import Publish
 from aiomoqt.messages.request import RequestError, RequestOk
-from aiomoqt.messages.subscribe import Subscribe, SubscribeOk
+from aiomoqt.messages.subscribe import Subscribe, SubscribeDone, SubscribeOk
 from aiomoqt.track import (SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack,
-                           SubscribedTrack, _UNFILTERED, resubscribe_wait,
+                           SubscribedTrack, _UNFILTERED, publisher_group_order,
+                           resubscribe_wait,
                            _filter_window, _largest_object_param, _min_nonzero,
                            _location_window, _subscription_window)
 from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
@@ -445,6 +446,10 @@ _session_analytics_sets = "minimal"
 _session_analytics_delivery = "stream"
 # Queued items up to which its reports add up `queuedBytes`.
 QUEUED_BYTES_SCAN = 1000
+# Per session, at most this many final sets wait for its next report, and
+# ended set ids are remembered so none is reported after its final set.
+VIEW_FINAL_MAX = 256
+VIEW_ENDED_MAX = 256
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
 _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
@@ -1140,7 +1145,8 @@ class _Downstream:
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
                  "reply_start", "key", "streams_before", "fill_streams",
-                 "streams_reset", "restart", "report_fixed", "seq")
+                 "streams_reset", "restart", "report_fixed", "seq",
+                 "since", "first_at", "paused_at", "paused_s", "asked_s")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -1149,6 +1155,15 @@ class _Downstream:
         self.request_id = request_id
         # Creation order; a track's `downstream` is sorted by it.
         self.seq = next(_ds_seq)
+        # Monotonic s: made as its subscription is established; its first
+        # object sent, None before; paused since, None while forwarding.
+        self.since = time.monotonic()
+        self.first_at = None
+        self.paused_at = None if forward else self.since
+        # Seconds paused before `paused_at`; the relay's PUBLISH to it
+        # answered after this long, None for a SUBSCRIBE.
+        self.paused_s = 0.0
+        self.asked_s = None
         # The track's (namespace, name).
         self.key = None
         # SUBSCRIBER_PRIORITY (§5.1.1); 128 when omitted (§9.20.7).
@@ -1202,6 +1217,22 @@ class _Downstream:
         self.largest_sent = None
         # --session-analytics: its set's id and fixed members.
         self.report_fixed = None
+
+    def set_forward(self, forward: bool) -> None:
+        """Its Forward State, and the time paused."""
+        if forward != self.forward:
+            now = time.monotonic()
+            if forward and self.paused_at is not None:
+                self.paused_s += now - self.paused_at
+                self.paused_at = None
+            elif not forward:
+                self.paused_at = now
+        self.forward = forward
+
+    def pause_time(self, now: float) -> float:
+        """Seconds paused up to `now`."""
+        at = self.paused_at
+        return self.paused_s + (0.0 if at is None else max(0.0, now - at))
 
     def take_timeout(self, params) -> bool:
         """Record the OBJECT_ and (d18+) SUBGROUP_DELIVERY_TIMEOUT a
@@ -2241,7 +2272,8 @@ class _RelayLane(SendLane):
         self.track = track
         # None once the lane has stopped (_ended).
         self.d: Any = d
-        if _events is not None and _events.reports is not None:
+        if _session_analytics or (_events is not None
+                                  and _events.reports is not None):
             self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         link = _link_of(d.session)
@@ -2252,8 +2284,8 @@ class _RelayLane(SendLane):
         track._lanes.add(self)
 
     def _first_sent(self, item) -> None:
-        """--otlp reports: note the first object sent, once. Not of
-        datagrams, which a fanout can send past the lane."""
+        """Analytics: note the first object sent, once. Not of datagrams,
+        which a fanout can send past the lane."""
         if item[5] is None:
             return
         self.on_sent = None
@@ -2261,8 +2293,12 @@ class _RelayLane(SendLane):
         if (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 or self.track._fanout_dg is not None):
             return
-        if self.d is not None and _events is not None:
-            _events.first_object(self.d.session, self.d.request_id)
+        d = self.d
+        if d is not None:
+            if d.first_at is None:
+                d.first_at = time.monotonic()
+            if _events is not None:
+                _events.first_object(d.session, d.request_id)
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
@@ -2413,6 +2449,8 @@ class _RelayLane(SendLane):
 
     def _ended(self, task) -> None:
         super()._ended(task)
+        # Bound to the lane: a reference cycle.
+        self.on_sent = None
         if self.stopped:
             # Its delivery and downstream point back at it: once it has
             # stopped, those links only keep the session alive for a GC pass.
@@ -2639,6 +2677,9 @@ class _RelayedTrack(FanoutTrack):
     # (group, subgroup) of upstream streams whose header says they hold
     # their group's end, until it arrives; a set once there is one.
     _eog_open: Any = _NO_EOG
+    # Its feeding request's time paused, from the first pause:
+    # [(id(session), request ID), paused since or None, seconds before].
+    _pause_clock = None
 
     def __init__(self, key):
         super().__init__()
@@ -3646,6 +3687,7 @@ class _RelayedTrack(FanoutTrack):
                     max(0, self._sent_streams.get(id(session), 0)
                         - d.streams_before)),
                 reason=reason)
+            _view_ended(d, self, status_code, reason)
         except ConnectionError:
             logger.debug("RELAY: ending a subscription on a closed session")
         except Exception:
@@ -4092,6 +4134,13 @@ class _RelayedTrack(FanoutTrack):
                 session.set_stream_priority(
                     stream_id, table[p if p is not None and 0 <= p <= 255
                                      else 128])
+
+    def cancelled(self, session, request_id) -> None:
+        """The subscriber ended subscription `request_id`."""
+        d = self.find(session, request_id)
+        if d is not None:
+            _view_ended(d, self)
+        self.drop_session(session)
 
     def drop_session(self, session):
         """Forget the session's subscriptions, lanes and streams on this
@@ -6036,6 +6085,11 @@ def _upstream_done(track, key, done, feed=None) -> None:
                         f"status={getattr(done, 'status_code', None)} -> "
                         f"{1 + len(track.standby)} publisher(s)")
         return
+    req = _upstream_request(track)
+    if req is not None:
+        _view_feed_ended(track, req[0], req[1],
+                         getattr(done, "status_code", None),
+                         getattr(done, "reason", None))
     status = getattr(done, "status_code", SubscribeDoneCode.TRACK_ENDED)
     reason = getattr(done, "reason", "") or "track ended"
     logger.info(f"RELAY: upstream PUBLISH_DONE {track_text(key)} status={status} "
@@ -6126,6 +6180,9 @@ async def _on_publish_done(session, msg):
                         f"status={getattr(msg, 'status_code', None)} -> "
                         f"{1 + len(track.standby)} publisher(s)")
     elif track is not None:
+        _view_feed_ended(track, session, msg.request_id,
+                         getattr(msg, "status_code", None),
+                         getattr(msg, "reason", None))
         status = getattr(msg, "status_code", SubscribeDoneCode.TRACK_ENDED)
         reason = getattr(msg, "reason", "") or "track ended"
         logger.info(f"RELAY: publisher PUBLISH_DONE {track_text(key)} status={status} "
@@ -6331,6 +6388,8 @@ def _answer_publish(track, forward=None) -> None:
         track.open_gap()
     track.publish_msg = msg
     track.pending_publish = None
+    if track.paused:
+        _note_feed_pause(track, True)
     _ensure_pause_sweep()
 
 
@@ -6424,6 +6483,7 @@ def _resume_paused(track, wanted=False):
     track.pause_largest = None
     track.pause_reply = None
     track.paused = track.lowered = False
+    _note_feed_pause(track, False)
     track.unwatched_since = None
     if track._clock is not None:
         track._clock.last_rx = time.monotonic()
@@ -6547,6 +6607,7 @@ def _pause_upstream(track) -> None:
         return
     track.paused = True
     track.lowered = True
+    _note_feed_pause(track, True)
     with _uncaused():
         for f in track.standby:
             f.update(0)
@@ -6722,7 +6783,7 @@ def _attach_subscriber(session, msg, track, largest) -> bool:
     if d.take_timeout(msg.parameters):
         track.time_lane(d)
     session.register_request_cancel_handler(
-        msg.request_id, lambda rid, t=track, s=session: t.drop_session(s))
+        msg.request_id, lambda rid, t=track, s=session: t.cancelled(s, rid))
     _start_fill(track, d, msg)
     return True
 
@@ -7206,7 +7267,7 @@ def _apply_update(session, msg, found) -> None:
     if forward is not None:
         if forward and not d.forward:
             d.joined_at = track.largest
-        d.forward = bool(forward)
+        d.set_forward(bool(forward))
     logger.info(f"RELAY: update {track_text(key)} request {rid}: "
                 f"forward={int(d.forward)} window={d.window}")
     params = ({} if track.largest is None
@@ -7947,6 +8008,7 @@ async def _offer_track(session, track, key, request_id=None):
         # A superseding track is offered on its own.
         if track._closed or not _session_live(session):
             return
+    asked = time.monotonic()
     pub_msg = session.publish(
         namespace=ns,
         track_name=(name.decode() if isinstance(name, bytes) else name),
@@ -7980,11 +8042,12 @@ async def _offer_track(session, track, key, request_id=None):
                                  window=window,
                                  replay=track.largest is not None,
                                  priority=prio)
+        d.asked_s = d.since - asked
         d.set_filters(_track_sub_filters.get((id(session), request_id), {}),
                       track.properties)
         session.register_request_cancel_handler(
             pub_msg.request_id,
-            lambda rid, t=track, s=session: t.drop_session(s))
+            lambda rid, t=track, s=session: t.cancelled(s, rid))
     finally:
         _offers_pending.discard(offer)
     _answer_publish(track)
@@ -8885,6 +8948,13 @@ def _analytics_session_number(session) -> int:
     return _report_session_id(session)
 
 
+def _session_members(session) -> dict:
+    """The members the relay adds to a session's `.session/analytics`
+    session set: the client's reporter id, once read from its reports."""
+    return {"peerReporterId": (None if _client_reports is None
+                               else _client_reports.reporter_id(session))}
+
+
 class _RelayServer(MOQTServer):
     """Gives each session a SESSION_UID, before its SETUP goes out."""
 
@@ -8922,7 +8992,8 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
         serve = server.session_analytics = SessionAnalytics(
-            sets=_subscription_sets, full=_session_analytics_sets == "full",
+            sets=_session_view_sets, session_members=_session_members,
+            full=_session_analytics_sets == "full",
             interval=_session_analytics_interval,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port), relay=True,
@@ -9617,40 +9688,292 @@ def _queued_payload(lane):
                if it[0].__class__ is not str)
 
 
-def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
-    """The `subscription` sets of session `n`'s own subscriptions, for its
-    `.session/analytics` track, with the members its --otlp reports carry
-    and the priority and group order in effect: from the live sample,
-    stamped with its time, else read now from the session's own table of
-    what it is served. Counts nothing."""
+def _session_view_sets(session, n: int, now_ms: int) -> list[dict]:
+    """What the relay's `.session/analytics` reports to session `n` add to
+    its session set: the final sets of subscriptions that ended since the
+    last report; for each subscription the relay serves on the session,
+    its `outbound-track` and `subscription` sets with the members its
+    --otlp reports carry; for each of the relay's own subscriptions on
+    it, its `inbound-track` and `subscription` sets. From the live
+    sample, stamped with its time, else read now. Counts nothing."""
+    info = _sessions.get(id(session))
+    sets = [] if info is None else info.pop("view_final", None) or []
+    ended = () if info is None else info.get("view_ended", ())
+    downs = {d.request_id: d for d in list(session._prio_holders or ())
+             if d.__class__ is _Downstream}
     sample = _live_sample()
     recs = None if sample is None else sample.by_session.get(id(session))
     if recs is None:
         sampler = _relay_sampler()
-        recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n)
-                for d in list(session._prio_holders or ())
-                if d.__class__ is _Downstream]
+        now = time.monotonic()
+        recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n, now=now)
+                for d in downs.values()]
         at = now_ms
+        feeds = [(t, rid, *_live_counts(t)) for t, rid in _feeds_of(session)]
     else:
         at = _sample_ms(sample, now_ms)
-    sets = []
+        feeds = []
+        for rec in sample.fed.get(id(session), ()):
+            t = _tracks.get(rec.key)
+            if t is not None and id(t) == rec.ident:
+                feeds.append((t, rec.feed_rid, *_rec_counts(rec)))
     for d in recs:
-        fixed = d.fixed
-        s = {"type": "subscription", "id": fixed[0], "timestamp": at,
-             **fixed[1], "state": "active", "paused": not d.forward,
-             "priority": d.priority}
-        order = d.group_order
-        if not order:
-            # The publisher's, which its SUBSCRIBE_OK or PUBLISH carried.
-            track = _tracks.get(d.key)
-            order = None if track is None else track.default_order()
-        order = _GROUP_ORDERS.get(order)
-        if order is not None:
-            s["groupOrder"] = order
-        _, members = _sub_members(d)
-        s.update((k, v) for k, v in members.items() if v is not None)
-        sets.append(s)
+        if d.fixed[0] not in ended:
+            sets += _served_sets(d, n, at, downs.get(d.request_id))
+    for t, rid, counts, repairs in feeds:
+        if f"subscription:{n}:{rid}" not in ended:
+            sets += _own_sets(t, session, rid, n, at, counts, repairs)
     return sets
+
+
+# PUBLISH_DONE codes that end a subscription `done`; the others `error`.
+_DONE_ENDS = frozenset((SubscribeDoneCode.TRACK_ENDED,
+                        SubscribeDoneCode.SUBSCRIPTION_ENDED,
+                        SubscribeDoneCode.GOING_AWAY))
+
+
+def _end_of(session, code, reason) -> tuple:
+    """(state, errorCode, reason) of a subscription ended by a PUBLISH_DONE
+    with `code`, as the session's draft numbers it; one ended without
+    a PUBLISH_DONE is `done`."""
+    from aiomoqt.media.analytics import reason_text
+    if code is None:
+        return "done", None, None
+    return ("done" if code in _DONE_ENDS else "error",
+            SubscribeDone.wire_code(int(code), session._profile),
+            reason_text(reason))
+
+
+def _response_time(seconds: float) -> dict:
+    """A `responseTime` histogram of one response."""
+    from aiomoqt.media.analytics import histogram
+    from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
+    return histogram([round(max(0.0, seconds), 6)], RESPONSE_TIME_BOUNDS)
+
+
+def _with_end(track_set: dict, sub: dict, end: tuple) -> None:
+    track_set["ended"] = sub["ended"] = True
+    if end[1] is not None:
+        sub["errorCode"] = end[1]
+    if end[2] is not None:
+        sub["reason"] = end[2]
+
+
+def _served_sets(d, n: int, at: int, live=None, end=None, t=None) -> list:
+    """The `outbound-track` and `subscription` sets of a subscription the
+    relay serves, from `d`, its sampler record, and `live`, its
+    _Downstream if still held; `t` its track if known. Final with `end`,
+    (state, errorCode, reason)."""
+    sub_id, fixed = d.fixed
+    track_id = f"outbound-track:{n}:{d.request_id}"
+    track, members = _sub_members(d)
+    out = {"type": "outbound-track", "id": track_id, "timestamp": at,
+           **{k: v for k, v in fixed.items() if k != "requestId"}, **track,
+           "subscriptions": 0 if end else 1}
+    s = {"type": "subscription", "id": sub_id, "timestamp": at, **fixed,
+         "trackId": track_id, "state": "active" if end is None else end[0],
+         "paused": not d.forward, "priority": d.priority}
+    order = d.group_order
+    if not order:
+        # The publisher's, which its SUBSCRIBE_OK or PUBLISH carried.
+        if t is None:
+            t = _tracks.get(d.key)
+        order = None if t is None else t.default_order()
+    order = _GROUP_ORDERS.get(order)
+    if order is not None:
+        s["groupOrder"] = order
+    if live is not None:
+        if live.asked_s is not None:
+            s["responseTime"] = _response_time(live.asked_s)
+        if live.first_at is not None:
+            s["firstObjectTime"] = round(max(0.0, live.first_at
+                                             - live.since), 6)
+        s["totalPauseTime"] = round(live.pause_time(time.monotonic()), 3)
+    s.update((k, v) for k, v in members.items() if v is not None)
+    if end is not None:
+        _with_end(out, s, end)
+    return [out, s]
+
+
+def _feeds_of(session) -> list:
+    """(track, request ID) of each relay subscription on `session` that
+    feeds a track."""
+    out = []
+    for t in list(_tracks.values()):
+        req = _upstream_request(t)
+        if req is not None and req[0] is session:
+            out.append((t, req[1]))
+    return out
+
+
+def _inbound_counts(objects, size, streamed, datagrams, groups, done,
+                    copies, resets, largest) -> dict:
+    return {"objectsReceived": objects, "bytesReceived": size,
+            **_inbound_members(streamed, datagrams, groups, done, copies,
+                               resets, largest, objects)}
+
+
+def _rec_counts(rec) -> tuple:
+    """A fed track's counted `inbound-track` members and gap FETCHes, from
+    its sample record."""
+    return _inbound_counts(
+        rec.objects_in, rec.bytes_in, rec.streamed, rec.datagrams,
+        rec.groups_seen, rec.groups_done, rec.duplicates, rec.resets_in,
+        rec.largest), rec.repairs
+
+
+def _live_counts(t) -> tuple:
+    """As _rec_counts(), from the track."""
+    return _inbound_counts(
+        t._objects_in, t._bytes_in, t._streamed, t._datagrams,
+        t._groups_seen, t._groups_done, t._copies_done + t.merge.copies,
+        t._resets_in, t.largest), t._repairs
+
+
+def _own_sets(t, session, rid, n: int, at: int, counts: dict, repairs: int,
+              end=None) -> list:
+    """The `inbound-track` and `subscription` sets of the relay's own
+    subscription `rid` on `session`, which feeds track `t`; `counts` its
+    counted inbound-track members. Final with `end`, as _served_sets."""
+    ns, name = _text_name(t.key)
+    where = {k: v for k, v in (("namespace", ns), ("trackName", name),
+                               ("sessionId", f"session:{n}"))
+             if v is not None}
+    track_id = f"inbound-track:{n}:{rid}"
+    inbound = {"type": "inbound-track", "id": track_id, "timestamp": at,
+               **where, **counts}
+    s = {"type": "subscription", "id": f"subscription:{n}:{rid}",
+         "timestamp": at, **where, "trackId": track_id, "requestId": rid,
+         "state": "active" if end is None else end[0],
+         "paused": bool(t.paused)}
+    s.update((k, v) for k, v in _own_terms(t, session, rid).items()
+             if v is not None)
+    s["repairRequestCount"] = repairs
+    if end is not None:
+        _with_end(inbound, s, end)
+    return [inbound, s]
+
+
+def _own_terms(t, session, rid) -> dict:
+    """The priority and group order in effect for the relay's subscription
+    `rid` on `session` that feeds `t`; its response and first object
+    times, where the relay sent the request; and the time it was
+    paused."""
+    up = t.upstream
+    out = {}
+    if isinstance(up, SubscribedTrack):
+        out["priority"] = up.subscriber_priority
+        out["groupOrder"] = _GROUP_ORDERS.get(up.group_order)
+        asked, ok = up.subscribed_at, up.established_at
+        first = up.first_object_at
+        if asked is not None and ok is not None:
+            out["responseTime"] = _response_time(ok - asked)
+        if ok is not None and first is not None:
+            out["firstObjectTime"] = round(max(0.0, first - ok), 6)
+    elif up is session and t.publish_msg is not None:
+        msg = t.publish_msg
+        if session._profile.publish_ok_expires_only:
+            # Its PUBLISH_OK carries neither: the PUBLISH's.
+            params = msg.parameters or {}
+            prio = params.get(ParamType.SUBSCRIBER_PRIORITY)
+            order = params.get(ParamType.GROUP_ORDER)
+            if order not in _GROUP_ORDERS:
+                order = publisher_group_order(msg)
+        else:
+            # As its PUBLISH_OK gives them.
+            prio, order = 128, GroupOrder.ASCENDING
+        out["priority"] = 128 if prio is None else prio
+        out["groupOrder"] = _GROUP_ORDERS.get(order)
+    out["totalPauseTime"] = _feed_pause_time(t, session, rid)
+    return out
+
+
+def _note_feed_pause(track, paused: bool) -> None:
+    """The relay lowered, or raised, the Forward State of its subscription
+    feeding `track`."""
+    req = _upstream_request(track)
+    feed = None if req is None else (id(req[0]), req[1])
+    clock = track._pause_clock
+    if clock is None or clock[0] != feed:
+        if not paused:
+            return
+        clock = track._pause_clock = [feed, None, 0.0]
+    now = time.monotonic()
+    if paused:
+        if clock[1] is None:
+            clock[1] = now
+    elif clock[1] is not None:
+        clock[2] += now - clock[1]
+        clock[1] = None
+
+
+def _feed_pause_time(t, session, rid):
+    """Seconds the relay's subscription `rid` on `session`, feeding `t`,
+    has been paused; None when not known."""
+    clock = t._pause_clock
+    if clock is None or clock[0] != (id(session), rid):
+        return None if t.paused else 0.0
+    since = clock[1]
+    return round(clock[2] + (0.0 if since is None
+                             else max(0.0, time.monotonic() - since)), 3)
+
+
+def _view_final(info: dict, sets: list) -> None:
+    """Hold a subscription's final `sets` for its session's next report;
+    from now on it is not reported live."""
+    ended = info.get("view_ended")
+    if ended is None:
+        ended = info["view_ended"] = {}
+    sub_id = sets[1]["id"]
+    if sub_id in ended:
+        return
+    ended[sub_id] = None
+    if len(ended) > VIEW_ENDED_MAX:
+        del ended[next(iter(ended))]
+    final = info.setdefault("view_final", [])
+    final += sets
+    if len(final) > VIEW_FINAL_MAX:
+        del final[:len(final) - VIEW_FINAL_MAX]
+
+
+def _view_ended(d, track, code=None, reason=None) -> None:
+    """--session-analytics: the final sets of subscription `d` on `track`,
+    for its session's next report; `code` and `reason` those of the
+    PUBLISH_DONE that ended it, None when the subscriber did."""
+    session = d.session
+    served = getattr(session, "_analytics_track", None)
+    info = _sessions.get(id(session))
+    if served is None or info is None or d.request_id is None:
+        return
+    try:
+        n = served.n
+        rec = _relay_sampler().down(d, track, d.key, None, n)
+        _view_final(info, _served_sets(rec, n, int(time.time() * 1000), d,
+                                       _end_of(session, code, reason),
+                                       track))
+    except Exception:
+        logger.debug("RELAY: final session analytics sets failed",
+                     exc_info=True)
+
+
+def _view_feed_ended(track, session, rid, code, reason) -> None:
+    """--session-analytics: the final sets of the relay's subscription
+    `rid` on `session`, which fed `track`, ended by a PUBLISH_DONE with
+    `code` and `reason`."""
+    served = getattr(session, "_analytics_track", None)
+    info = _sessions.get(id(session))
+    req = _upstream_request(track)
+    if (served is None or info is None or req is None
+            or req[0] is not session or req[1] != rid):
+        return
+    try:
+        n = served.n
+        _view_final(info, _own_sets(
+            track, session, rid, n, int(time.time() * 1000),
+            *_live_counts(track), _end_of(session, code, reason)))
+    except Exception:
+        logger.debug("RELAY: final session analytics sets failed",
+                     exc_info=True)
 
 
 class _Status:
