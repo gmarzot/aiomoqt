@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import tempfile
 from types import SimpleNamespace
 
@@ -181,11 +182,14 @@ async def test_sub_media_gives_up_between_draining_relays(
 async def test_sub_media_names_the_relay_that_does_not_answer(
         net, socks):  # noqa: F811
     net.relay("hub")
-    gone = f"moqt://127.0.0.1:{free_udp_port()}/"
-    await _drained(net, "a", socks, gone)
-    sub = net.run("sub", "sub_media", net.url("a"), "-k", "-N", "go/on",
-                  "--draft", 18, "-t", 5, "--out", net.dir / "media")
-    assert await asyncio.to_thread(sub.wait, 30) == 2, net.log("sub")
+    # Bound and never read: no other socket can be given the port.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as held:
+        held.bind(("127.0.0.1", 0))
+        gone = f"moqt://127.0.0.1:{held.getsockname()[1]}/"
+        await _drained(net, "a", socks, gone)
+        sub = net.run("sub", "sub_media", net.url("a"), "-k", "-N", "go/on",
+                      "--draft", 18, "-t", 5, "--out", net.dir / "media")
+        assert await asyncio.to_thread(sub.wait, 30) == 2, net.log("sub")
     assert f"error: relay {gone}: " in net.log("sub"), net.log("sub")
     assert "Traceback" not in net.log("sub"), net.log("sub")
 
