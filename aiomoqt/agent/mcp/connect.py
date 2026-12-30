@@ -175,7 +175,8 @@ class Host:
 def parse_args(argv=None):
     p = grid.make_parser(
         "A stdio MCP server that reaches an MCP server over MoQT "
-        "(draft-jennings-agentproto-mcp-over-moqt-01; experimental).",
+        "(draft-jennings-agentproto-mcp-over-moqt-01, MoQT draft 20 or "
+        "later; experimental).",
         epilog="Register it with an MCP host as a stdio server, e.g. "
                "command: python, args: -m aiomoqt.agent.mcp.connect "
                "moqt://relay.example:4443 --server-id fs")
@@ -190,7 +191,7 @@ def parse_args(argv=None):
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')
     grid.add_logging(p)
-    grid.add_session(p)
+    grid.add_session(p, drafts=DRAFTS)
     grid.add_help(p)
     return p.parse_args(argv)
 

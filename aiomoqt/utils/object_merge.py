@@ -6,7 +6,7 @@ the merge takes the first to arrive and drops the rest. It does no I/O:
 the caller forwards what take() accepts and mirrors the ends that end()
 and drop() report.
 
-Built for a track published to two relays, as moq2ts publishes it.
+Built for a track published to two relays at once.
 """
 from __future__ import annotations
 

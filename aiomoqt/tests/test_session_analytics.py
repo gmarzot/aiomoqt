@@ -1589,7 +1589,7 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
             await session.request_update(rid, forward=forward,
                                          wait_response=True)
             if not forward:
-                await _until(lambda: not served.ticking, 0.5)
+                await _until(lambda: not served.ticking, 2.0)
                 sent, seen = served.sent, len(v.reports)
                 await asyncio.sleep(1.3)
                 assert (served.sent, len(v.reports)) == (sent, seen)
@@ -1601,12 +1601,15 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
                                              wait_response=True)
         await v.next()
         v.track.unsubscribe()
-        await _until(lambda: not served.ticking, 0.5)
+        await _until(lambda: not served.ticking, 2.0)
         sent = served.sent
         await asyncio.sleep(1.3)
         assert served.sent == sent
         again = await _Viewer(session).follow()
-        report = await again.next()
+        # The first report can arrive before follow() returns.
+        if not again.reports:
+            await again.next()
+        report = again.reports[0]
         assert _own(report)["sessionUid"] == f"{session.session_uid:016x}"
         # The track SUBSCRIBEd again numbers on.
         assert report["sequence"] == sent

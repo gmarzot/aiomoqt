@@ -1,4 +1,4 @@
-"""A2A over MoQT (draft-nandakumar-agentproto-pace-01 §8.5) through the
+"""A2A over MoQT (draft-nandakumar-agentproto-pace §8.5, -01 and -02) through the
 in-process relay: one agent streams a task's progress to another, a late
 joiner subscribes to the task track with a fill and gets the current Task
 then the rest; SendMessage, GetTask by FETCH and CancelTask; each track's

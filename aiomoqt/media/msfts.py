@@ -7,7 +7,8 @@ unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
 arrival order, null packets included, so a subscriber rebuilds the
 source byte for byte. Groups start at the random access points of the
 first program (§5.2); the PAT and PMT ride the catalog initDataList
-(§6.12). The catalog follows moq2ts (openmoq/moq2ts `--unmodified`).
+(§6.12). The catalog matches the draft's example publisher in its
+unmodified mode.
 """
 from __future__ import annotations
 
@@ -265,7 +266,7 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
 
 
 def init_data_ref(name: str) -> str:
-    """The initDataList id of a track's PAT and PMT, as moq2ts names it."""
+    """The initDataList id of a track's PAT and PMT."""
     return f"init-{name}"
 
 
@@ -565,7 +566,7 @@ class TsPackager:
                       target_latency: Optional[int] = None) -> CatalogTrack:
         """The track entry for this stream. A multiplex names no
         reference program, so it claims no random access (§6.9), takes
-        no role, as moq2ts publishes it, and names no SCTE-35 PID (§6.11).
+        no role and names no SCTE-35 PID (§6.11).
         A 192-octet track names no mpeg2tsTimestampMode: its prefix is
         opaque (§6.10)."""
         program = self.mode == MODE_UNMODIFIED_PROGRAM

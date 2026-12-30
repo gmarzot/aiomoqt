@@ -2,21 +2,22 @@
 """aiomoqt-relay: a MoQT relay built on aiomoqt.
 
 Relays raw QUIC and WebTransport sessions at drafts 16, 18, 20 and
-22. It runs the public aiomoqt-relay, and moxygen's moqtest conformance
-suite and the interop runner test against it. Written in Python, it
+22. It runs the public aiomoqt-relay, and a moq-test conformance client
+and the interop runner test against it. Written in Python, it
 carries less traffic than the Rust and C++ relays.
 
 Limits:
 
   * Authorization only with --auth-key: SETUP and each request are
-    checked against CAT grants. No rate limiting.
+    checked against CAT grants. Per-address limits on sessions and
+    requests only with --guard.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet, or when it is among
-    those furthest behind while the lanes together hold more than
-    --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
+    subscriber that sheds once its oldest unsent live object, queued or
+    still in the transport, is past its deadline (its delivery timeout,
+    else --lag-limit). It is held to LANE_BYTES only with no deadline
+    (--lag-limit 0 and no delivery timeout), or while it is among those
+    furthest behind and the lanes together hold more than --cache-bytes.
+    A subscriber that falls further behind loses whole groups, their
     streams reset, or with no delivery timeout its subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
@@ -7496,7 +7497,8 @@ def parse_args(argv=None):
                         metavar="URL",
                         help="Origin to dial for tracks no inbound "
                              "publisher serves, e.g. "
-                             "moqt://host:4433/ or https://host:443/moq. "
+                             "moqt://host:4433/ or https://host:443/ "
+                             "(aiomoqt-relay serves WebTransport at /). "
                              "Repeat for several. Without it the relay "
                              "only serves publishers that connect to it.")
     parser.add_argument("--upstream-resubscribe", action="store_true",
