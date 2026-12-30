@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Closed sessions, ended tracks and refused PUBLISHes are freed without a GC pass: a WebTransport session closed by its own side runs the close teardown, as over raw QUIC (its awaited requests fail at once); an ended `produce()` track lets go of its subscriber priority, fanout links and request handlers.
 - aiomoqt-relay's `.session/analytics` (full, or asked for) carries the relay's whole view of the session (draft-marzot-moq-relay-analytics): `outbound-track` and `inbound-track` sets, which `metricSets` can name, the relay's own subscriptions on the session, `subscription` `trackId`, `responseTime`, `firstObjectTime`, `totalPauseTime` and a final set when one ends, and `session` `startedAt`, `goawayCount` and `peerReporterId`.
 - A session that closes within a PUBLISH_DONE's grace (`PUBLISH_DONE_GRACE_S`) is freed at once: its pending grace and stream-count timers are cancelled at close instead of holding it until they fire.
 - A d16/d18 FETCH whose End Location equals its Start (§10.12.3, a range of no objects) gets FETCH_OK and an empty fetch stream from a `PublishedTrack` and from aiomoqt-relay, instead of INVALID_RANGE ("end before start") or the relay's DOES_NOT_EXIST.
