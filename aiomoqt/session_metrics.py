@@ -366,9 +366,11 @@ class MetricsTrack(PublishedTrack):
             if out is not None and self.producing:
                 if self._takes_object(out):
                     await self._before_report()
-                    payload = self.payload()
-                    await self._write_report(out, payload)
-                    self.sent += 1
+                    # Asked again: a final report may have gone meanwhile.
+                    if self._takes_object(out):
+                        payload = self.payload()
+                        await self._write_report(out, payload)
+                        self.sent += 1
                 self._due = (asyncio.get_running_loop().time()
                              + self._next_interval())
             self._schedule()
