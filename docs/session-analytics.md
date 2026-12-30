@@ -168,16 +168,19 @@ track is first made; `reporter_id` and `session_number` (a
 `session_analytics.SessionNumbers`) share the reporter with other reports.
 Its `session` set has `setupTime` from the connection's start, and also
 `startedAt` (when MoQT setup completed) and `goawayCount` (GOAWAYs
-received). Its `state` is `draining` once the server's GOAWAY has
-arrived.
+received). Its `state` is `draining` once either end has sent GOAWAY
+on the session. Its reports about the session are one `sequence`, which
+goes on across a new SUBSCRIBE or PUBLISH of the track.
 
 Before a client closes its session, `await session.end_analytics(code,
 reason)` sends a final report on its track, served or PUBLISHed: every set
 `ended`, the `session` set `closed` with the close's `errorCode` and
-`reason`, an open subscription `done`; then PUBLISH_DONE.
-`session.wait_delivered()` before the close lets it arrive. A
-`MOQTClient.connect()` block that exits normally does both before it
-closes, waiting at most 1 s. A block left by an exception, and a session that the server
+`reason`, an open subscription `done`; then PUBLISH_DONE. It returns
+once the peer has acknowledged it; given `delivery=` (a
+`session_analytics.FinalDelivery`) it leaves that wait to the caller,
+which can end several reporters and wait once on each session, all at
+once. A `MOQTClient.connect()` block that exits normally calls it before
+it closes, waiting at most 1 s. A block left by an exception, and a session that the server
 closes, send no final report.
 
 If it follows the server's reports, with an object handler on its
@@ -230,9 +233,12 @@ and presents `authInfo`. Without one the request is not answered.
   without `connectionURI` brings them back to a PUBLISH on the session;
   `{}` ends them. Each ends the track at the collection point with
   PUBLISH_DONE and gives its session back.
-- They end the same way when the client's session closes. A
-  collection-point track, moved or ended, sends no final report;
-  `end_analytics()` sends it on the client's session track only.
+- `end_analytics()` (a `connect()` block left normally) ends them with
+  a final report there as on the session track, every set `ended`, then
+  PUBLISH_DONE, delivered on the collection point's session before it
+  is given back, within the same 1 s. A session that closes otherwise
+  ends them with PUBLISH_DONE alone, and a move or a changed request
+  sends no final report, as their sets go on.
 - The server's SUBSCRIBE to the client's track is served alongside.
 - The collection point's REDIRECT, or GOAWAY on the track's request
   stream, moves the track (`media.analytics.follow_move()`); to another
