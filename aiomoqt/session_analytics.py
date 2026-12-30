@@ -29,6 +29,7 @@ report, its sets ended.
 """
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import random
@@ -675,26 +676,23 @@ class CollectorReports:
         _spawn(self._finish(r, stack))
         return sequence
 
-    async def finish(self, error_code: Any = 0, reason: Any = None) -> None:
+    async def finish(self, error_code: Any, reason: Any,
+                     delivery: "FinalDelivery") -> None:
         """Before this end closes its session: the final report at the
         collection point, every set ended and the session set with the
-        close's `error_code` and `reason`, then PUBLISH_DONE, delivered
-        before its session is given back."""
+        close's `error_code` and `reason`, then PUBLISH_DONE. `delivery`
+        waits for it on that session, then gives the session back."""
         r, stack = self._take()
-        released = False
         try:
             if r is not None and r.refused is None:
                 try:
                     await r.finish(error_code, reason)
-                    await r.session.wait_delivered()
+                    delivery.add(r.session)
                 except Exception as e:
                     logger.debug(f"ANALYTICS: final report at the "
                                  f"collection point not sent: {e}")
-            await self._release(r, stack)
-            released = True
         finally:
-            if not released:
-                _spawn(self._release(r, stack))
+            delivery.then(functools.partial(self._release, r, stack))
 
     @classmethod
     async def _finish(cls, r: Optional[AnalyticsReporter],
@@ -720,8 +718,57 @@ class CollectorReports:
             await stack.aclose()
 
 
-def _spawn(coro) -> None:
+def _spawn(coro) -> asyncio.Future:
     """Run `coro` held in _ending until done."""
     done = asyncio.ensure_future(coro)
     _ending.add(done)
     done.add_done_callback(_ending.discard)
+    return done
+
+
+class FinalDelivery:
+    """What one exit's final reports wait on: each session they were
+    written on, waited on once and all at once, then the releases queued
+    behind that wait. As an async context it waits as the block ends. A
+    wait cut short leaves the releases to run on their own."""
+
+    def __init__(self):
+        self._sessions: Dict[int, Any] = {}
+        self._after: List[Callable[[], Any]] = []
+
+    def add(self, session: Any) -> None:
+        """Wait for what was written on `session`."""
+        self._sessions.setdefault(id(session), session)
+
+    def then(self, release: Callable[[], Any]) -> None:
+        """Await `release()` once the sessions have delivered."""
+        self._after.append(release)
+
+    async def wait(self) -> None:
+        """Wait on every session added, all at once, then on the
+        releases."""
+        sessions, self._sessions = list(self._sessions.values()), {}
+        delivered = False
+        try:
+            await asyncio.gather(*(s.wait_delivered() for s in sessions),
+                                 return_exceptions=True)
+            delivered = True
+        finally:
+            releases = self._run_releases()
+            if delivered and releases:
+                await asyncio.shield(asyncio.gather(
+                    *releases, return_exceptions=True))
+
+    def _run_releases(self) -> List[asyncio.Future]:
+        after, self._after = self._after, []
+        return [_spawn(release()) for release in after]
+
+    async def __aenter__(self) -> "FinalDelivery":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None:
+            await self.wait()
+        else:
+            self._sessions = {}
+            self._run_releases()

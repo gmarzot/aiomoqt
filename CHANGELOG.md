@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- A client's exit sends every analytics track's final report and PUBLISH_DONE at once, then waits once for each session they went on, all sessions together (`session.end_analytics()`, a `MOQTClient.connect()` block, pub_media, sub_media); reports ended together share one path reading per session. They ended one after another, each waiting for its session in turn.
 - A client's reports at a collection point (a server's `reportRequest` with `connectionURI`) end with a final report there, every set `ended`, when the client ends its session with `session.end_analytics()` (a `MOQTClient.connect()` block left normally), as its `.session/analytics` does; they ended with PUBLISH_DONE alone.
 - aiomoqt-relay's `.session/analytics` (full, or asked for) carries the relay's whole view of the session (draft-marzot-moq-relay-analytics): `outbound-track` and `inbound-track` sets, which `metricSets` can name, the relay's own subscriptions on the session, `subscription` `trackId`, `responseTime`, `firstObjectTime`, `totalPauseTime` and a final set when one ends, and `session` `startedAt`, `goawayCount` and `peerReporterId`.
 - A session that closes within a PUBLISH_DONE's grace (`PUBLISH_DONE_GRACE_S`) is freed at once: its pending grace and stream-count timers are cancelled at close instead of holding it until they fire.

@@ -189,6 +189,23 @@ async def refresh_path_stats(sessions: Iterable[Any],
     return fresh
 
 
+# id(session) -> the one-session poll in flight, which its callers share.
+_polls: Dict[int, "asyncio.Future"] = {}
+
+
+async def refresh_path(session: Any) -> Optional[Dict[str, Any]]:
+    """refresh_path_stats() for one session, its snapshot or None;
+    callers at the same time share one poll."""
+    key = id(session)
+    poll = _polls.get(key)
+    if poll is None:
+        poll = _polls[key] = asyncio.ensure_future(
+            refresh_path_stats((session,)))
+        poll.add_done_callback(
+            lambda done, k=key: _polls.get(k) is done and _polls.pop(k))
+    return (await asyncio.shield(poll)).get(key)
+
+
 def _read_path(session: Any) -> Optional[Dict[str, Any]]:
     """`session`'s path snapshot; None when reading it fails."""
     try:
