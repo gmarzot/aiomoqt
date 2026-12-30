@@ -6,6 +6,8 @@ FROM ${PYTHON_IMAGE} AS ts-tools
 ARG TSDUCK_VERSION=3.45-4798
 ARG TSDUCK_SHA256_AMD64=b9960bb4347384342e583f3df7301c1c23489956ad0acf3e8f05703ff36c2259
 ARG TSDUCK_SHA256_ARM64=f529beac3a5b7962d3d1c9be083e013212de03e4eba55d6d5288c64126f166fc
+# tsp's new-version notice would count as a continuity report in check-ts.py.
+ENV TSDUCK_NO_VERSION_CHECK=1
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl ffmpeg; \
