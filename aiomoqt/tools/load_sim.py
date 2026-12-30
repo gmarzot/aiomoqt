@@ -800,6 +800,7 @@ def parse_args(argv=None):
     quick.add_argument("-T", "--trackname", type=str, default="track",
                        help="quick mode: track name (default: track)")
     quick.add_argument("-t", "--duration", type=int, default=0,
+                       metavar="SECONDS",
                        help="quick mode: run time in seconds; 0 (default): "
                             "no limit")
     quick.add_argument("--subs", type=int, default=None,
@@ -823,10 +824,11 @@ def parse_args(argv=None):
     p.add_argument("--subs-per-proc", type=int, default=100,
                    help="Max subscriber slots per host process "
                         "(default: 100)")
-    p.add_argument("--stagger", type=float, default=0.05,
+    p.add_argument("--stagger", type=float, default=0.05, metavar="SECONDS",
                    help="Seconds between slot opens within a host "
                         "(default: 0.05)")
     p.add_argument("-i", "--interval", type=float, default=5.0,
+                   metavar="SECONDS",
                    help="Report interval seconds (default: 5)")
     p.add_argument("--report", default=None, metavar="PATH",
                    help="Write per-interval per-track CSV to PATH")

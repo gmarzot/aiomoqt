@@ -63,10 +63,10 @@ def parse_args():
              'default: max). Per-stream emit rate is rate/streams. '
              '-P only changes parallelism, not offered load.')
     parser.add_argument(
-        '-t', '--duration', type=int, default=0,
+        '-t', '--duration', type=int, default=0, metavar='SECONDS',
         help='Run time in seconds; 0 (default): no limit')
     parser.add_argument(
-        '-i', '--interval', type=float, default=5.0,
+        '-i', '--interval', type=float, default=5.0, metavar='SECONDS',
         help='Report interval seconds (default: 5)')
     parser.add_argument(
         '--no-stats', action='store_true',

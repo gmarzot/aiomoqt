@@ -40,7 +40,8 @@ def parse_args():
     parser.add_argument('-P', '--streams', type=int, default=1, help='Parallel subgroup streams (default: 1)')
     parser.add_argument('-s', '--object-size', type=int, default=1024, help='Object payload size bytes (default: 1024)')
     parser.add_argument('-r', '--rate', type=float, default=30, help='Frames per second (default: 30)')
-    parser.add_argument('-t', '--duration', type=int, default=0, help='Run time in seconds; 0 (default): no limit')
+    parser.add_argument('-t', '--duration', type=int, default=0, metavar='SECONDS',
+                        help='Run time in seconds; 0 (default): no limit')
     parser.add_argument('--video', type=str, default=None, metavar='RES',
                         choices=['720p', '1080p', '1440p', '4k'],
                         help='Video simulation mode with I/B/P frames (720p, 1080p, 1440p, 4k)')

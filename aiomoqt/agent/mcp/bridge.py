@@ -319,6 +319,7 @@ def parse_args(argv=None):
     p.add_argument('command', nargs='*', metavar='CMD',
                    help='The stdio MCP server to run, after --')
     p.add_argument('-t', '--duration', type=int, default=0,
+                   metavar='SECONDS',
                    help='Run time in seconds; 0 (default): no limit')
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')

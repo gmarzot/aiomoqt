@@ -582,12 +582,18 @@ async def main(args):
         w.close()
 
 
-if __name__ == "__main__":
+def make_parser():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--socket", default="/run/dashboard-api/api.sock")
     ap.add_argument("--port", type=int, help="listen on 127.0.0.1:PORT instead, for local testing")
     ap.add_argument("--static", metavar="DIR", help="also serve the site from DIR (local testing)")
     ap.add_argument("--status-dir", default="/status")
     ap.add_argument("--peers-db", default="/peers/peers.db")
-    ap.add_argument("--peers-refresh", type=float, default=PEERS_REFRESH_S, metavar="S")
-    asyncio.run(main(ap.parse_args()))
+    ap.add_argument("--peers-refresh", type=float, default=PEERS_REFRESH_S, metavar="SECONDS",
+                    help="rebuild the peer log views from peers.db at most every SECONDS "
+                         f"(default: {PEERS_REFRESH_S:g})")
+    return ap
+
+
+if __name__ == "__main__":
+    asyncio.run(main(make_parser().parse_args()))

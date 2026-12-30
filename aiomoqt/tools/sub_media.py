@@ -321,7 +321,7 @@ def parse_args():
                              'packets, CC errors, PCR, delay variation, '
                              'late packets and breaks at several buffers), '
                              'beside --ts-out if given.')
-    parser.add_argument('--target-latency', type=float, default=None,
+    parser.add_argument('--target-latency', type=int, default=None,
                         metavar='MS',
                         help='Playout cushion for --analyze and '
                              '--simulate-player; overrides the catalog '

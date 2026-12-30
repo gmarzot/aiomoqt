@@ -437,8 +437,8 @@ up; `-t 0` or no `-t` runs until Ctrl-C. `--exit max` ends the run on
 reaching max instead, and `-t` still applies. For a fixed audience with no
 ramp use `load_sim --subs N` (flow E).
 
-`--hold SEC` measures an equilibrium instead of a ramp. Each step is held
-SEC seconds and passes only if every tick stays under the threshold with no
+`--hold SECONDS` measures an equilibrium instead of a ramp. Each step is
+held SECONDS and passes only if every tick stays under the threshold with no
 shortfall, no lossy, late or refused subscriber and no lost object, and, once
 p90 is over half the threshold, it has stopped rising. Steps add 10% while
 p90 is under a tenth of the threshold, 5% under a quarter, then one group.

@@ -2641,7 +2641,8 @@ def parse_args():
                    help="bw-mode cap; the run holds there until -t "
                         "(default: 10000)")
     p.add_argument("--interval", type=float, default=5.0,
-                   metavar="S", help="controller tick period seconds (default: 5)")
+                   metavar="SECONDS",
+                   help="controller tick period seconds (default: 5)")
     _cli.add_session(p)
     _cli.add_keepalive(p)
     p.add_argument("-N", "--namespace", default="aiomoqt",
@@ -2682,7 +2683,7 @@ def parse_args():
                    help="write per-sample metrics as CSV to PATH; with a list "
                         "of --join-burst sizes, also each burst's figures to "
                         "PATH.bursts.json")
-    p.add_argument("--latency-threshold", type=float, default=100.0,
+    p.add_argument("--latency-threshold", type=int, default=100,
                    metavar="MS", dest="latency_threshold",
                    help="p90 latency SLA in ms; back off after 2 intervals "
                         "over (default: 100)")
@@ -2720,8 +2721,9 @@ def parse_args():
                         "1, its joins spread over. 1 (default) spaces joins "
                         "evenly; 0 opens the group at once.")
     p.add_argument("-j", type=float, default=None, dest="group_interval",
-                   help=argparse.SUPPRESS)
-    p.add_argument("-S", "--stagger", type=float, default=None, help=argparse.SUPPRESS)
+                   metavar="SECONDS", help=argparse.SUPPRESS)
+    p.add_argument("-S", "--stagger", type=float, default=None,
+                   metavar="SECONDS", help=argparse.SUPPRESS)
     # CLI names from FilterType enum: kebab-case of the member name.
     # NEXT_GROUP_START → next-group-start, LATEST_OBJECT → latest-object,
     # etc. ABSOLUTE_START/RANGE are enumerated here but rejected below
@@ -2736,7 +2738,7 @@ def parse_args():
                         "'next-group-start' skips current-group replay "
                         "some relays do on latest-object.")
     p.add_argument("-d", "--debug", action="store_true")
-    p.add_argument("-t", "--duration", type=float, default=0,
+    p.add_argument("-t", "--duration", type=int, default=0,
                    metavar="SECONDS",
                    help="run time; the run ends after this many seconds, "
                         "holding at --max-mbps / --max-subs once there. "
@@ -2748,12 +2750,12 @@ def parse_args():
                         "holding there, or at the first back-off if that "
                         "comes sooner. sustained (with --hold): once the "
                         "level is confirmed.")
-    p.add_argument("--hold", type=float, default=0, metavar="SEC",
+    p.add_argument("--hold", type=float, default=0, metavar="SECONDS",
                    help="subs-mode: step and hold instead of ramping. Hold "
-                        "each step SEC seconds, drop back to the last passing "
+                        "each step SECONDS, drop back to the last passing "
                         "level on the first bad tick, confirm it for "
                         "--confirm, then hold it to the end (default: 0, ramp)")
-    p.add_argument("--confirm", type=float, default=30, metavar="SEC",
+    p.add_argument("--confirm", type=float, default=30, metavar="SECONDS",
                    help="with --hold: seconds the final level must hold "
                         "to count (default: 30)")
     p.add_argument("--join-burst", type=_join_sizes, default=None,
@@ -2774,7 +2776,7 @@ def parse_args():
                         "failure and confirming 3x; each joiner also asks for the "
                         "current group's cached media (as --join-cached); "
                         "--start-subs is ignored (default: off)")
-    p.add_argument("--join-rate-s", type=float, default=30, metavar="SEC",
+    p.add_argument("--join-rate-s", type=float, default=30, metavar="SECONDS",
                    help="with --join-rate: seconds each rate is held (default: 30)")
     p.add_argument("--join-cached", action="store_true",
                    help="with --join-burst: joiners also ask for the current "
@@ -2784,15 +2786,15 @@ def parse_args():
                    help="with --join-burst: largest burst to try; with "
                         "--join-rate: highest rate (default: what the eligible "
                         "joiner pool allows)")
-    p.add_argument("--join-bound", type=float, default=1000, metavar="MS",
+    p.add_argument("--join-bound", type=int, default=1000, metavar="MS",
                    help="with --join-burst or --join-rate: a join counts only "
                         "with its first object within MS of the burst, or of its "
                         "redial (default: 1000)")
-    p.add_argument("--trial-gap", type=float, default=5, metavar="SEC",
+    p.add_argument("--trial-gap", type=float, default=5, metavar="SECONDS",
                    help="with --join-burst or --join-rate: seconds the watchers "
                         "must run clean between trials; with --hold: seconds with "
                         "no subscribers after a failure (default: 5)")
-    p.add_argument("--base-s", type=float, default=30, metavar="SEC",
+    p.add_argument("--base-s", type=float, default=30, metavar="SECONDS",
                    help="with --join-burst or --join-rate: seconds the base "
                         "audience must hold first (default: 30)")
     p.add_argument("--watchers", type=float, default=0.25, metavar="SHARE",

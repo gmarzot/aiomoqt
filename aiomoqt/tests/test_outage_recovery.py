@@ -77,7 +77,7 @@ def test_media_tools_offer_idle_timeout(monkeypatch, tool):
     with pytest.raises(SystemExit), contextlib.redirect_stdout(out):
         tool.parse_args()
     text = ' '.join(out.getvalue().split())
-    assert '--idle-timeout SEC' in text
+    assert '--idle-timeout SECONDS' in text
     assert 'idle/16' in text
 
 

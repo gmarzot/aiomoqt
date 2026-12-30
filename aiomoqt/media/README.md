@@ -113,7 +113,7 @@ LOC options for receivers that need something different:
 The catalog (draft-ietf-moq-msf) is a track named `catalog`. Object 0 of a catalog group is a
 complete catalog.
 
-- `--catalog-interval SECS` re-sends the full catalog as a new group so later viewers can join
+- `--catalog-interval SECONDS` re-sends the full catalog as a new group so later viewers can join
   (default 1; 0 sends it once at start).
 - `--target-latency MS` sets `targetLatency`, from which players size their playout buffer.
 - `--catalog-bitrate BPS` and `--catalog-audio-bitrate BPS` set the advertised bitrates. Default:
@@ -189,7 +189,7 @@ Two options refine it:
 - **Ending:** at the end of `-t` (default 0, no limit), at the end of the source, or on
   SIGINT/SIGTERM, a closing catalog (`isComplete`) goes out, then each track sends End of Track,
   then PUBLISH_DONE, then PUBLISH_NAMESPACE_DONE for an announced namespace.
-- **Keepalive:** `--keepalive SEC` (default 10) keeps a quiet connection, such as one waiting at
+- **Keepalive:** `--keepalive SECONDS` (default 10) keeps a quiet connection, such as one waiting at
   forward 0, from timing out.
 
 Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`, `--cc-options`,

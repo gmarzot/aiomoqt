@@ -38,9 +38,9 @@ def parse_args(argv=None):
     cli.add_listener(p, port=4455)
     p.add_argument('--chunks', type=int, default=6,
                    help='Artifact chunks the worker streams (default: 6)')
-    p.add_argument('--delay', type=float, default=0.5,
+    p.add_argument('--delay', type=float, default=0.5, metavar='SECONDS',
                    help='Seconds between chunks (default: 0.5)')
-    p.add_argument('-t', '--duration', type=int, default=0,
+    p.add_argument('-t', '--duration', type=int, default=0, metavar='SECONDS',
                    help='Give up after this many seconds; 0 (default): '
                         'no limit')
     p.add_argument('-d', '--debug', action='store_true',

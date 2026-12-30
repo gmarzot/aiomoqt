@@ -86,7 +86,7 @@ analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
                   HOST, the collection points reports may go to beyond
                   the relay's host (add_analytics_allow)
 payload check     --verify-payload [N] (long only)
-rendezvous        --rendezvous-timeout SEC (long only), on tools that
+rendezvous        --rendezvous-timeout SECONDS (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
                   relay holds the SUBSCRIBE for a late publisher
 delivery timeout  --delivery-timeout MS (long only). On tools that SUBSCRIBE:
@@ -412,9 +412,9 @@ def add_rendezvous(p):
     """Subscriber side: RENDEZVOUS_TIMEOUT on SUBSCRIBE; read it with
     rendezvous_ms()."""
     p.add_argument('--rendezvous-timeout', type=_positive_seconds,
-                   default=None, metavar='SEC',
+                   default=None, metavar='SECONDS',
                    help='d18+: ask the relay to hold each SUBSCRIBE up to '
-                        'SEC seconds for a publisher not yet there '
+                        'SECONDS for a publisher not yet there '
                         '(RENDEZVOUS_TIMEOUT). Off by default: a relay '
                         'refuses a track with no publisher at once.')
 
@@ -493,6 +493,7 @@ def add_on_done(p, default=ON_DONE_STOP):
 
 def add_run(p):
     p.add_argument('-t', '--duration', type=int, default=0,
+                   metavar='SECONDS',
                    help='Run time in seconds; 0 (default): no limit')
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')
@@ -551,6 +552,7 @@ def apply_logging(args, default=logging.WARNING):
 
 def add_interval(p):
     p.add_argument('-i', '--interval', type=float, default=DEFAULT_INTERVAL_S,
+                   metavar='SECONDS',
                    help=f'Report interval seconds '
                         f'(default: {DEFAULT_INTERVAL_S:g})')
 
@@ -779,19 +781,19 @@ def add_keepalive(p, default=None):
     """--keepalive and --idle-timeout. default: keep-alive seconds, or
     None for off."""
     p.add_argument('--keepalive', type=float, default=default,
-                   metavar='SEC', action=_Keepalive,
+                   metavar='SECONDS', action=_Keepalive,
                    help='QUIC keep-alive interval seconds (PING), so a '
                         'flow-controlled quiet connection is not dropped '
                         'on idle timeout. 0 disables. Default: '
                         + ('off' if default is None else f'{default:g}')
                         + ', a third of --idle-timeout when that is given')
     p.add_argument('--idle-timeout', type=float, default=None,
-                   metavar='SEC', action=_IdleTimeout,
+                   metavar='SECONDS', action=_IdleTimeout,
                    help='QUIC idle timeout seconds; the connection uses '
                         'the smaller of both ends\'. picoquic caps its '
                         'retransmit backoff at idle/16, so a shorter one '
                         'resumes delivery sooner after an outage, and a '
-                        'session is closed after SEC without a packet. '
+                        'session is closed after SECONDS without a packet. '
                         'Default: the transport\'s, 30')
 
 

@@ -264,3 +264,9 @@ async def test_peer_log_unreadable_is_503(tmp_path):
     with pytest.raises(api.ApiError) as e:
         await api.Server(store).route("/private/api/days", {})
     assert e.value.status == 503
+
+
+def test_peers_refresh_states_its_unit():
+    (act,) = [a for a in api.make_parser()._actions if a.dest == "peers_refresh"]
+    assert act.metavar == "SECONDS" and "SECONDS" in act.help
+    assert api.make_parser().parse_args(["--peers-refresh", "2.5"]).peers_refresh == 2.5

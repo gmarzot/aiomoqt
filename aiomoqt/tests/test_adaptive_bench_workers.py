@@ -154,7 +154,7 @@ def test_refuses(monkeypatch, capsys, extra, why):
 
 async def test_duration_cap_without_measurements_fails(monkeypatch):
     _processes(monkeypatch, receive=False)
-    _argv(monkeypatch, '--duration', '0.000001')
+    _argv(monkeypatch, '--duration', '1')
     assert await ab.main() == 1
 
 

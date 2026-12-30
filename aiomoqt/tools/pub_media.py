@@ -243,9 +243,9 @@ def parse_args():
                              f'object (default: {msfts.DEFAULT_PACKETS}, '
                              '1316 bytes)')
     parser.add_argument('--msfts-subgroup-ms', type=int, default=0,
-                        metavar='N',
+                        metavar='MS',
                         help='With --msfts: start a new subgroup, on its '
-                             'own stream, every N ms of PCR time within a '
+                             'own stream, every MS of PCR time within a '
                              'group, at an object boundary; its Subgroup '
                              'ID is its first Object ID. A delivery '
                              'timeout or a reset then loses that subgroup, '
@@ -396,13 +396,14 @@ def parse_args():
                              'the Object Property. cmaf and locmaf: '
                              'catalog only.')
     parser.add_argument('--catalog-interval', type=float, default=1.0,
-                        metavar='SECS',
+                        metavar='SECONDS',
                         help='Re-emit the full catalog as a new group every '
-                             'SECS seconds so later viewers can join (0 = '
+                             'SECONDS so later viewers can join (0 = '
                              'once at start; default: 1)')
-    parser.add_argument('--stats', type=float, default=5.0, metavar='SECS',
-                        help='Print per-track publish metrics every SECS '
-                             'seconds (0 disables; default: 5)')
+    parser.add_argument('--stats', type=float, default=5.0,
+                        metavar='SECONDS',
+                        help='Print per-track publish metrics every SECONDS '
+                             '(0 disables; default: 5)')
     parser.add_argument('--reconnect', action='store_true',
                         help='Redial a lost relay 1, 2, 4 ... s apart (at '
                              'most 30 s) at the draft it negotiated, until '

@@ -43,7 +43,7 @@ from aiomoqt.utils.certs import ensure_self_signed, find_cert, find_key
 
 class ExitCondition:
     """--exit: peers-up[:N] | announce:NS[/TRACK] | subscribe:NS[/TRACK] |
-    idle:SEC. announce and subscribe match learned records whose
+    idle:SECONDS. announce and subscribe match learned records whose
     namespace-and-name path starts with the given one."""
 
     def __init__(self, kind: str, count: Optional[int] = None,
@@ -100,13 +100,13 @@ def exit_condition(value: str) -> ExitCondition:
         if kind == "idle":
             seconds = float(arg)
             if seconds <= 0:
-                raise ValueError("SEC must be above 0")
+                raise ValueError("SECONDS must be above 0")
             return ExitCondition(kind, seconds=seconds, text=value)
     except ValueError as e:
         raise argparse.ArgumentTypeError(f"--exit {value}: {e}")
     raise argparse.ArgumentTypeError(
         f"--exit {value}: use peers-up[:N], announce:NS[/TRACK], "
-        f"subscribe:NS[/TRACK] or idle:SEC")
+        f"subscribe:NS[/TRACK] or idle:SECONDS")
 
 
 def track_arg(value: str):
@@ -141,8 +141,8 @@ def parse_args(argv=None):
                    help='Exit 0 once COND holds: peers-up[:N] (N sessions '
                         'connected; default every --peer), '
                         'announce:NS[/TRACK] or subscribe:NS[/TRACK] (one '
-                        'learned under that path), idle:SEC (no control '
-                        'message for SEC seconds). With -t, exit 1 if -t '
+                        'learned under that path), idle:SECONDS (no '
+                        'control message for SECONDS). With -t, exit 1 if -t '
                         'elapses first')
     p.add_argument('--announce', action='append', type=track_arg,
                    default=None, metavar='NS[/TRACK]',

@@ -7511,15 +7511,16 @@ def parse_args(argv=None):
                              "subscriptions across the gap; those without "
                              "one are ended with TOO_FAR_BEHIND. Default: "
                              "off, the track ends for its subscribers")
-    parser.add_argument("--watchdog", type=float, default=0, metavar="SEC",
+    parser.add_argument("--watchdog", type=float, default=0,
+                        metavar="SECONDS",
                         help="Exit, for a supervisor to restart, when the "
-                             "event loop stalls for SEC seconds or "
+                             "event loop stalls for SECONDS or "
                              f"{WATCHDOG_MISSES} self-probes in a row fail "
                              "(a child process relays one object over "
-                             "loopback every SEC seconds; it presents "
+                             "loopback every SECONDS; it presents "
                              "--client-cert, which --client-ca must accept). "
                              "0 = off (default).")
-    parser.add_argument("--stall-trace", type=float, default=0, metavar="MS",
+    parser.add_argument("--stall-trace", type=int, default=0, metavar="MS",
                         help="Log the event loop thread's Python stack when "
                              "the loop has not run for MS milliseconds, and "
                              "the stall's length when it ends. 0 = off "
@@ -7537,10 +7538,10 @@ def parse_args(argv=None):
                              "dashboard shows its MSF format before anyone "
                              "plays it. Skips namespaces starting moq-test.")
     parser.add_argument("--pause-after", type=float, default=PAUSE_AFTER_S,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="Pause a track upstream (Forward State 0) once "
-                             "no subscriber has forwarded it for SEC "
-                             "seconds; the next subscriber resumes it. "
+                             "no subscriber has forwarded it for SECONDS; "
+                             "the next subscriber resumes it. "
                              "--active-tracks matches keep flowing, and with "
                              "--catalog-probe so does the catalog of a "
                              "broadcast announced or published to this relay. "
@@ -7556,8 +7557,8 @@ def parse_args(argv=None):
                              "PUBLISHed with FORWARD 0 waits for its first "
                              "forwarding subscriber. Repeat for several.")
     parser.add_argument("--startup-hold", type=float,
-                        default=STARTUP_HOLD_S, metavar="SEC",
-                        help="For SEC seconds after start, hold a SUBSCRIBE "
+                        default=STARTUP_HOLD_S, metavar="SECONDS",
+                        help="For SECONDS after start, hold a SUBSCRIBE "
                              "for a track no publisher serves until one "
                              "does, then refuse it as usual, so viewers "
                              "reconnecting after a restart before their "
@@ -7611,15 +7612,15 @@ def parse_args(argv=None):
                              "with fanout(); off with --trace-subscribers. "
                              "Default: off")
     parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="End the subscription of a subscriber with "
                              "no delivery timeout, with TOO_FAR_BEHIND, "
-                             "once its oldest unsent live object is SEC "
-                             "seconds old; nothing of it is dropped "
+                             "once its oldest unsent live object is "
+                             "SECONDS old; nothing of it is dropped "
                              "(§5.2). A moq-fabric peer goes on from the "
                              "next group instead. "
                              "With only a SUBGROUP_DELIVERY_TIMEOUT, "
-                             "drop its live objects older than SEC, "
+                             "drop its live objects older than SECONDS, "
                              "resetting the subgroup with DELIVERY_TIMEOUT, "
                              "and shed whole groups. Cache replays are "
                              "exempt. 0 = no time limit: a subscriber with "
@@ -7632,8 +7633,8 @@ def parse_args(argv=None):
                              "only). Default: empty, peers reconnect to "
                              "the same address")
     parser.add_argument("--drain-timeout", type=float, default=None,
-                        metavar="SEC",
-                        help="On SIGTERM or SIGINT, wait up to SEC seconds "
+                        metavar="SECONDS",
+                        help="On SIGTERM or SIGINT, wait up to SECONDS "
                              "after GOAWAY for sessions to leave before "
                              "exiting; GOAWAY's Timeout carries it. "
                              f"Default: {DRAIN_TIMEOUT_S:g} with "
@@ -7685,10 +7686,10 @@ def parse_args(argv=None):
                              "log lines sent; off sends events only. "
                              "Default: info")
     parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="--otlp: send a Metric Report of the relay, "
-                             "its tracks and its sessions every SEC "
-                             "seconds; 0 = never. Default: 5")
+                             "its tracks and its sessions every SECONDS; "
+                             "0 = never. Default: 5")
     parser.add_argument("--otlp-client-address", default="prefix",
                         choices=("full", "prefix", "none"),
                         help="--otlp, --records-file: client addresses in "
@@ -7793,7 +7794,7 @@ def parse_args(argv=None):
                              "refused with EXCESSIVE_LOAD. Default: "
                              f"{MAX_SUBSCRIPTIONS_PER_SESSION}")
     parser.add_argument("--idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout the relay offers, seconds; a "
                              "connection uses the lower of both ends'. "
                              "Default: aiopquic's, 30")
@@ -7831,7 +7832,7 @@ def parse_args(argv=None):
                              "fabric is on with --peer or --peer-port. "
                              f"Default with the fabric on: {MOQ_FABRIC_PORT}")
     parser.add_argument("--peer-idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout of the moq-fabric sessions, "
                              "seconds; a session uses the lower of both "
                              "ends', so a peer's loss is noticed within it. "
