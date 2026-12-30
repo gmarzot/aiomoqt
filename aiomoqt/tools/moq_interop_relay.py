@@ -2249,6 +2249,8 @@ class _RelayLane(SendLane):
     # timeout, also in dropped_payload.
     link = None
     expired_payload = 0
+    # Bytes held at the last shed, for its log line.
+    _held_bytes = 0
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2262,10 +2264,9 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Its deadline is a delivery timeout, not --lag-limit.
         self.timed = False
-        # The last shed's cause: byte cap, else seconds behind; bytes held.
+        # The last shed's cause: byte cap, else seconds behind.
         self._capped = False
         self._behind = 0.0
-        self._held = 0
         super().__init__(writer, max_bytes=LANE_BYTES)
         self.on_too_far_behind = track.too_far_behind
         writer.lane = self
@@ -2396,7 +2397,7 @@ class _RelayLane(SendLane):
     def _over(self, item) -> bool:
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
-            self._capped, self._held = True, held
+            self._capped, self._held_bytes = True, held
             self.cut_code = StreamResetCode.CANCELLED
             self.cool(time.monotonic())
             return True
@@ -2411,7 +2412,7 @@ class _RelayLane(SendLane):
             return False
         # Once shed, what is held is newer.
         _due_lane(self, item[3])
-        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._capped, self._held_bytes = False, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
@@ -2443,11 +2444,11 @@ class _RelayLane(SendLane):
         if self._capped:
             why = (" (send lanes over --cache-bytes)" if self._budget_cut
                    else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
+            return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} bytes "
                     f"held")
         limit = "deadline" if self.may_expire else "limit"
         return (f"{self._behind:.2f} s behind ({limit} "
-                f"{self._deadline:.1f} s), {self._held} bytes held")
+                f"{self._deadline:.1f} s), {self._held_bytes} bytes held")
 
     def _ended(self, task) -> None:
         super()._ended(task)

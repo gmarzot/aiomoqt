@@ -1,9 +1,11 @@
 """A late SendLane's skips, sheds and resumes drop groups from the front of
 its queue: their cost does not grow with what stays queued. An object
 left below the floor behind a later group's is discarded when the lane
-reaches it: never sent, uncounted once."""
+reaches it: never sent, uncounted once. The fanout's join check,
+in_step(), reads no queued item."""
 import asyncio
 import random
+import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -82,12 +84,16 @@ def _lane(**kw):
 def _queue(lane, items):
     """Queue `items` as offer() would count them, without sending."""
     for item in items:
-        if item[0].__class__ is not str and item[1]:
+        if item[0].__class__ is str:
+            lane._put(item)
+            continue
+        if item[1]:
             lane.objects += 1
             if item[2]:
                 lane.bytes += item[1]
             else:
                 lane.replay_bytes += item[1]
+        lane._newest = max(lane._newest, item[0])
         lane.items.append(item)
 
 
@@ -287,3 +293,66 @@ def test_a_relay_lane_dates_its_backlog_past_objects_left_below_its_floor():
         relay._item(5, True, 0, 59, b"x", None, 128, None, None, born=1.0),
         relay._item(6, True, 0, 1, b"y", None, 128, None, None, born=3.0)])
     assert lane._oldest_born() == 3.0
+
+
+def _old_in_step(lane, group_id):
+    """SendLane.in_step() as a scan of the queue."""
+    floor = lane.floor
+    return (not lane.busy and not lane.bound
+            and (floor is None or floor <= group_id)
+            and not (lane.items and any(
+                it[0].__class__ is str or it[0] >= group_id or not it[2]
+                for it in lane.items))
+            and not (lane._cold_until
+                     and lane._cold_until > time.monotonic()))
+
+
+async def test_in_step_costs_the_same_at_any_queue_length():
+    for kept in (10, 10_000):
+        lane = _lane()
+        for item in _groups(0, kept):
+            lane.offer(item)
+        lane.bound = 0
+        lane.items = _Touches(lane.items)
+        newest = (kept - 1) // _GROUP
+        assert lane.in_step(newest + 1) and not lane.in_step(newest)
+        assert lane.items.n == 0, (kept, lane.items.n)
+        lane.stop()
+
+
+@pytest.mark.parametrize("seed", range(40))
+async def test_in_step_matches_a_scan_of_the_queue(seed):
+    """Queues in group order with control items and replays, as queued
+    and as the lane sends them; then drained."""
+    rng = random.Random(seed)
+    lane = _lane()
+    lane.writer.send = lambda item, end=None: asyncio.sleep(0)
+    for item in _in_order(rng):
+        if item[0].__class__ is str:
+            lane._put(item)
+        elif item[1]:
+            lane.offer(item)
+    lane.bound = 0
+    for _ in range(30):
+        for gid in range(14):
+            assert lane.in_step(gid) == _old_in_step(lane, gid), (
+                gid, list(lane.items))
+        await asyncio.sleep(0)
+    await _settle(200)
+    assert lane._controls == sum(1 for it in lane.items
+                                 if it[0].__class__ is str)
+    for gid in range(14):
+        assert lane.in_step(gid) == _old_in_step(lane, gid)
+    lane.stop()
+
+
+async def test_control_items_hold_in_step_until_sent():
+    lane = _lane()
+    lane.bound = 0
+    for queue in (lane.end_group, lambda: lane.reset_group(1),
+                  lane.close_streams, lambda: lane.end_track((1, 0))):
+        queue()
+        assert lane._controls == 1 and not lane.in_step(5)
+        await _settle()
+        assert lane._controls == 0 and lane.in_step(5)
+    lane.stop()
