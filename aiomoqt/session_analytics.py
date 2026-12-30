@@ -165,6 +165,8 @@ class SessionAnalytics:
     # session_members(session): members the server adds to the session
     # set; one that is None is left out.
     session_members: Optional[Callable[[Any], Dict[str, Any]]] = None
+    # The reporter's displayName; None for none.
+    display_name: Optional[str] = None
     # Client: collector(uri, auth_info) -> (session, the stack that gives
     # it back) at a collection point a server's report request names; it
     # raises where the client's configuration forbids it. None: such a
@@ -202,6 +204,8 @@ class AnalyticsTrack(MetricsTrack):
         self.reporter: Dict[str, Any] = {"id": serve.reporter_id}
         if serve.relay:
             self.reporter["relay"] = True
+        if serve.display_name:
+            self.reporter["displayName"] = serve.display_name
         number = serve.session_number
         self.n = ((number(session) if number is not None else None)
                   or serve.numbers(session))

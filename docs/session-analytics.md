@@ -48,9 +48,10 @@ its first report. A report sent as a datagram is a group of its own.
 
 ## Report
 
-The reporter is `{"id": ..., "relay": true}`. Its id is the relay's: that
-of its `--otlp` Metric Reports, else one made the same way (instance name
-and 8 random hex digits) for the relay's run. Set ids carry the session's
+The reporter is `{"id": ..., "relay": true, "displayName": ...}`. Its id is
+the relay's: that of its `--otlp` Metric Reports, else one made the same
+way (instance name and 8 random hex digits) for the relay's run; its
+`displayName` the instance name, as in those reports. Set ids carry the session's
 number N, the one the relay's `--otlp` records and `sessions.json` use.
 Members the relay cannot measure as defined are absent.
 
@@ -92,7 +93,8 @@ Members the relay cannot measure as defined are absent.
 - `queuedObjects` and `queuedBytes` are what waits in the relay's send
   queue, without the object being written. `queuedBytes` is absent past
   1,000 queued items.
-- Objects with a status, such as End of Group, count as objects.
+- Objects with a status, such as End of Group, count in `objectsDropped`
+  and `queuedObjects`, not in `objectsSent`.
 - A request counts once in `succeeded`, `failed` or `cancelled`; until
   then, and if the session closes first, it is `active`. `failed` is a
   REQUEST_ERROR, counted in `errorCodes` by its code, or a request its
