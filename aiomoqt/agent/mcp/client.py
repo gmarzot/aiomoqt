@@ -116,7 +116,6 @@ class McpMoqtClient:
                 raise McpError(f"SUBSCRIBE_TRACKS refused: {exc}",
                                code=exc.error_code,
                                reason=exc.reason) from exc
-            # §4.2: fall back to explicit SUBSCRIBEs.
             logger.info(f"MCP: SUBSCRIBE_TRACKS refused as too large "
                         f"({exc.reason}); subscribing to each response track")
             self._explicit = set()
