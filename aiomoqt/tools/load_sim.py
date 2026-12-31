@@ -87,6 +87,7 @@ from aiomoqt.utils.workers import (
     _bridge_stop_event,
     _post,
     _setup_quiet_logging,
+    _stats_options,
     _transport_options,
     apply_compat,
     pub_worker_entry,
@@ -307,7 +308,9 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
     shed = bool(cfg.get("delivery_timeout_ms"))
 
     def _new_stats() -> TrackStats:
-        return TrackStats(group_loss=True, shed=True) if shed else TrackStats()
+        opts = _stats_options(cfg)
+        return (TrackStats(group_loss=True, shed=True, **opts) if shed
+                else TrackStats(**opts))
 
     def _spawn(delay: float):
         nonlocal next_sid

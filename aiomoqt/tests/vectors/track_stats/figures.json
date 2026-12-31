@@ -1,0 +1,227 @@
+{
+ "adaptive_bench": {
+  "video": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":59,"lat_mean_ms":31.929898305084745,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132192,"iv_lost":3,"lat_n":117,"lat_mean_ms":34.084923076923076,"lat_p90_ms":48.087,"lat_p99_ms":49.547,"jitter_ms":10.526415558147166,"loss":4,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275585,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":142768,"iv_lost":0,"lat_n":145,"lat_mean_ms":35.51682068965518,"lat_p90_ms":47.8,"lat_p99_ms":49.641,"jitter_ms":10.725677854807701,"loss":4,"iv_dups":1,"dups":3,"groups":6,"total_objs":172,"total_bytes":418353,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":133163,"iv_lost":4,"lat_n":143,"lat_mean_ms":35.7747972027972,"lat_p90_ms":47.493,"lat_p99_ms":49.898,"jitter_ms":12.730755668766838,"loss":8,"iv_dups":0,"dups":3,"groups":8,"total_objs":230,"total_bytes":551516,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137533,"iv_lost":3,"lat_n":144,"lat_mean_ms":35.27379861111111,"lat_p90_ms":47.493,"lat_p99_ms":49.898,"jitter_ms":8.535676704213362,"loss":11,"iv_dups":0,"dups":3,"groups":10,"total_objs":288,"total_bytes":689049,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151058,"iv_lost":2,"lat_n":143,"lat_mean_ms":35.739650349650354,"lat_p90_ms":46.016,"lat_p99_ms":49.238,"jitter_ms":6.8477997691311225,"loss":13,"iv_dups":0,"dups":3,"groups":12,"total_objs":346,"total_bytes":840107,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":144655,"iv_lost":2,"lat_n":144,"lat_mean_ms":35.75643055555556,"lat_p90_ms":47.137,"lat_p99_ms":49.238,"jitter_ms":8.690397402321674,"loss":15,"iv_dups":1,"dups":4,"groups":14,"total_objs":403,"total_bytes":984762,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":144794,"iv_lost":3,"lat_n":144,"lat_mean_ms":35.527125,"lat_p90_ms":46.002,"lat_p99_ms":48.779,"jitter_ms":9.09608768323042,"loss":18,"iv_dups":0,"dups":4,"groups":16,"total_objs":461,"total_bytes":1129556,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":143385,"iv_lost":1,"lat_n":146,"lat_mean_ms":35.07376712328767,"lat_p90_ms":45.832,"lat_p99_ms":48.779,"jitter_ms":11.332320226537211,"loss":19,"iv_dups":2,"dups":6,"groups":18,"total_objs":517,"total_bytes":1272941,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":139511,"iv_lost":2,"lat_n":144,"lat_mean_ms":34.451548611111114,"lat_p90_ms":46.077,"lat_p99_ms":49.623,"jitter_ms":13.10096516723822,"loss":21,"iv_dups":0,"dups":6,"groups":20,"total_objs":575,"total_bytes":1412452,"ts_source":"loc"},
+    {"t":1021.99999999998,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145357,"iv_lost":31,"lat_n":142,"lat_mean_ms":34.32573943661972,"lat_p90_ms":46.19,"lat_p99_ms":49.623,"jitter_ms":10.048110129264055,"loss":52,"iv_dups":0,"dups":6,"groups":22,"total_objs":633,"total_bytes":1557809,"ts_source":"loc"},
+    {"t":1023.9999999999782,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":149553,"iv_lost":2,"lat_n":142,"lat_mean_ms":33.983929577464785,"lat_p90_ms":46.077,"lat_p99_ms":49.488,"jitter_ms":8.510104350269474,"loss":54,"iv_dups":0,"dups":6,"groups":24,"total_objs":691,"total_bytes":1707362,"ts_source":"loc"},
+    {"t":1025.9999999999764,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143339,"iv_lost":1,"lat_n":142,"lat_mean_ms":34.56114084507042,"lat_p90_ms":46.718,"lat_p99_ms":49.488,"jitter_ms":10.701384062482195,"loss":55,"iv_dups":0,"dups":6,"groups":26,"total_objs":749,"total_bytes":1850701,"ts_source":"loc"},
+    {"t":1027.9999999999745,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":138236,"iv_lost":2,"lat_n":144,"lat_mean_ms":35.76148611111111,"lat_p90_ms":47.413,"lat_p99_ms":49.691,"jitter_ms":12.028601430123494,"loss":57,"iv_dups":2,"dups":8,"groups":28,"total_objs":805,"total_bytes":1988937,"ts_source":"loc"},
+    {"t":1029.9999999999727,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":134273,"iv_lost":2,"lat_n":144,"lat_mean_ms":35.52693055555555,"lat_p90_ms":47.386,"lat_p99_ms":49.691,"jitter_ms":9.856229961279569,"loss":59,"iv_dups":2,"dups":10,"groups":30,"total_objs":861,"total_bytes":2123210,"ts_source":"loc"},
+    {"t":1031.999999999971,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143839,"iv_lost":32,"lat_n":143,"lat_mean_ms":35.1655034965035,"lat_p90_ms":47.146,"lat_p99_ms":49.616,"jitter_ms":9.183115296558107,"loss":91,"iv_dups":0,"dups":10,"groups":32,"total_objs":919,"total_bytes":2267049,"ts_source":"loc"},
+    {"t":1033.999999999969,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":144065,"iv_lost":0,"lat_n":143,"lat_mean_ms":35.182153846153845,"lat_p90_ms":47.752,"lat_p99_ms":49.648,"jitter_ms":13.103860696764666,"loss":91,"iv_dups":2,"dups":12,"groups":34,"total_objs":975,"total_bytes":2411114,"ts_source":"loc"},
+    {"t":1035.9999999999673,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":145626,"iv_lost":4,"lat_n":142,"lat_mean_ms":35.374485915492954,"lat_p90_ms":47.709,"lat_p99_ms":49.763,"jitter_ms":7.728246892107011,"loss":95,"iv_dups":1,"dups":13,"groups":36,"total_objs":1032,"total_bytes":2556740,"ts_source":"loc"},
+    {"t":1037.9999999999654,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":140653,"iv_lost":0,"lat_n":141,"lat_mean_ms":35.94331205673758,"lat_p90_ms":47.868,"lat_p99_ms":49.763,"jitter_ms":7.958638399714239,"loss":95,"iv_dups":0,"dups":13,"groups":38,"total_objs":1090,"total_bytes":2697393,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.5Mbps   35ms p99:50ms        10ms     2.70% (4)       (clock offset)",
+    "  5-10s     10     1.0/s     288       29/s      0.6Mbps   35ms p99:50ms        8.5ms    3.68% (11)      ",
+    "  10-15s    15     1.0/s     432       29/s      0.6Mbps   35ms p99:49ms        8.3ms    3.79% (17)      ",
+    "  15-20s    20     1.0/s     575       29/s      0.6Mbps   35ms p99:50ms        13ms     3.52% (21)      ",
+    "  20-25s    25     1.0/s     720       29/s      0.6Mbps   34ms p99:49ms        9.6ms    7.10% (55)      ",
+    "  25-30s    30     1.0/s     861       28/s      0.6Mbps   36ms p99:50ms        9.9ms    6.41% (59)      ",
+    "  30-35s    35     1.0/s     1003      28/s      0.6Mbps   35ms p99:50ms        11ms     8.40% (92)      "
+   ],
+   "summary": {"duration_s":39.46666666663168,"active_s":38.43333333329838,"datagram":false,"minimal":false,"groups":38,"objects":1104,"bytes":2733602,"obj_rate":28.725065047727774,"grp_rate":0.9887250650486009,"mbps":0.5690064874246286,"lat_min":-2.714,"lat_max":49.937,"lat_mean":35.01658979033728,"lat_sd":9.076188321132422,"lat_p50":35.144,"lat_p95":48.436,"lat_p99":49.623,"clock_offset":false,"jitter_ms":7.950879020875633,"lost":96,"ooo":25,"dups":13,"ts_source":"loc","ts_malformed":0,"loss_pct":8.0}
+  },
+  "striped": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":59,"lat_mean_ms":31.929898305084745,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132540,"iv_lost":1,"lat_n":116,"lat_mean_ms":33.94412068965517,"lat_p90_ms":48.087,"lat_p99_ms":49.547,"jitter_ms":10.48528412412147,"loss":2,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275933,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145898,"iv_lost":2,"lat_n":145,"lat_mean_ms":35.622875862068966,"lat_p90_ms":48.703,"lat_p99_ms":49.894,"jitter_ms":10.585538819212045,"loss":4,"iv_dups":0,"dups":2,"groups":6,"total_objs":173,"total_bytes":421831,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145051,"iv_lost":3,"lat_n":143,"lat_mean_ms":35.28444755244755,"lat_p90_ms":48.092,"lat_p99_ms":49.898,"jitter_ms":12.57272543912052,"loss":7,"iv_dups":0,"dups":2,"groups":8,"total_objs":231,"total_bytes":566882,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151307,"iv_lost":2,"lat_n":144,"lat_mean_ms":34.344881944444445,"lat_p90_ms":47.861,"lat_p99_ms":49.898,"jitter_ms":7.802340223862208,"loss":9,"iv_dups":0,"dups":2,"groups":10,"total_objs":289,"total_bytes":718189,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":161048,"iv_lost":4,"lat_n":143,"lat_mean_ms":34.5020979020979,"lat_p90_ms":46.552,"lat_p99_ms":49.323,"jitter_ms":8.638482288790891,"loss":13,"iv_dups":0,"dups":2,"groups":12,"total_objs":347,"total_bytes":879237,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":141964,"iv_lost":1,"lat_n":144,"lat_mean_ms":34.946756944444445,"lat_p90_ms":46.817,"lat_p99_ms":49.323,"jitter_ms":9.230087326345975,"loss":14,"iv_dups":0,"dups":2,"groups":14,"total_objs":405,"total_bytes":1021201,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":148290,"iv_lost":1,"lat_n":144,"lat_mean_ms":35.09382638888889,"lat_p90_ms":47.115,"lat_p99_ms":49.751,"jitter_ms":10.696864240144846,"loss":15,"iv_dups":1,"dups":3,"groups":15,"total_objs":463,"total_bytes":1169491,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137638,"iv_lost":32,"lat_n":146,"lat_mean_ms":35.19689041095891,"lat_p90_ms":47.115,"lat_p99_ms":49.625,"jitter_ms":9.427073513261076,"loss":47,"iv_dups":0,"dups":3,"groups":17,"total_objs":521,"total_bytes":1307129,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":143019,"iv_lost":0,"lat_n":144,"lat_mean_ms":34.83265277777778,"lat_p90_ms":46.988,"lat_p99_ms":49.406,"jitter_ms":12.361842657504997,"loss":47,"iv_dups":1,"dups":4,"groups":19,"total_objs":578,"total_bytes":1450148,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.6Mbps   34ms p99:50ms        10ms     2.04% (3)       (clock offset)",
+    "  5-10s     10     1.0/s     289       29/s      0.6Mbps   34ms p99:50ms        7.8ms    3.02% (9)       ",
+    "  10-15s    14     0.8/s     433       29/s      0.6Mbps   35ms p99:50ms        8.5ms    3.35% (15)      ",
+    "  15-20s    19     1.0/s     578       29/s      0.6Mbps   35ms p99:49ms        12ms     7.52% (47)      "
+   ],
+   "summary": {"duration_s":21.499999999981355,"active_s":20.466666666648052,"datagram":false,"minimal":false,"groups":19,"objects":592,"bytes":1483942,"obj_rate":28.925081433251062,"grp_rate":0.928338762215828,"mbps":0.5800424755705601,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.459181663837,"lat_sd":9.332854673998835,"lat_p50":34.386,"lat_p95":48.871,"lat_p99":49.751,"clock_offset":false,"jitter_ms":10.740386308448578,"lost":47,"ooo":0,"dups":5,"ts_source":"loc","ts_malformed":0,"loss_pct":7.355242566510173}
+  },
+  "datagram": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":140274,"iv_lost":1,"lat_n":60,"lat_mean_ms":33.10386666666667,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":11.673328700950698,"loss":1,"iv_dups":0,"dups":0,"groups":5,"total_objs":60,"total_bytes":140274,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":135803,"iv_lost":2,"lat_n":118,"lat_mean_ms":33.18723728813559,"lat_p90_ms":46.605,"lat_p99_ms":49.547,"jitter_ms":10.588748047741719,"loss":3,"iv_dups":0,"dups":0,"groups":9,"total_objs":120,"total_bytes":276077,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":144549,"iv_lost":1,"lat_n":148,"lat_mean_ms":34.67952702702703,"lat_p90_ms":47.575,"lat_p99_ms":49.773,"jitter_ms":7.9721463204080925,"loss":4,"iv_dups":1,"dups":1,"groups":13,"total_objs":179,"total_bytes":420626,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":138887,"iv_lost":1,"lat_n":149,"lat_mean_ms":35.32695302013423,"lat_p90_ms":47.804,"lat_p99_ms":49.883,"jitter_ms":7.9475386742021925,"loss":5,"iv_dups":1,"dups":2,"groups":17,"total_objs":238,"total_bytes":559513,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":143750,"iv_lost":2,"lat_n":149,"lat_mean_ms":36.12296644295302,"lat_p90_ms":47.597,"lat_p99_ms":49.773,"jitter_ms":9.928847057856025,"loss":7,"iv_dups":0,"dups":2,"groups":21,"total_objs":298,"total_bytes":703263,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":154474,"iv_lost":2,"lat_n":150,"lat_mean_ms":36.47335333333333,"lat_p90_ms":46.817,"lat_p99_ms":48.954,"jitter_ms":7.9622229972427325,"loss":9,"iv_dups":0,"dups":2,"groups":25,"total_objs":358,"total_bytes":857737,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":134550,"iv_lost":16,"lat_n":150,"lat_mean_ms":35.71746666666667,"lat_p90_ms":47.137,"lat_p99_ms":49.358,"jitter_ms":12.050305743069892,"loss":25,"iv_dups":1,"dups":3,"groups":29,"total_objs":417,"total_bytes":992287,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":138149,"iv_lost":0,"lat_n":150,"lat_mean_ms":34.786073333333334,"lat_p90_ms":46.54,"lat_p99_ms":49.812,"jitter_ms":8.004611115156026,"loss":25,"iv_dups":0,"dups":3,"groups":33,"total_objs":477,"total_bytes":1130436,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":136910,"iv_lost":1,"lat_n":147,"lat_mean_ms":34.898054421768705,"lat_p90_ms":47.604,"lat_p99_ms":49.812,"jitter_ms":7.9748623399772445,"loss":26,"iv_dups":0,"dups":3,"groups":37,"total_objs":537,"total_bytes":1267346,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      n/a    n/a       150       30/s      0.6Mbps   34ms p99:50ms        12ms     2.60% (4)       (clock offset)",
+    "  5-10s     n/a    n/a       298       30/s      0.6Mbps   36ms p99:50ms        9.9ms    2.30% (7)       ",
+    "  10-15s    n/a    n/a       447       30/s      0.6Mbps   35ms p99:50ms        11ms     5.30% (25)      "
+   ],
+   "summary": {"duration_s":20.199999999982538,"active_s":19.199999999982538,"datagram":true,"minimal":false,"groups":39,"objects":574,"bytes":1361691,"obj_rate":29.895833333360525,"grp_rate":2.0312500000018474,"mbps":0.567371250000516,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.801669014084474,"lat_sd":9.26442176940564,"lat_p50":35.053,"lat_p95":48.8,"lat_p99":49.773,"clock_offset":false,"jitter_ms":12.03289679837145,"lost":26,"ooo":16,"dups":3,"ts_source":"loc","ts_malformed":0,"loss_pct":4.333333333333334}
+  }
+ },
+ "load_sim": {
+  "video": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":59,"lat_mean_ms":31.929898305084745,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132192,"iv_lost":3,"lat_n":117,"lat_mean_ms":34.084923076923076,"lat_p90_ms":48.087,"lat_p99_ms":49.547,"jitter_ms":10.526415558147166,"loss":4,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275585,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":142768,"iv_lost":0,"lat_n":145,"lat_mean_ms":35.51682068965518,"lat_p90_ms":47.8,"lat_p99_ms":49.641,"jitter_ms":10.725677854807701,"loss":4,"iv_dups":1,"dups":3,"groups":6,"total_objs":172,"total_bytes":418353,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":133163,"iv_lost":4,"lat_n":143,"lat_mean_ms":35.7747972027972,"lat_p90_ms":47.493,"lat_p99_ms":49.898,"jitter_ms":12.730755668766838,"loss":8,"iv_dups":0,"dups":3,"groups":8,"total_objs":230,"total_bytes":551516,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137533,"iv_lost":3,"lat_n":144,"lat_mean_ms":35.27379861111111,"lat_p90_ms":47.493,"lat_p99_ms":49.898,"jitter_ms":8.535676704213362,"loss":11,"iv_dups":0,"dups":3,"groups":10,"total_objs":288,"total_bytes":689049,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151058,"iv_lost":2,"lat_n":143,"lat_mean_ms":35.739650349650354,"lat_p90_ms":46.016,"lat_p99_ms":49.238,"jitter_ms":6.8477997691311225,"loss":13,"iv_dups":0,"dups":3,"groups":12,"total_objs":346,"total_bytes":840107,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":144655,"iv_lost":1,"lat_n":144,"lat_mean_ms":35.75643055555556,"lat_p90_ms":47.137,"lat_p99_ms":49.238,"jitter_ms":8.690397402321674,"loss":14,"iv_dups":1,"dups":4,"groups":14,"total_objs":403,"total_bytes":984762,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":144794,"iv_lost":2,"lat_n":144,"lat_mean_ms":35.527125,"lat_p90_ms":46.002,"lat_p99_ms":48.779,"jitter_ms":9.09608768323042,"loss":16,"iv_dups":0,"dups":4,"groups":16,"total_objs":461,"total_bytes":1129556,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":143385,"iv_lost":1,"lat_n":146,"lat_mean_ms":35.07376712328767,"lat_p90_ms":45.832,"lat_p99_ms":48.779,"jitter_ms":11.332320226537211,"loss":17,"iv_dups":2,"dups":6,"groups":18,"total_objs":517,"total_bytes":1272941,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":139511,"iv_lost":2,"lat_n":144,"lat_mean_ms":34.451548611111114,"lat_p90_ms":46.077,"lat_p99_ms":49.623,"jitter_ms":13.10096516723822,"loss":19,"iv_dups":0,"dups":6,"groups":20,"total_objs":575,"total_bytes":1412452,"ts_source":"loc"},
+    {"t":1021.99999999998,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145357,"iv_lost":1,"lat_n":142,"lat_mean_ms":34.32573943661972,"lat_p90_ms":46.19,"lat_p99_ms":49.623,"jitter_ms":10.048110129264055,"loss":20,"iv_dups":0,"dups":6,"groups":22,"total_objs":633,"total_bytes":1557809,"ts_source":"loc"},
+    {"t":1023.9999999999782,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":149553,"iv_lost":2,"lat_n":142,"lat_mean_ms":33.983929577464785,"lat_p90_ms":46.077,"lat_p99_ms":49.488,"jitter_ms":8.510104350269474,"loss":22,"iv_dups":0,"dups":6,"groups":24,"total_objs":691,"total_bytes":1707362,"ts_source":"loc"},
+    {"t":1025.9999999999764,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143339,"iv_lost":0,"lat_n":142,"lat_mean_ms":34.56114084507042,"lat_p90_ms":46.718,"lat_p99_ms":49.488,"jitter_ms":10.701384062482195,"loss":22,"iv_dups":0,"dups":6,"groups":26,"total_objs":749,"total_bytes":1850701,"ts_source":"loc"},
+    {"t":1027.9999999999745,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":138236,"iv_lost":1,"lat_n":144,"lat_mean_ms":35.76148611111111,"lat_p90_ms":47.413,"lat_p99_ms":49.691,"jitter_ms":12.028601430123494,"loss":23,"iv_dups":2,"dups":8,"groups":28,"total_objs":805,"total_bytes":1988937,"ts_source":"loc"},
+    {"t":1029.9999999999727,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":134273,"iv_lost":2,"lat_n":144,"lat_mean_ms":35.52693055555555,"lat_p90_ms":47.386,"lat_p99_ms":49.691,"jitter_ms":9.856229961279569,"loss":25,"iv_dups":2,"dups":10,"groups":30,"total_objs":861,"total_bytes":2123210,"ts_source":"loc"},
+    {"t":1031.999999999971,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143839,"iv_lost":0,"lat_n":143,"lat_mean_ms":35.1655034965035,"lat_p90_ms":47.146,"lat_p99_ms":49.616,"jitter_ms":9.183115296558107,"loss":25,"iv_dups":0,"dups":10,"groups":32,"total_objs":919,"total_bytes":2267049,"ts_source":"loc"},
+    {"t":1033.999999999969,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":144065,"iv_lost":0,"lat_n":143,"lat_mean_ms":35.182153846153845,"lat_p90_ms":47.752,"lat_p99_ms":49.648,"jitter_ms":13.103860696764666,"loss":25,"iv_dups":2,"dups":12,"groups":34,"total_objs":975,"total_bytes":2411114,"ts_source":"loc"},
+    {"t":1035.9999999999673,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":145626,"iv_lost":4,"lat_n":142,"lat_mean_ms":35.374485915492954,"lat_p90_ms":47.709,"lat_p99_ms":49.763,"jitter_ms":7.728246892107011,"loss":29,"iv_dups":1,"dups":13,"groups":36,"total_objs":1032,"total_bytes":2556740,"ts_source":"loc"},
+    {"t":1037.9999999999654,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":140653,"iv_lost":0,"lat_n":141,"lat_mean_ms":35.94331205673758,"lat_p90_ms":47.868,"lat_p99_ms":49.763,"jitter_ms":7.958638399714239,"loss":29,"iv_dups":0,"dups":13,"groups":38,"total_objs":1090,"total_bytes":2697393,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.5Mbps   35ms p99:50ms        10ms     2.70% (4)       (clock offset)",
+    "  5-10s     10     1.0/s     288       29/s      0.6Mbps   35ms p99:50ms        8.5ms    3.68% (11)      ",
+    "  10-15s    15     1.0/s     432       29/s      0.6Mbps   35ms p99:49ms        8.3ms    3.36% (15)      ",
+    "  15-20s    20     1.0/s     575       29/s      0.6Mbps   35ms p99:50ms        13ms     3.20% (19)      ",
+    "  20-25s    25     1.0/s     720       29/s      0.6Mbps   34ms p99:49ms        9.6ms    2.96% (22)      ",
+    "  25-30s    30     1.0/s     861       28/s      0.6Mbps   36ms p99:50ms        9.9ms    2.82% (25)      ",
+    "  30-35s    35     1.0/s     1003      28/s      0.6Mbps   35ms p99:50ms        11ms     2.53% (26)      "
+   ],
+   "summary": {"duration_s":39.46666666663168,"active_s":38.43333333329838,"datagram":false,"minimal":false,"groups":38,"objects":1104,"bytes":2733602,"obj_rate":28.725065047727774,"grp_rate":0.9887250650486009,"mbps":0.5690064874246286,"lat_min":-2.714,"lat_max":49.937,"lat_mean":35.01658979033728,"lat_sd":9.076188321132422,"lat_p50":35.144,"lat_p95":48.436,"lat_p99":49.623,"clock_offset":false,"jitter_ms":7.950879020875633,"lost":30,"ooo":25,"dups":13,"ts_source":"loc","ts_malformed":0,"loss_pct":2.6455026455026456}
+  },
+  "striped": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":59,"lat_mean_ms":31.929898305084745,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132540,"iv_lost":1,"lat_n":116,"lat_mean_ms":33.94412068965517,"lat_p90_ms":48.087,"lat_p99_ms":49.547,"jitter_ms":10.48528412412147,"loss":2,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275933,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145898,"iv_lost":0,"lat_n":145,"lat_mean_ms":35.622875862068966,"lat_p90_ms":48.703,"lat_p99_ms":49.894,"jitter_ms":10.585538819212045,"loss":2,"iv_dups":0,"dups":2,"groups":6,"total_objs":173,"total_bytes":421831,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145051,"iv_lost":2,"lat_n":143,"lat_mean_ms":35.28444755244755,"lat_p90_ms":48.092,"lat_p99_ms":49.898,"jitter_ms":12.57272543912052,"loss":4,"iv_dups":0,"dups":2,"groups":8,"total_objs":231,"total_bytes":566882,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151307,"iv_lost":0,"lat_n":144,"lat_mean_ms":34.344881944444445,"lat_p90_ms":47.861,"lat_p99_ms":49.898,"jitter_ms":7.802340223862208,"loss":4,"iv_dups":0,"dups":2,"groups":10,"total_objs":289,"total_bytes":718189,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":161048,"iv_lost":4,"lat_n":143,"lat_mean_ms":34.5020979020979,"lat_p90_ms":46.552,"lat_p99_ms":49.323,"jitter_ms":8.638482288790891,"loss":8,"iv_dups":0,"dups":2,"groups":12,"total_objs":347,"total_bytes":879237,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":141964,"iv_lost":0,"lat_n":144,"lat_mean_ms":34.946756944444445,"lat_p90_ms":46.817,"lat_p99_ms":49.323,"jitter_ms":9.230087326345975,"loss":8,"iv_dups":0,"dups":2,"groups":14,"total_objs":405,"total_bytes":1021201,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":148290,"iv_lost":1,"lat_n":144,"lat_mean_ms":35.09382638888889,"lat_p90_ms":47.115,"lat_p99_ms":49.751,"jitter_ms":10.696864240144846,"loss":9,"iv_dups":1,"dups":3,"groups":15,"total_objs":463,"total_bytes":1169491,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137638,"iv_lost":0,"lat_n":146,"lat_mean_ms":35.19689041095891,"lat_p90_ms":47.115,"lat_p99_ms":49.625,"jitter_ms":9.427073513261076,"loss":9,"iv_dups":0,"dups":3,"groups":17,"total_objs":521,"total_bytes":1307129,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":143019,"iv_lost":0,"lat_n":144,"lat_mean_ms":34.83265277777778,"lat_p90_ms":46.988,"lat_p99_ms":49.406,"jitter_ms":12.361842657504997,"loss":9,"iv_dups":1,"dups":4,"groups":19,"total_objs":578,"total_bytes":1450148,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.6Mbps   34ms p99:50ms        10ms     1.37% (2)       (clock offset)",
+    "  5-10s     10     1.0/s     289       29/s      0.6Mbps   34ms p99:50ms        7.8ms    1.37% (4)       ",
+    "  10-15s    14     0.8/s     433       29/s      0.6Mbps   35ms p99:50ms        8.5ms    2.04% (9)       ",
+    "  15-20s    19     1.0/s     578       29/s      0.6Mbps   35ms p99:49ms        12ms     1.53% (9)       "
+   ],
+   "summary": {"duration_s":21.499999999981355,"active_s":20.466666666648052,"datagram":false,"minimal":false,"groups":19,"objects":592,"bytes":1483942,"obj_rate":28.925081433251062,"grp_rate":0.928338762215828,"mbps":0.5800424755705601,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.459181663837,"lat_sd":9.332854673998835,"lat_p50":34.386,"lat_p95":48.871,"lat_p99":49.751,"clock_offset":false,"jitter_ms":10.740386308448578,"lost":9,"ooo":0,"dups":5,"ts_source":"loc","ts_malformed":0,"loss_pct":1.497504159733777}
+  },
+  "datagram": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":140274,"iv_lost":1,"lat_n":60,"lat_mean_ms":33.10386666666667,"lat_p90_ms":48.592,"lat_p99_ms":49.641,"jitter_ms":11.673328700950698,"loss":1,"iv_dups":0,"dups":0,"groups":5,"total_objs":60,"total_bytes":140274,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":135803,"iv_lost":1,"lat_n":118,"lat_mean_ms":33.18723728813559,"lat_p90_ms":46.605,"lat_p99_ms":49.547,"jitter_ms":10.588748047741719,"loss":2,"iv_dups":0,"dups":0,"groups":9,"total_objs":120,"total_bytes":276077,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":144549,"iv_lost":1,"lat_n":148,"lat_mean_ms":34.67952702702703,"lat_p90_ms":47.575,"lat_p99_ms":49.773,"jitter_ms":7.9721463204080925,"loss":3,"iv_dups":1,"dups":1,"groups":13,"total_objs":179,"total_bytes":420626,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":138887,"iv_lost":1,"lat_n":149,"lat_mean_ms":35.32695302013423,"lat_p90_ms":47.804,"lat_p99_ms":49.883,"jitter_ms":7.9475386742021925,"loss":4,"iv_dups":1,"dups":2,"groups":17,"total_objs":238,"total_bytes":559513,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":143750,"iv_lost":2,"lat_n":149,"lat_mean_ms":36.12296644295302,"lat_p90_ms":47.597,"lat_p99_ms":49.773,"jitter_ms":9.928847057856025,"loss":6,"iv_dups":0,"dups":2,"groups":21,"total_objs":298,"total_bytes":703263,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":154474,"iv_lost":2,"lat_n":150,"lat_mean_ms":36.47335333333333,"lat_p90_ms":46.817,"lat_p99_ms":48.954,"jitter_ms":7.9622229972427325,"loss":8,"iv_dups":0,"dups":2,"groups":25,"total_objs":358,"total_bytes":857737,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":134550,"iv_lost":0,"lat_n":150,"lat_mean_ms":35.71746666666667,"lat_p90_ms":47.137,"lat_p99_ms":49.358,"jitter_ms":12.050305743069892,"loss":8,"iv_dups":1,"dups":3,"groups":29,"total_objs":417,"total_bytes":992287,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":138149,"iv_lost":0,"lat_n":150,"lat_mean_ms":34.786073333333334,"lat_p90_ms":46.54,"lat_p99_ms":49.812,"jitter_ms":8.004611115156026,"loss":8,"iv_dups":0,"dups":3,"groups":33,"total_objs":477,"total_bytes":1130436,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":136910,"iv_lost":1,"lat_n":147,"lat_mean_ms":34.898054421768705,"lat_p90_ms":47.604,"lat_p99_ms":49.812,"jitter_ms":7.9748623399772445,"loss":9,"iv_dups":0,"dups":3,"groups":37,"total_objs":537,"total_bytes":1267346,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      n/a    n/a       150       30/s      0.6Mbps   34ms p99:50ms        12ms     1.96% (3)       (clock offset)",
+    "  5-10s     n/a    n/a       298       30/s      0.6Mbps   36ms p99:50ms        9.9ms    1.97% (6)       ",
+    "  10-15s    n/a    n/a       447       30/s      0.6Mbps   35ms p99:50ms        11ms     1.76% (8)       "
+   ],
+   "summary": {"duration_s":20.199999999982538,"active_s":19.199999999982538,"datagram":true,"minimal":false,"groups":39,"objects":574,"bytes":1361691,"obj_rate":29.895833333360525,"grp_rate":2.0312500000018474,"mbps":0.567371250000516,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.801669014084474,"lat_sd":9.26442176940564,"lat_p50":35.053,"lat_p95":48.8,"lat_p99":49.773,"clock_offset":false,"jitter_ms":12.03289679837145,"lost":9,"ooo":16,"dups":3,"ts_source":"loc","ts_malformed":0,"loss_pct":1.5437392795883362}
+  }
+ },
+ "sub_bench": {
+  "video": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132192,"iv_lost":3,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.526415558147166,"loss":4,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275585,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":142768,"iv_lost":0,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.725677854807701,"loss":4,"iv_dups":1,"dups":3,"groups":6,"total_objs":172,"total_bytes":418353,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":133163,"iv_lost":4,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.730755668766838,"loss":8,"iv_dups":0,"dups":3,"groups":8,"total_objs":230,"total_bytes":551516,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137533,"iv_lost":3,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":8.535676704213362,"loss":11,"iv_dups":0,"dups":3,"groups":10,"total_objs":288,"total_bytes":689049,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151058,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":6.8477997691311225,"loss":13,"iv_dups":0,"dups":3,"groups":12,"total_objs":346,"total_bytes":840107,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":144655,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":8.690397402321674,"loss":15,"iv_dups":1,"dups":4,"groups":14,"total_objs":403,"total_bytes":984762,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":144794,"iv_lost":3,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.09608768323042,"loss":18,"iv_dups":0,"dups":4,"groups":16,"total_objs":461,"total_bytes":1129556,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":143385,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":11.332320226537211,"loss":19,"iv_dups":2,"dups":6,"groups":18,"total_objs":517,"total_bytes":1272941,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":139511,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":13.10096516723822,"loss":21,"iv_dups":0,"dups":6,"groups":20,"total_objs":575,"total_bytes":1412452,"ts_source":"loc"},
+    {"t":1021.99999999998,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145357,"iv_lost":31,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.048110129264055,"loss":52,"iv_dups":0,"dups":6,"groups":22,"total_objs":633,"total_bytes":1557809,"ts_source":"loc"},
+    {"t":1023.9999999999782,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":149553,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":8.510104350269474,"loss":54,"iv_dups":0,"dups":6,"groups":24,"total_objs":691,"total_bytes":1707362,"ts_source":"loc"},
+    {"t":1025.9999999999764,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143339,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.701384062482195,"loss":55,"iv_dups":0,"dups":6,"groups":26,"total_objs":749,"total_bytes":1850701,"ts_source":"loc"},
+    {"t":1027.9999999999745,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":138236,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.028601430123494,"loss":57,"iv_dups":2,"dups":8,"groups":28,"total_objs":805,"total_bytes":1988937,"ts_source":"loc"},
+    {"t":1029.9999999999727,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":134273,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.856229961279569,"loss":59,"iv_dups":2,"dups":10,"groups":30,"total_objs":861,"total_bytes":2123210,"ts_source":"loc"},
+    {"t":1031.999999999971,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":143839,"iv_lost":32,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.183115296558107,"loss":91,"iv_dups":0,"dups":10,"groups":32,"total_objs":919,"total_bytes":2267049,"ts_source":"loc"},
+    {"t":1033.999999999969,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":144065,"iv_lost":0,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":13.103860696764666,"loss":91,"iv_dups":2,"dups":12,"groups":34,"total_objs":975,"total_bytes":2411114,"ts_source":"loc"},
+    {"t":1035.9999999999673,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":145626,"iv_lost":4,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.728246892107011,"loss":95,"iv_dups":1,"dups":13,"groups":36,"total_objs":1032,"total_bytes":2556740,"ts_source":"loc"},
+    {"t":1037.9999999999654,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":140653,"iv_lost":0,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.958638399714239,"loss":95,"iv_dups":0,"dups":13,"groups":38,"total_objs":1090,"total_bytes":2697393,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.5Mbps   35ms p99:50ms        10ms     2.70% (4)       (clock offset)",
+    "  5-10s     10     1.0/s     288       29/s      0.6Mbps   35ms p99:50ms        8.5ms    3.68% (11)      ",
+    "  10-15s    15     1.0/s     432       29/s      0.6Mbps   35ms p99:49ms        8.3ms    3.79% (17)      ",
+    "  15-20s    20     1.0/s     575       29/s      0.6Mbps   35ms p99:50ms        13ms     3.52% (21)      ",
+    "  20-25s    25     1.0/s     720       29/s      0.6Mbps   34ms p99:49ms        9.6ms    7.10% (55)      ",
+    "  25-30s    30     1.0/s     861       28/s      0.6Mbps   36ms p99:50ms        9.9ms    6.41% (59)      ",
+    "  30-35s    35     1.0/s     1003      28/s      0.6Mbps   35ms p99:50ms        11ms     8.40% (92)      "
+   ],
+   "summary": {"duration_s":39.46666666663168,"active_s":38.43333333329838,"datagram":false,"minimal":false,"groups":38,"objects":1104,"bytes":2733602,"obj_rate":28.725065047727774,"grp_rate":0.9887250650486009,"mbps":0.5690064874246286,"lat_min":-2.714,"lat_max":49.937,"lat_mean":35.01658979033728,"lat_sd":9.076188321132422,"lat_p50":35.144,"lat_p95":48.436,"lat_p99":49.623,"clock_offset":false,"jitter_ms":7.950879020875633,"lost":96,"ooo":25,"dups":13,"ts_source":"loc","ts_malformed":0,"loss_pct":8.0}
+  },
+  "striped": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":143393,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.072044784544676,"loss":1,"iv_dups":0,"dups":0,"groups":2,"total_objs":59,"total_bytes":143393,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":56,"rx_bytes":132540,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.48528412412147,"loss":2,"iv_dups":2,"dups":2,"groups":4,"total_objs":115,"total_bytes":275933,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145898,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.585538819212045,"loss":4,"iv_dups":0,"dups":2,"groups":6,"total_objs":173,"total_bytes":421831,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":145051,"iv_lost":3,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.57272543912052,"loss":7,"iv_dups":0,"dups":2,"groups":8,"total_objs":231,"total_bytes":566882,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":151307,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.802340223862208,"loss":9,"iv_dups":0,"dups":2,"groups":10,"total_objs":289,"total_bytes":718189,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":161048,"iv_lost":4,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":8.638482288790891,"loss":13,"iv_dups":0,"dups":2,"groups":12,"total_objs":347,"total_bytes":879237,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":141964,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.230087326345975,"loss":14,"iv_dups":0,"dups":2,"groups":14,"total_objs":405,"total_bytes":1021201,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":148290,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.696864240144846,"loss":15,"iv_dups":1,"dups":3,"groups":15,"total_objs":463,"total_bytes":1169491,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":58,"rx_bytes":137638,"iv_lost":32,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.427073513261076,"loss":47,"iv_dups":0,"dups":3,"groups":17,"total_objs":521,"total_bytes":1307129,"ts_source":"loc"},
+    {"t":1019.9999999999818,"dt":1.999999999998181,"rx_objs":57,"rx_bytes":143019,"iv_lost":0,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.361842657504997,"loss":47,"iv_dups":1,"dups":4,"groups":19,"total_objs":578,"total_bytes":1450148,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      5      1.0/s     144       29/s      0.6Mbps   34ms p99:50ms        10ms     2.04% (3)       (clock offset)",
+    "  5-10s     10     1.0/s     289       29/s      0.6Mbps   34ms p99:50ms        7.8ms    3.02% (9)       ",
+    "  10-15s    14     0.8/s     433       29/s      0.6Mbps   35ms p99:50ms        8.5ms    3.35% (15)      ",
+    "  15-20s    19     1.0/s     578       29/s      0.6Mbps   35ms p99:49ms        12ms     7.52% (47)      "
+   ],
+   "summary": {"duration_s":21.499999999981355,"active_s":20.466666666648052,"datagram":false,"minimal":false,"groups":19,"objects":592,"bytes":1483942,"obj_rate":28.925081433251062,"grp_rate":0.928338762215828,"mbps":0.5800424755705601,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.459181663837,"lat_sd":9.332854673998835,"lat_p50":34.386,"lat_p95":48.871,"lat_p99":49.751,"clock_offset":false,"jitter_ms":10.740386308448578,"lost":47,"ooo":0,"dups":5,"ts_source":"loc","ts_malformed":0,"loss_pct":7.355242566510173}
+  },
+  "datagram": {
+   "snapshots": [
+    {"t":1001.9999999999982,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":140274,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":11.673328700950698,"loss":1,"iv_dups":0,"dups":0,"groups":5,"total_objs":60,"total_bytes":140274,"ts_source":"loc"},
+    {"t":1003.9999999999964,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":135803,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":10.588748047741719,"loss":3,"iv_dups":0,"dups":0,"groups":9,"total_objs":120,"total_bytes":276077,"ts_source":"loc"},
+    {"t":1005.9999999999945,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":144549,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.9721463204080925,"loss":4,"iv_dups":1,"dups":1,"groups":13,"total_objs":179,"total_bytes":420626,"ts_source":"loc"},
+    {"t":1007.9999999999927,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":138887,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.9475386742021925,"loss":5,"iv_dups":1,"dups":2,"groups":17,"total_objs":238,"total_bytes":559513,"ts_source":"loc"},
+    {"t":1009.9999999999909,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":143750,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":9.928847057856025,"loss":7,"iv_dups":0,"dups":2,"groups":21,"total_objs":298,"total_bytes":703263,"ts_source":"loc"},
+    {"t":1011.9999999999891,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":154474,"iv_lost":2,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.9622229972427325,"loss":9,"iv_dups":0,"dups":2,"groups":25,"total_objs":358,"total_bytes":857737,"ts_source":"loc"},
+    {"t":1013.9999999999873,"dt":1.999999999998181,"rx_objs":59,"rx_bytes":134550,"iv_lost":16,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":12.050305743069892,"loss":25,"iv_dups":1,"dups":3,"groups":29,"total_objs":417,"total_bytes":992287,"ts_source":"loc"},
+    {"t":1015.9999999999854,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":138149,"iv_lost":0,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":8.004611115156026,"loss":25,"iv_dups":0,"dups":3,"groups":33,"total_objs":477,"total_bytes":1130436,"ts_source":"loc"},
+    {"t":1017.9999999999836,"dt":1.999999999998181,"rx_objs":60,"rx_bytes":136910,"iv_lost":1,"lat_n":0,"lat_mean_ms":0.0,"lat_p90_ms":0.0,"lat_p99_ms":0.0,"jitter_ms":7.9748623399772445,"loss":26,"iv_dups":0,"dups":3,"groups":37,"total_objs":537,"total_bytes":1267346,"ts_source":"loc"}
+   ],
+   "rows": [
+    "  0-5s      n/a    n/a       150       30/s      0.6Mbps   34ms p99:50ms        12ms     2.60% (4)       (clock offset)",
+    "  5-10s     n/a    n/a       298       30/s      0.6Mbps   36ms p99:50ms        9.9ms    2.30% (7)       ",
+    "  10-15s    n/a    n/a       447       30/s      0.6Mbps   35ms p99:50ms        11ms     5.30% (25)      "
+   ],
+   "summary": {"duration_s":20.199999999982538,"active_s":19.199999999982538,"datagram":true,"minimal":false,"groups":39,"objects":574,"bytes":1361691,"obj_rate":29.895833333360525,"grp_rate":2.0312500000018474,"mbps":0.567371250000516,"lat_min":-2.456,"lat_max":49.949,"lat_mean":34.801669014084474,"lat_sd":9.26442176940564,"lat_p50":35.053,"lat_p95":48.8,"lat_p99":49.773,"clock_offset":false,"jitter_ms":12.03289679837145,"lost":26,"ooo":16,"dups":3,"ts_source":"loc","ts_malformed":0,"loss_pct":4.333333333333334}
+  }
+ }
+}

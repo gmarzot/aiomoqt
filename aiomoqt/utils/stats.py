@@ -28,6 +28,8 @@ on_object runs per received object, so its cost shows up directly in
 every throughput number the tools report. `minimal=True` reduces it to
 integer counters — exact bytes and rates, no latency/jitter/loss — for
 measuring a delivery ceiling without the measurement in the way.
+`tables=False` keeps every snapshot() figure and drops the work only the
+console views read.
 """
 import math
 import random
@@ -75,6 +77,9 @@ def send_time_us(exts, timing: Optional[TrackTiming] = None,
 # floor allows small negative skew before discarding.
 _LAT_MIN_US = -1_000_000
 _LAT_MAX_US = 600_000_000
+
+# Statuses of objects that carry data.
+_DATA_STATUS = (None, ObjectStatus.NORMAL)
 
 # Marks a latency figure that is negative, so skewed by the clocks.
 CLOCK_OFFSET_MARK = "(clock offset)"
@@ -257,6 +262,7 @@ class TrackStats:
                  reservoir: int = 10000,
                  iv_reservoir: int = 16384,
                  windowed: bool = True,
+                 tables: bool = True,
                  minimal: bool = False,
                  latency_every: int = 1,
                  group_loss: bool = False,
@@ -267,6 +273,10 @@ class TrackStats:
         # summary) never touch it, and this runs per object on the
         # receive callback.
         self.windowed = windowed
+        # tables=False skips what only interval_row() and summary() read
+        # (reservoirs, latency moments, object times, a clock read per
+        # object): for snapshot() consumers.
+        self.tables = tables
         # minimal=True: integer counters only. Bytes and rates stay
         # exact; latency, jitter, loss and group counts are not
         # collected and report n/a.
@@ -292,6 +302,7 @@ class TrackStats:
         # Group count, and the ids within the key horizon already counted.
         self.total_groups = 0
         self._recent_groups: set = set()
+        self._cur_gid = None
         self._newest_gid = -1
         self._key_floor = -1
         self._prune_at = 0
@@ -305,8 +316,10 @@ class TrackStats:
         self._lat_res = _Reservoir(reservoir)
         self._iv_lat_res = _Reservoir(iv_reservoir)
 
-        # Rolling window for snapshot() latency percentiles.
-        self._window: deque = deque()      # (t, lat_ms)
+        # Rolling window for snapshot() latency percentiles: sample times
+        # and latencies (ms), kept apart so snapshot() sorts no tuples.
+        self._win_t: deque = deque()
+        self._win_v: deque = deque()
         self._win_stride = 1
         self._win_n = 0
 
@@ -360,9 +373,8 @@ class TrackStats:
             self._shed = {}
 
         # Interval + snapshot deltas
-        self._iv_objects = 0
-        self._iv_bytes = 0
-        self._iv_groups = 0
+        # (objects, bytes, groups) at the interval's start.
+        self._iv_base = (0, 0, 0)
         self._iv_start = 0.0
         self._snap_objects = 0
         self._snap_bytes = 0
@@ -403,7 +415,7 @@ class TrackStats:
                   group_id: int = None, subgroup_id: int = None) -> None:
         # Delivery markers are not objects: counting them would inflate
         # object counts and goodput.
-        if getattr(msg, "status", None) not in (None, ObjectStatus.NORMAL):
+        if getattr(msg, "status", None) not in _DATA_STATUS:
             return
         if self.minimal:
             # Counters only. The clock is read on the first object and
@@ -412,8 +424,6 @@ class TrackStats:
             n = self.total_objects + 1
             self.total_objects = n
             self.total_bytes += size_bytes
-            self._iv_objects += 1
-            self._iv_bytes += size_bytes
             if n == 1 or (n & 1023) == 0:
                 now = time.monotonic()
                 if self.start_time == 0.0:
@@ -423,13 +433,15 @@ class TrackStats:
                 self.last_object_time = now
             return
 
-        now = time.monotonic()
-        if self.start_time == 0.0:
-            self.start_time = now
-            self._iv_start = now
-        if self.first_object_time == 0.0:
-            self.first_object_time = now
-        self.last_object_time = now
+        tables = self.tables
+        if tables:
+            now = time.monotonic()
+            if self.start_time == 0.0:
+                self.start_time = now
+                self._iv_start = now
+            if self.first_object_time == 0.0:
+                self.first_object_time = now
+            self.last_object_time = now
 
         every = self.latency_every
         sample = True
@@ -442,63 +454,68 @@ class TrackStats:
         send_us = None
         if sample:
             # A track without frindell or LOC timescale reads LOC
-            # TIMESTAMP directly; anything else goes to the resolver.
+            # TIMESTAMP directly; anything else goes to the resolver,
+            # which finds nothing on a plain track's object without
+            # properties.
             exts = getattr(msg, 'extensions', None)
-            if (self.timing.plain and exts and LOC_TIMESCALE not in exts
+            plain = self.timing.plain
+            if (plain and exts and LOC_TIMESCALE not in exts
                     and (send_us := exts.get(LOC_TIMESTAMP)) is not None):
-                self._saw_loc = True
-            else:
+                if not self._saw_loc:
+                    self._saw_loc = True
+            elif exts or not plain:
                 send_us = self._send_us(msg, group_id)
         if send_us is not None and recv_time_us is not None:
             raw = recv_time_us - send_us
             if self.lat_min_us <= raw <= _LAT_MAX_US:
                 lat = raw / 1000.0
                 self.lat_count += 1
-                self.lat_sum += lat
-                self.lat_sum_sq += lat * lat
-                self.lat_min = min(self.lat_min, lat)
-                self.lat_max = max(self.lat_max, lat)
-                self._lat_res.add(lat)
-                self._iv_lat_res.add(lat)
+                if tables:
+                    self.lat_sum += lat
+                    self.lat_sum_sq += lat * lat
+                    if lat < self.lat_min:
+                        self.lat_min = lat
+                    if lat > self.lat_max:
+                        self.lat_max = lat
+                    self._lat_res.add(lat)
+                    self._iv_lat_res.add(lat)
                 if self.windowed:
-                    self._win_n += 1
-                    if self._win_n % self._win_stride == 0:
-                        self._window.append((now, lat))
-                if self._last_recv_us and self._last_send_us:
-                    d = abs((recv_time_us - self._last_recv_us)
+                    n = self._win_n + 1
+                    self._win_n = n
+                    if n % self._win_stride == 0:
+                        self._win_t.append(now if tables else time.monotonic())
+                        self._win_v.append(lat)
+                last_recv = self._last_recv_us
+                if last_recv and self._last_send_us:
+                    d = abs((recv_time_us - last_recv)
                             - (send_us - self._last_send_us)) / 1000.0
                     self.jitter += (d - self.jitter) / 16.0
                 self._last_recv_us = recv_time_us
                 self._last_send_us = send_us
 
-        # Status objects are wire signals, not data — excluded from
-        # loss/rate accounting so counters stay data-only.
-        status = getattr(msg, 'status', None)
-        if status is not None and status != 0:
-            return
-
         self.total_objects += 1
         self.total_bytes += size_bytes
-        self._iv_objects += 1
-        self._iv_bytes += size_bytes
 
         gid = getattr(msg, 'group_id', group_id)
-        if (gid is not None and gid not in self._recent_groups
-                and gid >= self._key_floor):
-            self._recent_groups.add(gid)
-            self.total_groups += 1
-            self._iv_groups += 1
-            if gid > self._newest_gid:
-                self._newest_gid = gid
-                if gid >= self._prune_at:
-                    self._prune_keys(gid - KEY_REORDER_SLACK)
-                    self._prune_at = gid + KEY_PRUNE_EVERY
+        # Objects of one group arrive together: only a change of group
+        # can count a new one.
+        if gid != self._cur_gid:
+            self._cur_gid = gid
+            if (gid is not None and gid not in self._recent_groups
+                    and gid >= self._key_floor):
+                self._recent_groups.add(gid)
+                self.total_groups += 1
+                if gid > self._newest_gid:
+                    self._newest_gid = gid
+                    if gid >= self._prune_at:
+                        self._prune_keys(gid - KEY_REORDER_SLACK)
+                        self._prune_at = gid + KEY_PRUNE_EVERY
 
         oid = getattr(msg, 'object_id', None)
         if oid is None or gid is None:
             return
         # Datagrams carry no subgroup; streams key per subgroup.
-        has_sg = hasattr(msg, 'subgroup_id') or subgroup_id is not None
+        has_sg = subgroup_id is not None or hasattr(msg, 'subgroup_id')
         if not has_sg:
             self._saw_datagram = True
         sg = (getattr(msg, 'subgroup_id', None)
@@ -540,6 +557,25 @@ class TrackStats:
 
     _MISSING_CAP = 65536
     _SETTLED_CAP = 1024
+
+    # A slot per attribute __init__ sets: on_object reads each at a fixed
+    # offset (past 30 dict attributes CPython drops inline values).
+    # __dict__ holds any other, such as a class default set per instance.
+    __slots__ = (
+        'windowed', 'tables', 'minimal', 'latency_every', '_lat_tick',
+        'lat_min_us', 'window_s', 'start_time', 'first_object_time',
+        'last_object_time', 'total_objects', 'total_bytes', 'total_lost',
+        'total_ooo', 'total_dups', 'total_groups', '_recent_groups',
+        '_cur_gid', '_newest_gid', '_key_floor', '_prune_at', 'lat_count',
+        'lat_sum', 'lat_sum_sq', 'lat_min', 'lat_max', '_lat_res',
+        '_iv_lat_res', '_win_t', '_win_v', '_win_stride', '_win_n', 'jitter',
+        '_last_recv_us', '_last_send_us', '_saw_datagram', '_expected',
+        '_stride', '_missing', '_missing_n', '_first', '_untracked', '_lk_g',
+        '_lk_s', '_lk_prev', '_lk_stride', '_grp_rx', '_grp_gap',
+        '_grp_short', '_grp_size', '_grp_first', '_grp_max', '_grp_floor',
+        '_iv_base', '_iv_start', '_snap_objects', '_snap_bytes', '_snap_lost',
+        '_snap_dups', '_snap_t', 'timing', 'ts_sources', '_last_src',
+        '_saw_loc', 'ts_malformed', '__dict__')
 
     def _irregular(self, gid: int, oid: int, prev: int) -> None:
         """Stride learning, loss and reorder for an id other than the
@@ -585,8 +621,6 @@ class TrackStats:
         self.total_dups += 1
         self.total_objects -= 1
         self.total_bytes -= size_bytes
-        self._iv_objects -= 1
-        self._iv_bytes -= size_bytes
 
     def _group_object(self, gid: int, oid: int, sg) -> None:
         """Whole-group accounting off the fast path: a new group, a
@@ -758,14 +792,17 @@ class TrackStats:
         self._flush_key()
         now = time.monotonic()
         cutoff = now - self.window_s
-        while self._window and self._window[0][0] < cutoff:
-            self._window.popleft()
+        win_t, win_v = self._win_t, self._win_v
+        while win_t and win_t[0] < cutoff:
+            win_t.popleft()
+            win_v.popleft()
         # Adaptive thinning keeps the percentile sort bounded so a
         # high-rate snapshot can't stall the receive loop.
-        if len(self._window) > 24576:
-            self._window = deque(list(self._window)[::2])
+        if len(win_v) > 24576:
+            self._win_t = deque(list(win_t)[::2])
+            self._win_v = win_v = deque(list(win_v)[::2])
             self._win_stride *= 2
-        lats = sorted(v for _, v in self._window)
+        lats = sorted(win_v)
         off = _offset_figure(lats)
         if off is not None:
             note_clock_offset(off)
@@ -809,6 +846,7 @@ class TrackStats:
         if dt <= 0:
             return ""
         elapsed = now - self.start_time
+        base_objs, base_bytes, base_groups = self._iv_base
         skewed = False
         if self._iv_lat_res.items:
             avg = sum(self._iv_lat_res.items) / len(self._iv_lat_res.items)
@@ -824,7 +862,8 @@ class TrackStats:
         loss_pct = (100 * self.total_lost / expected) if expected else 0
         blind = self._saw_datagram or self.minimal
         grps = 'n/a' if blind else str(self.total_groups)
-        grp_rate = ('n/a' if blind else fmt_rate(self._iv_groups / dt))
+        grp_rate = ('n/a' if blind
+                    else fmt_rate((self.total_groups - base_groups) / dt))
         jit_s = 'n/a' if self.minimal else fmt_ms(self.jitter)
         loss_s = ('n/a' if self.minimal
                   else f'{loss_pct:.2f}% ({self.total_lost})')
@@ -836,12 +875,13 @@ class TrackStats:
                f"{grps:<7}"
                f"{grp_rate:<10}"
                f"{self.total_objects:<10}"
-               f"{fmt_rate(self._iv_objects / dt):<10}"
-               f"{fmt_bps(self._iv_bytes * 8 / dt):<10}"
+               f"{fmt_rate((self.total_objects - base_objs) / dt):<10}"
+               f"{fmt_bps((self.total_bytes - base_bytes) * 8 / dt):<10}"
                f"{lat_s:<21}{jit_s:<9}"
                f"{loss_s:<16}"
                + (CLOCK_OFFSET_MARK if skewed else ""))
-        self._iv_objects = self._iv_bytes = self._iv_groups = 0
+        self._iv_base = (self.total_objects, self.total_bytes,
+                         self.total_groups)
         self._iv_start = now
         self._iv_lat_res.clear()
         return row

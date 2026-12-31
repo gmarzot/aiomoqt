@@ -484,7 +484,7 @@ async def test_slot_counts_a_refusal_until_it_subscribes(monkeypatch):
         while not workers.readd_ready(state, time.monotonic()):
             await asyncio.sleep(0.01)
     assert time.monotonic() - t0 >= 0.19 and state['idle']
-    state['readd'] = True
+    workers.wake_slot(state, 'readd')
     await asyncio.wait_for(task, 5)
     assert _Client.connects == 1 and state['readds'] == 1
     assert seen[0]['refusing'] and seen[0]['refused'] == 1
