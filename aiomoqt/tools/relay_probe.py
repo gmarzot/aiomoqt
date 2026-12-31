@@ -122,7 +122,8 @@ async def probe_version(host, port, path, use_quic, supported_drafts,
         )
         async with asyncio.timeout(PROBE_TIMEOUT):
             async with client.connect() as session:
-                await session.client_session_init(timeout=PROBE_TIMEOUT - 1)
+                await session.client_session_init(
+                    timeout=max(PROBE_TIMEOUT - 1, PROBE_TIMEOUT / 2))
                 draft = session.negotiated_draft
                 result["live"] = True
                 result["draft"] = draft

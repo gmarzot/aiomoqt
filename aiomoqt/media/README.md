@@ -101,8 +101,8 @@ LOC options for receivers that need something different:
 - **Audio:** `--audio-frames-per-group N`, 1-100 (default 10; about 1 s with locmaf). With CMAF and
   LOCMAF a group is one fragment of N one-frame chunks. `--audio-subgroups` works as for video.
 - **Datagrams:** `-D` sends audio as object datagrams, one frame per group by default.
-- **MSFTS subgroups (experimental):** `--msfts-subgroup-ms N` (with `--msfts`; default 0, one
-  subgroup per group) starts a new subgroup, on its own stream, every N ms of PCR time within a
+- **MSFTS subgroups (experimental):** `--msfts-subgroup-ms MS` (with `--msfts`; default 0, one
+  subgroup per group) starts a new subgroup, on its own stream, every MS of PCR time within a
   group, so a delivery timeout or reset loses that subgroup, not the rest of the group. Avoid a
   few ms together with a delivery timeout: after an outage, delivery may not resume.
 - **Restrictions:** locmaf needs per-group streams, so it takes neither `object` mode nor `-D`.
