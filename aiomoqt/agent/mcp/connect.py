@@ -4,8 +4,10 @@
 
 The host launches this as a stdio MCP server. It answers server/discover,
 initialize (for a host older than 2026-07-28) and the list requests from
-the catalog, sends every other request through McpMoqtClient and passes
-the host's cancellations on. When the session drops it reconnects, and
+the catalog, sends every other request through McpMoqtClient, under the
+protocol version it answered initialize with (the host's, or the newest
+the catalog lists when it lacks the host's), and passes the host's
+cancellations on. When the session drops it reconnects, and
 calls in flight finish from the response tracks' fill (§3.4).
 
 Experimental. Standard output carries only JSON-RPC; logs go to stderr.
@@ -107,11 +109,17 @@ class Host:
         rid = msg["id"]
         try:
             await self.ready.wait()
+            assert self.client is not None
+            if msg["method"] == "initialize" and self.client.catalog is None:
+                try:
+                    await self.client.wait_catalog()
+                except TimeoutError:
+                    raise McpError("no catalog to answer initialize "
+                                   "from") from None
             local = self._local(msg)
             if local is not None:
                 self.write({"jsonrpc": JSONRPC, "id": rid, "result": local})
                 return
-            assert self.client is not None
             self.write(await self.client.call(msg,
                                               on_notification=self.write))
         except McpError as exc:
@@ -138,8 +146,10 @@ class Host:
         if method == "initialize":
             params = msg.get("params") or {}
             meta = catalog.get("_meta") or {}
-            out = {"protocolVersion": params.get("protocolVersion")
-                   or catalog.get("supportedVersions", ["2025-11-25"])[0],
+            version = self._agreed(params.get("protocolVersion"), catalog)
+            # The host's later requests go out under the version answered.
+            self.client.protocol_version = version
+            out = {"protocolVersion": version,
                    "capabilities": catalog.get("capabilities", {}),
                    "serverInfo": meta.get(
                        "io.modelcontextprotocol/serverInfo",
@@ -148,6 +158,18 @@ class Host:
                 out["instructions"] = catalog["instructions"]
             return out
         return None
+
+
+    @staticmethod
+    def _agreed(asked: Any, catalog: Dict[str, Any]) -> str:
+        """The version to answer initialize with: the host's if the
+        catalog lists it or lists none, else the newest listed."""
+        listed = catalog.get("supportedVersions")
+        listed = [v for v in listed if isinstance(v, str)] if isinstance(
+            listed, list) else []
+        if not listed:
+            return asked if isinstance(asked, str) else "2025-11-25"
+        return asked if asked in listed else max(listed)
 
 
 def parse_args(argv=None):

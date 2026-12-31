@@ -15,9 +15,13 @@ import pytest
 
 from aiomoqt.agent.mcp import McpMoqtClient, McpMoqtServer
 from aiomoqt.agent.mcp.bridge import Bridge, StdioServer
+from aiomoqt.agent.mcp.client import PROTOCOL_VERSION_META
+from aiomoqt.agent.mcp.connect import Host
 
 from aiomoqt.tests._certs import requires_certs
-from aiomoqt.tests._mcp import cases, port, until, via_relay
+from aiomoqt.tests._mcp import (
+    CATALOG, SERVER_ID, cases, direct, port, result, until, via_relay,
+)
 
 pytestmark = requires_certs
 
@@ -186,6 +190,94 @@ async def test_host_connect_relay_bridge_server(draft, use_quic):
                 if proc.returncode is None:
                     proc.kill()
                 await proc.wait()
+
+
+class _Out:
+    """Connect's output: the JSON-RPC messages written to the host."""
+
+    def __init__(self):
+        self.messages = []
+
+    def write(self, line):
+        self.messages.append(json.loads(line))
+
+    def flush(self):
+        pass
+
+
+@cases()
+async def test_connect_sends_under_the_version_it_answered(draft, use_quic):
+    """After initialize, the host's requests reach the server under the
+    version connect answered: the host's own when the catalog lists it,
+    else the newest listed, and the request is served. A host that never
+    sends initialize keeps the version it names, and gets the newest for
+    a request naming none."""
+    seen = []
+
+    async def handler(client_id, msg):
+        seen.append(msg["params"]["_meta"][PROTOCOL_VERSION_META])
+        return result("ok")
+    catalog = dict(CATALOG, supportedVersions=["2026-07-28", "2025-11-25",
+                                               "2025-06-18"])
+
+    async def host_on(connect):
+        ready = asyncio.Event()
+        host = Host(_Out(), ready)
+        host.client = McpMoqtClient(await connect(), SERVER_ID)
+        await host.client.start()
+        ready.set()
+        return host
+
+    async def ask(host, msg):
+        await asyncio.wait_for(host._request(msg), 10)
+        return host.out.messages[-1]
+
+    def init(version):
+        return {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": version, "capabilities": {}}}
+    async with direct(port(_BASE, 40, draft, use_quic), use_quic, draft,
+                      handler, catalog) as (connect, _):
+        legacy = await host_on(connect)
+        answered = await ask(legacy, init("2025-11-25"))
+        assert answered["result"]["protocolVersion"] == "2025-11-25"
+        assert "result" in await ask(legacy, _call(2, "echo"))
+        assert seen == ["2025-11-25"]
+        answered = await ask(legacy, init("2024-11-05"))
+        assert answered["result"]["protocolVersion"] == "2026-07-28"
+        assert "result" in await ask(legacy, _call(3, "echo"))
+        assert seen == ["2025-11-25", "2026-07-28"]
+
+        modern = await host_on(connect)
+        own = _call(4, "echo")
+        own["params"]["_meta"] = {PROTOCOL_VERSION_META: "2025-11-25"}
+        assert "result" in await ask(modern, own)
+        assert "result" in await ask(modern, _call(5, "echo"))
+        assert seen == ["2025-11-25", "2026-07-28", "2025-11-25",
+                        "2026-07-28"]
+
+
+async def test_connect_answers_initialize_once_there_is_a_catalog():
+    class Client:
+        catalog = protocol_version = None
+        waited = 0
+
+        async def wait_catalog(self):
+            self.waited += 1
+            if self.waited == 1:
+                raise TimeoutError
+            self.catalog = {"supportedVersions": ["2025-11-25"]}
+
+    ready = asyncio.Event()
+    ready.set()
+    host = Host(_Out(), ready)
+    host.client = Client()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"}}
+    await host._request(init)
+    assert "no catalog" in host.out.messages[-1]["error"]["message"]
+    await host._request(init)
+    assert host.out.messages[-1]["result"]["protocolVersion"] == "2025-11-25"
+    assert host.client.protocol_version == "2025-11-25"
 
 
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
