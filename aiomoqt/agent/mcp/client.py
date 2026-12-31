@@ -24,6 +24,7 @@ from .names import (
     random_client_id, server_scope, tool_namespace,
 )
 from .names import client_id as derive_client_id
+from .server import UNSUPPORTED_PROTOCOL_VERSION
 from .pairs import (
     PRIORITY_CATALOG, PRIORITY_PAIRS, RETAIN_MS, McpError, PendingCall,
     RequestTrack, accept_publish, decode, require_draft,
@@ -51,7 +52,7 @@ class McpMoqtClient:
     else a random one. Ids of concurrent requests must differ.
     `protocol_version` and `capabilities` go in each request's _meta
     unless the request sets them; without `protocol_version`, the newest
-    version the catalog lists.
+    version the catalog lists, else the newest a -32022 answer listed.
     """
 
     def __init__(self, session: Any, server_id: Field, *,
@@ -83,6 +84,8 @@ class McpMoqtClient:
         self._calls: Dict[Tuple[Namespace, int], PendingCall] = {}
         self._by_id: Dict[Any, Tuple[Namespace, int]] = {}
         self._catalog: Optional[Dict[str, Any]] = None
+        # Versions a -32022 answer listed, for requests before a catalog.
+        self._server_versions: Optional[list] = None
         self._catalog_group = -1
         self._catalog_event = asyncio.Event()
         self._closed = False
@@ -241,8 +244,8 @@ class McpMoqtClient:
         Notifications in its response group, progress among them, go to
         `on_notification` in order. A timeout cancels the request.
         `message` is sent with the _meta protocol version and client
-        capabilities it lacks; a version the server does not support is
-        answered with error -32022, its data listing those it does."""
+        capabilities it lacks. Answered -32022 for a version the client
+        chose, it is sent once more under the newest the answer lists."""
         if self._closed:
             raise McpError("client closed")
         rid = message.get("id")
@@ -250,6 +253,20 @@ class McpMoqtClient:
             raise McpError("a request needs a method and an id")
         if rid in self._by_id:
             raise McpError(f"request id {rid!r} is in flight")
+        chosen = (self.protocol_version is None
+                  and PROTOCOL_VERSION_META not in _meta_of(message))
+        resp = await self._send(message, on_notification, timeout)
+        if chosen:
+            versions = _unsupported_listed(resp)
+            if versions:
+                self._server_versions = versions
+                resp = await self._send(message, on_notification, timeout)
+        return resp
+
+    async def _send(self, message: Dict[str, Any],
+                    on_notification: Optional[Callable],
+                    timeout: Optional[float]) -> Dict[str, Any]:
+        rid = message.get("id")
         ns = self.namespace_for(message)
         message = self._with_meta(message)
         track = await self._request_track(ns)
@@ -289,6 +306,8 @@ class McpMoqtClient:
             versions = [v for v in listed if isinstance(v, str)]
             if versions:
                 return max(versions)
+        if self._server_versions:
+            return max(self._server_versions)
         return PROTOCOL_VERSION
 
     def cancel(self, request_id: Any, reason: Optional[str] = None) -> bool:
@@ -415,3 +434,22 @@ class McpMoqtClient:
         return (f"McpMoqtClient({self.server_id.decode(errors='replace')}, "
                 f"{self.client_id.decode(errors='replace')})")
 
+
+def _meta_of(message: Dict[str, Any]) -> Dict[str, Any]:
+    params = message.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return meta if isinstance(meta, dict) else {}
+
+
+def _unsupported_listed(resp: Any) -> Optional[list]:
+    """The versions a -32022 answer lists, None for any other answer."""
+    err = resp.get("error") if isinstance(resp, dict) else None
+    if not isinstance(err, dict) or err.get("code") != UNSUPPORTED_PROTOCOL_VERSION:
+        return None
+    data = err.get("data")
+    listed = data.get("supported") if isinstance(data, dict) else None
+    if not isinstance(listed, list):
+        return None
+    versions = [v for v in listed if isinstance(v, str)]
+    requested = data.get("requested")
+    return versions if versions and requested not in versions else None

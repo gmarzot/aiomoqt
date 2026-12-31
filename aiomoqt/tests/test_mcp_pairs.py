@@ -244,6 +244,32 @@ async def test_an_unsupported_protocol_version_is_refused(draft, use_quic):
         assert client.session._close_err is None
 
 
+@cases()
+async def test_a_refused_version_it_chose_is_sent_once_more(draft, use_quic):
+    """Before a catalog, the client's own version: answered -32022, the
+    request goes once more under the newest version listed, and later
+    requests start from it."""
+    seen = _Seen()
+    catalog = dict(CATALOG, supportedVersions=["2025-06-18", "2025-11-25"])
+    async with direct(port(_BASE, 110, draft, use_quic), use_quic, draft,
+                      seen, catalog) as (connect, _):
+        client = await _client(connect)
+        client._catalog = None
+        sends = []
+        send = client._send
+
+        async def counted(message, *args):
+            sends.append(message["id"])
+            return await send(message, *args)
+        client._send = counted
+        first = await client.call(_call(1, "echo"))
+        assert first["result"]["meta"][PROTOCOL_VERSION_META] == "2025-11-25"
+        later = await client.call(_call(2, "echo"))
+        assert later["result"]["meta"][PROTOCOL_VERSION_META] == "2025-11-25"
+        assert sends == [1, 1, 2] and seen.calls == 2
+        assert client.session._close_err is None
+
+
 def test_the_version_sent_and_the_versions_taken():
     async def run():
         client = McpMoqtClient(None, SERVER_ID, client_id=b"c")
