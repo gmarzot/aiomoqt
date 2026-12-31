@@ -43,6 +43,10 @@ frame (loc-04 §2.1.1, §2.1.4) and codec avc3/hev1.
   # seven to an object as they arrive on UDP port 5000
   %(prog)s moqt://relay.example:4433/ -N contrib/feed --ts udp://@:5000 --msfts
 
+  # an MPEG-TS file as a live MSFTS feed: sent at the pace of its PCR
+  # and repeated, its timestamps and continuity counters running on
+  %(prog)s moqt://relay.example:4433/ -N contrib/feed --ts clip.ts --msfts --loop
+
   # HLS/DASH (anything FFmpeg opens) as CMAF tracks; needs the media
   # extra: pip install 'aiomoqt[media]'. --rendition all is experimental.
   %(prog)s https://relay.example/moq-relay -N vod --input https://cdn.example/master.m3u8
@@ -111,6 +115,7 @@ from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
     MediaTimeline, MediaTimelinePublisher, timeline_name, timeline_track,
 )
+from aiomoqt.media.tspacer import PacedTsFile
 from aiomoqt.media.srt import SrtInput, SrtUnavailable, is_srt_url
 from aiomoqt.media.udp import UdpInput, is_udp_url, parse_udp_url
 from aiomoqt.media.sources import (
@@ -189,7 +194,8 @@ def parse_args():
                              'track video, each further one a video-only '
                              'track video_1, video_2, ...')
     parser.add_argument('--loop', action='store_true',
-                        help='Loop the mp4 for the full duration')
+                        help='Loop the mp4, or the --ts file, for the full '
+                             'duration')
     parser.add_argument('--h264', type=str, default=None, metavar='FILE',
                         help='Publish a live H.264 Annex-B elementary '
                              'stream ("-" = stdin, e.g. an ffmpeg/OBS '
@@ -205,7 +211,13 @@ def parse_args():
                              'stamped from the PES timestamps. Each video '
                              'stream is a track: video, video_1, ... in PMT '
                              'order; audio is the first audio stream. With '
-                             '--msfts, the TS packets themselves.')
+                             '--msfts, the TS packets themselves. A regular '
+                             'file of 188-byte packets is sent at the pace '
+                             'of its PCR (--no-pace: as fast as it is read) '
+                             'and ends the run at its end; with --loop it '
+                             'repeats, its PCR, PTS, DTS and continuity '
+                             'counters running on, so only the first pass '
+                             'is the file byte for byte.')
     parser.add_argument('--msfts', action='store_true',
                         help='With --ts: publish the TS packets unmodified '
                              'as one mpeg2ts track (draft-gregoire-moq-'
@@ -564,6 +576,8 @@ def parse_args():
     if args.input and (n is not None or args.audio_subgroups != 'group'):
         parser.error('--audio-frames-per-group and --audio-subgroups do '
                      'not apply to --input')
+    if args.loop and args.ts and not _ts_file(args.ts):
+        parser.error('--loop with --ts needs a regular file')
     if args.ts_cadence is not None:
         if not args.ts:
             parser.error('--ts-cadence applies to --ts only')
@@ -1081,8 +1095,23 @@ class _LiveAudio:
                              else f"mp4a.40.{(self.config[0] >> 3) & 0x1F}")
 
 
-def _ts_input(spec: str):
-    """--ts as a byte stream with read1(): stdin, udp://, srt://, or a path."""
+def _ts_file(spec: str) -> bool:
+    """--ts names a regular file: not stdin, a URL, a FIFO or a device."""
+    return (spec != '-' and not is_srt_url(spec) and not is_udp_url(spec)
+            and os.path.isfile(spec))
+
+
+def _ts_input(spec: str, args=None):
+    """--ts as a byte stream with read1(): stdin, udp://, srt://, or a
+    path. With `args`, a regular file is paced by its PCR unless
+    --no-pace, and repeats with --loop."""
+    if args is not None and _ts_file(spec) and (args.loop or not args.no_pace):
+        try:
+            return PacedTsFile(spec, pace=not args.no_pace, loop=args.loop)
+        except ValueError as e:
+            if args.loop:
+                raise _SourceError(f'  error: --ts {spec}: --loop: {e}')
+            log.warning("--ts %s: %s; not paced", spec, e)
     if spec == '-':
         return _stdin()
     if is_srt_url(spec):
@@ -1101,7 +1130,7 @@ def _ts_input(spec: str):
 def _open_live_ts(args, fh=None):
     """Read the stream until the PMT and the codec configs the catalog
     needs are in; returns (fh, demuxer, units-so-far, [video], audio)."""
-    fh = fh or _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts, args)
     dmx = TsDemuxer()
     first = []
 
@@ -1293,7 +1322,7 @@ def _open_msfts(args, fh=None, packager=None):
     """Read the stream until the PAT and the first program's PMT are in;
     returns (fh, packager, objects so far). The packets before the first
     random access point lead the first object."""
-    fh = fh or _ts_input(args.ts)
+    fh = fh or _ts_input(args.ts, args)
     packager = packager or _msfts_packager(args)
     first = []
     while not packager.ready:
@@ -3306,11 +3335,11 @@ async def run(args):
 
 
 async def _open_ts(opener, args):
-    """opener(args) for --ts; an srt:// one off the loop, so a signal
-    ends the wait for its first bytes."""
-    if not is_srt_url(args.ts):
+    """opener(args) for --ts; an srt:// one or a file off the loop, so a
+    signal ends the wait for its first bytes."""
+    if not (is_srt_url(args.ts) or _ts_file(args.ts)):
         return opener(args)
-    fh = _ts_input(args.ts)
+    fh = _ts_input(args.ts, args)
     try:
         return await asyncio.get_running_loop().run_in_executor(
             None, opener, args, fh)
@@ -3335,14 +3364,14 @@ async def _connect_then_read(endpoints, args):
     input's PSI off the loop; (endpoints up, _open_msfts()). With
     --msfts-track or --pub-ns the PSI is left to _read_psi(). The
     sessions close on a failure."""
-    fh = _ts_input(args.ts)
+    fh = _ts_input(args.ts, args)
     try:
         up = await _open_endpoints(endpoints)
         if args.msfts_track is not None or args.pub_ns:
             return up, (fh, _msfts_packager(args), [])
         return up, await _InputThread().run(_open_msfts, args, fh)
     except BaseException:
-        if isinstance(fh, (UdpInput, SrtInput)):
+        if isinstance(fh, (UdpInput, SrtInput, PacedTsFile)):
             fh.close()
         await _close_endpoints(endpoints)
         raise
