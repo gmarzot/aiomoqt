@@ -6592,17 +6592,22 @@ def _resume_paused(track, wanted=False):
 
 # Track key -> task taking the Largest from a resume's REQUEST_OK.
 _resuming: dict = {}
+# Resume task -> SUBSCRIBEs waiting on it.
+_resume_waiters: dict = {}
 
 
 async def _resume_for(track, msg) -> None:
     """Resume a paused upstream for a forwarding SUBSCRIBE before it is
     answered, so its reply and joining FETCH resolve against the
     publisher's live Largest rather than the one at the pause or the
-    PUBLISH."""
-    if not track.paused or (msg.forward is not None and not msg.forward):
+    PUBLISH. A SUBSCRIBE that comes while that REQUEST_OK is awaited
+    waits for it too."""
+    if msg.forward is not None and not msg.forward:
         return
     task = _resuming.get(track.key)
     if task is None:
+        if not track.paused:
+            return
         paused_at = track.pause_largest
         pause_reply = track.pause_reply if paused_at is None else None
         reply = _resume_paused(track, wanted=True)
@@ -6614,14 +6619,20 @@ async def _resume_for(track, msg) -> None:
         task.add_done_callback(
             lambda t, k=track.key: _resuming.pop(k, None)
             if _resuming.get(k) is t else None)
-    # Objects the resume brings are held for this subscriber, whose
-    # filter resolves against the Largest the publisher reports.
+    # Objects the resume brings are held for these subscribers, whose
+    # filters resolve against the Largest the publisher reports, until
+    # the last of them stops waiting.
     track.attaching = True
+    _resume_waiters[task] = _resume_waiters.get(task, 0) + 1
     try:
         await asyncio.shield(task)
     finally:
-        track.attaching = False
-        track._ensure_drain()
+        left = _resume_waiters.pop(task) - 1
+        if left:
+            _resume_waiters[task] = left
+        else:
+            track.attaching = False
+            track._ensure_drain()
 
 
 async def _take_live_largest(track, reply, paused_at=None,
@@ -7457,7 +7468,8 @@ async def _relay_subscribe(session, msg):
         track.close()
         _drop_track((ns, msg.track_name), track)
         track = None
-    if track is not None and track.paused and track.upstream is not None:
+    if (track is not None and track.upstream is not None
+            and (track.paused or track.key in _resuming)):
         await _resume_for(track, msg)
         # It may have been replaced meanwhile.
         track = _tracks.get((ns, msg.track_name))
@@ -7985,7 +7997,7 @@ def _log_config_ignored(args) -> None:
     """One WARNING per --config key that names no flag."""
     for key in args.config_ignored:
         now = _RETIRED_KEYS.get(key)
-        hint = f" (now {now}); running at the default" if now else ""
+        hint = f" (now {now})" if now else ""
         logger.warning(f"RELAY: --config {args.config}: unknown key '{key}' "
                        f"ignored{hint}")
 
@@ -8113,7 +8125,8 @@ async def _offer_track(session, track, key, request_id=None):
     # The relay's Largest as it makes the offer: the reply's filter
     # resolves against it, as a SUBSCRIBE's does (§3.1.4).
     seen = track.largest
-    if track.paused and track.upstream is not None:
+    if track.upstream is not None and (track.paused
+                                       or track.key in _resuming):
         # As for a SUBSCRIBE: resume first, so the offer carries the
         # publisher's live Largest and the subscriber takes the fence.
         await _resume_for(track, SimpleNamespace(forward=1))
