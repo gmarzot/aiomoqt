@@ -882,8 +882,8 @@ def check_session_analytics_request(parser, args) -> None:
         try:
             request['reportInterval'] = a.report_interval_ms(interval)
         except ValueError:
-            parser.error('--session-analytics-request-interval: above 0 '
-                         'and finite, in whole ms')
+            parser.error('--session-analytics-request-interval: finite, '
+                         '1 ms or more (rounded to whole ms)')
     args.report_request = request
 
 
@@ -1000,7 +1000,8 @@ def check_analytics_request(parser, args) -> None:
     try:
         args.analytics_interval_ms = a.report_interval_ms(interval)
     except ValueError:
-        parser.error('--analytics-interval: above 0 and finite, in whole ms')
+        parser.error('--analytics-interval: finite, 1 ms or more '
+                     '(rounded to whole ms)')
     try:
         args.analytics_sets = (a.parse_sets(args.analytics_sets)
                                if args.analytics_sets is not None

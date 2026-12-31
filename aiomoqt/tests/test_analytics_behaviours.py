@@ -167,16 +167,16 @@ def test_report_request_flags(monkeypatch, capsys, tool):
              '--session-analytics-request: unknown qoe'),
             (['--session-analytics',
               '--session-analytics-request-interval', '0'],
-             '--session-analytics-request-interval: above 0'),
+             '--session-analytics-request-interval: finite, 1 ms or more'),
             (['--session-analytics',
               '--session-analytics-request-interval', '0.0004'],
-             '--session-analytics-request-interval: above 0'),
+             '--session-analytics-request-interval: finite, 1 ms or more'),
             (['--session-analytics',
               '--session-analytics-request-interval', 'nan'],
-             '--session-analytics-request-interval: above 0'),
+             '--session-analytics-request-interval: finite, 1 ms or more'),
             (['--session-analytics',
               '--session-analytics-request-interval', 'inf'],
-             '--session-analytics-request-interval: above 0')):
+             '--session-analytics-request-interval: finite, 1 ms or more')):
         with pytest.raises(SystemExit):
             _argv(monkeypatch, tool, url, *argv)
         assert error in capsys.readouterr().err

@@ -12512,8 +12512,8 @@ def _take_session_analytics(args) -> None:
     try:
         report_interval_ms(args.session_analytics_interval)
     except ValueError:
-        sys.exit("error: --session-analytics-interval must be above 0 and "
-                 "finite, in whole ms")
+        sys.exit("error: --session-analytics-interval must be finite, "
+                 "1 ms or more (rounded to whole ms)")
     _session_analytics = args.session_analytics
     _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets

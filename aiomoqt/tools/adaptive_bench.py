@@ -2929,8 +2929,8 @@ def parse_args():
         try:
             report_interval_ms(interval)
         except ValueError:
-            p.error("--viewer-session-analytics-interval: above 0 and "
-                    "finite, in whole ms")
+            p.error("--viewer-session-analytics-interval: finite, "
+                    "1 ms or more (rounded to whole ms)")
     if interval is None:
         args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 

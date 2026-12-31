@@ -109,8 +109,8 @@ def fill_namespace(namespace: str, reporter_id: str) -> str:
 
 
 def report_interval_ms(seconds: float) -> int:
-    """A report interval in seconds as reportInterval's whole ms;
-    ValueError unless it is finite and 1 ms or more."""
+    """A report interval in seconds as reportInterval's whole ms, rounded;
+    ValueError unless it is finite and rounds to 1 ms or more."""
     if not (math.isfinite(seconds) and round(seconds * 1000) >= 1):
         raise ValueError(f"report interval {seconds!r} s: needs a finite "
                          f"value of 1 ms or more")

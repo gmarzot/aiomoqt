@@ -819,9 +819,9 @@ def test_session_analytics_flags_are_off_by_default(monkeypatch):
     (['--mode', 'subs', '--viewer-session-analytics', 'follow',
       '--viewer-session-analytics-interval', '2'], 'serve or both'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
-      '--viewer-session-analytics-interval', '0.0001'], 'above 0'),
+      '--viewer-session-analytics-interval', '0.0001'], '1 ms or more'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
-      '--viewer-session-analytics-interval', 'nan'], 'above 0'),
+      '--viewer-session-analytics-interval', 'nan'], '1 ms or more'),
 ])
 def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)
