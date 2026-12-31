@@ -190,6 +190,52 @@ async def test_a_cancel_logs_info_only_while_the_session_is_open(use_quic):
     assert _cancels(records, logging.INFO) == open_info
 
 
+def _left(records, level):
+    return [m for m in records.at(level)
+            if m.startswith("TRACK: ") and " left" in m]
+
+
+@pytest.mark.asyncio
+async def test_request_ends_just_before_a_wt_close_log_under_it():
+    """A WT client ending its request streams just before it closes, as
+    one leaving does: the server logs their cancels and each track's
+    last-subscriber line at DEBUG, under the close line."""
+    port = _BASE_PORT + 8
+    server = _server(port, False)
+    peer = asyncio.get_running_loop().create_future()
+    server.register_session_handler(
+        lambda s: peer.done() or peer.set_result(s))
+    handle = await server.serve()
+    try:
+        with _captured(logging.DEBUG) as records:
+            client = MOQTClient("localhost", port, path="/", use_quic=False,
+                                verify_tls=False, supported_drafts=18)
+            async with client.connect() as session:
+                await session.client_session_init()
+                pub = await asyncio.wait_for(peer, 5)
+                tracks = []
+                for name in ("a", "b"):
+                    PublishedTrack(pub, namespace="log/contract",
+                                   trackname=name, object_size=100,
+                                   group_size=10, rate=50).attach()
+                    tracks.append(SubscribedTrack(session, "log/contract",
+                                                  name))
+                    await tracks[-1].subscribe(timeout=5)
+                for t in tracks:
+                    t.unsubscribe()
+                await asyncio.sleep(0.02)
+            await _until(lambda: pub._close_err is not None)
+            await asyncio.sleep(pub.REQUEST_END_HOLD_S * 2)
+    finally:
+        handle.close()
+    assert not _cancels(records, logging.INFO), _cancels(records,
+                                                          logging.INFO)
+    assert not _left(records, logging.INFO), _left(records, logging.INFO)
+    assert len(_cancels(records, logging.DEBUG)) >= 2
+    assert _left(records, logging.DEBUG) == [
+        "TRACK: last subscriber left — idling"] * 2
+
+
 @_TRANSPORTS
 @pytest.mark.asyncio
 async def test_trace_shows_a_request_stream_fin_apart_from_its_length(

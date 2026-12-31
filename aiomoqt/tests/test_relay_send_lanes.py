@@ -599,6 +599,39 @@ async def test_a_relay_lane_has_a_byte_bound_only_without_a_deadline(
     lane.stop()
 
 
+@pytest.mark.parametrize("capped", [False, True], ids=["late", "capped"])
+async def test_a_shed_logs_the_bytes_held_at_it(monkeypatch, caplog, capped):
+    """The shed's WARNING gives what the lane held as it shed, by time or
+    at its byte cap."""
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    monkeypatch.setattr(relay, "_lanes", set())
+    monkeypatch.setattr(relay, "_lane_due", [])
+    item = relay._item(1, True, 0, 0, b"x" * 1000, None, 128, None, None,
+                       born=0.0)
+    cost = item[1]
+    if capped:
+        monkeypatch.setattr(relay, "LANE_BYTES", 3 * cost)
+        monkeypatch.setattr(relay._RelayLane, "_budget_cut", True)
+    track = relay._RelayedTrack(((b"ns",), b"t"))
+    d = track.add_downstream(_Fake(blocked=True), 1, 1)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: 500})
+    lane = track._lane(d)
+    lane._oldest_born = lambda: 0.0
+    for oid in range(3):
+        lane.offer(relay._item(1, True, 0, oid, b"x" * 1000, None, 128, None,
+                               None, born=0.1 * oid))
+    assert not lane.sheds
+    lane.late = True
+    lane.offer(relay._item(1, True, 0, 3, b"x" * 1000, None, 128, None, None,
+                           born=2.0))
+    assert lane.sheds == 1
+    (line,) = [r.getMessage() for r in caplog.records
+               if "resetting groups" in r.getMessage()]
+    assert f", {4 * cost} bytes held: resetting groups below 2" in line, line
+    lane.stop()
+    track.close()
+
+
 async def test_lanes_over_the_budget_go_back_to_lane_bytes_until_clear(
         monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
@@ -770,7 +803,7 @@ def test_the_deployed_relay_config_parses():
     if not path.exists():
         pytest.skip("source tree only")
     args = relay.parse_args(["--config", str(path)])
-    assert args.lag_limit == relay.LAG_LIMIT_S
+    assert args.max_queue_age == relay.MAX_QUEUE_AGE_MS
 
 
 # -- write-through from offer() -----------------------------------------

@@ -29,7 +29,7 @@ TOOLS = [
 ]
 
 EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
-            "agent_example", "a2a_example"]
+            "agent_example", "a2a_example", "mcp_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {

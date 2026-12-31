@@ -121,13 +121,18 @@ class SubgroupFanout:
     to their lanes."""
 
     __slots__ = ("key", "pending", "outsiders", "variants", "ver", "lo",
-                 "never")
+                 "never", "recheck", "gid")
 
     def __init__(self, key, pending=()):
         self.key = key
-        # Ready at the subgroup's first object; each joins once its lane
-        # has opened the stream.
-        self.pending = pending
+        # id(d) -> d: ready at the subgroup's first object; each joins once
+        # its lane has opened the stream.
+        self.pending = {id(d): d for d in pending}
+        # id(d) -> d: candidates (outsiders, for datagrams) to check before
+        # the next object; the rest wait for their lane to go idle.
+        self.recheck = dict(self.pending)
+        # Datagrams: the group whose first object checked every outsider.
+        self.gid = None
         # id(d) -> d: the subscribers its objects are offered to.
         self.outsiders: dict = {}
         self.variants: dict = {}
@@ -183,6 +188,10 @@ class FanoutTrack:
 
     log = logger
     prefix = "TRACK: "
+    # id(session) -> {id(d): d}: its candidates pending in a fanout or
+    # waiting to join the datagram fanout; entries may be stale. Made on
+    # first use.
+    _fanout_cands = None
 
     def __init__(self):
         # id(session) -> bytes written to its streams of the track.
@@ -238,6 +247,89 @@ class FanoutTrack:
     def _fanout_form(self, key, candidates) -> None:
         if len(candidates) >= FANOUT_MIN:
             self._fanouts[key] = SubgroupFanout(key, candidates)
+            for d in candidates:
+                self._fanout_cand(d)
+
+    def _fanout_cand(self, d) -> None:
+        cands = self._fanout_cands
+        if cands is None:
+            cands = self._fanout_cands = {}
+        mine = cands.get(id(d.session))
+        if mine is None:
+            cands[id(d.session)] = {id(d): d}
+        else:
+            mine[id(d)] = d
+
+    def _fanout_wait(self, fo, d) -> None:
+        """Check candidate `d` again once its lane has gone idle: until
+        then it cannot have caught up. With no lane yet, at the next
+        object."""
+        lane = d.lane
+        if lane is None:
+            fo.recheck[id(d)] = d
+            return
+        self._fanout_cand(d)
+        if lane.on_idle is None:
+            lane.on_idle = self._fanout_idle
+
+    def _fanout_idle(self, lane) -> None:
+        """A waiting candidate's lane has gone idle: check its session's
+        candidates before the next object."""
+        lane.on_idle = None
+        cands = self._fanout_cands
+        mine = cands.get(id(lane.session)) if cands else None
+        if not mine:
+            return
+        dg = self._fanout_dg
+        for i, d in list(mine.items()):
+            found = False
+            for fo in self._fanouts.values():
+                if i in fo.pending:
+                    fo.recheck[i] = d
+                    found = True
+            if dg is not None and i in dg.outsiders:
+                dg.recheck[i] = d
+                found = True
+            if not found:
+                del mine[i]
+        if not mine:
+            del cands[id(lane.session)]
+
+    def _fanout_ds_changed(self, added=None, removed=()) -> None:
+        """`downstream` gained `added` or lost `removed`: bump _ds_ver,
+        bringing along the fanouts that were in step with it."""
+        was = self._ds_ver
+        self._ds_ver = was + 1
+        for fo in self._fanouts.values():
+            if fo.ver == was:
+                self._fanout_delta(fo, added, removed)
+        fo = self._fanout_dg
+        if fo is not None and fo.ver == was:
+            self._fanout_delta(fo, added, removed)
+        cands = self._fanout_cands
+        if cands:
+            for d in removed:
+                mine = cands.get(id(d.session))
+                if mine is not None:
+                    mine.pop(id(d), None)
+                    if not mine:
+                        del cands[id(d.session)]
+
+    def _fanout_delta(self, fo, added, removed) -> None:
+        if added is not None:
+            fo.outsiders[id(added)] = added
+            if fo.key is DATAGRAMS:
+                fo.recheck[id(added)] = added
+        for d in removed:
+            i = id(d)
+            m = self._fanout_members.get((id(d.session), *fo.key))
+            if m is not None and m.d is d:
+                self._fanout_leave(m, "gone")
+            fo.outsiders.pop(i, None)
+            fo.pending.pop(i, None)
+            fo.recheck.pop(i, None)
+            fo.never.discard(i)
+        fo.ver = self._ds_ver
 
     def _fanout_next_object(self, loc, key, payload, exts, born, encoded,
                             forms):
@@ -317,23 +409,37 @@ class FanoutTrack:
                 if out.pop(id(m.d), None) is None:
                     self._fanout_leave(m, "gone")
         fo.outsiders = out
-        fo.pending = [d for d in fo.pending if id(d) in out]
+        pending = fo.pending
+        for i in [i for i in pending if i not in out]:
+            del pending[i]
+            fo.recheck.pop(i, None)
         fo.never.intersection_update(out)
+        if fo.key is DATAGRAMS:
+            fo.gid = None
 
     def _fanout_join(self, fo, loc) -> None:
         """Before object `loc`: add the candidates whose lane has written
-        the subgroup so far; drop those that can no longer join."""
-        waiting = []
-        for d in fo.pending:
+        the subgroup so far; drop those that can no longer join. Only
+        those new or whose lane has gone idle since are checked."""
+        check = fo.recheck
+        if not check:
+            return
+        fo.recheck = {}
+        pending = fo.pending
+        for i, d in check.items():
+            if i not in pending:
+                continue
             if self._fanout_ready(d, loc, fo.key):
+                del pending[i]
                 skey = (id(d.session), *fo.key)
                 entry = self._streams.get(skey)
                 # None: its stream was stopped or reset.
                 if entry is not None:
                     self._fanout_add(fo, d, d.lane, skey, entry)
-            elif not d.lane.idle:
-                waiting.append(d)
-        fo.pending = waiting
+            elif d.lane.idle:
+                del pending[i]
+            else:
+                self._fanout_wait(fo, d)
 
     def _fanout_add(self, fo, d, lane, skey, entry) -> bool:
         """`d`'s open stream into the variant its header's encoding state
@@ -372,10 +478,25 @@ class FanoutTrack:
         hist.append(m)
 
     def _fanout_dgram_join(self, fo, loc) -> None:
-        """Before datagram object `loc`: add the outsiders that can join."""
-        for d in list(fo.outsiders.values()):
-            if id(d) not in fo.never and self._fanout_ready(d, loc, fo.key):
+        """Before datagram object `loc`: add the outsiders that can join.
+        A group's first object checks them all; later ones those new, left
+        or whose lane has gone idle since."""
+        if loc[0] != fo.gid:
+            fo.gid = loc[0]
+            check = list(fo.outsiders.values())
+        elif fo.recheck:
+            check = list(fo.recheck.values())
+        else:
+            return
+        fo.recheck = {}
+        outsiders, never = fo.outsiders, fo.never
+        for d in check:
+            if id(d) in never or id(d) not in outsiders:
+                continue
+            if self._fanout_ready(d, loc, fo.key):
                 self._fanout_add_dgram(fo, d)
+            else:
+                self._fanout_wait(fo, d)
 
     def _fanout_add_dgram(self, fo, d) -> None:
         """`d`'s datagrams into the variant of its profile and alias; a
@@ -503,6 +624,8 @@ class FanoutTrack:
         if v.last is not None:
             m.header.advance(v.last)
         m.fanout.outsiders[id(m.d)] = m.d
+        if m.fanout.key is DATAGRAMS:
+            m.fanout.recheck[id(m.d)] = m.d
         self._fanout_sent(m.d, v.objects - m.objects0, v.payload - m.payload0)
         # Kept only for the marks: no links back to the track.
         m.d = m.lane = m.fanout = None
@@ -532,8 +655,15 @@ class FanoutTrack:
         for m in self._fanout_hist.get(sk, ()):
             if m.leave_n is None:
                 self._fanout_leave(m, why)
-        for fo in self._fanouts.values():
-            fo.pending = [d for d in fo.pending if id(d.session) != sk]
+        mine = self._fanout_cands.pop(sk, None) if self._fanout_cands else None
+        if mine:
+            dg = self._fanout_dg
+            for i, d in mine.items():
+                for fo in self._fanouts.values():
+                    fo.pending.pop(i, None)
+                    fo.recheck.pop(i, None)
+                if dg is not None and i in dg.outsiders:
+                    dg.recheck[i] = d
 
     def _fanout_end_all(self, why) -> int:
         """End every fanout of the track; returns how many ended."""
@@ -544,6 +674,8 @@ class FanoutTrack:
             self._fanout_close(fo, why)
         self._fanouts.clear()
         self._fanout_dg = None
+        if self._fanout_cands:
+            self._fanout_cands.clear()
         return len(ended)
 
     def _fanout_oldest(self, sid, hist, tx_bytes, lo):

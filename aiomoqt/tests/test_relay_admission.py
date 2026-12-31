@@ -1,9 +1,11 @@
-"""aiomoqt-relay admission: at --max-subscribers a session's
-first SUBSCRIBE is refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16) and a
-Retry Interval, leaving no state. Sessions already subscribed keep receiving and
-may add tracks; the watchdog's probe is never refused."""
+"""aiomoqt-relay admission: at --max-subscribers, or while its event loop is
+saturated, a session's first SUBSCRIBE is refused with EXCESSIVE_LOAD
+(INTERNAL_ERROR at d16) and a Retry Interval, leaving no state. Sessions
+already subscribed keep receiving and may add tracks; the watchdog's probe is
+never refused."""
 import asyncio
 import contextlib
+import logging
 import subprocess
 import sys
 import threading
@@ -14,6 +16,7 @@ import pytest
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.tools import moq_interop_relay as relay
+from aiomoqt.tools import relay_status
 from aiomoqt.track import PublishedTrack, SubscribedTrack
 from aiomoqt.types import MOQTRequestError
 from aiomoqt.utils.workers import retry_wait
@@ -50,6 +53,20 @@ def _reset(monkeypatch):
     _clear_relay()
     yield
     _clear_relay()
+
+
+@pytest.fixture
+def lag(monkeypatch):
+    """The relay's loop-lag timer, not running: the test sets its
+    samples."""
+    timer = relay_status.LoopLag()
+    monkeypatch.setattr(relay, "_loop_lag", timer)
+    monkeypatch.setattr(relay, "_saturated_now", False)
+    return timer
+
+
+def _lagging(timer, seconds):
+    timer.samples.extend([seconds] * relay.SATURATED_SAMPLES)
 
 
 @contextlib.asynccontextmanager
@@ -191,6 +208,81 @@ async def test_watchdog_probe_is_never_refused(monkeypatch, use_quic):
         await sub.subscribe(ns, "probe", wait_response=True)
         assert relay._admission_refused == 0
         assert relay._subscriber_sessions() == 1
+
+
+@requires_certs
+@_TRANSPORTS
+@_DRAFTS
+async def test_saturated_relay_refuses_new_subscribers_until_it_recovers(
+        lag, draft, use_quic):
+    async with _relay(_port(5, draft, use_quic), draft, use_quic) as connect:
+        await _publisher(connect, ["a", "b"])
+        viewer = await connect()
+        _, got_a = await _counted(viewer, "a")
+        await _grows(got_a)
+        _lagging(lag, 1.5)
+        late = await connect()
+        baseline = sizes(late)
+        with pytest.raises(MOQTRequestError) as refused:
+            await late.subscribe(_NS, "a", wait_response=True)
+        _assert_refused(refused.value, draft)
+        assert await settled(late, baseline) == {}
+        # A session already subscribed keeps receiving and adds a track.
+        _, got_b = await _counted(viewer, "b")
+        await _grows(got_a)
+        await _grows(got_b)
+        # Under a second late, still over the low mark.
+        _lagging(lag, 0.5)
+        with pytest.raises(MOQTRequestError) as refused:
+            await late.subscribe(_NS, "a", wait_response=True)
+        _assert_refused(refused.value, draft)
+        _lagging(lag, 0.1)
+        _, got = await _counted(late, "a")
+        await _grows(got)
+        assert relay._admission_refused == 2 and not relay._saturated_now
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_saturated_relay_never_refuses_the_watchdog_probe(lag,
+                                                                use_quic):
+    draft = 22
+    port = _port(6, draft, use_quic)
+    _lagging(lag, 5.0)
+    async with _relay(port, draft, use_quic) as connect:
+        await _publisher(connect, ["a"])
+        assert await relay._self_probe("localhost", port, use_quic, draft,
+                                       5.0)
+        with pytest.raises(MOQTRequestError):
+            await (await connect()).subscribe(_NS, "a", wait_response=True)
+    assert relay._admission_refused == 1 and relay._saturated_now
+
+
+def test_saturation_is_the_median_lag_with_hysteresis(lag, caplog):
+    caplog.set_level(logging.INFO, logger="aiomoqt.relay")
+    assert not relay._saturated()
+    _lagging(lag, 0.0)
+    # One long pass is not saturation.
+    lag.samples.append(5.0)
+    assert not relay._saturated()
+    lag.samples.extend([1.2, 1.2])
+    assert relay._saturated()
+    _lagging(lag, 0.3)
+    assert relay._saturated()
+    _lagging(lag, 0.2)
+    assert not relay._saturated()
+    lines = [r.getMessage() for r in caplog.records
+             if "event loop" in r.getMessage()]
+    assert lines == [
+        "RELAY: event loop 1.20 s late: refusing new subscribers with "
+        "EXCESSIVE_LOAD",
+        "RELAY: event loop 0.20 s late: admitting new subscribers"], lines
+
+
+def test_no_loop_lag_timer_is_never_saturated(monkeypatch):
+    monkeypatch.setattr(relay, "_loop_lag", None)
+    monkeypatch.setattr(relay, "_saturated_now", False)
+    assert not relay._saturated()
 
 
 # -- reporting and flags ---------------------------------------------

@@ -23,7 +23,7 @@ _NS = (b"live",)
 @pytest.fixture(autouse=True)
 def fresh_budget(monkeypatch):
     monkeypatch.setattr(relay, "_budget", relay._CacheBudget())
-    monkeypatch.setattr(relay, "_lag_limit", 5.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 5.0)
 
 
 def _track(name, upstream=None):
@@ -211,11 +211,11 @@ def test_the_budget_takes_first_from_tracks_above_their_floor(monkeypatch):
     assert relay._budget.bytes <= relay.CACHE_BUDGET_BYTES
 
 
-def test_the_floor_is_at_least_the_lag_limit_plus_a_group(monkeypatch):
+def test_the_floor_is_at_least_the_max_queue_age_plus_a_group(monkeypatch):
     t = _track("video")
     _video(t, 9)                 # 16.x s held, 2 s groups
     assert t._above_floor()
-    monkeypatch.setattr(relay, "_lag_limit", 15.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 15.0)
     assert not t._above_floor()
 
 

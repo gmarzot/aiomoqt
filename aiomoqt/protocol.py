@@ -2137,14 +2137,46 @@ class _MOQTSessionMixin:
         self._retire_published_alias(request_id)
         if not replies_pending:
             self._publish_done_handlers.pop(request_id, None)
-        # The close line covers requests the close ends.
-        (logger.debug if self._close_err is not None else logger.info)(
-            "MOQT: request %s cancelled by %s", request_id, why)
+        self._log_request_end(logger, "MOQT: request %s cancelled by %s",
+                              request_id, why)
         if cb is not None:
             try:
                 cb(request_id)
             except Exception:
                 logger.debug("MOQT: request-cancel handler raised", exc_info=True)
+
+    # A WT peer leaving ends its request streams just before the session
+    # close; lines about them wait this long for a close that covers them.
+    REQUEST_END_HOLD_S = 0.1
+    # Lines waiting for it, oldest first: (logger, msg, args).
+    _held_lines: Optional[deque] = None
+
+    def _log_request_end(self, log: logging.Logger, msg: str,
+                         *args: Any) -> None:
+        """A request ended by the peer: INFO, or DEBUG when the session's
+        close line covers it. On WT the line waits REQUEST_END_HOLD_S for
+        that close."""
+        if self._close_err is not None:
+            log.debug(msg, *args)
+        elif not self._is_wt:
+            log.info(msg, *args)
+        else:
+            if self._held_lines is None:
+                self._held_lines = deque()
+            self._held_lines.append((log, msg, args))
+            self._call_later(self.REQUEST_END_HOLD_S, self._release_held_line)
+
+    def _release_held_line(self) -> None:
+        """The oldest held line, no close having come: INFO."""
+        if self._held_lines:
+            log, msg, args = self._held_lines.popleft()
+            log.info(msg, *args)
+
+    def _release_held_lines(self) -> None:
+        """Every held line, under the close line: DEBUG."""
+        held, self._held_lines = self._held_lines, None
+        for log, msg, args in held or ():
+            log.debug(msg, *args)
 
     def register_stream_end_handler(self, track_alias: int,
                                     callback: Callable) -> None:
@@ -4246,6 +4278,7 @@ class _MOQTSessionMixin:
         if self._credit_recheck is not None:
             self._credit_recheck.cancel()
             self._credit_recheck = None
+        self._release_held_lines()
         timers, self._timers = self._timers, None
         for handle in (timers or {}).values():
             handle.cancel()
@@ -6591,13 +6624,22 @@ class _MOQTSessionMixin:
         message = RequestUpdate(request_id=request_id,
                                 existing_request_id=existing_request_id,
                                 parameters=params)
-        sub = next((m for m in self._subscriptions.get(existing_request_id, ())
-                    if isinstance(m, Subscribe)), None)
+        held = self._subscriptions.get(existing_request_id, ())
+        sub = next((m for m in held if isinstance(m, (Subscribe, Publish))),
+                   None)
         if sub is not None:
-            lf = params.get(ParamType.LOCATION_FILTER, self._sent_filter(sub))
+            if isinstance(sub, Subscribe):
+                lf, order = self._sent_filter(sub), sub.group_order
+            else:
+                # A PUBLISH this end accepted (d20+).
+                lf = self._accepted_filter(held)
+                order = ((sub.parameters or {}).get(ParamType.GROUP_ORDER)
+                         or sub.group_order)
+                if ParamType.LOCATION_FILTER in params:
+                    held[1:] = [message]
+            lf = params.get(ParamType.LOCATION_FILTER, lf)
             self._register_fill(request_id, existing_request_id, params, lf,
-                                sub.group_order,
-                                params.get(ParamType.FORWARD))
+                                order, params.get(ParamType.FORWARD))
         if self._profile.control_uni_pair:
             sid = self._bidi_streams.get(existing_request_id)
             unbound = (self._unbound_updates or {}).get(existing_request_id)
@@ -6647,6 +6689,8 @@ class _MOQTSessionMixin:
                                   request_msg.request_id)
             self._bind_track_alias(alias, request_msg.request_id)
         if self._profile.publish_ok_expires_only:
+            # Held like a SUBSCRIBE of ours, for request_update()'s fills.
+            self._subscriptions[request_msg.request_id] = [request_msg]
             message = PublishOk(request_id=request_msg.request_id,
                                 parameters=dict(parameters or {}))
             self._send_reply(request_msg.request_id, message)
@@ -6716,6 +6760,16 @@ class _MOQTSessionMixin:
             return msg.location_filter
         return LocationFilter.from_subscription_filter(
             msg.filter_type, msg.start_group, msg.start_object, msg.end_group)
+
+    @staticmethod
+    def _accepted_filter(held: list) -> Optional[LocationFilter]:
+        """The Location Filter of a PUBLISH this end accepted: the last
+        REQUEST_UPDATE of ours that set one, else the PUBLISH's own."""
+        for m in reversed(held):
+            lf = (m.parameters or {}).get(ParamType.LOCATION_FILTER)
+            if lf is not None:
+                return lf
+        return None
 
     def _register_fill(self, request_id: int, subscription: int,
                        params: Dict[int, Any],

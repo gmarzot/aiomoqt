@@ -125,7 +125,9 @@ the catalog and answers request tracks, through a relay (`attach(session)`) or d
 dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
 skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
 stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
-`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host.
+`python -m aiomoqt.examples.mcp_example` runs both around `examples/mcp_stdio_server.py`, a
+stdlib-only stdio server, and exits non-zero unless its three acts pass. Namespaces are tuples
 of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
 not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
 client scope.
@@ -229,8 +231,10 @@ SIGUSR1.
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
-  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
-  `SubscribedTrack.resubscribe`, or `sub_media --on-done resubscribe`; `--upstream-resubscribe`
-  for the relay's own upstream subscriptions);
+  is ended with TOO_FAR_BEHIND once its oldest unsent live object is `--max-queue-age`
+  (5000 ms) old, or past 4 MiB with `--max-queue-age 0` or while the lanes are over
+  `--cache-bytes` (to come back, set `SubscribedTrack.resubscribe`, or
+  `sub_media --on-done resubscribe`; `--upstream-resubscribe` for the relay's own upstream
+  subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.

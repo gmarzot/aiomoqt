@@ -133,7 +133,7 @@ follows the `reportRequest` in a client's reports on its own track
   `outbound-track`, `inbound-track` and `subscription` those named; other
   names are ignored. Without it, as `--session-analytics-sets` sets.
 - `reportInterval` (ms): used when longer than
-  `--session-analytics-interval`, never when shorter.
+  `--session-analytics-interval` (seconds), never when shorter.
 - `deltaReports` is ignored: every report is complete.
 - `{}` withdraws the request; a report without one keeps it. A value that
   is not a JSON map is ignored, with one DEBUG line per session.

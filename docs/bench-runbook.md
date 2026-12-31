@@ -533,7 +533,7 @@ the banner says so. A clock that drifts during the run still leaks in.
 load_sim, loopback_bench, the sub and join examples) puts OBJECT_ and
 SUBGROUP_DELIVERY_TIMEOUT in each viewer's SUBSCRIBE, as a player stating
 its budget does: an overloaded relay sheds what is late instead of
-carrying the viewer to its `--lag-limit`. What it
+carrying the viewer to its `--max-queue-age`. What it
 drops is reported apart from loss: a `shed` column per row, and a `Shed:`
 summary line (objects, whole groups skipped, streams reset with
 DELIVERY_TIMEOUT). adaptive_bench still counts a viewer with objects shed

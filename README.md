@@ -234,11 +234,40 @@ aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_
 aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
 ```
 
+**MCP demo.** `python -m aiomoqt.examples.mcp_example` runs an unmodified stdio MCP server ([`mcp_stdio_server.py`](aiomoqt/examples/mcp_stdio_server.py), standard library only), two stdio hosts and an in-process relay, and prints three acts: a tool call sent before the server exists, answered once the bridge starts; two hosts that both send JSON-RPC id 1 with the same progress token and each get only their own progress; and a client that drops its session mid-call, reconnects and gets what it missed by a fill from where it stopped, with the call run once. It exits non-zero unless every act produced what it should. The same with a relay and a bridge of your own, in three terminals:
+
+```bash
+aiomoqt-relay --port 4443 --cert certs/cert.pem --key certs/key.pem
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id demo -- python -m aiomoqt.examples.mcp_stdio_server
+python -m aiomoqt.examples.mcp_example https://localhost:4443 -k
+```
+
+Existing programs work the same way. The reference time server behind the bridge, with the MCP Inspector CLI as the host:
+
+```bash
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id time -- uvx mcp-server-time
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time --method tools/list
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time \
+    --method tools/call --tool-name get_current_time --tool-arg timezone=UTC
+```
+
 aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
 
 ### A2A over MoQT (alpha, experimental)
 
-`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5 (-02 is current; the sections aiomoqt implements are unchanged from -01), on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay; a relay of your own keeps task state for late joiners with `aiomoqt-relay --active-tracks 'pace/dialogs/*/*/a2a/task'`.
+`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5 (-02 is current; the sections aiomoqt implements are unchanged from -01), on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay: one task that completes, then one the client cancels.
+
+The same demo with one role per terminal, through a relay of your own:
+
+```bash
+aiomoqt-relay --quic --port 4443 --cert certs/cert.pem --key certs/key.pem \
+    --active-tracks 'pace/dialogs/*/*/a2a/task'
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role worker
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role watcher
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role client
+```
+
+Without `--quic` the relay serves WebTransport and the URL is `https://localhost:4443`. The watcher can start before, during or after the client's run, while the worker is up: it gets each Task as it stands, then the updates up to COMPLETED and CANCELED. `--active-tracks` is what makes that true: the relay keeps the task tracks flowing and holds their latest state. Without it GetTask returns the task's first state and a late watcher is sent every update from the start. The worker serves each task id once: restart it, or pass the client and the watcher another `--task-id`. Each role exits non-zero if it did not see both tasks end as expected.
 
 ## Media
 
@@ -386,6 +415,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.server_example` | WebTransport origin |
 | `examples.agent_example` | an `aiomoqt.agent` writer and bounded reader over one loopback connection |
 | `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
+| `examples.mcp_example` | a stdio MCP server, two hosts and one relay through the stdio bridges (experimental) |
 
 Common options across the pub, sub and join examples: `-N/--namespace`, `-T/--trackname`, `--draft`, `-d/--debug`, `--keylogfile`, `--delivery-timeout MS` (the sub and join examples ask for it in their SUBSCRIBE, the sub example with `-T`; the pub example sets it as its track's Track Properties); the URL's path selects the endpoint.
 
@@ -416,7 +446,7 @@ python -m aiomoqt.tools.moq_interop_client -l                                   
 
 `aiomoqt-relay` (module `moq_interop_relay`, also installed as `moq-interop-relay`) is a MoQT relay built on aiomoqt, serving raw QUIC and WebTransport at drafts 16 to 22. It forwards objects from an upstream publisher to downstream subscribers, fans one upstream subscription out to several subscribers, serves both publish flows (`PUBLISH_NAMESPACE` and bare `PUBLISH`), offers `PUBLISH` to `SUBSCRIBE_TRACKS` subscribers, and dials upstream origins with `--upstream`. A recent-object cache answers standalone and joining FETCH. It is bounded by memory, with no group count limit: `--cache-bytes` (default 256 MiB) across all tracks and an eighth of it per track. Past the budget the least recently used track loses its oldest group, taken first from tracks holding more than their newest 10 s, and past the budget plus an eighth of it the largest live group goes uncached. Cache and send lanes charge each object its payload, its properties and about 224 bytes of record overhead. A late subscriber starts at the live edge. For `--startup-hold` seconds after start (default 2, 0 = off), a SUBSCRIBE for a track no publisher serves yet waits for one, so viewers that reconnect after a restart before their publishers are answered, not refused. It runs the public relay at `aiomoqt-relay.marzresearch.net`, and a moq-test conformance client and the interop runner test against it.
 
-Limits: authorization only with `--auth-key` (SETUP and, from d16, each request), and per-address limits only with `--guard` (see [Scaling and admission](#scaling-and-admission)); each subscriber's send lane sheds once its oldest unsent live object, counting what its streams still hold in the transport, is past its deadline (its delivery timeout, else `--lag-limit`), and by bytes (4 MiB) only with no deadline (`--lag-limit 0` and no delivery timeout) or for those furthest behind while the lanes together hold more than `--cache-bytes`. A subscriber with a delivery timeout loses whole groups, their streams reset; one with none loses nothing: its subscription ends with TOO_FAR_BEHIND at `--lag-limit` behind, default 5 s, or past 4 MiB (`sub_media --on-done resubscribe` then subscribes again, and `--upstream-resubscribe` does so for the relay's own upstream subscriptions). A lane that completes no write for 10 s logs one `lane stalled` WARNING; upstream Forward State is raised for a viewer and lowered once no viewer has forwarded the track for `--pause-after` seconds (default 60, 0 = never), except for `--active-tracks` matches; a subscriber's objects older than its OBJECT_DELIVERY_TIMEOUT (the smaller of the publisher's and the subscriber's) or the track's MAX_CACHE_DURATION, or with only a SUBGROUP_DELIVERY_TIMEOUT its live objects older than `--lag-limit`, are dropped, the subgroup reset with DELIVERY_TIMEOUT and the rest of the group skipped; past MAX_CACHE_DURATION a cached object is not served and a FETCH for it goes upstream. Written in Python, it carries less traffic than the Rust and C++ relays. Because the relay re-encodes everything it forwards, a conformance client checking those objects is checking aiomoqt's encoder, not merely its routing.
+Limits: authorization only with `--auth-key` (SETUP and, from d16, each request), and per-address limits only with `--guard` (see [Scaling and admission](#scaling-and-admission)); each subscriber's send lane sheds once its oldest unsent live object, counting what its streams still hold in the transport, is past its deadline (its delivery timeout, else `--max-queue-age`), and by bytes (4 MiB) only with no deadline (`--max-queue-age 0` and no delivery timeout) or for those furthest behind while the lanes together hold more than `--cache-bytes`. A subscriber with a delivery timeout loses whole groups, their streams reset; one with none loses nothing: its subscription ends with TOO_FAR_BEHIND once its oldest unsent live object is `--max-queue-age` old, default 5000 ms, or, with `--max-queue-age 0` or while the lanes are over `--cache-bytes`, past 4 MiB (`sub_media --on-done resubscribe` then subscribes again, and `--upstream-resubscribe` does so for the relay's own upstream subscriptions). A lane that completes no write for 10 s logs one `lane stalled` WARNING; upstream Forward State is raised for a viewer and lowered once no viewer has forwarded the track for `--pause-after` seconds (default 60, 0 = never), except for `--active-tracks` matches; a subscriber's objects older than its OBJECT_DELIVERY_TIMEOUT (the smaller of the publisher's and the subscriber's) or the track's MAX_CACHE_DURATION, or with only a SUBGROUP_DELIVERY_TIMEOUT its live objects older than `--max-queue-age`, are dropped, the subgroup reset with DELIVERY_TIMEOUT and the rest of the group skipped; past MAX_CACHE_DURATION a cached object is not served and a FETCH for it goes upstream. Written in Python, it carries less traffic than the Rust and C++ relays. Because the relay re-encodes everything it forwards, a conformance client checking those objects is checking aiomoqt's encoder, not merely its routing.
 
 ```bash
 aiomoqt-relay --port 4443 \
@@ -550,7 +580,7 @@ aiopquic:  0.8.0rc7 (~/.venv/lib/python3.14/site-packages/aiopquic) [2026-12-25 
 ## Limitations
 
 - **`relay_probe --relays-file` and `tests/relays.json` use different schemas.** The probe expects a top-level array of `{id, name, endpoints:[{url}]}`; the interop catalog is `{relays:[{name, urls:{...}, drafts:[...]}]}`. Use `--url` for single-endpoint probes until the loader accepts both.
-- **`aiomoqt-relay` authorizes only with `--auth-key` and limits clients per address only with `--guard`**; a subscriber with a delivery timeout that falls behind it loses whole groups, and one without is ended with TOO_FAR_BEHIND at `--lag-limit`. One session holds at most `--max-namespaces-per-session` (256) namespace requests and `--max-subscriptions-per-session` (1024) SUBSCRIBEs; more are refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16). Its cache budget (`--cache-bytes`) never drops a subscribed track's live group, so live groups can exceed it by up to an eighth of it before the largest is dropped from the cache. See [aiomoqt-relay](#aiomoqt-relay).
+- **`aiomoqt-relay` authorizes only with `--auth-key` and limits clients per address only with `--guard`**; a subscriber with a delivery timeout that falls behind it loses whole groups, and one without is ended with TOO_FAR_BEHIND at `--max-queue-age`. One session holds at most `--max-namespaces-per-session` (256) namespace requests and `--max-subscriptions-per-session` (1024) SUBSCRIBEs; more are refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16). Its cache budget (`--cache-bytes`) never drops a subscribed track's live group, so live groups can exceed it by up to an eighth of it before the largest is dropped from the cache. See [aiomoqt-relay](#aiomoqt-relay).
 
 ## Contributing
 

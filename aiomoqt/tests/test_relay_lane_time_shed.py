@@ -6,6 +6,7 @@ the deadline, never per object."""
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections import defaultdict
 from types import SimpleNamespace
@@ -411,7 +412,8 @@ async def test_the_shed_warning_states_the_time_behind(lanes, caplog):
     warn = [r.getMessage() for r in caplog.records
             if r.levelno == logging.WARNING and "resetting" in r.getMessage()]
     assert len(warn) == 1, warn
-    assert " s behind (deadline 5.0 s), " in warn[0], warn[0]
+    assert re.search(r"queue age \d+ ms \(delivery timeout 5000 ms\), ",
+                     warn[0]), warn[0]
     assert "bytes held: resetting groups below " in warn[0], warn[0]
     assert warn[0].startswith("RELAY: sub "), warn[0]
 
@@ -521,7 +523,7 @@ def _clear_relay():
 async def test_a_viewer_keeping_up_on_two_tracks_sheds_neither(
         use_quic, monkeypatch):
     # A short deadline the viewer stays well inside.
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
     _clear_relay()
     port = _BASE_PORT + (not use_quic)
     sizes = {"video": (40_000, 10, _FPS), "audio": (340, 1, 50)}

@@ -68,6 +68,15 @@ data_log = get_category_logger("data")
 _LOC_TS_CHARGE = properties_charge({LOC_TIMESTAMP: 0})
 
 
+def _log_left(session, msg: str) -> None:
+    """A subscriber's leave, logged as its session logs request ends."""
+    log_end = getattr(session, '_log_request_end', None)
+    if log_end is None:
+        logger.info(msg)
+    else:
+        log_end(logger, msg)
+
+
 def _largest_object_param(session, largest: tuple) -> dict:
     """LARGEST_OBJECT for a reply: an inline Location at d18, a
     length-prefixed pair of varints at d16."""
@@ -2165,10 +2174,10 @@ class PublishedTrack(Track):
         for task in list(sub.fills):
             task.cancel()
         if sub.subscribers:
-            logger.info(f"TRACK: subscriber {request_id} left, "
-                        f"{len(sub.subscribers)} still subscribed")
+            _log_left(sub.session, f"TRACK: subscriber {request_id} left, "
+                                   f"{len(sub.subscribers)} still subscribed")
             return
-        logger.info("TRACK: last subscriber left — idling")
+        _log_left(sub.session, "TRACK: last subscriber left — idling")
         self._stop_producing(sub)
 
     def _stop_producing(self, sub=None) -> None:

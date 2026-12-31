@@ -826,7 +826,7 @@ def _msg(gid, oid, payload, status=None, first=False):
 def fake_relay(monkeypatch):
     """A relayed track feeding fake viewers, all with alias 0, isolated
     from the relay's tables. Their delivery timeout is `lag`; unless
-    `timed`, they have none and --lag-limit is `lag`."""
+    `timed`, they have none and --max-queue-age is `lag`."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
@@ -836,7 +836,7 @@ def fake_relay(monkeypatch):
         monkeypatch.setattr(subgroup_fanout, "DestSet",
                             _FakeDestSet if fanout else _NoDestSet)
         monkeypatch.setattr(relay, "_fanout", fanout)
-        monkeypatch.setattr(relay, "_lag_limit", lag)
+        monkeypatch.setattr(relay, "_max_queue_age_s", lag)
         track = relay._RelayedTrack(((b"ns",), b"video"))
         tracks.append(track)
         for i, v in enumerate(viewers):
