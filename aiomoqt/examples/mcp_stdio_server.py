@@ -10,6 +10,7 @@ the number of tools/call requests the process has run so far.
 
 aiomoqt-mcp-bridge puts it on MoQT unchanged; mcp_example drives it.
 """
+import argparse
 import asyncio
 import json
 import sys
@@ -105,6 +106,9 @@ async def main():
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

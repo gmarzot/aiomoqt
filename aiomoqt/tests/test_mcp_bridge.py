@@ -280,6 +280,16 @@ async def test_connect_answers_initialize_once_there_is_a_catalog():
     assert host.client.protocol_version == "2025-11-25"
 
 
+def test_mcp_stdio_server_help_exits():
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(_FAKE)))
+    p = subprocess.run(
+        [sys.executable, "-m", "aiomoqt.examples.mcp_stdio_server", "--help"],
+        capture_output=True, text=True, timeout=20, cwd=repo,
+        stdin=subprocess.DEVNULL, env=dict(os.environ, PYTHONPATH=repo))
+    assert p.returncode == 0, p.stderr
+    assert "stdio MCP server" in p.stdout
+
+
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 def test_mcp_example_runs_all_three_acts(use_quic, tmp_path):
     repo = os.path.dirname(os.path.dirname(os.path.dirname(_FAKE)))

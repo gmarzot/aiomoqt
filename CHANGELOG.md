@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- `python -m aiomoqt.examples.mcp_stdio_server --help` prints what the server is and exits; it waited on stdin.
 - pub_bench, sub_bench, adaptive_bench, loopback_bench and pub_server stop on SIGTERM as on Ctrl-C, so a run stopped by a supervisor or `timeout` keeps its output; sub_bench prints its results and pub_bench its totals on either, and sub_bench exits 1 when nothing arrived.
 - aiomoqt-relay: a viewer that joins a paused track while another viewer's join is resuming it gets the publisher's live Largest and the head of its group, as that viewer does; it got the Largest cached before the pause, and its join lacked the group's first objects, the key frame among them.
 - `sub_media --repair MS` through one relay repairs LOC, CMAF and LOCMAF tracks too, by the rules it follows with `--ha` (it was accepted there and did nothing for them): with no mpeg2ts track subscribed, the tracks come through a relay feed, and `--on-done resubscribe` subscribes a track again 0.5 s after each TOO_FAR_BEHIND.
