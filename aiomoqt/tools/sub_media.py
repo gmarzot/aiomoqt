@@ -249,11 +249,14 @@ def parse_args():
         help='FETCH the Objects the subscription will not deliver (the rest '
              'of a group whose stream was reset other than by '
              '--delivery-timeout, groups skipped over) from the publisher '
-             'while they can still arrive before the output passes them, '
-             'each FETCH for up to MS; an mpeg2ts track\'s output waits for '
-             'one no longer than its own hold. The publisher must keep '
-             'history (pub_media --fetch-history). '
-             'Default: 0, no repair')
+             'while they can still arrive before the output passes them: '
+             'one subscriber priority below live, only while the time left '
+             'exceeds the smoothed RTT, each FETCH for up to MS; an mpeg2ts '
+             'track\'s output waits for one no longer than its own hold. '
+             'Covers an mpeg2ts track, and LOC, CMAF and LOCMAF tracks with '
+             '--ha, with -Q/-W, or through one relay when no mpeg2ts track '
+             'is subscribed. The publisher must keep history (pub_media '
+             '--fetch-history). Default: 0, no repair')
     ts_group.add_argument(
         '--fec', action='store_true',
         help='Experimental. Take the Reed-Solomon repair tracks the '
@@ -331,8 +334,8 @@ def parse_args():
     parser.add_argument('--playout-deadline', type=int, default=None,
                         metavar='MS',
                         help='Receiver playout deadline: each mpeg2ts object '
-                             '(and, with --ha, each LOC object behind a '
-                             'repair) is due its media time plus MS; a gap is '
+                             '(and each LOC object held behind a repair) '
+                             'is due its media time plus MS; a gap is '
                              'skipped once an object held behind it is due, '
                              'and --repair asks only for what can arrive by '
                              f'then. 0 sets none: the output waits '
@@ -2618,6 +2621,22 @@ async def run(args):
                     + (f" of packaging {args.packaging}" if args.packaging
                        else ""))
             sys.exit(2)
+        # One relay: the feed a GOAWAY moves the tracks onto; a track with
+        # --fec repair stays with its session. With --repair and no mpeg2ts
+        # track (which repairs itself) the tracks go through it from here,
+        # repaired as under --ha.
+        one = None
+        if feeds is None and not getattr(args, 'fec', False):
+            one = MediaFeeds(
+                MERGE, [0], setup_timeout=_cli.setup_timeout(args),
+                repair_ms=args.repair, on_subscribed=_on_feed,
+                delivery_timeout_ms=delivery_timeout,
+                playout_deadline_ms=deadline,
+                publisher_restarts=True, retry_refused=True,
+                resubscribe=resubscribe)
+            if args.repair and not any(isinstance(t, MsftsTrackSubscriber)
+                                       for t in sub.tracks.values()):
+                sub.through(one, 0)
         metrics = None
         if args.session_metrics:
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
@@ -2680,16 +2699,8 @@ async def run(args):
                 with contextlib.suppress(Exception):
                     await reporting.stop("GOAWAY received")
                 await _report(now_on, sub.catalog)
-        # A track with --fec repair stays with its session.
-        if feeds is None and not getattr(args, 'fec', False):
-            follows.append(_Follow(args, session, sub, MediaFeeds(
-                MERGE, [0], setup_timeout=_cli.setup_timeout(args),
-                repair_ms=args.repair, on_subscribed=_on_feed,
-                delivery_timeout_ms=delivery_timeout,
-                playout_deadline_ms=deadline,
-                publisher_restarts=True, retry_refused=True,
-                resubscribe=resubscribe), _moved,
-                urls))
+        if one is not None:
+            follows.append(_Follow(args, session, sub, one, _moved, urls))
         # -Q/-W: the run waits out a lost publisher session.
         closed = (asyncio.get_running_loop().create_future() if listen
                   else feeds.closed if feeds is not None
