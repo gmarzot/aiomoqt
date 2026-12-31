@@ -4,9 +4,10 @@ SUBSCRIBE with the Largest from the publisher's REQUEST_OK, and the
 joining FETCH (d16/d18) or current-group fill (d20+) serves nothing from
 before the pause, even from a publisher whose Largest stood still, where
 a fill the fence empties is reset (§3.4.1). A join that beats the
-pause's REQUEST_OK still gets the open group, and a PUBLISH offer to a
-SUBSCRIBE_TRACKS subscriber resumes the same way. Two LOC tracks on one
-publisher session, over raw QUIC and WebTransport."""
+pause's REQUEST_OK still gets the open group, joins that land while the
+resume's REQUEST_OK is awaited all get the live Largest, and a PUBLISH
+offer to a SUBSCRIBE_TRACKS subscriber resumes the same way. Two LOC
+tracks on one publisher session, over raw QUIC and WebTransport."""
 import asyncio
 import contextlib
 import time
@@ -257,6 +258,84 @@ async def test_a_join_beating_the_pause_reply_gets_the_open_group(
             assert await _until(lambda: head in objs[name], 2.0), (
                 name, head, tracks[name].fence, objs[name][:5])
         assert rx2._close_err is None
+
+
+_RESUME_REPLY_S = 0.15
+_JOINERS = 3
+
+
+class _SlowResume(LocTrackPublisher):
+    """Keeps history; takes a forward=1 REQUEST_UPDATE _RESUME_REPLY_S
+    late."""
+
+    _order = None
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("fetch_history_bytes", 1_000_000)
+        super().__init__(*args, **kwargs)
+
+    async def _on_request_update(self, session, msg):
+        if self._order is None:
+            self._order = asyncio.Lock()
+        async with self._order:
+            if (msg.parameters or {}).get(ParamType.FORWARD) == 1:
+                await asyncio.sleep(_RESUME_REPLY_S)
+            await super()._on_request_update(session, msg)
+
+
+@requires_certs
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", _DRAFTS)
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+@pytest.mark.parametrize("names", [("video",), tuple(_GOP)],
+                         ids=["one", "two"])
+async def test_joins_during_a_resume_all_start_at_live(names, draft,
+                                                       use_quic):
+    # Sessions joining a paused track at once, while the relay waits for
+    # the resume's REQUEST_OK: each join, on each track, gets that
+    # track's live Largest and its group's head, nothing from before the
+    # pause.
+    port = (_PORT + 20 + 8 * (len(names) > 1) + 2 * _DRAFTS.index(draft)
+            + (not use_quic))
+    async with _relay(port, use_quic, draft, _SlowResume,
+                      gops={name: _GOP[name] for name in names}) as connect:
+        rx = await connect()
+        live = {name: [] for name in names}
+        rx.on_object_received = (
+            lambda msg, _n, _ts, g, _sg: live.get(_track_of(msg), []).append(
+                g))
+        oks = [await rx.subscribe(_NS, name, forward=1, wait_response=True)
+               for name in names]
+        assert await _until(lambda: all(live.values())), live
+        for ok in oks:
+            rx.unsubscribe(ok.request_id)
+        tracks = {name: relay._tracks[_key(name)] for name in names}
+        assert await _until(lambda: all(t.paused for t in tracks.values()))
+        await asyncio.sleep(0.2)
+        before = {name: t.largest for name, t in tracks.items()}
+        await asyncio.sleep(0.5)
+
+        sessions = [await connect() for _ in range(_JOINERS)]
+        fetched = [{name: [] for name in names} for _ in sessions]
+        for s, got in zip(sessions, fetched):
+            s.on_fetch_object = (
+                lambda obj, _n, _ts, _rid, got=got: got.get(
+                    _track_of(obj), []).append((obj.group_id, obj.object_id)))
+        joins = await asyncio.gather(*(
+            s.join(_NS, name, wait_response=True)
+            for s in sessions for name in names))
+        for i, (ok, _fetch_ok) in enumerate(joins):
+            name = names[i % len(names)]
+            got = fetched[i // len(names)][name]
+            largest = _reply_largest(ok)
+            assert largest is not None and largest > before[name], (
+                i, name, largest, before[name])
+            head = (largest[0], 0)
+            assert await _until(lambda: head in got, 2.0), (
+                i, name, head, got[:3])
+            stale = [loc for loc in got if loc <= before[name]]
+            assert not stale, (i, name, before[name], stale)
+        assert all(s._close_err is None for s in sessions)
 
 
 class _Gated(LocTrackPublisher):
