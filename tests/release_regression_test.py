@@ -170,6 +170,9 @@ def _pytest_verdict(text: str, rc: int) -> tuple[str, str]:
     return ("PASS" if ok else "FAIL"), summary_line
 
 
+# The whole-tree run's backstop: serially it takes about 110 min on 6 cores.
+PYTEST_ALL_TIMEOUT_S = 10800
+
 # Kept out of the whole-tree run so a platform can skip it: on macOS the
 # QUIC close drain stalls ~10s on an un-drained fetch stream.
 _PYTEST_STANDALONE = ("aiomoqt/tests/test_loopback_fetch.py",)
@@ -183,7 +186,7 @@ def _pytest_all(log_dir: Path) -> tuple[str, str]:
     extra = [f"--ignore={p}" for p in _PYTEST_STANDALONE]
     extra.append("--durations=10")
     return _pytest_file("aiomoqt/tests", log_dir / "pytest.log", extra,
-                        timeout=6000)
+                        timeout=PYTEST_ALL_TIMEOUT_S)
 
 
 # ---------------------------------------------------------------------------
