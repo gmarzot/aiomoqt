@@ -815,9 +815,8 @@ def parse_args(argv=None):
     _cli.add_delivery_timeout(p)
     p.add_argument("--compat", default=None,
                    help="comma-separated peer compat tolerances "
-                        "(lenient-extensions, missing-request-credit, libquicr, "
-                        "all) — same keys "
-                        "as moq_interop_client")
+                        "(lenient-extensions, missing-request-credit, all), "
+                        "as moq_interop_client takes them")
     _cli.add_session(p)
     p.add_argument("--duration-scale", type=float, default=1.0,
                    help="Multiply publisher start/duration timelines")
@@ -835,7 +834,7 @@ def parse_args(argv=None):
                    help="RNG seed for reproducible churn")
     p.add_argument("--pub-ns", action="store_true",
                    help="Publishers use PUB_NS only (default: PUB_NS + "
-                        "PUBLISH, the moxygen flow)")
+                        "PUBLISH)")
     p.add_argument("--logdir", default=None,
                    help="Per-process debug log directory")
     p.add_argument("-d", "--debug", action="store_true")

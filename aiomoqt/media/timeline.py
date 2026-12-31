@@ -20,7 +20,7 @@ MIME_TYPE = "application/json"
 
 
 def timeline_name(track: str) -> str:
-    """moq2ts's name for a track's timeline."""
+    """The name of a track's media timeline track."""
     return f"{track}.timeline"
 
 

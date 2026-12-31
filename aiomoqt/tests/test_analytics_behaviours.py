@@ -392,9 +392,10 @@ async def test_moves_to_another_uri_need_a_verified_server(pki, caplog,
             two = await rs.start('two')
             key = (f'an/{rs.id}', 'two')
             await _until(lambda: len(a.reports.get(key, ())) >= 4, 10)
+            # Before rs.close(), whose PUBLISH_DONE can reach A.
+            assert not b.publishes and key not in a.done
         finally:
             await rs.close()
-    assert not b.publishes and key not in a.done
     assert rs.now == {'one': one, 'two': two}
     assert one.refused is not None and one.moved is None
     assert two.moved is None and _seqs(a.reports[key])[:4] == [0, 1, 2, 3]

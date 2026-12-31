@@ -2,21 +2,22 @@
 """aiomoqt-relay: a MoQT relay built on aiomoqt.
 
 Relays raw QUIC and WebTransport sessions at drafts 16, 18, 20 and
-22. It runs the public aiomoqt-relay, and moxygen's moqtest conformance
-suite and the interop runner test against it. Written in Python, it
+22. It runs the public aiomoqt-relay, and a moq-test conformance client
+and the interop runner test against it. Written in Python, it
 carries less traffic than the Rust and C++ relays.
 
 Limits:
 
   * Authorization only with --auth-key: SETUP and each request are
-    checked against CAT grants. No rate limiting.
+    checked against CAT grants. Per-address limits on sessions and
+    requests only with --guard.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet, or when it is among
-    those furthest behind while the lanes together hold more than
-    --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
+    subscriber that sheds once its oldest unsent live object, queued or
+    still in the transport, is past its deadline (its delivery timeout,
+    else --lag-limit). It is held to LANE_BYTES only with no deadline
+    (--lag-limit 0 and no delivery timeout), or while it is among those
+    furthest behind and the lanes together hold more than --cache-bytes.
+    A subscriber that falls further behind loses whole groups, their
     streams reset, or with no delivery timeout its subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
@@ -2252,6 +2253,8 @@ class _RelayLane(SendLane):
     # timeout, also in dropped_payload.
     link = None
     expired_payload = 0
+    # Bytes held at the last shed, for its log line.
+    _held_bytes = 0
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2265,10 +2268,9 @@ class _RelayLane(SendLane):
         self._time_due = None
         # Its deadline is a delivery timeout, not --lag-limit.
         self.timed = False
-        # The last shed's cause: byte cap, else seconds behind; bytes held.
+        # The last shed's cause: byte cap, else seconds behind.
         self._capped = False
         self._behind = 0.0
-        self._held = 0
         super().__init__(writer, max_bytes=LANE_BYTES)
         self.on_too_far_behind = track.too_far_behind
         writer.lane = self
@@ -2346,8 +2348,10 @@ class _RelayLane(SendLane):
                         else track._tx_born).get(sid)
             if born is not None:
                 return born
+        low = self._discard_below
         for it in self.items:
-            if it[0].__class__ is not str and it[3] is not None and it[2]:
+            if (it[0].__class__ is not str and it[3] is not None and it[2]
+                    and it[0] >= low):
                 return it[3]
         return None
 
@@ -2397,7 +2401,7 @@ class _RelayLane(SendLane):
     def _over(self, item) -> bool:
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
-            self._capped, self._held = True, held
+            self._capped, self._held_bytes = True, held
             self.cut_code = StreamResetCode.CANCELLED
             self.cool(time.monotonic())
             return True
@@ -2412,7 +2416,7 @@ class _RelayLane(SendLane):
             return False
         # Once shed, what is held is newer.
         _due_lane(self, item[3])
-        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._capped, self._held_bytes = False, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
@@ -2444,11 +2448,11 @@ class _RelayLane(SendLane):
         if self._capped:
             why = (" (send lanes over --cache-bytes)" if self._budget_cut
                    else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
+            return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} bytes "
                     f"held")
         limit = "deadline" if self.may_expire else "limit"
         return (f"{self._behind:.2f} s behind ({limit} "
-                f"{self._deadline:.1f} s), {self._held} bytes held")
+                f"{self._deadline:.1f} s), {self._held_bytes} bytes held")
 
     def _ended(self, task) -> None:
         super()._ended(task)
@@ -3272,7 +3276,6 @@ class _RelayedTrack(FanoutTrack):
                 continue
             if lost:
                 self._ds_remove(d)
-                self._ds_ver += 1
                 self._hold_priority(d, release=True)
                 self._end(d, SubscribeDoneCode.INTERNAL_ERROR,
                           StreamResetCode.INTERNAL_ERROR, reason)
@@ -3355,7 +3358,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
                   StreamResetCode.TOO_FAR_BEHIND, reason)
@@ -3401,7 +3403,6 @@ class _RelayedTrack(FanoutTrack):
                 self._close_streams(d.session, StreamResetCode.CANCELLED)
             self._hold_priority(d, release=True)
         self._ds_clear()
-        self._ds_ver += 1
         self._fanout_hist.clear()
         for k in [k for k in self._streams if k[0] not in draining]:
             self._streams.pop(k, None)
@@ -3597,7 +3598,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
             if self._queued(d):
                 d.lane.finish(SubscribeDoneCode.SUBSCRIPTION_ENDED,
@@ -4048,7 +4048,6 @@ class _RelayedTrack(FanoutTrack):
             # A joining FETCH from this subscriber backfills to here.
             d.joined_at = self.largest
         self._ds_append(d)
-        self._ds_ver += 1
         self._peak_subs = max(self._peak_subs, len(self.downstream))
         if replay:
             d.replaying = True
@@ -4067,10 +4066,13 @@ class _RelayedTrack(FanoutTrack):
             d.priority = priority
             self._hold_priority(d)
 
+    # Every change to `downstream` goes through these four, which bump
+    # _ds_ver.
     def _ds_append(self, d) -> None:
         self.downstream.append(d)
         self._ds_of.setdefault(id(d.session), []).append(d)
         _ds_held[id(d.session)] += 1
+        self._fanout_ds_changed(added=d)
 
     def _ds_unlist(self, d) -> None:
         """Take `d` out of `downstream`, found by bisecting on its seq."""
@@ -4088,12 +4090,14 @@ class _RelayedTrack(FanoutTrack):
         if not mine:
             del self._ds_of[id(d.session)]
         _release(_ds_held, d.session)
+        self._fanout_ds_changed(removed=(d,))
 
     def _ds_clear(self) -> None:
         for d in self.downstream:
             _release(_ds_held, d.session)
         self.downstream.clear()
         self._ds_of.clear()
+        self._ds_ver += 1
 
     def _ds_drop_session(self, session) -> bool:
         """Remove the session's entries; False when it had none."""
@@ -4103,6 +4107,7 @@ class _RelayedTrack(FanoutTrack):
         for d in mine:
             self._ds_unlist(d)
         _release(_ds_held, session, len(mine))
+        self._fanout_ds_changed(removed=mine)
         return True
 
     def _hold_priority(self, d, release=False) -> None:
@@ -4159,8 +4164,7 @@ class _RelayedTrack(FanoutTrack):
             for task in list(d.fills):
                 task.cancel()
             self._hold_priority(d, release=True)
-        if self._ds_drop_session(session):
-            self._ds_ver += 1
+        self._ds_drop_session(session)
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
@@ -7304,7 +7308,6 @@ def _update_filters(session, msg, track, d) -> bool:
             retry_interval=0, reason=why))
         if d in track.downstream:
             track._ds_remove(d)
-            track._ds_ver += 1
             track._hold_priority(d, release=True)
         track._end(d, SubscribeDoneCode.UPDATE_FAILED, None, why)
         return False
@@ -7496,7 +7499,8 @@ def parse_args(argv=None):
                         metavar="URL",
                         help="Origin to dial for tracks no inbound "
                              "publisher serves, e.g. "
-                             "moqt://host:4433/ or https://host:443/moq. "
+                             "moqt://host:4433/ or https://host:443/ "
+                             "(aiomoqt-relay serves WebTransport at /). "
                              "Repeat for several. Without it the relay "
                              "only serves publishers that connect to it.")
     parser.add_argument("--upstream-resubscribe", action="store_true",

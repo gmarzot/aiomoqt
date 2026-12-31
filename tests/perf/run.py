@@ -302,7 +302,8 @@ def versions(python):
     code = ("import importlib.metadata as m, platform; "
             "print(m.version('aiomoqt'), m.version('aiopquic'), "
             "platform.python_version())")
-    return sh([python, "-c", code]).split()
+    # -I: the checkout run.py sits in must not shadow the build's install.
+    return sh([python, "-I", "-c", code]).split()
 
 
 def wait_for_host(gate, seconds):

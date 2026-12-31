@@ -7,7 +7,10 @@ from aiomoqt.utils.logger import get_logger, set_log_level
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='MOQT WebTransport Server', add_help=False)
+    parser = argparse.ArgumentParser(
+        description='MoQT server with no tracks of its own: a SUBSCRIBE is '
+                    'refused, and sub_example without -T waits 30 s to '
+                    'discover a track', add_help=False)
     parser.add_argument('--bind', dest='host', type=str, default=None,
                         help='Bind address (default: all interfaces, IPv4 and IPv6)')
     parser.add_argument('-p', '--port', type=int, default=4433,
