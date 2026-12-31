@@ -268,6 +268,25 @@ async def test_reused_alias_survives_the_old_release(draft, use_quic,
 
 
 @_CASES
+async def test_streams_ended_before_accept_publish_are_counted(
+        draft, use_quic):
+    # Sent with forward=1, the track's one stream ends before
+    # accept_publish(): it meets PUBLISH_DONE's Stream Count, long before
+    # the grace.
+    async with _peers(6, draft, use_quic) as (tx, rx):
+        rx.PUBLISH_DONE_GRACE_S = rx.UNKNOWN_STREAM_COUNT_S = 30.0
+        await _Short(tx, "churn/early", "t").publish(forward=1)
+        msg = await rx.await_publish(timeout=5.0)
+        await _until(lambda: rx._early_stream_ends.get(msg.track_alias))
+        objects, received = [], asyncio.Event()
+        accept_publish(
+            rx, msg, lambda m, *_: objects.append(m.object_id),
+            on_done=lambda done: rx._when_received(done, received.set))
+        await asyncio.wait_for(received.wait(), 2.0)
+        assert objects[:_OBJECTS] == list(range(_OBJECTS))
+
+
+@_CASES
 async def test_a_session_closed_within_the_grace_is_freed_at_once(
         draft, use_quic):
     # Pending grace and stream-count timers end with the session: freed

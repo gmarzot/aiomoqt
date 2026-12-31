@@ -279,8 +279,9 @@ def accept_publish(session: Any, msg: Any, on_object: Callable, *,
     cache; None starts after the PUBLISH's Largest Location. `priority`
     is the subscriber priority."""
     alias = msg.track_alias
-    session._track_aliases[alias] = msg.request_id
     session.register_object_handler(alias, on_object)
+    # Counts the streams that ended before this, as PUBLISH_DONE does.
+    session._bind_track_alias(alias, msg.request_id)
     if on_done is not None:
         session.register_publish_done_handler(msg.request_id, on_done)
     if start_group is None:
