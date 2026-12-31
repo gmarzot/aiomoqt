@@ -47,6 +47,8 @@ REPORTER_ID_PLACEHOLDER = '%reporterId%'
 DEFAULT_NAMESPACE = '{ns}/analytics/' + REPORTER_ID_PLACEHOLDER
 DEFAULT_TRACK = 'analytics'
 DEFAULT_INTERVAL_MS = 2000
+# A catalog asking for reports more often than this is answered this often;
+# the draft lets a reporter use a longer interval than asked.
 MIN_INTERVAL_MS = 500
 PRIORITY = 255
 # Names of members and reporter fields the draft does not define.
@@ -638,7 +640,9 @@ class AnalyticsReporter(PublishedTrack):
         self._quiet = True
         self.role = role
         self.collect = collect
-        self.interval_ms = max(MIN_INTERVAL_MS, interval_ms)
+        if interval_ms <= 0:
+            raise ValueError(f"interval_ms must be above 0, not {interval_ms}")
+        self.interval_ms = interval_ms
         self.interval = self.interval_ms / 1000
         self.metric_sets = metric_sets
         self.sequence = sequence

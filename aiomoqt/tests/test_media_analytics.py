@@ -89,6 +89,13 @@ def test_report_shape_and_set_filter():
         'version': 'draft-00', 'reporter': {'id': '0123456789abcdef'},
         'generatedAt': 7, 'sequence': 0,
         'sets': [{'type': 'session', 'id': 'session:1', 'timestamp': 7}]}
+    # Any positive interval is kept; 0 would never wait.
+    assert AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                             lambda now: [], interval_ms=100).interval == 0.1
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                              lambda now: [], interval_ms=bad)
     # Moved on: the same id, the sequence goes on; modelled values marked.
     r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
                           lambda now: [], reporter_id='0123456789abcdef',
@@ -1497,6 +1504,7 @@ def test_pub_media_flags(monkeypatch):
             a.analytics_interval_ms, a.analytics_sets) == (
         '{ns}/analytics/%reporterId%', 'analytics', 2.0, 2000,
         analytics.VIEWER_SETS)
+    assert _pub(monkeypatch, '--analytics-interval', '0.1').analytics_interval_ms == 100
     a = _pub(monkeypatch, '--analytics-namespace', 'm/{ns}/%reporterId%/x',
              '--analytics-track', 't', '--analytics-interval', '0.75',
              '--analytics-sets', 'transport, playback')
@@ -1527,7 +1535,8 @@ def test_pub_media_asks_for_every_client_set(monkeypatch):
      '--analytics-namespace: must contain %reporterId%'),
     (['--analytics-namespace', '{ns}//%reporterId%'],
      '--analytics-namespace: empty namespace field'),
-    (['--analytics-interval', '0.499'], '--analytics-interval: at least 0.5'),
+    (['--analytics-interval', '0'], '--analytics-interval: above 0'),
+    (['--analytics-interval', '-1'], '--analytics-interval: above 0'),
     (['--analytics-sets', 'transport,qoe'], '--analytics-sets: unknown qoe'),
     (['--analytics-sets', ','], '--analytics-sets: unknown list'),
 ])

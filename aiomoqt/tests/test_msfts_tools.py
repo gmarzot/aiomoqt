@@ -601,6 +601,8 @@ def test_flag_defaults(monkeypatch):
     assert a.timestamp_mapping
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-packets', '348')
     assert a.msfts_packets == 348 and a.msfts_track is None
+    a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-packets', '10000')
+    assert a.msfts_packets == 10000
     a = _pub(monkeypatch, '--ts', '-', '--msfts', '--msfts-track', 'feed')
     assert a.msfts_track == 'feed' and a.trackname is None
     s = _sub(monkeypatch)
@@ -623,7 +625,6 @@ def test_flag_defaults(monkeypatch):
     ['--ts', '-', '--msfts', '--msfts-timestamps', 'timeline'],
     ['--ts', '-', '--msfts', '--timestamp-mapping', '--start-at', '1'],
     ['--ts', '-', '--msfts', '--msfts-packets', '0'],
-    ['--ts', '-', '--msfts', '--msfts-packets', '5001'],
     ['--ts', '-', '--msfts', '--ts-cadence', 'fps=25,gop=25'],
     ['--ts', '-', '--msfts', '-D'],
     ['--ts', '-', '--msfts', '--no-catalog'],

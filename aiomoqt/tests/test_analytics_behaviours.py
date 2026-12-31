@@ -158,16 +158,19 @@ def test_report_request_flags(monkeypatch, capsys, tool):
     assert a.report_request == {'metricSets': ['transport', 'subscription'],
                                 'reportInterval': 4000}
     a = _argv(monkeypatch, tool, url, '--session-analytics',
-              '--session-analytics-request-interval', '0.6')
-    assert a.report_request == {'reportInterval': 600}
+              '--session-analytics-request-interval', '0.1')
+    assert a.report_request == {'reportInterval': 100}
     for argv, error in (
             (['--session-analytics-request', 'transport'],
              '--session-analytics-request needs --session-analytics'),
             (['--session-analytics', '--session-analytics-request', 'qoe'],
              '--session-analytics-request: unknown qoe'),
             (['--session-analytics',
-              '--session-analytics-request-interval', '0.499'],
-             '--session-analytics-request-interval: at least 0.5')):
+              '--session-analytics-request-interval', '0'],
+             '--session-analytics-request-interval: above 0'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', '0.0004'],
+             '--session-analytics-request-interval: above 0')):
         with pytest.raises(SystemExit):
             _argv(monkeypatch, tool, url, *argv)
         assert error in capsys.readouterr().err

@@ -700,7 +700,7 @@ class SubsActuator:
         # self-heals individual drops internally. --step-subs doubles as
         # the batch size K: one worker == one group of K subs, so the
         # controller adding a group per interval spawns one worker.
-        self.batch_size = max(1, int(step_subs))
+        self.batch_size = int(step_subs)
         # Startup grace is a FIXED floor, not interval-scaled: QUIC
         # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
         # of them staggered), so a small --interval must not reap a
@@ -2844,6 +2844,8 @@ def parse_args():
                 "not --role pub")
     if args.exit_on == "max" and args.role == "pub":
         p.error("--exit max: --role pub has no max to reach")
+    if args.step_subs < 1:
+        p.error("--step-subs: above 0")
     if args.hold < 0 or args.confirm <= 0:
         p.error("--hold and --confirm: seconds")
     if min(args.trial_gap, args.base_s, args.join_bound) <= 0:
@@ -2914,8 +2916,8 @@ def parse_args():
     if interval is not None and analytics not in ANALYTICS_SERVE:
         p.error("--viewer-session-analytics-interval: with "
                 "--viewer-session-analytics serve or both")
-    if interval is not None and interval <= 0:
-        p.error("--viewer-session-analytics-interval: seconds, above 0")
+    if interval is not None and round(interval * 1000) <= 0:
+        p.error("--viewer-session-analytics-interval: above 0, in whole ms")
     if interval is None:
         args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 
@@ -3609,7 +3611,7 @@ async def main():
         if os.environ.get("AIOMOQT_LOOP_LAG") == "1":
             async def _loop_lag_probe():
                 period = 0.1
-                report_every = max(1.0, args.interval)
+                report_every = args.interval
                 peak = 0.0
                 acc = 0.0
                 n = 0

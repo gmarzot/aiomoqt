@@ -7577,8 +7577,10 @@ def parse_args(argv=None):
                         default=_session_analytics_interval_s,
                         metavar="SECONDS",
                         help="--session-analytics: seconds between "
-                             "reports, at least 1. Default: "
-                             f"{_session_analytics_interval_s:g}")
+                             "reports. 1 or more suits most relays: each "
+                             "report costs the relay per session, and under "
+                             "load it reports less often on its own. "
+                             f"Default: {_session_analytics_interval_s:g}")
     parser.add_argument("--session-analytics-sets",
                         choices=("minimal", "full"),
                         default=_session_analytics_sets,
@@ -12506,8 +12508,8 @@ def _take_session_analytics(args) -> None:
     global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval < 1:
-        sys.exit("error: --session-analytics-interval must be at least 1")
+    if args.session_analytics_interval <= 0:
+        sys.exit("error: --session-analytics-interval must be above 0")
     _session_analytics = args.session_analytics
     _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets

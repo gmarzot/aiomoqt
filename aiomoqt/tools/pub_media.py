@@ -608,16 +608,12 @@ def parse_args():
     return args
 
 
-# --msfts-packets ceiling: objects under 1 MB.
-_MSFTS_MAX_PACKETS = 5000
-
-
 def _check_msfts(parser, args) -> None:
     """--msfts takes --ts and no option of the LOC, CMAF or mp4 paths."""
     if not args.ts:
         parser.error('--msfts needs --ts')
-    if not 1 <= args.msfts_packets <= _MSFTS_MAX_PACKETS:
-        parser.error(f'--msfts-packets must be 1-{_MSFTS_MAX_PACKETS}')
+    if args.msfts_packets < 1:
+        parser.error('--msfts-packets must be above 0')
     if args.msfts_track is not None:
         if args.trackname:
             parser.error('--msfts-track names the track: -T does not apply')

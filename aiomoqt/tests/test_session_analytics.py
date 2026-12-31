@@ -733,6 +733,10 @@ async def test_subscription_sets_from_the_sample_have_its_time(monkeypatch):
 
 async def test_pacing():
     assert REPORT_INTERVAL_S == SessionAnalytics().interval == 2.0
+    assert SessionAnalytics(interval=0.05).interval == 0.05
+    for bad in (0, -1.0):
+        with pytest.raises(ValueError):
+            SessionAnalytics(interval=bad)
     track = AnalyticsTrack(_fake_session())
     assert track.interval == 2.0
     track.sent = 1
@@ -2334,9 +2338,13 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
     from aiomoqt.tools.relay_events import display_name
     assert serve.display_name == display_name(relay._analytics_name(port))
     assert serve.reporter_id == relay._analytics_reporter_id(0)
-    with pytest.raises(SystemExit):
-        relay._take_session_analytics(relay.parse_args(
-            ["--session-analytics-interval", "0.5"]))
+    relay._take_session_analytics(relay.parse_args(
+        ["--session-analytics-interval", "0.25"]))
+    assert relay._session_analytics_interval_s == 0.25
+    for value in ("0", "-1"):
+        with pytest.raises(SystemExit):
+            relay._take_session_analytics(relay.parse_args(
+                ["--session-analytics-interval", value]))
 
 
 def test_the_reporter_id_is_the_relays(monkeypatch):

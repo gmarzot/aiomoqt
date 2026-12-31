@@ -25,7 +25,7 @@ cache, its discovery replies nor `status.json`.
 
 | Flag (`--config` key) | Default | |
 |---|---|---|
-| `--session-analytics-interval SECONDS` | 2 | Seconds between reports, at least 1 |
+| `--session-analytics-interval SECONDS` | 2 | Seconds between reports. 1 or more suits most relays: each report costs the relay per session, and under load it reports less often on its own ([Under load](#under-load)) |
 | `--session-analytics-sets minimal\|full` | minimal | What a report holds (below) |
 | `--session-analytics-delivery stream\|datagram` | stream | `datagram`: a report that fits one QUIC datagram goes as one, others on a stream |
 
@@ -283,7 +283,7 @@ With `--session-analytics-request LIST` (metric set types) and
 `session.report_request` on each of those sessions to
 `{"metricSets": [...], "reportInterval": N}`, N the interval in ms, asking
 the relay for those of its sets (the session set comes anyway) at most
-that often. The
+that often; 0.5 s or more suits most uses. The
 request rides the client's own track, so it reaches a relay that takes
 the client's reports (`--collect-session-analytics`). Without the flags
 the client asks nothing.

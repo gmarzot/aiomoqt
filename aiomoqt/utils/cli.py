@@ -830,7 +830,6 @@ def add_session_analytics(p):
 def add_session_analytics_request(p):
     """Clients serving their `.session/analytics`: the reportRequest their
     reports carry, asking the server for its metric sets."""
-    from aiomoqt.media import analytics as a
     p.add_argument('--session-analytics-request', type=str, default=None,
                    metavar='LIST',
                    help='With --session-analytics: ask the relay for these '
@@ -843,10 +842,10 @@ def add_session_analytics_request(p):
     p.add_argument('--session-analytics-request-interval', type=float,
                    default=None, metavar='SECONDS',
                    help='With --session-analytics: ask the relay for a '
-                        'report at most every SECONDS, at least '
-                        f'{a.MIN_INTERVAL_MS / 1000:g} (reportRequest '
-                        'reportInterval, sent in ms). Default: the '
-                        'relay\'s')
+                        'report at most every SECONDS (reportRequest '
+                        'reportInterval, sent in whole ms); 0.5 or more '
+                        'suits most uses, and a loaded relay reports less '
+                        'often. Default: the relay\'s')
 
 
 def check_session_analytics_request(parser, args) -> None:
@@ -869,10 +868,11 @@ def check_session_analytics_request(parser, args) -> None:
         except ValueError as e:
             parser.error(f'--session-analytics-request: {e}')
     if interval is not None:
-        if interval < a.MIN_INTERVAL_MS / 1000:
-            parser.error(f'--session-analytics-request-interval: at least '
-                         f'{a.MIN_INTERVAL_MS / 1000:g} s')
-        request['reportInterval'] = round(interval * 1000)
+        ms = round(interval * 1000)
+        if ms <= 0:
+            parser.error('--session-analytics-request-interval: above 0, '
+                         'in whole ms')
+        request['reportInterval'] = ms
     args.report_request = request
 
 
@@ -947,8 +947,8 @@ def add_analytics_request(p):
                         'implies --analytics')
     p.add_argument('--analytics-interval', type=float, default=None,
                    metavar='SECONDS',
-                   help=f'Seconds between reports, at least '
-                        f'{a.MIN_INTERVAL_MS / 1000:g} (default: '
+                   help=f'Seconds between reports; 0.5 or more suits '
+                        f'most players (default: '
                         f'{a.DEFAULT_INTERVAL_MS / 1000:g}); implies '
                         f'--analytics')
     p.add_argument('--analytics-sets', type=str, default=None,
@@ -984,9 +984,8 @@ def check_analytics_request(parser, args) -> None:
     args.analytics_namespace = ns
     args.analytics_track = args.analytics_track or a.DEFAULT_TRACK
     interval = args.analytics_interval
-    if interval is not None and interval < a.MIN_INTERVAL_MS / 1000:
-        parser.error(f'--analytics-interval: at least '
-                     f'{a.MIN_INTERVAL_MS / 1000:g} s')
+    if interval is not None and round(interval * 1000) <= 0:
+        parser.error('--analytics-interval: above 0, in whole ms')
     args.analytics_interval = interval or a.DEFAULT_INTERVAL_MS / 1000
     args.analytics_interval_ms = round(args.analytics_interval * 1000)
     try:

@@ -178,6 +178,10 @@ class SessionAnalytics:
     # request is not followed.
     collector: Optional[Callable[[str, Any], Any]] = None
 
+    def __post_init__(self) -> None:
+        if not self.interval > 0:
+            raise ValueError(f"interval must be above 0, not {self.interval}")
+
 
 class ReportCollector(Protocol):
     """Takes a peer's PUBLISH of its `.session/analytics`, at most one at a

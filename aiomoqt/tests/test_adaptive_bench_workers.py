@@ -144,6 +144,7 @@ async def test_exit_max_ends_the_run_at_the_first_back_off(capsys, signal, reaso
 @pytest.mark.parametrize('extra, why', [
     (['--exit', 'max', '--mode', 'subs', '--role', 'pub'], 'no max to reach'),
     (['-t', '-1'], 'seconds, or 0'),
+    (['--mode', 'subs', '--step-subs', '0'], '--step-subs: above 0'),
 ])
 def test_refuses(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)
@@ -798,7 +799,7 @@ def test_session_analytics_flags_are_off_by_default(monkeypatch):
     (['--mode', 'subs', '--viewer-session-analytics', 'follow',
       '--viewer-session-analytics-interval', '2'], 'serve or both'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
-      '--viewer-session-analytics-interval', '0'], 'above 0'),
+      '--viewer-session-analytics-interval', '0.0001'], 'above 0'),
 ])
 def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)

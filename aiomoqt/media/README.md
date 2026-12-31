@@ -225,7 +225,7 @@ is opt-in: nothing is sent unless the flags ask for it.
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
 | `--analytics-track NAME` | Track name (default `analytics`) |
-| `--analytics-interval SECONDS` | Time between reports, at least 0.5 (default 2) |
+| `--analytics-interval SECONDS` | Time between reports (default 2); 0.5 or more suits most players |
 | `--analytics-sets LIST` | The sets subscribers are asked for; each sends those it has (default every client set: `session,requests,transport,outbound-track,inbound-track,subscription,media-source,inbound-media,playback,environment`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
