@@ -611,7 +611,7 @@ A [Marz Research](https://github.com/gmarzot) project.
 
 aiomoqt runs on [aiopquic](https://github.com/gmarzot/aiopquic), a Python/Cython binding to Christian Huitema's [picoquic](https://github.com/private-octopus/picoquic). We are grateful for his work and that of all the contributors to that project.
 
-Much of the scaling and delivery work was measured on the [COSMOS](https://www.cosmos-lab.org/) testbed at [WINLAB](https://www.winlab.rutgers.edu/), Rutgers University. Our thanks to WINLAB for the use of the lab and for their collaboration.
+Much of the scaling and delivery work was measured on the [COSMOS](https://www.cosmos-lab.org/) testbed at [WINLAB](https://www.winlab.rutgers.edu/), Rutgers University. Our thanks to Marc Fiuczynski and Rich Martin of WINLAB for their collaboration and for the use of the lab.
 
 This project takes inspiration from, and has benefited from the great work done by the [OpenMOQ](https://openmoq.org/) team ([github.com/openmoq](https://github.com/openmoq)), and the continued efforts of the MOQ IETF WG.
 
