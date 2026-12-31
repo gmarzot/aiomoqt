@@ -532,7 +532,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     refusal's Retry Interval (state['readd_at']); state['readds'] counts
     them. Only a lost session redials, after rejoin_wait().
 
-    config 'delivery_timeout' (ms): sent in each SUBSCRIBE, and the
+    config 'delivery_timeout_ms': sent in each SUBSCRIBE, and the
     streams it resets counted as shed (follow_shed).
 
     config 'session_analytics': each session, once subscribed, also
@@ -555,7 +555,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     follow = config.get('session_analytics')
     serve_ms = config.get('serve_session_analytics_ms')
     serve = serve_ms / 1000 if serve_ms else None
-    timeout_ms = config.get('delivery_timeout') or 0
+    timeout_ms = config.get('delivery_timeout_ms') or 0
     for key, value in (('ended', 0), ('readds', 0), ('reopened', 0),
                        ('idle', False), ('idle_at', 0.0), ('readd', False),
                        ('readd_at', 0.0), ('ended_reason', None)):
@@ -847,8 +847,8 @@ def viewer_tracks(config: Dict[str, Any]) -> list:
 
 
 def new_viewer_stats(config: Dict[str, Any]):
-    """A slot's stats; with config 'delivery_timeout' they count shed."""
-    shed = bool(config.get('delivery_timeout'))
+    """A slot's stats; with config 'delivery_timeout_ms' they count shed."""
+    shed = bool(config.get('delivery_timeout_ms'))
     if not config.get('side_tracks'):
         return TrackStats(group_loss=True, shed=shed, **_stats_options(config))
     return ViewerStats(viewer_tracks(config), group_loss=True, shed=shed,
@@ -1060,7 +1060,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
        exempt), "judged" (slots the health fields cover),
        "reports_rx", "reports_served" (session analytics reports received
        and served over dt), "shed", "shed_groups", "shed_streams" (with
-       config 'delivery_timeout': objects, whole groups and streams the
+       config 'delivery_timeout_ms': objects, whole groups and streams the
        delivery timeout dropped, apart from "loss"), "ended", "readds",
        "reopened" (every slot's subscriptions the relay ended, re-adds,
        redials after a lost session), "ended_reason", "idle", "idle_ready"

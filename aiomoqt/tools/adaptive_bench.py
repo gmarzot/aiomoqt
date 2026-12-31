@@ -629,9 +629,9 @@ class SubsActuator:
                  lat_min_us: Optional[int] = None,
                  session_analytics: bool = False,
                  serve_session_analytics_ms: int = 0,
-                 delivery_timeout: int = 0):
+                 delivery_timeout_ms: int = 0):
         # Viewers' delivery timeout in ms (0 = none).
-        self.delivery_timeout = delivery_timeout
+        self.delivery_timeout_ms = delivery_timeout_ms
         # Viewers follow the relay's `.session/analytics`, and serve their
         # own every serve_session_analytics_ms (0 = off).
         self.session_analytics = session_analytics
@@ -896,7 +896,7 @@ class SubsActuator:
             join_cached=self.join_cached,
             session_analytics=self.session_analytics,
             serve_session_analytics_ms=self.serve_session_analytics_ms,
-            delivery_timeout=self.delivery_timeout,
+            delivery_timeout_ms=self.delivery_timeout_ms,
             **self.transport_options,
         )
 
@@ -1244,7 +1244,7 @@ class SubsActuator:
                 for wid in self._workers),
             reports_rx_per_s=reports_rx,
             reports_served_per_s=reports_served,
-            shed_pct=max_shed_pct if self.delivery_timeout else None,
+            shed_pct=max_shed_pct if self.delivery_timeout_ms else None,
             idle_subs=sum(self._latest_batch.get(wid, {}).get('idle', 0)
                           for wid in self._workers),
             idle_ready=sum(self._latest_batch.get(wid, {}).get('idle_ready', 0)
@@ -3121,7 +3121,7 @@ def _print_summary(state: BenchState, controller, samples: int, args):
     if lost_total is not None:
         lost, got = lost_total
         shed = (getattr(controller.actuator, 'shed_total', None)
-                if getattr(controller.actuator, 'delivery_timeout', 0) else None)
+                if getattr(controller.actuator, 'delivery_timeout_ms', 0) else None)
         seen = lost + got + (shed[0] if shed else 0)
         pct = 100 * lost / seen if seen else 0.0
         print(f"  Lost:        {lost} objects ({pct:.2f}%), whole groups "
@@ -3316,7 +3316,7 @@ async def main():
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
             session_analytics=args.viewer_session_analytics,
             serve_session_analytics_ms=args.viewer_serve_session_analytics,
-            delivery_timeout=args.delivery_timeout,
+            delivery_timeout_ms=args.delivery_timeout,
         )
     else:
         # BW mode. SP loopback runs publisher + subscriber as in-process

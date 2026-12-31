@@ -221,7 +221,7 @@ async def _slot_task(cfg, relay, slot, events_q, group, shard,
         )
         async with client.connect() as session:
             await session.client_session_init()
-            timeout_ms = cfg.get("delivery_timeout") or 0
+            timeout_ms = cfg.get("delivery_timeout_ms") or 0
             deadline = time.monotonic() + SUBSCRIBE_RETRY_WINDOW_S
             tracks = []
             last_err = None
@@ -304,7 +304,7 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
     stop_ev = _bridge_stop_event(mp_stop_event)
     slots: Dict[int, Dict[str, Any]] = {}
     next_sid = 0
-    shed = bool(cfg.get("delivery_timeout"))
+    shed = bool(cfg.get("delivery_timeout_ms"))
 
     def _new_stats() -> TrackStats:
         return TrackStats(group_loss=True, shed=True) if shed else TrackStats()
@@ -951,7 +951,7 @@ def main():
         relay_url=relay_url, force_quic=False, insecure=args.insecure,
         draft=args.draft, debug=args.debug, logdir=args.logdir,
         compat=args.compat, keylogfile=args.keylogfile,
-        delivery_timeout=args.delivery_timeout,
+        delivery_timeout_ms=args.delivery_timeout,
         **_cli.transport_kwargs(args),
     )
 
