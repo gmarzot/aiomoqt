@@ -853,8 +853,8 @@ async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path
         assert 'session analytics:' not in out and 'rpt in/s' not in out
         assert 'reports_rx_per_s' not in rows[0]
         return
-    assert ("follow the relay's .session/analytics (rpt in/s)" in out) is follow
-    assert ('serve their own every 2 s (rpt out/s)' in out) is serve
+    assert ("subscribe to the relay's .session/analytics (rpt in/s)" in out) is follow
+    assert ('publish their own every 2 s (rpt out/s)' in out) is serve
     assert 'loss   rpt in/s  rpt out/s  action' in out
     assert {row['reports_rx_per_s'] for row in rows} == {'4.00' if follow else ''}
     assert {row['reports_served_per_s'] for row in rows} == {'3.00' if serve else ''}

@@ -3065,9 +3065,9 @@ def _print_banner(args):
     if analytics:
         every = getattr(args, "viewer_session_analytics_interval",
                         REPORT_INTERVAL_S)
-        does = (["follow the relay's .session/analytics (rpt in/s)"]
+        does = (["subscribe to the relay's .session/analytics (rpt in/s)"]
                 if analytics in ANALYTICS_SUB else []) + (
-            [f"serve their own every {every:g} s (rpt out/s)"]
+            [f"publish their own every {every:g} s (rpt out/s)"]
             if analytics in ANALYTICS_PUB else [])
         print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
