@@ -628,14 +628,14 @@ class SubsActuator:
                  sparse_tracks: tuple = (),
                  lat_min_us: Optional[int] = None,
                  session_analytics: bool = False,
-                 serve_session_analytics_ms: int = 0,
+                 serve_session_analytics_s: float = 0.0,
                  delivery_timeout_ms: int = 0):
         # Viewers' delivery timeout in ms (0 = none).
         self.delivery_timeout_ms = delivery_timeout_ms
         # Viewers follow the relay's `.session/analytics`, and serve their
-        # own every serve_session_analytics_ms (0 = off).
+        # own every serve_session_analytics_s (0 = off).
         self.session_analytics = session_analytics
-        self.serve_session_analytics_ms = serve_session_analytics_ms
+        self.serve_session_analytics_s = serve_session_analytics_s
         # Tracks exempt from the per-track progress check (catalogs).
         self.sparse_tracks = tuple(sparse_tracks)
         # Most negative latency a slot keeps (us); None = TrackStats' own.
@@ -895,7 +895,7 @@ class SubsActuator:
             lat_min_us=self.lat_min_us,
             join_cached=self.join_cached,
             session_analytics=self.session_analytics,
-            serve_session_analytics_ms=self.serve_session_analytics_ms,
+            serve_session_analytics_s=self.serve_session_analytics_s,
             delivery_timeout_ms=self.delivery_timeout_ms,
             **self.transport_options,
         )
@@ -1258,7 +1258,7 @@ class SubsActuator:
         """Session analytics (received, served) reports/s over the tick,
         each None when off. A worker with no report this tick counts at
         its last one's rate."""
-        if not (self.session_analytics or self.serve_session_analytics_ms):
+        if not (self.session_analytics or self.serve_session_analytics_s):
             return None, None
         rx = served = 0.0
         for wid in self._workers:
@@ -1267,7 +1267,7 @@ class SubsActuator:
             rx += tick.get('reports_rx', 0) / dt
             served += tick.get('reports_served', 0) / dt
         return (rx if self.session_analytics else None,
-                served if self.serve_session_analytics_ms else None)
+                served if self.serve_session_analytics_s else None)
 
     def _finish_reaping(self) -> None:
         """Terminate reaped workers still running since the last observe."""
@@ -2806,10 +2806,10 @@ def parse_args():
                         ".session/analytics (aiomoqt-relay --session-analytics) "
                         "and counts the reports, per row as rpt in/s "
                         "(default: off)")
-    p.add_argument("--viewer-serve-session-analytics", type=int, default=0,
-                   metavar="MS",
+    p.add_argument("--viewer-serve-session-analytics", type=float, default=0,
+                   metavar="SECONDS",
                    help="subs mode: each viewer serves its own "
-                        ".session/analytics, a report every MS, to a "
+                        ".session/analytics, a report every SECONDS, to a "
                         "relay that subscribes to it, or PUBLISHes it when "
                         "the relay's reports ask, with "
                         "--viewer-session-analytics (aiomoqt-relay "
@@ -2898,8 +2898,7 @@ def parse_args():
     if args.exit_on == "sustained" and not args.hold:
         p.error("--exit sustained needs --hold")
     if args.viewer_serve_session_analytics < 0:
-        p.error("--viewer-serve-session-analytics: milliseconds, or 0 for "
-                "off")
+        p.error("--viewer-serve-session-analytics: seconds, or 0 for off")
     if ((args.viewer_session_analytics or args.viewer_serve_session_analytics)
             and (args.mode != "subs" or args.role == "pub")):
         p.error("--viewer-session-analytics and "
@@ -3032,7 +3031,7 @@ def _print_banner(args):
     serve = getattr(args, "viewer_serve_session_analytics", 0)
     if follow or serve:
         does = (["follow the relay's .session/analytics (rpt in/s)"] if follow
-                else []) + ([f"serve their own every {serve} ms (rpt out/s)"]
+                else []) + ([f"serve their own every {serve:g} s (rpt out/s)"]
                             if serve else [])
         print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
@@ -3315,7 +3314,7 @@ async def main():
             sparse_tracks=('catalog',) if args.catalog else (),
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
             session_analytics=args.viewer_session_analytics,
-            serve_session_analytics_ms=args.viewer_serve_session_analytics,
+            serve_session_analytics_s=args.viewer_serve_session_analytics,
             delivery_timeout_ms=args.delivery_timeout,
         )
     else:

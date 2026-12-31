@@ -898,7 +898,7 @@ def _analytics_track(args) -> CatalogTrack:
     session."""
     return analytics.publish_track(
         _analytics_namespace(args), args.analytics_track,
-        args.analytics_interval, args.analytics_sets,
+        args.analytics_interval_ms, args.analytics_sets,
         args.analytics_collector)
 
 
@@ -2577,7 +2577,7 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
                                 sources))
     r = analytics.AnalyticsReporter(
         ep.session, _analytics_namespace(args), 'publisher', collect,
-        track=args.analytics_track, interval_ms=args.analytics_interval,
+        track=args.analytics_track, interval_ms=args.analytics_interval_ms,
         reporter_id=ep.reporter_id, sequence=ep.sequence,
         simulated=args.simulate_player)
     try:
@@ -2588,7 +2588,7 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
         return
     r.on_moved = ep.analytics_moved
     ep.analytics = r
-    print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
+    print(f"  analytics: {r.fqtn} every {args.analytics_interval:g} s")
 
 
 class _Served(NamedTuple):

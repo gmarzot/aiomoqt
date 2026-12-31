@@ -537,7 +537,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
 
     config 'session_analytics': each session, once subscribed, also
     follows the relay's `.session/analytics` into state['reports'].
-    config 'serve_session_analytics_ms': each session serves its
+    config 'serve_session_analytics_s': each session serves its
     own; served_reports(state) counts them. A viewer is one reporter
     across its sessions; a cycled slot's next viewer is another.
     """
@@ -553,8 +553,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     watch_log = state.get('watch_log')
     cached = config.get('join_cached') and not state.get('watcher', True)
     follow = config.get('session_analytics')
-    serve_ms = config.get('serve_session_analytics_ms')
-    serve = serve_ms / 1000 if serve_ms else None
+    serve = config.get('serve_session_analytics_s')
     timeout_ms = config.get('delivery_timeout_ms') or 0
     for key, value in (('ended', 0), ('readds', 0), ('reopened', 0),
                        ('idle', False), ('idle_at', 0.0), ('readd', False),
@@ -1112,7 +1111,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     n_watch = watcher_count(K, config.get('watchers'))
     slots = [(new_viewer_stats(config), new_slot_state(tally, i < n_watch))
              for i in range(K)]
-    serve = config.get('serve_session_analytics_ms')
+    serve = config.get('serve_session_analytics_s')
     reports = {'reports_rx': 0}
     for _, state in slots:
         state['new_stats'] = partial(new_viewer_stats, config)

@@ -295,7 +295,7 @@ python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --rep
 
 # Metric Reports (draft-marzot-moq-client-analytics): the publisher reports and asks every
 # sub_media for reports every second; sub_media reports only with `--analytics auto`
-python -m aiomoqt.tools.pub_media $RELAY -N demo/live --mp4 clip.mp4 --loop --analytics-interval 1000
+python -m aiomoqt.tools.pub_media $RELAY -N demo/live --mp4 clip.mp4 --loop --analytics-interval 1
 python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze --analytics auto
 ```
 

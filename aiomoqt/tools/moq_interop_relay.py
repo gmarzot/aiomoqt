@@ -7573,11 +7573,12 @@ def parse_args(argv=None):
                              "subscribes to it a .session/analytics track, "
                              "a JSON report about that session only every "
                              "--session-analytics-interval. Default: off")
-    parser.add_argument("--session-analytics-interval", type=int,
-                        default=int(_session_analytics_interval_s * 1000),
-                        metavar="MS",
-                        help="--session-analytics: milliseconds between "
-                             "reports, at least 1000. Default: %(default)s")
+    parser.add_argument("--session-analytics-interval", type=float,
+                        default=_session_analytics_interval_s,
+                        metavar="SECONDS",
+                        help="--session-analytics: seconds between "
+                             "reports, at least 1. Default: "
+                             f"{_session_analytics_interval_s:g}")
     parser.add_argument("--session-analytics-sets",
                         choices=("minimal", "full"),
                         default=_session_analytics_sets,
@@ -12505,10 +12506,10 @@ def _take_session_analytics(args) -> None:
     global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval < 1000:
-        sys.exit("error: --session-analytics-interval must be at least 1000")
+    if args.session_analytics_interval < 1:
+        sys.exit("error: --session-analytics-interval must be at least 1")
     _session_analytics = args.session_analytics
-    _session_analytics_interval_s = args.session_analytics_interval / 1000
+    _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
     _collect_sets = args.collect_session_analytics_sets

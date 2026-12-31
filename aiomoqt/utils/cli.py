@@ -70,7 +70,7 @@ session analytics --session-analytics (long only), on clients: serve this
                   flag of that name does, follow the relay's and answer
                   its report request (PUBLISH, or its SUBSCRIBE served);
                   --session-analytics-request LIST
-                  --session-analytics-request-interval MS (long only):
+                  --session-analytics-request-interval SECONDS (long only):
                   ask the relay for its sets
                   (add_session_analytics_request)
 compat            --compat
@@ -840,12 +840,13 @@ def add_session_analytics_request(p):
                         'of them its policy allows. Reaches a relay that '
                         'takes this end\'s reports (aiomoqt-relay '
                         '--collect-session-analytics). Default: no request')
-    p.add_argument('--session-analytics-request-interval', type=int,
-                   default=None, metavar='MS',
+    p.add_argument('--session-analytics-request-interval', type=float,
+                   default=None, metavar='SECONDS',
                    help='With --session-analytics: ask the relay for a '
-                        'report at most every MS ms, at least '
-                        f'{a.MIN_INTERVAL_MS} (reportRequest '
-                        'reportInterval). Default: the relay\'s')
+                        'report at most every SECONDS, at least '
+                        f'{a.MIN_INTERVAL_MS / 1000:g} (reportRequest '
+                        'reportInterval, sent in ms). Default: the '
+                        'relay\'s')
 
 
 def check_session_analytics_request(parser, args) -> None:
@@ -853,9 +854,9 @@ def check_session_analytics_request(parser, args) -> None:
     flags ask for, or None."""
     from aiomoqt.media import analytics as a
     sets = args.session_analytics_request
-    ms = args.session_analytics_request_interval
+    interval = args.session_analytics_request_interval
     args.report_request = None
-    if sets is None and ms is None:
+    if sets is None and interval is None:
         return
     if not args.session_analytics:
         flag = ('--session-analytics-request' if sets is not None
@@ -867,11 +868,11 @@ def check_session_analytics_request(parser, args) -> None:
             request['metricSets'] = list(a.parse_sets(sets))
         except ValueError as e:
             parser.error(f'--session-analytics-request: {e}')
-    if ms is not None:
-        if ms < a.MIN_INTERVAL_MS:
+    if interval is not None:
+        if interval < a.MIN_INTERVAL_MS / 1000:
             parser.error(f'--session-analytics-request-interval: at least '
-                         f'{a.MIN_INTERVAL_MS} ms')
-        request['reportInterval'] = ms
+                         f'{a.MIN_INTERVAL_MS / 1000:g} s')
+        request['reportInterval'] = round(interval * 1000)
     args.report_request = request
 
 
@@ -944,11 +945,12 @@ def add_analytics_request(p):
                    metavar='NAME',
                    help=f'Analytics track name (default: {a.DEFAULT_TRACK}); '
                         'implies --analytics')
-    p.add_argument('--analytics-interval', type=int, default=None,
-                   metavar='MS',
-                   help=f'Time between reports, at least '
-                        f'{a.MIN_INTERVAL_MS} (default: '
-                        f'{a.DEFAULT_INTERVAL_MS}); implies --analytics')
+    p.add_argument('--analytics-interval', type=float, default=None,
+                   metavar='SECONDS',
+                   help=f'Seconds between reports, at least '
+                        f'{a.MIN_INTERVAL_MS / 1000:g} (default: '
+                        f'{a.DEFAULT_INTERVAL_MS / 1000:g}); implies '
+                        f'--analytics')
     p.add_argument('--analytics-sets', type=str, default=None,
                    metavar='LIST',
                    help='Comma-separated metric set types subscribers are '
@@ -968,7 +970,8 @@ def _add_simulate_player(p):
 
 def check_analytics_request(parser, args) -> None:
     """Fill the add_analytics_request defaults; any of its flags turns
-    --analytics on."""
+    --analytics on. `args.analytics_interval_ms`: the interval for the
+    catalog's reportInterval and the reporter."""
     from aiomoqt.media import analytics as a
     given = (args.analytics_collector, args.analytics_namespace,
              args.analytics_track, args.analytics_interval,
@@ -980,10 +983,12 @@ def check_analytics_request(parser, args) -> None:
         parser.error(f'--analytics-namespace: {problem}')
     args.analytics_namespace = ns
     args.analytics_track = args.analytics_track or a.DEFAULT_TRACK
-    ms = args.analytics_interval
-    if ms is not None and ms < a.MIN_INTERVAL_MS:
-        parser.error(f'--analytics-interval: at least {a.MIN_INTERVAL_MS} ms')
-    args.analytics_interval = ms or a.DEFAULT_INTERVAL_MS
+    interval = args.analytics_interval
+    if interval is not None and interval < a.MIN_INTERVAL_MS / 1000:
+        parser.error(f'--analytics-interval: at least '
+                     f'{a.MIN_INTERVAL_MS / 1000:g} s')
+    args.analytics_interval = interval or a.DEFAULT_INTERVAL_MS / 1000
+    args.analytics_interval_ms = round(args.analytics_interval * 1000)
     try:
         args.analytics_sets = (a.parse_sets(args.analytics_sets)
                                if args.analytics_sets is not None

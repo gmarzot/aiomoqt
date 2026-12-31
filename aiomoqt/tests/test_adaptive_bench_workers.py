@@ -506,7 +506,7 @@ async def test_a_viewer_is_one_reporter_until_its_slot_cycles(monkeypatch):
     monkeypatch.setattr(workers, 'viewer_client', lambda *a: Client())
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
     monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (0.0, 0.0))
-    config = dict(namespace='ns', trackname='t', serve_session_analytics_ms=1000)
+    config = dict(namespace='ns', trackname='t', serve_session_analytics_s=1.0)
     await asyncio.wait_for(workers._slot_supervisor(
         config, None, stop, workers.new_viewer_stats(config), state, 0), 5)
     first, again, cycled = (c.session_analytics for c in serving)
@@ -779,16 +779,16 @@ def test_session_analytics_flags_are_off_by_default(monkeypatch):
     args = ab.parse_args()
     assert (args.viewer_session_analytics, args.viewer_serve_session_analytics) == (False, 0)
     _argv(monkeypatch, '--mode', 'subs', '--role', 'sub', '--viewer-session-analytics',
-          '--viewer-serve-session-analytics', '2000')
+          '--viewer-serve-session-analytics', '2')
     args = ab.parse_args()
-    assert (args.viewer_session_analytics, args.viewer_serve_session_analytics) == (True, 2000)
+    assert (args.viewer_session_analytics, args.viewer_serve_session_analytics) == (True, 2.0)
 
 
 @pytest.mark.parametrize('extra, why', [
     (['--viewer-session-analytics'], 'for subs-mode viewers'),
-    (['--viewer-serve-session-analytics', '2000'], 'for subs-mode viewers'),
+    (['--viewer-serve-session-analytics', '2'], 'for subs-mode viewers'),
     (['--mode', 'subs', '--role', 'pub', '--viewer-session-analytics'], 'not --role pub'),
-    (['--mode', 'subs', '--viewer-serve-session-analytics', '-1'], 'milliseconds, or 0 for off'),
+    (['--mode', 'subs', '--viewer-serve-session-analytics', '-1'], 'seconds, or 0 for off'),
 ])
 def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)
@@ -800,7 +800,7 @@ def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
 @pytest.mark.parametrize('extra, follow, serve', [
     ((), False, 0),
     (('--viewer-session-analytics',), True, 0),
-    (('--viewer-session-analytics', '--viewer-serve-session-analytics', '2000'), True, 2000),
+    (('--viewer-session-analytics', '--viewer-serve-session-analytics', '2'), True, 2.0),
 ])
 async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path, capsys,
                                                            extra, follow, serve):
@@ -809,7 +809,7 @@ async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path
     _argv(monkeypatch, '--mode', 'subs', '--report', str(path), *extra)
     assert await ab.main() == 0
     subs = [cfg for name, cfg in configs if name == 'sub_batch_worker_entry']
-    assert subs and all((cfg['session_analytics'], cfg['serve_session_analytics_ms'])
+    assert subs and all((cfg['session_analytics'], cfg['serve_session_analytics_s'])
                         == (follow, serve) for cfg in subs)
     out = capsys.readouterr().out
     with path.open(newline='') as f:
@@ -820,7 +820,7 @@ async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path
         assert 'reports_rx_per_s' not in rows[0]
         return
     assert "viewers follow the relay's .session/analytics (rpt in/s)" in out
-    assert ('and serve their own every 2000 ms (rpt out/s)' in out) is bool(serve)
+    assert ('and serve their own every 2 s (rpt out/s)' in out) is bool(serve)
     assert 'loss   rpt in/s  rpt out/s  action' in out
     assert {row['reports_rx_per_s'] for row in rows} == {'4.00'}
     assert {row['reports_served_per_s'] for row in rows} == {'3.00' if serve else ''}
@@ -829,7 +829,7 @@ async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path
 @pytest.mark.parametrize('kw, rates', [
     ({}, (None, None)),
     (dict(session_analytics=True), ((5.0, None), (6.0, None))),
-    (dict(session_analytics=True, serve_session_analytics_ms=2000), ((5.0, 3.0), (6.0, 4.0))),
+    (dict(session_analytics=True, serve_session_analytics_s=2.0), ((5.0, 3.0), (6.0, 4.0))),
 ])
 async def test_actuator_gives_reports_per_second(monkeypatch, kw, rates):
     act = _subs_actuator(monkeypatch, **kw)
@@ -890,7 +890,7 @@ def test_served_reports_count_those_published_on_request():
     assert workers.served_reports(state) == 6
 
 
-@pytest.mark.parametrize('serve', [0, 2000])
+@pytest.mark.parametrize('serve', [0, 2.0])
 async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch, serve):
     async def supervisor(config, relay, stop_ev, stats, state, delay, shared):
         state['reports']['reports_rx'] += 2
@@ -904,7 +904,7 @@ async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch,
     stop, reports = threading.Event(), queue.Queue()
     task = asyncio.create_task(workers._subscriber_batch_task(
         dict(worker_id=0, batch_size=3, relay_url='moqt://127.0.0.1:4433',
-             session_analytics=True, serve_session_analytics_ms=serve), stop, reports))
+             session_analytics=True, serve_session_analytics_s=serve), stop, reports))
     first = await asyncio.to_thread(reports.get, timeout=5)
     second = await asyncio.to_thread(reports.get, timeout=5)
     stop.set()
@@ -947,7 +947,7 @@ async def test_viewers_follow_and_serve_session_analytics_through_the_relay(
     url = f"moqt://127.0.0.1:{port}" if use_quic else f"https://127.0.0.1:{port}/"
     config = dict(relay_url=url, namespace="aiomoqt", trackname="video", insecure=True,
                   draft=draft, worker_id=0, batch_size=2, session_analytics=on,
-                  serve_session_analytics_ms=1000 if on else 0)
+                  serve_session_analytics_s=1.0 if on else 0)
     got = []
 
     def done():

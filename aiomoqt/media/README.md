@@ -225,7 +225,7 @@ is opt-in: nothing is sent unless the flags ask for it.
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
 | `--analytics-track NAME` | Track name (default `analytics`) |
-| `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
+| `--analytics-interval SECONDS` | Time between reports, at least 0.5 (default 2) |
 | `--analytics-sets LIST` | The sets subscribers are asked for; each sends those it has (default every client set: `session,requests,transport,outbound-track,inbound-track,subscription,media-source,inbound-media,playback,environment`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
@@ -316,7 +316,7 @@ and `packetsLate` (TS packets past their PCR time).
 the session's `.session/analytics` track (d18+, off by default) and answers aiomoqt-relay's request
 for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../docs/session-analytics.md#a-clients-own-track).
 It does not depend on the catalog and works beside `--analytics`. With
-`--session-analytics-request LIST` and `--session-analytics-request-interval MS` its reports carry
+`--session-analytics-request LIST` and `--session-analytics-request-interval SECONDS` its reports carry
 a `reportRequest` for those of the relay's metric sets, at most that often; it reaches a relay
 that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`). When the relay's
 request names a collection point (`connectionURI`), the tool reports there instead, on a verified
@@ -433,7 +433,7 @@ Its other options:
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
 | `--analytics auto\|off`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
-| `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
+| `--session-analytics-request LIST`, `--session-analytics-request-interval SECONDS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every SECONDS (on `pub_media` too) |
 | `--analytics-allow HOST` | A collection point host reports may go to besides the relay's own (on `pub_media` too), see [Analytics](#analytics) |
 | `--ca-file FILE` | Verify the servers it dials against this CA instead of the system's (on `pub_media` too) |
 

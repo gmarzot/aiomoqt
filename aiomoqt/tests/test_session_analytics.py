@@ -2296,24 +2296,24 @@ def _settings(args):
 
 async def test_the_settings_from_the_command_line_and_config(monkeypatch,
                                                              tmp_path):
-    assert _settings(relay.parse_args([])) == (False, 2000, "minimal",
+    assert _settings(relay.parse_args([])) == (False, 2.0, "minimal",
                                                "stream")
     given = relay.parse_args([
-        "--session-analytics", "--session-analytics-interval", "5000",
+        "--session-analytics", "--session-analytics-interval", "5",
         "--session-analytics-sets", "full",
         "--session-analytics-delivery", "datagram"])
-    assert _settings(given) == (True, 5000, "full", "datagram")
+    assert _settings(given) == (True, 5.0, "full", "datagram")
     path = tmp_path / "relay.toml"
     path.write_text('session-analytics = true\n'
-                    'session-analytics-interval = 3500\n'
+                    'session-analytics-interval = 3.5\n'
                     'session-analytics-sets = "full"\n'
                     'session-analytics-delivery = "datagram"\n')
     config = relay.parse_args(["--config", str(path)])
-    assert _settings(config) == (True, 3500, "full", "datagram")
+    assert _settings(config) == (True, 3.5, "full", "datagram")
     # The command line wins over the file.
     assert relay.parse_args(["--config", str(path),
-                             "--session-analytics-interval", "1000"]
-                            ).session_analytics_interval == 1000
+                             "--session-analytics-interval", "1"]
+                            ).session_analytics_interval == 1.0
     for flag, value in (("--session-analytics-sets", "some"),
                         ("--session-analytics-delivery", "fast")):
         with pytest.raises(SystemExit):
@@ -2336,7 +2336,7 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
     assert serve.reporter_id == relay._analytics_reporter_id(0)
     with pytest.raises(SystemExit):
         relay._take_session_analytics(relay.parse_args(
-            ["--session-analytics-interval", "999"]))
+            ["--session-analytics-interval", "0.5"]))
 
 
 def test_the_reporter_id_is_the_relays(monkeypatch):
