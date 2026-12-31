@@ -9072,8 +9072,8 @@ def _report_request() -> dict:
         from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
     return {"metricSets": list(sets),
-            "reportInterval": int(_session_analytics_interval_s * 1000
-                                  * slower)}
+            "reportInterval": round(_session_analytics_interval_s * 1000
+                                    * slower)}
 
 
 def _metric_sets(text: str) -> tuple:
