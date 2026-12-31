@@ -1055,7 +1055,7 @@
   ".tracks[].cache_groups": [
    "int"
   ],
-  ".tracks[].cache_seconds": [
+  ".tracks[].cache_s": [
    "float"
   ],
   ".tracks[].drops": [

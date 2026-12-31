@@ -7,7 +7,8 @@ unmodified carriage (§5.3.1, §5.3.2): every packet of the source in
 arrival order, null packets included, so a subscriber rebuilds the
 source byte for byte. Groups start at the random access points of the
 first program (§5.2); the PAT and PMT ride the catalog initDataList
-(§6.12). The catalog follows moq2ts (openmoq/moq2ts `--unmodified`).
+(§6.12). The catalog matches the draft's example publisher in its
+unmodified mode.
 """
 from __future__ import annotations
 
@@ -246,7 +247,7 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
                   init_ref: Optional[str] = None,
                   role: Optional[str] = None,
                   bitrate: Optional[int] = None,
-                  target_latency: Optional[int] = None) -> CatalogTrack:
+                  target_latency_ms: Optional[int] = None) -> CatalogTrack:
     """A live mpeg2ts track entry; None leaves a field out."""
     extra: Dict[str, Any] = {"mpeg2tsPacketSize": packet_size,
                              "mpeg2tsMode": mode}
@@ -260,12 +261,12 @@ def catalog_track(name: str, *, mode: str, packet_size: int = TS_PACKET,
         extra["mpeg2tsRandomAccess"] = random_access
     return CatalogTrack(name=name, packaging=PACKAGING_MPEG2TS, isLive=True,
                         role=role, mimeType=MIME_TYPE,
-                        targetLatency=target_latency, bitrate=bitrate,
+                        targetLatency=target_latency_ms, bitrate=bitrate,
                         initRef=init_ref, extra=extra)
 
 
 def init_data_ref(name: str) -> str:
-    """The initDataList id of a track's PAT and PMT, as moq2ts names it."""
+    """The initDataList id of a track's PAT and PMT."""
     return f"init-{name}"
 
 
@@ -562,10 +563,10 @@ class TsPackager:
         return mode, program
 
     def catalog_track(self, name: str, *, bitrate: Optional[int] = None,
-                      target_latency: Optional[int] = None) -> CatalogTrack:
+                      target_latency_ms: Optional[int] = None) -> CatalogTrack:
         """The track entry for this stream. A multiplex names no
         reference program, so it claims no random access (§6.9), takes
-        no role, as moq2ts publishes it, and names no SCTE-35 PID (§6.11).
+        no role and names no SCTE-35 PID (§6.11).
         A 192-octet track names no mpeg2tsTimestampMode: its prefix is
         opaque (§6.10)."""
         program = self.mode == MODE_UNMODIFIED_PROGRAM
@@ -577,7 +578,8 @@ class TsPackager:
             random_access=True if program else None,
             init_ref=init_data_ref(name) if self.ready else None,
             role=(('video' if self.video else 'audio') if program else None),
-            bitrate=bitrate or self.bitrate, target_latency=target_latency)
+            bitrate=bitrate or self.bitrate,
+            target_latency_ms=target_latency_ms)
 
     # -- packets --
 
@@ -1226,8 +1228,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.fill = fill
         self.fill_limit_s: Optional[float] = None
         self.playout = False
-        # The first live PCR (27 MHz) and its arrival, monotonic ns.
-        self.live_pcr: Optional[Tuple[int, int]] = None
+        # The first live PCR (27 MHz), its arrival, monotonic ns, and PID.
+        self.live_pcr: Optional[Tuple[int, int, int]] = None
         # When the SUBSCRIBE was sent, monotonic s.
         self.asked_at: Optional[float] = None
         self.filled = 0
@@ -1744,6 +1746,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         order = self.order
         start = self._starting
         now = _loop_time()
+        frame.at_ns = int(now * 1e9)
         media_at = self._media_time(frame.payload, now)
         if not fetched and not self._live_ready:
             self._first_live(frame.payload, group_id, now)
@@ -1769,10 +1772,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                     and limit is not None):
                 self._fill_timer = asyncio.get_running_loop().call_later(
                     limit, self._give_up_fill)
-        raw = first_pcr(payload, self.packet_size)
-        if raw is not None:
-            self.live_pcr = (raw, int(now * 1e9))
-        if raw is not None or not self.playout:
+        found = _find_pcr(payload, self.packet_size)
+        if found is not None:
+            self.live_pcr = (found[0], int(now * 1e9), found[1])
+        if found is not None or not self.playout:
             self._live_ready = True
             if self._join_group is not None:
                 self._meet_live()
@@ -1900,16 +1903,24 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         return at
 
 
-def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
-    """The first PCR (27 MHz) among an object's packets, or None."""
+def _find_pcr(payload, packet_size: int) -> Optional[Tuple[int, int]]:
+    """The first PCR (27 MHz) among an object's packets and its PID, or
+    None."""
     pre = packet_size - TS_PACKET
     for i in range(pre, len(payload) - TS_PACKET + 1, packet_size):
         if (payload[i + 3] & 0x20 and payload[i + 4] >= 7
                 and payload[i + 5] & 0x10):
             b = payload[i + 6:i + 12]
             return ((b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1
-                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]))
+                     | b[4] >> 7) * 300 + ((b[4] & 1) << 8 | b[5]),
+                    (payload[i + 1] & 0x1F) << 8 | payload[i + 2])
     return None
+
+
+def first_pcr(payload, packet_size: int = TS_PACKET) -> Optional[int]:
+    """The first PCR (27 MHz) among an object's packets, or None."""
+    found = _find_pcr(payload, packet_size)
+    return None if found is None else found[0]
 
 
 def _srtt_s(session) -> Optional[float]:

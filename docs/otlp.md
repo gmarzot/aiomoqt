@@ -12,7 +12,7 @@ package beyond aiomoqt's own.
 |---|---|---|
 | `--otlp [URL]` | off | the collector's base URL; without URL, `OTEL_EXPORTER_OTLP_ENDPOINT`, else `http://localhost:4318` |
 | `--otlp-log-level` | `info` | lowest level of the log lines sent; `off` sends events only |
-| `--otlp-stats-interval SEC` | 5 | time between Metric Reports; 0 sends none |
+| `--otlp-stats-interval SECONDS` | 5 | time between Metric Reports; 0 sends none |
 | `--otlp-client-address` | `prefix` | `full`, `prefix` (the /24 or /48) or `none` |
 | `--otlp-session-uid` | off | adds `session_uid` to every event, and `sessionUid` to the reports' `session` sets |
 | `--collect-session-analytics [publish\|subscribe\|publish-then-subscribe]` | off | experimental, d18+: sends each client's own session reports too, which the client PUBLISHes on the relay's request (`publish`, given alone or `true` in `--config`; needs `--session-analytics`), the relay SUBSCRIBEs to (`subscribe`), or either: the relay SUBSCRIBEs when no PUBLISH has come two report intervals after its request (`publish-then-subscribe`); see [Clients' reports](#clients-reports) |
@@ -143,7 +143,8 @@ failover or the end of a session has none.
   several publishers the others' have none.
 - A peer's text is cut at 256 characters, a namespace or track name at 1,024.
 - Objects with a status, such as End of Group, count as objects, except in
-  `FETCH`; in reports too.
+  `FETCH` and in a subscription's `objectsSent`; in reports too, where a
+  subscription's `objectsDropped` and `queuedObjects` count them.
 - `pkts_sent` counts packet numbers used, some of them skipped.
 - moq-fabric sessions have no events.
 
@@ -161,6 +162,8 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 - The reporter id is `service.instance.id`, any character but letters,
   digits, `.`, `_` and `-` as `_`, then a dot and 8 random hex digits drawn
   at start, the first 8 of `relay.boot_id`: `edge-1.example.com.3f9a2b7c`.
+  Its `displayName` is `service.instance.id` in NFC, without control or
+  format characters, cut to 128 bytes.
 - `sequence` starts at 0 and goes up by one with every record.
 - A sample over 256 KiB of JSON is sent in parts, each a whole report with
   the same `generatedAt`: the relay-wide sets in the first, each session's
@@ -168,8 +171,14 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
   its own.
 - A session or subscription that ends is reported once more with its final
   values and `ended: true`, and then no more, a session with its `requests`
-  sets; so is a track the relay no longer holds. A session's last transport
+  sets; so is a track the relay no longer holds, a moq-fabric link that
+  has gone, its `state` `down`, and the `transport` set of a path that a
+  new path has replaced, with its last values. A session's last transport
   counters are those last read when its connection has none left.
+- At shutdown the relay sends a last report in which every set is final,
+  the `relay` set included, a session still open ending with `reason`
+  `shutdown`. It is made while the sessions close and waited for at most
+  0.25 s more; one not done by then is not sent. No report follows it.
 - A set's `timestamp` is when its members were read, which can be up to a
   sample interval before the report's `generatedAt`: rates between two values
   of a set are taken over their timestamps.
@@ -178,22 +187,26 @@ resource, and the attributes `reporter.id`, `report.relay` (true),
 
 | Set | Id | Members |
 |---|---|---|
-| `relay` | `relay:1` | `name` (`service.instance.id`), `region` (the resource's `cloud.region`, when set), `software`, `startedAt`, `sessions`, `subscriptions`, `subscribers`, `publishers`, `tracks`, `bytesReceived`, `bytesSent`, `queuedBytes` (toward MoQT sessions, not moq-fabric's), `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (tracks gone included), `cacheHits` and `cacheMisses` (objects a FETCH or fill took from the cache, and from upstream; cached objects replayed to a joining subscriber are hits; status objects aside), `cachedBytes` (object payload in the caches), `totalCpuTime`, `cpuCapacity`, `residentMemory` |
-| `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent`, `subscriberBytesSent` (to sessions other than relays'), `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` |
-| `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `sessionId`, `state`, `smoothedRtt`, `bytesSent` (object payload sent on the link); an `--upstream`'s `bytesReceived`, of the tracks it feeds, each sample's increase counted to the link feeding the track then |
+| `relay` | `relay:1` | `name` (`service.instance.id`), `region` (the resource's `cloud.region`, when set), `software`, `startedAt`, `sessions`, `subscriptions`, `subscribers`, `publishers`, `tracks`, `bytesReceived`, `bytesSent`, `queuedBytes` (toward MoQT and moq-fabric sessions), `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` (tracks gone included), `cacheHits` and `cacheMisses` (objects a FETCH or fill took from the cache, and from upstream; cached objects replayed to a joining subscriber are hits; status objects aside), `cachedBytes` (object payload in the caches), `totalCpuTime`, `cpuCapacity`, `residentMemory` |
+| `relay-track` | `relay-track:NAMESPACE/NAME:T`, T the ms the track was made: one made again starts its counters over | `namespace`, `trackName`, `source`, `sourceId` (for a track moq-fabric feeds, the `relay-link` of the fabric session its newest stream came on), `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent`, `subscriberBytesSent` (to sessions other than relays'), `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired` |
+| `relay-link` | `relay-link:K` for the K-th `--upstream`, `relay-link:fabric:ID` per moq-fabric session | `state`, `smoothedRtt`, `bytesSent` (object payload sent on the link); an `--upstream`'s `sessionId` and `bytesReceived`, of the tracks it feeds, each sample's increase counted to the link feeding the track then; the final set of a moq-fabric session that has gone, `state` `down` |
 | `session` | `session:N`, N the `session` of the events | `role`, `transportId`, `version`, `binding`, `state` (`draining` after a GOAWAY), `setupTime`, `startedAt`, `goawayCount`, `sessionUid` (see above), `peerReporterId` (the reporter id of the client's reports, once one is read; see [Clients' reports](#clients-reports)); ended, `errorCode` of a MoQT close and `reason` |
 | `transport` | `transport:N`, `transport:N:P` from picoquic's P-th path on | as in the clients' reports: `bytesSent`, `bytesReceived`, `packetsSent`, `packetsReceived` (aiopquic 0.8.0rc7 on), `packetsLost`, RTTs, `congestionWindow`, `bytesInFlight`, `availableBitrate`, `maxDatagramSize` |
 | `outbound-track` | `outbound-track:N:R`, R the Request ID of a subscription whose objects the relay sends | `namespace`, `trackName`, `sessionId`, `objectsSent`, `bytesSent`, `objectsDropped`, `subscriptions`, `streamsReset` (subgroup streams reset toward the subscriber), and once objects are sent `deliveryMode`: `subgroup`, or `datagram` when none went on a stream; for a track with no datagrams `groupsSent` (subgroup streams opened to the subscriber, given while each group of the track comes on one; a group continued after a pause counts again) and `priority` (the publisher priority its objects go out with, as they arrived), absent once the track has had two; with `--trace-subscribers` `largestLocation` |
 | `inbound-track` | `inbound-track:N:R`, one whose objects it receives | `namespace`, `trackName`, `sessionId`; while the request feeds the track, the track's `objectsReceived`, `bytesReceived`, `groupsReceived` (distinct groups, told apart over the newest 64), `duplicateCount` (copies of objects already taken from another publisher), `streamsReset` (subgroup streams its publishers reset), `deliveryMode`, `largestLocation` (its Largest Location once objects arrive), and for a track with no datagrams `groupsCompleted` (groups whose Object 0 and end arrived: END_OF_GROUP, or the FIN of a stream whose header says it holds the end) |
 | `requests` | `requests:N:KIND:DIRECTION`, one per request kind and direction the session has had | `kind`, `direction`, `sessionId`, `count`, `succeeded`, `failed`, `cancelled`, `active`, `responseTime`, `errorCodes`, as in `.session/analytics` (docs/session-analytics.md); ended, the counts at the close, requests unanswered then `active` |
-| `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sent the request, `responseTime` (its one response); where it receives, `repairRequestCount` (gap FETCHes after a failover, on the request feeding the track); where it sends, `firstObjectTime`, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime` (each stall from the last progress to the lane check, every 2 s, that sees delivery resume, or to the lane's end), `deliveryStallThreshold`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR |
+| `subscription` | `subscription:N:R` | `namespace`, `trackName`, `sessionId`, `trackId`, `requestId`, `state`, `paused`, `priority`, `groupOrder`, `totalPauseTime`; where the relay sent the request, `responseTime` (its one response); where it receives, `repairRequestCount` (gap FETCHes after a failover, on the request feeding the track); where it sends, `firstObjectTime`, `objectsSent`, `bytesSent`, `objectsDropped`, `objectsExpired`, `bytesDropped`, `bytesExpired`, `queuedObjects`, `queuedBytes`, `deliveryStallCount`, `totalDeliveryStallTime` (each stall from the last progress to the lane check, every 2 s, that sees delivery resume, or to the lane's end), `deliveryStallThreshold`; ended, `errorCode` and `reason` of a PUBLISH_DONE or REQUEST_ERROR, a PUBLISH_DONE's code as the session's draft numbers it |
 
 Not measured, so never sent: `relay-link`'s `peer`, and a moq-fabric
-link's `bytesReceived` (the fabric is one source for all its sessions);
-`requests` sets without a `sessionId`, over all sessions;
-`outbound-track`'s `objectsSentByPriority` and `objectsDroppedByPriority`,
-its `groupsSent` and `priority` for a track with datagrams, and its
-`groupsSent` for one with a group on several subgroup streams;
+link's `bytesReceived` (the fabric is one source for all its sessions) and
+`sessionId` (not a MoQT session); `requests` sets without a `sessionId`,
+over all sessions; `outbound-track`'s `objectsSentByPriority` and
+`objectsDroppedByPriority` (at one priority they repeat the totals; at
+several the relay keeps no counts by priority), its `priority` for a
+track with datagrams or at several publisher priorities, its `groupsSent`
+for a track with datagrams or a group on several subgroup streams, and its `deliveryMode` when both
+streams and datagrams reached the track (which went to each subscriber is
+not counted);
 `inbound-track`'s `objectsLost`, `objectsLate`, `interarrival`, `latency`
 and `groupDuration`, and its `groupsCompleted` for a track with datagrams;
 and `subscription`'s `firstObjectTime` where the relay receives, or sends

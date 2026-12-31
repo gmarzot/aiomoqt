@@ -48,7 +48,7 @@ def _objects(*ages, marker=False):
 async def test_the_first_object_past_the_timeout_resets_the_stream():
     s = _Session()
     sid = await s.serve_fetch(1, _objects(0.1, 0.2, 2.0, 0.1),
-                              delivery_timeout=1.0)
+                              delivery_timeout_ms=1000)
     header, *sent = s.written
     assert len(sent) == 2
     assert s.resets == [(sid, StreamResetCode.DELIVERY_TIMEOUT,
@@ -66,7 +66,7 @@ async def test_without_a_timeout_every_object_goes():
 async def test_objects_of_unknown_arrival_and_markers_never_expire():
     s = _Session()
     await s.serve_fetch(1, _objects(None, None, marker=True),
-                        delivery_timeout=0.001)
+                        delivery_timeout_ms=1)
     assert len(s.written) == 4 and s.fins == 1 and not s.resets
 
 

@@ -42,7 +42,7 @@ NS_KEYS = ("namespace", "announced", "origin", "tracks", "subscribers", "subscri
            "in_bps", "out_bps", "bytes_out", "format", "peak")
 TRACK_KEYS = ("id", "namespace", "name", "subscribers", "forwarding", "peak", "in_bps", "out_bps",
               "bytes_out", "fetches", "drops", "groups_per_s", "objects_per_s", "rtt_up_ms",
-              "rtt_down_ms", "latency_ms", "largest", "cache_groups", "cache_seconds",
+              "rtt_down_ms", "latency_ms", "largest", "cache_groups", "cache_s",
               "cache_bytes", "state", "origin", "since")
 SUB_KEYS = ("transport", "draft", "rtt_ms", "forward", "since")
 SUBS_LISTED = 12
@@ -282,9 +282,9 @@ def relay_view(live):
     if "subscriptions" not in T:
         T["subscriptions"] = T.get("subscribers")
         T["subscribers"] = _mix(sessions, "sub")["n"]
-    reach = [t["cache_seconds"] for t in tracks
+    reach = [t["cache_s"] for t in tracks
              if "video" in (t.get("name") or "").lower() and (t.get("subscribers") or 0) > 0
-             and (t.get("cache_bytes") or 0) > 0 and t.get("cache_seconds") is not None]
+             and (t.get("cache_bytes") or 0) > 0 and t.get("cache_s") is not None]
     return {"generated": live.generated, "interval_s": st.get("interval_s"),
             "relay": pick(st.get("relay"), RELAY_KEYS), "host": pick(st.get("host"), HOST_KEYS),
             "totals": T, "sessions": {r: _mix(sessions, r) for r in ("pub", "sub")},
@@ -582,12 +582,18 @@ async def main(args):
         w.close()
 
 
-if __name__ == "__main__":
+def make_parser():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--socket", default="/run/dashboard-api/api.sock")
     ap.add_argument("--port", type=int, help="listen on 127.0.0.1:PORT instead, for local testing")
     ap.add_argument("--static", metavar="DIR", help="also serve the site from DIR (local testing)")
     ap.add_argument("--status-dir", default="/status")
     ap.add_argument("--peers-db", default="/peers/peers.db")
-    ap.add_argument("--peers-refresh", type=float, default=PEERS_REFRESH_S, metavar="S")
-    asyncio.run(main(ap.parse_args()))
+    ap.add_argument("--peers-refresh", type=float, default=PEERS_REFRESH_S, metavar="SECONDS",
+                    help="rebuild the peer log views from peers.db at most every SECONDS "
+                         f"(default: {PEERS_REFRESH_S:g})")
+    return ap
+
+
+if __name__ == "__main__":
+    asyncio.run(main(make_parser().parse_args()))

@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import delivery_timeout_params
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import FilterType
 from aiomoqt.utils import cli as _cli
@@ -80,12 +81,13 @@ from aiomoqt.utils.cli import endpoint_url
 from aiomoqt.utils.url import parse_relay_url
 from aiomoqt.utils.format import fmt_bps
 from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
-from aiomoqt.utils.stats import TrackStats
+from aiomoqt.utils.stats import TrackStats, follow_shed
 
 from aiomoqt.utils.workers import (
     _bridge_stop_event,
     _post,
     _setup_quiet_logging,
+    _stats_options,
     _transport_options,
     apply_compat,
     pub_worker_entry,
@@ -176,7 +178,8 @@ EXAMPLE_SCENARIO = {
 #   {'kind':'evt','ev': 'joined'|'join_failed'|'left'|'ended'|'died', ...}
 #   {'kind':'group_stats', 'live', 'dt', 'rx_bytes', 'rx_objs' (over dt),
 #    'lat_p90_ms', 'lat_p99_ms', 'total_bytes', 'total_objs', ...}
-#   every STATS_INTERVAL_S
+#   every STATS_INTERVAL_S; with a delivery timeout also 'lost' and
+#   'shed': the objects its subscribers missed, by cause
 # ---------------------------------------------------------------------------
 
 async def _slot_task(cfg, relay, slot, events_q, group, shard,
@@ -219,6 +222,7 @@ async def _slot_task(cfg, relay, slot, events_q, group, shard,
         )
         async with client.connect() as session:
             await session.client_session_init()
+            timeout_ms = cfg.get("delivery_timeout_ms") or 0
             deadline = time.monotonic() + SUBSCRIBE_RETRY_WINDOW_S
             tracks = []
             last_err = None
@@ -236,7 +240,11 @@ async def _slot_task(cfg, relay, slot, events_q, group, shard,
                             timeout=SUBSCRIBE_EACH_TIMEOUT_S,
                             filter_type=FilterType(cfg.get(
                                 "sub_filter", FilterType.LATEST_OBJECT)),
+                            parameters=delivery_timeout_params(
+                                session, timeout_ms),
                         )
+                        if timeout_ms:
+                            follow_shed(track, stats)
                         subscribed = True
                         break
                     except Exception as e:
@@ -297,13 +305,19 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
     stop_ev = _bridge_stop_event(mp_stop_event)
     slots: Dict[int, Dict[str, Any]] = {}
     next_sid = 0
+    shed = bool(cfg.get("delivery_timeout_ms"))
+
+    def _new_stats() -> TrackStats:
+        opts = _stats_options(cfg)
+        return (TrackStats(group_loss=True, shed=True, **opts) if shed
+                else TrackStats(**opts))
 
     def _spawn(delay: float):
         nonlocal next_sid
         sid = next_sid
         next_sid += 1
         slot = {"stop": asyncio.Event(),
-                "stats": {n: TrackStats() for n in cfg["tracknames"]},
+                "stats": {n: _new_stats() for n in cfg["tracknames"]},
                 "live": False, "done": False, "task": None}
         slot["task"] = asyncio.create_task(
             _slot_task(cfg, relay, slot, events_q, group, shard, delay))
@@ -335,10 +349,11 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
 
     reaped_bytes = 0
     reaped_objs = 0
+    reaped_lost = reaped_shed = 0
     reaped_track_objs = {n: 0 for n in cfg["tracknames"]}
 
     async def _stats_loop():
-        nonlocal reaped_bytes, reaped_objs
+        nonlocal reaped_bytes, reaped_objs, reaped_lost, reaped_shed
         last_t = time.monotonic()
         while not stop_ev.is_set():
             await asyncio.sleep(STATS_INTERVAL_S)
@@ -352,11 +367,14 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
                     snap = st.snapshot()
                     reaped_bytes += snap["total_bytes"]
                     reaped_objs += snap["total_objs"]
+                    reaped_lost += snap.get("loss", 0)
+                    reaped_shed += snap.get("shed", 0)
                     reaped_track_objs[name] += snap["total_objs"]
                 del slots[sid]
             rx_bytes = rx_objs = live = 0
             total_bytes = reaped_bytes
             total_objs = reaped_objs
+            lost, shed_objs = reaped_lost, reaped_shed
             track_objs = dict(reaped_track_objs)
             worst_p90 = worst_p99 = 0.0
             for s in slots.values():
@@ -366,6 +384,8 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
                     rx_objs += snap["rx_objs"]
                     total_bytes += snap["total_bytes"]
                     total_objs += snap["total_objs"]
+                    lost += snap.get("loss", 0)
+                    shed_objs += snap.get("shed", 0)
                     track_objs[name] += snap["total_objs"]
                     worst_p90 = max(worst_p90, snap["lat_p90_ms"])
                     worst_p99 = max(worst_p99, snap["lat_p99_ms"])
@@ -379,6 +399,7 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
                 "total_bytes": total_bytes,
                 "total_objs": total_objs, "track_objs": track_objs,
                 "t": time.monotonic(),
+                **({"lost": lost, "shed": shed_objs} if shed else {}),
             })
 
     cmd_task = asyncio.create_task(_cmd_loop())
@@ -677,6 +698,14 @@ def _drain_sub_events(events_q, groups: Dict[int, GroupRT]):
                     g.ended += 1
 
 
+def _missed(groups) -> tuple:
+    """Objects (shed, lost) so far across `groups`' subscribers, with a
+    delivery timeout."""
+    shards = [s.stats for g in groups for s in g.shards]
+    return (sum(st.get("shed", 0) for st in shards),
+            sum(st.get("lost", 0) for st in shards))
+
+
 def _rx_Bps(group_stats: dict) -> float:
     """A shard's latest receive rate, bytes/s."""
     return group_stats.get("rx_bytes", 0) / max(group_stats.get("dt", 1.0), 1e-3)
@@ -774,6 +803,7 @@ def parse_args(argv=None):
     quick.add_argument("-T", "--trackname", type=str, default="track",
                        help="quick mode: track name (default: track)")
     quick.add_argument("-t", "--duration", type=int, default=0,
+                       metavar="SECONDS",
                        help="quick mode: run time in seconds; 0 (default): "
                             "no limit")
     quick.add_argument("--subs", type=int, default=None,
@@ -786,21 +816,22 @@ def parse_args(argv=None):
                        help="quick mode: objects per group (default: rate)")
     quick.add_argument("--pub-both", action="store_true",
                        help="quick mode: PUB_NS + PUBLISH")
+    _cli.add_delivery_timeout(p)
     p.add_argument("--compat", default=None,
                    help="comma-separated peer compat tolerances "
-                        "(lenient-extensions, missing-request-credit, libquicr, "
-                        "all) — same keys "
-                        "as moq_interop_client")
+                        "(lenient-extensions, missing-request-credit, all), "
+                        "as moq_interop_client takes them")
     _cli.add_session(p)
     p.add_argument("--duration-scale", type=float, default=1.0,
                    help="Multiply publisher start/duration timelines")
     p.add_argument("--subs-per-proc", type=int, default=100,
                    help="Max subscriber slots per host process "
                         "(default: 100)")
-    p.add_argument("--stagger", type=float, default=0.05,
+    p.add_argument("--stagger", type=float, default=0.05, metavar="SECONDS",
                    help="Seconds between slot opens within a host "
                         "(default: 0.05)")
     p.add_argument("-i", "--interval", type=float, default=5.0,
+                   metavar="SECONDS",
                    help="Report interval seconds (default: 5)")
     p.add_argument("--report", default=None, metavar="PATH",
                    help="Write per-interval per-track CSV to PATH")
@@ -808,19 +839,20 @@ def parse_args(argv=None):
                    help="RNG seed for reproducible churn")
     p.add_argument("--pub-ns", action="store_true",
                    help="Publishers use PUB_NS only (default: PUB_NS + "
-                        "PUBLISH, the moxygen flow)")
+                        "PUBLISH)")
     p.add_argument("--logdir", default=None,
                    help="Per-process debug log directory")
     p.add_argument("-d", "--debug", action="store_true")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args(argv)
+    _cli.check_delivery_timeout(p, args)
     return p, args
 
 
 def _no_data_forever(groups, horizon, t) -> bool:
     """With no time limit, nothing else ends a run against a dead relay."""
-    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT
+    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT_S
             and not any(s.stats.get("total_objs", 0)
                         for g in groups.values() for s in g.shards))
 
@@ -906,6 +938,9 @@ def main():
     print(f"  worst-case egress if all peaks align: "
           f"{fmt_bps(total_bps)}")
     print(f"  transport:   {_cli.describe_transport(args)}")
+    if args.delivery_timeout:
+        print(f"  delivery timeout: {args.delivery_timeout} ms per "
+              f"subscription; what it drops is counted as shed")
     print(f"  cpu:         {cpu_summary()}")
     for ps in pub_specs:
         subs = per_track_subs.get(ps.key, 0)
@@ -919,6 +954,7 @@ def main():
         relay_url=relay_url, force_quic=False, insecure=args.insecure,
         draft=args.draft, debug=args.debug, logdir=args.logdir,
         compat=args.compat, keylogfile=args.keylogfile,
+        delivery_timeout_ms=args.delivery_timeout,
         **_cli.transport_kwargs(args),
     )
 
@@ -1053,6 +1089,9 @@ def main():
                         f"p90={p90:.0f}ms p99={p99:.0f}ms")
                 if pubs:
                     line += f"  pubs={pubs_up}/{len(pubs)}"
+                if args.delivery_timeout:
+                    shed, lost = _missed(groups.values())
+                    line += f"  shed={shed} lost={lost}"
                 print(line)
                 if csv_f:
                     per_track: Dict[str, list] = {}
@@ -1079,7 +1118,7 @@ def main():
 
             # --- end conditions ---
             if _no_data_forever(groups, horizon, t):
-                print(f"  no objects within {_cli.SETUP_TIMEOUT}s; stopping.")
+                print(f"  no objects within {_cli.SETUP_TIMEOUT_S} s; stopping.")
                 no_data = stopping = True
             pubs_done = all(prt.ended for prt in pubs.values()) if pubs \
                 else t >= horizon
@@ -1189,12 +1228,16 @@ def _verdict(groups: Dict[int, "GroupRT"],
                     note = note or f"  << {ps.track}: {tnote[5:]}"
                 track_lines.append(
                     f"    {ps.track:<26} objs={n} expected={exp}{tnote}")
+        missed = ""
+        if any("shed" in s.stats for s in grt.shards):
+            shed, lost = _missed([grt])
+            missed = f"shed={shed} lost={lost} "
         lines.append(
             f"  {gs.key:<28} peak {grt.max_live:>4}/{gs.max_subs:<4} "
             f"joins={grt.joins:<5} churn={grt.churns:<5} "
             f"exodus={grt.exodus:<4} fails={grt.fails:<4} "
             f"died={grt.deaths:<4} objs={total_objs} expected={expected} "
-            f"bytes={total_rx} "
+            f"{missed}bytes={total_rx} "
             f"rx={total_rx / 1e6:.0f}MB{note}")
         lines.extend(track_lines)
     for prt in pubs.values():

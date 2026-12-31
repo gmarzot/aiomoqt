@@ -34,7 +34,7 @@ def status(now, samples=5):
     track = lambda ns, name, subs, addr: {  # noqa: E731
         "id": f"{ns}\x1f{name}", "namespace": ns, "name": name, "subscribers": len(subs),
         "subscriber_list": subs, "peak": 2, "in_bps": 1000, "out_bps": 2000 * len(subs),
-        "groups_per_s": 1.0, "objects_per_s": 30.0, "state": "live", "cache_seconds": 4.0,
+        "groups_per_s": 1.0, "objects_per_s": 30.0, "state": "live", "cache_s": 4.0,
         "cache_bytes": 5000, "origin": "quic d22", "origin_addr": addr, "origin_session": 1,
         "feeds": [{"peer": addr}]}
     subs = [sub(2, "wt", 18, ADDRS[1]), sub(3, "quic", 22, ADDRS[2])]
@@ -241,7 +241,9 @@ async def test_http_and_stream(store, tmp_path, sock):
             assert first["tracks"]["ns"] == NS and len(first["relay"]["history"]["t"]) == api.TAIL
             server.hub.tick()
             assert await r.readuntil(b"\n\n") == api.Hub.PING
-            write(tmp_path / "status.json", status(time.time() + 2, samples=6))
+            # Two seconds after the fixture's status, whatever the clock reads now.
+            t0 = json.loads((tmp_path / "status.json").read_text())["generated"]
+            write(tmp_path / "status.json", status(t0 + 2, samples=6))
             server.hub.tick()
             nxt = json.loads((await r.readuntil(b"\n\n"))[6:])
             assert nxt["relay"]["history"]["t"][-1] == first["relay"]["history"]["t"][-1] + 2
@@ -262,3 +264,9 @@ async def test_peer_log_unreadable_is_503(tmp_path):
     with pytest.raises(api.ApiError) as e:
         await api.Server(store).route("/private/api/days", {})
     assert e.value.status == 503
+
+
+def test_peers_refresh_states_its_unit():
+    (act,) = [a for a in api.make_parser()._actions if a.dest == "peers_refresh"]
+    assert act.metavar == "SECONDS" and "SECONDS" in act.help
+    assert api.make_parser().parse_args(["--peers-refresh", "2.5"]).peers_refresh == 2.5

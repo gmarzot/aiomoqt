@@ -3,7 +3,10 @@
 McpMoqtServer publishes the catalog in the server scope (§2.3, §4) and
 answers each client's request tracks with response tracks in its client
 scope (§3.3). Through a relay it sends SUBSCRIBE_TRACKS for every client
-scope (§3.2); serving clients directly, each client's PUBLISH reaches it.
+scope (§3.2), and SUBSCRIBEs to a request track the relay answers with
+PUBLISH_SKIPPED (§4.2); serving clients directly, each client's PUBLISH
+reaches it. A request whose _meta names a protocol version the catalog's
+supportedVersions lacks is answered with error -32022 (§3.6.3).
 Requests run in `handler(client_id, message)`, which returns the final
 JSON-RPC message, or is an async iterator of notifications ending with
 it. Work outlives the request track's session (§3.3.1).
@@ -13,9 +16,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
-from ...types import RequestErrorCode
+from ...messages.params import LocationFilter
+from ...types import MOQTRequestError, RequestErrorCode
 from ...utils.logger import get_logger
 from .names import (
     CATALOG, CONTROL, REQUEST, RESPONSE, TOOLS, ClientTrack,
@@ -24,7 +28,7 @@ from .names import (
 )
 from .pairs import (
     CANCELLED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
-    PRIORITY_CATALOG, REQUEST_CANCELLED, RETAIN_MS, PairTrack,
+    PRIORITY_CATALOG, PRIORITY_PAIRS, REQUEST_CANCELLED, RETAIN_MS, PairTrack,
     ResponseTrack, accept_publish, decode, error_response, first_group,
     is_final, require_draft,
 )
@@ -36,6 +40,9 @@ Handler = Callable[[bytes, Dict[str, Any]], Any]
 # Requests remembered per pair, for duplicates a relay replays.
 SEEN_GROUPS = 1024
 CATALOG_TTL_MS = 60 * 60 * 1000
+PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+# MCP's JSON-RPC error for a protocol version the server does not support.
+UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 
 class _Work:
@@ -98,8 +105,9 @@ class McpMoqtServer:
             lambda msg: self._on_publish(link, msg))
         if via_relay:
             await link.catalog.publish()
-            await session.subscribe_tracks(clients_prefix(self.server_id),
-                                           wait_response=True)
+            await session.subscribe_tracks(
+                clients_prefix(self.server_id), wait_response=True,
+                on_skipped=lambda ns, name: self._on_skipped(link, ns, name))
         else:
             link.catalog.attach()
         logger.info(f"MCP: server {self.server_id.decode(errors='replace')} "
@@ -157,19 +165,45 @@ class McpMoqtServer:
                                     RequestErrorCode.NOT_SUPPORTED,
                                     "not an MCP request track")
             return
-        rt = link.responses.get(ns)
-        if rt is None:
-            rt = link.responses[ns] = ResponseTrack(
-                session, ns, RESPONSE, retain_ms=self.retain_ms)
-            await rt.publish()
+        await self._response_track(link, ns)
         # A relay's PUBLISH reports a Largest: requests published before
         # we attached come from its cache (§5.1.1).
         cached = getattr(msg, "largest_group_id", None) is not None
-        accept_publish(
-            session, msg,
-            lambda obj, _n, _ts, group, _sg: self._on_request_object(
-                link, ns, where, group, obj.object_id, obj.payload),
-            start_group=0 if cached else None)
+        accept_publish(session, msg, self._request_handler(link, ns, where),
+                       start_group=0 if cached else None,
+                       priority=PRIORITY_PAIRS)
+
+    async def _on_skipped(self, link: _Link, ns: Namespace,
+                          name: bytes) -> None:
+        """§4.2: a request track the relay will not PUBLISH is subscribed
+        explicitly, from group 0 so cached requests come first."""
+        where = parse_client_namespace(self.server_id, ns)
+        if where is None or name != REQUEST:
+            return
+        await self._response_track(link, ns)
+        try:
+            await link.session.subscribe(
+                ns, name, priority=PRIORITY_PAIRS,
+                location_filter=LocationFilter.absolute(0),
+                on_object=self._request_handler(link, ns, where),
+                wait_response=True)
+        except MOQTRequestError as exc:
+            logger.warning(f"MCP: SUBSCRIBE to skipped request track "
+                           f"refused: {exc}")
+
+    async def _response_track(self, link: _Link,
+                              ns: Namespace) -> ResponseTrack:
+        rt = link.responses.get(ns)
+        if rt is None:
+            rt = link.responses[ns] = ResponseTrack(
+                link.session, ns, RESPONSE, retain_ms=self.retain_ms)
+            await rt.publish()
+        return rt
+
+    def _request_handler(self, link: _Link, ns: Namespace,
+                         where: ClientTrack) -> Callable:
+        return lambda obj, _n, _ts, group, _sg: self._on_request_object(
+            link, ns, where, group, obj.object_id, obj.payload)
 
     def _on_request_object(self, link: _Link, ns: Namespace,
                            where: ClientTrack, group: int, object_id: int,
@@ -205,7 +239,7 @@ class McpMoqtServer:
         if not isinstance(msg.get("method"), str) or rid is None:
             return
         rt = link.responses[ns]
-        refusal = self._refusal(where, msg)
+        refusal = self._refusal(where, msg) or self._version_refusal(msg)
         if refusal is not None:
             logger.info(f"MCP: refused {msg['method']} id={rid!r} in group "
                         f"{group}: {refusal[1]}")
@@ -219,6 +253,23 @@ class McpMoqtServer:
         early = self._early_cancels.get(ns, {}).pop(group, None)
         if early is not None and early == rid:
             self._cancel(work)
+
+    def _version_refusal(self, msg: Dict[str, Any]
+                         ) -> Optional[Tuple[int, str, Dict[str, Any]]]:
+        """(code, message, data) when the request names a protocol version
+        the catalog does not list; a request naming none is taken."""
+        params = msg.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if not isinstance(meta, dict) or PROTOCOL_VERSION_META not in meta:
+            return None
+        supported = (self._catalog or {}).get("supportedVersions")
+        if not isinstance(supported, list):
+            return None
+        version = meta[PROTOCOL_VERSION_META]
+        if isinstance(version, str) and version in supported:
+            return None
+        return (UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
+                {"supported": list(supported), "requested": version})
 
     @staticmethod
     def _refusal(where: ClientTrack, msg: Dict[str, Any]):

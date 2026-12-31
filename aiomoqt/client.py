@@ -184,6 +184,8 @@ class MOQTClient(MOQTPeer):
         Raw QUIC mode (use_quic=True) uses aiopquic.connect.
         WebTransport mode (use_quic=False) uses aiopquic
         connect_webtransport with MOQTSessionWTClient as the session.
+        A block left normally first ends the session's own
+        `.session/analytics` with its final report (end_analytics()).
         """
         logger.debug(f"MOQT session: connecting {self}")
 
@@ -272,6 +274,7 @@ class MOQTClient(MOQTPeer):
                                     create_protocol=protocol, **engine) as session:
             try:
                 yield session
+                await _end_analytics(session)
             finally:
                 # aiopquic stops the transport as this block exits; give the
                 # CONNECTION_CLOSE time to leave first.
@@ -385,6 +388,7 @@ class MOQTClient(MOQTPeer):
         try:
             await session.open(timeout=10.0)
             yield session
+            await _end_analytics(session)
         finally:
             # Detach and stop run even when the close wait is cancelled.
             try:
@@ -412,3 +416,21 @@ class MOQTClient(MOQTPeer):
                             transport.stop()
                         except Exception:
                             pass
+
+
+# The longest a connect() block's exit waits for its final report.
+FINAL_REPORT_S = 1.0
+
+
+async def _end_analytics(session) -> None:
+    """A connect() block left normally: the session's own
+    `.session/analytics` sends its final report, delivered before the
+    close; within FINAL_REPORT_S, as a stalled session never takes it."""
+    if session._moqt_session_closed.done():
+        return
+    try:
+        async with asyncio.timeout(FINAL_REPORT_S):
+            await session.end_analytics()
+    except TimeoutError:
+        logger.debug(f"MOQT: final session analytics report not sent "
+                     f"within {FINAL_REPORT_S:g} s, closing")

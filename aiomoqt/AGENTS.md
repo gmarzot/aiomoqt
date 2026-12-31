@@ -48,11 +48,11 @@ plain ints (`draft=18`, `supported_drafts=[18, 16]`). Clients offer newest-first
 Console scripts: `moq-pub-bench`, `moq-sub-bench`, `moq-loopback-bench`, `moq-adaptive-bench`,
 `moq-pub-server`, `moq-load-sim`, `moq-relay-probe`, `moq-fabric-probe` (a leaf node on a
 moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
-`moq-interop-client`, `moq-interop-relay`, `aiomoqt-versions`, `aiomoqt-mcp-bridge` and
-`aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
+`moq-interop-client`, `aiomoqt-relay` (also `moq-interop-relay`), `aiomoqt-versions`,
+`aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
-`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--deadline MS` (default: the delivery timeout) makes each
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--playout-deadline MS` (default: the delivery timeout) makes each
 mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time plus MS on the
 receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
@@ -65,8 +65,10 @@ the `media` extra),
 `aiomoqt.tools.abr_ingest` (ABR ladder; needs the `abr` extra), `aiomoqt.tools.moqtest_origin`.
 `pub_media --analytics` (`--analytics-namespace`, `-track`, `-interval`, `-sets`, `-collector`) sends
 draft-marzot-moq-client-analytics Metric Reports on its session and asks subscribers for theirs;
-`sub_media --analytics auto` reports as the catalog asks (default `off`: a catalog alone does not
-turn it on; `--analytics-allow HOST` for a collector off the relay's host); `pub_media`'s
+`sub_media --analytics auto` reports on each analytics track the catalog asks for (default `off`: a
+catalog alone does not turn it on; `--analytics-allow HOST` for a collector off the relay's host);
+both follow a collection point's REDIRECT or request-stream GOAWAY (`AnalyticsReporter.on_moved`,
+`follow_move()`); `pub_media`'s
 media-source sets take bitrate, frame size and rate, key-frame interval and frame counts from the
 source; `--simulate-player` adds modelled frames, frame size, jitter and playback (`pub_media`: only
 a frame rate its source lacks), marked simulated; `aiomoqt.media.analytics`.
@@ -97,7 +99,13 @@ with a `SubscribedTrack`; a relay without it refuses with DOES_NOT_EXIST. With `
 (`publish` by default) those reports ask the client for its own, and the relay takes one PUBLISH of
 `(".session",)/analytics` per session (`MOQTPeer.session_analytics_collector`); any other `.session` PUBLISH
 is refused. A client with `MOQTClient.session_analytics` that follows those reports PUBLISHes its own when
-asked; it sends no other `.session` PUBLISH. See `docs/session-analytics.md`.
+asked; it sends no other `.session` PUBLISH. Its final report, every set ended, goes when a
+`MOQTClient.connect()` block exits normally; a session closed any other way sends it only after
+`await session.end_analytics()`. Its `session.report_request` (tools: `--session-analytics-request LIST`,
+`--session-analytics-request-interval SECONDS`) asks for the relay's sets. A server request naming a collection
+point (`connectionURI`) is followed only on a verified session, through `SessionAnalytics.collector` (the
+tools: within `--analytics-allow`), as are analytics-track moves to another URI; `pub_media` and
+`sub_media --ca-file FILE` set the CA they verify against. See `docs/session-analytics.md`.
 
 ## Session UID
 
@@ -117,15 +125,18 @@ the catalog and answers request tracks, through a relay (`attach(session)`) or d
 dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
 skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
 stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
-`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host.
+`python -m aiomoqt.examples.mcp_example` runs both around `examples/mcp_stdio_server.py`, a
+stdlib-only stdio server, and exits non-zero unless its three acts pass. Namespaces are tuples
 of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
 not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
 client scope.
 
 ## A2A over MoQT (alpha, experimental)
 
-`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace-01 §8.5 on
-MoQT draft 20 or 22, without PACE's dialog layer: agents of one dialog ID publish
+`aiomoqt.agent.a2a` implements the A2A binding of draft-nandakumar-agentproto-pace §8.5 (-02 is
+current; the sections aiomoqt implements are unchanged from -01) on MoQT draft 20 or 22, without
+PACE's dialog layer: agents of one dialog ID publish
 `(pace, dialogs, D, agent, a2a, request|response|task) -- id`. `A2aAgent(session, dialog_id,
 agent_id, handler=)` sends `send_message()`, `send_streaming_message()` (ends at the response
 track's PUBLISH_DONE), `cancel_task()`, `get_task(agent, id)` (FETCH) and
@@ -156,6 +167,10 @@ SIGUSR1.
 
 ## Known traps
 
+- Time units: `timeout=` and `interval=` (and names ending in `_timeout`/`_interval`) are float
+  seconds, `session.goaway(timeout=)` included; other time keywords say their unit (`repair_ms`,
+  `delivery_timeout_ms`, `grace_s`). Draft-defined names keep the draft's ms
+  (`object_delivery_timeout`, `MOQTRequestError.retry_interval`). Tool flags show `MS` or `SECONDS`.
 - TLS: clients verify the relay's certificate by default. A self-signed relay needs `-k` /
   `verify_tls=False`; a private CA goes in `ca_file=`.
 - Mutual TLS: `MOQTServer(client_ca=)` refuses clients without a certificate it signed
@@ -166,9 +181,9 @@ SIGUSR1.
 - Congestion control: the default is `bbr` (BBRv3) everywhere: `MOQTClient`, `MOQTServer`,
   `aiomoqt-relay`, the tools and the examples, whichever aiopquic is installed.
   `congestion_control_algorithm=None` defers to a passed `configuration` or to aiopquic's own
-  default. moqx defaults to BBR2. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`,
-  `fast`, `newreno`, `prague` and `reno`. `--cc-options` / `congestion_control_options=`
-  passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
+  default. `--cc-algo` takes `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`, `fast`, `newreno`,
+  `prague` and `reno` (aiopquic's alias of `newreno`). `--cc-options` /
+  `congestion_control_options=` passes an option string to that algorithm, e.g. `Q0.02` for bbr's send quantum.
   `session.set_congestion_control_algorithm(name, options=None)` switches a live session's
   connection, starting from its previous window; False if not applied.
   `--batching` / `batching=True` lets paced sends release up to 10 packets
@@ -200,9 +215,11 @@ SIGUSR1.
 - Ctrl-C under `asyncio.run` cancels the main task wherever the interpreter is, so a callback
   can fail mid-way (an `Event.set()` raising `InvalidStateError`). `aiomoqt.utils.cli.run(main)`
   takes its place and cancels from the event loop instead.
-- `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a bounded
-  recent-object cache (8 groups / 32 MiB per track, all tracks under one `--cache-bytes` budget,
-  least recently used evicted first; objects charged payload, properties and record overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each request), no rate limiting; a per-stream TX budget
+- `aiomoqt-relay` (also `moq-interop-relay`) is a MoQT relay in Python: a recent-object cache
+  bounded by memory only (all tracks under one `--cache-bytes` budget, an eighth of it per track,
+  no group cap, least recently used evicted first; objects charged payload, properties and record
+  overhead) for FETCH and JOIN; authorization only with `--auth-key` (SETUP and, from d16, each
+  request), per-address limits only with `--guard`; a per-stream TX budget
   and a bounded send lane per subscriber, shedding whole groups (streams reset) from one that falls
   behind (with the experimental `--fanout`, off by default, subscribers in step share one aiopquic
   `fanout()` per subgroup object and one `fanout_datagram()` per datagram object; one at its link
@@ -214,8 +231,10 @@ SIGUSR1.
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
-  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
-  `SubscribedTrack.resubscribe`, or `sub_media --resubscribe`; `--upstream-resubscribe` for the
-  relay's own upstream subscriptions);
+  is ended with TOO_FAR_BEHIND once its oldest unsent live object is `--max-queue-age`
+  (5000 ms) old, or past 4 MiB with `--max-queue-age 0` or while the lanes are over
+  `--cache-bytes` (to come back, set `SubscribedTrack.resubscribe`, or
+  `sub_media --on-done resubscribe`; `--upstream-resubscribe` for the relay's own upstream
+  subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.

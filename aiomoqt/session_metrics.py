@@ -21,7 +21,7 @@ import json
 import math
 import time
 import weakref
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .track import PublishedTrack
 from .utils.logger import get_logger
@@ -163,6 +163,85 @@ def snapshot(session, rates: _Rates,
     return snap
 
 
+# aiopquic's worker answers a snapshot request within a loop turn or two;
+# a reader waits no longer than this for it.
+PATH_REFRESH_S = 0.02
+# Sessions asked at once: the requests share aiopquic's TX event ring.
+PATH_REFRESH_BATCH = 128
+
+
+async def refresh_path_stats(sessions: Iterable[Any],
+                             bound: float = PATH_REFRESH_S
+                             ) -> Dict[int, Dict[str, Any]]:
+    """Ask aiopquic for a new path snapshot of each session and wait, at
+    most `bound` s a batch, until it replaces the one held; a session
+    whose snapshot does not come keeps the one held. Returns id(session)
+    -> the newest snapshot read."""
+    fresh: Dict[int, Dict[str, Any]] = {}
+    batch: List[Any] = []
+    for s in sessions:
+        batch.append(s)
+        if len(batch) == PATH_REFRESH_BATCH:
+            await _refresh_batch(batch, bound, fresh)
+            batch = []
+    if batch:
+        await _refresh_batch(batch, bound, fresh)
+    return fresh
+
+
+# id(session) -> the one-session poll in flight, which its callers share.
+_polls: Dict[int, "asyncio.Future"] = {}
+
+
+async def refresh_path(session: Any) -> Optional[Dict[str, Any]]:
+    """refresh_path_stats() for one session, its snapshot or None;
+    callers at the same time share one poll."""
+    key = id(session)
+    poll = _polls.get(key)
+    if poll is None:
+        poll = _polls[key] = asyncio.ensure_future(
+            refresh_path_stats((session,)))
+        poll.add_done_callback(
+            lambda done, k=key: _polls.get(k) is done and _polls.pop(k))
+    return (await asyncio.shield(poll)).get(key)
+
+
+def _read_path(session: Any) -> Optional[Dict[str, Any]]:
+    """`session`'s path snapshot; None when reading it fails."""
+    try:
+        return session._path_stats()
+    except Exception:
+        return None
+
+
+async def _refresh_batch(batch: List[Any], bound: float,
+                         fresh: Dict[int, Dict[str, Any]]) -> None:
+    # path_quality() returns the snapshot held and asks for a new one.
+    held = []
+    for s in batch:
+        pq = _read_path(s)
+        if pq is not None:
+            fresh[id(s)] = pq
+            held.append((s, pq.get("time_us")))
+    loop = asyncio.get_running_loop()
+    end = loop.time() + bound
+    wait = 0.0005
+    while held:
+        await asyncio.sleep(wait)
+        left = []
+        for s, at in held:
+            pq = _read_path(s) or {}
+            t = pq.get("time_us")
+            if t is not None and t != at:
+                fresh[id(s)] = pq
+            elif pq or at is None:
+                left.append((s, at))
+        held = left
+        if loop.time() >= end:
+            return
+        wait = min(2 * wait, 0.004)
+
+
 def _wake(fut) -> None:
     if not fut.done():
         fut.set_result(None)
@@ -263,6 +342,9 @@ class MetricsTrack(PublishedTrack):
     def _next_interval(self) -> float:
         return self.interval
 
+    async def _before_report(self) -> None:
+        """Runs just before each report is built."""
+
     def _takes_object(self, out) -> bool:
         """False skips this interval's object."""
         return True
@@ -300,9 +382,12 @@ class MetricsTrack(PublishedTrack):
             out = self._report_out
             if out is not None and self.producing:
                 if self._takes_object(out):
-                    payload = self.payload()
-                    await self._write_report(out, payload)
-                    self.sent += 1
+                    await self._before_report()
+                    # Asked again: a final report may have gone meanwhile.
+                    if self._takes_object(out):
+                        payload = self.payload()
+                        await self._write_report(out, payload)
+                        self.sent += 1
                 self._due = (asyncio.get_running_loop().time()
                              + self._next_interval())
             self._schedule()

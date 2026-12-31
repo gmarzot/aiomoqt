@@ -327,7 +327,8 @@ async def test_reports(monkeypatch):
         "reporter.id": reporter, "report.relay": True,
         "report.version": "draft-00", "report.sequence": 0,
         "report.part": 1, "report.parts": 1}
-    assert report["reporter"] == {"id": reporter, "relay": True}
+    assert report["reporter"] == {"id": reporter, "relay": True,
+                                  "displayName": f"{resource['host.name']}:1"}
     assert (report["version"], report["sequence"]) == ("draft-00", 0)
     sets = _sets(c)
     ns, pub_req, sub_req = ["otlp", "live show"], published["req"], \
@@ -381,6 +382,23 @@ async def test_reports(monkeypatch):
         assert "ended" not in rq
     assert "127.0.0.1" not in json.dumps(c.reports())
     assert not [e for e, _ in c.events() if e.endswith("_STATS")]
+
+
+@requires_certs
+async def test_each_report_takes_its_transport_figures(monkeypatch):
+    """Each session's transport set holds figures taken for the report,
+    not those the report before asked for."""
+    with Collector() as c:
+        async with _serving(c, monkeypatch) as (events, connect), \
+                connect(), connect():
+            for _ in range(2):
+                await events.report()
+                await asyncio.sleep(0.5)
+            await _until(lambda: len(c.reports()) >= 2)
+    at = max(r["generatedAt"] for _, r in c.reports())
+    lags = [at - s["timestamp"] for s in _sets(c).values()
+            if s["type"] == "transport"]
+    assert len(lags) == 2 and all(0 <= lag <= 50 for lag in lags), lags
 
 
 @requires_certs
@@ -523,7 +541,8 @@ async def test_the_relays_subscribe_is_an_inbound_track(monkeypatch):
 async def test_each_track_has_its_own_counts(use_quic, monkeypatch):
     """Two tracks of one publisher session to one viewer session: groups
     received, completed and sent, publisher priority and a reset stream,
-    counted per track; the relay's cache and payload counts."""
+    counted per track; the relay's cache and payload counts. The last
+    report, at shutdown, ends every set."""
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "cloud.region=lab-1")
     monkeypatch.setattr(relay, "_fetch_objects", {"cache": 0, "upstream": 0})
     monkeypatch.setattr(relay, "_replayed", 0)
@@ -555,9 +574,19 @@ async def test_each_track_has_its_own_counts(use_quic, monkeypatch):
             await sub.await_fetch_done(req.request_id, timeout=5)
             await asyncio.sleep(0.3)
             await events.report()
-            await _until(lambda: c.reports())
+            await relay._final_report()
+            await _until(lambda: len({r["generatedAt"]
+                                      for _, r in c.reports()}) == 2)
+            await events.report()
     pushed = {a["track"]: a["req"] for _, a in c.events("PUBLISH")}
-    sets = _sets(c)
+    sets = _sets(c, 0)
+    final = _sets(c)
+    assert len({r["generatedAt"] for _, r in c.reports()}) == 2
+    assert all(x.get("ended") for x in final.values()), [
+        k for k, x in final.items() if not x.get("ended")]
+    assert {k for k in sets if not k.startswith("relay-link")} <= set(final)
+    assert all(r["reporter"]["displayName"] == events.name
+               for _, r in c.reports())
     for name, (groups, size, reset, prio) in shapes.items():
         resets = int(reset is not None)
         inbound = sets[f"inbound-track:1:{pushed[name]}"]
@@ -577,6 +606,8 @@ async def test_each_track_has_its_own_counts(use_quic, monkeypatch):
             "deliveryMode", "priority", "groupsSent", "streamsReset")} == {
             "deliveryMode": "subgroup", "priority": prio,
             "groupsSent": groups, "streamsReset": resets}, name
+        assert "objectsSentByPriority" not in out
+        assert final[f"subscription:2:{rid}"]["state"] == "done"
         sent = sets[f"subscription:2:{rid}"]
         assert (sent["bytesDropped"], sent["bytesExpired"],
                 sent["totalDeliveryStallTime"]) == (0, 0, 0.0)

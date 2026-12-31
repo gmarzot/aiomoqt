@@ -1,5 +1,5 @@
 """Recovery after PUBLISH_DONE TOO_FAR_BEHIND, opt-in: a subscriber with
-SubscribedTrack.resubscribe (sub_media --resubscribe) subscribes again at
+SubscribedTrack.resubscribe (sub_media --on-done resubscribe) subscribes again at
 the live edge; aiomoqt-relay --upstream-resubscribe does so upstream,
 keeping its subscribers with a delivery timeout and ending those
 without. Off, the track ends as before. Raw QUIC and WebTransport."""
@@ -165,7 +165,7 @@ async def test_sub_media_resubscribe(use_quic, again, monkeypatch, capsys,
     port = _PORT + 20 + 2 * again + (not use_quic)
     url = f"{'moqt' if use_quic else 'https'}://localhost:{port}/"
     ns = f"resub/{int(use_quic)}{int(again)}"
-    flags = ["--resubscribe"] if again else []
+    flags = ["--on-done", "resubscribe"] if again else []
 
     async def cut():
         key = (relay._ns_tuple(ns), b"audio")

@@ -1530,6 +1530,16 @@ class SendLane:
     # loads.
     dropped_payload = 0          # payload of the objects shed
     stall_time = 0.0             # seconds in stall episodes that ended
+    # `floor` as set by the lane, -1 for none: _run discards objects below
+    # it, ones _drop_below left behind a later group's.
+    _discard_below = -1
+    # Control items queued; the newest group queued since the queue was
+    # last empty, -1 for none. in_step() reads them.
+    _controls = 0
+    _newest = -1
+    # Called with the lane each time its queue has drained and no send is
+    # in progress; None for none.
+    on_idle: Optional[Callable] = None
 
     def __init__(self, writer, *, max_bytes: int = LANE_BYTES,
                  name: str = ""):
@@ -1643,13 +1653,15 @@ class SendLane:
     def in_step(self, group_id: int) -> bool:
         """The peer can take an object of `group_id` ahead of the lane:
         nothing is outstanding but live items of earlier groups, there is
-        no byte bound, and it has not fallen behind within its deadline."""
+        no byte bound, and it has not fallen behind within its deadline.
+        Read from counters, not the queue: a replay's end markers follow
+        its objects, and a group queued since the queue was last empty
+        counts as outstanding."""
         floor = self.floor
         return (not self.busy and not self.bound
                 and (floor is None or floor <= group_id)
-                and not (self.items and any(
-                    it[0].__class__ is str or it[0] >= group_id or not it[2]
-                    for it in self.items))
+                and not (self.items and (self._controls or self.replay_bytes
+                                         or self._newest >= group_id))
                 and not (self._cold_until
                          and self._cold_until > time.monotonic()))
 
@@ -1666,6 +1678,7 @@ class SendLane:
 
     def _put(self, item) -> None:
         self.items.append(item)
+        self._controls += 1
         self._wake.set()
 
     def offer(self, item) -> bool:
@@ -1725,6 +1738,8 @@ class SendLane:
                         self.bytes += cost
                     else:
                         self.replay_bytes += cost
+                if gid > self._newest:
+                    self._newest = gid
                 self.items.append(item)
                 self._held = item
                 asyncio.get_running_loop().call_soon(self._release_held, item)
@@ -1740,6 +1755,8 @@ class SendLane:
                 self.bytes += cost
             else:
                 self.replay_bytes += cost
+        if gid > self._newest:
+            self._newest = gid
         self.items.append(item)
         self._wake.set()
         if live and self._over(item):
@@ -1774,22 +1791,27 @@ class SendLane:
         """_over() held: shed, else the peer is too far behind."""
         return self.may_drop
 
+    def _limit_name(self) -> str:
+        """What sets `deadline`, for log lines."""
+        return "limit"
+
     def _expires(self, item) -> bool:
         """`item` is past the deadline: drop it (§8), else the peer is too
         far behind."""
         if not self.may_expire and not self._too_far:
             self._too_far_behind(
-                f"{time.monotonic() - item[3]:.2f} s behind (limit "
-                f"{self._deadline:.1f} s), {self.bytes + self.tx_bytes} "
-                f"bytes held")
+                f"queue age {round((time.monotonic() - item[3]) * 1000)} ms "
+                f"({self._limit_name()} {round(self._deadline * 1000)} ms), "
+                f"{self.bytes + self.tx_bytes} bytes held")
         return self.may_expire
 
-    def _too_far_behind(self, reason: str) -> None:
+    def _too_far_behind(self, reason: str,
+                        why: str = "no delivery timeout") -> None:
         if self._too_far or self.task.done():
             return
         self._too_far = self.final = True
-        self.log.warning(f"{self.prefix}{self._who()} {reason}, no delivery "
-                         f"timeout: ending it with TOO_FAR_BEHIND")
+        self.log.warning(f"{self.prefix}{self._who()} {reason}, {why}: "
+                         f"ending it with TOO_FAR_BEHIND")
         if self.on_too_far_behind is not None:
             asyncio.get_running_loop().call_soon(self.on_too_far_behind, self)
 
@@ -1828,25 +1850,17 @@ class SendLane:
         writer's open group reset: the peer's joining FETCH covers them.
         With `rejoin` the lane continues `group_id` from its next object
         on a new stream (FIRST_OBJECT clear), unless the group was shed,
-        expired or failed; otherwise it waits for the next group."""
+        expired or failed; otherwise it waits for the next group. Items
+        of `group_id` or earlier queued behind a later group's stay
+        unless below the floor."""
         if self.stopped or self.final:
             return
-        kept = deque()
-        for item in self.items:
-            gid = item[0]
-            if gid.__class__ is not str:
-                if gid > group_id:
-                    kept.append(item)
-                else:
-                    self._uncount(item)
-            elif gid != "RESET_GROUP" or (item[1] or 0) > group_id:
-                kept.append(item)
-        self.items = kept
+        self._drop_below(group_id + 1, count=False, resets=True)
         self.writer.reset_group()
         if not rejoin or self._lost == group_id:
             self._skip(group_id, count=False)
         elif self.floor == group_id + 1:
-            self.floor = group_id
+            self.floor = self._discard_below = group_id
 
     def _uncount(self, item) -> None:
         cost = item[1]
@@ -1857,26 +1871,50 @@ class SendLane:
             else:
                 self.replay_bytes -= cost
 
-    def _drop_below(self, floor, count: bool = True) -> None:
-        kept = deque()
-        for item in self.items:
-            if item[0].__class__ is str or item[0] >= floor:
-                kept.append(item)
+    def _count_shed(self, item) -> None:
+        cost = item[1]
+        if cost:
+            self.shed += 1
+            self.shed_bytes += cost
+            at = self.payload_at
+            if at is not None:
+                self.dropped_payload += len(item[at] or b"")
+
+    def _drop_below(self, floor, count: bool = True,
+                    resets: bool = False) -> None:
+        """Drop the objects of groups below `floor` from the front of the
+        queue up to the first object at or above it, keeping control
+        items in order; with `resets`, RESET_GROUPs of those groups too.
+        Objects below `floor` further back stay counted until _run
+        discards them."""
+        items = self.items
+        held = None
+        while items:
+            gid = items[0][0]
+            if gid.__class__ is str:
+                item = items.popleft()
+                if resets and gid == "RESET_GROUP" and (item[1] or 0) < floor:
+                    self._controls -= 1
+                elif held is None:
+                    held = [item]
+                else:
+                    held.append(item)
                 continue
+            if gid >= floor:
+                break
+            item = items.popleft()
             self._uncount(item)
-            if count and item[1]:
-                self.shed += 1
-                self.shed_bytes += item[1]
-                at = self.payload_at
-                if at is not None:
-                    self.dropped_payload += len(item[at] or b"")
-        self.items = kept
+            if count:
+                self._count_shed(item)
+        if held is not None:
+            held.reverse()
+            items.extendleft(held)
 
     def _skip(self, gid, count: bool = True) -> None:
         """Send nothing more of groups up to `gid`."""
         floor = gid + 1
         if self.floor is None or floor > self.floor:
-            self.floor = floor
+            self.floor = self._discard_below = floor
             self._drop_below(floor, count)
 
     def _shed(self, item) -> None:
@@ -1893,6 +1931,7 @@ class SendLane:
             self._probe(floor)
         self.shed_bytes += max(held - self.tx_bytes, 0)
         self.floor = floor if self.floor is None else max(self.floor, floor)
+        self._discard_below = self.floor
         self._lost = self.floor - 1
         if self.busy and self.opening:
             # A parked header write waits on this session's transport
@@ -1901,6 +1940,7 @@ class SendLane:
         if not self._cut:
             self._cut = True
             self.items.appendleft(_CUT)
+            self._controls += 1
             self._wake.set()
         if not self.shedding:
             self.shedding = True
@@ -1939,6 +1979,8 @@ class SendLane:
         self.stopped = True
         lost = self.objects > 0 or self.busy
         self.items.clear()
+        if self._controls:
+            self._controls = 0
         self.bytes = self.replay_bytes = self.objects = self.tx_bytes = 0
         self._wake.set()
         if self.task is not asyncio.current_task():
@@ -1946,13 +1988,21 @@ class SendLane:
         self._exit()
         return lost
 
+    def release(self) -> None:
+        """Stop for good and let go of the writer and the owner's
+        callbacks, which refer back to the lane; its counts stay."""
+        self.stop()
+        self.on_sent = self.on_fatal = self.on_deadline = None
+        self.on_too_far_behind = None
+        self.writer = self._nowait = self._whole = None
+
     def _exit(self) -> None:
         if self._stalled:
             self._stalled = False
             stalled = time.monotonic() - self._moved_at
             self.stall_time += stalled
             self.log.info(f"{self.prefix}lane ended stalled after "
-                          f"{stalled:.0f}s: {self._who()}")
+                          f"{stalled:.0f} s: {self._who()}")
 
     def _who(self) -> str:
         return (f"lane {self.name} alias="
@@ -1974,7 +2024,7 @@ class SendLane:
                 self._stalled = False
                 self.stall_time += now - self._moved_at
                 self.log.info(f"{self.prefix}lane resumed after "
-                              f"{now - self._moved_at:.0f}s: {self._who()}")
+                              f"{now - self._moved_at:.0f} s: {self._who()}")
             self._seen, self._moved_at = self.done, now
             return
         if self._stalled or now - self._moved_at < stall_s:
@@ -1982,7 +2032,7 @@ class SendLane:
         self._stalled = True
         self.stalls += 1
         self.log.warning(
-            f"{self.prefix}lane stalled {now - self._moved_at:.0f}s: "
+            f"{self.prefix}lane stalled {now - self._moved_at:.0f} s: "
             f"{self._who()} parked on "
             f"{self.parked if self.busy else 'queue'}; "
             f"lane_bytes={self.bytes + self.replay_bytes} "
@@ -2059,6 +2109,10 @@ class SendLane:
                 items = self.items
                 if not items:
                     self.shedding = False
+                    if self._newest != -1:
+                        self._newest = -1
+                    if self.on_idle is not None:
+                        self.on_idle(self)
                     self._wake.clear()
                     await self._wake.wait()
                     woke = True
@@ -2070,6 +2124,7 @@ class SendLane:
                 item = items.popleft()
                 gid = item[0]
                 if gid.__class__ is str:
+                    self._controls -= 1
                     if gid == "END_TRACK":
                         await self._end_track(item[1])
                     elif not self._control(item):
@@ -2083,6 +2138,11 @@ class SendLane:
                         self.bytes -= cost
                     else:
                         self.replay_bytes -= cost
+                if gid < self._discard_below:
+                    if self.gate:
+                        self._count_shed(item)
+                    self.done += 1
+                    continue
                 if not self.gate:
                     # Forward State 0: send nothing, reset the open group,
                     # and resume at a later group.
@@ -2109,6 +2169,8 @@ class SendLane:
                     end = items.popleft()
                     if end[0].__class__ is not str:
                         self._uncount(end)
+                    else:
+                        self._controls -= 1
                 self.busy = True
                 try:
                     sent = (writer.send(item) if end is None

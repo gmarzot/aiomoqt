@@ -58,7 +58,7 @@ produces a plausible-looking result.
 
 The settings for relay and load hosts alike (kernel buffers, NIC queues and
 qdisc, MTU, connection tracking, CPU placement, load-host limits) are in
-moqbench-harness's [HOST-TUNING.md](https://github.com/gmarzot/moqbench-harness/blob/main/HOST-TUNING.md). Its
+moq-test-harness's [HOST-TUNING.md](https://github.com/gmarzot/moq-test-harness/blob/main/HOST-TUNING.md). Its
 `bin/testbed-tune.sh` applies them, and `--check` reports them. Two matter
 most here: `fq_codel`, not `fq`, because a relay serves every subscriber from
 one UDP socket; and checking again after every reboot or resize.
@@ -281,7 +281,7 @@ python -m aiomoqt.tools.loopback_bench -Q --draft 18 --rtt-ms 50 -r 200 -t 10
 ```
 
 - `-Q` raw QUIC, else H3/WebTransport. `--draft` applies to both ends
-  (default 14, deprecated: pass 18, 20 or 22).
+  (default: the default offer, which negotiates draft 22).
 - `-s` object size, `-r` aggregate objects/s (0 = as fast as it goes),
   `-P` parallel subgroup streams, `-g` objects per group, `-t` seconds
   (0 or absent: no limit), `-i` report interval.
@@ -368,10 +368,7 @@ one Python process is GIL-bound and can be what you measure.
 
 Latency is the subscriber's p90 over its last 5 s. The controller backs
 off when it stays over `--latency-threshold` (default 100 ms) for two
-intervals. In subs mode, `--too-far-behind SEC` replaces that with the share
-of viewers more than SEC behind: over 5% for two intervals backs off, and a
-viewer past SEC for 5 s resubscribes on its session. Numbers taken this way
-don't compare with worst-viewer runs; report `Delivered` with them. A
+intervals. A
 shortfall, achieved below `--shortfall-ratio` (0.85) of
 commanded, holds the ramp and backs off once it lasts three intervals.
 Back-off multiplies by `--backoff-factor` (0.9; closer to 1.0 for gentler
@@ -440,8 +437,8 @@ up; `-t 0` or no `-t` runs until Ctrl-C. `--exit max` ends the run on
 reaching max instead, and `-t` still applies. For a fixed audience with no
 ramp use `load_sim --subs N` (flow E).
 
-`--hold SEC` measures an equilibrium instead of a ramp. Each step is held
-SEC seconds and passes only if every tick stays under the threshold with no
+`--hold SECONDS` measures an equilibrium instead of a ramp. Each step is
+held SECONDS and passes only if every tick stays under the threshold with no
 shortfall, no lossy, late or refused subscriber and no lost object, and, once
 p90 is over half the threshold, it has stopped rising. Steps add 10% while
 p90 is under a tenth of the threshold, 5% under a quarter, then one group.
@@ -498,6 +495,24 @@ relay's side of it, sample `loop_lag_ms` and `send_late_ms` from the relay's
 current group's cached media, as `session.join()` does: a joining FETCH on
 drafts 16 and 18, a fill from draft 20.
 
+`--join-rate R0` measures the most new sessions per second a relay sustains
+over a held audience. After `--max-subs` has held for `--base-s`, joiners
+leave and redial as new sessions at R per second for `--join-rate-s` (30)
+seconds, each also asking for the current group's cached media. A rate
+passes when 99% of its joins get a first object within `--join-bound` of
+their redial and the `--watchers` stay clean. R grows from R0 to `--join-max`
+or what the joiner pool allows, bisects after the first failure and must
+pass 3 times.
+
+`--viewer-session-analytics sub` has each viewer also subscribe to the
+relay's `.session/analytics` about its session (aiomoqt-relay
+`--session-analytics`); `pub` has each publish its own, served to a relay
+running `--collect-session-analytics` and never PUBLISHed by the viewer,
+every `--viewer-session-analytics-interval` (default 2 s); `both` does both,
+and a viewer then reads the relay's report request: it PUBLISHes its reports
+when asked, and at the longer interval when the relay asks for one. Rows and the `--report` CSV give the reports received
+and served per second, apart.
+
 **Latency comes from the object's LOC timestamp** (property 0x10,
 wall-clock µs): pub_bench and pub_media both stamp it, so an audience run
 against a live broadcast reports real delivery latency. pub_media
@@ -511,6 +526,43 @@ measures p90 over a running baseline — the lowest p90 seen, its 1st
 percentile once it has 100 samples — which cancels a constant offset.
 The threshold is then the queueing delay allowed over that baseline, and
 the banner says so. A clock that drifts during the run still leaks in.
+
+### Viewers with a latency budget
+
+`--delivery-timeout MS` (adaptive_bench subs mode, sub_bench with `-T`,
+load_sim, loopback_bench, the sub and join examples) puts OBJECT_ and
+SUBGROUP_DELIVERY_TIMEOUT in each viewer's SUBSCRIBE, as a player stating
+its budget does: an overloaded relay sheds what is late instead of
+carrying the viewer to its `--max-queue-age`. What it
+drops is reported apart from loss: a `shed` column per row, and a `Shed:`
+summary line (objects, whole groups skipped, streams reset with
+DELIVERY_TIMEOUT). adaptive_bench still counts a viewer with objects shed
+in the keep window as not delivering, as one with loss. Objects count once
+their group settles (two newer groups in), so for short runs keep groups
+short (`-g`, `--video`). moq-fabric-bench's subscriber puts it in its
+moq-fabric SUBSCRIBE_INFO, 5000 by default as before; 0 asks for none.
+
+On the publishing tools (pub_bench, pub_server, pub_media, the pub example)
+the same flag is the publisher's delivery timeout: OBJECT_ and
+SUBGROUP_DELIVERY_TIMEOUT Track Properties on each track, which every
+subscriber receives and a relay applies, the smaller of it and the
+subscriber's own. pub_bench and pub_server without `--fanout` send the
+properties but do not drop by them themselves: their per-subscriber
+generator has no send lane, which `produce()` tracks (`--fanout`) and
+relays have.
+
+A viewer whose subscription the relay ends (PUBLISH_DONE, such as
+TOO_FAR_BEHIND) or refuses with EXCESSIVE_LOAD keeps its session and waits
+idle. The controller re-adds idle viewers with a new SUBSCRIBE on their
+sessions, as part of the level it holds: at most one group (`--step-subs`)
+a tick, spaced by the stagger, so never faster than the run's groups first
+joined, and none before a refusal's Retry Interval. The ramp re-adds
+instead of growing on a tick it would neither watch, back off nor drain;
+`--hold` and the join searches re-add every tick. A row with any of it
+ends `[M live, K idle; +E ended, +R refused, +A re-added]` (since the last
+row), and the summary's `Viewers:` line gives the totals. Only a lost
+session redials: after 1 s, doubling to 4 s, times 0.5 to 1.5, starting
+over once a subscription has held 30 s.
 
 ## E — scenario load and churn
 

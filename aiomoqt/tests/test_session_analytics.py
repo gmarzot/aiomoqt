@@ -27,8 +27,8 @@ from aiomoqt.media.analytics import request_sets
 from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS, RequestStats
 from aiomoqt.server import MOQTServer
 from aiomoqt.session_analytics import (
-    ANALYTICS_NAME, REPORT_INTERVAL_S, AnalyticsOffer, AnalyticsTrack,
-    SessionAnalytics,
+    ANALYTICS_NAME, RELAY_VIEW_SETS, REPORT_INTERVAL_S, AnalyticsOffer,
+    AnalyticsTrack, SessionAnalytics, _DATAGRAM_HEADER, _encode,
 )
 from aiomoqt.session_metrics import METRICS_NAME, MetricsTrack, ReportScheduler
 from aiomoqt.tools import moq_interop_relay as relay
@@ -65,18 +65,33 @@ def check_report(report, reporter=cddl.RELAY_SESSION):
     returns them by type."""
     cddl.check(report, reporter)
     by_type = {"session": [], "transport": [], "subscription": [],
-               "requests": []}
+               "requests": [], "outbound-track": [], "inbound-track": []}
     for s in report["sets"]:
         by_type[s["type"]].append(s)
     (own,) = by_type["session"]
+    # Beside the path's, those of paths gone, ended.
+    assert sum(not s.get("ended") for s in by_type["transport"]) <= 1
     if by_type["transport"]:
-        (transport,) = by_type["transport"]
-        assert own["transportId"] == transport["id"]
+        assert own["transportId"] == by_type["transport"][0]["id"]
     else:
         assert "transportId" not in own
+    tracks = by_type["outbound-track"] + by_type["inbound-track"]
     assert all(s["sessionId"] == own["id"]
                for s in by_type["transport"] + by_type["subscription"]
-               + by_type["requests"])
+               + by_type["requests"] + tracks)
+    n = own["id"].split(":")[1]
+    for s in by_type["subscription"]:
+        assert s["id"] == f"subscription:{n}:{s['requestId']}", s
+        if "trackId" in s:
+            kind = s["trackId"].rsplit(":", 2)[0]
+            assert s["trackId"] == f"{kind}:{n}:{s['requestId']}", s
+        # Only in a final set.
+        assert s.get("ended") or not {"errorCode", "reason"} & set(s), s
+    # A subscription's track set is in the same report, ended with it.
+    ended = {s["id"]: s.get("ended", False) for s in tracks}
+    for s in by_type["subscription"]:
+        if s.get("trackId") in ended:
+            assert ended[s["trackId"]] == s.get("ended", False), s
     for s in by_type["requests"]:
         n = own["id"].split(":")[1]
         assert s["id"] == f"requests:{n}:{s['kind']}:{s['direction']}"
@@ -87,8 +102,11 @@ def check_report(report, reporter=cddl.RELAY_SESSION):
 
 
 def _watched(report):
+    """The tracks of the live subscriptions the relay serves."""
     return sorted(("/".join(s["namespace"]), s["trackName"])
-                  for s in check_report(report)["subscription"])
+                  for s in check_report(report)["subscription"]
+                  if not s.get("ended")
+                  and s.get("trackId", "").startswith("outbound-track:"))
 
 
 def _own(report, reporter=cddl.RELAY_SESSION):
@@ -352,7 +370,7 @@ def probe_relay_session():
     d = relay._Downstream(session, 2, 2)
     d.key = ((b"a",), b"\xff")
     session._prio_holders = {d: 0}
-    session._session.session_analytics.sets = relay._subscription_sets
+    session._session.session_analytics.sets = relay._session_view_sets
     return [AnalyticsTrack(session).report(1000)]
 
 
@@ -417,7 +435,8 @@ def _fake_session(pq=None, sets=(), full=False, number=None, serve=None,
         return pq or {}
     if serve is None:
         serve = SessionAnalytics(sets=lambda *_: [dict(x) for x in sets],
-                                 full=full, session_number=number)
+                                 full=full, session_number=number,
+                                 relay=not kw.get("_is_client"))
     return SimpleNamespace(**{
         "negotiated_draft": 22, "_is_wt": False, "_is_client": False,
         "_goaway_sent": False, "_close_err": None, "_path_stats": path_stats,
@@ -446,16 +465,19 @@ def _request_stats():
 
 
 async def test_minimal_is_the_default():
-    """The session set with its session UID, and the relay as reporter;
-    nothing that needs the path read or a subscription."""
+    """The session set with its role, version, binding, setup time and
+    session UID, and the relay as reporter; nothing that needs the path
+    read or a subscription."""
     session = _fake_session(pq=_PQ, sets=[_SUBSCRIPTION],
-                            session_uid=0xabababababababab)
+                            session_uid=0xabababababababab, setup_time=0.03)
     assert SessionAnalytics().full is False
     report = AnalyticsTrack(session).report(1000)
     assert report["reporter"] == {"id": report["reporter"]["id"],
                                   "relay": True}
     assert report["sets"] == [{"type": "session", "id": "session:1",
-                               "timestamp": 1000, "state": "established",
+                               "timestamp": 1000, "role": "server",
+                               "version": "draft-22", "binding": "quic",
+                               "state": "established", "setupTime": 0.03,
                                "sessionUid": "ab" * 8}]
     assert set(report) == {"version", "reporter", "generatedAt",
                            "sequence", "sets"}
@@ -477,15 +499,21 @@ async def test_the_session_set_state(full):
 
 
 async def test_the_reporter_and_session_number():
-    serve = SessionAnalytics()
-    one = AnalyticsTrack(_fake_session(serve=serve))
-    two = AnalyticsTrack(_fake_session(serve=serve))
-    # One id made for all of the server's sessions.
+    serve = SessionAnalytics(relay=True)
+    first, second = _fake_session(serve=serve), _fake_session(serve=serve)
+    one, two = AnalyticsTrack(first), AnalyticsTrack(second)
+    # One id made for all of the server's sessions, each numbered.
     assert one.reporter == two.reporter == {"id": serve.reporter_id,
                                             "relay": True}
     assert re.fullmatch("[0-9a-f]{16}", serve.reporter_id)
+    assert (one.n, two.n) == (1, 2)
+    # A session's later track, as a client's offer after its served one,
+    # keeps its number.
+    assert AnalyticsOffer(first).n == 1
+    assert _own(AnalyticsTrack(second).report(1))["id"] == "session:2"
     given = SessionAnalytics(reporter_id="relay-h_4443.0123abcd",
-                             session_number=lambda s: 7, full=True)
+                             session_number=lambda s: 7, full=True,
+                             relay=True)
     report = AnalyticsTrack(_fake_session(serve=given)).report(1)
     assert report["reporter"] == {"id": "relay-h_4443.0123abcd",
                                   "relay": True}
@@ -493,8 +521,8 @@ async def test_the_reporter_and_session_number():
         report)["transport"]
     assert (own["id"], transport["id"]) == ("session:7", "transport:7")
     nameless = SessionAnalytics(session_number=lambda s: None)
-    assert _own(AnalyticsTrack(_fake_session(serve=nameless)).report(1))[
-        "id"] == "session:1"
+    assert _own(AnalyticsTrack(_fake_session(serve=nameless)).report(1),
+                cddl.SERVER_SESSION)["id"] == "session:1"
 
 
 async def test_full_has_the_transport_and_the_sets_added():
@@ -505,7 +533,7 @@ async def test_full_has_the_transport_and_the_sets_added():
         full=True)
     session = _fake_session(pq, serve=serve, session_uid=5)
     track = AnalyticsTrack(session)
-    sets = check_report(track.report(1000))
+    sets = check_report(track.report(1000), cddl.SERVER_SESSION)
     assert sets["session"] == [{
         "type": "session", "id": "session:1", "timestamp": 1000,
         "role": "server", "transportId": "transport:1", "version": "draft-22",
@@ -523,12 +551,96 @@ async def test_full_has_the_transport_and_the_sets_added():
     assert session.reads == [1]
     # Counters of a new path start over, under a new id.
     pq.update(bytes_sent=6000)
-    assert check_report(track.report(2000))["transport"][0]["id"] == (
+    assert check_report(track.report(2000), cddl.SERVER_SESSION)[
+        "transport"][0]["id"] == (
         "transport:1")
     pq.update(bytes_sent=100, bytes_received=50, lost=0)
-    assert check_report(track.report(3000))["transport"][0]["id"] == (
-        "transport:1:2")
-    assert len(session.reads) == 3
+    path, gone = check_report(track.report(3000),
+                              cddl.SERVER_SESSION)["transport"]
+    assert path["id"] == "transport:1:2" and "ended" not in path
+    # The path gone ends once, with its last values.
+    assert (gone["id"], gone["ended"], gone["bytesSent"],
+            gone["timestamp"]) == ("transport:1", True, 6000, 2000)
+    assert [t["id"] for t in check_report(
+        track.report(4000), cddl.SERVER_SESSION)["transport"]] == [
+            "transport:1:2"]
+    assert len(session.reads) == 4
+
+
+class _Lane:
+    idle, gate, floor = True, False, None
+
+    def __init__(self):
+        self.writer = SimpleNamespace(tx_queued=lambda: 0)
+
+
+class _ReportOut:
+    """What the track writes its reports to."""
+
+    def __init__(self):
+        self.lanes = [_Lane()]
+        self.reports = []
+
+    async def write(self, group, obj, payload, **kw):
+        self.reports.append(json.loads(payload))
+
+
+@pytest.mark.parametrize("client", [True, False])
+async def test_finish_sends_a_final_report_then_ends(client):
+    """finish(): one report with every set ended and the session closed
+    with the close's code and reason, then end(); no report after it, and
+    none at all while the peer does not take them."""
+    session = _fake_session(_PQ, sets=[dict(_SUBSCRIPTION, state="active")],
+                            full=True, request_stats=_request_stats(),
+                            _is_client=client)
+    track = AnalyticsTrack(session)
+    ended = []
+    track.end = lambda: ended.append(1)
+    out = track._report_out = _ReportOut()
+    track.__class__ = type("_Producing", (AnalyticsTrack,),
+                           {"producing": True})
+    assert track._takes_object(out)
+    assert await track.finish(0, "done\x01")
+    (final,) = out.reports
+    sets = check_report(final, cddl.API if client else cddl.RELAY_SESSION)
+    assert all(x.get("ended") for x in final["sets"]), final
+    own = sets["session"][0]
+    assert (own["state"], own["errorCode"], own["reason"]) == (
+        "closed", 0, "done?")
+    assert sets["subscription"][0]["state"] == "done"
+    assert ended == [1] and track.sent == 1
+    assert not track._takes_object(out)
+    assert not await track.finish(0, "again") and ended == [1]
+    idle = AnalyticsTrack(_fake_session(full=True))
+    idle.end = lambda: ended.append(2)
+    assert not await idle.finish() and ended == [1, 2]
+
+
+async def test_finish_while_a_report_waits_sends_one_final_report():
+    """finish() while a scheduled report waits for its figures: the final
+    report goes once, and the waiting report does not follow it."""
+    session = _fake_session(_PQ, full=True, _is_client=True)
+    track = AnalyticsTrack(session)
+    track.end = lambda: None
+    out = track._report_out = _ReportOut()
+    track.__class__ = type("_Producing", (AnalyticsTrack,),
+                           {"producing": True})
+    held = asyncio.get_running_loop().create_future()
+    before = track._before_report
+
+    async def figures():
+        await held
+        await before()
+    track._before_report = figures
+    due = asyncio.ensure_future(track._report_due())
+    await asyncio.sleep(0)
+    finishing = asyncio.ensure_future(track.finish(0, "bye"))
+    await asyncio.sleep(0)
+    held.set_result(None)
+    await asyncio.gather(due, finishing)
+    assert [all(s.get("ended") for s in r["sets"]) for r in out.reports] == [
+        True]
+    assert track.sent == 1
 
 
 async def test_what_is_not_measured_is_left_out():
@@ -569,38 +681,55 @@ async def test_the_subscription_sets(monkeypatch):
                _lane(items=deque(items * 3), objects=6))
     session._prio_holders = {("fetch", 1, 9): 0, video: 0, held: 0,
                              sub(6, ((b"a",), "new")): 0}
-    sets = relay._subscription_sets(session, 3, 5)
+    sets = relay._session_view_sets(session, 3, 5)
+    tracks, subs = sets[0::2], sets[1::2]
+    # Paused since it was made.
+    assert 0 <= subs[0].pop("totalPauseTime") < 5
     common = {"type": "subscription", "timestamp": 5,
               "sessionId": "session:3", "state": "active",
               "objectsSent": 0, "bytesSent": 0, "bytesDropped": 0,
               "bytesExpired": 0, "totalDeliveryStallTime": 0.0,
               "deliveryStallThreshold": relay.LANE_STALL_S}
-    assert sets == [
+    assert subs == [
         {**common, "id": "subscription:3:2", "namespace": ["a", "b"],
          "trackName": "video", "requestId": 2, "paused": True, "priority": 7,
+         "trackId": "outbound-track:3:2",
          "groupOrder": "descending", "objectsDropped": 5,
          "objectsExpired": 1, "queuedObjects": 2, "queuedBytes": 30,
          "deliveryStallCount": 3},
         # Neither a name that is not text nor a queue too long to add up.
         {**common, "id": "subscription:3:4", "requestId": 4, "paused": False,
+         "trackId": "outbound-track:3:4", "totalPauseTime": 0.0,
          "priority": 128, "objectsDropped": 0, "objectsExpired": 0,
          "queuedObjects": 6, "deliveryStallCount": 0},
         {**common, "id": "subscription:3:6", "namespace": ["a"],
          "trackName": "new", "requestId": 6, "paused": False,
+         "trackId": "outbound-track:3:6", "totalPauseTime": 0.0,
          "priority": 128, "objectsDropped": 0, "objectsExpired": 0,
          "queuedObjects": 0, "queuedBytes": 0, "deliveryStallCount": 0}]
+    outbound = {"type": "outbound-track", "timestamp": 5,
+                "sessionId": "session:3", "objectsSent": 0, "bytesSent": 0,
+                "groupsSent": 0, "streamsReset": 0, "subscriptions": 1}
+    assert tracks == [
+        {**outbound, "id": "outbound-track:3:2", "namespace": ["a", "b"],
+         "trackName": "video", "objectsDropped": 5},
+        {**outbound, "id": "outbound-track:3:4", "objectsDropped": 0},
+        {**outbound, "id": "outbound-track:3:6", "namespace": ["a"],
+         "trackName": "new", "objectsDropped": 0}]
     # The members --otlp reports carry, from the same reader.
-    for s, d in zip(sets, (video, held)):
-        _, _, members = relay._report_members(session, d.request_id, d.key,
-                                              True, d)
+    for t, s, d in zip(tracks, subs, (video, held)):
+        _, track, members = relay._report_members(
+            session, d.request_id, d.key, True, d)
+        assert {k: t[k] for k in track} == track
         assert {k: s[k] for k in members if k in s} == {
             k: v for k, v in members.items() if v is not None}
     # Fixed members are made once.
     assert video.report_fixed[0] == "subscription:3:2"
-    video.forward, video.priority = True, 9
-    again = relay._subscription_sets(session, 3, 6)[0]
+    video.set_forward(True)
+    video.priority = 9
+    again = relay._session_view_sets(session, 3, 6)[1]
     assert again["paused"] is False and again["priority"] == 9
-    assert again["namespace"] is sets[0]["namespace"]
+    assert again["namespace"] is subs[0]["namespace"]
     check_report(AnalyticsTrack(_fake_session(
         full=True, number=lambda s: 3, sets=sets)).report(5))
 
@@ -629,7 +758,7 @@ async def test_the_priority_and_group_order_in_effect(monkeypatch):
 
     def in_effect():
         return [(s["priority"], s.get("groupOrder"))
-                for s in relay._subscription_sets(session, 1, 5)]
+                for s in relay._session_view_sets(session, 1, 5)[1::2]]
     assert in_effect() == [(128, "descending"), (7, "ascending"),
                            (200, "ascending"), (128, "descending"),
                            (128, None)]
@@ -644,8 +773,9 @@ async def test_sent_counts_with_trace_subscribers(monkeypatch):
     d = relay._Downstream(session, 2, 2)
     d.key, d.objects_sent, d.bytes_sent = ((b"a",), b"t"), 7, 700
     session._prio_holders = {d: 0}
-    (s,) = relay._subscription_sets(session, 1, 5)
+    track, s = relay._session_view_sets(session, 1, 5)
     assert (s["objectsSent"], s["bytesSent"]) == (7, 700)
+    assert (track["objectsSent"], track["bytesSent"]) == (7, 700)
     assert s["objectsDropped"] == s["queuedObjects"] == 0
 
 
@@ -658,21 +788,28 @@ async def test_subscription_sets_from_the_sample_have_its_time(monkeypatch):
     d.key = ((b"a",), b"t")
     session._prio_holders = {d: 0}
     now = 1_797_800_002_000
-    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    assert {s["timestamp"] for s in relay._session_view_sets(
+        session, 1, now)} == {now}
     sample = Sample(t=50.0, wall=1_797_800_000.25)
     sample.by_session[id(session)] = [DownRec(
         key=d.key, sid=id(session), n=1, request_id=2, objects=4,
         fixed=("subscription:1:2", {"sessionId": "session:1",
                                     "requestId": 2}))]
     monkeypatch.setattr(relay, "_live_sample", lambda: sample)
-    (s,) = relay._subscription_sets(session, 1, now)
+    track, s = relay._session_view_sets(session, 1, now)
     assert (s["timestamp"], s["queuedObjects"]) == (1_797_800_000_250, 4)
+    assert track["timestamp"] == s["timestamp"]
     sample.wall = now / 1000 + 1
-    assert relay._subscription_sets(session, 1, now)[0]["timestamp"] == now
+    assert {s["timestamp"] for s in relay._session_view_sets(
+        session, 1, now)} == {now}
 
 
 async def test_pacing():
     assert REPORT_INTERVAL_S == SessionAnalytics().interval == 2.0
+    assert SessionAnalytics(interval=0.05).interval == 0.05
+    for bad in (0, -1.0, 0.0004, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            SessionAnalytics(interval=bad)
     track = AnalyticsTrack(_fake_session())
     assert track.interval == 2.0
     track.sent = 1
@@ -919,8 +1056,8 @@ async def test_a_request_picks_the_sets():
     # Without SessionAnalytics.sets there are no subscription sets.
     plain = _fake_session(serve=SessionAnalytics())
     _take(plain, {"metricSets": _ALL})
-    assert _types(AnalyticsTrack(plain).report(1)) == ["session",
-                                                       "transport"]
+    assert _types(AnalyticsTrack(plain).report(1), cddl.SERVER_SESSION) == [
+        "session", "transport"]
 
 
 def _kinds(report):
@@ -930,14 +1067,20 @@ def _kinds(report):
 
 _PLAYBACK = {"type": "playback", "id": "playback:1:2", "timestamp": 1000}
 _INBOUND = {"type": "inbound-track", "id": "inbound-track:1:2",
-            "timestamp": 1000, "sessionId": "session:1"}
+            "timestamp": 1000, "namespace": ["a"], "trackName": "t",
+            "sessionId": "session:1"}
 
 
 async def test_a_request_gets_the_sets_it_names_and_no_others():
     """Of what `sets` gives, only the types asked for, with the session
-    set always; without metricSets, all of a full report's."""
+    set always; without metricSets, all of a full report's. A relay's
+    reports hold no type outside its view of the session."""
     given = [_SUBSCRIPTION, _PLAYBACK, _INBOUND]
-    session = _fake_session(pq=_PQ, sets=given, full=True)
+    relay_view = AnalyticsTrack(_fake_session(pq=_PQ, sets=given, full=True))
+    assert _kinds(relay_view.report(1)) == [
+        "session", "transport", "subscription", "inbound-track"]
+    session = _fake_session(pq=_PQ, serve=SessionAnalytics(
+        sets=lambda *_: [dict(x) for x in given], full=True))
     track = AnalyticsTrack(session)
     assert _kinds(track.report(1)) == [
         "session", "transport", "subscription", "playback", "inbound-track"]
@@ -1021,7 +1164,7 @@ async def test_the_load_level_slows_and_trims_reports(level):
                              full=True)
     session = _fake_session(pq=_PQ, serve=serve)
     track = AnalyticsTrack(session)
-    assert _types(track.report(1)) == _ALL
+    assert _types(track.report(1), cddl.SERVER_SESSION) == _ALL
     track.sent = 2
     serve.scale, serve.floor, serve.minimal = relay.SESSION_REPORTS_AT[level]
     reads = len(session.reads)
@@ -1034,13 +1177,14 @@ async def test_the_load_level_slows_and_trims_reports(level):
              ["session"], (2, 8, 8, 30))):
         if asked is not None:
             _take(session, asked)
-        assert _types(track.report(2)) == want, asked
+        assert _types(track.report(2), cddl.SERVER_SESSION) == want, asked
         assert track._next_interval() == waits[level], asked
     if level >= 2:
         assert len(session.reads) == reads
     serve.scale, serve.floor, serve.minimal = relay.SESSION_REPORTS_AT[0]
     _take(session, {})
-    assert _types(track.report(3)) == _ALL and track._next_interval() == 2
+    assert _types(track.report(3), cddl.SERVER_SESSION) == _ALL
+    assert track._next_interval() == 2
 
 
 async def test_an_empty_request_withdraws_it():
@@ -1111,28 +1255,44 @@ async def test_a_withdrawn_offer_carries_only_our_request():
     assert _types(offer.report(3), cddl.API) == ["session", "transport"]
 
 
-async def test_the_reporter_is_a_relay_only_as_the_server():
+async def test_the_reporter_is_a_relay_only_when_it_is_one():
+    """Only a relay's reports say so: not a plain server's, nor a
+    client's."""
+    relay_serve = SessionAnalytics(relay=True)
+    assert AnalyticsTrack(_fake_session(serve=relay_serve)).reporter == {
+        "id": relay_serve.reporter_id, "relay": True}
     serve = SessionAnalytics()
-    assert AnalyticsTrack(_fake_session(serve=serve)).reporter == {
-        "id": serve.reporter_id, "relay": True}
-    client = AnalyticsTrack(_fake_session(serve=serve, _is_client=True))
-    assert client.reporter == {"id": serve.reporter_id}
-    check_report(client.report(1), cddl.API)
+    for end, reporter in ((_fake_session(serve=serve), cddl.SERVER_SESSION),
+                          (_fake_session(serve=serve, _is_client=True),
+                           cddl.API)):
+        track = AnalyticsTrack(end)
+        assert track.reporter == {"id": serve.reporter_id}
+        check_report(track.report(1), reporter)
+    named = SessionAnalytics(relay=True, display_name="edge-1:4443")
+    report = AnalyticsTrack(_fake_session(serve=named)).report(1)
+    check_report(report)
+    assert report["reporter"] == {"id": named.reporter_id, "relay": True,
+                                  "displayName": "edge-1:4443"}
 
 
 @pytest.mark.parametrize("full", [False, True])
-async def test_a_clients_session_set_has_its_lifetime_members(full):
-    """A client's own track: startedAt and goawayCount in its session
-    set, minimal or full. The relay's has neither: its --otlp reports
-    carry them."""
+async def test_the_session_set_has_its_lifetime_members(full):
+    """startedAt and goawayCount in the session set, minimal or full, of
+    a client's own track and of a relay's; the relay adds its own
+    members."""
     lifetime = {"started_at": 1_797_800_000_123, "goaways_received": 1}
-    client = AnalyticsTrack(_fake_session(full=full, _is_client=True,
-                                          **lifetime))
-    report = client.report(1)
-    own = _own(report, cddl.API)
-    assert (own["startedAt"], own["goawayCount"]) == (1_797_800_000_123, 1)
-    relay = AnalyticsTrack(_fake_session(full=full, **lifetime))
-    assert not {"startedAt", "goawayCount"} & set(_own(relay.report(1)))
+    for kw, reporter in (({"_is_client": True}, cddl.API),
+                         ({}, cddl.RELAY_SESSION)):
+        report = AnalyticsTrack(_fake_session(full=full, **kw,
+                                              **lifetime)).report(1)
+        own = _own(report, reporter)
+        assert (own["startedAt"], own["goawayCount"]) == (
+            1_797_800_000_123, 1)
+    serve = SessionAnalytics(full=full, session_members=lambda s: {
+        "peerReporterId": "c0ffee", "none": None})
+    own = _own(AnalyticsTrack(_fake_session(serve=serve)).report(1),
+               cddl.SERVER_SESSION)
+    assert own["peerReporterId"] == "c0ffee" and "none" not in own
 
 
 # -- through the relay --------------------------------------------------
@@ -1149,7 +1309,7 @@ async def _relay(monkeypatch, draft, use_quic, on=True, interval=1.0,
     """A relay in this process and its connect(); every SUBSCRIBE its own
     handlers see, and so could pass on, is in connect.relayed."""
     monkeypatch.setattr(relay, "_session_analytics", on)
-    monkeypatch.setattr(relay, "_session_analytics_interval", interval)
+    monkeypatch.setattr(relay, "_session_analytics_interval_s", interval)
     monkeypatch.setattr(relay, "_session_analytics_sets", sets)
     monkeypatch.setattr(relay, "_session_analytics_delivery", delivery)
     relayed = []
@@ -1178,14 +1338,14 @@ async def _relay(monkeypatch, draft, use_quic, on=True, interval=1.0,
 class _Viewer:
     """Follows its session's reports, and counts media objects."""
 
-    def __init__(self, session):
+    def __init__(self, session, reporter=cddl.RELAY_SESSION):
         self.session = session
         self.reports, self.groups, self.priorities = [], [], set()
         # Per report, its Object ID and whether it came as a datagram.
         self.objects, self.datagrams = [], []
         self.media = 0
         self.track = None
-        self._checked = cddl.Reports(cddl.RELAY_SESSION)
+        self._checked = cddl.Reports(reporter)
         self._seen = 0
 
     async def follow(self):
@@ -1296,9 +1456,11 @@ async def test_each_viewer_sees_its_own_session(monkeypatch, draft, use_quic):
         assert reporter == relay._analytics_reporter_id(0)
         for v, ns in ((one, "an/one"), (two, "an/two")):
             assert v.media > 0
-            n = relay._session_id(_server_side(connect, v))
+            n = _server_side(connect, v)._analytics_track.n
             report = v.reports[-1]
-            assert report["reporter"] == {"id": reporter, "relay": True}
+            assert report["reporter"] == {
+                "id": reporter, "relay": True,
+                "displayName": connect.server.session_analytics.display_name}
             assert _watched(report) == sorted([(ns, "t"), ("an/shared", "t")])
             sets = check_report(report)
             own, (transport,) = _own(report), sets["transport"]
@@ -1363,7 +1525,7 @@ async def test_a_viewer_sees_its_requests(monkeypatch, draft, use_quic):
         with pytest.raises(MOQTRequestError) as err:
             await session.subscribe("rq/none", "t", wait_response=True)
         assert err.value.error_code == RequestErrorCode.DOES_NOT_EXIST
-        n = relay._session_id(_server_side(connect, v))
+        n = _server_side(connect, v)._analytics_track.n
         want = {"id": f"requests:{n}:subscribe:incoming", "count": 4,
                 "succeeded": 3, "failed": 1, "cancelled": 0, "active": 0,
                 "errorCodes": [[int(RequestErrorCode.DOES_NOT_EXIST), 1]]}
@@ -1386,7 +1548,7 @@ async def test_a_viewer_sees_its_requests(monkeypatch, draft, use_quic):
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
     """Two viewers with two tracks each: the session set and the reporter
-    only, at the interval set."""
+    only, at the interval set; the session's own setup time."""
     assert relay.parse_args([]).session_analytics_sets == "minimal"
     async with (_relay(monkeypatch, draft, use_quic) as connect,
                 connect() as pub, connect() as s1, connect() as s2):
@@ -1401,60 +1563,78 @@ async def test_minimal_reports_by_default(monkeypatch, draft, use_quic):
         for v in viewers:
             end = _server_side(connect, v)
             assert end._analytics_track.interval == 1.0
-            n = relay._session_id(end)
+            n = end._analytics_track.n
             for report in v.reports:
                 assert set(report) == {"version", "reporter", "generatedAt",
                                        "sequence", "sets"}
+                serve = connect.server.session_analytics
                 assert report["reporter"] == {
-                    "id": connect.server.session_analytics.reporter_id,
-                    "relay": True}
-                assert report["sets"] == [{
+                    "id": serve.reporter_id, "relay": True,
+                    "displayName": serve.display_name}
+                (own,) = report["sets"]
+                assert own.pop("startedAt") <= report["generatedAt"]
+                assert own == {
                     "type": "session", "id": f"session:{n}",
-                    "timestamp": report["generatedAt"],
-                    "state": "established",
-                    "sessionUid": f"{v.session.session_uid:016x}"}]
+                    "timestamp": report["generatedAt"], "role": "server",
+                    "version": f"draft-{draft}",
+                    "binding": "quic" if use_quic else "webtransport",
+                    "state": "established", "setupTime": end.setup_time,
+                    "goawayCount": 0,
+                    "sessionUid": f"{v.session.session_uid:016x}"}
+            assert 0 < end.setup_time < 5
             assert all(b - a >= 990 for a, b in zip(v.times, v.times[1:]))
             assert v.media > 0 and not any(v.datagrams)
 
 
 _LONG = "an/" + "x" * 600
+# Bytes under a datagram that a report meant to fit one keeps.
+_DATAGRAM_MARGIN = 150
 
 
 @requires_certs
 @_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
-    """--session-analytics-delivery datagram, full reports: each of two
-    viewers is sent its reports as datagrams while they fit one, on
-    streams while they do not."""
+    """--session-analytics-delivery datagram: each of two viewers is sent
+    its reports as datagrams while they fit one, on streams while they do
+    not. The sets asked for keep the reports that should fit well under a
+    datagram, on either transport."""
     async with (_relay(monkeypatch, draft, use_quic, sets="full",
                        delivery="datagram") as connect,
                 connect() as pub, connect() as s1, connect() as s2):
         for ns in (_LONG, _LONG + "y", "an/one"):
             await _publish(pub, ns)
         big, small = _Viewer(s1), _Viewer(s2)
+        room = (_server_side(connect, big).datagram_max_payload()
+                - _DATAGRAM_HEADER)
+
+        def fits(report):
+            return len(_encode(report).encode()) <= room - _DATAGRAM_MARGIN
         for v in (big, small):
+            # Full sets come near a datagram's size.
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["session", "transport"]})
             await v.follow()
             await v.next(2)
             # The first report can land before the SUBSCRIBE returns.
             assert len(v.datagrams) >= 2 and all(v.datagrams)
-        limit = _server_side(connect, big).datagram_max_payload()
-        # Its requests sets would take it past a datagram.
-        _server_side(connect, small).set_peer_report_request(
-            {"metricSets": ["transport", "subscription"]})
+            assert all(map(fits, v.reports))
+        for v in (big, small):
+            _server_side(connect, v).set_peer_report_request(
+                {"metricSets": ["subscription"]})
         tracks = [await big.watch(ns) for ns in (_LONG, _LONG + "y")]
         await small.watch("an/one")
         await _until(lambda: len(_watched(big.reports[-1])) == 2)
         await asyncio.gather(big.next(2), small.next(2))
-        assert len(json.dumps(big.reports[-1])) > limit
+        assert len(_encode(big.reports[-1])) > room
         assert big.datagrams[-2:] == [False, False]
         assert len(_watched(small.reports[-1])) == 1
-        assert small.datagrams[-1] is True
+        assert small.datagrams[-1] is True and fits(small.reports[-1])
         for t in tracks:
             t.unsubscribe()
         await _until(lambda: not _watched(big.reports[-1]))
         await big.next(2)
-        assert big.datagrams[-1] is True
+        assert big.datagrams[-1] is True and fits(big.reports[-1])
         for v in (big, small):
             _groups_by_delivery(v)
             assert [r["sequence"] for r in v.reports] == list(
@@ -1498,7 +1678,7 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
             await session.request_update(rid, forward=forward,
                                          wait_response=True)
             if not forward:
-                await _until(lambda: not served.ticking, 0.5)
+                await _until(lambda: not served.ticking, 2.0)
                 sent, seen = served.sent, len(v.reports)
                 await asyncio.sleep(1.3)
                 assert (served.sent, len(v.reports)) == (sent, seen)
@@ -1510,13 +1690,18 @@ async def test_pause_resume_unsubscribe(monkeypatch, draft, use_quic):
                                              wait_response=True)
         await v.next()
         v.track.unsubscribe()
-        await _until(lambda: not served.ticking, 0.5)
+        await _until(lambda: not served.ticking, 2.0)
         sent = served.sent
         await asyncio.sleep(1.3)
         assert served.sent == sent
         again = await _Viewer(session).follow()
-        assert _own(await again.next())["sessionUid"] == (
-            f"{session.session_uid:016x}")
+        # The first report can arrive before follow() returns.
+        if not again.reports:
+            await again.next()
+        report = again.reports[0]
+        assert _own(report)["sessionUid"] == f"{session.session_uid:016x}"
+        # The track SUBSCRIBEd again numbers on.
+        assert report["sequence"] == sent
         times = v.times + again.times
         assert all(b - a >= 990 for a, b in zip(times, times[1:]))
 
@@ -1564,6 +1749,21 @@ async def test_transport_rates_over_the_set_times_hold(monkeypatch,
 
 @requires_certs
 @_TRANSPORTS
+async def test_each_transport_set_is_taken_for_its_report(monkeypatch,
+                                                          use_quic):
+    """A full report's transport figures are taken just before it is
+    built, not when the report before asked for them."""
+    async with (_relay(monkeypatch, 22, use_quic, sets="full") as connect,
+                connect() as pub):
+        own = await _Viewer(pub).follow()
+        await own.next(4)
+    lags = [r["generatedAt"] - t["timestamp"] for r in own.reports[1:]
+            for t in check_report(r)["transport"]]
+    assert len(lags) >= 3 and all(0 <= lag <= 50 for lag in lags), lags
+
+
+@requires_certs
+@_TRANSPORTS
 @pytest.mark.parametrize("draft", [18, 22])
 async def test_each_subscription_has_the_values_in_effect(monkeypatch, draft,
                                                           use_quic):
@@ -1600,6 +1800,270 @@ async def test_each_subscription_has_the_values_in_effect(monkeypatch, draft,
             down.request_id: (128, "descending"),
             up.request_id: (9, "ascending")}
         assert v.media > 0
+
+
+def _final(v, set_id, since=0):
+    """The final set `set_id` in the viewer's reports from `since`."""
+    return next((s for r in v.reports[since:] for s in r["sets"]
+                 if s["id"] == set_id and s.get("ended")), None)
+
+
+def _after_final(v, *set_ids):
+    """Sets with these ids in reports after the one with their final
+    sets."""
+    i = next(i for i, r in enumerate(v.reports)
+             if any(s["id"] == set_ids[0] and s.get("ended")
+                    for s in r["sets"]))
+    return [s for r in v.reports[i + 1:] for s in r["sets"]
+            if s["id"] in set_ids]
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_the_view_of_two_tracks_each_way(monkeypatch, draft, use_quic):
+    """Full reports to a publisher of two tracks the relay subscribes to,
+    and to a viewer of both: each track and subscription in its own
+    sets, the viewer's outbound-track sets and the publisher's
+    inbound-track sets with the relay's own subscriptions. A pause, an
+    UNSUBSCRIBE and a PUBLISH_DONE end in final sets."""
+    async with (_relay(monkeypatch, draft, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pub, connect() as session):
+        tracks = {}
+        for name, rate in (("t1", 60), ("t2", 20)):
+            tracks[name] = PublishedTrack(
+                pub, namespace="view/a", trackname=name, object_size=100,
+                group_size=10, rate=rate)
+            tracks[name].attach()
+        await pub.publish_namespace(namespace="view/a", wait_response=True)
+        p = await _Viewer(pub).follow()
+        v = await _Viewer(session).follow()
+        subs = {name: await v.watch("view/a", name) for name in tracks}
+        await _until(lambda: v.media > 60)
+        await asyncio.gather(v.next(2, 0.3), p.next(2, 0.3))
+        nv = _server_side(connect, v)._analytics_track.n
+        npub = _server_side(connect, p)._analytics_track.n
+        # The relay's SUBSCRIBE to the publisher for each.
+        asked = {relay._name_str(key[1]): relay._upstream_request(t)[1]
+                 for key, t in relay._tracks.items()}
+
+        report = v.reports[-1]
+        sets = check_report(report)
+        assert not sets["inbound-track"]
+        own = _own(report)
+        assert own["goawayCount"] == 0
+        assert 0 < report["generatedAt"] - own["startedAt"] < 60_000
+        by_rid = {s["requestId"]: s for s in sets["subscription"]}
+        outs = {s["id"]: s for s in sets["outbound-track"]}
+        sent = {}
+        for name, sub in subs.items():
+            s = by_rid[sub.request_id]
+            t = outs[s["trackId"]]
+            assert s["trackId"] == f"outbound-track:{nv}:{sub.request_id}"
+            assert (t["namespace"], t["trackName"]) == (["view", "a"], name)
+            assert t["subscriptions"] == 1 and t["deliveryMode"] == "subgroup"
+            assert t["objectsSent"] == s["objectsSent"] > 0
+            sent[name] = t["objectsSent"]
+            assert s["paused"] is False and s["totalPauseTime"] == 0.0
+            assert 0 <= s["firstObjectTime"] < 5
+            # The viewer sent the request.
+            assert "responseTime" not in s
+        assert sent["t1"] > sent["t2"]
+
+        report = p.reports[-1]
+        sets = check_report(report)
+        assert not sets["outbound-track"]
+        ins = {s["id"]: s for s in sets["inbound-track"]}
+        mine = {s["trackName"]: s for s in sets["subscription"]}
+        assert set(mine) == set(tracks)
+        got = {}
+        for name, s in mine.items():
+            t = ins[s["trackId"]]
+            assert s["requestId"] == asked[name]
+            assert s["trackId"] == f"inbound-track:{npub}:{asked[name]}"
+            assert t["trackName"] == name and t["deliveryMode"] == "subgroup"
+            got[name] = t["objectsReceived"]
+            assert s["state"] == "active" and s["paused"] is False
+            assert (s["priority"], s["groupOrder"]) == (128, "ascending")
+            assert s["responseTime"]["count"] == 1
+            assert 0 <= s["responseTime"]["sum"] < 5
+            assert 0 <= s["firstObjectTime"] < 5
+            assert s["totalPauseTime"] == 0.0
+            assert s["repairRequestCount"] == 0
+        assert got["t1"] > got["t2"] > 0
+
+        await session.request_update(subs["t2"].request_id, forward=0,
+                                     wait_response=True)
+        await v.next(3, 0.3)
+        by_rid = {s["requestId"]: s for s in check_report(
+            v.reports[-1])["subscription"]}
+        assert by_rid[subs["t2"].request_id]["paused"] is True
+        assert by_rid[subs["t2"].request_id]["totalPauseTime"] > 0
+        assert by_rid[subs["t1"].request_id]["paused"] is False
+        assert by_rid[subs["t1"].request_id]["totalPauseTime"] == 0.0
+
+        since = len(v.reports)
+        subs["t1"].unsubscribe()
+        rid = subs["t1"].request_id
+        sid, tid = f"subscription:{nv}:{rid}", f"outbound-track:{nv}:{rid}"
+        await _until(lambda: _final(v, sid, since))
+        await v.next(2, 0.3)
+        s, t = _final(v, sid, since), _final(v, tid, since)
+        assert s["state"] == "done" and "errorCode" not in s
+        assert t["subscriptions"] == 0 and t["objectsSent"] > 0
+        assert not _after_final(v, sid, tid)
+        assert _watched(v.reports[-1]) == [("view/a", "t2")]
+
+        since_v, since_p = len(v.reports), len(p.reports)
+        tracks["t2"].end()
+        mine_id = f"subscription:{npub}:{asked['t2']}"
+        rid = subs["t2"].request_id
+        sid = f"subscription:{nv}:{rid}"
+        await _until(lambda: _final(p, mine_id, since_p)
+                     and _final(v, sid, since_v))
+        await asyncio.gather(v.next(2, 0.3), p.next(2, 0.3))
+        for viewer, set_id, kind in (
+                (p, mine_id, "inbound-track"), (v, sid, "outbound-track")):
+            s = _final(viewer, set_id, 0)
+            # TRACK_ENDED.
+            assert (s["state"], s["errorCode"]) == ("done", 2), s
+            assert _final(viewer, s["trackId"], 0)["type"] == kind
+            assert not _after_final(viewer, set_id, s["trackId"])
+        # The other track goes on.
+        live = {s["trackName"] for s in check_report(
+            p.reports[-1])["subscription"] if not s.get("ended")}
+        assert live == {"t1"}
+
+
+@requires_certs
+@_TRANSPORTS
+@pytest.mark.parametrize("draft", [18, 22])
+async def test_the_view_of_tracks_published_to_the_relay(monkeypatch, draft,
+                                                         use_quic):
+    """A publisher PUBLISHes two tracks nobody subscribes to: the relay
+    takes both paused, and its subscription sets say so and count the
+    time until a viewer raises one."""
+    async with (_relay(monkeypatch, draft, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pub, connect() as session):
+        p = await _Viewer(pub).follow()
+        for name in ("t1", "t2"):
+            await PublishedTrack(pub, namespace="pubd/a", trackname=name,
+                                 object_size=100, group_size=10,
+                                 rate=50).publish()
+        await _until(lambda: len(relay._tracks) == 2)
+        await p.next(3, 0.3)
+        npub = _server_side(connect, p)._analytics_track.n
+
+        def mine():
+            sets = check_report(p.reports[-1])
+            ins = {s["id"]: s for s in sets["inbound-track"]}
+            return {s["trackName"]: (s, ins[s["trackId"]])
+                    for s in sets["subscription"]}
+        held = mine()
+        assert set(held) == {"t1", "t2"}
+        for s, t in held.values():
+            assert s["paused"] is True and s["totalPauseTime"] > 0
+            assert s["trackId"] == f"inbound-track:{npub}:{s['requestId']}"
+            # The publisher sent the request; no object yet.
+            assert not {"responseTime", "firstObjectTime"} & set(s)
+            assert (s["priority"], s["groupOrder"]) == (128, "ascending")
+            assert t["objectsReceived"] == 0
+        assert held["t1"][0]["requestId"] != held["t2"][0]["requestId"]
+        v = _Viewer(session)
+        await v.watch("pubd/a", "t1")
+        await _until(lambda: v.media > 10)
+        await p.next(2, 0.3)
+        now = mine()
+        assert now["t1"][0]["paused"] is False and now["t2"][0]["paused"]
+        assert now["t1"][1]["objectsReceived"] > 0
+        assert now["t2"][1]["objectsReceived"] == 0
+        await p.next(2, 0.3)
+        later = mine()
+        assert (later["t1"][0]["totalPauseTime"]
+                == now["t1"][0]["totalPauseTime"] > 0)
+        assert (later["t2"][0]["totalPauseTime"]
+                > now["t2"][0]["totalPauseTime"])
+
+
+def _inbound(v):
+    return check_report(v.reports[-1])["inbound-track"]
+
+
+# Counted members of an inbound-track set.
+_COUNTED = ("objectsReceived", "bytesReceived", "groupsReceived",
+            "groupsCompleted", "duplicateCount", "streamsReset",
+            "deliveryMode", "largestLocation")
+
+
+@requires_certs
+@_TRANSPORTS
+async def test_each_session_sees_only_its_own(monkeypatch, use_quic):
+    """Two publishers of one track, serving and standby, and a viewer,
+    each following its full reports: each report holds sets of the allowed
+    types about its own session alone, under an id that tells no session
+    count. The track's counts show only while one publisher has fed it;
+    a failover moves nothing of one publisher into the other's view."""
+    async with (_relay(monkeypatch, 22, use_quic, interval=0.3,
+                       sets="full") as connect,
+                connect() as pa, connect() as pb, connect() as sv):
+        a, b = await _Viewer(pa).follow(), await _Viewer(pb).follow()
+        ta = PublishedTrack(pa, namespace="ha/x", trackname="t",
+                            object_size=100, group_size=10, rate=50)
+        await ta.publish()
+        await _until(lambda: relay._tracks)
+        (track,) = relay._tracks.values()
+        viewer = await _Viewer(sv).follow()
+        await viewer.watch("ha/x")
+        await _until(lambda: viewer.media > 10)
+        await a.next(2, 0.3)
+        # The one feed: the track's counts are its own.
+        (mine,) = _inbound(a)
+        assert mine["objectsReceived"] > 0 and mine["duplicateCount"] == 0
+        assert not _inbound(b)
+        tb = PublishedTrack(pb, namespace="ha/x", trackname="t",
+                            object_size=100, group_size=10, rate=50)
+        await tb.publish()
+        await _until(lambda: track.standby and track.merge.multi)
+        await a.next(2, 0.3)
+        (mine,) = _inbound(a)
+        assert not set(_COUNTED) & set(mine), mine
+        sub_a = check_report(a.reports[-1])["subscription"][0]
+        assert "repairRequestCount" not in sub_a
+        # A standby is not a feed of the track.
+        assert not _inbound(b)
+        since = len(a.reports)
+        ta.end()
+        await _until(lambda: track.feed is not None and not track.standby)
+        await _until(lambda: _inbound(b))
+        await asyncio.gather(a.next(1, 0.3), b.next(2, 0.3))
+        (theirs,) = _inbound(b)
+        assert not set(_COUNTED) & set(theirs), theirs
+        assert theirs["id"].split(":")[2] == str(relay._upstream_request(
+            track)[1])
+        # A's subscription ended, with nothing counted.
+        final = _final(a, sub_a["id"], since)
+        assert final["state"] == "done"
+        assert not set(_COUNTED) & set(_final(a, final["trackId"], since))
+        await viewer.next(1, 0.3)
+        ends = {v: _server_side(connect, v) for v in (a, b, viewer)}
+        tokens = {v: e._analytics_track.n for v, e in ends.items()}
+        numbers = {v: str(relay._session_id(e)) for v, e in ends.items()}
+    uids = {v: f"{v.session.session_uid:016x}" for v in tokens}
+    for v, tok in tokens.items():
+        assert re.fullmatch("[0-9a-f]{8}", tok)
+        assert tok != numbers[v]
+        others = [x for u in tokens if u is not v
+                  for x in (tokens[u], uids[u])]
+        for r in v.reports:
+            check_report(r)
+            for s in r["sets"]:
+                assert s["type"] in RELAY_VIEW_SETS, s
+                assert s["id"].split(":")[1] == tok, s
+                assert "peerReporterId" not in s
+            text = json.dumps(r)
+            assert not any(x in text for x in others)
 
 
 def _streams_served(connect, v):
@@ -1714,7 +2178,7 @@ async def test_reports_keep_one_group_beside_the_metrics_track(draft,
                 metrics.append((group_id, msg.object_id))
         await SubscribedTrack(session, ".session", "metrics",
                               on_object=on_metrics).subscribe(timeout=5)
-        v = await _Viewer(session).follow()
+        v = await _Viewer(session, cddl.SERVER_SESSION).follow()
         end = next(iter(server._live))
         await _until(lambda: end._metrics_track is not None and metrics)
         end._metrics_track.interval = 0.2
@@ -1740,10 +2204,11 @@ async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
         connect.server.session_analytics.sets = (
             lambda s, n, now: [dict(_SUBSCRIPTION, id=f"subscription:{n}:2",
                                     sessionId=f"session:{n}"),
-                               dict(_PLAYBACK)])
+                               dict(_INBOUND, id=f"inbound-track:{n}:2",
+                                    sessionId=f"session:{n}")])
         viewers = [await _Viewer(s).follow() for s in (s1, s2)]
         await asyncio.gather(*(v.next(1, 0.1) for v in viewers))
-        asked = (["playback"], ["transport", "subscription"])
+        asked = (["inbound-track"], ["transport", "subscription"])
         for v, sets in zip(viewers, asked):
             _server_side(connect, v).set_peer_report_request(
                 {"metricSets": sets})
@@ -1752,7 +2217,7 @@ async def test_each_viewer_gets_the_sets_its_request_names(monkeypatch,
         await asyncio.gather(*(v.next(3, 0.1) for v in viewers))
         got = [{tuple(_kinds(r)) for r in v.reports[k + 1:]}
                for v, k in zip(viewers, marks)]
-        assert got == [{("session", "playback")},
+        assert got == [{("session", "inbound-track")},
                        {("session", "transport", "subscription")}], got
 
 
@@ -1946,20 +2411,28 @@ async def test_the_settings_from_the_command_line_and_config(monkeypatch,
         with pytest.raises(SystemExit):
             relay.parse_args([flag, value])
     for name, value in (("_session_analytics", False),
-                        ("_session_analytics_interval", 2.0),
+                        ("_session_analytics_interval_s", 2.0),
                         ("_session_analytics_sets", "minimal"),
                         ("_session_analytics_delivery", "stream")):
         monkeypatch.setattr(relay, name, value)
     relay._take_session_analytics(config)
-    server = relay._build_server("127.0.0.1", free_udp_port(), CERT, KEY,
+    port = free_udp_port()
+    server = relay._build_server("127.0.0.1", port, CERT, KEY,
                                  use_quic=True, draft=22)
     serve = server.session_analytics
     assert (serve.interval, serve.full, serve.datagrams) == (3.5, True, True)
-    assert serve.sets is relay._subscription_sets
+    assert serve.sets is relay._session_view_sets
+    assert serve.session_members is None
+    from aiomoqt.tools.relay_events import display_name
+    assert serve.display_name == display_name(relay._analytics_name(port))
     assert serve.reporter_id == relay._analytics_reporter_id(0)
-    with pytest.raises(SystemExit):
-        relay._take_session_analytics(relay.parse_args(
-            ["--session-analytics-interval", "0.5"]))
+    relay._take_session_analytics(relay.parse_args(
+        ["--session-analytics-interval", "0.25"]))
+    assert relay._session_analytics_interval_s == 0.25
+    for value in ("0", "-1", "0.0004", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            relay._take_session_analytics(relay.parse_args(
+                ["--session-analytics-interval", value]))
 
 
 def test_the_reporter_id_is_the_relays(monkeypatch):

@@ -42,6 +42,8 @@ from typing import Callable, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.media.analytics import report_interval_ms
+from aiomoqt.session_analytics import REPORT_INTERVAL_S
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
 from aiomoqt.utils import cli as _cli
@@ -54,6 +56,11 @@ from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
 from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  KEY_PRUNE_EVERY, KEY_REORDER_SLACK,
                                  note_clock_offset, send_time_us)
+
+# --viewer-session-analytics: what a viewer does with .session/analytics.
+VIEWER_ANALYTICS = ("pub", "sub", "both")
+ANALYTICS_SUB = ("sub", "both")
+ANALYTICS_PUB = ("pub", "both")
 
 
 # ---------------------------------------------------------------------------
@@ -136,8 +143,6 @@ class Signal:
     latest_p90_ms: Optional[float] = None
     # subs-mode: slots whose last subscribe the relay refused.
     refusing_subs: int = 0
-    # subs-mode, --too-far-behind: slots past it.
-    behind_subs: int = 0
     # subs-mode: slots not delivering because they lost an object in the
     # keep window, or their p90 is over the threshold.
     lossy_subs: int = 0
@@ -148,6 +153,17 @@ class Signal:
     # served; None when not asked for.
     reports_rx_per_s: Optional[float] = None
     reports_served_per_s: Optional[float] = None
+    # subs-mode, --delivery-timeout: worst share of objects shed, which
+    # loss_pct then leaves out; None without one.
+    shed_pct: Optional[float] = None
+    # subs-mode: viewers idle on their sessions (the relay ended or refused
+    # their subscription), those of them re-addable now, and since the
+    # start: subscriptions the relay ended, SUBSCRIBEs it refused, re-adds.
+    idle_subs: int = 0
+    idle_ready: int = 0
+    ended_total: int = 0
+    refused_total: int = 0
+    readds_total: int = 0
 
 
 @dataclass
@@ -611,7 +627,6 @@ class SubsActuator:
                  stagger: float = 0.1,
                  shortfall_ratio: float = 0.85,
                  transport_options: Optional[dict] = None,
-                 too_far_behind: float = 0.0,
                  slot_latency_ms: float = 0.0,
                  join_burst: bool = False,
                  watchers: float = 0.25,
@@ -619,13 +634,19 @@ class SubsActuator:
                  join_cached: bool = False,
                  sparse_tracks: tuple = (),
                  lat_min_us: Optional[int] = None,
-                 session_analytics: bool = False,
-                 serve_session_analytics: float = 0.0):
-        self.too_far_behind = too_far_behind
-        # Viewers follow the relay's `.session/analytics`, and serve their
-        # own every serve_session_analytics seconds (0 = off).
+                 session_analytics: Optional[str] = None,
+                 session_analytics_interval: float = REPORT_INTERVAL_S,
+                 delivery_timeout_ms: int = 0):
+        if not step_subs >= 1:
+            raise ValueError(f"step_subs must be 1 or more, not {step_subs}")
+        if not stagger >= 0:
+            raise ValueError(f"stagger must be 0 or more, not {stagger}")
+        # Viewers' delivery timeout in ms (0 = none).
+        self.delivery_timeout_ms = delivery_timeout_ms
+        # Viewers' `.session/analytics`: None, or one of VIEWER_ANALYTICS;
+        # served every session_analytics_interval at least.
         self.session_analytics = session_analytics
-        self.serve_session_analytics = serve_session_analytics
+        self.session_analytics_interval = session_analytics_interval
         # Tracks exempt from the per-track progress check (catalogs).
         self.sparse_tracks = tuple(sparse_tracks)
         # Most negative latency a slot keeps (us); None = TrackStats' own.
@@ -637,6 +658,10 @@ class SubsActuator:
         self.watchers = watchers
         self._trial_arrays: dict = {}
         self._trial: Optional[dict] = None
+        # Per worker a shared Array (re-adds granted, when the latest grant
+        # starts); when the last re-add granted is due (see readd()).
+        self._readd_arrays: dict = {}
+        self._readd_free_at = 0.0
         # Measured bursts: joiner processes beside an audience that only watches.
         self.join_sizes = tuple(join_sizes)
         self.join_cached = join_cached
@@ -680,13 +705,13 @@ class SubsActuator:
         # self-heals individual drops internally. --step-subs doubles as
         # the batch size K: one worker == one group of K subs, so the
         # controller adding a group per interval spawns one worker.
-        self.batch_size = max(1, int(step_subs))
+        self.batch_size = int(step_subs)
         # Startup grace is a FIXED floor, not interval-scaled: QUIC
         # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
         # of them staggered), so a small --interval must not reap a
         # worker before it can come online.
         self._startup_grace = max(8.0, self.keep_window
-                                  + self.batch_size * max(0.0, self.stagger))
+                                  + self.batch_size * self.stagger)
 
         from aiomoqt.utils.workers import MP_CTX as mp
         self._mp = mp
@@ -710,11 +735,14 @@ class SubsActuator:
         # Per-worker refused subscribes, kept after a worker is reaped.
         self._refused: dict = {}
         self.refused_reason = None
-        # Per-worker resubscribes under --too-far-behind, kept the same way.
-        self._resubscribed: dict = {}
         # Per-worker objects received and lost, kept the same way.
         self._objs: dict = {}
         self._lost: dict = {}
+        # Per-worker (shed objects, groups, streams) and (subscriptions the
+        # relay ended, re-adds, redials), kept the same way.
+        self._shed: dict = {}
+        self._viewers: dict = {}
+        self.ended_reason = None
         # Lifecycle counters for summary + shortfall detection:
         self._subscribed_ever: set = set()
         self._failed_window = 0     # resets each observe()
@@ -771,10 +799,13 @@ class SubsActuator:
             if msg.get('refused', 0) > 0:
                 self._refused[wid] = msg['refused']
                 self.refused_reason = msg.get('refused_reason')
-            if msg.get('resubscribed', 0) > 0:
-                self._resubscribed[wid] = msg['resubscribed']
             self._objs[wid] = msg.get('total_objs', 0)
             self._lost[wid] = msg.get('loss', 0)
+            self._shed[wid] = (msg.get('shed', 0), msg.get('shed_groups', 0),
+                               msg.get('shed_streams', 0))
+            self._viewers[wid] = (msg.get('ended', 0), msg.get('readds', 0),
+                                  msg.get('reopened', 0))
+            self.ended_reason = msg.get('ended_reason') or self.ended_reason
             tr = self._trial
             if tr is not None:
                 t = tr['t']
@@ -805,13 +836,43 @@ class SubsActuator:
         return sum(self._refused.values())
 
     @property
-    def resubscribed_total(self) -> int:
-        return sum(self._resubscribed.values())
+    def lost_total(self) -> tuple:
+        """Objects (lost, received) over the run, whole groups included;
+        with a delivery timeout, shed ones are in shed_total instead."""
+        return sum(self._lost.values()), sum(self._objs.values())
 
     @property
-    def lost_total(self) -> tuple:
-        """Objects (lost, received) over the run, whole groups included."""
-        return sum(self._lost.values()), sum(self._objs.values())
+    def shed_total(self) -> tuple:
+        """(objects, whole groups, streams) the viewers' delivery timeout
+        dropped over the run."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._shed.values()))
+
+    @property
+    def viewer_total(self) -> tuple:
+        """(subscriptions the relay ended, re-adds, redials after a lost
+        session) over the run."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._viewers.values()))
+
+    def readd(self, n: int) -> int:
+        """Grant up to n re-adds of idle viewers past their Retry Interval,
+        spread over the workers holding them; the grants are spaced by the
+        stagger, after those granted before, so re-adds go no faster than
+        the joins did. Returns how many."""
+        start = max(time.monotonic(), self._readd_free_at)
+        done = 0
+        for wid, arr in self._readd_arrays.items():
+            if done >= n:
+                break
+            batch = self._latest_batch.get(wid, {})
+            with arr.get_lock():
+                pending = max(0, int(arr[0]) - batch.get('readd_used', 0))
+                k = min(n - done, batch.get('idle_ready', 0) - pending)
+                if k <= 0:
+                    continue
+                arr[0], arr[1] = arr[0] + k, start + done * self.stagger
+            done += k
+        self._readd_free_at = start + done * self.stagger
+        return done
 
     async def _drain_loop(self) -> None:
         while True:
@@ -840,13 +901,13 @@ class SubsActuator:
             per_sub_mbps=self.per_sub_mbps,
             side_tracks=self.side_tracks,
             keep_window=self.keep_window,
-            too_far_behind=self.too_far_behind,
             slot_latency_ms=self.slot_latency_ms,
             sparse_tracks=self.sparse_tracks,
             lat_min_us=self.lat_min_us,
             join_cached=self.join_cached,
             session_analytics=self.session_analytics,
-            serve_session_analytics=self.serve_session_analytics,
+            session_analytics_interval=self.session_analytics_interval,
+            delivery_timeout_ms=self.delivery_timeout_ms,
             **self.transport_options,
         )
 
@@ -889,6 +950,7 @@ class SubsActuator:
             self._next_worker_id += 1
             stop_ev = self._mp.Event()
             cfg = self._worker_cfg(wid)
+            cfg['readd'] = self._readd_arrays[wid] = self._mp.Array('d', 2)
             if self.join_burst:
                 cfg['trial'] = self._trial_arrays[wid] = self._mp.Array('d', 3)
                 if self.join_sizes:
@@ -993,6 +1055,7 @@ class SubsActuator:
     def _kill_worker(self, wid):
         proc, stop_ev = self._workers.pop(wid, (None, None))
         self._trial_arrays.pop(wid, None)
+        self._readd_arrays.pop(wid, None)
         if proc is None:
             return
         stop_ev.set()
@@ -1044,8 +1107,10 @@ class SubsActuator:
             spawned = self._spawned_t.get(wid, now)
             if last_bytes is None and (now - spawned) < startup_grace:
                 continue
-            # Refused by the relay, not stuck: reaping would only redial.
-            if self._latest_batch.get(wid, {}).get('refusing', 0) > 0:
+            # Refused or ended by the relay, not stuck: reaping would only
+            # redial.
+            batch = self._latest_batch.get(wid, {})
+            if batch.get('refusing', 0) > 0 or batch.get('idle', 0) > 0:
                 continue
             if last_bytes is None or last_bytes <= starve_cutoff:
                 starved.append(wid)
@@ -1054,6 +1119,7 @@ class SubsActuator:
                                                        self.batch_size)
             proc, stop_ev = self._workers.pop(wid, (None, None))
             self._trial_arrays.pop(wid, None)
+            self._readd_arrays.pop(wid, None)
             if proc is not None:
                 stop_ev.set()
                 self._reaping.append(proc)
@@ -1068,7 +1134,7 @@ class SubsActuator:
         tick_p90 = None
         worst_mean = 0.0
         lat_known = False
-        max_loss_pct = 0.0
+        max_loss_pct = max_shed_pct = 0.0
         jitter_sum = 0.0
         jitter_n = 0
         active_subs = delivering_subs = 0
@@ -1097,9 +1163,11 @@ class SubsActuator:
                     worst_mean = mean if not lat_known else max(worst_mean, mean)
                     lat_known = True
             loss_ct = s.get('loss', 0)
+            shed_ct = s.get('shed', 0)
             total = s.get('total_objs', 0) or 1
-            lpct = 100.0 * loss_ct / (loss_ct + total) if (loss_ct + total) else 0.0
-            max_loss_pct = max(max_loss_pct, lpct)
+            seen = loss_ct + shed_ct + total
+            max_loss_pct = max(max_loss_pct, 100.0 * loss_ct / seen)
+            max_shed_pct = max(max_shed_pct, 100.0 * shed_ct / seen)
             jit = s.get('jitter_ms')
             if jit is not None:
                 jitter_sum += jit
@@ -1178,8 +1246,6 @@ class SubsActuator:
             latency_known=lat_known or tick_p90 is not None,
             refusing_subs=sum(self._latest_batch.get(wid, {}).get('refusing', 0)
                               for wid in self._workers),
-            behind_subs=sum(self._latest_batch.get(wid, {}).get('behind', 0)
-                            for wid in self._workers),
             lossy_subs=sum(self._latest_batch.get(wid, {}).get('lossy', 0)
                            for wid in self._workers),
             late_subs=sum(self._latest_batch.get(wid, {}).get('late', 0)
@@ -1189,13 +1255,23 @@ class SubsActuator:
                 for wid in self._workers),
             reports_rx_per_s=reports_rx,
             reports_served_per_s=reports_served,
+            shed_pct=max_shed_pct if self.delivery_timeout_ms else None,
+            idle_subs=sum(self._latest_batch.get(wid, {}).get('idle', 0)
+                          for wid in self._workers),
+            idle_ready=sum(self._latest_batch.get(wid, {}).get('idle_ready', 0)
+                           for wid in self._workers),
+            ended_total=self.viewer_total[0],
+            refused_total=self.refused_total,
+            readds_total=self.viewer_total[1],
         )
 
     def _report_rates(self) -> tuple:
         """Session analytics (received, served) reports/s over the tick,
         each None when off. A worker with no report this tick counts at
         its last one's rate."""
-        if not (self.session_analytics or self.serve_session_analytics):
+        follow = self.session_analytics in ANALYTICS_SUB
+        serve = self.session_analytics in ANALYTICS_PUB
+        if not (follow or serve):
             return None, None
         rx = served = 0.0
         for wid in self._workers:
@@ -1203,8 +1279,7 @@ class SubsActuator:
             dt = max(tick.get('dt', 1.0), 1e-3)
             rx += tick.get('reports_rx', 0) / dt
             served += tick.get('reports_served', 0) / dt
-        return (rx if self.session_analytics else None,
-                served if self.serve_session_analytics else None)
+        return (rx if follow else None, served if serve else None)
 
     def _finish_reaping(self) -> None:
         """Terminate reaped workers still running since the last observe."""
@@ -1261,8 +1336,6 @@ class SubsActuator:
 # Controller: scalar P-control over a LoadActuator
 # ---------------------------------------------------------------------------
 
-# --too-far-behind: back off once this share of viewers is past the limit.
-BEHIND_SHARE = 0.05
 # Split hosts: negative latency kept down to this (us), so the skew-safe
 # baseline can cancel a clock offset instead of every sample being dropped.
 SKEW_LAT_MIN_US = -60_000_000
@@ -1303,6 +1376,9 @@ class AIMDController:
       window, or has p90 over the threshold.
     - high_water: the best delivered level (bw: rx Mbps; subs:
       delivering subscribers) seen with headroom >= 0.2 and no shortfall.
+    - Subs: viewers the relay ended or refused wait idle on their
+      sessions; a tick neither watching nor backing off nor draining
+      re-adds up to one group of them (_readd) and holds the level.
     """
 
     BASELINE_SAMPLES = 1024
@@ -1317,10 +1393,10 @@ class AIMDController:
                  exit_at_max: bool = False,
                  tick_s: float | None = None,
                  skew_safe: bool = False,
-                 too_far_behind: bool = False,
                  clock: Callable[[], float] = time.monotonic):
-        self.too_far_behind = too_far_behind
-        self.peak_behind = (0, 0)  # most viewers past it, of how many
+        # The latest observation, and the viewer totals the last row showed.
+        self.last_sig: Optional[Signal] = None
+        self._shown = (0, 0, 0)
         self.peak_lossy = self.peak_late = self.peak_starved = (0, 0)
         # Whether any observed interval carried a latency sample.
         self.latency_measured = False
@@ -1428,14 +1504,8 @@ class AIMDController:
             # p90 is more sensitive than p50 — catches queue build-up
             # sooner while being less noisy than p99.
             self._tally(sig)
-            if self.too_far_behind:
-                # The same control over the share of viewers past the limit.
-                share = sig.behind_subs / max(sig.active_subs, 1)
-                headroom = (BEHIND_SHARE - share) / BEHIND_SHARE
-            else:
-                headroom = (self.latency_threshold_ms - self._control_p90(sig)) \
-                    / self.latency_threshold_ms
-            over = "too far behind" if self.too_far_behind else "p90 over"
+            headroom = (self.latency_threshold_ms - self._control_p90(sig)) \
+                / self.latency_threshold_ms
 
             # Back off on sustained p90 overshoot; the first bad interval
             # only watches, so a transient RTT spike is not a cliff. Loss
@@ -1449,7 +1519,7 @@ class AIMDController:
             if over_p90:
                 self.pressure_streak += 1
                 if self.pressure_streak < 2 * self._tpr:
-                    self._emit(sig, f"watch ({over})")
+                    self._emit(sig, "watch (p90 over)")
                     continue
                 if self.exit_at_max:
                     self._end_at_ceiling(sig, "p90 over threshold")
@@ -1460,7 +1530,7 @@ class AIMDController:
                 # Symmetric clamp with ramp: drop at most initial_step.
                 new_level = max(new_level, level - a.initial_step)
                 self.pressure_streak = 0
-                await self._apply(new_level, sig, f"back-off ({over})",
+                await self._apply(new_level, sig, "back-off (p90 over)",
                                   force=True)
                 self.draining = True
                 continue
@@ -1470,6 +1540,12 @@ class AIMDController:
                 self._emit(sig, "drain")
                 if headroom >= 0.2:
                     self.draining = False
+                continue
+
+            if self._readd(sig):
+                # Part of the target held: no ramp in the same tick.
+                self._emit(sig, "re-add")
+                await a.apply(level)
                 continue
 
             # Shortfall = delivery has fallen behind command (queue
@@ -1598,10 +1674,28 @@ class AIMDController:
             self.hold_intervals = 0
             await self._apply(min(a.max_level, level + step), sig, "ramp")
 
+    def _readd(self, sig: Signal) -> int:
+        """Re-add up to one group (--step-subs) of the idle viewers past
+        their Retry Interval: no more than the run's ramp joins in a tick,
+        spaced by the stagger (actuator.readd()). How many."""
+        readd = getattr(self.actuator, 'readd', None)
+        if not sig.idle_ready or readd is None:
+            return 0
+        return readd(min(sig.idle_ready, int(self.actuator.step_floor)))
+
+    def _viewer_note(self, sig: Signal) -> str:
+        """Viewers live and idle, and those the relay ended or refused and
+        re-adds since the last row; empty while there are none."""
+        totals = (sig.ended_total, sig.refused_total, sig.readds_total)
+        ended, refused, readds = (n - m for n, m in zip(totals, self._shown))
+        self._shown = totals
+        if not (sig.idle_subs or ended or refused or readds):
+            return ""
+        return (f"  [{sig.active_subs} live, {sig.idle_subs} idle; "
+                f"+{ended} ended, +{refused} refused, +{readds} re-added]")
+
     def _tally(self, sig: Signal) -> None:
         """Totals for the summary."""
-        if sig.behind_subs > self.peak_behind[0]:
-            self.peak_behind = (sig.behind_subs, sig.active_subs)
         if sig.lossy_subs > self.peak_lossy[0]:
             self.peak_lossy = (sig.lossy_subs, sig.active_subs)
         if sig.late_subs > self.peak_late[0]:
@@ -1640,6 +1734,7 @@ class AIMDController:
         ticks at tick_s (the group interval in subs mode), but rows print at
         --interval; force=True always emits (terminal + back-off rows
         the user must not miss)."""
+        self.last_sig = sig
         now = self._now()
         if not (force or (now - self._last_report_t) >= self.report_s):
             return
@@ -1662,6 +1757,7 @@ class AIMDController:
                 *([] if sig.latest_p90_ms is None else [ms(sig.latency_p90_ms)]),
                 *([] if rates == (None, None)
                   else ["" if v is None else f"{v:.2f}" for v in rates]),
+                *([] if sig.shed_pct is None else [f"{sig.shed_pct:.3f}"]),
             ])
         self._print_row(sig, action)
 
@@ -1709,12 +1805,13 @@ class AIMDController:
         if has_subs:
             reports = ("" if _report_cells(sig) is None
                        else f"{'rpt in/s':<8}  {'rpt out/s':<9}  ")
+            shed = "" if sig.shed_pct is None else "shed   "
             print(
                 f"  {'time':>6}      "
                 f"{'BW':<7}   {'Nsub':<5}  │  "
                 f"{'Tx':<7}  {'Rx':<7}   {'Nsub':<5}  │  "
                 f"{'mean':<6}  {'p90':<6}  {'jitter':<6}  │  "
-                f"loss   {reports}action"
+                f"loss   {shed}{reports}action"
             )
         else:
             print(
@@ -1747,12 +1844,15 @@ class AIMDController:
             cells = _report_cells(sig)
             reports = ("" if cells is None
                        else f"{cells[0]:<8}  {cells[1]:<9}  ")
+            shed = ("" if sig.shed_pct is None
+                    else f"{f'{sig.shed_pct:.1f}%':<5}  ")
             print(
                 f"  {int(round(t_rel)):>5d}s     "
                 f"{bw:<7}    {sig.target_subs:<5}  │  "
                 f"{tx:<7}  {rx:<7}   {sig.delivering_subs:<5}  │  "
                 f"{mean:<6}  {p90:<6}  {jit:<6}  │  "
-                f"{f'{sig.loss_pct:.1f}%':<5}  {reports}{action}",
+                f"{f'{sig.loss_pct:.1f}%':<5}  {shed}{reports}{action}"
+                f"{self._viewer_note(sig)}",
                 flush=True,
             )
         else:
@@ -1802,7 +1902,8 @@ class HoldController(AIMDController):
     or no recovery after the reset sheds one group lower, MAX_RETREATS
     step-downs in all. `sustained` is (level, p90 max) of the level held to
     the end, or None, and `held_s` how long it has held since its
-    confirmation began.
+    confirmation began. Idle viewers are re-added every tick but a reset's,
+    at most one group a tick (_readd).
     """
 
     MAX_RETREATS = 3
@@ -1909,6 +2010,7 @@ class HoldController(AIMDController):
             self._tally(sig)
             p90 = self._control_p90(sig)
             await a.apply(level)      # reconcile: spawns the step's next worker
+            self._readd(sig)
 
             if phase == "rejoin":
                 if a.settled():
@@ -2130,6 +2232,7 @@ class JoinSearchController(HoldController):
             return None
         self._tally(sig)
         await a.apply(a.max_level)    # reconcile: spawns the next worker
+        self._readd(sig)
         return sig
 
     def _why(self, sig: Signal, lost0: int) -> Optional[str]:
@@ -2531,7 +2634,7 @@ def parse_args():
     p.add_argument("-s", "--object-size", type=int, default=4096,
                    metavar="B", action=_cli.StoreGiven,
                    help="bytes per MoQT object (default: 4096)")
-    p.add_argument("-P", "--streams", type=int, default=1,
+    p.add_argument("-P", "--streams", type=_cli.positive_int, default=1,
                    action=_cli.StoreGiven,
                    help="parallel subgroup streams (default: 1)")
     p.add_argument("-g", "--group-size", type=int, default=4096,
@@ -2550,7 +2653,8 @@ def parse_args():
                    help="bw-mode cap; the run holds there until -t "
                         "(default: 10000)")
     p.add_argument("--interval", type=float, default=5.0,
-                   metavar="S", help="controller tick period seconds (default: 5)")
+                   metavar="SECONDS",
+                   help="controller tick period seconds (default: 5)")
     _cli.add_session(p)
     _cli.add_keepalive(p)
     p.add_argument("-N", "--namespace", default="aiomoqt",
@@ -2563,7 +2667,7 @@ def parse_args():
                           help="publish via PUB_NS only")
     pub_mode.add_argument("--pub-both", action="store_true",
                           dest="pub_both",
-                          help="publish via PUB_NS+PUBLISH (moqx/moq-rs default)")
+                          help="publish via PUB_NS+PUBLISH")
     p.add_argument("relay_url", metavar="URL", nargs="?", default=None,
                    type=endpoint_url,
                    help="Relay URL — moqt://host[:port] = raw QUIC, "
@@ -2591,15 +2695,11 @@ def parse_args():
                    help="write per-sample metrics as CSV to PATH; with a list "
                         "of --join-burst sizes, also each burst's figures to "
                         "PATH.bursts.json")
-    p.add_argument("--latency-threshold", type=float, default=100.0,
+    p.add_argument("--latency-threshold", type=int, default=100,
                    metavar="MS", dest="latency_threshold",
                    help="p90 latency SLA in ms; back off after 2 intervals "
                         "over (default: 100)")
-    p.add_argument("--too-far-behind", type=float, default=0.0, metavar="SEC",
-                   dest="too_far_behind",
-                   help="subs mode: back off on the share of viewers more than "
-                        "SEC behind, over 5%%, instead of on the worst viewer's "
-                        "p90; a viewer past it resubscribes (default: off)")
+    _cli.add_delivery_timeout(p)
     p.add_argument("--backoff-factor", type=float, default=0.9,
                    dest="backoff_factor", metavar="F",
                    help="multiplicative back-off factor on ceiling signal "
@@ -2633,8 +2733,9 @@ def parse_args():
                         "1, its joins spread over. 1 (default) spaces joins "
                         "evenly; 0 opens the group at once.")
     p.add_argument("-j", type=float, default=None, dest="group_interval",
-                   help=argparse.SUPPRESS)
-    p.add_argument("-S", "--stagger", type=float, default=None, help=argparse.SUPPRESS)
+                   metavar="SECONDS", help=argparse.SUPPRESS)
+    p.add_argument("-S", "--stagger", type=float, default=None,
+                   metavar="SECONDS", help=argparse.SUPPRESS)
     # CLI names from FilterType enum: kebab-case of the member name.
     # NEXT_GROUP_START → next-group-start, LATEST_OBJECT → latest-object,
     # etc. ABSOLUTE_START/RANGE are enumerated here but rejected below
@@ -2649,7 +2750,7 @@ def parse_args():
                         "'next-group-start' skips current-group replay "
                         "some relays do on latest-object.")
     p.add_argument("-d", "--debug", action="store_true")
-    p.add_argument("-t", "--duration", type=float, default=0,
+    p.add_argument("-t", "--duration", type=int, default=0,
                    metavar="SECONDS",
                    help="run time; the run ends after this many seconds, "
                         "holding at --max-mbps / --max-subs once there. "
@@ -2661,12 +2762,12 @@ def parse_args():
                         "holding there, or at the first back-off if that "
                         "comes sooner. sustained (with --hold): once the "
                         "level is confirmed.")
-    p.add_argument("--hold", type=float, default=0, metavar="SEC",
+    p.add_argument("--hold", type=float, default=0, metavar="SECONDS",
                    help="subs-mode: step and hold instead of ramping. Hold "
-                        "each step SEC seconds, drop back to the last passing "
+                        "each step SECONDS, drop back to the last passing "
                         "level on the first bad tick, confirm it for "
                         "--confirm, then hold it to the end (default: 0, ramp)")
-    p.add_argument("--confirm", type=float, default=30, metavar="SEC",
+    p.add_argument("--confirm", type=float, default=30, metavar="SECONDS",
                    help="with --hold: seconds the final level must hold "
                         "to count (default: 30)")
     p.add_argument("--join-burst", type=_join_sizes, default=None,
@@ -2687,7 +2788,7 @@ def parse_args():
                         "failure and confirming 3x; each joiner also asks for the "
                         "current group's cached media (as --join-cached); "
                         "--start-subs is ignored (default: off)")
-    p.add_argument("--join-rate-s", type=float, default=30, metavar="SEC",
+    p.add_argument("--join-rate-s", type=float, default=30, metavar="SECONDS",
                    help="with --join-rate: seconds each rate is held (default: 30)")
     p.add_argument("--join-cached", action="store_true",
                    help="with --join-burst: joiners also ask for the current "
@@ -2697,35 +2798,42 @@ def parse_args():
                    help="with --join-burst: largest burst to try; with "
                         "--join-rate: highest rate (default: what the eligible "
                         "joiner pool allows)")
-    p.add_argument("--join-bound", type=float, default=1000, metavar="MS",
+    p.add_argument("--join-bound", type=int, default=1000, metavar="MS",
                    help="with --join-burst or --join-rate: a join counts only "
                         "with its first object within MS of the burst, or of its "
                         "redial (default: 1000)")
-    p.add_argument("--trial-gap", type=float, default=5, metavar="SEC",
+    p.add_argument("--trial-gap", type=float, default=5, metavar="SECONDS",
                    help="with --join-burst or --join-rate: seconds the watchers "
                         "must run clean between trials; with --hold: seconds with "
                         "no subscribers after a failure (default: 5)")
-    p.add_argument("--base-s", type=float, default=30, metavar="SEC",
+    p.add_argument("--base-s", type=float, default=30, metavar="SECONDS",
                    help="with --join-burst or --join-rate: seconds the base "
                         "audience must hold first (default: 30)")
     p.add_argument("--watchers", type=float, default=0.25, metavar="SHARE",
                    help="with --join-burst or --join-rate: share of each group's "
                         "subscribers never cycled, whose health the trials are "
                         "judged on; the rest join (default: 0.25)")
-    p.add_argument("--viewer-session-analytics", action="store_true",
-                   help="subs mode: each viewer also subscribes to the relay's "
-                        ".session/analytics (aiomoqt-relay --session-analytics) "
-                        "and counts the reports, per row as rpt in/s "
+    p.add_argument("--viewer-session-analytics", choices=VIEWER_ANALYTICS,
+                   default=None,
+                   help="subs mode, each viewer's .session/analytics. "
+                        "sub: subscribe to the relay's reports about its "
+                        "session (aiomoqt-relay --session-analytics) and "
+                        "count them, per row as rpt in/s. pub: publish its "
+                        "own, served to a relay that subscribes to them "
+                        "(aiomoqt-relay --collect-session-analytics) and "
+                        "never PUBLISHed by the viewer, counted as rpt "
+                        "out/s. both: sub and pub, and the viewer reads the "
+                        "relay's report request: it PUBLISHes its reports "
+                        "when asked, every max(interval, the relay's ask) "
                         "(default: off)")
-    p.add_argument("--viewer-serve-session-analytics", type=float, default=0,
-                   metavar="SEC",
-                   help="subs mode: each viewer serves its own "
-                        ".session/analytics, a report every SEC seconds, to a "
-                        "relay that subscribes to it, or PUBLISHes it when "
-                        "the relay's reports ask, with "
-                        "--viewer-session-analytics (aiomoqt-relay "
-                        "--collect-session-analytics), and counts the "
-                        "reports, per row as rpt out/s (default: 0, off)")
+    p.add_argument("--viewer-session-analytics-interval", type=float,
+                   default=None, metavar="SECONDS",
+                   help="with --viewer-session-analytics pub or both: "
+                        "seconds between a viewer's own reports; with both, "
+                        "longer when the relay's reports ask for longer. "
+                        "0.5 or more suits most runs: each report costs the "
+                        "viewer and the relay per session "
+                        f"(default: {REPORT_INTERVAL_S:g})")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
@@ -2740,12 +2848,16 @@ def parse_args():
 
     if args.duration < 0:
         p.error("-t/--duration: seconds, or 0 for no limit")
-    if args.too_far_behind < 0:
-        p.error("--too-far-behind: seconds, or 0 for off")
-    if args.too_far_behind and args.mode != "subs":
-        p.error("--too-far-behind is subs-mode only")
+    _cli.check_delivery_timeout(p, args)
+    if args.delivery_timeout and (args.mode != "subs" or args.role == "pub"):
+        p.error("--delivery-timeout is for subs-mode viewers: --mode subs, "
+                "not --role pub")
     if args.exit_on == "max" and args.role == "pub":
         p.error("--exit max: --role pub has no max to reach")
+    if args.step_subs < 1:
+        p.error("--step-subs: above 0")
+    if not (math.isfinite(args.interval) and args.interval > 0):
+        p.error("--interval: seconds, above 0 and finite")
     if args.hold < 0 or args.confirm <= 0:
         p.error("--hold and --confirm: seconds")
     if min(args.trial_gap, args.base_s, args.join_bound) <= 0:
@@ -2768,6 +2880,8 @@ def parse_args():
         args.stagger = (1.0 if args.spread is None else args.spread) / args.ramp_rate
     elif args.stagger is None:
         args.stagger = 0.1
+    elif not args.stagger >= 0:
+        p.error("-S/--stagger: seconds, 0 or more")
     sizes = args.join_burst or []
     args.join_sizes = tuple(sizes) if len(sizes) > 1 else ()
     args.join_burst = sizes[0] if sizes else None
@@ -2802,23 +2916,28 @@ def parse_args():
             p.error(f"{search} runs its own trials; drop --hold")
         if args.exit_on:
             p.error(f"{search} ends with its result; drop --exit")
-        if args.too_far_behind:
-            p.error(f"{search} judges each viewer's p90; drop --too-far-behind")
     if args.hold and args.mode != "subs":
         p.error("--hold is subs-mode only")
     if args.hold and args.exit_on == "max":
         p.error("--hold confirms its own end; use --exit sustained, not max")
     if args.exit_on == "sustained" and not args.hold:
         p.error("--exit sustained needs --hold")
-    if args.hold and args.too_far_behind:
-        p.error("--hold judges each viewer's p90; drop --too-far-behind")
-    if args.viewer_serve_session_analytics < 0:
-        p.error("--viewer-serve-session-analytics: seconds, or 0 for off")
-    if ((args.viewer_session_analytics or args.viewer_serve_session_analytics)
-            and (args.mode != "subs" or args.role == "pub")):
-        p.error("--viewer-session-analytics and "
-                "--viewer-serve-session-analytics are for subs-mode viewers: "
+    analytics = args.viewer_session_analytics
+    interval = args.viewer_session_analytics_interval
+    if analytics and (args.mode != "subs" or args.role == "pub"):
+        p.error("--viewer-session-analytics is for subs-mode viewers: "
                 "--mode subs, not --role pub")
+    if interval is not None and analytics not in ANALYTICS_PUB:
+        p.error("--viewer-session-analytics-interval: with "
+                "--viewer-session-analytics pub or both")
+    if interval is not None:
+        try:
+            report_interval_ms(interval)
+        except ValueError:
+            p.error("--viewer-session-analytics-interval: finite, "
+                    "1 ms or more (rounded to whole ms)")
+    if interval is None:
+        args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 
     # Splitting the run across hosts is subs-mode only. In subs mode the
     # publisher is fixed-rate and the controller's only actuator is the
@@ -2838,8 +2957,6 @@ def parse_args():
     # carries their clock offset, so the controller acts on p90 over a
     # running baseline instead (AIMDController skew_safe).
     args.skew_safe_signals = args.role != "both"
-    if args.too_far_behind and args.skew_safe_signals:
-        p.error("--too-far-behind reads absolute latency, so it needs --role both")
 
     args.sub_filter = filter_choices[args.sub_filter]
     if args.sub_filter in (FilterType.ABSOLUTE_START,
@@ -2921,9 +3038,9 @@ def _print_banner(args):
     if args.mode == "subs":
         cli_name = args.sub_filter.name.lower().replace("_", "-")
         print(f"  subscribe filter:   {cli_name}")
-    if args.too_far_behind:
-        print(f"  too far behind:     {args.too_far_behind:g} s, back off over "
-              f"{BEHIND_SHARE:.0%} of viewers")
+    if getattr(args, "delivery_timeout", 0):
+        print(f"  delivery timeout:   {args.delivery_timeout} ms per viewer; "
+              f"what it drops is counted as shed")
     if getattr(args, "hold", 0):
         print(f"  step and hold:      {args.hold:g} s per step, "
               f"{args.confirm:g} s to confirm")
@@ -2944,12 +3061,14 @@ def _print_banner(args):
               f"bound {args.join_bound:g} ms, gap {args.trial_gap:g} s, "
               f"{args.watchers:.0%} watchers"
               + (", cached media" if args.join_cached else ""))
-    follow = getattr(args, "viewer_session_analytics", False)
-    serve = getattr(args, "viewer_serve_session_analytics", 0)
-    if follow or serve:
-        does = (["follow the relay's .session/analytics (rpt in/s)"] if follow
-                else []) + ([f"serve their own every {serve:g} s (rpt out/s)"]
-                            if serve else [])
+    analytics = getattr(args, "viewer_session_analytics", None)
+    if analytics:
+        every = getattr(args, "viewer_session_analytics_interval",
+                        REPORT_INTERVAL_S)
+        does = (["subscribe to the relay's .session/analytics (rpt in/s)"]
+                if analytics in ANALYTICS_SUB else []) + (
+            [f"publish their own every {every:g} s (rpt out/s)"]
+            if analytics in ANALYTICS_PUB else [])
         print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals
@@ -3036,10 +3155,19 @@ def _print_summary(state: BenchState, controller, samples: int, args):
     lost_total = getattr(controller.actuator, 'lost_total', None)
     if lost_total is not None:
         lost, got = lost_total
-        pct = 100 * lost / (lost + got) if lost + got else 0.0
+        shed = (getattr(controller.actuator, 'shed_total', None)
+                if getattr(controller.actuator, 'delivery_timeout_ms', 0) else None)
+        seen = lost + got + (shed[0] if shed else 0)
+        pct = 100 * lost / seen if seen else 0.0
         print(f"  Lost:        {lost} objects ({pct:.2f}%), whole groups "
-              f"included")
-        for what, (n, of) in (("losing objects", controller.peak_lossy),
+              f"included" + ("; shed apart" if shed else ""))
+        if shed:
+            n, groups, streams = shed
+            print(f"  Shed:        {n} objects ({100 * n / seen if seen else 0.0:.2f}%) "
+                  f"under the delivery timeout: {groups} whole groups "
+                  f"skipped, {streams} streams reset DELIVERY_TIMEOUT")
+        losing = "losing objects" + (" (lost or shed)" if shed else "")
+        for what, (n, of) in ((losing, controller.peak_lossy),
                               ("over the threshold", controller.peak_late),
                               ("missing a track", controller.peak_starved)):
             if n:
@@ -3048,11 +3176,17 @@ def _print_summary(state: BenchState, controller, samples: int, args):
         print(f"  Delivered:   "
               f"{100 * controller.delivered_mbps / controller.wanted_mbps:.1f}% "
               f"of the subscribed viewers' rate")
-    if controller.too_far_behind:
-        behind, of = controller.peak_behind
-        print(f"  Too far behind: peak {behind} of {of} viewers, "
-              f"{getattr(controller.actuator, 'resubscribed_total', 0)} "
-              f"resubscribes")
+    viewers = getattr(controller.actuator, 'viewer_total', None)
+    last = getattr(controller, 'last_sig', None)
+    if viewers and last is not None and (any(viewers) or last.refused_total
+                                         or last.idle_subs):
+        ended, readds, redials = viewers
+        why = getattr(controller.actuator, 'ended_reason', None)
+        print(f"  Viewers:     {last.target_subs} asked, {last.active_subs} live, "
+              f"{last.idle_subs} idle at the end; {ended} ended by the relay"
+              + (f" ({why})" if why else "")
+              + f", {last.refused_total} SUBSCRIBEs refused, {readds} re-added "
+              f"on their sessions, {redials} redials after a lost session")
     print(f"  Samples:     {samples}")
     print(f"  Host:        {cpu_summary()}")
     print("═" * 68)
@@ -3171,8 +3305,8 @@ async def main():
             *lat_cols, "loss_pct", *CPU_FIELDS,
             *([] if args.mode == "bw" else ["tick_p90_ms"]),
             *(["reports_rx_per_s", "reports_served_per_s"]
-              if args.viewer_session_analytics
-              or args.viewer_serve_session_analytics else []),
+              if args.viewer_session_analytics else []),
+            *(["shed_pct"] if args.delivery_timeout else []),
         ])
 
     mp_cleanup_queues: list = []
@@ -3205,11 +3339,9 @@ async def main():
             stagger=args.stagger,
             shortfall_ratio=args.shortfall_ratio,
             transport_options=_cli.transport_kwargs(args),
-            too_far_behind=args.too_far_behind,
             # Split hosts: absolute latency carries their clock offset.
             slot_latency_ms=(0.0 if args.skew_safe_signals
-                             else args.too_far_behind * 1000
-                             or args.latency_threshold),
+                             else args.latency_threshold),
             join_burst=args.join_burst is not None or args.join_rate is not None,
             watchers=args.watchers,
             join_sizes=args.join_sizes,
@@ -3217,7 +3349,8 @@ async def main():
             sparse_tracks=('catalog',) if args.catalog else (),
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
             session_analytics=args.viewer_session_analytics,
-            serve_session_analytics=args.viewer_serve_session_analytics,
+            session_analytics_interval=args.viewer_session_analytics_interval,
+            delivery_timeout_ms=args.delivery_timeout,
         )
     else:
         # BW mode. SP loopback runs publisher + subscriber as in-process
@@ -3361,7 +3494,6 @@ async def main():
         exit_at_max=args.exit_on == "max",
         tick_s=(args.group_interval if args.mode == "subs" else None),
         skew_safe=args.skew_safe_signals,
-        too_far_behind=bool(args.too_far_behind),
     )
 
     server = None
@@ -3497,7 +3629,7 @@ async def main():
         if os.environ.get("AIOMOQT_LOOP_LAG") == "1":
             async def _loop_lag_probe():
                 period = 0.1
-                report_every = max(1.0, args.interval)
+                report_every = args.interval
                 peak = 0.0
                 acc = 0.0
                 n = 0
@@ -3582,7 +3714,7 @@ async def main():
 def cli():
     """Console entry point (moq-adaptive-bench)."""
     try:
-        sys.exit(_cli.run(main()))
+        sys.exit(_cli.run(main(), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
         sys.exit(130)

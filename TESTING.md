@@ -8,7 +8,7 @@ interop and bench tiers are owner-dispatched or run locally.
 
 ## Pre-Release Checklist
 
-Before tagging a new release, run these high-level commands in order taking arguments to cover all test suites in each tier. The automated `integration` tier uses an in-process qh3 loopback. Using an actual relay instance provides a higher fidelity test target for performance measurements and conformance tests.
+Before tagging a new release, run these high-level commands in order taking arguments to cover all test suites in each tier. The automated `integration` tier runs the tools over localhost loopback. Using an actual relay instance provides a higher fidelity test target for performance measurements and conformance tests.
 
 Prerequisite: **MOQ relay instance w/ certs** (local or remote, either works). Export its URL once:
 
@@ -44,7 +44,7 @@ Pass criteria:
 - **(1)** all green. Blocking.
 - **(2)** active relays green; known `unverified` / `unreachable` OK.
 - **(3)** reports a ceiling without crashing. Not a gate.
-- **(4)** build clean; `-l` lists 8 cases; live run exits 0.
+- **(4)** build clean; `-l` lists the cases; live run exits 0.
 - **(5)** > 100 Mbps sustained, zero loss, p50 < ~5 ms.
 - **(6)** N/N subscribers ok, zero resets.
 
@@ -90,7 +90,7 @@ Covers what pytest cannot reach: the tools, the multi-process paths, and the dra
 - **`relay-data`** — moq-interop-runner `data-subgroup-basic`: 3 groups × 5 objects through the relay on one subgroup stream per group; every object is checked for presence, subgroup, priority and payload bytes, and the downstream `PUBLISH_DONE` for `TRACK_ENDED` and its Stream Count.
 
 ### `bench` tier (manual dispatch only; not PR-gated)
-- **`loopback-adaptive-bench`** — ramps rate in steps, stops on loss / p99 latency growth / throughput shortfall, reports the last stable rate.
+- **`loopback-adaptive-bench`** — ramps rate in steps, stops on loss / p90 latency growth / throughput shortfall, reports the last stable rate.
 
 ---
 
@@ -250,10 +250,11 @@ workflow pushes a fresh image on every tag.
 
 `tests/contrib/sweep.py` scores aiomoqt's publisher under
 [moq-contribution-interop-runner](https://github.com/mondain/moq-contribution-interop-runner).
-The runner drives `pub_bench` through `tests/contrib/aiomoqt-adapter.sh` in every d18
-native-QUIC scenario that needs no FETCH; the script compares the scored requirements with
-`tests/contrib/baseline.json`. CI runs it in `contrib-conformance.yml` on pushes to `main` and
-`gmarzot-0.14.0` and on PRs labelled `ci:run-conformance`, report-only for now.
+The runner drives `pub_bench` through `tests/contrib/aiomoqt-adapter.sh` in every native-QUIC
+scenario of one draft (`--draft 18`, the default, or `22`); the script compares the scored
+requirements with that draft's entry in `tests/contrib/baseline.json`. CI runs both drafts in
+`contrib-conformance.yml` on pushes to the dev branch, on PRs labelled `ci:run-conformance` and on
+dispatch, report-only for now.
 
 Build the runner at the commit in `.github/contrib-runner-pin`, then:
 

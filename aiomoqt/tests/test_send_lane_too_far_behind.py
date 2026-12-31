@@ -108,7 +108,8 @@ async def test_a_late_object_is_sent_and_calls_once(caplog):
         assert lane.writer.sent == [(0, 0), (0, 1), (0, 2)]
         assert lane.expired == lane.shed == 0 and not lane.writer.expired
         (line,) = [r.getMessage() for r in caplog.records]
-        assert re.search(r"2\.\d\d s behind \(limit 1\.0 s\), 2000 bytes held", line)
+        assert re.search(r"queue age 2\d\d\d ms \(limit 1000 ms\), 2000 bytes held",
+                         line), line
 
 
 async def test_it_may_expire_but_not_shed():

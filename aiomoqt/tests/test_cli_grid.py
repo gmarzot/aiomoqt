@@ -12,6 +12,7 @@ Two kinds of test here:
 """
 import argparse
 import importlib
+import re
 import sys
 
 import pytest
@@ -28,7 +29,7 @@ TOOLS = [
 ]
 
 EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
-            "agent_example", "a2a_example"]
+            "agent_example", "a2a_example", "mcp_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {
@@ -248,8 +249,18 @@ def test_short_flag_has_one_meaning_across_tools():
 
 
 def test_setup_timeout_follows_duration():
-    assert cli.setup_timeout(argparse.Namespace(duration=0)) == cli.SETUP_TIMEOUT
+    assert cli.setup_timeout(argparse.Namespace(duration=0)) == cli.SETUP_TIMEOUT_S
     assert cli.setup_timeout(argparse.Namespace(duration=300)) == 300
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_streams_take_one_or_more(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for action in _parser_actions(tool, package):
+        if "-P" in action.option_strings:
+            assert action.type is cli.positive_int, tool
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.positive_int("0")
 
 
 @pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
@@ -258,6 +269,32 @@ def test_duration_defaults_to_no_limit(tool):
     for action in _parser_actions(tool, package):
         if "--duration" in action.option_strings:
             assert action.default == 0, tool
+
+
+# A duration flag's metavar names its unit, one spelling per unit.
+TIME_METAVARS = {"MS", "SECONDS"}
+_OTHER_TIME_METAVAR = re.compile(
+    r"^(S|SEC|SECS|SECOND|MSEC|MSECS|MILLIS|MILLISECONDS)$", re.I)
+_TIME_HELP = re.compile(r"(?<!per )\b(seconds|milliseconds|ms)\b", re.I)
+# Flags whose help names a duration that is not their value.
+_TIME_IN_HELP_ONLY = {"--cc-options", "--exit", "--output-file", "--quic-port",
+                      "--fc-window", "--fec-block", "--msfts-packets",
+                      "--max-queued-bytes"}
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_duration_flags_state_their_unit(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for a in _parser_actions(tool, package):
+        if not a.option_strings or a.nargs == 0 or a.choices:
+            continue
+        flag = max(a.option_strings, key=len)
+        assert not _OTHER_TIME_METAVAR.match(str(a.metavar or "")), (
+            tool, flag, a.metavar)
+        timed = (flag.endswith("-ms") or a.metavar in TIME_METAVARS
+                 or flag not in _TIME_IN_HELP_ONLY
+                 and _TIME_HELP.search(a.help or ""))
+        assert not timed or a.metavar in TIME_METAVARS, (tool, flag, a.metavar)
 
 
 @pytest.mark.parametrize("tool", sorted(EXTERNAL_CONTRACT))
@@ -337,11 +374,13 @@ def test_packaging_flag_agrees_across_media_tools():
     ("sub_media", "add_analytics_reporting"),
 ])
 def test_analytics_flags_are_the_grid_group(tool, group):
-    """Every --analytics* flag of a media tool comes from its grid group:
-    catalog publishers ask, catalog subscribers follow."""
+    """Every --analytics* flag of a media tool comes from its grid groups:
+    catalog publishers ask, catalog subscribers follow, and both take
+    --analytics-allow."""
     flags = {o for a in _parser_actions(tool) for o in a.option_strings
              if o.startswith("--analytics")}
-    want = {o for opts in _group_flags(getattr(cli, group)) for o in opts
+    want = {o for g in (getattr(cli, group), cli.add_analytics_allow)
+            for opts in _group_flags(g) for o in opts
             if o.startswith("--analytics")}
     assert flags == want
 
@@ -358,6 +397,84 @@ def test_session_analytics_flag_is_the_grid_group(tool):
              if a.dest == "session_analytics"]
     assert relay[0].option_strings == ["--session-analytics"]
     assert relay[0].nargs == 0
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_ca_file_is_the_grid_group(tool):
+    """--ca-file on the media tools: the grid's, long only, the system's
+    trust store by default, reaching MOQTClient as ca_file."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "ca_file"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_ca_file) == [("--ca-file",)]
+    assert acts[0].default is None
+    args = argparse.Namespace(ca_file=cli.__file__)
+    assert cli.transport_kwargs(args)["ca_file"] == cli.__file__
+    assert "ca_file" not in cli.transport_kwargs(args, listen=True)
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_request_flags_are_the_grid_group(tool):
+    """The client's report request on the media tools: the grid's flags,
+    long only, asking nothing by default."""
+    want = _group_flags(cli.add_session_analytics_request)
+    assert want == [("--session-analytics-request",),
+                    ("--session-analytics-request-interval",)]
+    acts = [a for a in _parser_actions(tool)
+            if a.dest.startswith("session_analytics_request")]
+    assert sorted(tuple(a.option_strings) for a in acts) == want
+    assert all(a.default is None for a in acts)
+
+
+@pytest.mark.parametrize("tool,default", [
+    ("sub_media", 0), ("sub_bench", 0), ("adaptive_bench", 0), ("load_sim", 0),
+    ("loopback_bench", 0), ("moq_fabric_bench", 5000),
+    ("aiomoqt.examples.sub_example", 0), ("aiomoqt.examples.join_example", 0),
+])
+def test_delivery_timeout_is_the_grid_group(tool, default):
+    """--delivery-timeout on the subscribing tools: the grid's, long only,
+    0 (none) by default; moq-fabric-bench keeps FabricNode's 5000."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == default and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_delivery_timeout))
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "pub_bench", "pub_server",
+                                  "aiomoqt.examples.pub_example"])
+def test_publisher_delivery_timeout_is_the_grid_group(tool):
+    """--delivery-timeout on the publishing tools: the grid's publisher
+    group, long only, 0 (none) by default."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_publisher_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == 0 and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_publisher_delivery_timeout))
+
+
+def test_on_done_is_the_grid_group():
+    """--on-done on sub_media: the grid's, long only, stop by default."""
+    acts = [a for a in _parser_actions("sub_media") if a.dest == "on_done"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_on_done) == [("--on-done",)]
+    assert tuple(acts[0].choices) == cli.ON_DONE == ("stop", "resubscribe")
+    assert acts[0].default == "stop" and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_on_done))
+
+
+@pytest.mark.parametrize("tool,gone", [
+    ("sub_media", ("--deadline", "--resubscribe")),
+    ("adaptive_bench", ("--too-far-behind",)),
+])
+def test_retired_flag_names_are_gone(tool, gone):
+    flags = {f for a in _parser_actions(tool) for f in a.option_strings}
+    assert not flags & set(gone), flags & set(gone)
+
+
+def _grid_actions(fn):
+    p = cli.make_parser("t")
+    fn(p)
+    return p._actions
 
 
 def test_load_sim_draft_takes_a_draft_list():

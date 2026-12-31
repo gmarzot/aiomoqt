@@ -342,7 +342,7 @@ async def test_relay_lost_restarted_and_rejoined(monkeypatch, capsys,
 
 @requires_certs
 @pytest.mark.parametrize('mode, draft, use_quic, flags', [
-    (FAILOVER, 18, True, ['--repair', '500', '--deadline', '500',
+    (FAILOVER, 18, True, ['--repair', '500', '--playout-deadline', '500',
                           '--delivery-timeout', '500']),
     (MERGE, 22, False, ['--repair', '500']),
 ], ids=['failover-d18-quic', 'merge-d22-wt'])
@@ -408,7 +408,7 @@ async def test_publisher_restarted_behind_two_relays(monkeypatch, capsys,
 async def test_monitor_lane_options_fail_over_without_a_restart(
         monkeypatch, capsys, tmp_path):
     """pub_media --msfts --msfts-subgroup-ms 100 --fetch-history on two
-    relays, sub_media --ha failover --repair 500 --deadline 500
+    relays, sub_media --ha failover --repair 500 --playout-deadline 500
     --delivery-timeout 500: the active relay is killed and the standby
     takes over, with no publisher restart taken, and the run ends with
     the publisher's."""
@@ -437,7 +437,7 @@ async def test_monitor_lane_options_fail_over_without_a_restart(
         pub = asyncio.ensure_future(pub_media.run(pub_media.parse_args()))
         monkeypatch.setattr(sys, 'argv', [
             'sub_media', *urls, '-k', '--draft', '18', '-N', ns, '--ha',
-            FAILOVER, '--repair', '500', '--deadline', '500',
+            FAILOVER, '--repair', '500', '--playout-deadline', '500',
             '--delivery-timeout', '500', '--ts-out', str(out)])
         sub = asyncio.ensure_future(sub_media.run(sub_media.parse_args()))
         await _until(lambda: made and made[0].track is not None
@@ -961,8 +961,8 @@ async def test_loc_failover_mid_group_repairs_skipped_groups(
     feeds, raw, landed = {}, {n: (0, 0) for n in names}, {}
     async with _two_sessions(draft, use_quic, _LiveLoc, ns, names) as rx:
         for n in names:
-            tf = feeds[n] = MsftsFeeds(FAILOVER, ['a', 'b'], repair_s=2.0,
-                                       delivery_timeout=delivery_timeout)
+            tf = feeds[n] = MsftsFeeds(FAILOVER, ['a', 'b'], repair_ms=2000,
+                                       delivery_timeout_ms=delivery_timeout)
             on_object = tf._on_object
 
             def drop(f, msg, size, recv_us, g, sg, n=n, on_object=on_object):

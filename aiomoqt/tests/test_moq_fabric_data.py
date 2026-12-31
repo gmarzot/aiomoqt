@@ -483,3 +483,10 @@ def test_received_objects_keep_status_out_of_stats():
     assert rx.stats.total_objects == 1
     assert rx.statuses["END_OF_GROUP"] == 1
     assert rx.header_gap_ms == [5e-6]
+
+
+@pytest.mark.parametrize("argv", [["-P", "3", "-g", "2"], ["-P", "0"]])
+def test_moq_fabric_bench_refuses_streams_it_cannot_fill(argv, capsys):
+    with pytest.raises(SystemExit):
+        moq_fabric_bench.parse_args(["--peer", "127.0.0.1:1", *argv])
+    assert "-P" in capsys.readouterr().err

@@ -269,7 +269,6 @@ async def test_shedding_stops_starting_workers_then_the_furthest_behind():
     (['--hold', '30'], 'subs-mode only'),
     (['--hold', '30', '--mode', 'subs', '--exit', 'max'], 'use --exit sustained'),
     (['--exit', 'sustained', '--mode', 'subs'], '--exit sustained needs --hold'),
-    (['--hold', '30', '--mode', 'subs', '--too-far-behind', '2'], 'drop --too-far-behind'),
     (['--hold', '-1', '--mode', 'subs'], '--hold and --confirm: seconds'),
 ])
 def test_hold_refuses(monkeypatch, capsys, extra, why):

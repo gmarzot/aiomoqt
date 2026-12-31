@@ -16,11 +16,11 @@ Usage:
 """
 import argparse
 import asyncio
-import signal
 import sys
 from functools import partial
 from typing import Any, Optional
 
+from aiomoqt.media.broadcast import set_delivery_timeout
 from aiomoqt.server import MOQTServer
 from aiomoqt.types import (D18MessageType, MOQT_DEFAULT_DRAFTS, MOQTMessageType,
                            parse_draft_spec)
@@ -120,7 +120,9 @@ def parse_args():
     _cli.add_help(parser)
     _cli.add_timestamps(parser)
     _cli.add_fetch_history(parser)
+    _cli.add_publisher_delivery_timeout(parser)
     args = parser.parse_args()
+    _cli.check_delivery_timeout(parser, args)
     if not args.quic and not args.wt:
         args.wt = True
     _cli.check_video(parser, args)
@@ -139,17 +141,19 @@ def _make_track(session, args):
                   timestamps=args.timestamps,
                   fetch_history_bytes=args.fetch_history)
     if args.video:
-        return VideoTrack(session, resolution=args.video, fps=args.rate,
-                          gop_size=args.group_size, **common)
-    return (_FanoutTrack if args.fanout else PublishedTrack)(
-        session,
-        object_size=args.object_size,
-        group_size=args.group_size,
-        num_subgroups=args.streams,
-        rate=args.rate,
-        forwarding=(ForwardingPreference.DATAGRAM if args.datagram
-                    else ForwardingPreference.SUBGROUP),
-        **common)
+        track = VideoTrack(session, resolution=args.video, fps=args.rate,
+                           gop_size=args.group_size, **common)
+    else:
+        track = (_FanoutTrack if args.fanout else PublishedTrack)(
+            session,
+            object_size=args.object_size,
+            group_size=args.group_size,
+            num_subgroups=args.streams,
+            rate=args.rate,
+            forwarding=(ForwardingPreference.DATAGRAM if args.datagram
+                        else ForwardingPreference.SUBGROUP),
+            **common)
+    return set_delivery_timeout(track, args.delivery_timeout)
 
 
 class _SharedTrack:
@@ -200,7 +204,7 @@ async def _on_subscribe(session, msg, args):
     track.track_alias = ok.track_alias
     track._generating = True
     logger.info(f"PUB: subscriber connected, generating data "
-                f"({args.object_size}B x {args.streams} streams)")
+                f"({args.object_size} B x {args.streams} streams)")
     try:
         await track.generate(session, ok.track_alias)
     except BaseException as e:
@@ -338,7 +342,7 @@ async def main():
         print(f"  objects:   video {args.video}, mean {args.object_size}B,"
               f" 1 stream")
     else:
-        print(f"  objects:   {args.object_size}B x {args.streams} streams")
+        print(f"  objects:   {args.object_size} B x {args.streams} streams")
     print(f"  groups:    {args.group_size} objects/group")
     print(f"  rate:      {rate_s}")
     if args.fanout:
@@ -359,9 +363,6 @@ async def main():
         print(f"  python -m aiomoqt.tools.sub_bench {url} "
               f"-N {args.namespace} -t 30 -i 5{draft} -k")
 
-    # SIGTERM shuts down like Ctrl-C: peers get a CONNECTION_CLOSE.
-    asyncio.get_running_loop().add_signal_handler(
-        signal.SIGTERM, asyncio.current_task().cancel)
     try:
         await asyncio.Event().wait()
     except asyncio.CancelledError:
@@ -375,13 +376,13 @@ async def main():
 def cli():
     """Console entry point (moq-pub-server)."""
     try:
-        _cli.run(main())
+        _cli.run(main(), sigterm=True)
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 
 
 if __name__ == "__main__":
     try:
-        _cli.run(main())
+        _cli.run(main(), sigterm=True)
     except KeyboardInterrupt:
         print("\nInterrupted.")

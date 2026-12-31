@@ -2,34 +2,36 @@
 """aiomoqt-relay: a MoQT relay built on aiomoqt.
 
 Relays raw QUIC and WebTransport sessions at drafts 16, 18, 20 and
-22. It runs the public aiomoqt-relay, and moxygen's moqtest conformance
-suite and the interop runner test against it. Written in Python, it
+22. It runs the public aiomoqt-relay, and a moq-test conformance client
+and the interop runner test against it. Written in Python, it
 carries less traffic than the Rust and C++ relays.
 
 Limits:
 
   * Authorization only with --auth-key: SETUP and each request are
-    checked against CAT grants. No rate limiting.
+    checked against CAT grants. Per-address limits on sessions and
+    requests only with --guard.
   * A per-stream send budget (--max-inflight-bytes) and a send lane per
-    subscriber holding what its deadline covers at the track's input
-    rate, or LANE_BYTES with no rate or deadline yet, or when it is among
-    those furthest behind while the lanes together hold more than
-    --cache-bytes, counting its queued live
-    objects and what its streams still hold in the transport: a
-    subscriber that falls further behind loses whole groups, their
+    subscriber that sheds once its oldest unsent live object, queued or
+    still in the transport, is past its deadline (its delivery timeout,
+    else --max-queue-age). It is held to LANE_BYTES only with no deadline
+    (--max-queue-age 0 and no delivery timeout), or while it is among those
+    furthest behind and the lanes together hold more than --cache-bytes.
+    A subscriber that falls further behind loses whole groups, their
     streams reset, or with no delivery timeout its subscription.
   * Per session, at most --max-namespaces-per-session namespace requests
     (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) and
     --max-subscriptions-per-session SUBSCRIBEs held; past either, a
     request is refused with EXCESSIVE_LOAD (INTERNAL_ERROR at d16).
-  * At --max-subscribers, a session's first SUBSCRIBE is refused the same
+  * At --max-subscribers, or while the event loop runs over a second late
+    (SATURATED_LAG_S), a session's first SUBSCRIBE is refused the same
     way, with a randomized Retry Interval. Sessions already subscribed may
     add tracks.
   * A recent-object cache bounded by memory: --cache-bytes across all
     tracks, an eighth of it per track (CACHE_BYTES), and the publisher's
     MAX_CACHE_DURATION. Past the budget the least recently used track
     loses its oldest group, taken first from tracks holding more than
-    their newest CACHE_FLOOR_S seconds (at least --lag-limit plus one
+    their newest CACHE_FLOOR_S seconds (at least --max-queue-age plus one
     group), never the live group of a subscribed track or the newest
     group of a catalog whose publisher is live: enough to answer a
     FETCH, standalone or joining, over what it still holds; a late
@@ -50,7 +52,7 @@ Limits:
   * A subscriber's send lane drops objects past their
     OBJECT_DELIVERY_TIMEOUT (§8: the smaller non-zero of the publisher's
     and the subscriber's), or with only a SUBGROUP_DELIVERY_TIMEOUT live
-    objects past --lag-limit seconds, resetting the subgroup with
+    objects older than --max-queue-age, resetting the subgroup with
     DELIVERY_TIMEOUT and skipping the rest of the group. A subscriber
     whose oldest unsent live object, in the lane or still in the
     transport, is past that deadline sheds whole groups, also reset with
@@ -59,11 +61,13 @@ Limits:
     arrival first) are also held to LANE_BYTES, as many as it takes to
     bring the lanes back under it, shedding with CANCELLED. A subscriber
     with no delivery timeout loses nothing (§5.2): where it would, at
-    --lag-limit seconds behind or past LANE_BYTES, its streams are reset,
+    a queue age of --max-queue-age or past LANE_BYTES, its streams are reset,
     FINed ones still unsent included, and its subscription ends with
-    PUBLISH_DONE TOO_FAR_BEHIND. Past the track's MAX_CACHE_DURATION an
-    object is neither sent nor served from the cache: a request for it
-    goes upstream.
+    PUBLISH_DONE TOO_FAR_BEHIND. One with a delivery timeout ends the
+    same way once its queue age has stayed over --max-queue-age, or its
+    delivery timeout if longer, for as long. Past the track's
+    MAX_CACHE_DURATION an object is neither sent nor served from the
+    cache: a request for it goes upstream.
   * A subscriber's SUBGROUP_DELIVERY_TIMEOUT (§8, the smaller non-zero of
     the publisher's and its own) resets with DELIVERY_TIMEOUT a subgroup
     stream the transport has not released that long after its FIN. A
@@ -76,8 +80,8 @@ Limits:
     there on unchanged, its lane has nothing outstanding for that group
     or later and no byte bound, and it has not fallen behind (late, shed
     or its transport ring full) within its deadline. It leaves for its lane
-    at once when any of that ends. A lane with no deadline (--lag-limit 0
-    and no timeout) has a byte bound, as do those held to LANE_BYTES over
+    at once when any of that ends. A lane with no deadline (--max-queue-age
+    0 and no timeout) has a byte bound, as do those held to LANE_BYTES over
     --cache-bytes.
     A subscriber at its link limit may get slightly less video than with
     lanes. Off with --trace-subscribers.
@@ -229,9 +233,10 @@ from aiomoqt.messages.params import (RANGE_FILTERS, U64_MAX, D20ParamType,
                                      uses_location_filter)
 from aiomoqt.messages.publish import Publish
 from aiomoqt.messages.request import RequestError, RequestOk
-from aiomoqt.messages.subscribe import Subscribe, SubscribeOk
+from aiomoqt.messages.subscribe import Subscribe, SubscribeDone, SubscribeOk
 from aiomoqt.track import (SUBGROUP_DELIVERY_TIMEOUT, PublishedTrack,
-                           SubscribedTrack, _UNFILTERED, resubscribe_wait,
+                           SubscribedTrack, _UNFILTERED, publisher_group_order,
+                           resubscribe_wait,
                            _filter_window, _largest_object_param, _min_nonzero,
                            _location_window, _subscription_window)
 from aiomoqt.context import (canonical_request_error, canonical_stream_reset,
@@ -244,8 +249,8 @@ from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              track_hashes)
 from aiomoqt.moq_fabric.inner import draft_encoding
 from aiomoqt.moq_fabric.report import node_type_text
-from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
-from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
+from aiomoqt.moq_fabric.node import IDLE_TIMEOUT_S as FABRIC_IDLE_S
+from aiomoqt.moq_fabric.node import KEEPALIVE_S as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
@@ -394,9 +399,9 @@ _RATE_MIN_SPAN_S = STATUS_INTERVAL_S / 2
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
-# sessions.json: write period, and the sessions or subscriptions collected
-# per event loop turn.
-SESSIONS_INTERVAL_S = 5.0
+# sessions.json: written on every SESSIONS_EVERY-th status write, and the
+# sessions or subscriptions collected per event loop turn.
+SESSIONS_EVERY = 3
 SESSIONS_SLICE = 200
 # MSF catalog track name (§5.2.3), and the watchdog's own namespace,
 # kept off the dashboard.
@@ -417,16 +422,20 @@ _pause_after = PAUSE_AFTER_S
 # --active-tracks: (namespace fields, track glob) rules; a matching track
 # keeps flowing with no subscriber.
 _active_rules: list = []
+# --fabric-local: namespace prefixes kept off the moq-fabric.
+_fabric_local: tuple = ()
 # --startup-hold: seconds after start that a SUBSCRIBE no publisher can
 # serve waits for one; 0 = off.
 STARTUP_HOLD_S = 2.0
 # Loop time the startup hold ends, None when off.
 _hold_until = None
-# --lag-limit: seconds behind at which a subscription with no delivery
-# timeout ends with TOO_FAR_BEHIND, and the deadline of live objects with
-# only a SUBGROUP_DELIVERY_TIMEOUT; 0 = none.
-LAG_LIMIT_S = 5.0
-_lag_limit = LAG_LIMIT_S
+# --max-queue-age (ms): the age of its oldest unsent live object at which a
+# subscription with no delivery timeout ends with TOO_FAR_BEHIND, and one
+# with a delivery timeout once it stays that old, or its timeout if longer,
+# for as long; the deadline of live objects with only a
+# SUBGROUP_DELIVERY_TIMEOUT; 0 = none. In seconds: _max_queue_age_s.
+MAX_QUEUE_AGE_MS = 5000
+_max_queue_age_s = MAX_QUEUE_AGE_MS / 1000
 # --upstream-resubscribe.
 _upstream_resubscribe = False
 # A track marks each session's bytes written once per LANE_MARK_S of its
@@ -438,11 +447,15 @@ _trace_subscribers = False
 # --session-analytics: serve each session its `.session/analytics` track,
 # with --session-analytics-interval, -sets and -delivery.
 _session_analytics = False
-_session_analytics_interval = 2.0
+_session_analytics_interval_s = 2.0
 _session_analytics_sets = "minimal"
 _session_analytics_delivery = "stream"
 # Queued items up to which its reports add up `queuedBytes`.
 QUEUED_BYTES_SCAN = 1000
+# Per session, at most this many final sets wait for its next report, and
+# ended set ids are remembered so none is reported after its final set.
+VIEW_FINAL_MAX = 256
+VIEW_ENDED_MAX = 256
 # --fanout: in-step subscribers share one aiopquic fanout() per object.
 _fanout = False
 # POST /fanout off: no fanout forms. _fanout stays set, so a lane that was
@@ -492,8 +505,8 @@ SESSION_REPORTS_AT = ((1.0, 0.0, False), (4.0, 0.0, False),
 COLLECT_SLOWER = 4
 COLLECT_PAUSE_LEVEL = 3
 _analytics_level = 0
-# The loop-lag timer status.json and the guard share; None while the guard
-# is off.
+# The loop-lag timer admission, status.json and the guard share; None until
+# main() starts it.
 _loop_lag: Any = None
 # The running _AnalyticsGuard; None while off.
 _analytics_guard: Any = None
@@ -507,6 +520,9 @@ _analytics_serves: list = []
 _guard: RelayGuard | None = None
 # Longest a shutdown waits for the OTLP collector to take the last records.
 OTLP_FLUSH_S = 2.0
+# At shutdown the final report runs beside the session closes, and the
+# exit waits this long more for it at most.
+FINAL_REPORT_GRACE_S = 0.25
 # --gc-freeze: seconds without a subscriber before the full pass that
 # reclaims cycles a freeze kept.
 GC_IDLE_COLLECT_S = 300.0
@@ -566,7 +582,7 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
             if goaway.done():
                 at = goaway.result() or at
                 wait = max(0.0, dialled + wait - loop.time())
-            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g}s"
+            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g} s"
                         + (f" at {at[0]}" if at[0] != url else ""))
             await asyncio.sleep(wait)
     finally:
@@ -851,6 +867,12 @@ CAP_RETRY_MS = 1000
 ADMISSION_RETRY_MS = (5000, 15000)
 MAX_SUBSCRIBERS = 0
 _admission_refused = 0
+# A first SUBSCRIBE is refused the same way while the event loop is
+# saturated: from when the median of its last SATURATED_SAMPLES lag
+# samples is over the first value, in seconds, until it is under the second.
+SATURATED_LAG_S = (1.0, 0.25)
+SATURATED_SAMPLES = 5
+_saturated_now = False
 # Admission guards keeping per-address totals of the _Tally counts.
 _count_watchers: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
@@ -1138,7 +1160,8 @@ class _Downstream:
                  "lost", "fence", "timeout", "subgroup_timeout",
                  "objects_sent", "bytes_sent", "largest_sent", "priority",
                  "reply_start", "key", "streams_before", "fill_streams",
-                 "streams_reset", "restart", "report_fixed", "seq")
+                 "streams_reset", "restart", "report_fixed", "seq",
+                 "since", "first_at", "paused_at", "paused_s", "asked_s")
 
     def __init__(self, session, alias, request_id, forward=True,
                  window=_UNFILTERED, priority=None):
@@ -1147,6 +1170,15 @@ class _Downstream:
         self.request_id = request_id
         # Creation order; a track's `downstream` is sorted by it.
         self.seq = next(_ds_seq)
+        # Monotonic s: made as its subscription is established; its first
+        # object sent, None before; paused since, None while forwarding.
+        self.since = time.monotonic()
+        self.first_at = None
+        self.paused_at = None if forward else self.since
+        # Seconds paused before `paused_at`; the relay's PUBLISH to it
+        # answered after this long, None for a SUBSCRIBE.
+        self.paused_s = 0.0
+        self.asked_s = None
         # The track's (namespace, name).
         self.key = None
         # SUBSCRIBER_PRIORITY (§5.1.1); 128 when omitted (§9.20.7).
@@ -1200,6 +1232,22 @@ class _Downstream:
         self.largest_sent = None
         # --session-analytics: its set's id and fixed members.
         self.report_fixed = None
+
+    def set_forward(self, forward: bool) -> None:
+        """Its Forward State, and the time paused."""
+        if forward != self.forward:
+            now = time.monotonic()
+            if forward and self.paused_at is not None:
+                self.paused_s += now - self.paused_at
+                self.paused_at = None
+            elif not forward:
+                self.paused_at = now
+        self.forward = forward
+
+    def pause_time(self, now: float) -> float:
+        """Seconds paused up to `now`."""
+        at = self.paused_at
+        return self.paused_s + (0.0 if at is None else max(0.0, now - at))
 
     def take_timeout(self, params) -> bool:
         """Record the OBJECT_ and (d18+) SUBGROUP_DELIVERY_TIMEOUT a
@@ -2216,6 +2264,12 @@ class _RelayLane(SendLane):
     # timeout, also in dropped_payload.
     link = None
     expired_payload = 0
+    # Bytes held at the last shed, for its log line.
+    _held_bytes = 0
+    # With a delivery timeout: since when every measure of how far behind
+    # it is has been over --max-queue-age, or its deadline if longer; None
+    # while not.
+    _far_since = None
 
     def __init__(self, track, d):
         writer = (_TracedRelayDelivery if _trace_subscribers
@@ -2227,19 +2281,19 @@ class _RelayLane(SendLane):
         self._oldest = None
         # When check_time() is due, None for never.
         self._time_due = None
-        # Its deadline is a delivery timeout, not --lag-limit.
+        # Its deadline is a delivery timeout, not --max-queue-age.
         self.timed = False
-        # The last shed's cause: byte cap, else seconds behind; bytes held.
+        # The last shed's cause: byte cap, else seconds behind.
         self._capped = False
         self._behind = 0.0
-        self._held = 0
         super().__init__(writer, max_bytes=LANE_BYTES)
         self.on_too_far_behind = track.too_far_behind
         writer.lane = self
         self.track = track
         # None once the lane has stopped (_ended).
         self.d: Any = d
-        if _events is not None and _events.reports is not None:
+        if _session_analytics or (_events is not None
+                                  and _events.reports is not None):
             self.on_sent = self._first_sent
         self._catalog = track.key[1] in CATALOG_TRACKS
         link = _link_of(d.session)
@@ -2250,8 +2304,8 @@ class _RelayLane(SendLane):
         track._lanes.add(self)
 
     def _first_sent(self, item) -> None:
-        """--otlp reports: note the first object sent, once. Not of
-        datagrams, which a fanout can send past the lane."""
+        """Analytics: note the first object sent, once. Not of datagrams,
+        which a fanout can send past the lane."""
         if item[5] is None:
             return
         self.on_sent = None
@@ -2259,8 +2313,12 @@ class _RelayLane(SendLane):
         if (shape.__class__ is tuple and shape and shape[0] == "DGRAM"
                 or self.track._fanout_dg is not None):
             return
-        if self.d is not None and _events is not None:
-            _events.first_object(self.d.session, self.d.request_id)
+        d = self.d
+        if d is not None:
+            if d.first_at is None:
+                d.first_at = time.monotonic()
+            if _events is not None:
+                _events.first_object(d.session, d.request_id)
 
     def _set_bound(self) -> None:
         # 0: no byte bound.
@@ -2305,8 +2363,10 @@ class _RelayLane(SendLane):
                         else track._tx_born).get(sid)
             if born is not None:
                 return born
+        low = self._discard_below
         for it in self.items:
-            if it[0].__class__ is not str and it[3] is not None and it[2]:
+            if (it[0].__class__ is not str and it[3] is not None and it[2]
+                    and it[0] >= low):
                 return it[3]
         return None
 
@@ -2329,6 +2389,8 @@ class _RelayLane(SendLane):
             return None
         self._probe(self.floor)
         oldest = self._oldest
+        if self._stays_behind(now, 0.0 if oldest is None else now - oldest):
+            return None
         if oldest is None:
             at = now + deadline
         else:
@@ -2356,7 +2418,7 @@ class _RelayLane(SendLane):
     def _over(self, item) -> bool:
         held = self.bytes + self.tx_bytes
         if self.bound and held > self.bound:
-            self._capped, self._held = True, held
+            self._capped, self._held_bytes = True, held
             self.cut_code = StreamResetCode.CANCELLED
             self.cool(time.monotonic())
             return True
@@ -2371,11 +2433,39 @@ class _RelayLane(SendLane):
             return False
         # Once shed, what is held is newer.
         _due_lane(self, item[3])
-        self._capped, self._held = False, self.bytes + self.tx_bytes
+        self._capped, self._held_bytes = False, self.bytes + self.tx_bytes
         self._behind = item[3] - self._oldest
+        if self._stays_behind(item[3], self._behind):
+            return False
         # Past the deadline the expiry path enforces (§8).
         self.cut_code = StreamResetCode.DELIVERY_TIMEOUT
         self.cool(time.monotonic())
+        return True
+
+    def _stays_behind(self, now, behind) -> bool:
+        """With a delivery timeout, a queue age of `behind` seconds at `now`:
+        once every such measure has been over --max-queue-age, or its
+        deadline if longer, for that long, it is ended with TOO_FAR_BEHIND,
+        True."""
+        limit = max(_max_queue_age_s, self._deadline or 0.0)
+        if behind <= limit or not (self.may_drop and _max_queue_age_s):
+            if self._far_since is not None:
+                self._far_since = None
+            return False
+        since = self._far_since
+        if since is None:
+            self._far_since = now
+            return False
+        if now - since < limit:
+            return False
+        self._too_far_behind(
+            f"queue age {round(behind * 1000)} ms (delivery timeout "
+            f"{round(self._deadline * 1000)} ms) for "
+            f"{round((now - since) * 1000)} ms, "
+            f"{self.bytes + self.tx_bytes} bytes held",
+            f"past --max-queue-age {round(_max_queue_age_s * 1000)} ms"
+            if limit == _max_queue_age_s
+            else f"past its {round(limit * 1000)} ms delivery timeout")
         return True
 
     def _may_shed(self) -> bool:
@@ -2403,14 +2493,23 @@ class _RelayLane(SendLane):
         if self._capped:
             why = (" (send lanes over --cache-bytes)" if self._budget_cut
                    else "")
-            return (f"at its {self.bound}-byte cap{why}, {self._held} bytes "
+            return (f"at its {self.bound}-byte cap{why}, {self._held_bytes} bytes "
                     f"held")
-        limit = "deadline" if self.may_expire else "limit"
-        return (f"{self._behind:.2f} s behind ({limit} "
-                f"{self._deadline:.1f} s), {self._held} bytes held")
+        return (f"queue age {round(self._behind * 1000)} ms "
+                f"({self._limit_name()} {round(self._deadline * 1000)} ms), "
+                f"{self._held_bytes} bytes held")
+
+    def _limit_name(self) -> str:
+        if self.timed:
+            return "delivery timeout"
+        if self._deadline == self.track._max_age_s():
+            return "MAX_CACHE_DURATION"
+        return "--max-queue-age"
 
     def _ended(self, task) -> None:
         super()._ended(task)
+        # Bound to the lane: a reference cycle.
+        self.on_sent = None
         if self.stopped:
             # Its delivery and downstream point back at it: once it has
             # stopped, those links only keep the session alive for a GC pass.
@@ -2637,6 +2736,9 @@ class _RelayedTrack(FanoutTrack):
     # (group, subgroup) of upstream streams whose header says they hold
     # their group's end, until it arrives; a set once there is one.
     _eog_open: Any = _NO_EOG
+    # Its feeding request's time paused, from the first pause:
+    # [(id(session), request ID), paused since or None, seconds before].
+    _pause_clock = None
 
     def __init__(self, key):
         super().__init__()
@@ -2979,7 +3081,7 @@ class _RelayedTrack(FanoutTrack):
         nxt.until = now + max(span, PROBE_MIN_S)
         nxt.update(1)
         logger.info(f"RELAY: upstream {track_text(self.key)} silent "
-                    f"{now - last:.2f}s: probing the standby on {nxt.url}")
+                    f"{now - last:.2f} s: probing the standby on {nxt.url}")
 
     def _end_probe(self, why) -> None:
         p, self._probe = self._probe, None
@@ -3226,7 +3328,6 @@ class _RelayedTrack(FanoutTrack):
                 continue
             if lost:
                 self._ds_remove(d)
-                self._ds_ver += 1
                 self._hold_priority(d, release=True)
                 self._end(d, SubscribeDoneCode.INTERNAL_ERROR,
                           StreamResetCode.INTERNAL_ERROR, reason)
@@ -3260,7 +3361,7 @@ class _RelayedTrack(FanoutTrack):
             UPSTREAM_HOLD_S, self._hold_expired, key)
         logger.info(f"RELAY: upstream {track_text(key)} lost: {len(self.downstream)} "
                     f"subscriber(s) with a delivery timeout held up to "
-                    f"{UPSTREAM_HOLD_S:g}s for an origin, {ended} without "
+                    f"{UPSTREAM_HOLD_S:g} s for an origin, {ended} without "
                     f"one ended")
         for up in _dialled():
             if _session_live(up):
@@ -3292,7 +3393,7 @@ class _RelayedTrack(FanoutTrack):
         if self._closed or self._finished:
             return
         logger.info(f"RELAY: upstream {track_text(key)} not back in "
-                    f"{UPSTREAM_HOLD_S:g}s: ending the track")
+                    f"{UPSTREAM_HOLD_S:g} s: ending the track")
         status = SubscribeDoneCode.INTERNAL_ERROR
         if self.task is None and not self.attaching:
             self.finish(status_code=status, reason="upstream lost")
@@ -3309,7 +3410,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
         self._end(d, SubscribeDoneCode.TOO_FAR_BEHIND,
                   StreamResetCode.TOO_FAR_BEHIND, reason)
@@ -3355,7 +3455,6 @@ class _RelayedTrack(FanoutTrack):
                 self._close_streams(d.session, StreamResetCode.CANCELLED)
             self._hold_priority(d, release=True)
         self._ds_clear()
-        self._ds_ver += 1
         self._fanout_hist.clear()
         for k in [k for k in self._streams if k[0] not in draining]:
             self._streams.pop(k, None)
@@ -3389,18 +3488,18 @@ class _RelayedTrack(FanoutTrack):
         return ms / 1000 if isinstance(ms, int) and ms else None
 
     def time_lane(self, d) -> None:
-        """Set `d`'s lane deadline: its delivery timeout, else --lag-limit,
-        capped by MAX_CACHE_DURATION; whether it may drop; and its subgroup
+        """Set `d`'s lane deadline: its delivery timeout, else
+        --max-queue-age, capped by MAX_CACHE_DURATION; whether it may drop; and its subgroup
         timer."""
         timeout, age = self._timeout_s(d), self._max_age_s()
         subgroup_ms = self._subgroup_ms(d)
         lane = d.lane
         if lane is not None:
             lane.timed = bool(timeout) and (age is None or timeout <= age)
-            lane.deadline = _tightest(timeout or _lag_limit, age)
+            lane.deadline = _tightest(timeout or _max_queue_age_s, age)
             aged = age is not None and lane.deadline == age
             # §5.2: drops only where a delivery timeout applies; with only a
-            # SUBGROUP_DELIVERY_TIMEOUT the deadline is --lag-limit.
+            # SUBGROUP_DELIVERY_TIMEOUT the deadline is --max-queue-age.
             lane.may_drop = (lane.timed or bool(subgroup_ms)
                              or (aged and bool(timeout)))
             # Past MAX_CACHE_DURATION objects are dropped in any case.
@@ -3551,7 +3650,6 @@ class _RelayedTrack(FanoutTrack):
             return
         if d in self.downstream:
             self._ds_remove(d)
-            self._ds_ver += 1
             self._hold_priority(d, release=True)
             if self._queued(d):
                 d.lane.finish(SubscribeDoneCode.SUBSCRIPTION_ENDED,
@@ -3644,6 +3742,7 @@ class _RelayedTrack(FanoutTrack):
                     max(0, self._sent_streams.get(id(session), 0)
                         - d.streams_before)),
                 reason=reason)
+            _view_ended(d, self, status_code, reason)
         except ConnectionError:
             logger.debug("RELAY: ending a subscription on a closed session")
         except Exception:
@@ -4001,7 +4100,6 @@ class _RelayedTrack(FanoutTrack):
             # A joining FETCH from this subscriber backfills to here.
             d.joined_at = self.largest
         self._ds_append(d)
-        self._ds_ver += 1
         self._peak_subs = max(self._peak_subs, len(self.downstream))
         if replay:
             d.replaying = True
@@ -4020,10 +4118,13 @@ class _RelayedTrack(FanoutTrack):
             d.priority = priority
             self._hold_priority(d)
 
+    # Every change to `downstream` goes through these four, which bump
+    # _ds_ver.
     def _ds_append(self, d) -> None:
         self.downstream.append(d)
         self._ds_of.setdefault(id(d.session), []).append(d)
         _ds_held[id(d.session)] += 1
+        self._fanout_ds_changed(added=d)
 
     def _ds_unlist(self, d) -> None:
         """Take `d` out of `downstream`, found by bisecting on its seq."""
@@ -4041,12 +4142,14 @@ class _RelayedTrack(FanoutTrack):
         if not mine:
             del self._ds_of[id(d.session)]
         _release(_ds_held, d.session)
+        self._fanout_ds_changed(removed=(d,))
 
     def _ds_clear(self) -> None:
         for d in self.downstream:
             _release(_ds_held, d.session)
         self.downstream.clear()
         self._ds_of.clear()
+        self._ds_ver += 1
 
     def _ds_drop_session(self, session) -> bool:
         """Remove the session's entries; False when it had none."""
@@ -4056,6 +4159,7 @@ class _RelayedTrack(FanoutTrack):
         for d in mine:
             self._ds_unlist(d)
         _release(_ds_held, session, len(mine))
+        self._fanout_ds_changed(removed=mine)
         return True
 
     def _hold_priority(self, d, release=False) -> None:
@@ -4091,6 +4195,13 @@ class _RelayedTrack(FanoutTrack):
                     stream_id, table[p if p is not None and 0 <= p <= 255
                                      else 128])
 
+    def cancelled(self, session, request_id) -> None:
+        """The subscriber ended subscription `request_id`."""
+        d = self.find(session, request_id)
+        if d is not None:
+            _view_ended(d, self)
+        self.drop_session(session)
+
     def drop_session(self, session):
         """Forget the session's subscriptions, lanes and streams on this
         track."""
@@ -4105,8 +4216,7 @@ class _RelayedTrack(FanoutTrack):
             for task in list(d.fills):
                 task.cancel()
             self._hold_priority(d, release=True)
-        if self._ds_drop_session(session):
-            self._ds_ver += 1
+        self._ds_drop_session(session)
         # A cancelled subscription's open streams must be reset.
         if _session_live(session):
             self._reset_streams(session, float("inf"))
@@ -4360,13 +4470,14 @@ class _RelayedTrack(FanoutTrack):
 
     def _above_floor(self) -> bool:
         """Without its oldest group the cache still spans the floor:
-        CACHE_FLOOR_S, or --lag-limit plus one group when longer."""
+        CACHE_FLOOR_S, or --max-queue-age plus one group when longer."""
         cache = self._cache
         n = cache.group_count()
         if n < 2:
             return False
         newest, oldest = cache.born(-1), cache.born(0)
-        floor = max(CACHE_FLOOR_S, _lag_limit + (newest - oldest) / (n - 1))
+        floor = max(CACHE_FLOOR_S,
+                    _max_queue_age_s + (newest - oldest) / (n - 1))
         return newest - cache.born(1) >= floor
 
     def cache_span_s(self) -> float:
@@ -4473,7 +4584,8 @@ class _RelayedTrack(FanoutTrack):
             _replayed += sum(1 for c in objs if not c[6])
         lane = self._lane(d)
         # Replays expire by OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION,
-        # never --lag-limit: stamps shift by that limit minus the deadline.
+        # never --max-queue-age: stamps shift by that limit minus the
+        # deadline.
         limit = _tightest(self._timeout_s(d), self._max_age_s())
         shift = None if limit is None else limit - lane.deadline
         for gid, sgid, oid, payload, exts, prio, status, shape, born, cost \
@@ -5204,13 +5316,37 @@ def _admits_new_subscriber() -> bool:
     return not MAX_SUBSCRIBERS or _subscriber_sessions() < MAX_SUBSCRIBERS
 
 
+def _saturated() -> bool:
+    """The event loop is saturated, by SATURATED_LAG_S."""
+    global _saturated_now
+    lag = _loop_lag
+    if lag is None or len(lag.samples) < SATURATED_SAMPLES:
+        return _saturated_now
+    recent = sorted(itertools.islice(reversed(lag.samples),
+                                     SATURATED_SAMPLES))
+    late = recent[SATURATED_SAMPLES // 2]
+    high, low = SATURATED_LAG_S
+    if not _saturated_now and late > high:
+        _saturated_now = True
+        logger.warning(f"RELAY: event loop {late:.2f} s late: refusing new "
+                       f"subscribers with EXCESSIVE_LOAD")
+    elif _saturated_now and late < low:
+        _saturated_now = False
+        logger.info(f"RELAY: event loop {late:.2f} s late: admitting new "
+                    f"subscribers")
+    return _saturated_now
+
+
 def _refused_by_load(session, msg) -> bool:
-    """Refuse a session's first SUBSCRIBE at --max-subscribers. The
-    watchdog's probe is exempt: refusing it would exit the relay."""
-    if (not MAX_SUBSCRIBERS or _internal_ns(_ns_tuple(msg.track_namespace))
+    """Refuse a session's first SUBSCRIBE at --max-subscribers or while
+    the event loop is saturated. The watchdog's probe is exempt: refusing
+    it would exit the relay."""
+    saturated = _saturated()
+    if (not (MAX_SUBSCRIBERS or saturated)
+            or _internal_ns(_ns_tuple(msg.track_namespace))
             or _session_subscriptions(session)):
         return False
-    if _admits_new_subscriber():
+    if not saturated and _admits_new_subscriber():
         return False
     global _admission_refused
     _admission_refused += 1
@@ -5515,6 +5651,15 @@ def _goaway_uri(text):
     return text
 
 
+def _namespace_arg(text: str) -> tuple:
+    """A /-separated namespace as its fields."""
+    fields = tuple(f.encode() for f in text.strip().split("/"))
+    if not all(fields):
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: namespace needs non-empty fields")
+    return fields
+
+
 def _active_rule(text):
     """'NS[,TRACK]' as (namespace fields, track glob). In NS, * matches one
     field and a final ** any remaining ones; an empty TRACK matches every
@@ -5725,7 +5870,7 @@ async def _subscribe_publishers(entry):
                                            PUBLISH_WAIT_S)
                 except asyncio.TimeoutError:
                     logger.info(f"RELAY: no PUBLISH of {track_text(key)} within "
-                                f"{PUBLISH_WAIT_S}s of the refusal")
+                                f"{PUBLISH_WAIT_S} s of the refusal")
             continue
         _tell_admission(pub, "note_published")
         if entry.fut.done():
@@ -6025,6 +6170,11 @@ def _upstream_done(track, key, done, feed=None) -> None:
                         f"status={getattr(done, 'status_code', None)} -> "
                         f"{1 + len(track.standby)} publisher(s)")
         return
+    req = _upstream_request(track)
+    if req is not None:
+        _view_feed_ended(track, req[0], req[1],
+                         getattr(done, "status_code", None),
+                         getattr(done, "reason", None))
     status = getattr(done, "status_code", SubscribeDoneCode.TRACK_ENDED)
     reason = getattr(done, "reason", "") or "track ended"
     logger.info(f"RELAY: upstream PUBLISH_DONE {track_text(key)} status={status} "
@@ -6115,6 +6265,9 @@ async def _on_publish_done(session, msg):
                         f"status={getattr(msg, 'status_code', None)} -> "
                         f"{1 + len(track.standby)} publisher(s)")
     elif track is not None:
+        _view_feed_ended(track, session, msg.request_id,
+                         getattr(msg, "status_code", None),
+                         getattr(msg, "reason", None))
         status = getattr(msg, "status_code", SubscribeDoneCode.TRACK_ENDED)
         reason = getattr(msg, "reason", "") or "track ended"
         logger.info(f"RELAY: publisher PUBLISH_DONE {track_text(key)} status={status} "
@@ -6320,6 +6473,8 @@ def _answer_publish(track, forward=None) -> None:
         track.open_gap()
     track.publish_msg = msg
     track.pending_publish = None
+    if track.paused:
+        _note_feed_pause(track, True)
     _ensure_pause_sweep()
 
 
@@ -6413,6 +6568,7 @@ def _resume_paused(track, wanted=False):
     track.pause_largest = None
     track.pause_reply = None
     track.paused = track.lowered = False
+    _note_feed_pause(track, False)
     track.unwatched_since = None
     if track._clock is not None:
         track._clock.last_rx = time.monotonic()
@@ -6436,17 +6592,22 @@ def _resume_paused(track, wanted=False):
 
 # Track key -> task taking the Largest from a resume's REQUEST_OK.
 _resuming: dict = {}
+# Resume task -> SUBSCRIBEs waiting on it.
+_resume_waiters: dict = {}
 
 
 async def _resume_for(track, msg) -> None:
     """Resume a paused upstream for a forwarding SUBSCRIBE before it is
     answered, so its reply and joining FETCH resolve against the
     publisher's live Largest rather than the one at the pause or the
-    PUBLISH."""
-    if not track.paused or (msg.forward is not None and not msg.forward):
+    PUBLISH. A SUBSCRIBE that comes while that REQUEST_OK is awaited
+    waits for it too."""
+    if msg.forward is not None and not msg.forward:
         return
     task = _resuming.get(track.key)
     if task is None:
+        if not track.paused:
+            return
         paused_at = track.pause_largest
         pause_reply = track.pause_reply if paused_at is None else None
         reply = _resume_paused(track, wanted=True)
@@ -6458,14 +6619,20 @@ async def _resume_for(track, msg) -> None:
         task.add_done_callback(
             lambda t, k=track.key: _resuming.pop(k, None)
             if _resuming.get(k) is t else None)
-    # Objects the resume brings are held for this subscriber, whose
-    # filter resolves against the Largest the publisher reports.
+    # Objects the resume brings are held for these subscribers, whose
+    # filters resolve against the Largest the publisher reports, until
+    # the last of them stops waiting.
     track.attaching = True
+    _resume_waiters[task] = _resume_waiters.get(task, 0) + 1
     try:
         await asyncio.shield(task)
     finally:
-        track.attaching = False
-        track._ensure_drain()
+        left = _resume_waiters.pop(task) - 1
+        if left:
+            _resume_waiters[task] = left
+        else:
+            track.attaching = False
+            track._ensure_drain()
 
 
 async def _take_live_largest(track, reply, paused_at=None,
@@ -6480,7 +6647,7 @@ async def _take_live_largest(track, reply, paused_at=None,
         ok = await asyncio.wait_for(reply, RESUME_REPLY_S)
     except TimeoutError:
         logger.warning(f"RELAY: resume {track_text(track.key)}: no REQUEST_OK "
-                       f"within {RESUME_REPLY_S:g}s; answering with the "
+                       f"within {RESUME_REPLY_S:g} s; answering with the "
                        f"cached Largest {track.largest}")
         return
     except MOQTRequestError as e:
@@ -6536,6 +6703,7 @@ def _pause_upstream(track) -> None:
         return
     track.paused = True
     track.lowered = True
+    _note_feed_pause(track, True)
     with _uncaused():
         for f in track.standby:
             f.update(0)
@@ -6544,7 +6712,7 @@ def _pause_upstream(track) -> None:
     track.pause_reply = asyncio.ensure_future(
         _take_pause_largest(track, reply))
     logger.info(f"RELAY: paused {track_text(track.key)} upstream, no forwarding "
-                f"subscriber for {_pause_after:g}s: REQUEST_UPDATE "
+                f"subscriber for {_pause_after:g} s: REQUEST_UPDATE "
                 f"forward=0 request {rid}")
 
 
@@ -6711,7 +6879,7 @@ def _attach_subscriber(session, msg, track, largest) -> bool:
     if d.take_timeout(msg.parameters):
         track.time_lane(d)
     session.register_request_cancel_handler(
-        msg.request_id, lambda rid, t=track, s=session: t.drop_session(s))
+        msg.request_id, lambda rid, t=track, s=session: t.cancelled(s, rid))
     _start_fill(track, d, msg)
     return True
 
@@ -6868,7 +7036,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             await session.serve_fetch(
                 request_id, served, group_order=order, place=place,
                 stream_priority=None if band is None else band(),
-                delivery_timeout=timeout)
+                delivery_timeout_ms=round(timeout * 1000) if timeout else None)
         finally:
             if hold is not None:
                 hold(holder, None)
@@ -7195,7 +7363,7 @@ def _apply_update(session, msg, found) -> None:
     if forward is not None:
         if forward and not d.forward:
             d.joined_at = track.largest
-        d.forward = bool(forward)
+        d.set_forward(bool(forward))
     logger.info(f"RELAY: update {track_text(key)} request {rid}: "
                 f"forward={int(d.forward)} window={d.window}")
     params = ({} if track.largest is None
@@ -7229,7 +7397,6 @@ def _update_filters(session, msg, track, d) -> bool:
             retry_interval=0, reason=why))
         if d in track.downstream:
             track._ds_remove(d)
-            track._ds_ver += 1
             track._hold_priority(d, release=True)
         track._end(d, SubscribeDoneCode.UPDATE_FAILED, None, why)
         return False
@@ -7265,7 +7432,7 @@ async def _relay_subscribe(session, msg):
     rendezvous_s = _rendezvous_s(session, msg)
     wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
-        logger.debug("RELAY: subscribe %s track=%s held up to %.3fs for "
+        logger.debug("RELAY: subscribe %s track=%s held up to %.3f s for "
                      "a publisher%s", _Lazy(ns_text, ns),
                      _Lazy(name_text, msg.track_name), wait_s,
                      "" if rendezvous_s else " (startup hold)")
@@ -7301,7 +7468,8 @@ async def _relay_subscribe(session, msg):
         track.close()
         _drop_track((ns, msg.track_name), track)
         track = None
-    if track is not None and track.paused and track.upstream is not None:
+    if (track is not None and track.upstream is not None
+            and (track.paused or track.key in _resuming)):
         await _resume_for(track, msg)
         # It may have been replaced meanwhile.
         track = _tracks.get((ns, msg.track_name))
@@ -7388,7 +7556,9 @@ def parse_args(argv=None):
                         help="Read flags from a TOML file. Keys are long "
                              "flag names: cache-bytes = 268435456, "
                              "catalog-probe = true, upstream = [\"URL\"]. "
-                             "Flags on the command line override it.")
+                             "Flags on the command line override it. An "
+                             "unknown key is ignored with a WARNING; a bad "
+                             "value stops the relay.")
     parser.add_argument("--bind", type=str, default=None,
                         help="Bind address (default: all interfaces, IPv4 and IPv6)")
     parser.add_argument("--port", type=int, default=4443,
@@ -7421,7 +7591,8 @@ def parse_args(argv=None):
                         metavar="URL",
                         help="Origin to dial for tracks no inbound "
                              "publisher serves, e.g. "
-                             "moqt://host:4433/ or https://host:443/moq. "
+                             "moqt://host:4433/ or https://host:443/ "
+                             "(aiomoqt-relay serves WebTransport at /). "
                              "Repeat for several. Without it the relay "
                              "only serves publishers that connect to it.")
     parser.add_argument("--upstream-resubscribe", action="store_true",
@@ -7434,15 +7605,16 @@ def parse_args(argv=None):
                              "subscriptions across the gap; those without "
                              "one are ended with TOO_FAR_BEHIND. Default: "
                              "off, the track ends for its subscribers")
-    parser.add_argument("--watchdog", type=float, default=0, metavar="SEC",
+    parser.add_argument("--watchdog", type=float, default=0,
+                        metavar="SECONDS",
                         help="Exit, for a supervisor to restart, when the "
-                             "event loop stalls for SEC seconds or "
+                             "event loop stalls for SECONDS or "
                              f"{WATCHDOG_MISSES} self-probes in a row fail "
                              "(a child process relays one object over "
-                             "loopback every SEC seconds; it presents "
+                             "loopback every SECONDS; it presents "
                              "--client-cert, which --client-ca must accept). "
                              "0 = off (default).")
-    parser.add_argument("--stall-trace", type=float, default=0, metavar="MS",
+    parser.add_argument("--stall-trace", type=int, default=0, metavar="MS",
                         help="Log the event loop thread's Python stack when "
                              "the loop has not run for MS milliseconds, and "
                              "the stall's length when it ends. 0 = off "
@@ -7460,10 +7632,10 @@ def parse_args(argv=None):
                              "dashboard shows its MSF format before anyone "
                              "plays it. Skips namespaces starting moq-test.")
     parser.add_argument("--pause-after", type=float, default=PAUSE_AFTER_S,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="Pause a track upstream (Forward State 0) once "
-                             "no subscriber has forwarded it for SEC "
-                             "seconds; the next subscriber resumes it. "
+                             "no subscriber has forwarded it for SECONDS; "
+                             "the next subscriber resumes it. "
                              "--active-tracks matches keep flowing, and with "
                              "--catalog-probe so does the catalog of a "
                              "broadcast announced or published to this relay. "
@@ -7479,8 +7651,8 @@ def parse_args(argv=None):
                              "PUBLISHed with FORWARD 0 waits for its first "
                              "forwarding subscriber. Repeat for several.")
     parser.add_argument("--startup-hold", type=float,
-                        default=STARTUP_HOLD_S, metavar="SEC",
-                        help="For SEC seconds after start, hold a SUBSCRIBE "
+                        default=STARTUP_HOLD_S, metavar="SECONDS",
+                        help="For SECONDS after start, hold a SUBSCRIBE "
                              "for a track no publisher serves until one "
                              "does, then refuse it as usual, so viewers "
                              "reconnecting after a restart before their "
@@ -7496,10 +7668,13 @@ def parse_args(argv=None):
                              "a JSON report about that session only every "
                              "--session-analytics-interval. Default: off")
     parser.add_argument("--session-analytics-interval", type=float,
-                        default=_session_analytics_interval, metavar="SEC",
+                        default=_session_analytics_interval_s,
+                        metavar="SECONDS",
                         help="--session-analytics: seconds between "
-                             "reports, at least 1. Default: "
-                             f"{_session_analytics_interval:g}")
+                             "reports. 1 or more suits most relays: each "
+                             "report costs the relay per session, and under "
+                             "load it reports less often on its own. "
+                             f"Default: {_session_analytics_interval_s:g}")
     parser.add_argument("--session-analytics-sets",
                         choices=("minimal", "full"),
                         default=_session_analytics_sets,
@@ -7524,7 +7699,7 @@ def parse_args(argv=None):
                              "lanes. One that falls behind keeps to its lane "
                              "for its deadline; so do those furthest behind "
                              "while the lanes are over --cache-bytes, and "
-                             "with --lag-limit 0 "
+                             "with --max-queue-age 0 "
                              "those with no OBJECT_DELIVERY_TIMEOUT or "
                              "MAX_CACHE_DURATION. A "
                              "subscriber at its link limit may get slightly "
@@ -7533,21 +7708,26 @@ def parse_args(argv=None):
                              "switches it while running. Needs aiopquic "
                              "with fanout(); off with --trace-subscribers. "
                              "Default: off")
-    parser.add_argument("--lag-limit", type=float, default=LAG_LIMIT_S,
-                        metavar="SEC",
-                        help="End the subscription of a subscriber with "
-                             "no delivery timeout, with TOO_FAR_BEHIND, "
-                             "once its oldest unsent live object is SEC "
-                             "seconds old; nothing of it is dropped "
-                             "(§5.2). A moq-fabric peer goes on from the "
-                             "next group instead. "
-                             "With only a SUBGROUP_DELIVERY_TIMEOUT, "
-                             "drop its live objects older than SEC, "
-                             "resetting the subgroup with DELIVERY_TIMEOUT, "
-                             "and shed whole groups. Cache replays are "
-                             "exempt. 0 = no time limit: a subscriber with "
-                             "no delivery timeout is ended past 4 MiB "
-                             f"held. Default: {LAG_LIMIT_S:g}")
+    parser.add_argument("--max-queue-age", type=int,
+                        default=MAX_QUEUE_AGE_MS, metavar="MS",
+                        help="Longest a subscriber's queue may get, as the "
+                             "age of its oldest unsent live object, queued "
+                             "or still in the transport. One with no "
+                             "delivery timeout loses nothing (§5.2): past "
+                             "MS its subscription ends with TOO_FAR_BEHIND; "
+                             "a moq-fabric peer goes on from the next group "
+                             "instead. One with a delivery timeout is "
+                             "ended the same way once its queue age stays "
+                             "over MS, or its timeout if longer, for as "
+                             "long. With only a "
+                             "SUBGROUP_DELIVERY_TIMEOUT, its live objects "
+                             "older than MS are dropped, the subgroup reset "
+                             "with DELIVERY_TIMEOUT, and whole groups shed. "
+                             "Each track's cache keeps at least MS plus one "
+                             "group. Cache replays are exempt. 0 = no age "
+                             "limit: a subscriber with no delivery timeout "
+                             "is ended past 4 MiB held. Default: "
+                             f"{MAX_QUEUE_AGE_MS}")
     parser.add_argument("--goaway-uri", type=_goaway_uri, default="",
                         metavar="URL",
                         help="New Session URI sent in GOAWAY on SIGTERM or "
@@ -7555,8 +7735,8 @@ def parse_args(argv=None):
                              "only). Default: empty, peers reconnect to "
                              "the same address")
     parser.add_argument("--drain-timeout", type=float, default=None,
-                        metavar="SEC",
-                        help="On SIGTERM or SIGINT, wait up to SEC seconds "
+                        metavar="SECONDS",
+                        help="On SIGTERM or SIGINT, wait up to SECONDS "
                              "after GOAWAY for sessions to leave before "
                              "exiting; GOAWAY's Timeout carries it. "
                              f"Default: {DRAIN_TIMEOUT_S:g} with "
@@ -7581,7 +7761,7 @@ def parse_args(argv=None):
                              "&host=H&port=P[&metric=M] changes its peers")
     parser.add_argument("--status-dir", type=str, default=None, metavar="DIR",
                         help="Write DIR/status.json every "
-                             f"{STATUS_INTERVAL_S:g}s for the dashboard: "
+                             f"{STATUS_INTERVAL_S:g} s for the dashboard: "
                              "namespaces, tracks, subscribers, bandwidth, "
                              "host metrics. Also DIR/sessions.json (mode "
                              "0640), each session with its session_uid: "
@@ -7608,10 +7788,10 @@ def parse_args(argv=None):
                              "log lines sent; off sends events only. "
                              "Default: info")
     parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="--otlp: send a Metric Report of the relay, "
-                             "its tracks and its sessions every SEC "
-                             "seconds; 0 = never. Default: 5")
+                             "its tracks and its sessions every SECONDS; "
+                             "0 = never. Default: 5")
     parser.add_argument("--otlp-client-address", default="prefix",
                         choices=("full", "prefix", "none"),
                         help="--otlp, --records-file: client addresses in "
@@ -7716,7 +7896,7 @@ def parse_args(argv=None):
                              "refused with EXCESSIVE_LOAD. Default: "
                              f"{MAX_SUBSCRIPTIONS_PER_SESSION}")
     parser.add_argument("--idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout the relay offers, seconds; a "
                              "connection uses the lower of both ends'. "
                              "Default: aiopquic's, 30")
@@ -7754,12 +7934,18 @@ def parse_args(argv=None):
                              "fabric is on with --peer or --peer-port. "
                              f"Default with the fabric on: {MOQ_FABRIC_PORT}")
     parser.add_argument("--peer-idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout of the moq-fabric sessions, "
                              "seconds; a session uses the lower of both "
                              "ends', so a peer's loss is noticed within it. "
                              "Keep-alive: the lower of 1 s and a third of it. "
                              f"Default: {FABRIC_IDLE_S:g}")
+    parser.add_argument("--fabric-local", action="append", default=[],
+                        type=_namespace_arg, metavar="NS",
+                        help="Keep namespace NS, and those under it, off the "
+                             "moq-fabric: not announced or served to peers, "
+                             "and no peer's announce routes them. "
+                             "/-separated. Repeat for several.")
     add_auth(parser)
     add_client_auth(parser)
     add_client_cert(parser)
@@ -7777,8 +7963,10 @@ def parse_args(argv=None):
 
 
 def _parse_with_config(parser, argv=None):
-    """Parse `argv`, filling flags it does not give from --config."""
+    """Parse `argv`, filling flags it does not give from --config. Keys
+    naming no flag are skipped and listed in `config_ignored`."""
     args = parser.parse_args(argv)
+    args.config_ignored = []
     if args.config is None:
         return args
     try:
@@ -7790,7 +7978,8 @@ def _parse_with_config(parser, argv=None):
     for key, value in table.items():
         action = _config_action(parser, key)
         if action is None:
-            parser.error(f"--config {args.config}: unknown key '{key}'")
+            args.config_ignored.append(key)
+            continue
         try:
             value = _config_value(action, value)
         except (TypeError, ValueError, argparse.ArgumentTypeError) as e:
@@ -7798,6 +7987,19 @@ def _parse_with_config(parser, argv=None):
         if action.dest not in given:
             setattr(args, action.dest, value)
     return args
+
+
+# Retired --config keys: what replaced each, for the unknown-key WARNING.
+_RETIRED_KEYS = {"lag-limit": "max-queue-age, in ms"}
+
+
+def _log_config_ignored(args) -> None:
+    """One WARNING per --config key that names no flag."""
+    for key in args.config_ignored:
+        now = _RETIRED_KEYS.get(key)
+        hint = f" (now {now})" if now else ""
+        logger.warning(f"RELAY: --config {args.config}: unknown key '{key}' "
+                       f"ignored{hint}")
 
 
 def _given_dests(parser, argv) -> set:
@@ -7923,13 +8125,15 @@ async def _offer_track(session, track, key, request_id=None):
     # The relay's Largest as it makes the offer: the reply's filter
     # resolves against it, as a SUBSCRIBE's does (§3.1.4).
     seen = track.largest
-    if track.paused and track.upstream is not None:
+    if track.upstream is not None and (track.paused
+                                       or track.key in _resuming):
         # As for a SUBSCRIBE: resume first, so the offer carries the
         # publisher's live Largest and the subscriber takes the fence.
         await _resume_for(track, SimpleNamespace(forward=1))
         # A superseding track is offered on its own.
         if track._closed or not _session_live(session):
             return
+    asked = time.monotonic()
     pub_msg = session.publish(
         namespace=ns,
         track_name=(name.decode() if isinstance(name, bytes) else name),
@@ -7963,11 +8167,12 @@ async def _offer_track(session, track, key, request_id=None):
                                  window=window,
                                  replay=track.largest is not None,
                                  priority=prio)
+        d.asked_s = d.since - asked
         d.set_filters(_track_sub_filters.get((id(session), request_id), {}),
                       track.properties)
         session.register_request_cancel_handler(
             pub_msg.request_id,
-            lambda rid, t=track, s=session: t.drop_session(s))
+            lambda rid, t=track, s=session: t.cancelled(s, rid))
     finally:
         _offers_pending.discard(offer)
     _answer_publish(track)
@@ -8389,6 +8594,12 @@ async def _serve_fetch_request(session, msg):
         await track.settle()
     largest = None if track is None else track.largest
     start, end = _fetch_range(msg, largest)
+    # d16/d18 (d18 §10.12.3): End equal to Start is a range of no objects;
+    # answered here for a track known to hold Start.
+    empty = (joined is None and not session._profile.fetch_location_filter
+             and bool(msg.end_object)
+             and (msg.end_group, msg.end_object) == start
+             and largest is not None and start <= largest)
     # d20+: the range resolved against the relay's Largest (§3.2) goes
     # upstream; with none known, the filter as sent.
     up_filter, up_msg = None, msg
@@ -8413,7 +8624,7 @@ async def _serve_fetch_request(session, msg):
     end_of_track = 0
     if objs and objs[-1][6] == ObjectStatus.END_OF_TRACK:
         end_of_track = 1
-    if not objs:
+    if not objs and not empty:
         # Only recent objects are held, so a historical range comes from
         # the publisher — which is also the only path for a track this
         # relay has never subscribed to.
@@ -8505,6 +8716,8 @@ async def _serve_fetch_request(session, msg):
         whole = (end_loc[1] == U64_MAX
                  and not session._profile.fetch_location_filter)
         end_next = (end_loc[0], 0 if whole else end_loc[1] + 1)
+    elif empty:
+        end_next = start
     else:
         end_next = (up_ok.largest_group_id, up_ok.largest_object_id)
         if not end_next[1] and session._profile.fetch_location_filter:
@@ -8810,8 +9023,39 @@ def _answered(handler):
     return _wrapped if _events is None else _events.handling(_wrapped)
 
 
+def _peer_request(handler):
+    """Another node's FETCH or TRACK_STATUS of a --fabric-local namespace
+    is answered DOES_NOT_EXIST."""
+    async def _wrapped(session, msg):
+        ns = _ns_tuple(getattr(msg, "namespace", None)
+                       or getattr(msg, "track_namespace", None) or ())
+        if not _fabric_excluded(ns):
+            await handler(session, msg)
+            return
+        logger.info(f"RELAY: {type(msg).__name__} {ns_text(ns)} "
+                    f"track={name_text(msg.track_name)} from a fabric node "
+                    f"-> DOES_NOT_EXIST (fabric-local)")
+        session._send_reply(msg.request_id, RequestError(
+            request_id=msg.request_id,
+            error_code=request_error_code(RequestErrorCode.DOES_NOT_EXIST,
+                                          session._profile),
+            retry_interval=0, reason="track not served here"), fin=True)
+    _wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return _wrapped
+
+
 # --session-analytics without --otlp: the relay's reporter id for this run.
 _reporter_id: str | None = None
+
+
+def _analytics_name(port: int) -> str:
+    """The relay's instance name, as its --otlp reports give it."""
+    if _events is not None:
+        return _events.name
+    from aiomoqt.utils.otlp import resource_attributes
+    found = resource_attributes({"service.instance.id": None,
+                                 "host.name": socket.gethostname()})
+    return str(found["service.instance.id"] or f"{found['host.name']}:{port}")
 
 
 def _analytics_reporter_id(port: int) -> str:
@@ -8824,19 +9068,21 @@ def _analytics_reporter_id(port: int) -> str:
         return (reports.reporter_id if reports is not None
                 else reporter_id(_events.name, _events.boot_id[:8]))
     if _reporter_id is None:
-        from aiomoqt.utils.otlp import resource_attributes
-        found = resource_attributes({"service.instance.id": None,
-                                     "host.name": socket.gethostname()})
-        name = found["service.instance.id"] or f"{found['host.name']}:{port}"
-        _reporter_id = reporter_id(str(name), secrets.token_hex(4))
+        _reporter_id = reporter_id(_analytics_name(port),
+                                   secrets.token_hex(4))
     return _reporter_id
 
 
-def _analytics_session_number(session) -> int:
-    """A session's number in its --session-analytics set ids: the one its
-    --otlp records and the dashboard use, given now if it has none."""
+def _analytics_session_number(session) -> str:
+    """A session's N in its --session-analytics set ids: random, kept
+    while the session lasts, so that it tells nothing of the relay's
+    other sessions."""
     _watch_session(session)
-    return _report_session_id(session)
+    info = _sessions[id(session)]
+    n = info.get("view_n")
+    if n is None:
+        n = info["view_n"] = secrets.token_hex(4)
+    return n
 
 
 class _RelayServer(MOQTServer):
@@ -8875,12 +9121,15 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
     if _session_analytics:
         # Loaded now: a first subscriber's import would hold the loop.
         from aiomoqt.session_analytics import SessionAnalytics
+        from aiomoqt.tools.relay_events import display_name
         serve = server.session_analytics = SessionAnalytics(
-            sets=_subscription_sets, full=_session_analytics_sets == "full",
-            interval=_session_analytics_interval,
+            sets=_session_view_sets,
+            full=_session_analytics_sets == "full",
+            interval=_session_analytics_interval_s,
             datagrams=_session_analytics_delivery == "datagram",
-            reporter_id=_analytics_reporter_id(port),
-            session_number=_analytics_session_number)
+            reporter_id=_analytics_reporter_id(port), relay=True,
+            session_number=_analytics_session_number,
+            display_name=display_name(_analytics_name(port)))
         serve.scale, serve.floor, serve.minimal = SESSION_REPORTS_AT[
             _analytics_level]
         _analytics_serves[:] = [r for r in _analytics_serves
@@ -8941,8 +9190,8 @@ def _report_request() -> dict:
         from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
     return {"metricSets": list(sets),
-            "reportInterval": int(_session_analytics_interval * 1000
-                                  * slower)}
+            "reportInterval": round(_session_analytics_interval_s * 1000
+                                    * slower)}
 
 
 def _metric_sets(text: str) -> tuple:
@@ -9105,11 +9354,18 @@ class _RelayHealth:
         return out
 
 
+def _start_loop_lag() -> None:
+    """Start the loop-lag timer, once."""
+    global _loop_lag
+    if _loop_lag is None:
+        _loop_lag = relay_status.LoopLag()
+        _background.add(asyncio.create_task(_loop_lag.run()))
+
+
 def _start_analytics_guard() -> None:
     """Start the loop-lag timer and the guard that reads it."""
-    global _loop_lag, _analytics_guard
-    _loop_lag = relay_status.LoopLag()
-    _background.add(asyncio.create_task(_loop_lag.run()))
+    global _analytics_guard
+    _start_loop_lag()
     _analytics_guard = _AnalyticsGuard(_loop_lag, _set_analytics_level,
                                        inputs=_RelayHealth())
     _background.add(asyncio.create_task(_analytics_guard.run()))
@@ -9571,46 +9827,304 @@ def _queued_payload(lane):
                if it[0].__class__ is not str)
 
 
-def _subscription_sets(session, n: int, now_ms: int) -> list[dict]:
-    """The `subscription` sets of session `n`'s own subscriptions, for its
-    `.session/analytics` track, with the members its --otlp reports carry
-    and the priority and group order in effect: from the live sample,
-    stamped with its time, else read now from the session's own table of
-    what it is served. Counts nothing."""
+def _session_view_sets(session, n: Any, now_ms: int) -> list[dict]:
+    """What the relay's `.session/analytics` reports to session `n` add to
+    its session set: the final sets of subscriptions that ended since the
+    last report; for each subscription the relay serves on the session,
+    its `outbound-track` and `subscription` sets with the members its
+    --otlp reports carry; for each of the relay's own subscriptions on
+    it, its `inbound-track` and `subscription` sets. From the live
+    sample, stamped with its time, else read now. Counts nothing."""
+    info = _sessions.get(id(session))
+    sets = [] if info is None else info.pop("view_final", None) or []
+    ended = () if info is None else info.get("view_ended", ())
+    downs = {d.request_id: d for d in list(session._prio_holders or ())
+             if d.__class__ is _Downstream}
     sample = _live_sample()
     recs = None if sample is None else sample.by_session.get(id(session))
     if recs is None:
         sampler = _relay_sampler()
-        recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n)
-                for d in list(session._prio_holders or ())
-                if d.__class__ is _Downstream]
+        now = time.monotonic()
+        recs = [sampler.down(d, _tracks.get(d.key), d.key, None, n, now=now)
+                for d in downs.values()]
         at = now_ms
+        feeds = [(t, rid, *_live_counts(t)) for t, rid in _feeds_of(session)]
     else:
         at = _sample_ms(sample, now_ms)
-    sets = []
+        feeds = []
+        for rec in sample.fed.get(id(session), ()):
+            t = _tracks.get(rec.key)
+            if t is not None and id(t) == rec.ident:
+                feeds.append((t, rec.feed_rid, *_rec_counts(rec)))
     for d in recs:
-        fixed = d.fixed
-        s = {"type": "subscription", "id": fixed[0], "timestamp": at,
-             **fixed[1], "state": "active", "paused": not d.forward,
-             "priority": d.priority}
-        order = d.group_order
-        if not order:
-            # The publisher's, which its SUBSCRIBE_OK or PUBLISH carried.
-            track = _tracks.get(d.key)
-            order = None if track is None else track.default_order()
-        order = _GROUP_ORDERS.get(order)
-        if order is not None:
-            s["groupOrder"] = order
-        _, members = _sub_members(d)
-        s.update((k, v) for k, v in members.items() if v is not None)
-        sets.append(s)
+        if d.fixed[0] not in ended:
+            sets += _served_sets(d, n, at, downs.get(d.request_id))
+    for t, rid, counts, repairs in feeds:
+        if f"subscription:{n}:{rid}" not in ended:
+            sets += _own_sets(t, session, rid, n, at, counts, repairs)
     return sets
+
+
+# PUBLISH_DONE codes that end a subscription `done`; the others `error`.
+_DONE_ENDS = frozenset((SubscribeDoneCode.TRACK_ENDED,
+                        SubscribeDoneCode.SUBSCRIPTION_ENDED,
+                        SubscribeDoneCode.GOING_AWAY))
+
+
+def _end_of(session, code, reason) -> tuple:
+    """(state, errorCode, reason) of a subscription ended by a PUBLISH_DONE
+    with `code`, as the session's draft numbers it; one ended without
+    a PUBLISH_DONE is `done`."""
+    from aiomoqt.media.analytics import reason_text
+    if code is None:
+        return "done", None, None
+    return ("done" if code in _DONE_ENDS else "error",
+            SubscribeDone.wire_code(int(code), session._profile),
+            reason_text(reason))
+
+
+def _response_time(seconds: float) -> dict:
+    """A `responseTime` histogram of one response."""
+    from aiomoqt.media.analytics import histogram
+    from aiomoqt.request_stats import RESPONSE_TIME_BOUNDS
+    return histogram([round(max(0.0, seconds), 6)], RESPONSE_TIME_BOUNDS)
+
+
+def _with_end(track_set: dict, sub: dict, end: tuple) -> None:
+    track_set["ended"] = sub["ended"] = True
+    if end[1] is not None:
+        sub["errorCode"] = end[1]
+    if end[2] is not None:
+        sub["reason"] = end[2]
+
+
+def _served_sets(d, n: Any, at: int, live=None, end=None, t=None) -> list:
+    """The `outbound-track` and `subscription` sets of a subscription the
+    relay serves, from `d`, its sampler record, and `live`, its
+    _Downstream if still held; `t` its track if known. Final with `end`,
+    (state, errorCode, reason)."""
+    sub_id, fixed = d.fixed
+    track_id = f"outbound-track:{n}:{d.request_id}"
+    track, members = _sub_members(d)
+    out = {"type": "outbound-track", "id": track_id, "timestamp": at,
+           **{k: v for k, v in fixed.items() if k != "requestId"}, **track,
+           "subscriptions": 0 if end else 1}
+    s = {"type": "subscription", "id": sub_id, "timestamp": at, **fixed,
+         "trackId": track_id, "state": "active" if end is None else end[0],
+         "paused": not d.forward, "priority": d.priority}
+    order = d.group_order
+    if not order:
+        # The publisher's, which its SUBSCRIBE_OK or PUBLISH carried.
+        if t is None:
+            t = _tracks.get(d.key)
+        order = None if t is None else t.default_order()
+    order = _GROUP_ORDERS.get(order)
+    if order is not None:
+        s["groupOrder"] = order
+    if live is not None:
+        if live.asked_s is not None:
+            s["responseTime"] = _response_time(live.asked_s)
+        if live.first_at is not None:
+            s["firstObjectTime"] = round(max(0.0, live.first_at
+                                             - live.since), 6)
+        s["totalPauseTime"] = round(live.pause_time(time.monotonic()), 3)
+    s.update((k, v) for k, v in members.items() if v is not None)
+    if end is not None:
+        _with_end(out, s, end)
+    return [out, s]
+
+
+def _feeds_of(session) -> list:
+    """(track, request ID) of each relay subscription on `session` that
+    feeds a track."""
+    out = []
+    for t in list(_tracks.values()):
+        req = _upstream_request(t)
+        if req is not None and req[0] is session:
+            out.append((t, req[1]))
+    return out
+
+
+def _inbound_counts(objects, size, streamed, datagrams, groups, done,
+                    copies, resets, largest) -> dict:
+    return {"objectsReceived": objects, "bytesReceived": size,
+            **_inbound_members(streamed, datagrams, groups, done, copies,
+                               resets, largest, objects)}
+
+
+def _rec_counts(rec) -> tuple:
+    """A fed track's counted `inbound-track` members and gap FETCHes, from
+    its sample record."""
+    return _inbound_counts(
+        rec.objects_in, rec.bytes_in, rec.streamed, rec.datagrams,
+        rec.groups_seen, rec.groups_done, rec.duplicates, rec.resets_in,
+        rec.largest), rec.repairs
+
+
+def _live_counts(t) -> tuple:
+    """As _rec_counts(), from the track."""
+    return _inbound_counts(
+        t._objects_in, t._bytes_in, t._streamed, t._datagrams,
+        t._groups_seen, t._groups_done, t._copies_done + t.merge.copies,
+        t._resets_in, t.largest), t._repairs
+
+
+def _own_sets(t, session, rid, n: Any, at: int, counts: dict, repairs: int,
+              end=None) -> list:
+    """The `inbound-track` and `subscription` sets of the relay's own
+    subscription `rid` on `session`, which feeds track `t`; `counts` its
+    counted inbound-track members and `repairs` its gap FETCHes, kept
+    only while it has been the track's one feed. Final with `end`, as
+    _served_sets."""
+    ns, name = _text_name(t.key)
+    where = {k: v for k, v in (("namespace", ns), ("trackName", name),
+                               ("sessionId", f"session:{n}"))
+             if v is not None}
+    if t.merge.multi:
+        # The track's counts hold other feeds' objects too.
+        counts, repairs = {}, None
+    track_id = f"inbound-track:{n}:{rid}"
+    inbound = {"type": "inbound-track", "id": track_id, "timestamp": at,
+               **where, **counts}
+    s = {"type": "subscription", "id": f"subscription:{n}:{rid}",
+         "timestamp": at, **where, "trackId": track_id, "requestId": rid,
+         "state": "active" if end is None else end[0],
+         "paused": bool(t.paused)}
+    s.update((k, v) for k, v in _own_terms(t, session, rid).items()
+             if v is not None)
+    if repairs is not None:
+        s["repairRequestCount"] = repairs
+    if end is not None:
+        _with_end(inbound, s, end)
+    return [inbound, s]
+
+
+def _own_terms(t, session, rid) -> dict:
+    """The priority and group order in effect for the relay's subscription
+    `rid` on `session` that feeds `t`; its response and first object
+    times, where the relay sent the request; and the time it was
+    paused."""
+    up = t.upstream
+    out = {}
+    if isinstance(up, SubscribedTrack):
+        out["priority"] = up.subscriber_priority
+        out["groupOrder"] = _GROUP_ORDERS.get(up.group_order)
+        asked, ok = up.subscribed_at, up.established_at
+        first = up.first_object_at
+        if asked is not None and ok is not None:
+            out["responseTime"] = _response_time(ok - asked)
+        if ok is not None and first is not None:
+            out["firstObjectTime"] = round(max(0.0, first - ok), 6)
+    elif up is session and t.publish_msg is not None:
+        msg = t.publish_msg
+        if session._profile.publish_ok_expires_only:
+            # Its PUBLISH_OK carries neither: the PUBLISH's.
+            params = msg.parameters or {}
+            prio = params.get(ParamType.SUBSCRIBER_PRIORITY)
+            order = params.get(ParamType.GROUP_ORDER)
+            if order not in _GROUP_ORDERS:
+                order = publisher_group_order(msg)
+        else:
+            # As its PUBLISH_OK gives them.
+            prio, order = 128, GroupOrder.ASCENDING
+        out["priority"] = 128 if prio is None else prio
+        out["groupOrder"] = _GROUP_ORDERS.get(order)
+    out["totalPauseTime"] = _feed_pause_time(t, session, rid)
+    return out
+
+
+def _note_feed_pause(track, paused: bool) -> None:
+    """The relay lowered, or raised, the Forward State of its subscription
+    feeding `track`."""
+    req = _upstream_request(track)
+    feed = None if req is None else (id(req[0]), req[1])
+    clock = track._pause_clock
+    if clock is None or clock[0] != feed:
+        if not paused:
+            return
+        clock = track._pause_clock = [feed, None, 0.0]
+    now = time.monotonic()
+    if paused:
+        if clock[1] is None:
+            clock[1] = now
+    elif clock[1] is not None:
+        clock[2] += now - clock[1]
+        clock[1] = None
+
+
+def _feed_pause_time(t, session, rid):
+    """Seconds the relay's subscription `rid` on `session`, feeding `t`,
+    has been paused; None when not known."""
+    clock = t._pause_clock
+    if clock is None or clock[0] != (id(session), rid):
+        return None if t.paused else 0.0
+    since = clock[1]
+    return round(clock[2] + (0.0 if since is None
+                             else max(0.0, time.monotonic() - since)), 3)
+
+
+def _view_final(info: dict, sets: list) -> None:
+    """Hold a subscription's final `sets` for its session's next report;
+    from now on it is not reported live."""
+    ended = info.get("view_ended")
+    if ended is None:
+        ended = info["view_ended"] = {}
+    sub_id = sets[1]["id"]
+    if sub_id in ended:
+        return
+    ended[sub_id] = None
+    if len(ended) > VIEW_ENDED_MAX:
+        del ended[next(iter(ended))]
+    final = info.setdefault("view_final", [])
+    final += sets
+    if len(final) > VIEW_FINAL_MAX:
+        del final[:len(final) - VIEW_FINAL_MAX]
+
+
+def _view_ended(d, track, code=None, reason=None) -> None:
+    """--session-analytics: the final sets of subscription `d` on `track`,
+    for its session's next report; `code` and `reason` those of the
+    PUBLISH_DONE that ended it, None when the subscriber did."""
+    session = d.session
+    served = getattr(session, "_analytics_track", None)
+    info = _sessions.get(id(session))
+    if served is None or info is None or d.request_id is None:
+        return
+    try:
+        n = served.n
+        rec = _relay_sampler().down(d, track, d.key, None, n)
+        _view_final(info, _served_sets(rec, n, int(time.time() * 1000), d,
+                                       _end_of(session, code, reason),
+                                       track))
+    except Exception:
+        logger.debug("RELAY: final session analytics sets failed",
+                     exc_info=True)
+
+
+def _view_feed_ended(track, session, rid, code, reason) -> None:
+    """--session-analytics: the final sets of the relay's subscription
+    `rid` on `session`, which fed `track`, ended by a PUBLISH_DONE with
+    `code` and `reason`."""
+    served = getattr(session, "_analytics_track", None)
+    info = _sessions.get(id(session))
+    req = _upstream_request(track)
+    if (served is None or info is None or req is None
+            or req[0] is not session or req[1] != rid):
+        return
+    try:
+        n = served.n
+        _view_final(info, _own_sets(
+            track, session, rid, n, int(time.time() * 1000),
+            *_live_counts(track), _end_of(session, code, reason)))
+    except Exception:
+        logger.debug("RELAY: final session analytics sets failed",
+                     exc_info=True)
 
 
 class _Status:
     """The dashboard's status.json, rewritten every STATUS_INTERVAL_S, and
     platform.json, every PLATFORM_INTERVAL_S; and sessions.json, not for
-    the dashboard, every SESSIONS_INTERVAL_S."""
+    the dashboard, every SESSIONS_EVERY status writes."""
 
     def __init__(self, path: str, relay: dict, handles=()) -> None:
         self.path = path
@@ -9650,7 +10164,8 @@ class _Status:
         self._stalled_share = None
         self._late_seen = (0, 0)
         self._last = None
-        self._platform_due = self._sessions_due = 0.0
+        self._platform_due = 0.0
+        self._writes = 0
 
     async def run(self) -> None:
         """Drive the relay's sampler, writing after each sample."""
@@ -9661,6 +10176,7 @@ class _Status:
         await sampler.run(self._write)
 
     async def _write(self, sample) -> None:
+        writes, self._writes = self._writes, self._writes + 1
         try:
             now = sample.t
             _prune_catalogs()
@@ -9673,14 +10189,14 @@ class _Status:
                 self._platform_due = now + PLATFORM_INTERVAL_S
                 await asyncio.to_thread(relay_status.write_json_atomic,
                                         self.platform_path, self.platform)
-            if now >= self._sessions_due:
-                self._sessions_due = now + SESSIONS_INTERVAL_S
+            if writes % SESSIONS_EVERY == 0:
                 rows = await _session_rows(sample)
                 await asyncio.to_thread(
                     relay_status.write_sessions, self.sessions_path,
                     {"generated": time.time(),
                      "started": self.relay["started"],
-                     "interval_s": SESSIONS_INTERVAL_S}, rows)
+                     "interval_s": SESSIONS_EVERY * STATUS_INTERVAL_S},
+                    rows)
         except Exception:
             logger.warning("RELAY: status write failed", exc_info=True)
 
@@ -9803,7 +10319,7 @@ class _Status:
                                else round((up + down) / 2, 1)),
                 "largest": list(t.largest) if t.largest else None,
                 "cache_groups": t.cache_groups,
-                "cache_seconds": t.cache_seconds,
+                "cache_s": t.cache_s,
                 "cache_bytes": t.cache_bytes,
                 "state": _track_state(t, t.bytes_in > p_in),
                 "active": t.active,
@@ -10314,6 +10830,25 @@ def _start_otlp(args) -> None:
                 f"{'off' if _client_reports is None else _client_reports.mode}")
 
 
+async def _final_report() -> None:
+    """--otlp: the last Metric Report, every set in it final."""
+    if _events is None or _events.reports is None:
+        return
+    try:
+        await _events.report(final=True)
+    except Exception:
+        logger.warning("RELAY otlp: the final report failed", exc_info=True)
+
+
+async def _final_report_done(task, grace: float = FINAL_REPORT_GRACE_S
+                             ) -> None:
+    """Wait at most `grace` more for the final report, else drop it."""
+    done, _ = await asyncio.wait({task}, timeout=grace)
+    if not done:
+        task.cancel()
+        logger.info("RELAY otlp: final report dropped, not done in time")
+
+
 def _stop_otlp(timeout: float = OTLP_FLUSH_S) -> None:
     """Send what is queued, for up to `timeout` seconds."""
     if _events is not None and _events.exporter is not None:
@@ -10574,7 +11109,9 @@ class _RelaySets:
     `live_drops` to the objects its live subscriptions dropped and
     expired, then their payload bytes. A track gone since the last report
     is reported once more, ended, from the track if it is still about,
-    else as last reported; its payload counts stay in the relay's."""
+    else as last reported; its payload counts stay in the relay's. So is
+    a moq-fabric link that has gone, `down`. Its `queuedBytes` is what
+    waits toward moq-fabric sessions. `final`: every set ended."""
 
     # Members of a track set that the relay's totals keep when it goes.
     KEPT = ("bytesReceived", "bytesSent", "objectsDropped", "objectsExpired",
@@ -10585,10 +11122,12 @@ class _RelaySets:
         self.held: dict = {}
         # KEPT member -> its total over tracks gone.
         self.gone = dict.fromkeys(self.KEPT, 0)
+        # Relay-link set id -> its set as last reported.
+        self.links: dict = {}
         self.cpus = _cpu_capacity()
 
     async def __call__(self, now_ms: int, served: dict, turn,
-                       live_drops: dict) -> tuple:
+                       live_drops: dict, final: bool = False) -> tuple:
         sample = _live_sample() or _relay_sampler().take()
         at = _sample_ms(sample, now_ms)
         found = sample.sessions
@@ -10600,6 +11139,8 @@ class _RelaySets:
             await turn()
             s = self._track_set(t, found, at, len(served.get(key, ())),
                                 live_drops.get(key, _NO_DROPS))
+            if final:
+                s["ended"] = True
             held[t.ident] = (t.created, s)
             sets.append(s)
             for m in self.KEPT:
@@ -10616,24 +11157,24 @@ class _RelaySets:
             if now is not None and now[0] == created:
                 continue
             t = sample.gone.get(k)
-            final = (dict(last, subscribers=0)
-                     if t is None or t.created != created
-                     else self._track_set(t, found, at, 0, _NO_DROPS))
-            final["ended"] = True
+            last_set = (dict(last, subscribers=0)
+                        if t is None or t.created != created
+                        else self._track_set(t, found, at, 0, _NO_DROPS))
+            last_set["ended"] = True
             for m in self.KEPT:
-                gone[m] += final.get(m, 0)
-            sets.append(final)
-        self.held = held
+                gone[m] += last_set.get(m, 0)
+            sets.append(last_set)
+        self.held = {} if final else held
         for space in sample.spaces:
             await turn()
             publishers.update(sid for sid in space.holders
                               if not found[sid].relay_peer)
-        sets.extend(self._links(sample.links, at))
+        sets.extend(self._links(sample.links, at, final))
         relay = sample.relay
         return {
             "timestamp": at,
             "subscriptions": subscriptions, "publishers": len(publishers),
-            "tracks": len(held),
+            "tracks": len(held), "queuedBytes": sample.fabric_queued,
             **{m: gone[m] + totals[m] for m in self.KEPT},
             "cacheHits": relay.cache_hits, "cacheMisses": relay.cache_misses,
             "cachedBytes": cached,
@@ -10653,6 +11194,12 @@ class _RelaySets:
         source = source_id = None
         if t.fabric_fed:
             source = "relay"
+            # The fabric session that brought its newest stream.
+            track = _tracks.get(t.key)
+            fed = (None if track is None or id(track) != t.ident
+                   else getattr(track.upstream, "feed_session", None))
+            if fed is not None:
+                source_id = label("relay-link", "fabric", fed)
         elif t.owner is not None:
             owner = found[t.owner]
             source = "relay" if owner.relay_peer else "publisher"
@@ -10672,25 +11219,39 @@ class _RelaySets:
             bytesDropped=t.dropped_payload_done + live[2],
             bytesExpired=t.expired_payload_done + live[3])
 
-    @staticmethod
-    def _links(links, now_ms: int) -> list:
-        """One set per --upstream, and per moq-fabric session."""
+    def _links(self, links, now_ms: int, final: bool = False) -> list:
+        """One set per --upstream, and per moq-fabric session; a fabric
+        session gone since the last report once more, `down` and ended."""
         from aiomoqt.media.analytics import label, metric_set
-        out = []
+        out, held = [], {}
         for ln in links:
             if ln.kind == "upstream":
-                out.append(metric_set(
+                s = metric_set(
                     "relay-link", label("relay-link", ln.ref), now_ms,
                     sessionId=None if ln.n is None else label("session", ln.n),
                     state=ln.state, smoothedRtt=ln.rtt,
-                    bytesSent=ln.bytes_sent, bytesReceived=ln.bytes_received))
+                    bytesSent=ln.bytes_sent, bytesReceived=ln.bytes_received)
             else:
                 # The fabric is one source for all its sessions: what each
-                # brought in is not told apart.
-                out.append(metric_set(
+                # brought in is not told apart. Not a MoQT session: no
+                # session set to name.
+                s = metric_set(
                     "relay-link", label("relay-link", "fabric", ln.ref),
                     now_ms, state=ln.state, smoothedRtt=ln.rtt,
-                    bytesSent=ln.bytes_sent))
+                    bytesSent=ln.bytes_sent)
+                held[s["id"]] = s
+            out.append(s)
+        for k, last in self.links.items():
+            if k not in held:
+                gone = dict(last, timestamp=now_ms, state="down", ended=True)
+                gone.pop("smoothedRtt", None)
+                out.append(gone)
+        if final:
+            for s in out:
+                if not s.get("ended"):
+                    s.update(state="down", ended=True)
+            held = {}
+        self.links = held
         return out
 
 
@@ -10710,8 +11271,9 @@ def _fanout_on() -> bool:
 
 def _log_fanout_on() -> None:
     logger.info("RELAY: fanout on" + (
-        "" if _lag_limit else ", but --lag-limit 0 keeps subscribers with no "
-        "OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION on their lanes"))
+        "" if _max_queue_age_s else ", but --max-queue-age 0 keeps "
+        "subscribers with no OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION "
+        "on their lanes"))
 
 
 def _set_fanout(on: bool) -> tuple[str, dict]:
@@ -10768,6 +11330,11 @@ FABRIC_EVENTS_PAGE = 1000
 def _fabric_covers(ns: tuple, name=None) -> bool:
     """The fabric announces `ns` (with `name`, that track)."""
     return _fabric is not None and _fabric.covers(ns, name)
+
+
+def _fabric_excluded(ns) -> bool:
+    """`ns` is a --fabric-local namespace or under one."""
+    return any(_prefix_covers(p, ns) for p in _fabric_local)
 
 
 def _fabric_fed(track) -> bool:
@@ -10935,8 +11502,9 @@ class _Fabric:
         # MoQT sessions with other nodes over node channels: FETCH and
         # TRACK_STATUS to the node that originates a track.
         self.peers = (PeerSessions(node, {
-            MOQTMessageType.FETCH: _answered(_on_fetch),
-            MOQTMessageType.TRACK_STATUS: _answered(_on_track_status),
+            MOQTMessageType.FETCH: _answered(_peer_request(_on_fetch)),
+            MOQTMessageType.TRACK_STATUS:
+                _answered(_peer_request(_on_track_status)),
         }) if node.channels is not None else None)
 
     async def start(self) -> None:
@@ -10963,6 +11531,8 @@ class _Fabric:
 
     def _covering(self, ns: tuple, name=None):
         """The learned announces of `ns` (with `name`, that track)."""
+        if _fabric_excluded(ns):
+            return
         if name is not None and not isinstance(name, bytes):
             name = str(name).encode()
         for ann in self.announced.values():
@@ -11029,7 +11599,8 @@ class _Fabric:
                      and _prefix_covers(prefix, a.namespace)})
 
     def _on_announce(self, ann, present) -> None:
-        if ann.source == self.node.node_id or ann.scope_id:
+        if (ann.source == self.node.node_id or ann.scope_id
+                or _fabric_excluded(ann.namespace)):
             return
         key = ann.key
         if present:
@@ -11137,10 +11708,11 @@ class _Fabric:
         want = {}
         for ns, holders in _announced.items():
             live = [s for s in holders if _session_live(s)]
-            if live and not _internal_ns(ns):
+            if live and not _internal_ns(ns) and not _fabric_excluded(ns):
                 want[(ns, b"", True)] = _publisher_encoding(live[0])
         for key, track in _tracks.items():
-            if not _internal_ns(key[0]) and _local_published(track):
+            if (not _internal_ns(key[0]) and not _fabric_excluded(key[0])
+                    and _local_published(track)):
                 pub = (track.pending_publish[0]
                        if track.pending_publish is not None
                        else track.upstream)
@@ -11170,7 +11742,7 @@ class _Fabric:
         out: dict = {}
         for sub in self.node.remote_subscribes():
             if (sub.source == self.node.node_id or not sub.forward
-                    or sub.scope_id):
+                    or sub.scope_id or _fabric_excluded(sub.namespace)):
                 continue
             key = (sub.namespace, sub.name)
             out[key] = _min_nonzero(out.get(key, 0), sub.delivery_timeout_ms)
@@ -11600,11 +12172,12 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
 
 
 def _peer_idle_kw(idle) -> dict:
-    """FabricNode idle_timeout and keepalive for --peer-idle-timeout."""
+    """FabricNode idle_timeout and keep_alive_interval for
+    --peer-idle-timeout."""
     if idle is None:
         return {}
     return {"idle_timeout": idle,
-            "keepalive": min(FABRIC_KEEPALIVE_S, idle / 3)}
+            "keep_alive_interval": min(FABRIC_KEEPALIVE_S, idle / 3)}
 
 
 async def _stop_fabric() -> None:
@@ -11667,12 +12240,12 @@ def _sent_fields(d) -> dict:
             "largest_sent": list(d.largest_sent) if d.largest_sent else None}
 
 
-# GET /sessions: path_quality() fields, in picoquic's units (µs, bytes,
-# bytes/s, packets).
-_PATH_QUALITY_KEYS = ("rtt", "rtt_min", "rtt_max", "cwin", "bytes_in_transit",
-                      "pacing_rate", "sent", "lost", "timer_losses",
-                      "spurious_losses", "bytes_sent", "bytes_received",
-                      "cc_state", "cc_param")
+# GET /sessions: path_quality() fields in picoquic's units (bytes, bytes/s,
+# packets), and its µs RTTs in ms as rtt_ms, rtt_min_ms and rtt_max_ms.
+_PATH_QUALITY_RTTS = ("rtt", "rtt_min", "rtt_max")
+_PATH_QUALITY_KEYS = ("cwin", "bytes_in_transit", "pacing_rate", "sent",
+                      "lost", "timer_losses", "spurious_losses",
+                      "bytes_sent", "bytes_received", "cc_state", "cc_param")
 
 
 def _sessions_report() -> dict:
@@ -11699,6 +12272,8 @@ def _sessions_report() -> dict:
         pq = _path_quality(s)
         row = {"id": info["id"], "addr": relay_status.display_addr(_addr_of(s)),
                "transport": _transport(s), "draft": _draft(s),
+               **{f"{k}_ms": round(pq[k] / 1000, 1) if pq.get(k) else None
+                  for k in _PATH_QUALITY_RTTS},
                **{k: pq.get(k) for k in _PATH_QUALITY_KEYS}}
         if _trace_subscribers:
             row["subscriptions"] = subs.get(id(s), [])
@@ -11889,7 +12464,7 @@ class _Drain:
                     srv.refuse(s)
         logger.info(f"RELAY: draining {len(self.held)} sessions on {why}, "
                     f"GOAWAY {'to ' + self.uri if self.uri else 'to this address'}"
-                    f", up to {self.timeout:g}s")
+                    f", up to {self.timeout:g} s")
         for s in list(self.held):
             s._moqt_session_closed.add_done_callback(partial(self._left, s))
             self._send_away(s, self.timeout)
@@ -11906,7 +12481,7 @@ class _Drain:
         try:
             session.drain()
             if not session._goaway_sent:
-                session.goaway(self.uri, timeout=int(timeout * 1000))
+                session.goaway(self.uri, timeout=timeout)
         except Exception:
             logger.debug("RELAY: GOAWAY failed", exc_info=True)
 
@@ -12054,22 +12629,26 @@ def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
 
 def _take_session_analytics(args) -> None:
     """--session-analytics and its settings, for _build_server."""
-    global _session_analytics, _session_analytics_interval
+    global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval < 1:
-        sys.exit("error: --session-analytics-interval must be at least 1")
+    from aiomoqt.media.analytics import report_interval_ms
+    try:
+        report_interval_ms(args.session_analytics_interval)
+    except ValueError:
+        sys.exit("error: --session-analytics-interval must be finite, "
+                 "1 ms or more (rounded to whole ms)")
     _session_analytics = args.session_analytics
-    _session_analytics_interval = args.session_analytics_interval
+    _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
     _collect_sets = args.collect_session_analytics_sets
 
 
 async def main():
-    global _catalog_probe, _pause_after, _lag_limit, _trace_subscribers
+    global _catalog_probe, _pause_after, _max_queue_age_s, _trace_subscribers
     global _upstream_resubscribe
-    global _active_rules, _fanout
+    global _active_rules, _fanout, _fabric_local
     global _draining, _drain_args, _status
     args = parse_args()
     if (args.collect_session_analytics and args.otlp is None
@@ -12089,12 +12668,13 @@ async def main():
     _fanout = args.fanout and not _trace_subscribers
     _catalog_probe = args.catalog_probe
     _active_rules = args.active_tracks
+    _fabric_local = tuple(args.fabric_local)
     if args.pause_after < 0:
         sys.exit("error: --pause-after must be 0 or above")
     _pause_after = args.pause_after
-    if args.lag_limit < 0:
-        sys.exit("error: --lag-limit must be 0 or above")
-    _lag_limit = args.lag_limit
+    if args.max_queue_age < 0:
+        sys.exit("error: --max-queue-age must be 0 or above")
+    _max_queue_age_s = args.max_queue_age / 1000
     _upstream_resubscribe = args.upstream_resubscribe
     if args.startup_hold < 0:
         sys.exit("error: --startup-hold must be 0 or above")
@@ -12124,6 +12704,7 @@ async def main():
         except OSError as e:
             sys.exit(f"error: --control {args.control}: {e.strerror or e}")
     logger.info(f"RELAY: start {_versions_line()} pid {os.getpid()}")
+    _log_config_ignored(args)
     if _fanout:
         _log_fanout_on()
 
@@ -12265,6 +12846,8 @@ async def main():
     if (_session_analytics or _client_reports is not None
             or (_events is not None and _events.reports is not None)):
         _start_analytics_guard()
+    # Admission reads it.
+    _start_loop_lag()
 
     if args.status_dir:
         os.makedirs(args.status_dir, exist_ok=True)
@@ -12301,8 +12884,8 @@ async def main():
         print(f"Listening on {_listen_desc(args.bind)}, UDP port {port} "
               f"({label}, draft-{args.draft})", file=sys.stderr)
     if args.watchdog > 0:
-        print(f"Watchdog: self-probe every {args.watchdog:g}s, exit after "
-              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g}s stall",
+        print(f"Watchdog: self-probe every {args.watchdog:g} s, exit after "
+              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g} s stall",
               file=sys.stderr)
 
     # SIGTERM or SIGINT drains; a second one exits at once.
@@ -12339,6 +12922,7 @@ async def main():
     except asyncio.CancelledError:
         wait = 0
     finally:
+        final = asyncio.ensure_future(_final_report()) if wait else None
         if _fabric is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(_stop_fabric(), 1.0)
@@ -12351,6 +12935,8 @@ async def main():
                                for server in servers))
         for h in handles:
             h.close()
+        if final is not None:
+            await _final_report_done(final)
         logger.info("RELAY: exit")
         _stop_otlp(OTLP_FLUSH_S if wait else 0)
         _stop_records(OTLP_FLUSH_S if wait else 0)

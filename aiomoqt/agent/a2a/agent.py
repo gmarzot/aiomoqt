@@ -1,9 +1,11 @@
 """An A2A agent in a PACE dialog over MoQT: the A2A binding of
-draft-nandakumar-agentproto-pace-01 §8.5, as written, without PACE's
-dialog layer (control operations, generations, invitations, authz).
+draft-nandakumar-agentproto-pace §8.5 (-02 is current; the sections used
+here are unchanged from -01), as written, without PACE's dialog layer
+(control operations, generations, invitations, authz).
 
 Every participant sends SUBSCRIBE_TRACKS for the dialog (§4.1.2) and so
-learns of its peers' tracks. A client publishes each request on its own
+learns of its peers' tracks; one answered with PUBLISH_SKIPPED is
+subscribed explicitly. A client publishes each request on its own
 track, (a2a, request) -- <request-id>; the agent serving it answers on
 (a2a, response) -- <request-id> under its own agent ID and ends that
 track with PUBLISH_DONE. SendMessage is one response object;
@@ -11,7 +13,8 @@ SendStreamingMessage is the stream of them (§5.5). A task lives on
 (a2a, task) -- <task-id>: each update is a group whose Object 0 is the
 whole Task and whose Object 1 is the update event, so GetTask is a FETCH
 of the latest group and SubscribeToTask a SUBSCRIBE with a fill.
-Payloads are A2A JSON-RPC 2.0 messages and A2A objects unchanged.
+Payloads are A2A JSON-RPC 2.0 messages and A2A objects unchanged; each
+Message sent carries the dialog reference in its metadata (§8.1).
 
 Alpha: no API stability promise, and no other A2A-over-MoQT
 implementation exists to interoperate with.
@@ -59,8 +62,15 @@ _LOCATION_FILTER = D20ParamType.LOCATION_FILTER
 _RENDEZVOUS_TIMEOUT = 0x04
 RENDEZVOUS_MS = 30_000
 DEFAULT_TIMEOUT_S = 60.0
+# PACE §5.3 tiers (§8.5), publisher and subscriber priority alike:
+# Interactive (64-95) for requests and responses, Standard Operations
+# (96-127) for task updates.
+PRIORITY_EXCHANGE = 80
+PRIORITY_TASK = 112
 # Longest wait for a response's streams after its PUBLISH_DONE.
 DONE_GRACE_S = 2.0
+# Metadata key of the dialog reference (§8.1).
+DIALOG_CONTEXT = "org.ietf.agentproto/dialog-context"
 
 Handler = Callable[[Dict[str, Any], "RequestContext"],
                    Awaitable[Optional[Dict[str, Any]]]]
@@ -174,13 +184,14 @@ class RequestContext:
         if self.streaming:
             self._response.put(0, {"jsonrpc": JSONRPC,
                                    "id": self.request.get("id"),
-                                   "result": result})
+                                   "result": self.agent._in_dialog(result)})
 
 
 class _Exchange:
     """A client's view of one request: the response objects in order,
     complete at the final message (SendMessage) or once PUBLISH_DONE and
-    the streams it counts have arrived (SendStreamingMessage)."""
+    the streams it counts, a fill's included, have arrived
+    (SendStreamingMessage)."""
 
     _END = object()
 
@@ -194,10 +205,8 @@ class _Exchange:
         self.queue: asyncio.Queue = asyncio.Queue()
         self._objects: Dict[int, Dict[str, Any]] = {}
         self._next = 0
-        self._streams_ended = 0
-        self._stream_count: Optional[int] = None
         self._closer: Optional[asyncio.Task] = None
-        self._progress = asyncio.Event()
+        self._received = asyncio.Event()
 
     @property
     def next_missing(self) -> int:
@@ -215,30 +224,17 @@ class _Exchange:
         while self._next in self._objects:
             self.queue.put_nowait(self._objects[self._next])
             self._next += 1
-        self._progress.set()
 
-    def stream_ended(self, *_args, **_kw) -> None:
-        self._streams_ended += 1
-        self._progress.set()
-
-    def publish_done(self, msg: Any) -> None:
-        self._stream_count = getattr(msg, "stream_count", None)
+    def publish_done(self, session: Any, msg: Any) -> None:
         if self._closer is None:
+            session._when_received(msg, self._received.set)
             self._closer = asyncio.ensure_future(self._close())
 
     async def _close(self) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + DONE_GRACE_S
-        while (self._stream_count is not None
-               and self._streams_ended < self._stream_count):
-            self._progress.clear()
-            left = deadline - loop.time()
-            if left <= 0:
-                break
-            try:
-                await asyncio.wait_for(self._progress.wait(), left)
-            except (asyncio.TimeoutError, TimeoutError):
-                break
+        try:
+            await asyncio.wait_for(self._received.wait(), DONE_GRACE_S)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
         self.queue.put_nowait(self._END)
         if self.call is not None:
             self.call.fail(A2aError("response ended without a result"))
@@ -272,7 +268,8 @@ class A2aAgent:
         """Join the dialog's tracks: SUBSCRIBE_TRACKS on its prefix."""
         require_draft(self.session)
         self.session.register_publish_route(self.prefix, self._on_publish)
-        await self.session.subscribe_tracks(self.prefix, wait_response=True)
+        await self.session.subscribe_tracks(self.prefix, wait_response=True,
+                                            on_skipped=self._on_skipped)
 
     def close(self) -> None:
         self.session.unregister_publish_route(self.prefix)
@@ -283,16 +280,32 @@ class A2aAgent:
 
     # -- client side ------------------------------------------------
 
+    def _in_dialog(self, holder: Dict[str, Any]) -> Dict[str, Any]:
+        """`holder` (request params or a result) with the dialog reference
+        in its Message's metadata (§8.1), on a copy; a reference already
+        there is kept. Generation 0: there is no ctrl track to read a
+        later one from."""
+        message = holder.get("message")
+        if not isinstance(message, dict):
+            return holder
+        metadata = message.get("metadata")
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata.setdefault(DIALOG_CONTEXT, {
+            "dialog_id": self.dialog_id.decode(errors="replace"),
+            "generation": 0})
+        return dict(holder, message=dict(message, metadata=metadata))
+
     def _request(self, method: str, params: Dict[str, Any]
                  ) -> Dict[str, Any]:
         self._next_id += 1
         return {"jsonrpc": JSONRPC, "id": self._next_id, "method": method,
-                "params": params}
+                "params": self._in_dialog(params)}
 
     async def _send(self, request: Dict[str, Any]) -> _Exchange:
         rid = uuid.uuid4().hex.encode()
         ns, name = full_name(self.dialog_id, self.agent_id, REQUEST, rid)
-        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms)
+        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_EXCHANGE)
         ex = _Exchange(request, rid, track)
         self._exchanges[rid] = ex
         track.put(0, request)
@@ -358,7 +371,7 @@ class A2aAgent:
             if largest is None:
                 raise A2aError(f"task {task_id!r} has no state")
             ok = await session.fetch(
-                ns, name,
+                ns, name, subscriber_priority=PRIORITY_TASK,
                 location_filter=LocationFilter.absolute(
                     largest[0], 0, largest[0]),
                 on_object=lambda obj, *_: got.__setitem__(
@@ -383,7 +396,8 @@ class A2aAgent:
         live: asyncio.Queue = asyncio.Queue()
         filled: Dict[Tuple[int, int], bytes] = {}
         msg = session.subscribe(
-            ns, name, location_filter=LocationFilter.next_object(),
+            ns, name, priority=PRIORITY_TASK,
+            location_filter=LocationFilter.next_object(),
             parameters={_FILL: {_LOCATION_FILTER: LocationFilter.relative(1)},
                         _RENDEZVOUS_TIMEOUT: RENDEZVOUS_MS},
             on_object=lambda obj, _n, _ts, group, _sg: live.put_nowait(
@@ -454,28 +468,75 @@ class A2aAgent:
                                 RequestErrorCode.NOT_SUPPORTED,
                                 "track not taken")
 
+    async def _on_skipped(self, ns: Tuple[bytes, ...], name: bytes) -> None:
+        """A request or response track the relay will not PUBLISH is
+        subscribed explicitly and taken as a PUBLISHed one."""
+        session = self.session
+        where = parse(self.dialog_id, ns, name)
+        if where is None or where.agent_id == self.agent_id:
+            return
+        if where.category == RESPONSE and where.name in self._exchanges:
+            ex = self._exchanges[where.name]
+            live, filled = self._response_handlers(ex)
+            msg = session.subscribe(
+                ns, name, priority=PRIORITY_EXCHANGE,
+                location_filter=LocationFilter.next_object(),
+                parameters={
+                    _FILL: {_LOCATION_FILTER: LocationFilter.absolute(
+                        0, ex.next_missing)},
+                    _RENDEZVOUS_TIMEOUT: RENDEZVOUS_MS},
+                on_object=live,
+                on_done=lambda done: ex.publish_done(session, done),
+                wait_response=False)
+            session.register_fetch_object_handler(msg.request_id, filled)
+            waiting = session._await_routed(msg.request_id)
+        elif where.category == REQUEST and self.handler is not None:
+            # From group 0: the relay's cache holds the request.
+            waiting = session.subscribe(
+                ns, name, priority=PRIORITY_EXCHANGE,
+                location_filter=LocationFilter.absolute(0),
+                on_object=self._request_handler(where.agent_id, where.name),
+                wait_response=True)
+        else:
+            return
+        try:
+            await waiting
+        except MOQTRequestError as exc:
+            logger.warning(f"A2A: SUBSCRIBE to skipped "
+                           f"{where.category.decode()} track refused: {exc}")
+
+    @staticmethod
+    def _response_handlers(ex: _Exchange) -> Tuple[Callable, Callable]:
+        """(subscription, fill) object handlers feeding `ex`."""
+        def live(obj, _n, _ts, _g, _sg):
+            ex.feed(obj.object_id, obj.payload or b"")
+
+        def filled(obj, *_):
+            ex.feed(obj.object_id, obj.payload or b"")
+        return live, filled
+
     def _accept_response(self, msg: Any, rid: bytes) -> None:
         session = self.session
         ex = self._exchanges[rid]
-        session.register_stream_end_handler(msg.track_alias,
-                                            ex.stream_ended)
+        live, filled = self._response_handlers(ex)
         accept_publish(
-            session, msg,
-            lambda obj, _n, _ts, _g, _sg: ex.feed(obj.object_id,
-                                                  obj.payload or b""),
-            on_done=ex.publish_done)
+            session, msg, live, priority=PRIORITY_EXCHANGE,
+            on_done=lambda done: ex.publish_done(session, done))
         # What the server sent before this PUBLISH_OK took effect.
         upd = session.request_update(msg.request_id, parameters={
             _FILL: {_LOCATION_FILTER: LocationFilter.absolute(
                 0, ex.next_missing)}})
-        session.register_fetch_object_handler(
-            upd.request_id,
-            lambda obj, *_: ex.feed(obj.object_id, obj.payload or b""))
+        session.register_fetch_object_handler(upd.request_id, filled)
 
     def _accept_request(self, msg: Any, peer: bytes, rid: bytes) -> None:
-        session = self.session
         cached = getattr(msg, "largest_group_id", None) is not None
+        accept_publish(self.session, msg, self._request_handler(peer, rid),
+                       start_group=0 if cached else None,
+                       priority=PRIORITY_EXCHANGE)
 
+    def _request_handler(self, peer: bytes, rid: bytes) -> Callable:
+        """The object handler of `peer`'s request track `rid`: its Object
+        0 of group 0 is served once."""
         def on_object(obj, _n, _ts, group, _sg):
             if group != 0 or obj.object_id != 0 or not obj.payload:
                 return
@@ -485,8 +546,7 @@ class A2aAgent:
             request = decode(obj.payload)
             if request is not None:
                 asyncio.ensure_future(self._serve(peer, rid, request))
-        accept_publish(session, msg, on_object,
-                       start_group=0 if cached else None)
+        return on_object
 
     # -- server side ------------------------------------------------
 
@@ -495,6 +555,7 @@ class A2aAgent:
         task_id = task_id or uuid.uuid4().hex
         ns, name = full_name(self.dialog_id, self.agent_id, TASK, task_id)
         track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_TASK,
                           mapping=StreamMapping.PER_GROUP)
         task = A2aTask(track, task_id, context_id or uuid.uuid4().hex)
         self.tasks[task_id] = task
@@ -507,7 +568,8 @@ class A2aAgent:
     async def _serve(self, peer: bytes, rid: bytes,
                      request: Dict[str, Any]) -> None:
         ns, name = full_name(self.dialog_id, self.agent_id, RESPONSE, rid)
-        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms)
+        track = PairTrack(self.session, ns, name, retain_ms=self.retain_ms,
+                          priority=PRIORITY_EXCHANGE)
         await track.publish()
         jid = request.get("id")
         ctx = RequestContext(self, peer, request, track)
@@ -520,7 +582,9 @@ class A2aAgent:
                     ctx.emit(result)
             else:
                 track.put(0, {"jsonrpc": JSONRPC, "id": jid,
-                              "result": result})
+                              "result": (self._in_dialog(result)
+                                         if isinstance(result, dict)
+                                         else result)})
         except Exception as exc:
             logger.warning(f"A2A: {request.get('method')} failed: {exc!r}")
             track.put(0, error_response(jid, INTERNAL_ERROR, str(exc)))

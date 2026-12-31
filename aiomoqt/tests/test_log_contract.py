@@ -2,10 +2,13 @@
 outcome and close. Each control message logs at DEBUG once, where it
 crosses the wire; transport plumbing is DEBUG too. A MOQTServer
 quiet_peers session logs nothing below WARNING. Raw QUIC and
-WebTransport."""
+WebTransport. A duration in a log line has a space before its unit."""
+import ast
 import asyncio
 import contextlib
 import logging
+import pathlib
+import re
 
 import pytest
 
@@ -187,6 +190,52 @@ async def test_a_cancel_logs_info_only_while_the_session_is_open(use_quic):
     assert _cancels(records, logging.INFO) == open_info
 
 
+def _left(records, level):
+    return [m for m in records.at(level)
+            if m.startswith("TRACK: ") and " left" in m]
+
+
+@pytest.mark.asyncio
+async def test_request_ends_just_before_a_wt_close_log_under_it():
+    """A WT client ending its request streams just before it closes, as
+    one leaving does: the server logs their cancels and each track's
+    last-subscriber line at DEBUG, under the close line."""
+    port = _BASE_PORT + 8
+    server = _server(port, False)
+    peer = asyncio.get_running_loop().create_future()
+    server.register_session_handler(
+        lambda s: peer.done() or peer.set_result(s))
+    handle = await server.serve()
+    try:
+        with _captured(logging.DEBUG) as records:
+            client = MOQTClient("localhost", port, path="/", use_quic=False,
+                                verify_tls=False, supported_drafts=18)
+            async with client.connect() as session:
+                await session.client_session_init()
+                pub = await asyncio.wait_for(peer, 5)
+                tracks = []
+                for name in ("a", "b"):
+                    PublishedTrack(pub, namespace="log/contract",
+                                   trackname=name, object_size=100,
+                                   group_size=10, rate=50).attach()
+                    tracks.append(SubscribedTrack(session, "log/contract",
+                                                  name))
+                    await tracks[-1].subscribe(timeout=5)
+                for t in tracks:
+                    t.unsubscribe()
+                await asyncio.sleep(0.02)
+            await _until(lambda: pub._close_err is not None)
+            await asyncio.sleep(pub.REQUEST_END_HOLD_S * 2)
+    finally:
+        handle.close()
+    assert not _cancels(records, logging.INFO), _cancels(records,
+                                                          logging.INFO)
+    assert not _left(records, logging.INFO), _left(records, logging.INFO)
+    assert len(_cancels(records, logging.DEBUG)) >= 2
+    assert _left(records, logging.DEBUG) == [
+        "TRACK: last subscriber left — idling"] * 2
+
+
 @_TRANSPORTS
 @pytest.mark.asyncio
 async def test_trace_shows_a_request_stream_fin_apart_from_its_length(
@@ -204,3 +253,56 @@ async def test_trace_shows_a_request_stream_fin_apart_from_its_length(
     assert [m for m in lines if m.endswith(" FIN")]
     assert [m for m in lines if not m.endswith(" FIN")
             and not m.endswith(" len: 0")]
+
+
+# -- duration text ------------------------------------------------------
+
+_PACKAGE = pathlib.Path(__file__).resolve().parents[1]
+_LOG_CALLS = {"debug", "info", "warning", "warn", "error", "critical",
+              "exception", "log"}
+_UNIT = r"(?:s|ms|us|µs)\b"
+_NUMBER_UNIT = re.compile(r"(?<![\w.%{])\d+(?:\.\d+)?" + _UNIT)
+_FIELD_UNIT = re.compile(r"\{[^{}]*\}" + _UNIT)
+_PERCENT_UNIT = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[dfgie]" + _UNIT)
+
+
+def _no_space_units(node):
+    """The "<number><unit>" spots in a log call's message expression."""
+    if isinstance(node, ast.JoinedStr):
+        prev = None
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                if (isinstance(prev, ast.FormattedValue)
+                        and re.match(_UNIT, v.value)):
+                    yield "{…}" + v.value.split()[0]
+                yield from _NUMBER_UNIT.findall(v.value)
+            prev = v
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield from _NUMBER_UNIT.findall(node.value)
+        yield from _PERCENT_UNIT.findall(node.value)
+        yield from _FIELD_UNIT.findall(node.value)
+    elif isinstance(node, ast.BinOp):
+        yield from _no_space_units(node.left)
+        yield from _no_space_units(node.right)
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+          and node.func.attr == "format"):
+        yield from _no_space_units(node.func.value)
+
+
+def test_log_durations_put_a_space_before_the_unit():
+    """A log line prints a duration as "5 s" or "250 ms", never "5s"."""
+    found = []
+    for path in sorted(_PACKAGE.rglob("*.py")):
+        if "tests" in path.relative_to(_PACKAGE).parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if not (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in _LOG_CALLS
+                    and "log" in ast.unparse(node.func.value).lower()):
+                continue
+            args = node.args[1:] if node.func.attr == "log" else node.args
+            for spot in _no_space_units(args[0]) if args else ():
+                found.append(f"{path.relative_to(_PACKAGE.parent)}:"
+                             f"{node.lineno}: {spot!r}")
+    assert not found, "\n".join(found)

@@ -68,6 +68,15 @@ data_log = get_category_logger("data")
 _LOC_TS_CHARGE = properties_charge({LOC_TIMESTAMP: 0})
 
 
+def _log_left(session, msg: str) -> None:
+    """A subscriber's leave, logged as its session logs request ends."""
+    log_end = getattr(session, '_log_request_end', None)
+    if log_end is None:
+        logger.info(msg)
+    else:
+        log_end(logger, msg)
+
+
 def _largest_object_param(session, largest: tuple) -> dict:
     """LARGEST_OBJECT for a reply: an inline Location at d18, a
     length-prefixed pair of varints at d16."""
@@ -608,6 +617,7 @@ def _drop_cancelled(task: asyncio.Future) -> None:
 def _answered(sub, error=None) -> None:
     """Settle the answer to the subscription's PUBLISH (see answered())."""
     if sub.answer is not None and not sub.answer.done():
+        sub.answered_at = time.monotonic()
         sub.answer.set_result(error)
 
 
@@ -636,7 +646,9 @@ class _Subscription:
                  '_window', 'open_streams', 'end_status', 'senders',
                  'fill_streams', 'fills', 'filling', 'location_filter',
                  'group_order', 'object_timeout', 'subgroup_timeout', 'updated_request',
-                 'priorities', 'tasks', 'answer')
+                 'priorities', 'tasks', 'answer', 'published_at',
+                 'answered_at', 'took_at', 'paused_s', 'paused_at',
+                 'done_status')
 
     def __init__(self, session):
         self.session = session
@@ -688,6 +700,17 @@ class _Subscription:
         # The peer's answer to our latest PUBLISH: None once accepted, else
         # the MOQTRequestError refusing it; see answered().
         self.answer: Optional[asyncio.Future] = None
+        # Monotonic times: our latest PUBLISH sent and answered, and its
+        # request (or the peer's SUBSCRIBE) established; see took().
+        self.published_at: Optional[float] = None
+        self.answered_at: Optional[float] = None
+        self.took_at: Optional[float] = None
+        # Seconds at Forward State 0 since took(), and when the current
+        # pause began.
+        self.paused_s = 0.0
+        self.paused_at: Optional[float] = None
+        # (request ID, status code, reason) of the PUBLISH_DONE we sent.
+        self.done_status: Optional[tuple] = None
 
     @property
     def priority(self) -> int:
@@ -701,8 +724,30 @@ class _Subscription:
 
     @forward.setter
     def forward(self, value) -> None:
+        if self.took_at is not None and bool(value) != bool(self._forward):
+            now = time.monotonic()
+            if value:
+                self.paused_s += now - self.paused_at
+                self.paused_at = None
+            else:
+                self.paused_at = now
         self._forward = value
         self._gate()
+
+    def took(self) -> None:
+        """Its request is established: time paused counts from now."""
+        now = time.monotonic()
+        self.took_at = now
+        self.paused_s = 0.0
+        self.paused_at = None if self._forward else now
+
+    def pause_time(self) -> Optional[float]:
+        """Seconds at Forward State 0 since it was established; None
+        before."""
+        if self.took_at is None:
+            return None
+        at = self.paused_at
+        return self.paused_s + (0.0 if at is None else time.monotonic() - at)
 
     @property
     def generating(self) -> bool:
@@ -1107,6 +1152,11 @@ class PublishedTrack(Track):
         """Its default group order, from its Track Properties (§10.5)."""
         return default_group_order(self.track_properties)
 
+    def group_order_of(self, sub) -> int:
+        """The group order in effect for the peer subscription `sub`: its
+        request's, else the track's default."""
+        return sub.group_order or self._default_order()
+
     def _fill_place(self, session, sub, order: int, start, end, largest,
                     prio: Optional[int] = None, holder=None,
                     fetch: bool = True) -> Optional[FillPlace]:
@@ -1249,6 +1299,24 @@ class PublishedTrack(Track):
                 if sub.delivery is not None and not sub.done:
                     self._send_publish_done(sub.session, status,
                                             reason=reason, sub=sub)
+                    self._hold_priority(sub, release=True)
+            self._unwire()
+
+    def _unwire(self) -> None:
+        """Production is over: drop the callbacks and back references
+        that make the track, its fanout, lanes and deliveries a cycle, so
+        it is freed without a GC pass. Deliveries keep their lanes and
+        counts."""
+        out = self._out
+        if out is not None:
+            out.on_write = out.on_sent = None
+            lanes, out.lanes = out.lanes, []
+            for lane in lanes:
+                lane.release()
+        for sub in self._subs:
+            d = sub.delivery
+            if d is not None:
+                d.passes = d.excludes_end = None
 
     @property
     def track_alias(self) -> int:
@@ -1532,6 +1600,7 @@ class PublishedTrack(Track):
             sub.forward = bool(forward)
             sub.state = TrackState.PUBLISHED
             sub.answer = sess._loop.create_future()
+            sub.published_at, sub.answered_at = time.monotonic(), None
             logger.info(f"TRACK: published {self._log_name} "
                          f"alias={sub.track_alias} forward={forward}")
             if getattr(sess, 'negotiated_draft', 0) >= 18:
@@ -1656,6 +1725,7 @@ class PublishedTrack(Track):
         self._set_priority(sub, msg.request_id, getattr(msg, 'priority', None))
         # An omitted FORWARD means 1 everywhere but REQUEST_UPDATE.
         self._set_forward(sub, 1 if msg.forward is None else msg.forward)
+        sub.took()
         if sub.forward:
             await self._start_generating(session, "PUBLISH_OK", sub=sub)
 
@@ -1677,7 +1747,9 @@ class PublishedTrack(Track):
                 error_code=int(RequestErrorCode.TIMEOUT),
                 reason="no answer to PUBLISH", retry_interval=0) from None
         if error is not None:
-            raise error
+            # A copy: the one kept would take this frame's traceback.
+            raise MOQTRequestError(error.error_code, error.reason,
+                                   error.retry_interval, error.response)
 
     async def _await_publish_reply(self, request_id: int, sub=None):
         """d18: the PUBLISH acceptance arrives as a REQUEST_OK carrying
@@ -1689,7 +1761,8 @@ class PublishedTrack(Track):
             logger.info(f"TRACK: PUBLISH rejected: {e}")
             if e.response is not None:
                 sub.session._unbind_request(request_id)
-            _answered(sub, e)
+            # Its traceback holds this frame, and so the track.
+            _answered(sub, e.with_traceback(None))
             return
         _answered(sub)
         if self._held_by_subscribe(sub, request_id):
@@ -1712,6 +1785,7 @@ class PublishedTrack(Track):
         self._set_priority(sub, request_id, (params or {}).get(
             ParamType.SUBSCRIBER_PRIORITY))
         self._set_forward(sub, forward)
+        sub.took()
         if sub.forward:
             await self._start_generating(sub.session, "PUBLISH_OK",
                                          sub=sub)
@@ -1819,6 +1893,7 @@ class PublishedTrack(Track):
                             session._profile)
         forward = getattr(msg, 'forward', None)
         self._set_forward(sub, 1 if forward is None else forward)
+        sub.took()
         self._start_fill(session, sub, msg, reported)
         if sub.forward:
             sub.joining[msg.request_id] = reported
@@ -1881,7 +1956,7 @@ class PublishedTrack(Track):
                     subscription_filter=sub.location_filter,
                     group_order=sub.group_order or self._default_order(),
                     stream_priority=band(), place=place,
-                    delivery_timeout=timeout / 1000 if timeout else None)
+                    delivery_timeout_ms=timeout or None)
             finally:
                 if hold is not None:
                     hold(holder, None)
@@ -1935,9 +2010,10 @@ class PublishedTrack(Track):
         reply: (start, last, end), each (group, object). `start` and
         `last` bound the objects read from the history, inclusive; `end`
         is FETCH_OK's End Location as the last Object plus one on every
-        draft (object 0, the whole group, at d16 and d18 only). Raise
-        FetchRefused to answer REQUEST_ERROR; any other exception answers
-        INTERNAL_ERROR.
+        draft (object 0, the whole group, at d16 and d18 only). An empty
+        range (d16/d18 End equal to Start) is `end` == `start`, `last`
+        before it: FETCH_OK and no objects. Raise FetchRefused to answer
+        REQUEST_ERROR; any other exception answers INTERNAL_ERROR.
 
         Override to apply your own rules. `msg` carries the negotiated
         draft's fields (session.negotiated_draft); the default resolves
@@ -1966,6 +2042,9 @@ class PublishedTrack(Track):
         end = (msg.end_group or 0, msg.end_object or 0)
         # End Location is the last object plus one; object 0 = whole group.
         last = (end[0], 1 << 62) if end[1] == 0 else (end[0], end[1] - 1)
+        if end == start and end[1]:
+            # §10.12.3: End may equal Start, a range of no objects.
+            return start, last, end
         if last < start:
             raise FetchRefused(RequestErrorCode.INVALID_RANGE,
                                "end before start")
@@ -2005,7 +2084,8 @@ class PublishedTrack(Track):
                 raise FetchRefused(RequestErrorCode.NOT_SUPPORTED,
                                    "track keeps no object history")
             start, last, end = self._fetch_range(session, msg)
-            if start > last:
+            empty = end == start and last < start
+            if start > last and not empty:
                 raise FetchRefused(RequestErrorCode.INVALID_RANGE,
                                    "start after the joining location")
             if session._profile.fetch_location_filter and not end[1]:
@@ -2026,7 +2106,7 @@ class PublishedTrack(Track):
                  else GroupOrder.ASCENDING)
         timed_out = (session._profile.fetch_timed_out_range
                      and D20ParamType.FILL_TIMEOUT in (msg.parameters or {}))
-        objects = self._history.fetch(
+        objects = [] if empty else self._history.fetch(
             start, last, session,
             descending=order == GroupOrder.DESCENDING,
             lost_marker=(FETCH_FLAGS_END_TIMED_OUT if timed_out
@@ -2094,10 +2174,10 @@ class PublishedTrack(Track):
         for task in list(sub.fills):
             task.cancel()
         if sub.subscribers:
-            logger.info(f"TRACK: subscriber {request_id} left, "
-                        f"{len(sub.subscribers)} still subscribed")
+            _log_left(sub.session, f"TRACK: subscriber {request_id} left, "
+                                   f"{len(sub.subscribers)} still subscribed")
             return
-        logger.info("TRACK: last subscriber left — idling")
+        _log_left(sub.session, "TRACK: last subscriber left — idling")
         self._stop_producing(sub)
 
     def _stop_producing(self, sub=None) -> None:
@@ -2134,6 +2214,14 @@ class PublishedTrack(Track):
             return
         for sub in list(self._subs):
             self._end_subscription(sub, SubscribeDoneCode.TRACK_ENDED)
+
+    async def wait_done(self, timeout: float = 0.5) -> None:
+        """Return once each peer's subscription has had its PUBLISH_DONE
+        or never had a request, or `timeout` s on."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not all(
+                s.done or s.request_id is None for s in self._subs):
+            await asyncio.sleep(0.02)
 
     def _range_ended(self, sub) -> None:
         """Production passed the subscription's End Group. From d20 the
@@ -2192,13 +2280,17 @@ class PublishedTrack(Track):
         req_id = sub.subscribe_request_id
         if req_id is None:
             req_id = sub.request_id
+        sub.done_status = (req_id, status_code, reason)
         # Mark terminal regardless: we are ending the track, so refuse
         # any later restart even if there is no valid id to send on.
         if final:
             sub.done = True
+        # Their cancel handlers hold the track; the peer need never cancel.
+        cancels = getattr(session, '_request_cancel_handlers', None) or {}
         for rid in (*sub.subscribers, sub.request_id,
                     sub.subscribe_request_id):
             session._unbind_request(rid)
+            cancels.pop(rid, None)
         if req_id is None:
             return
         # Streams this peer was actually sent, which is the delivery's
@@ -2447,7 +2539,7 @@ class PublishedTrack(Track):
             dur = time.monotonic() - start_time
             logger.info(
                 f"TRACK: datagram generation ended: {self._total_sent} "
-                f"objects, {self._total_bytes} bytes in {dur:.1f}s")
+                f"objects, {self._total_bytes} bytes in {dur:.1f} s")
 
     async def _generate_subgroup(self, session, subgroup_id: int,
                                   track_alias: int, priority: int,
@@ -3233,12 +3325,12 @@ class VideoTrack(PublishedTrack):
 
     def __init__(self, session, namespace: str, trackname: str = 'video',
                  resolution: str = "1080p", fps: float = 30,
-                 gop_pattern: str = "ibp", gop_seconds: float = 1.0,
+                 gop_pattern: str = "ibp", gop_s: float = 1.0,
                  i_frame_size: int = None, p_frame_size: int = None,
                  b_frame_size: int = None, gop_size: int = None,
                  **kwargs):
         # GOP = 1 second of frames by default; gop_size overrides.
-        gop_size = gop_size or int(fps * gop_seconds)
+        gop_size = gop_size or int(fps * gop_s)
 
         profile = self.PROFILES.get(resolution, self.PROFILES["1080p"])
         self.i_frame_size = i_frame_size or profile["i_frame"]

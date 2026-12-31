@@ -15,6 +15,7 @@ import functools
 import sys
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import set_delivery_timeout
 from aiomoqt.types import (ForwardingPreference, MOQTMessageType,
                            SetupParamType)
 from aiomoqt.track import PublishedTrack, VideoTrack
@@ -96,6 +97,7 @@ The URL scheme selects the transport:
     _cli.add_session(parser)
     _cli.add_timestamps(parser)
     _cli.add_fetch_history(parser)
+    _cli.add_publisher_delivery_timeout(parser)
     pub_mode = parser.add_mutually_exclusive_group()
     pub_mode.add_argument('--pub-ns', action='store_true',
                           help='Flow A: PUB_NS only, wait for SUBSCRIBE '
@@ -170,6 +172,7 @@ The URL scheme selects the transport:
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
+    _cli.check_delivery_timeout(parser, args)
     _cli.check_side_tracks(parser, args)
     _cli.check_video(parser, args)
     _cli.check_datagram(parser, args)
@@ -209,7 +212,7 @@ def _side_tracks(session, args):
             auth_token=args.auth_token.encode() or None,
             timestamps=args.timestamps,
         )
-        tracks.append(t)
+        tracks.append(set_delivery_timeout(t, args.delivery_timeout))
     return tracks
 
 
@@ -354,6 +357,7 @@ async def run(args):
                     timestamps=args.timestamps,
                     fetch_history_bytes=args.fetch_history,
                 )
+            set_delivery_timeout(track, args.delivery_timeout)
             if args.prefill:
                 track.prefill(args.prefill)
             await track.publish(
@@ -381,6 +385,7 @@ async def run(args):
                     auth_token=args.auth_token.encode() or None,
                     timestamps=args.timestamps,
                 )
+                set_delivery_timeout(second, args.delivery_timeout)
                 await second.publish(forward=args.forward)
             loop = asyncio.get_running_loop()
             if args.goaway_after is not None:
@@ -398,6 +403,9 @@ async def run(args):
             if not await wait_cond_timeout(
                     track.wait_closed(), timeout=args.duration):
                 print(f"\n  Duration {args.duration}s reached.")
+        except asyncio.CancelledError:
+            # Ctrl-C or SIGTERM (cli.run): close and print the totals.
+            print("\n  Interrupted.")
         except Exception as e:
             print(f"  Error: {e}")
             failed = True
@@ -411,7 +419,7 @@ async def run(args):
 def cli():
     """Console entry point (moq-pub-bench)."""
     try:
-        sys.exit(_cli.run(run(parse_args())))
+        sys.exit(_cli.run(run(parse_args()), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 

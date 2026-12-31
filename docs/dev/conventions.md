@@ -17,6 +17,16 @@ Entry points run their coroutine with `cli.run`, not `asyncio.run`: Ctrl-C cance
 task from the event loop, between callbacks (`test_cli_run.py`). Tools that install their own
 SIGINT handler are listed there.
 
+**Time units.** Latency budgets and thresholds (delivery timeouts, playout deadlines, latency
+SLAs) are integer milliseconds; operator timers and intervals are fractional seconds; run
+lengths (`-t`) are integer seconds. A duration flag's metavar is `MS` or `SECONDS`, nothing else
+(`test_cli_grid.py`). JSON fields and constants carry a unit suffix (`rtt_ms`, `uptime_s`,
+`STATUS_INTERVAL_S`), and so do public keywords (`repair_ms`, `grace_s`), except
+`timeout=`/`interval=` and names ending in `_timeout`/`_interval`, which are float seconds
+(`test_api_time_units.py`). A wire or draft-defined name keeps the draft's unit
+(`object_delivery_timeout`, `retry_interval`, `reportInterval`). Log lines put a space before
+the unit, `5 s`, `250 ms` (`test_log_contract.py`).
+
 **Fan-out layering.** Peer mechanics live in `PublishedTrack` and `aiomoqt/delivery.py`.
 Packagers under `aiomoqt/media/` only package and number objects; `broadcast.py` is the single
 exempt composer. `test_packaging_does_not_know_about_peers` greps the media tree for
@@ -95,8 +105,8 @@ Tests (`test_mcp_*.py`) run every case over raw QUIC and WT at d20 and d22. aiom
 not enforce §9 client-scope isolation; docs say so.
 
 **A2A over MoQT (alpha).** `aiomoqt/agent/a2a/` follows the A2A binding of
-draft-nandakumar-agentproto-pace-01 §8.5 (PACE cites MoQT d23; we run it on d20 and d22),
-reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
+draft-nandakumar-agentproto-pace §8.5 (-02 is current; the sections we implement are unchanged
+from -01, which cites MoQT d23; we run it on d20 and d22), reusing the MCP pair tracks; PACE's dialog layer is out. No other implementation exists to test
 against, so docs say alpha and experimental. `examples/a2a_example.py` is on the grid.
 `test_a2a_relay.py` runs the relay with `--active-tracks` for task tracks.
 

@@ -229,11 +229,16 @@ async def test_ending_the_fanouts_leaves_every_viewer_on_its_lane():
 async def test_in_step(state, in_step):
     """For group 5: nothing outstanding but live items of earlier groups,
     and no byte bound."""
-    lane = SendLane(SimpleNamespace(session=None), max_bytes=0)
+    lane = SendLane(SimpleNamespace(session=None, tx_queued=lambda _f=None: 0))
+    for item in state.pop("items", ()):
+        if item[0].__class__ is str:
+            lane._put(item)
+        else:
+            lane.offer((*item, None, 0, b"", None, False, None, False))
+    lane.bound = 0
     for name, value in state.items():
         setattr(lane, name, value)
     assert lane.in_step(5) is in_step
-    lane.items = []
     lane.stop()
     await asyncio.sleep(0)
 
@@ -247,3 +252,122 @@ async def test_cool_needs_a_deadline():
     assert not lane.in_step(0)
     lane.stop()
     await asyncio.sleep(0)
+
+
+# -- membership costs ---------------------------------------------------
+
+class _Ready:
+    """A lane for the membership checks: in step when `ready`."""
+
+    on_idle = None
+
+    def __init__(self, session):
+        self.session = session
+        self.ready = self.idle = False
+
+    def in_step(self, _gid):
+        return self.ready
+
+
+class _Members(FanoutTrack):
+    """`n` subscribers, candidates of `fanouts` subgroup fanouts; counts
+    the join checks of each."""
+
+    key = ((b"ns",), b"m")
+
+    def __init__(self, n, fanouts=3):
+        super().__init__()
+        self._streams = {}
+        self._objects_out = self._bytes_out = 0
+        self.checked = {}
+        self.downstream = [self.viewer() for _ in range(n)]
+        for g in range(fanouts):
+            self._fanout_form((g, 0), list(self.downstream))
+
+    @staticmethod
+    def viewer():
+        session = SimpleNamespace()
+        return SimpleNamespace(session=session, lane=_Ready(session))
+
+    def _fanout_ready(self, d, loc, key):
+        self.checked[id(d)] = self.checked.get(id(d), 0) + 1
+        return super()._fanout_ready(d, loc, key)
+
+
+def _per_call(fn, calls):
+    best = float("inf")
+    for r in range(5):
+        t = time.perf_counter()
+        for i in range(calls):
+            fn(r * calls + i)
+        best = min(best, (time.perf_counter() - t) / calls)
+    return best
+
+
+async def test_a_session_leaves_at_the_same_cost_however_many_wait():
+    cost = {}
+    for n in (10, 10_000):
+        track = _Members(n)
+        ds = track.downstream
+        cost[n] = _per_call(
+            lambda i: track._fanout_leave_session(id(ds[i].session), "left"),
+            2)
+        assert all(len(fo.pending) == n - 10 for fo in track._fanouts.values())
+    assert cost[10_000] < 5 * cost[10] + 20e-6, cost
+
+
+async def test_a_join_check_costs_the_same_however_many_wait():
+    """Candidates whose lanes are busy: checked once, then not until their
+    lane goes idle."""
+    cost = {}
+    for n in (10, 10_000):
+        track = _Members(n, fanouts=1)
+        fo = track._fanouts[(0, 0)]
+        track._fanout_join(fo, (0, 1))
+        assert len(fo.pending) == n
+        cost[n] = _per_call(lambda i: track._fanout_join(fo, (0, 2 + i)), 20)
+    assert cost[10_000] < 5 * cost[10] + 20e-6, cost
+
+
+async def test_a_new_viewer_costs_the_fanouts_the_same_however_many_watch():
+    cost = {}
+    for n in (10, 10_000):
+        track = _Members(n, fanouts=1)
+        fo = track._fanouts[(0, 0)]
+        fo.pending.clear()
+        track._fanout_next_object((0, 1), (0, 0), b"x", None, None, {}, False)
+
+        def join(i):
+            d = track.viewer()
+            track.downstream.append(d)
+            track._fanout_ds_changed(added=d)
+            track._fanout_next_object((0, 2 + i), (0, 0), b"x", None, None,
+                                      {}, False)
+        cost[n] = _per_call(join, 20)
+        assert len(fo.outsiders) == n + 100
+    assert cost[10_000] < 5 * cost[10] + 20e-6, cost
+
+
+async def test_a_waiting_candidate_is_checked_after_its_lane_goes_idle():
+    track = _Members(3, fanouts=1)
+    fo = track._fanouts[(0, 0)]
+    a, b, c = track.downstream
+    track._fanout_join(fo, (0, 1))
+    track._fanout_join(fo, (0, 2))
+    assert track.checked == {id(a): 1, id(b): 1, id(c): 1}
+    # a's lane drains, idle and not in step: dropped at the next object.
+    a.lane.idle = True
+    a.lane.on_idle(a.lane)
+    track._fanout_join(fo, (0, 3))
+    assert track.checked[id(a)] == 2 and id(a) not in fo.pending
+    assert track.checked[id(b)] == 1 and id(b) in fo.pending
+    # b leaves: no longer a candidate, and nothing left armed for it.
+    track._fanout_leave_session(id(b.session), "left")
+    b.lane.on_idle(b.lane)
+    track._fanout_join(fo, (0, 4))
+    assert list(fo.pending) == [id(c)] and track.checked[id(b)] == 1
+    # A viewer gone from downstream is no candidate either.
+    track._fanout_sync(fo)
+    track.downstream.remove(c)
+    track._fanout_ds_changed(removed=(c,))
+    assert not fo.pending and fo.ver == track._ds_ver

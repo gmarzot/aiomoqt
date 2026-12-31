@@ -1,9 +1,9 @@
 """aiomoqt-relay telemetry sample: one walk of the relay's tracks, their
 downstreams and lanes, sessions, namespaces, upstream and moq-fabric links
 per tick, sliced, into flat fixed records. status.json, sessions.json, the
---otlp Metric Reports, the `.session/analytics` subscription sets, the
-analytics load guard and --records-file's metrics are built from the latest
-sample.
+--otlp Metric Reports, the `.session/analytics` track and subscription
+sets, the analytics load guard and --records-file's metrics are built from
+the latest sample.
 
 Records are tuples of plain numbers. Sessions are keyed by id(session), each
 record carrying the relay's session number (None for one it does not list,
@@ -17,9 +17,10 @@ import asyncio
 import itertools
 import time
 import weakref
-from typing import (Any, Awaitable, Callable, Dict, List, NamedTuple,
-                    Optional, Tuple)
+from typing import (Any, Awaitable, Callable, Dict, Iterator, List,
+                    NamedTuple, Optional, Tuple)
 
+from aiomoqt.session_metrics import refresh_path_stats
 from aiomoqt.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -186,7 +187,7 @@ class TrackRec(NamedTuple):
     fetch_upstream_bytes: int = 0
     largest: Optional[tuple] = None
     cache_groups: int = 0
-    cache_seconds: float = 0.0
+    cache_s: float = 0.0
     cache_bytes: int = 0
     feeds: tuple = ()               # FEED_KEYS rows
 
@@ -259,8 +260,8 @@ class Sample:
     """One tick's records."""
 
     __slots__ = ("seq", "t", "wall", "sessions", "tracks", "subs", "held",
-                 "index", "by_session", "spaces", "links", "gone", "ended",
-                 "relay", "health")
+                 "index", "by_session", "fed", "spaces", "links", "gone",
+                 "ended", "relay", "health", "fabric_queued")
 
     def __init__(self, t: float = 0.0, wall: float = 0.0) -> None:
         self.seq = 0
@@ -276,6 +277,8 @@ class Sample:
         # sid -> its downstreams in its own order, for sessions served
         # `.session/analytics`.
         self.by_session: Dict[int, List[DownRec]] = {}
+        # sid -> the tracks fed by its requests, for those sessions.
+        self.fed: Dict[int, List[TrackRec]] = {}
         self.spaces: List[NsRec] = []
         self.links: List[LinkRec] = []
         # ident -> a track gone from the table that still lives.
@@ -285,6 +288,9 @@ class Sample:
         self.ended: Dict[int, SessionRec] = {}
         self.relay = RelayRec()
         self.health = HealthRec()
+        # Payload queued toward moq-fabric sessions; None past a lane's
+        # scan limit or not read.
+        self.fabric_queued: Optional[int] = 0
 
 
 class _Want(NamedTuple):
@@ -390,6 +396,8 @@ class RelaySampler:
                    wall: Optional[float] = None, full: bool = False) -> Sample:
         """A sample, letting the loop in every SLICE_S."""
         want = _ALL if full else self._want()
+        if want.paths:
+            await refresh_path_stats(self._path_sessions())
         s = self._begin(now, wall)
         clock = time.monotonic
         until = clock() + SLICE_S
@@ -398,6 +406,17 @@ class RelaySampler:
                 await asyncio.sleep(0)
                 until = clock() + SLICE_S
         return self._finish(s, want)
+
+    def _path_sessions(self) -> Iterator[Any]:
+        """The sessions whose path figures a sample reads."""
+        R = self.relay
+        for info in list(R._sessions.values()):
+            sess = info["session"]
+            if R._session_live(sess) and not R._internal_session(info):
+                yield sess
+        for x in list(R._upstreams):
+            if R._session_live(x):
+                yield x
 
     async def run(self, after: Optional[Callable] = None) -> None:
         """Tick every STATUS_INTERVAL_S, awaiting after(sample), then each
@@ -552,6 +571,11 @@ class RelaySampler:
                 b = t.sent(ln.d)[1]
                 relay_out += b
                 link_tx[ln.link] = link_tx.get(ln.link, 0) + b
+                if ln.link[0] == "fabric":
+                    q = R._queued_payload(ln) if want.queued else None
+                    s.fabric_queued = (None if q is None
+                                       or s.fabric_queued is None
+                                       else s.fabric_queued + q)
         owner = R._track_owner(t)
         osid = None
         if owner is not None:
@@ -562,7 +586,7 @@ class RelaySampler:
                 self._link_rx[link] = (self._link_rx.get(link, 0)
                                        + t._bytes_in - (p[4] if p else 0))
         fed = feed_sid = feed_rid = None
-        if want.reports:
+        if want.reports or want.analytics:
             fed = R._fabric_fed(t)
             feed = R._upstream_request(t)
             if feed is not None:
@@ -595,18 +619,21 @@ class RelaySampler:
         paths = want.paths
         sessions = s.sessions
         served = []
+        # sid -> N of its `.session/analytics` set ids.
+        served_n: Dict[int, Any] = {}
         for info in list(R._sessions.values()):
             sess = info["session"]
             if R._session_live(sess) and not R._internal_session(info):
                 sessions[id(sess)] = self._session(sess, info, True, paths)
-                if want.analytics and getattr(
-                        sess, "_analytics_track", None) is not None:
+                track = (getattr(sess, "_analytics_track", None)
+                         if want.analytics else None)
+                if track is not None:
                     served.append(sess)
+                    served_n[id(sess)] = track.n
             yield
         held, subs = s.held, s.subs
         index = s.index if want.reports else None
         by_obj: Optional[dict] = {} if served else None
-        served_ids = {id(x) for x in served}
         queued = want.queued
         names, known = {}, self._names
         seen: Optional[dict] = {} if want.reports else None
@@ -624,9 +651,7 @@ class RelaySampler:
                 sid = id(sess)
                 held[sid] = held.get(sid, 0) + 1
                 srec = sessions.get(sid) or self._met(s, sess, paths)
-                rec = self.down(d, t, key, srec.n,
-                                srec.report_n if sid in served_ids
-                                else None,
+                rec = self.down(d, t, key, srec.n, served_n.get(sid),
                                 queued, now)
                 if rec.forward:
                     forwarding += 1
@@ -638,8 +663,11 @@ class RelaySampler:
                 if i & 63 == 63:
                     yield
             nm = names[key] = known.get(key) or names_of(key)
-            s.tracks[key] = self._track(s, t, key, nm, first, len(downs),
-                                        forwarding, want, now)
+            rec = s.tracks[key] = self._track(s, t, key, nm, first,
+                                              len(downs), forwarding, want,
+                                              now)
+            if rec.feed_sid in served_n:
+                s.fed.setdefault(rec.feed_sid, []).append(rec)
             if seen is not None:
                 seen[id(t)] = (weakref.ref(t), key)
             yield
@@ -653,7 +681,7 @@ class RelaySampler:
                 rec = by_obj.get(id(d))
                 if rec is None:
                     rec = self.down(d, R._tracks.get(d.key), d.key, srec.n,
-                                    srec.report_n)
+                                    served_n[id(sess)])
                 own.append(rec)
             s.by_session[id(sess)] = own
             yield

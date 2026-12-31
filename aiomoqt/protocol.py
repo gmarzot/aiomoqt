@@ -4,6 +4,7 @@ import copy
 import functools
 import inspect
 import logging
+import ssl
 import time
 from asyncio import Future
 from collections import OrderedDict, deque
@@ -76,7 +77,8 @@ from aiopquic.asyncio.webtransport import (
 
 if TYPE_CHECKING:
     from .delivery import FillPlace
-    from .session_analytics import ReportCollector, SessionAnalytics
+    from .session_analytics import (FinalDelivery, ReportCollector,
+                                    SessionAnalytics)
 
 USER_AGENT = f"aiomoqt/{version('aiomoqt')}"
 
@@ -422,11 +424,36 @@ def _log_safe_reason(reason: Any) -> str:
         "ascii", "backslashreplace").decode()
 
 
+# What the client sent in its handshake: (label, transport attribute).
+_CLIENT_FIELDS = (("offered", "offered_protocols"), ("offered", "offered_alpns"),
+                  ("origin", "origin"), ("authority", "authority"),
+                  ("path", "path"), ("sni", "sni"))
+
+
+def _client_supplied(transport: Any) -> Tuple[Tuple[str, str], ...]:
+    """The handshake values the transport reports for its peer."""
+    out = []
+    for label, attr in _CLIENT_FIELDS:
+        value = getattr(transport, attr, None)
+        if not value:
+            continue
+        if isinstance(value, (list, tuple)):
+            value = ",".join(str(v) for v in value)
+        elif attr == "path":
+            value = without_query(str(value))
+        out.append((label, str(value)))
+    return tuple(out)
+
+
 def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
                 transmit: bool, kind: Optional[str], local: Optional[str],
                 addr: Optional[Tuple[str, int]], before_setup: bool,
-                is_wt: bool, remote_role: str) -> str:
-    """A session's close line, from the state captured at close."""
+                is_wt: bool, remote_role: str,
+                agreed: Optional[str] = None,
+                client: Tuple[Tuple[str, str], ...] = ()) -> str:
+    """A session's close line, from the state captured at close. Before
+    setup it names the transport, the protocol the handshake agreed and
+    what the client sent."""
     if local:
         label = local
     elif code is None:
@@ -455,7 +482,12 @@ def _close_line(error_code: Any, code: Optional[int], reason_phrase: str,
         host = f"[{addr[0]}]" if ":" in addr[0] else addr[0]
         msg += f" {prep} {host}:{addr[1]}"
     if before_setup:
-        msg += ", before MoQT setup"
+        if is_wt:
+            via = f"WT, WT-Protocol {agreed}" if agreed else "WT, no WT-Protocol"
+        else:
+            via = f"raw QUIC, ALPN {agreed}" if agreed else "raw QUIC, no ALPN"
+        via += "".join(f"; {label} {value}" for label, value in client)
+        msg += f", before MoQT setup ({_log_safe_reason(via)})"
     if reason_phrase:
         msg += f"; reason: {_log_safe_reason(reason_phrase)}"
     return msg
@@ -516,6 +548,16 @@ class _MOQTSessionMixin:
     # once refused, not offered again.
     _analytics_offer: Any = None
     _analytics_refused = False
+    # Client: our reports at the collection point the server's report
+    # request names (a session_analytics.CollectorReports).
+    _analytics_remote: Any = None
+    # A request naming a collection point was not followed: logged once.
+    _remote_declined = False
+    # end_analytics() ran: the server's requests are no longer followed.
+    _analytics_ended = False
+    # The next `sequence` of this end's reports about the session, on
+    # `.session/analytics` or at a collection point.
+    _analytics_next = 0
     # Admission refused the session: its close line is DEBUG.
     _admission_refused = False
     # We sent a GOAWAY; a second one is a protocol violation (§10.4).
@@ -534,8 +576,13 @@ class _MOQTSessionMixin:
     request_stats: Optional[RequestStats] = None
     # The peer's address, kept for close lines once the transport is gone.
     _peer_addr: Optional[Tuple[str, int]] = None
-    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP. Never log it.
+    # The ALPN (raw QUIC) or WT-Protocol (WebTransport) the handshake agreed.
+    _agreed_protocol: Optional[str] = None
+    # SESSION_UID, the 64-bit integer in the server's d18+ SETUP or,
+    # without one there, in its `.session/analytics` reports. Never log it.
     session_uid: Optional[int] = None
+    # The reporter id of the server's `.session/analytics` reports.
+    peer_reporter_id: Optional[str] = None
     # Behind the report_request property.
     _report_request: Optional[Dict[str, Any]] = None
     # The peer's latest `reportRequest`, for this end's analytics track.
@@ -546,6 +593,13 @@ class _MOQTSessionMixin:
     goaways_received = 0
     # When MoQT setup completed, ms since the epoch.
     started_at: Optional[int] = None
+    # Seconds from the connection's start (monotonic _connect_started) to
+    # MoQT setup complete.
+    setup_time: Optional[float] = None
+    _connect_started: Optional[float] = None
+    # The session's N in this end's Metric Report set ids, once given
+    # (session_analytics.SessionNumbers).
+    analytics_number: Optional[int] = None
     # Track alias -> callback() at the first object delivered to its
     # handler; see _on_first_object().
     _first_object_hooks: Optional[Dict[int, Callable]] = None
@@ -586,7 +640,8 @@ class _MOQTSessionMixin:
     def report_request(self, request: Optional[Dict[str, Any]]) -> None:
         self._report_request = request
         if (request is None and self._analytics_offer is not None
-                and self.peer_report_request is None):
+                and self.peer_report_request is None
+                and not self._analytics_ended):
             self._end_analytics_offer("our session analytics request cleared")
 
     def set_peer_report_request(self, request: Any) -> bool:
@@ -636,6 +691,7 @@ class _MOQTSessionMixin:
 
     def __init__(self, *args, session: 'MOQTPeer', **kwargs):
         super().__init__(*args, **kwargs)
+        self._connect_started = time.monotonic()
         self._session: MOQTPeer = session  # backref to session object with config
         if getattr(session, 'admission', None) is not None:
             self._admit_request = _ADMISSION_PENDING
@@ -1320,6 +1376,13 @@ class _MOQTSessionMixin:
             if rid is not None:
                 self._loop.create_task(self._offer_track(rid, track))
 
+    def _detach_track(self, track) -> None:
+        """Free the track's full name for another track, once it has
+        ended here."""
+        key = self._track_key(track.namespace, track.trackname)
+        if self._published_tracks.get(key) is track:
+            del self._published_tracks[key]
+
     def _serves_metrics(self, ns, name) -> bool:
         """True for the metrics track's name when this session serves it:
         the feature is on and `.session` is reserved (d18+)."""
@@ -1409,15 +1472,27 @@ class _MOQTSessionMixin:
         return on_object
 
     def _peer_report(self, payload) -> None:
-        """Follow the `reportRequest` in one of the server's reports."""
-        from .session_analytics import NO_REQUEST, report_request
-        request = report_request(bytes(payload))
+        """Follow the `reportRequest` in one of the server's reports; take
+        its reporter id and the session UID while unknown."""
+        from .session_analytics import (NO_REQUEST, report_reporter_id,
+                                        report_request, report_session_uid)
+        body = bytes(payload)
+        if self.peer_reporter_id is None:
+            self.peer_reporter_id = report_reporter_id(body)
+        if self.session_uid is None:
+            self.session_uid = report_session_uid(body)
+        request = report_request(body)
         before = self.peer_report_request
-        if request is NO_REQUEST or not self.set_peer_report_request(request):
+        if (request is NO_REQUEST or self._analytics_ended
+                or not self.set_peer_report_request(request)):
             return
         asked = self.peer_report_request
         offer = self._analytics_offer
+        remote = self._analytics_remote
         if asked is None:
+            if remote is not None:
+                self._end_remote_reports("session analytics request "
+                                         "withdrawn")
             # {}: the server no longer asks. Our own request keeps the
             # PUBLISH, its reports without metric sets.
             if offer is None:
@@ -1429,24 +1504,153 @@ class _MOQTSessionMixin:
                 control_log.info("MOQT: session analytics request withdrawn, "
                                  "our PUBLISH carries only our request")
             return
+        sequence = 0
+        if "connectionURI" in asked or "connectionUri" in asked:
+            if self._report_at_collector(asked):
+                return
+        elif remote is not None:
+            if remote.redirected and remote.request == asked:
+                return
+            sequence = self._end_remote_reports(
+                "session analytics asked for on the session")
         if offer is not None:
             if before is None:
                 control_log.info("MOQT: session analytics asked for again, "
                                  "our PUBLISH carries them")
             return
-        if (self._analytics_refused
-                or "connectionURI" in asked or "connectionUri" in asked
-                or self._moqt_session_closed.done()):
+        if self._analytics_refused or self._moqt_session_closed.done():
             return
         from .session_analytics import ANALYTICS_NAME, AnalyticsOffer
         if (Subscribe, ANALYTICS_NAME) in self._peer_requests.values():
             # The server's SUBSCRIBE takes the reports.
             return
         offer = self._analytics_offer = AnalyticsOffer(self)
+        offer.sent = sequence
         control_log.info("MOQT: session analytics asked for, PUBLISHing them")
         task = self._loop.create_task(offer.offer())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _verified_server(self) -> bool:
+        """True on a client that verified the server's certificate."""
+        peer = getattr(self, '_session', None)
+        if not self._is_client or not getattr(peer, 'verify_tls', False):
+            return False
+        cfg = getattr(peer, 'configuration', None)
+        return cfg is None or cfg.verify_mode != ssl.CERT_NONE
+
+    def _report_at_collector(self, asked: Dict[str, Any]) -> bool:
+        """A report request naming a collection point: report there and
+        return True. False when the server is not verified: the reports
+        stay on this session. True, reporting nowhere, for a malformed
+        request or with no collector configured."""
+        from .session_analytics import collector_target
+        target = collector_target(asked)
+        if target is None:
+            return True
+        remote = self._analytics_remote
+        if remote is not None and remote.target == target:
+            remote.answer(asked)
+            return True
+        if not self._verified_server():
+            self._decline_collector("the server's certificate is not "
+                                    "verified; reporting on the session")
+            return False
+        if self._session.session_analytics.collector is None:
+            self._decline_collector("no collector is configured")
+            return True
+        self._report_at(target, asked)
+        return True
+
+    def _decline_collector(self, why: str) -> None:
+        if not self._remote_declined:
+            self._remote_declined = True
+            control_log.info(f"MOQT: session analytics connectionURI not "
+                             f"followed: {why}")
+
+    def _report_at(self, target, asked: Dict[str, Any], sequence: int = 0,
+                   redirected: bool = False) -> None:
+        """Report at `target` (URI, namespace, track name), going on from
+        the reports for the server's request so far."""
+        from .session_analytics import CollectorReports
+        sequence = max(sequence, self._analytics_next)
+        if self._analytics_remote is not None:
+            sequence = max(sequence, self._end_remote_reports(None))
+        offer = self._analytics_offer
+        if offer is not None:
+            sequence = max(sequence, offer.sent)
+            if self.report_request is None:
+                self._end_analytics_offer("session analytics asked for at "
+                                          "a collection point")
+        remote = self._analytics_remote = CollectorReports(
+            self, target, asked, sequence, redirected)
+        control_log.info(f"MOQT: session analytics asked for at "
+                         f"{target[0] or 'this session'} {target[1]} "
+                         f"track={target[2]}, PUBLISHing them there")
+        remote.start()
+
+    def _end_remote_reports(self, why: Optional[str]) -> int:
+        """End our reports at the collection point; the next sequence."""
+        remote, self._analytics_remote = self._analytics_remote, None
+        if why:
+            control_log.info(f"MOQT: {why}, ending our PUBLISH at "
+                             f"{remote.target[0] or 'this session'}")
+        sequence = remote.end()
+        self._analytics_next = max(self._analytics_next, sequence)
+        return sequence
+
+    def _analytics_offer_redirected(self, offer, redirect) -> bool:
+        """A REDIRECT to our AnalyticsOffer naming another track: the
+        reports go there, as to a request's collection point. False when
+        that cannot be followed."""
+        from .session_analytics import redirect_target
+        target = redirect_target(redirect)
+        asked = self.peer_report_request
+        if (target is None or asked is None
+                or self._analytics_offer is not offer
+                or self._moqt_session_closed.done()):
+            return False
+        if target[0] and (not self._verified_server()
+                          or self._session.session_analytics.collector
+                          is None):
+            return False
+        self._analytics_offer = None
+        offer.close()
+        self._report_at(target, asked, offer.sent, redirected=True)
+        return True
+
+    async def end_analytics(self, error_code: int = 0, reason: str = "",
+                            delivery: Optional["FinalDelivery"] = None
+                            ) -> bool:
+        """Before this end closes the session: its own `.session/analytics`,
+        served or PUBLISHed, and its reports at a collection point each
+        send a final report at once, their sets ended and the session set
+        with the close's `error_code` and `reason`, then PUBLISH_DONE.
+        True when a report was written on this session. Returns once each
+        session written on has delivered it, or, given `delivery`, leaves
+        that wait to it."""
+        if delivery is None:
+            from .session_analytics import FinalDelivery
+            async with FinalDelivery() as delivery:
+                return await self.end_analytics(error_code, reason, delivery)
+        self._analytics_ended = True
+        # Both stay in their slots: the close unlinks them.
+        tracks = [t for t in (self._analytics_track, self._analytics_offer)
+                  if t is not None]
+        # Cleared after the finals: while it is set, the offer's has no sets.
+        remote = self._analytics_remote
+        ends = [t.finish(error_code, reason) for t in tracks]
+        if remote is not None:
+            ends.append(remote.finish(error_code, reason, delivery))
+        try:
+            done = await asyncio.gather(*ends)
+        finally:
+            if self._analytics_remote is remote:
+                self._analytics_remote = None
+        sent = any(done[:len(tracks)])
+        if sent:
+            delivery.add(self)
+        return sent
 
     def _end_analytics_offer(self, why: str) -> None:
         """PUBLISH_DONE on our AnalyticsOffer."""
@@ -1460,6 +1664,38 @@ class _MOQTSessionMixin:
         self._analytics_refused = True
         control_log.info(f"MOQT: session analytics PUBLISH refused, not "
                          f"offered again: {error}")
+
+    def _analytics_offer_moved(self, offer, uri: str) -> None:
+        """A GOAWAY on our AnalyticsOffer's PUBLISH: PUBLISHed again on
+        this session; one naming another URI ends it, not offered again,
+        as the track describes this session."""
+        if self._analytics_offer is not offer:
+            return
+        if uri:
+            self._analytics_refused = True
+            self._end_analytics_offer(
+                f"session analytics GOAWAY to {uri} not followed")
+            return
+        task = self._loop.create_task(self._offer_analytics_again(offer))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _offer_analytics_again(self, old) -> None:
+        """End `old` with PUBLISH_DONE, then PUBLISH the track again,
+        `sequence` going on."""
+        old.end()
+        await old.wait_done()
+        await self.wait_delivered()
+        if (self._analytics_offer is not old
+                or self._moqt_session_closed.done()):
+            return
+        from .session_analytics import AnalyticsOffer
+        offer = self._analytics_offer = AnalyticsOffer(self)
+        offer.sent = old.sent
+        old.close()
+        control_log.info("MOQT: session analytics moved by GOAWAY, "
+                         "PUBLISHing them again")
+        await offer.offer()
 
     def _offers_analytics(self, namespace, name) -> bool:
         """True for our AnalyticsOffer's PUBLISH, not yet sent."""
@@ -1612,6 +1848,8 @@ class _MOQTSessionMixin:
         self._pending_reply_hooks.pop(request_id, None)
         self._publish_done_handlers.pop(request_id, None)
         self._fetch_object_handlers.pop(request_id, None)
+        if self._fills_cancelled:
+            self._fills_cancelled.pop(request_id, None)
         if (self._profile.fetch_location_filter
                 and self._fill_requests.pop(request_id, None) is not None):
             self._end_fill(request_id, False)
@@ -1779,11 +2017,23 @@ class _MOQTSessionMixin:
         if (not self._profile.fetch_location_filter
                 or isinstance(msg, SubscribeDone)):
             return
-        fill = self._fill_requests.get(getattr(msg, 'request_id', None))
-        if fill is not None and fill_range(
-                fill[0], fill[1], self._reply_largest(msg)) is None:
-            # d20 §5.1.3: an empty fill range opens no stream.
-            self._end_fill(msg.request_id, True)
+        rid = getattr(msg, 'request_id', None)
+        if rid is None:
+            return
+        cancelled = (self._fills_cancelled or {}).pop(rid, None)
+        fill = cancelled or self._fill_requests.get(rid)
+        if fill is None:
+            return
+        # d20 §5.1.3: an empty fill range opens no stream.
+        opens = fill_range(fill[0], fill[1],
+                           self._reply_largest(msg)) is not None
+        if cancelled is not None:
+            if opens:
+                self._fill_ended(fill)
+        elif opens:
+            self._fill_requests[rid] = fill[:4] + (True,)
+        else:
+            self._end_fill(rid, True)
 
     def _on_request_stream_terminated(
             self, stream_id: int, *,
@@ -1887,14 +2137,46 @@ class _MOQTSessionMixin:
         self._retire_published_alias(request_id)
         if not replies_pending:
             self._publish_done_handlers.pop(request_id, None)
-        # The close line covers requests the close ends.
-        (logger.debug if self._close_err is not None else logger.info)(
-            "MOQT: request %s cancelled by %s", request_id, why)
+        self._log_request_end(logger, "MOQT: request %s cancelled by %s",
+                              request_id, why)
         if cb is not None:
             try:
                 cb(request_id)
             except Exception:
                 logger.debug("MOQT: request-cancel handler raised", exc_info=True)
+
+    # A WT peer leaving ends its request streams just before the session
+    # close; lines about them wait this long for a close that covers them.
+    REQUEST_END_HOLD_S = 0.1
+    # Lines waiting for it, oldest first: (logger, msg, args).
+    _held_lines: Optional[deque] = None
+
+    def _log_request_end(self, log: logging.Logger, msg: str,
+                         *args: Any) -> None:
+        """A request ended by the peer: INFO, or DEBUG when the session's
+        close line covers it. On WT the line waits REQUEST_END_HOLD_S for
+        that close."""
+        if self._close_err is not None:
+            log.debug(msg, *args)
+        elif not self._is_wt:
+            log.info(msg, *args)
+        else:
+            if self._held_lines is None:
+                self._held_lines = deque()
+            self._held_lines.append((log, msg, args))
+            self._call_later(self.REQUEST_END_HOLD_S, self._release_held_line)
+
+    def _release_held_line(self) -> None:
+        """The oldest held line, no close having come: INFO."""
+        if self._held_lines:
+            log, msg, args = self._held_lines.popleft()
+            log.info(msg, *args)
+
+    def _release_held_lines(self) -> None:
+        """Every held line, under the close line: DEBUG."""
+        held, self._held_lines = self._held_lines, None
+        for log, msg, args in held or ():
+            log.debug(msg, *args)
 
     def register_stream_end_handler(self, track_alias: int,
                                     callback: Callable) -> None:
@@ -2401,13 +2683,13 @@ class _MOQTSessionMixin:
                 self._reject_stream(
                     sid, StreamResetCode.DELIVERY_TIMEOUT,
                     f"no stream header within "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s ({held} bytes held)")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s ({held} bytes held)")
             elif (isinstance(parser, SubgroupHeader)
                   and self._alias_unbound(parser.track_alias)):
                 self._reject_stream(
                     sid, StreamResetCode.CANCELLED,
                     f"track_alias={parser.track_alias} unbound after "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s")
         records = getattr(self, '_unbound_aliases', None)
         if records:
             self._expire_unbound_aliases()
@@ -3009,7 +3291,7 @@ class _MOQTSessionMixin:
             self._note_alias_state(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
-                f"{streams} data streams over {age:.1f}s — the "
+                f"{streams} data streams over {age:.1f} s — the "
                 f"{self._remote_role} is sending under an alias no control "
                 f"message assigned. "
                 f"Objects still deliver (delivery does not consult the "
@@ -3025,7 +3307,7 @@ class _MOQTSessionMixin:
             first_seen, streams = st[0], st[1]
             data_log.debug(
                 f"MOQT: track_alias={alias} bound after "
-                f"{(time.monotonic() - first_seen) * 1000:.0f}ms "
+                f"{(time.monotonic() - first_seen) * 1000:.0f} ms "
                 f"and {streams} early stream(s) — data/control race "
                 f"resolved")
 
@@ -3461,6 +3743,15 @@ class _MOQTSessionMixin:
     def _report_goaway(self, msg: 'GoAway',
                        request_id: Optional[int]) -> None:
         self.goaways_received += 1
+        entry = (None if request_id is None
+                 else self._requests.get(request_id))
+        hook = getattr(entry.track, '_on_goaway', None) if entry else None
+        if hook is not None:
+            # The track the request publishes migrates it (§9.2).
+            try:
+                hook(self, msg, request_id)
+            except Exception:
+                logger.exception("MOQT: request GOAWAY handling failed")
         cb = self.on_goaway
         if cb is None:
             return
@@ -3749,6 +4040,7 @@ class _MOQTSessionMixin:
             # Enforce supported ALPN. WT path runs over H3 inside picoquic;
             # only MoQT-on-raw-QUIC ALPNs surface here.
             alpn = event.alpn_protocol
+            self._agreed_protocol = alpn
             if alpn and alpn.startswith("moqt-"):
                 transport_log.debug(f"QUIC: ALPN ProtocolNegotiated alpn: {alpn}")
                 try:
@@ -3943,11 +4235,12 @@ class _MOQTSessionMixin:
         setup = getattr(self, '_moqt_session_setup', None)
         before_setup = setup is not None and not (
             setup.done() and not setup.cancelled() and setup.result())
+        client = _client_supplied(self._quic) if before_setup else ()
         # Values, not the session: a handler that keeps records would keep it alive.
         logger.log(level, "%s", _Lazy(
             _close_line, error_code, code, reason_phrase, transmit, kind,
             local, self._peer_addr, before_setup, self._is_wt,
-            self._remote_role))
+            self._remote_role, self._agreed_protocol, client))
 
     def _note_peer_address(self) -> None:
         """Keep the peer's address while the transport can report it."""
@@ -3982,6 +4275,13 @@ class _MOQTSessionMixin:
         if self._reaper_handle is not None:
             self._reaper_handle.cancel()
             self._reaper_handle = None
+        if self._credit_recheck is not None:
+            self._credit_recheck.cancel()
+            self._credit_recheck = None
+        self._release_held_lines()
+        timers, self._timers = self._timers, None
+        for handle in (timers or {}).values():
+            handle.cancel()
 
         # Tombstone every stream_id so any in-flight chunks landing
         # after this point are dropped rather than recreating state.
@@ -3997,6 +4297,9 @@ class _MOQTSessionMixin:
             if track is not None:
                 track.close()
                 setattr(self, slot, None)
+        remote, self._analytics_remote = self._analytics_remote, None
+        if remote is not None:
+            remote.end()
         self._requests.clear()
         self._early_stream_ends.clear()
         for alias in list(self._receiving or ()):
@@ -4012,6 +4315,8 @@ class _MOQTSessionMixin:
             table = getattr(self, name, None)
             if table:
                 table.clear()
+        # Its keys hold this session; nothing sends under them now.
+        self._prio_holders = None
         self._reset_early_objects()
 
         if not self._wt_session_setup.done():
@@ -4053,6 +4358,9 @@ class _MOQTSessionMixin:
               reason_phrase: str = ""
         ) -> None:
         """Session Protocol Close"""
+        # No SESSION_CLOSED event follows a WT close of ours: the close
+        # teardown runs here, after the transport close is under way.
+        teardown = self._close_err is None and self._is_wt
         if self._close_err is not None:
             error_code, reason_phrase = self._close_err
         self._log_close(error_code, reason_phrase, True)
@@ -4107,10 +4415,14 @@ class _MOQTSessionMixin:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and graceful:
-            loop.call_soon(parent_close)
-        else:
-            parent_close()
+        try:
+            if loop is not None and graceful:
+                loop.call_soon(parent_close)
+            else:
+                parent_close()
+        finally:
+            if teardown:
+                self._close_session(error_code, reason_phrase, transmit=False)
 
     async def async_closed(self) -> bool:
         if not self._moqt_session_closed.done():
@@ -4892,7 +5204,7 @@ class _MOQTSessionMixin:
                 self._tx_deferred.pop(key, None)
             elif now - since > self.TX_RETRY_GIVE_UP_S:
                 logger.warning(f"MOQT stream({key[0]}): {kind} dropped: TX ring "
-                               f"full for {self.TX_RETRY_GIVE_UP_S:g}s")
+                               f"full for {self.TX_RETRY_GIVE_UP_S:g} s")
                 self._tx_deferred.pop(key, None)
 
     async def _tx_retry(self) -> None:
@@ -5304,6 +5616,9 @@ class _MOQTSessionMixin:
 
     def _on_setup_complete(self) -> None:
         self.started_at = int(time.time() * 1000)
+        if self._connect_started is not None:
+            self.setup_time = round(
+                time.monotonic() - self._connect_started, 6)
         cn = self._peer_cn()
         self._note_peer_address()
         addr = self._peer_addr
@@ -6309,13 +6624,22 @@ class _MOQTSessionMixin:
         message = RequestUpdate(request_id=request_id,
                                 existing_request_id=existing_request_id,
                                 parameters=params)
-        sub = next((m for m in self._subscriptions.get(existing_request_id, ())
-                    if isinstance(m, Subscribe)), None)
+        held = self._subscriptions.get(existing_request_id, ())
+        sub = next((m for m in held if isinstance(m, (Subscribe, Publish))),
+                   None)
         if sub is not None:
-            lf = params.get(ParamType.LOCATION_FILTER, self._sent_filter(sub))
+            if isinstance(sub, Subscribe):
+                lf, order = self._sent_filter(sub), sub.group_order
+            else:
+                # A PUBLISH this end accepted (d20+).
+                lf = self._accepted_filter(held)
+                order = ((sub.parameters or {}).get(ParamType.GROUP_ORDER)
+                         or sub.group_order)
+                if ParamType.LOCATION_FILTER in params:
+                    held[1:] = [message]
+            lf = params.get(ParamType.LOCATION_FILTER, lf)
             self._register_fill(request_id, existing_request_id, params, lf,
-                                sub.group_order,
-                                params.get(ParamType.FORWARD))
+                                order, params.get(ParamType.FORWARD))
         if self._profile.control_uni_pair:
             sid = self._bidi_streams.get(existing_request_id)
             unbound = (self._unbound_updates or {}).get(existing_request_id)
@@ -6365,6 +6689,8 @@ class _MOQTSessionMixin:
                                   request_msg.request_id)
             self._bind_track_alias(alias, request_msg.request_id)
         if self._profile.publish_ok_expires_only:
+            # Held like a SUBSCRIBE of ours, for request_update()'s fills.
+            self._subscriptions[request_msg.request_id] = [request_msg]
             message = PublishOk(request_id=request_msg.request_id,
                                 parameters=dict(parameters or {}))
             self._send_reply(request_msg.request_id, message)
@@ -6435,6 +6761,16 @@ class _MOQTSessionMixin:
         return LocationFilter.from_subscription_filter(
             msg.filter_type, msg.start_group, msg.start_object, msg.end_group)
 
+    @staticmethod
+    def _accepted_filter(held: list) -> Optional[LocationFilter]:
+        """The Location Filter of a PUBLISH this end accepted: the last
+        REQUEST_UPDATE of ours that set one, else the PUBLISH's own."""
+        for m in reversed(held):
+            lf = (m.parameters or {}).get(ParamType.LOCATION_FILTER)
+            if lf is not None:
+                return lf
+        return None
+
     def _register_fill(self, request_id: int, subscription: int,
                        params: Dict[int, Any],
                        subscription_filter: Optional[LocationFilter],
@@ -6450,7 +6786,7 @@ class _MOQTSessionMixin:
         order = (fill.get(ParamType.GROUP_ORDER) or group_order
                  or GroupOrder.ASCENDING)
         self._fill_requests[request_id] = (fill, subscription_filter,
-                                           int(order), subscription)
+                                           int(order), subscription, False)
         self._fetch_done_futures[request_id] = self._loop.create_future()
 
     def subscribe_ok(
@@ -6823,32 +7159,34 @@ class _MOQTSessionMixin:
         """Cancel a FETCH this end sent: FETCH_CANCEL at d16; from d18
         its request stream is terminated (§3.3.2). Its data stream is
         stopped, objects still in flight are dropped, its object handler
-        is unregistered and await_fetch_done() returns False. Returns
-        False, doing nothing, for an unknown or finished FETCH."""
+        is unregistered and await_fetch_done() returns False. From d20
+        also a fill, by the Request ID of its SUBSCRIBE or REQUEST_UPDATE:
+        only its stream is stopped, the subscription goes on (d22 §3.4.1).
+        Returns False, doing nothing, for an unknown or finished FETCH."""
         stream_id = self._fetch_stream_by_request.get(request_id)
         fut = self._fetch_done_futures.get(request_id)
         if stream_id is None and (fut is None or fut.done()):
             return False
-        if not any(isinstance(m, Fetch)
-                   for m in self._subscriptions.get(request_id) or ()):
+        fill = self._fill_requests.pop(request_id, None)
+        if fill is None and not any(
+                isinstance(m, Fetch)
+                for m in self._subscriptions.get(request_id) or ()):
             return False
         if self._observer is not None:
             self._observer.withdrew(self, request_id)
         if self.request_stats is not None:
             self.request_stats.withdrew(request_id)
         # A data stream that opens later is refused at admission.
-        self._subscriptions.pop(request_id, None)
-        if self._profile.control_uni_pair:
-            sid = self._bidi_streams.pop(request_id, None)
-            if sid is not None:
-                self._forget_fetch_stream(sid)
-                if not (self._request_stream_ends or {}).get(
-                        sid, 0) & self._LOCAL_HALF:
-                    self.stream_reset(sid, StreamResetCode.CANCELLED)
-                self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
-            self._fail_waiting_updates(request_id, "cancelled")
+        if fill is None:
+            self._cancel_fetch_request(request_id)
         else:
-            self.send_control_message(FetchCancel(request_id=request_id))
+            # One of the streams PUBLISH_DONE counts, unless none opens.
+            if stream_id is not None or fill[4]:
+                self._fill_ended(fill)
+            else:
+                if self._fills_cancelled is None:
+                    self._fills_cancelled = {}
+                self._fills_cancelled[request_id] = fill
         self._fetch_object_handlers.pop(request_id, None)
         if stream_id is not None:
             self.stream_stop_sending(stream_id, StreamResetCode.CANCELLED)
@@ -6861,8 +7199,28 @@ class _MOQTSessionMixin:
         self._fetch_done_results[request_id] = False
         while len(self._fetch_done_results) > self.FETCH_RESULTS_KEPT:
             self._fetch_done_results.popitem(last=False)
-        control_log.info(f"MOQT: fetch cancelled request_id={request_id}")
+        control_log.info(f"MOQT: {'fill' if fill else 'fetch'} cancelled "
+                         f"request_id={request_id}")
         return True
+
+    def _fill_ended(self, fill: tuple) -> None:
+        self._count_ended(fill[3])
+        if self._receiving:
+            self._check_received()
+
+    def _cancel_fetch_request(self, request_id: int) -> None:
+        self._subscriptions.pop(request_id, None)
+        if not self._profile.control_uni_pair:
+            self.send_control_message(FetchCancel(request_id=request_id))
+            return
+        sid = self._bidi_streams.pop(request_id, None)
+        if sid is not None:
+            self._forget_fetch_stream(sid)
+            if not (self._request_stream_ends or {}).get(
+                    sid, 0) & self._LOCAL_HALF:
+                self.stream_reset(sid, StreamResetCode.CANCELLED)
+            self.stream_stop_sending(sid, StreamResetCode.CANCELLED)
+        self._fail_waiting_updates(request_id, "cancelled")
 
     @staticmethod
     def _joining_filter(fetch_type: int, joining_start: int) -> LocationFilter:
@@ -6902,7 +7260,7 @@ class _MOQTSessionMixin:
                           fin: bool = True,
                           stream_priority: Optional[int] = None,
                           place: Optional['FillPlace'] = None,
-                          delivery_timeout: Optional[float] = None) -> int:
+                          delivery_timeout_ms: Optional[int] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -6917,10 +7275,11 @@ class _MOQTSessionMixin:
         among its subscription's live streams and gives its band; once it
         has given way to live, an object older than its budget ends the
         stream the same way, CANCELLED unless that budget is a delivery
-        timeout the fill inherits. `delivery_timeout`, in seconds,
-        is a fill's OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
+        timeout the fill inherits. `delivery_timeout_ms` is a fill's
+        OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
         `arrival` is older is not sent, and the stream is reset with
         DELIVERY_TIMEOUT."""
+        timeout_s = delivery_timeout_ms / 1000 if delivery_timeout_ms else None
         stream_id = await self.open_uni_stream()
         if place is not None:
             place.stream_id = stream_id
@@ -6949,7 +7308,7 @@ class _MOQTSessionMixin:
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
                 yielded = place is not None and place.yielded
-                limit = place.budget if yielded else delivery_timeout
+                limit = place.budget if yielded else timeout_s
                 if (limit is not None and obj.arrival is not None
                         and time.monotonic() - obj.arrival > limit):
                     code = (place.reset_code() if yielded
@@ -7078,7 +7437,7 @@ class _MOQTSessionMixin:
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
                          place: Optional['FillPlace'] = None,
-                         delivery_timeout: Optional[float] = None,
+                         delivery_timeout_ms: Optional[int] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -7089,8 +7448,8 @@ class _MOQTSessionMixin:
         FILL_TIMEOUT, Objects the history no longer holds are reported
         as End of Timed-Out Range, else as End of Unknown Range. Returns
         the stream id, None when no fill stream opens (no
-        FILL_PARAMETERS, or an empty range). `delivery_timeout` is the
-        subscription's OBJECT_DELIVERY_TIMEOUT in seconds, which the fill
+        FILL_PARAMETERS, or an empty range). `delivery_timeout_ms` is the
+        subscription's OBJECT_DELIVERY_TIMEOUT, which the fill
         inherits (§3.4, §5.2). Call it only while the subscription is not
         paused."""
         params = getattr(msg, 'parameters', None) or {}
@@ -7113,7 +7472,7 @@ class _MOQTSessionMixin:
                                       group_order=int(order),
                                       stream_priority=stream_priority,
                                       place=place,
-                                      delivery_timeout=delivery_timeout)
+                                      delivery_timeout_ms=delivery_timeout_ms)
 
     def fetch_error(
         self,
@@ -7633,18 +7992,20 @@ class _MOQTSessionMixin:
         peer may still leave: a GOAWAY cannot be taken back."""
         self._draining = self._turned_away = False
 
-    def goaway(self, new_session_uri: str = "", timeout: int = 0,
+    def goaway(self, new_session_uri: str = "", timeout: float = 0,
                request_id: Optional[int] = None) -> GoAway:
         """Announce imminent session close / migration (§10.4).
 
         Servers MAY carry a New Session URI; clients MUST send an empty
-        one. At d18 the control-stream form names the smallest peer
-        request id that might not have been processed. With `request_id`
-        (d18+) the GOAWAY rides that request's stream and migrates only
-        that request."""
+        one. `timeout`, in seconds, goes out as the d18+ Timeout field in
+        whole milliseconds; 0 sends none. At d18 the control-stream form
+        names the smallest peer request id that might not have been
+        processed. With `request_id` (d18+) the GOAWAY rides that
+        request's stream and migrates only that request."""
         if self._is_client and new_session_uri:
             raise ValueError("clients MUST send an empty New Session URI")
-        msg = GoAway(new_session_uri=new_session_uri, timeout=timeout)
+        msg = GoAway(new_session_uri=new_session_uri,
+                     timeout=round(timeout * 1000))
         if request_id is not None:
             if not self._profile.control_uni_pair:
                 raise ValueError(
@@ -7859,10 +8220,30 @@ class _MOQTSessionMixin:
         alias = next((ta for ta, rid in self._track_aliases.items()
                       if rid == request_id), None)
         if alias is not None:
-            self._loop.call_later(self.PUBLISH_DONE_GRACE_S,
-                                  self._release_finished_track,
-                                  alias, request_id)
+            self._call_later(self.PUBLISH_DONE_GRACE_S,
+                             self._release_finished_track, alias, request_id)
         return alias
+
+    # Pending timers by number: each holds the session until it fires, so
+    # the session's close cancels them.
+    _timers: Optional[Dict[int, asyncio.TimerHandle]] = None
+    _timer_seq = 0
+
+    def _call_later(self, delay: float, fn: Callable, *args: Any) -> None:
+        """loop.call_later(delay, fn, *args), cancelled at close; none on
+        a closed session."""
+        if self._close_err is not None:
+            return
+        if self._timers is None:
+            self._timers = {}
+        n = self._timer_seq = self._timer_seq + 1
+        self._timers[n] = self._loop.call_later(delay, self._fire_timer,
+                                                n, fn, args)
+
+    def _fire_timer(self, n: int, fn: Callable, args: tuple) -> None:
+        if self._timers:
+            self._timers.pop(n, None)
+        fn(*args)
 
     # How long late streams are waited for when PUBLISH_DONE's Stream Count
     # is its maximum, for a publisher that cannot tell.
@@ -7872,6 +8253,8 @@ class _MOQTSessionMixin:
     # Our subscriptions' data streams that have ended, by request id, as
     # PUBLISH_DONE counts them; from d20 fills too.
     _ended_streams: Optional[Dict[int, int]] = None
+    # Fills cancelled before the reply that tells whether one opens.
+    _fills_cancelled: Optional[Dict[int, tuple]] = None
     # Track alias -> (request id, streams to end, callback) after a
     # PUBLISH_DONE; see _when_received.
     _receiving: Optional[Dict[int, Tuple[int, int, Callable]]] = None
@@ -7898,8 +8281,8 @@ class _MOQTSessionMixin:
             self._receiving = {}
         self._receiving[alias] = (rid, need, callback)
         if need >= self.UNKNOWN_STREAM_COUNT:
-            self._loop.call_later(self.UNKNOWN_STREAM_COUNT_S,
-                                  self._stop_counting, alias, rid)
+            self._call_later(self.UNKNOWN_STREAM_COUNT_S,
+                             self._stop_counting, alias, rid)
         self._check_received()
 
     def _stop_counting(self, alias: int, request_id: int) -> None:
@@ -8553,6 +8936,7 @@ class MOQTSessionWTClient(
     async def open(self, timeout: float = 10.0) -> None:
         await super().open(timeout=timeout)
         self._note_peer_address()
+        self._agreed_protocol = self.negotiated_protocol
 
 
 class MOQTSessionWTServer(
@@ -8561,6 +8945,7 @@ class MOQTSessionWTServer(
 
     def __init__(self, transport, state, *, session: 'MOQTPeer'):
         super().__init__(transport, state, session=session)
+        self._agreed_protocol = self.negotiated_protocol
         _drafts = getattr(session, 'supported_drafts', None)
         draft = _drafts[0] if _drafts and len(_drafts) == 1 else None
         if draft is not None:

@@ -17,11 +17,14 @@ PUB_SESSION = "pub-session"       # pub_media --session-analytics
 SUB_CATALOG = "sub-catalog"       # sub_media --analytics auto
 SUB_SESSION = "sub-session"       # sub_media --session-analytics
 API = "api"                       # MOQTClient.session_analytics
+SERVER_SESSION = "server-session"  # MOQTServer.session_analytics, no relay
 REPORTERS = (RELAY_SESSION, RELAY_OTLP, PUB_CATALOG, PUB_SESSION,
-             SUB_CATALOG, SUB_SESSION, API)
+             SUB_CATALOG, SUB_SESSION, API, SERVER_SESSION)
 _RELAYS = frozenset((RELAY_SESSION, RELAY_OTLP))
+_SERVERS = frozenset((RELAY_SESSION, SERVER_SESSION))
 # On a session-level analytics track, the only place for reportRequest.
-_SESSION_TRACK = frozenset((RELAY_SESSION, PUB_SESSION, SUB_SESSION, API))
+_SESSION_TRACK = frozenset((RELAY_SESSION, PUB_SESSION, SUB_SESSION, API,
+                            SERVER_SESSION))
 
 
 @dataclass(frozen=True)
@@ -481,7 +484,7 @@ def _request(found, reporter, value):
             if k in value:
                 found("placement", "reportRequest", k, "without "
                       "connectionURI")
-    if reporter != RELAY_SESSION:
+    if reporter not in _SERVERS:
         for k in _SERVER_ONLY:
             if k in value:
                 found("placement", "reportRequest", k, "from a client")

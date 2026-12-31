@@ -581,7 +581,7 @@ def test_a_fill_gives_way_once_live_waited_most_of_its_budget():
     (True, True, StreamResetCode.CANCELLED)])
 def test_the_code_once_it_gave_way(fetch, timed, code):
     """DELIVERY_TIMEOUT only for a delivery timeout a fill inherits: not
-    for --lag-limit, nor for a d18 FETCH, which carries none."""
+    for --max-queue-age, nor for a d18 FETCH, which carries none."""
     place = FillPlace(9, _ASC, _ASC, (3, 0), (5, 9), (5, 9), fetch=fetch)
     place.timed = timed
     assert place.reset_code() == code
@@ -678,7 +678,7 @@ async def test_one_that_gave_way_ends_at_its_first_stale_object(timed, code):
     place.give_way(1.0, timed)
     s.log.clear()
     await s.serve_fetch(4, _aged(s, 0.2, 0.3, 1.5, 0.1), place=place,
-                        delivery_timeout=5.0)
+                        delivery_timeout_ms=5000)
     assert s.log[-1] == ("reset", code, _head(s))
     assert [x for x in s.log if x[0] == "obj"] == [("obj", k)
                                                    for k in range(3)]
@@ -692,7 +692,7 @@ async def test_before_it_gives_way_only_the_delivery_timeout_counts():
     assert not [x for x in s.log if x[0] == "reset"]
     s.log.clear()
     await s.serve_fetch(4, _aged(s, 0.1, 1.5), place=place,
-                        delivery_timeout=1.0)
+                        delivery_timeout_ms=1000)
     assert s.log[-1] == ("reset", StreamResetCode.DELIVERY_TIMEOUT, _head(s))
 
 
@@ -820,11 +820,11 @@ def test_a_cancelled_stream_is_not_reset_again():
                                                (3000, False)])
 async def test_the_lane_knows_whether_its_budget_is_a_delivery_timeout(
         monkeypatch, timeout_ms, timed):
-    """Its delivery timeout, else --lag-limit; capped by
+    """Its delivery timeout, else --max-queue-age; capped by
     MAX_CACHE_DURATION (2 s here)."""
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
-    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
     from aiomoqt.tests import test_relay_lane_time_shed as shed
     from aiomoqt.types import ParamType
     track = relay._RelayedTrack(((b"ns",), b"video"))
@@ -846,7 +846,7 @@ async def test_the_lane_s_deadline_holds_when_the_fill_check_fails(
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
     viewer = shed._Viewer()
     track = relay._RelayedTrack(((b"ns",), b"video"))
     try:

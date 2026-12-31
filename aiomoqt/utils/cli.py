@@ -54,6 +54,9 @@ session           --draft -k/--insecure --keylogfile --cc-algo
                   --auth-key --auth-token-file --auth-token-type
                   --client-cert --client-key (long only): the certificate
                   this end presents when it dials (mutual TLS)
+server trust      --ca-file FILE (long only), on pub_media and sub_media:
+                  the CA servers it dials are verified against, in place
+                  of the system's (add_ca_file)
 keepalive         --keepalive --idle-timeout
 fetch history     --fetch-history (long only)
 session metrics   --session-metrics (long only): serve this end's `.session`
@@ -64,8 +67,13 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   collects from each client
 session analytics --session-analytics (long only), on clients: serve this
                   end's `.session/analytics` (d18+), as aiomoqt-relay's
-                  flag of that name does, follow the relay's and answer
-                  its report request (PUBLISH, or its SUBSCRIBE served)
+                  flag of that name does, subscribe to the relay's and
+                  answer its report request (PUBLISH, or its SUBSCRIBE
+                  served);
+                  --session-analytics-request LIST
+                  --session-analytics-request-interval SECONDS (long only):
+                  ask the relay for its sets
+                  (add_session_analytics_request)
 compat            --compat
 MSF catalog       --msf-version (long only), on tools that publish a catalog
 analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
@@ -73,13 +81,24 @@ analytics         draft-marzot-moq-client-analytics Metric Reports (long only),
                   --analytics --analytics-collector --analytics-namespace
                   --analytics-track --analytics-interval --analytics-sets
                   (add_analytics_request). Catalog subscribers:
-                  --analytics auto|off (default off) --analytics-allow
+                  --analytics auto|off (default off)
                   (add_analytics_reporting). Both: --simulate-player adds
-                  modelled values, marked simulated
+                  modelled values, marked simulated; --analytics-allow
+                  HOST, the collection points reports may go to beyond
+                  the relay's host (add_analytics_allow)
 payload check     --verify-payload [N] (long only)
-rendezvous        --rendezvous-timeout SEC (long only), on tools that
+rendezvous        --rendezvous-timeout SECONDS (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
                   relay holds the SUBSCRIBE for a late publisher
+delivery timeout  --delivery-timeout MS (long only). On tools that SUBSCRIBE:
+                  OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each SUBSCRIBE
+                  (add_delivery_timeout); the load tools count what it
+                  drops as shed, apart from loss. On tools that publish:
+                  the same as Track Properties of every track, for every
+                  subscriber (add_publisher_delivery_timeout)
+on done           --on-done {stop,resubscribe} (long only): what a viewer
+                  does when the relay ends its subscription with
+                  TOO_FAR_BEHIND (add_on_done)
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
                   moq-fabric; no -k, moq-fabric never verifies certificates.
@@ -118,8 +137,8 @@ from aiomoqt.utils.url import parse_goaway_follow, parse_relay_url
 # Defaults, one place. Powers of two, same on every tool.
 DEFAULT_OBJECT_SIZE = 4096
 DEFAULT_GROUP_SIZE = 4096
-DEFAULT_INTERVAL = 5.0
-SETUP_TIMEOUT = 30
+DEFAULT_INTERVAL_S = 5.0
+SETUP_TIMEOUT_S = 30
 
 # Conservative universal datagram payload cap: the 1200 B frame ceiling
 # picoquic admits without consulting live path MTU, minus MoQT header
@@ -343,7 +362,7 @@ def add_publisher_media(p):
                         f'{DEFAULT_GROUP_SIZE}). Stream turnover rate = '
                         f'rate / group-size; lower it to exercise churn '
                         f'(e.g. -g 240 for 2 s GOPs at 120 obj/s).')
-    p.add_argument('-P', '--streams', type=int, default=1,
+    p.add_argument('-P', '--streams', type=positive_int, default=1,
                    action=StoreGiven,
                    help='Parallel subgroup streams (default: 1)')
     p.add_argument('-r', '--rate', type=float, default=0, action=StoreGiven,
@@ -380,6 +399,17 @@ def add_payload_check(p):
                         'per-object CPU to the subscriber.')
 
 
+def positive_int(value):
+    """argparse type: an integer of 1 or more."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more: {value!r}")
+    return n
+
+
 def _positive_seconds(value):
     try:
         sec = float(value)
@@ -394,9 +424,9 @@ def add_rendezvous(p):
     """Subscriber side: RENDEZVOUS_TIMEOUT on SUBSCRIBE; read it with
     rendezvous_ms()."""
     p.add_argument('--rendezvous-timeout', type=_positive_seconds,
-                   default=None, metavar='SEC',
+                   default=None, metavar='SECONDS',
                    help='d18+: ask the relay to hold each SUBSCRIBE up to '
-                        'SEC seconds for a publisher not yet there '
+                        'SECONDS for a publisher not yet there '
                         '(RENDEZVOUS_TIMEOUT). Off by default: a relay '
                         'refuses a track with no publisher at once.')
 
@@ -420,10 +450,62 @@ def check_rendezvous(parser, args):
                      f'(--draft {",".join(map(str, offered))})')
 
 
+def add_delivery_timeout(p, default=0):
+    """Subscriber side: the delivery timeout each subscription asks for;
+    validate with check_delivery_timeout()."""
+    p.add_argument('--delivery-timeout', type=int, default=default,
+                   metavar='MS',
+                   help='The delivery timeout each subscription asks for '
+                        '(MOQT §5.2): OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT '
+                        'in each SUBSCRIBE, d16 DELIVERY_TIMEOUT; on a '
+                        'moq-fabric node, its SUBSCRIBE_INFO delivery '
+                        'timeout. The publisher or relay drops objects '
+                        'older than MS instead of delivering them late, '
+                        'resetting their subgroup with DELIVERY_TIMEOUT and '
+                        'skipping groups. 0 asks for none. '
+                        'Default: %(default)s')
+
+
+def add_publisher_delivery_timeout(p):
+    """Publisher side: the delivery timeout of every track published, as
+    Track Properties; validate with check_delivery_timeout()."""
+    p.add_argument('--delivery-timeout', type=int, default=0, metavar='MS',
+                   help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT Track '
+                        'Properties of each track it publishes (pub_media: '
+                        'each media track; MOQT §5.2; d16: DELIVERY_TIMEOUT '
+                        'only): the delivery timeout '
+                        'of every subscriber, the smaller of it and the '
+                        'subscriber\'s own. 0 sets none. Default: 0')
+
+
+def check_delivery_timeout(parser, args):
+    """Refuse a negative --delivery-timeout."""
+    if args.delivery_timeout < 0:
+        parser.error('--delivery-timeout: milliseconds, or 0 for none')
+
+
+ON_DONE_STOP = 'stop'
+ON_DONE_RESUBSCRIBE = 'resubscribe'
+ON_DONE = (ON_DONE_STOP, ON_DONE_RESUBSCRIBE)
+
+
+def add_on_done(p, default=ON_DONE_STOP):
+    """What a viewer does when the relay ends its subscription with
+    TOO_FAR_BEHIND."""
+    p.add_argument('--on-done', choices=ON_DONE, default=default,
+                   help='What a viewer does when the relay ends its '
+                        'subscription with TOO_FAR_BEHIND. stop: it stays '
+                        'ended. resubscribe: it subscribes again at the live '
+                        'edge on the same session, at once, then 1, 2, 4 ... '
+                        'up to 30 s apart while it keeps being ended; what '
+                        'it missed counts as lost. Default: %(default)s')
+
+
 # -- run / session ---------------------------------------------------
 
 def add_run(p):
     p.add_argument('-t', '--duration', type=int, default=0,
+                   metavar='SECONDS',
                    help='Run time in seconds; 0 (default): no limit')
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')
@@ -434,8 +516,8 @@ def add_run(p):
 
 
 def setup_timeout(args):
-    """Seconds to wait for a session or catalog: -t, or SETUP_TIMEOUT."""
-    return args.duration or SETUP_TIMEOUT
+    """Seconds to wait for a session or catalog: -t, or SETUP_TIMEOUT_S."""
+    return args.duration or SETUP_TIMEOUT_S
 
 
 def duration_label(seconds):
@@ -481,17 +563,20 @@ def apply_logging(args, default=logging.WARNING):
 
 
 def add_interval(p):
-    p.add_argument('-i', '--interval', type=float, default=DEFAULT_INTERVAL,
+    p.add_argument('-i', '--interval', type=float, default=DEFAULT_INTERVAL_S,
+                   metavar='SECONDS',
                    help=f'Report interval seconds '
-                        f'(default: {DEFAULT_INTERVAL:g})')
+                        f'(default: {DEFAULT_INTERVAL_S:g})')
 
 
-def add_session(p):
+def add_session(p, drafts=MOQT_DEFAULT_DRAFTS):
+    """`drafts`, newest first: what the --draft help lists, and what the
+    tool offers without --draft."""
     p.add_argument('--draft', type=parse_draft_spec, default=None,
                    help='MoQT draft: '
-                        f'{", ".join(map(str, sorted(MOQT_DEFAULT_DRAFTS)))}; '
+                        f'{", ".join(map(str, sorted(drafts)))}; '
                         'a comma list offers several in order. Default: '
-                        f'offer {",".join(map(str, MOQT_DEFAULT_DRAFTS))}')
+                        f'offer {",".join(map(str, drafts))}')
     p.add_argument('-k', '--insecure', action='store_true',
                    help='Accept any server certificate (self-signed relays)')
     p.add_argument('--keylogfile', type=str, default=None,
@@ -538,6 +623,14 @@ def add_client_cert(p):
                    help='Key (PEM, unencrypted) of --client-cert')
 
 
+def add_ca_file(p):
+    """Dialers: the CA the servers they dial are verified against."""
+    p.add_argument('--ca-file', type=str, default=None, metavar='FILE',
+                   help='Verify the servers this end dials against this CA '
+                        '(PEM) instead of the system\'s; -k verifies '
+                        'nothing. Default: the system\'s')
+
+
 def add_client_auth(p):
     """A listener's client-certificate check (mutual TLS)."""
     p.add_argument('--client-ca', type=str, default=None, metavar='FILE',
@@ -556,14 +649,17 @@ def _pem_file(flag, path):
 
 
 def client_cert_kwargs(args) -> dict:
-    """MOQTClient client_cert/client_key from --client-cert/--client-key."""
+    """MOQTClient client_cert/client_key from --client-cert/--client-key,
+    and ca_file from --ca-file."""
     cert = getattr(args, 'client_cert', None)
     key = getattr(args, 'client_key', None)
+    ca = getattr(args, 'ca_file', None)
     if (cert is None) != (key is None):
         raise SystemExit("--client-cert and --client-key: give both")
+    kw = {} if ca is None else {'ca_file': _pem_file('--ca-file', ca)}
     if cert is None:
-        return {}
-    return {'client_cert': _pem_file('--client-cert', cert),
+        return kw
+    return {**kw, 'client_cert': _pem_file('--client-cert', cert),
             'client_key': _pem_file('--client-key', key)}
 
 
@@ -697,19 +793,19 @@ def add_keepalive(p, default=None):
     """--keepalive and --idle-timeout. default: keep-alive seconds, or
     None for off."""
     p.add_argument('--keepalive', type=float, default=default,
-                   metavar='SEC', action=_Keepalive,
+                   metavar='SECONDS', action=_Keepalive,
                    help='QUIC keep-alive interval seconds (PING), so a '
                         'flow-controlled quiet connection is not dropped '
                         'on idle timeout. 0 disables. Default: '
                         + ('off' if default is None else f'{default:g}')
                         + ', a third of --idle-timeout when that is given')
     p.add_argument('--idle-timeout', type=float, default=None,
-                   metavar='SEC', action=_IdleTimeout,
+                   metavar='SECONDS', action=_IdleTimeout,
                    help='QUIC idle timeout seconds; the connection uses '
                         'the smaller of both ends\'. picoquic caps its '
                         'retransmit backoff at idle/16, so a shorter one '
                         'resumes delivery sooner after an outage, and a '
-                        'session is closed after SEC without a packet. '
+                        'session is closed after SECONDS without a packet. '
                         'Default: the transport\'s, 30')
 
 
@@ -736,11 +832,60 @@ def add_session_analytics(p):
     p.add_argument('--session-analytics', action='store_true',
                    help='Experimental, d18+: serve this end\'s Metric '
                         'Reports (draft-marzot-moq-client-analytics) on '
-                        'its .session/analytics track, and follow the '
+                        'its .session/analytics track, and subscribe to the '
                         'relay\'s to answer its report request (aiomoqt-'
                         'relay --collect-session-analytics): the sets and '
                         'interval asked for, PUBLISHed when asked, else to '
                         'the relay\'s SUBSCRIBE. Default: off')
+
+
+def add_session_analytics_request(p):
+    """Clients serving their `.session/analytics`: the reportRequest their
+    reports carry, asking the server for its metric sets."""
+    p.add_argument('--session-analytics-request', type=str, default=None,
+                   metavar='LIST',
+                   help='With --session-analytics: ask the relay for these '
+                        'comma-separated metric set types on its '
+                        '.session/analytics track (reportRequest '
+                        'metricSets); it sends its session set and those '
+                        'of them its policy allows. Reaches a relay that '
+                        'takes this end\'s reports (aiomoqt-relay '
+                        '--collect-session-analytics). Default: no request')
+    p.add_argument('--session-analytics-request-interval', type=float,
+                   default=None, metavar='SECONDS',
+                   help='With --session-analytics: ask the relay for a '
+                        'report at most every SECONDS (reportRequest '
+                        'reportInterval, sent in whole ms); 0.5 or more '
+                        'suits most uses, and a loaded relay reports less '
+                        'often. Default: the relay\'s')
+
+
+def check_session_analytics_request(parser, args) -> None:
+    """`args.report_request`: the map the add_session_analytics_request
+    flags ask for, or None."""
+    from aiomoqt.media import analytics as a
+    sets = args.session_analytics_request
+    interval = args.session_analytics_request_interval
+    args.report_request = None
+    if sets is None and interval is None:
+        return
+    if not args.session_analytics:
+        flag = ('--session-analytics-request' if sets is not None
+                else '--session-analytics-request-interval')
+        parser.error(f'{flag} needs --session-analytics')
+    request = {}
+    if sets is not None:
+        try:
+            request['metricSets'] = list(a.parse_sets(sets))
+        except ValueError as e:
+            parser.error(f'--session-analytics-request: {e}')
+    if interval is not None:
+        try:
+            request['reportInterval'] = a.report_interval_ms(interval)
+        except ValueError:
+            parser.error('--session-analytics-request-interval: finite, '
+                         '1 ms or more (rounded to whole ms)')
+    args.report_request = request
 
 
 def _goaway_follow(value):
@@ -770,7 +915,7 @@ def add_compat(p):
                         'lenient-extensions (truncated trailing-'
                         'extensions block on control messages), '
                         'missing-request-credit (a d16 peer SETUP '
-                        'without MAX_REQUEST_ID), libquicr, all')
+                        'without MAX_REQUEST_ID), all')
 
 
 def add_msf_version(p):
@@ -812,11 +957,12 @@ def add_analytics_request(p):
                    metavar='NAME',
                    help=f'Analytics track name (default: {a.DEFAULT_TRACK}); '
                         'implies --analytics')
-    p.add_argument('--analytics-interval', type=int, default=None,
-                   metavar='MS',
-                   help=f'Time between reports, at least '
-                        f'{a.MIN_INTERVAL_MS} (default: '
-                        f'{a.DEFAULT_INTERVAL_MS}); implies --analytics')
+    p.add_argument('--analytics-interval', type=float, default=None,
+                   metavar='SECONDS',
+                   help=f'Seconds between reports; 0.5 or more suits '
+                        f'most players (default: '
+                        f'{a.DEFAULT_INTERVAL_MS / 1000:g}); implies '
+                        f'--analytics')
     p.add_argument('--analytics-sets', type=str, default=None,
                    metavar='LIST',
                    help='Comma-separated metric set types subscribers are '
@@ -836,7 +982,8 @@ def _add_simulate_player(p):
 
 def check_analytics_request(parser, args) -> None:
     """Fill the add_analytics_request defaults; any of its flags turns
-    --analytics on."""
+    --analytics on. `args.analytics_interval_ms`: the interval for the
+    catalog's reportInterval and the reporter."""
     from aiomoqt.media import analytics as a
     given = (args.analytics_collector, args.analytics_namespace,
              args.analytics_track, args.analytics_interval,
@@ -848,10 +995,14 @@ def check_analytics_request(parser, args) -> None:
         parser.error(f'--analytics-namespace: {problem}')
     args.analytics_namespace = ns
     args.analytics_track = args.analytics_track or a.DEFAULT_TRACK
-    ms = args.analytics_interval
-    if ms is not None and ms < a.MIN_INTERVAL_MS:
-        parser.error(f'--analytics-interval: at least {a.MIN_INTERVAL_MS} ms')
-    args.analytics_interval = ms or a.DEFAULT_INTERVAL_MS
+    interval = args.analytics_interval
+    if interval is None:
+        interval = args.analytics_interval = a.DEFAULT_INTERVAL_MS / 1000
+    try:
+        args.analytics_interval_ms = a.report_interval_ms(interval)
+    except ValueError:
+        parser.error('--analytics-interval: finite, 1 ms or more '
+                     '(rounded to whole ms)')
     try:
         args.analytics_sets = (a.parse_sets(args.analytics_sets)
                                if args.analytics_sets is not None
@@ -867,11 +1018,18 @@ def add_analytics_reporting(p):
                         'analytics) where and as the catalog asks for them; '
                         'off: never, also when the catalog asks (default: '
                         'off)')
+    _add_simulate_player(p)
+
+
+def add_analytics_allow(p):
+    """Media tools: the collection points Metric Reports may go to."""
     p.add_argument('--analytics-allow', action='append', default=None,
                    metavar='HOST',
-                   help='A collector host the catalog may send reports to '
-                        'besides the relay\'s own; * for any. Repeatable')
-    _add_simulate_player(p)
+                   help='A collection point host Metric Reports may go to '
+                        'besides the relay\'s own, when a catalog, a '
+                        'relay\'s report request (verified sessions only), '
+                        'a REDIRECT or a GOAWAY names it; * for any. '
+                        'Repeatable')
 
 
 def add_split_role(p):
