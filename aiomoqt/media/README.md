@@ -289,8 +289,9 @@ established; once the request has ended, its set is sent once more with `ended`,
 `firstObjectTime`.
 
 `inbound-track` counts distinct objects; an object received again counts only in `duplicateCount`,
-which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, or after a GOAWAY
-move), whose merge drops copies unseen. Its `deliveryMode` is as each group's first object came.
+which is left out once the tracks come through relay feeds (`--ha`, `-Q`/`-W`, `--repair` on one
+relay, or after a GOAWAY move), whose merge drops copies unseen. Its `deliveryMode` is as each
+group's first object came.
 `streamsReset` counts the subgroup streams the publisher reset, and `groupsCompleted` the groups
 whose end came on subgroup streams that each began at their subgroup's first object (FIRST_OBJECT,
 draft 18 on) and ended with a FIN; both are left out through relay feeds, and `groupsCompleted`
@@ -446,8 +447,8 @@ python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --rep
 | Flag | Effect |
 |---|---|
 | `--delivery-timeout MS` | Sends OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in every media track SUBSCRIBE: the publisher resets a subgroup MS late instead of delivering it (default 0, none) |
-| `--playout-deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
-| `--repair MS` | FETCHes the Objects the subscription will not deliver (the rest of a group whose stream was reset other than by `--delivery-timeout`, groups skipped over) while they can still arrive before the output passes them, each FETCH for up to MS; the publisher needs `--fetch-history` |
+| `--playout-deadline MS` | Receiver playout deadline: each mpeg2ts object, and each LOC object held behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
+| `--repair MS` | FETCHes the Objects the subscription will not deliver (the rest of a group whose stream was reset other than by `--delivery-timeout`, groups skipped over) while they can still arrive before the output passes them: one subscriber priority below live, only while the time left exceeds the session's smoothed RTT, each FETCH for up to MS; the publisher needs `--fetch-history`. It covers an mpeg2ts track, and LOC, CMAF and LOCMAF tracks with `--ha`, with `-Q`/`-W`, or through one relay when no mpeg2ts track is subscribed. On one relay those tracks then come through a relay feed, as with `--ha`; `--on-done resubscribe` there subscribes a track again 0.5 s after each TOO_FAR_BEHIND, and the groups it skipped are repaired as above |
 | `--on-done stop\|resubscribe` | What a track does when the relay ends it with TOO_FAR_BEHIND: `stop` (default) leaves it ended; `resubscribe` subscribes it again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended, and the gap counts as lost. `resubscribe` takes one relay URL: not with `--ha` or `-Q`/`-W`, and a track taken with `--fec` stays ended |
 | `URL URL … --ha merge\|failover` | Several relays carrying the broadcast, received as one: its mpeg2ts track, or its LOC, CMAF and LOCMAF tracks. `merge` subscribes through every relay and keeps the first copy of each Object; `failover` subscribes through one, keeps the others standing by in the order given, and on losing it switches and FETCHes what it missed (`--repair` defaults to 2000 ms here). A lost relay is re-dialed and rejoins; `--keepalive` defaults to 10 s |
 
