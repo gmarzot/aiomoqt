@@ -595,7 +595,7 @@ def cli():
         if _emulated(args) and not os.environ.get(NETNS_ENV):
             # Before any event loop, so the child's exit code is ours.
             sys.exit(_reexec_in_netns(args))
-        sys.exit(_cli.run(main(args)))
+        sys.exit(_cli.run(main(args), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
         sys.exit(130)

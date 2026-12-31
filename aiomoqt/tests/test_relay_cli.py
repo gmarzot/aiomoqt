@@ -91,7 +91,8 @@ def test_relay_operator_flags(tmp_path, short_dir):
         assert all({"rtt_ms", "rtt_min_ms", "rtt_max_ms", "cwin", "lost",
                     "timer_losses"} <= set(row)
                    and "rtt" not in row for row in sessions["sessions"]), sessions
-        assert all(row["rtt_ms"] is None or 0 < row["rtt_ms"] < 1000
+        # Rounded to 0.1 ms: a loopback RTT can read 0.0.
+        assert all(row["rtt_ms"] is None or 0 <= row["rtt_ms"] < 1000
                    for row in sessions["sessions"]), sessions
 
         snap = _status(status_dir / "status.json")

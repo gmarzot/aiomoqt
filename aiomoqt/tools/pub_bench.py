@@ -403,6 +403,9 @@ async def run(args):
             if not await wait_cond_timeout(
                     track.wait_closed(), timeout=args.duration):
                 print(f"\n  Duration {args.duration}s reached.")
+        except asyncio.CancelledError:
+            # Ctrl-C or SIGTERM (cli.run): close and print the totals.
+            print("\n  Interrupted.")
         except Exception as e:
             print(f"  Error: {e}")
             failed = True
@@ -416,7 +419,7 @@ async def run(args):
 def cli():
     """Console entry point (moq-pub-bench)."""
     try:
-        sys.exit(_cli.run(run(parse_args())))
+        sys.exit(_cli.run(run(parse_args()), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 

@@ -16,7 +16,6 @@ Usage:
 """
 import argparse
 import asyncio
-import signal
 import sys
 from functools import partial
 from typing import Any, Optional
@@ -364,9 +363,6 @@ async def main():
         print(f"  python -m aiomoqt.tools.sub_bench {url} "
               f"-N {args.namespace} -t 30 -i 5{draft} -k")
 
-    # SIGTERM shuts down like Ctrl-C: peers get a CONNECTION_CLOSE.
-    asyncio.get_running_loop().add_signal_handler(
-        signal.SIGTERM, asyncio.current_task().cancel)
     try:
         await asyncio.Event().wait()
     except asyncio.CancelledError:
@@ -380,13 +376,13 @@ async def main():
 def cli():
     """Console entry point (moq-pub-server)."""
     try:
-        _cli.run(main())
+        _cli.run(main(), sigterm=True)
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 
 
 if __name__ == "__main__":
     try:
-        _cli.run(main())
+        _cli.run(main(), sigterm=True)
     except KeyboardInterrupt:
         print("\nInterrupted.")
