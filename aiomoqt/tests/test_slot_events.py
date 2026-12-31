@@ -1,11 +1,14 @@
 """A load-tool viewer slot (_slot_supervisor) waits for events, not on a
-timer: subscribed and idle it does nothing; a flag raised with
-wake_slot(), the too-far-behind check, its track's end and stop each act
-at once; a lost session redials after the back-off."""
+timer: subscribed, or idle after the relay ends its track, it does
+nothing; a flag raised with wake_slot(), the too-far-behind check, its
+track's end and stop each act at once; a lost session redials after the
+back-off."""
 import asyncio
 import time
 from types import SimpleNamespace
 
+from aiomoqt.track import TrackEnd, TrackEndKind
+from aiomoqt.types import SubscribeDoneCode
 from aiomoqt.utils import workers
 from aiomoqt.utils.stats import TrackStats
 
@@ -20,6 +23,9 @@ class _Session:
 
     def close(self):
         pass
+
+    async def async_closed(self):
+        await asyncio.Event().wait()
 
 
 class _Rig:
@@ -58,6 +64,12 @@ class _Rig:
                 return SimpleNamespace(completed=False)
 
             def unsubscribe(self):
+                self.ended.set()
+
+            def done(self):
+                """PUBLISH_DONE from the relay."""
+                self.end = TrackEnd(TrackEndKind.DONE,
+                                    SubscribeDoneCode.TOO_FAR_BEHIND)
                 self.ended.set()
 
         real_wait = workers._slot_wait
@@ -152,3 +164,21 @@ async def test_a_track_end_redials_after_the_back_off(monkeypatch):
     assert 0.45 <= t2 - t0 <= 2.0, 'no back-off before the redial'
     assert state['reopened'] == 1
     await rig.close()
+
+
+async def test_a_relay_end_idles_until_a_readd_raised_with_wake_slot(
+        monkeypatch):
+    rig = _Rig(monkeypatch)
+    state = rig.start()
+    await _until(lambda: state['active'] and rig.waits)
+    rig.tracks[-1].done()
+    await _until(lambda: state['idle'])
+    waits = rig.waits
+    await asyncio.sleep(0.5)
+    assert rig.waits == waits, 'woken while idle with nothing to do'
+    t0 = time.monotonic()
+    workers.wake_slot(state, 'readd')
+    t1 = await _until(lambda: state['active'] and len(rig.subscribes) == 2)
+    assert t1 - t0 < PROMPT_S
+    assert len(rig.dials) == 1 and state['readds'] == 1
+    assert await rig.close() < PROMPT_S
