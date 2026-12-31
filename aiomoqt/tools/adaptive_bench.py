@@ -606,13 +606,21 @@ def step_subs_estimate(obj_rate: float, mean_bytes: float, max_subs: int,
     return max(1, min(max_subs, int(CPU_TARGET_SHARE * 1e6 // us_per_s)))
 
 
+def usable_cpus() -> int:
+    """CPUs this process may run on."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
 def bound_step_subs(k: int, max_subs: int, cpus: int) -> tuple:
     """(size, host_limited): k as a multiple of 10 from 50 up, then large
-    enough that max_subs fit in half of cpus workers, and at most max_subs.
+    enough that max_subs fit in cpus workers, and at most max_subs.
     host_limited: the worker count raised it."""
     if k >= 50:
         k = (k + 5) // 10 * 10
-    floor = math.ceil(max_subs / max(1, cpus // 2))
+    floor = math.ceil(max_subs / max(1, cpus))
     k = max(1, k)
     return max(1, min(max_subs, max(k, floor))), floor > k
 
@@ -639,7 +647,7 @@ class StepSubsChoice:
                if self.share is not None else
                f"the estimate, a probe worker of {self.probe_subs} gave no usable "
                f"CPU share")
-        limit = ("; the host is the limit: no more workers than half its CPUs"
+        limit = ("; the host is the limit: no more workers than its CPUs"
                  if self.host_limited else "")
         return f"{self.size} per worker, chosen automatically: {how}{limit}"
 
@@ -2889,7 +2897,7 @@ def parse_args():
                         "auto: sized before the ramp so each worker's Python "
                         f"thread takes about {CPU_TARGET_SHARE:g} of a core, "
                         "from one probe worker of the size the track's object "
-                        "rate and size suggest; no more workers than half the "
+                        "rate and size suggest; no more workers than the "
                         "host's CPUs. With auto or a number, a worker that "
                         f"stays over {CPU_WARN_SHARE:g} of a core gets one "
                         "WARNING.")
@@ -3854,7 +3862,7 @@ async def main():
         if args.mode == "subs" and args.step_subs_auto:
             try:
                 choice = await actuator.probe_step_subs(
-                    args.step_subs, os.cpu_count() or 1)
+                    args.step_subs, usable_cpus())
             except asyncio.CancelledError:
                 interrupted = True
             else:

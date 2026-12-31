@@ -124,7 +124,7 @@ what subscribers share:
   that thread's share of a core, stops the worker, and runs every worker at
   the size that share puts at 0.5 of a core: a multiple of 10 from 50 up, at
   most `--max-subs`, and large enough that `--max-subs` fit in no more workers
-  than half the host's CPUs. The banner and the summary give the size and the
+  than the CPUs the tool may run on. The banner and the summary give the size and the
   probe's share. The probe joins at the run's own spacing, so it lasts the
   worker's startup grace (8 s, longer for a large or slowly joined worker)
   and a few seconds; without a usable share in 10 s more, the suggested size

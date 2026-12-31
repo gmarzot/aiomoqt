@@ -34,7 +34,9 @@ def test_estimate_follows_object_rate_and_size(rate, size, max_subs, side, expec
     (54, 1000, 64, (50, False)),
     (55, 1000, 64, (60, False)),
     (500, 200, 64, (200, False)),       # at most --max-subs
-    (20, 1000, 8, (250, True)),         # 4 workers at most on 8 CPUs
+    (20, 1000, 8, (125, True)),         # 8 workers at most on 8 CPUs
+    (40, 2000, 48, (42, True)),
+    (40, 1200, 48, (40, False)),
     (20, 1000, 1, (1000, True)),
     (0, 10, 64, (1, False)),
 ])
@@ -50,6 +52,15 @@ def test_size_is_rounded_then_bounded(k, max_subs, cpus, expected):
 ])
 def test_probe_share_scales_the_size_to_half_a_core(subs, share, expected):
     assert ab.step_subs_from_probe(subs, share, 1000, 64) == expected
+
+
+def test_usable_cpus_follow_the_affinity(monkeypatch):
+    monkeypatch.setattr(ab.os, 'sched_getaffinity', lambda pid: {0, 3, 5},
+                        raising=False)
+    assert ab.usable_cpus() == 3
+    monkeypatch.delattr(ab.os, 'sched_getaffinity')
+    monkeypatch.setattr(ab.os, 'cpu_count', lambda: 7)
+    assert ab.usable_cpus() == 7
 
 
 def _args(monkeypatch, *extra):
@@ -186,10 +197,10 @@ async def test_probe_without_a_usable_share_falls_back_to_the_estimate(monkeypat
     for _ in range(2):
         act._events_q.put(_report(0, 0.0, 20))
     choice = await asyncio.wait_for(probe, 5)
-    assert (choice.size, choice.share, choice.host_limited) == (250, None, True)
+    assert (choice.size, choice.share, choice.host_limited) == (125, None, True)
     assert "the host is the limit" in choice.text()
-    assert len(warned) == 1 and "falls back to the estimate, size=250" in warned[0]
-    assert act.batch_size == 250 and not act._workers
+    assert len(warned) == 1 and "falls back to the estimate, size=125" in warned[0]
+    assert act.batch_size == 125 and not act._workers
     await act.shutdown()
 
 
