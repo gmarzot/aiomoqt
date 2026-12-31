@@ -113,4 +113,6 @@ Low:
 
 ## Acknowledgements
 
-This release has been actively tested and benchmarked on the COSMOS testbed at Rutgers University's WINLAB, on Oracle Cloud Infrastructure (OCI) and on Amazon Web Services (AWS). The lab runs covered the relay's behaviour at thousands of viewers, the 100 Gb/s load runs, and delivery over a path with loss and delay. Our thanks to Marc Fiuczynski and Rich Martin of Rutgers WINLAB for their collaboration and for the use of the lab, which helped this release a great deal.
+This release has been actively tested and benchmarked on the COSMOS testbed at Rutgers University's WINLAB. The lab runs covered the relay's behaviour at thousands of viewers, the 100 Gb/s load runs, and delivery over a path with loss and delay. Our thanks to Marc Fiuczynski and Rich Martin of Rutgers WINLAB for their collaboration and for the use of the lab, which helped this release a great deal.
+
+It was also tested and benchmarked on Oracle Cloud Infrastructure (OCI) and Amazon Web Services (AWS).
