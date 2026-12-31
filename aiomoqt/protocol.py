@@ -530,6 +530,7 @@ class _MOQTSessionMixin:
     # speak for any one session). WT-based classes flip this via
     # _WTSessionMixin.
     _is_wt = False
+    _closed_by_us = False  # the first close was ours
 
     # The peer named a MOQTServer quiet_peers implementation: this
     # session's records below WARNING are DEBUG records. The token covers
@@ -816,7 +817,6 @@ class _MOQTSessionMixin:
         self._stream_torn_down_last_sweep: float = 0.0
         self._tasks: Set[asyncio.Task] = set()
         self._close_err = None  # first (error_code, reason_phrase) closed with
-        self._closed_by_us = False  # the first close was ours
 
         self._bidi_streams: Dict[int, int] = {}  # map request_id to bidi stream_id (d16)
         self._bidi_stream_requests: Dict[int, int] = {}  # map bidi stream_id to request_id (d16)
@@ -4263,7 +4263,8 @@ class _MOQTSessionMixin:
         first = self._close_err is None
         if first:
             self._close_err = (error_code, reason_phrase)
-            self._closed_by_us = transmit
+            # Already set by a close() of ours.
+            self._closed_by_us = self._closed_by_us or transmit
             # Close before failing waiters: an app that exits on the
             # failure stops the transport.
             if transmit:
@@ -4361,7 +4362,9 @@ class _MOQTSessionMixin:
         # No SESSION_CLOSED event follows a WT close of ours: the close
         # teardown runs here, after the transport close is under way.
         teardown = self._close_err is None and self._is_wt
-        if self._close_err is not None:
+        if self._close_err is None:
+            self._closed_by_us = True
+        else:
             error_code, reason_phrase = self._close_err
         self._log_close(error_code, reason_phrase, True)
 
