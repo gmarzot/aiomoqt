@@ -52,9 +52,9 @@ def parse_args(argv=None):
                    help='MCP server ID the bridge serves (default: demo)')
     p.add_argument('--steps', type=int, default=5,
                    help='Steps the count tool takes (default: 5)')
-    p.add_argument('--delay', type=float, default=0.3,
+    p.add_argument('--delay', type=float, default=0.3, metavar='SECONDS',
                    help='Seconds between steps (default: 0.3)')
-    p.add_argument('-t', '--duration', type=int, default=0,
+    p.add_argument('-t', '--duration', type=int, default=0, metavar='SECONDS',
                    help='Give up after this many seconds; 0 (default): '
                         'no limit')
     p.add_argument('-d', '--debug', action='store_true',

@@ -247,8 +247,6 @@ def test_percentile_is_nearest_rank():
     (['--join-burst', '5', '--mode', 'subs', '--hold', '30'], 'drop --hold'),
     (['--join-burst', '5', '--mode', 'subs', '--exit', 'max'], 'drop --exit'),
     (['--join-burst', '5', '--mode', 'subs', '--exit', 'sustained'], 'drop --exit'),
-    (['--join-burst', '5', '--mode', 'subs', '--too-far-behind', '2'],
-     'drop --too-far-behind'),
     (['--join-burst', '0', '--mode', 'subs'], 'at least 1'),
     (['--join-burst', '5', '--join-max', '4', '--mode', 'subs'], 'at least --join-burst'),
     (['--join-burst', '5', '--mode', 'subs', '--trial-gap', '0'], 'positive'),

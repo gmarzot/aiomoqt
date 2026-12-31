@@ -47,6 +47,8 @@ REPORTER_ID_PLACEHOLDER = '%reporterId%'
 DEFAULT_NAMESPACE = '{ns}/analytics/' + REPORTER_ID_PLACEHOLDER
 DEFAULT_TRACK = 'analytics'
 DEFAULT_INTERVAL_MS = 2000
+# A catalog asking for reports more often than this is answered this often;
+# the draft lets a reporter use a longer interval than asked.
 MIN_INTERVAL_MS = 500
 PRIORITY = 255
 # Names of members and reporter fields the draft does not define.
@@ -104,6 +106,15 @@ def namespace_problem(template: str) -> Optional[str]:
 
 def fill_namespace(namespace: str, reporter_id: str) -> str:
     return namespace.replace(REPORTER_ID_PLACEHOLDER, reporter_id)
+
+
+def report_interval_ms(seconds: float) -> int:
+    """A report interval in seconds as reportInterval's whole ms, rounded;
+    ValueError unless it is finite and rounds to 1 ms or more."""
+    if not (math.isfinite(seconds) and round(seconds * 1000) >= 1):
+        raise ValueError(f"report interval {seconds!r} s: needs a finite "
+                         f"value of 1 ms or more")
+    return round(seconds * 1000)
 
 
 def parse_sets(text: str) -> Tuple[str, ...]:
@@ -638,7 +649,10 @@ class AnalyticsReporter(PublishedTrack):
         self._quiet = True
         self.role = role
         self.collect = collect
-        self.interval_ms = max(MIN_INTERVAL_MS, interval_ms)
+        if not 1 <= interval_ms < math.inf:
+            raise ValueError(f"interval_ms must be 1 or more and finite, "
+                             f"not {interval_ms}")
+        self.interval_ms = interval_ms
         self.interval = self.interval_ms / 1000
         self.metric_sets = metric_sets
         self.sequence = sequence
@@ -906,10 +920,10 @@ class CollectorSessions:
             del self._open[k]
         await entry[1].aclose()
 
-    async def aclose(self, grace: float = 1.0) -> None:
+    async def aclose(self, grace_s: float = 1.0) -> None:
         """Close every session once the tracks reporting there have given
-        it back, or `grace` s on."""
-        deadline = time.monotonic() + grace
+        it back, or `grace_s` on."""
+        deadline = time.monotonic() + grace_s
         while self._open and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         entries, self._open = list(self._open.values()), {}

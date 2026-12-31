@@ -269,7 +269,7 @@ async def test_relay_process_default_drain_wait(tmp_path, transport, uri,
                for line in close_lines()), close_lines()
     assert rc == 0, out
     assert "RELAY: draining 1 sessions on SIGTERM, GOAWAY to " in out, out
-    assert f"up to {wait:g}s" in out, out
+    assert f"up to {wait:g} s" in out, out
     assert "RELAY: drain timed out, 1 sessions left" in out
     assert "Traceback" not in out, out
 

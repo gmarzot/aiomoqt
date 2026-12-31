@@ -223,7 +223,6 @@ def test_join_rate_takes_cached_media(monkeypatch):
     (['--join-rate', '5', '--mode', 'subs', '--join-burst', '5'], 'one search per run'),
     (['--join-rate', '5', '--mode', 'subs', '--hold', '30'], 'drop --hold'),
     (['--join-rate', '5', '--mode', 'subs', '--exit', 'max'], 'drop --exit'),
-    (['--join-rate', '5', '--mode', 'subs', '--too-far-behind', '2'], 'drop --too-far-behind'),
     (['--join-rate', '0', '--mode', 'subs'], 'at least 1 per second'),
     (['--join-rate', '5', '--mode', 'subs', '--join-rate-s', '0'], 'at least 1 per second'),
     (['--join-rate', '5', '--mode', 'subs', '--join-max', '4'], 'at least --join-rate'),

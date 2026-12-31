@@ -49,6 +49,8 @@ from aiomoqt.utils.payload import counted
 from aiomoqt.utils.stats import SenderStats, TrackStats
 
 DEFAULT_LABEL = "aiomoqt-bench"
+# --delivery-timeout default: FabricNode.subscribe()'s SUBSCRIBE_INFO value.
+SUB_DELIVERY_TIMEOUT_MS = 5000
 # Objects written between yields at -r 0.
 YIELD_EVERY = 64
 
@@ -81,6 +83,7 @@ def parse_args(argv=None):
     grid.add_logging(p)
     grid.add_interval(p)
     grid.add_payload_check(p)
+    grid.add_delivery_timeout(p, default=SUB_DELIVERY_TIMEOUT_MS)
     p.add_argument('-o', '--output-file', default=None, metavar='PATH',
                    help='Report JSON, written on exit')
     p.add_argument('--encoding', type=int, choices=ENCODINGS,
@@ -93,6 +96,7 @@ def parse_args(argv=None):
                         'session, stream, SNS, location, status, size')
     grid.add_help(p)
     args = p.parse_args(argv)
+    grid.check_delivery_timeout(p, args)
     if not args.peer and not args.port:
         p.error('nothing to do: give --peer, or a listen port with -p')
     if args.role == 'both' and not args.peer:
@@ -102,8 +106,11 @@ def parse_args(argv=None):
         p.error('--mp is not supported by moq-fabric-bench')
     if args.video:
         p.error('--video is not supported by moq-fabric-bench')
-    if args.streams < 1 or args.group_size < 1:
-        p.error('-P and -g must be at least 1')
+    if args.group_size < 1:
+        p.error('-g must be 1 or more')
+    if not args.datagram and args.streams > args.group_size:
+        p.error('-P: at most -g, so each subgroup stream of a group carries '
+                'an object')
     grid.check_datagram(p, args)
     if args.datagram:
         limit = datagram_payload_limit(args.group_size, args.encoding)
@@ -131,7 +138,7 @@ async def produce(node: FabricNode, track: FabricTrack, args,
     await node.wait_until(lambda: track.subscribed or stop.is_set(), None)
     loop = asyncio.get_running_loop()
     period = 1.0 / args.rate if args.rate > 0 else 0.0
-    lanes = 1 if args.datagram else min(args.streams, args.group_size)
+    lanes = 1 if args.datagram else args.streams
     size, gsize = args.object_size, args.group_size
     next_t = loop.time()
     group = 0
@@ -270,7 +277,8 @@ async def run(args) -> int:
             stats_kw = dict(windowed=False, minimal=args.no_stats)
             rx = sub.receive(args.namespace, args.trackname,
                              verify_every=args.verify_payload,
-                             stats=stats_kw)
+                             stats=stats_kw,
+                             delivery_timeout_ms=args.delivery_timeout)
         if pub is not None and sent is not None:
             track = pub.publish(args.namespace, args.trackname,
                                 encoding=args.encoding)

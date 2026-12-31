@@ -101,8 +101,8 @@ LOC options for receivers that need something different:
 - **Audio:** `--audio-frames-per-group N`, 1-100 (default 10; about 1 s with locmaf). With CMAF and
   LOCMAF a group is one fragment of N one-frame chunks. `--audio-subgroups` works as for video.
 - **Datagrams:** `-D` sends audio as object datagrams, one frame per group by default.
-- **MSFTS subgroups (experimental):** `--msfts-subgroup-ms N` (with `--msfts`; default 0, one
-  subgroup per group) starts a new subgroup, on its own stream, every N ms of PCR time within a
+- **MSFTS subgroups (experimental):** `--msfts-subgroup-ms MS` (with `--msfts`; default 0, one
+  subgroup per group) starts a new subgroup, on its own stream, every MS of PCR time within a
   group, so a delivery timeout or reset loses that subgroup, not the rest of the group. Avoid a
   few ms together with a delivery timeout: after an outage, delivery may not resume.
 - **Restrictions:** locmaf needs per-group streams, so it takes neither `object` mode nor `-D`.
@@ -113,7 +113,7 @@ LOC options for receivers that need something different:
 The catalog (draft-ietf-moq-msf) is a track named `catalog`. Object 0 of a catalog group is a
 complete catalog.
 
-- `--catalog-interval SECS` re-sends the full catalog as a new group so later viewers can join
+- `--catalog-interval SECONDS` re-sends the full catalog as a new group so later viewers can join
   (default 1; 0 sends it once at start).
 - `--target-latency MS` sets `targetLatency`, from which players size their playout buffer.
 - `--catalog-bitrate BPS` and `--catalog-audio-bitrate BPS` set the advertised bitrates. Default:
@@ -189,7 +189,7 @@ Two options refine it:
 - **Ending:** at the end of `-t` (default 0, no limit), at the end of the source, or on
   SIGINT/SIGTERM, a closing catalog (`isComplete`) goes out, then each track sends End of Track,
   then PUBLISH_DONE, then PUBLISH_NAMESPACE_DONE for an announced namespace.
-- **Keepalive:** `--keepalive SEC` (default 10) keeps a quiet connection, such as one waiting at
+- **Keepalive:** `--keepalive SECONDS` (default 10) keeps a quiet connection, such as one waiting at
   forward 0, from timing out.
 
 Transport options are shared with the other tools: `--draft`, `-k`, `--cc-algo`, `--cc-options`,
@@ -225,7 +225,7 @@ is opt-in: nothing is sent unless the flags ask for it.
 |---|---|
 | `--analytics-namespace TEMPLATE` | Track namespace; `{ns}` is `-N`, `%reporterId%` required (default `{ns}/analytics/%reporterId%`) |
 | `--analytics-track NAME` | Track name (default `analytics`) |
-| `--analytics-interval MS` | Time between reports, at least 500 (default 2000) |
+| `--analytics-interval SECONDS` | Time between reports (default 2); 0.5 or more suits most players |
 | `--analytics-sets LIST` | The sets subscribers are asked for; each sends those it has (default every client set: `session,requests,transport,outbound-track,inbound-track,subscription,media-source,inbound-media,playback,environment`) |
 | `--analytics-collector URI` | Subscribers report to URI (the entry's `connectionURI`) instead of on their own session |
 
@@ -316,7 +316,7 @@ and `packetsLate` (TS packets past their PCR time).
 the session's `.session/analytics` track (d18+, off by default) and answers aiomoqt-relay's request
 for them (`--collect-session-analytics`): see [docs/session-analytics.md](../../docs/session-analytics.md#a-clients-own-track).
 It does not depend on the catalog and works beside `--analytics`. With
-`--session-analytics-request LIST` and `--session-analytics-request-interval MS` its reports carry
+`--session-analytics-request LIST` and `--session-analytics-request-interval SECONDS` its reports carry
 a `reportRequest` for those of the relay's metric sets, at most that often; it reaches a relay
 that takes the tool's reports (aiomoqt-relay `--collect-session-analytics`). When the relay's
 request names a collection point (`connectionURI`), the tool reports there instead, on a verified
@@ -433,7 +433,7 @@ Its other options:
 | `--timestamp-errors cancel\|report` | Sets what a malformed timestamp property does |
 | `--analytics auto\|off`, `--simulate-player` | Metric Reports as the catalog asks, with `auto` only (default `off`), see [Analytics](#analytics) |
 | `--session-analytics` | Metric Reports on the session's `.session/analytics`, as the relay asks for them, see [Analytics](#analytics) |
-| `--session-analytics-request LIST`, `--session-analytics-request-interval MS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every MS ms (on `pub_media` too) |
+| `--session-analytics-request LIST`, `--session-analytics-request-interval SECONDS` | With `--session-analytics`: ask the relay for these of its metric sets, at most every SECONDS (on `pub_media` too) |
 | `--analytics-allow HOST` | A collection point host reports may go to besides the relay's own (on `pub_media` too), see [Analytics](#analytics) |
 | `--ca-file FILE` | Verify the servers it dials against this CA instead of the system's (on `pub_media` too) |
 
@@ -446,9 +446,9 @@ python -m aiomoqt.tools.sub_media $RELAY -N demo/live --analyze -t 60 -i 5 --rep
 | Flag | Effect |
 |---|---|
 | `--delivery-timeout MS` | Sends OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in every media track SUBSCRIBE: the publisher resets a subgroup MS late instead of delivering it (default 0, none) |
-| `--deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
+| `--playout-deadline MS` | Receiver playout deadline: each mpeg2ts object, and with `--ha` each LOC object behind a repair, is due its media time plus MS; a gap is skipped once an object behind it is due (default: `--delivery-timeout`; 0: a gap waits 0.5 s) |
 | `--repair MS` | FETCHes the Objects the subscription will not deliver (the rest of a group whose stream was reset other than by `--delivery-timeout`, groups skipped over) while they can still arrive before the output passes them, each FETCH for up to MS; the publisher needs `--fetch-history` |
-| `--resubscribe` | A track the relay ends with TOO_FAR_BEHIND is subscribed again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended; the gap counts as lost. One relay URL; not with `--ha`, `-Q`/`-W` or `--fec` |
+| `--on-done stop\|resubscribe` | What a track does when the relay ends it with TOO_FAR_BEHIND: `stop` (default) leaves it ended; `resubscribe` subscribes it again at the live edge, at once, then 1, 2, 4 … 30 s apart while it keeps being ended, and the gap counts as lost. `resubscribe` takes one relay URL: not with `--ha` or `-Q`/`-W`, and a track taken with `--fec` stays ended |
 | `URL URL … --ha merge\|failover` | Several relays carrying the broadcast, received as one: its mpeg2ts track, or its LOC, CMAF and LOCMAF tracks. `merge` subscribes through every relay and keeps the first copy of each Object; `failover` subscribes through one, keeps the others standing by in the order given, and on losing it switches and FETCHes what it missed (`--repair` defaults to 2000 ms here). A lost relay is re-dialed and rejoins; `--keepalive` defaults to 10 s |
 
 FEC (experimental, draft-ramadan-moq-fec-core-01, object carriage): `pub_media --msfts

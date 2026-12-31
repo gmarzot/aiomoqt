@@ -24,8 +24,9 @@ from aiomoqt.relay_sinks import FileSink, InlineRunner, Sink, deliver
 from aiomoqt.tools import moq_interop_relay as relay
 from aiomoqt.tools import relay_recorder
 from aiomoqt.tools.relay_recorder import Recorder
-from aiomoqt.tools.relay_sampler import (DownRec, HealthRec, RelayRec,
-                                         RelaySampler, SessionRec, TrackRec)
+from aiomoqt.tools.relay_sampler import (DownRec, HealthRec, LinkRec,
+                                         RelayRec, RelaySampler, SessionRec,
+                                         TrackRec)
 from aiomoqt.utils.otlp import Record
 
 from aiomoqt.tests.test_session_uid import _fake_session, _lane, _track
@@ -617,14 +618,29 @@ def test_the_tables_name_the_sample_fields():
         "cpu_capacity", "analytics_level", "records_sent", "records_dropped",
         "records_batches_sent", "records_batches_dropped",
         "records_helper_restarts"]
-    assert names(relay_recorder.SESSIONS) == list(SessionRec._fields)
+    path = len(relay_recorder.PATH_COLUMNS)
+    assert names(relay_recorder.SESSIONS) == [
+        *SessionRec._fields[:-path], *relay_recorder.PATH_COLUMNS]
     track = set(TrackRec._fields) - {"key", "names", "first", "largest",
                                       "feeds"}
     assert set(names(relay_recorder.TRACKS)) == track | {
         "namespace", "name", "largest_group", "largest_object", "gone"}
-    sub = set(DownRec._fields) - {"key", "largest_sent", "fixed"}
+    sub = set(DownRec._fields) - {"key", "largest_sent", "fixed",
+                                  "stall_time"}
     assert set(names(relay_recorder.SUBSCRIPTIONS)) == sub | {
-        "track", "largest_group", "largest_object"}
+        "track", "largest_group", "largest_object", "stall_time_s"}
+
+
+def test_duration_columns_name_their_unit():
+    cols = {t.name: {c for c, _ in t.columns} for t in (
+        relay_recorder.SESSIONS, relay_recorder.TRACKS,
+        relay_recorder.SUBSCRIPTIONS, relay_recorder.LINKS)}
+    assert {"rtt_ms", "rtt_min_ms", "rtt_max_ms"} <= cols["sessions"]
+    assert "cache_s" in cols["tracks"]
+    assert {"stalled_s", "stall_time_s"} <= cols["subscriptions"]
+    assert "rtt_ms" in cols["links"]
+    assert not {"rtt", "rtt_min", "rtt_max", "cache_seconds",
+                "stall_time"} & set().union(*cols.values())
 
 
 @pytest.fixture
@@ -666,6 +682,8 @@ def test_a_sample_reads_back_as_tables(fake_tables, monkeypatch):
         drops=lambda s: (2, 1, 0) if relay._sessions[id(s)]["id"] == 1
         else (None, None, None)))
     a, b, sample = _sample(fake_tables, monkeypatch)
+    sample.links = [LinkRec("upstream", 1, 3, "up", 0.025, 10, 20),
+                    LinkRec("moq-fabric", 7, 4, "up", None, 5, None)]
     rec, out = _recorder(client_address="full")
     data, n = rec.metrics_now(sample, (123, 4.5, 2))
     out.put(data, n)
@@ -687,8 +705,10 @@ def test_a_sample_reads_back_as_tables(fake_tables, monkeypatch):
         1, True, 101.0, "quic")
     assert sb["transport"] == "wt" and sb["draft"] == 22
     assert (sa["addr"], sb["addr"]) == ("203.0.113.7", "2001:db8::1")
-    assert (sa["rtt"], sb["rtt"], sa["cwin"], sa["lost"]) == (
-        20_000, None, 1 << 40, 3)
+    assert (sa["rtt_ms"], sb["rtt_ms"], sa["cwin"], sa["lost"]) == (
+        20.0, None, 1 << 40, 3)
+    assert [(x["kind"], x["rtt_ms"]) for x in t["links"]] == [
+        ("upstream", 25.0), ("moq-fabric", None)]
     assert sa["uid"] is None and sb["uid"] is None
     assert (sa["reports_too_fast"], sa["reports_too_big"],
             sa["reports_paused"]) == (2, 1, 0)
@@ -731,8 +751,8 @@ def test_a_final_row_follows_the_live_rows_and_replaces_its_live_one(
     assert (sa["sid"], sb["sid"]) == (id(a), id(b))
     assert (sa["ended"], sa["error_code"], sa["reason"]) == (
         True, 3, "bye now")
-    assert (sa["n"], sa["listed"], sa["since"], sa["rtt"], sa["lost"]) == (
-        1, True, 101.0, 20_000, 3)
+    assert (sa["n"], sa["listed"], sa["since"], sa["rtt_ms"], sa["lost"]) == (
+        1, True, 101.0, 20.0, 3)
     assert (sa["reports_too_fast"], sa["reports_too_big"],
             sa["reports_paused"]) == (2, 1, 0)
     assert (sb["ended"], sb["error_code"], sb["reason"]) == (

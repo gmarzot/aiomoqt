@@ -77,7 +77,7 @@ def test_media_tools_offer_idle_timeout(monkeypatch, tool):
     with pytest.raises(SystemExit), contextlib.redirect_stdout(out):
         tool.parse_args()
     text = ' '.join(out.getvalue().split())
-    assert '--idle-timeout SEC' in text
+    assert '--idle-timeout SECONDS' in text
     assert 'idle/16' in text
 
 
@@ -136,19 +136,40 @@ def test_delivery_timeout_params_per_draft(draft, want):
 @pytest.mark.parametrize('flags, want', [
     ([], (0, 0)),
     (['--delivery-timeout', '250'], (250, 250)),
-    (['--delivery-timeout', '0', '--deadline', '250'], (0, 250)),
-    (['--deadline', '250'], (0, 250)),
-    (['--delivery-timeout', '250', '--deadline', '100'], (250, 100)),
+    (['--delivery-timeout', '0', '--playout-deadline', '250'], (0, 250)),
+    (['--playout-deadline', '250'], (0, 250)),
+    (['--delivery-timeout', '250', '--playout-deadline', '100'], (250, 100)),
 ])
 def test_sub_media_delivery_timeout_and_deadline(monkeypatch, flags, want):
     monkeypatch.setattr(sys, 'argv', ['sub_media', '-Q', '-p', '4433',
                                       *flags])
     args = sub_media.parse_args()
-    assert (args.delivery_timeout, args.deadline) == want
+    assert (args.delivery_timeout, args.playout_deadline) == want
+
+
+@pytest.mark.parametrize('flags, want', [
+    ([], 'stop'), (['--on-done', 'resubscribe'], 'resubscribe')])
+def test_sub_media_on_done(monkeypatch, flags, want):
+    monkeypatch.setattr(sys, 'argv', ['sub_media', 'moqt://h:1', *flags])
+    assert sub_media.parse_args().on_done == want
+
+
+@pytest.mark.parametrize('flags, err', [
+    (['-Q', '-p', '4433', '--on-done', 'resubscribe'], 'takes one relay'),
+    (['moqt://a:1', 'moqt://b:1', '--ha', 'merge', '--on-done', 'resubscribe'],
+     'takes one relay'),
+    (['moqt://h:1', '--on-done', 'reconnect'], 'invalid choice'),
+    (['moqt://h:1', '--resubscribe'], 'unrecognized arguments')])
+def test_sub_media_on_done_rejects(monkeypatch, capsys, flags, err):
+    monkeypatch.setattr(sys, 'argv', ['sub_media', *flags])
+    with pytest.raises(SystemExit):
+        sub_media.parse_args()
+    assert err in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('flags', [['--delivery-timeout', '-1'],
-                                   ['--deadline', '-1'],
+                                   ['--playout-deadline', '-1'],
+                                   ['--deadline', '250'],
                                    ['--delivery-timeout', 'x']])
 def test_sub_media_delivery_timeout_rejects(monkeypatch, flags):
     monkeypatch.setattr(sys, 'argv', ['sub_media', '-Q', '-p', '4433',

@@ -47,6 +47,10 @@ working tree.
   only package and number objects; `broadcast.py` is the one exempt composer.
 - CLI flags come from the grid in `aiomoqt/utils/cli.py`; a short flag means one thing across all
   tools and examples (`test_cli_grid.py`). Entry points use `cli.run`, not `asyncio.run`.
+- Time values: latency budgets and thresholds are integer ms, operator timers and intervals float
+  seconds, run lengths integer seconds. Metavars say `MS` or `SECONDS`; JSON fields, constants and
+  API keywords carry `_ms`/`_s` (plain `timeout=`/`interval=` are seconds); draft-defined names keep
+  the draft's unit; logs print `5 s`, not `5s`.
 - Logging: INFO is one line per session event; DEBUG's volume does not grow with object count;
   per-object output is TRACE, behind `isEnabledFor(TRACE)` on hot paths. Use the category
   loggers (`aiomoqt.control`, `.data`, `.fetch`, `.transport`, `.relay`, `.moq_fabric`); a message

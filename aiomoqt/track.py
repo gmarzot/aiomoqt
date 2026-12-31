@@ -1956,7 +1956,7 @@ class PublishedTrack(Track):
                     subscription_filter=sub.location_filter,
                     group_order=sub.group_order or self._default_order(),
                     stream_priority=band(), place=place,
-                    delivery_timeout=timeout / 1000 if timeout else None)
+                    delivery_timeout_ms=timeout or None)
             finally:
                 if hold is not None:
                     hold(holder, None)
@@ -2539,7 +2539,7 @@ class PublishedTrack(Track):
             dur = time.monotonic() - start_time
             logger.info(
                 f"TRACK: datagram generation ended: {self._total_sent} "
-                f"objects, {self._total_bytes} bytes in {dur:.1f}s")
+                f"objects, {self._total_bytes} bytes in {dur:.1f} s")
 
     async def _generate_subgroup(self, session, subgroup_id: int,
                                   track_alias: int, priority: int,
@@ -3325,12 +3325,12 @@ class VideoTrack(PublishedTrack):
 
     def __init__(self, session, namespace: str, trackname: str = 'video',
                  resolution: str = "1080p", fps: float = 30,
-                 gop_pattern: str = "ibp", gop_seconds: float = 1.0,
+                 gop_pattern: str = "ibp", gop_s: float = 1.0,
                  i_frame_size: int = None, p_frame_size: int = None,
                  b_frame_size: int = None, gop_size: int = None,
                  **kwargs):
         # GOP = 1 second of frames by default; gop_size overrides.
-        gop_size = gop_size or int(fps * gop_seconds)
+        gop_size = gop_size or int(fps * gop_s)
 
         profile = self.PROFILES.get(resolution, self.PROFILES["1080p"])
         self.i_frame_size = i_frame_size or profile["i_frame"]

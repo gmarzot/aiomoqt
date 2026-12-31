@@ -2002,7 +2002,7 @@ class SendLane:
             stalled = time.monotonic() - self._moved_at
             self.stall_time += stalled
             self.log.info(f"{self.prefix}lane ended stalled after "
-                          f"{stalled:.0f}s: {self._who()}")
+                          f"{stalled:.0f} s: {self._who()}")
 
     def _who(self) -> str:
         return (f"lane {self.name} alias="
@@ -2024,7 +2024,7 @@ class SendLane:
                 self._stalled = False
                 self.stall_time += now - self._moved_at
                 self.log.info(f"{self.prefix}lane resumed after "
-                              f"{now - self._moved_at:.0f}s: {self._who()}")
+                              f"{now - self._moved_at:.0f} s: {self._who()}")
             self._seen, self._moved_at = self.done, now
             return
         if self._stalled or now - self._moved_at < stall_s:
@@ -2032,7 +2032,7 @@ class SendLane:
         self._stalled = True
         self.stalls += 1
         self.log.warning(
-            f"{self.prefix}lane stalled {now - self._moved_at:.0f}s: "
+            f"{self.prefix}lane stalled {now - self._moved_at:.0f} s: "
             f"{self._who()} parked on "
             f"{self.parked if self.busy else 'queue'}; "
             f"lane_bytes={self.bytes + self.replay_bytes} "

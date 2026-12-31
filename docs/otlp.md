@@ -12,7 +12,7 @@ package beyond aiomoqt's own.
 |---|---|---|
 | `--otlp [URL]` | off | the collector's base URL; without URL, `OTEL_EXPORTER_OTLP_ENDPOINT`, else `http://localhost:4318` |
 | `--otlp-log-level` | `info` | lowest level of the log lines sent; `off` sends events only |
-| `--otlp-stats-interval SEC` | 5 | time between Metric Reports; 0 sends none |
+| `--otlp-stats-interval SECONDS` | 5 | time between Metric Reports; 0 sends none |
 | `--otlp-client-address` | `prefix` | `full`, `prefix` (the /24 or /48) or `none` |
 | `--otlp-session-uid` | off | adds `session_uid` to every event, and `sessionUid` to the reports' `session` sets |
 | `--collect-session-analytics [publish\|subscribe\|publish-then-subscribe]` | off | experimental, d18+: sends each client's own session reports too, which the client PUBLISHes on the relay's request (`publish`, given alone or `true` in `--config`; needs `--session-analytics`), the relay SUBSCRIBEs to (`subscribe`), or either: the relay SUBSCRIBEs when no PUBLISH has come two report intervals after its request (`publish-then-subscribe`); see [Clients' reports](#clients-reports) |

@@ -2683,13 +2683,13 @@ class _MOQTSessionMixin:
                 self._reject_stream(
                     sid, StreamResetCode.DELIVERY_TIMEOUT,
                     f"no stream header within "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s ({held} bytes held)")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s ({held} bytes held)")
             elif (isinstance(parser, SubgroupHeader)
                   and self._alias_unbound(parser.track_alias)):
                 self._reject_stream(
                     sid, StreamResetCode.CANCELLED,
                     f"track_alias={parser.track_alias} unbound after "
-                    f"{self.STREAM_BIND_DEADLINE_S:g}s")
+                    f"{self.STREAM_BIND_DEADLINE_S:g} s")
         records = getattr(self, '_unbound_aliases', None)
         if records:
             self._expire_unbound_aliases()
@@ -3291,7 +3291,7 @@ class _MOQTSessionMixin:
             self._note_alias_state(alias)
             logger.warning(
                 f"MOQT: track_alias={alias} still unbound after "
-                f"{streams} data streams over {age:.1f}s — the "
+                f"{streams} data streams over {age:.1f} s — the "
                 f"{self._remote_role} is sending under an alias no control "
                 f"message assigned. "
                 f"Objects still deliver (delivery does not consult the "
@@ -3307,7 +3307,7 @@ class _MOQTSessionMixin:
             first_seen, streams = st[0], st[1]
             data_log.debug(
                 f"MOQT: track_alias={alias} bound after "
-                f"{(time.monotonic() - first_seen) * 1000:.0f}ms "
+                f"{(time.monotonic() - first_seen) * 1000:.0f} ms "
                 f"and {streams} early stream(s) — data/control race "
                 f"resolved")
 
@@ -5204,7 +5204,7 @@ class _MOQTSessionMixin:
                 self._tx_deferred.pop(key, None)
             elif now - since > self.TX_RETRY_GIVE_UP_S:
                 logger.warning(f"MOQT stream({key[0]}): {kind} dropped: TX ring "
-                               f"full for {self.TX_RETRY_GIVE_UP_S:g}s")
+                               f"full for {self.TX_RETRY_GIVE_UP_S:g} s")
                 self._tx_deferred.pop(key, None)
 
     async def _tx_retry(self) -> None:
@@ -7260,7 +7260,7 @@ class _MOQTSessionMixin:
                           fin: bool = True,
                           stream_priority: Optional[int] = None,
                           place: Optional['FillPlace'] = None,
-                          delivery_timeout: Optional[float] = None) -> int:
+                          delivery_timeout_ms: Optional[int] = None) -> int:
         """Serve a FETCH's objects on its own uni stream (§10.13).
 
         Opens the fetch data stream, writes FETCH_HEADER, then each
@@ -7275,10 +7275,11 @@ class _MOQTSessionMixin:
         among its subscription's live streams and gives its band; once it
         has given way to live, an object older than its budget ends the
         stream the same way, CANCELLED unless that budget is a delivery
-        timeout the fill inherits. `delivery_timeout`, in seconds,
-        is a fill's OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
+        timeout the fill inherits. `delivery_timeout_ms` is a fill's
+        OBJECT_DELIVERY_TIMEOUT (§5.2): an object whose
         `arrival` is older is not sent, and the stream is reset with
         DELIVERY_TIMEOUT."""
+        timeout_s = delivery_timeout_ms / 1000 if delivery_timeout_ms else None
         stream_id = await self.open_uni_stream()
         if place is not None:
             place.stream_id = stream_id
@@ -7307,7 +7308,7 @@ class _MOQTSessionMixin:
                     rank, retry = await self._fill_rank(stream_id, place,
                                                         group, rank, retry)
                 yielded = place is not None and place.yielded
-                limit = place.budget if yielded else delivery_timeout
+                limit = place.budget if yielded else timeout_s
                 if (limit is not None and obj.arrival is not None
                         and time.monotonic() - obj.arrival > limit):
                     code = (place.reset_code() if yielded
@@ -7436,7 +7437,7 @@ class _MOQTSessionMixin:
                          group_order: Optional[int] = None,
                          stream_priority: Optional[int] = None,
                          place: Optional['FillPlace'] = None,
-                         delivery_timeout: Optional[float] = None,
+                         delivery_timeout_ms: Optional[int] = None,
                          ) -> Optional[int]:
         """Serve the fill fetch stream a SUBSCRIBE or REQUEST_UPDATE
         carrying FILL_PARAMETERS asks for (d20 §5.1.3), from `history`
@@ -7447,8 +7448,8 @@ class _MOQTSessionMixin:
         FILL_TIMEOUT, Objects the history no longer holds are reported
         as End of Timed-Out Range, else as End of Unknown Range. Returns
         the stream id, None when no fill stream opens (no
-        FILL_PARAMETERS, or an empty range). `delivery_timeout` is the
-        subscription's OBJECT_DELIVERY_TIMEOUT in seconds, which the fill
+        FILL_PARAMETERS, or an empty range). `delivery_timeout_ms` is the
+        subscription's OBJECT_DELIVERY_TIMEOUT, which the fill
         inherits (§3.4, §5.2). Call it only while the subscription is not
         paused."""
         params = getattr(msg, 'parameters', None) or {}
@@ -7471,7 +7472,7 @@ class _MOQTSessionMixin:
                                       group_order=int(order),
                                       stream_priority=stream_priority,
                                       place=place,
-                                      delivery_timeout=delivery_timeout)
+                                      delivery_timeout_ms=delivery_timeout_ms)
 
     def fetch_error(
         self,
@@ -7991,18 +7992,20 @@ class _MOQTSessionMixin:
         peer may still leave: a GOAWAY cannot be taken back."""
         self._draining = self._turned_away = False
 
-    def goaway(self, new_session_uri: str = "", timeout: int = 0,
+    def goaway(self, new_session_uri: str = "", timeout: float = 0,
                request_id: Optional[int] = None) -> GoAway:
         """Announce imminent session close / migration (§10.4).
 
         Servers MAY carry a New Session URI; clients MUST send an empty
-        one. At d18 the control-stream form names the smallest peer
-        request id that might not have been processed. With `request_id`
-        (d18+) the GOAWAY rides that request's stream and migrates only
-        that request."""
+        one. `timeout`, in seconds, goes out as the d18+ Timeout field in
+        whole milliseconds; 0 sends none. At d18 the control-stream form
+        names the smallest peer request id that might not have been
+        processed. With `request_id` (d18+) the GOAWAY rides that
+        request's stream and migrates only that request."""
         if self._is_client and new_session_uri:
             raise ValueError("clients MUST send an empty New Session URI")
-        msg = GoAway(new_session_uri=new_session_uri, timeout=timeout)
+        msg = GoAway(new_session_uri=new_session_uri,
+                     timeout=round(timeout * 1000))
         if request_id is not None:
             if not self._profile.control_uni_pair:
                 raise ValueError(

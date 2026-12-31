@@ -97,7 +97,7 @@ async def _relay(collector, monkeypatch, use_quic=True, collect=True,
     SessionAnalytics). connect.server is the relay's."""
     _reset_relay_state()
     monkeypatch.setattr(relay, "_session_analytics", serve)
-    monkeypatch.setattr(relay, "_session_analytics_interval", interval)
+    monkeypatch.setattr(relay, "_session_analytics_interval_s", interval)
     monkeypatch.setattr(relay, "_collect_sets", None)
     monkeypatch.setattr(relay, "_session_analytics_sets", "minimal")
     monkeypatch.setattr(relay, "_session_analytics_delivery", "stream")
@@ -586,7 +586,7 @@ def test_sets_flag_and_config(tmp_path):
 
 
 def test_the_request_asks_for_every_client_set(monkeypatch):
-    monkeypatch.setattr(relay, "_session_analytics_interval", 3.0)
+    monkeypatch.setattr(relay, "_session_analytics_interval_s", 3.0)
     monkeypatch.setattr(relay, "_analytics_level", 0)
     monkeypatch.setattr(relay, "_collect_sets", None)
     assert relay._report_request() == {
