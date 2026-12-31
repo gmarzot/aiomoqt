@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- New documents: `docs/whats-new-0.15.md` (the release by theme, with its known issues) and `docs/upgrading-0.15.md` (what changes for existing code, scripts and configuration: every rename, the unit rule, behaviour changes).
 - adaptive_bench `--mode subs --step-subs auto` picks the subscribers per worker process itself: one probe worker before the ramp, then every worker at the size that puts its Python thread at about 0.5 of a core (at most `--max-subs`, no more workers than the host's CPUs); the banner and the summary give the size and the probe's share. With any `--step-subs`, a worker whose Python thread stays over 0.8 of a core gets one WARNING. A number is used as given, and the default is still 1.
 - Data that reaches a stream after a session's own `close()` logs `QUIC: stream data after close` at DEBUG, as after `_close_session()`; it logged WARNING, as after the peer's close.
 - `sub_media` on an mpeg2ts track no longer drops the end of the group it joined in when the next group's stream arrives first, as happens on a path with loss: with neither `--playout-deadline` nor `--ts-playout`, once the join fill has come whole the output waits its 0.5 s hold for the rest of that group before it goes on to the next. It went on at once and dropped that rest as late (57 objects in 1 join of 8 at 1 % loss). A join onto a publisher that resumes at its next group now starts that group 0.5 s later.

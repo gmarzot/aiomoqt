@@ -19,6 +19,8 @@ It follows the standard `asyncio` transport/protocol pattern via subclasses of `
 
 Draft-16 adds delta-encoded param keys, track extensions, and unified request/response. Draft-18 adds vi64 varints, a uni-stream control pair, per-request bidi streams, and Request-ID-less replies. Wire-format conformance for all four drafts is covered by `aiomoqt/tests/test_wire_conformance.py`.
 
+New in 0.15: [docs/whats-new-0.15.md](docs/whats-new-0.15.md). Coming from an earlier version: [docs/upgrading-0.15.md](docs/upgrading-0.15.md).
+
 ## Installation
 
 ```bash
@@ -608,6 +610,8 @@ A [Marz Research](https://github.com/gmarzot) project.
 ## Acknowledgements
 
 aiomoqt runs on [aiopquic](https://github.com/gmarzot/aiopquic), a Python/Cython binding to Christian Huitema's [picoquic](https://github.com/private-octopus/picoquic). We are grateful for his work and that of all the contributors to that project.
+
+Much of the scaling and delivery work was measured on the [COSMOS](https://www.cosmos-lab.org/) testbed at [WINLAB](https://www.winlab.rutgers.edu/), Rutgers University. Our thanks to WINLAB for the use of the lab and for their collaboration.
 
 This project takes inspiration from, and has benefited from the great work done by the [OpenMOQ](https://openmoq.org/) team ([github.com/openmoq](https://github.com/openmoq)), and the continued efforts of the MOQ IETF WG.
 
