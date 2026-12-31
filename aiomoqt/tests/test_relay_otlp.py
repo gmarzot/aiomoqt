@@ -27,6 +27,7 @@ from aiomoqt.utils import otlp
 from aiomoqt.utils.logger import (get_log_level, set_log_handler,
                                   set_log_level)
 
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import HOSTILE, Collector, best_of_three
 from aiomoqt.tests._procs import ENV, REPO, free_udp_port, spawn, stop, wait_for
@@ -146,17 +147,24 @@ async def _until(ready, timeout=10.0):
             await asyncio.sleep(0.02)
 
 
+def _checked(c):
+    """The relay's reports, in order, checked against -00."""
+    reports = [r for a, r in c.reports() if a["report.relay"] is True]
+    cddl.check_reports(reports, cddl.RELAY_OTLP)
+    return reports
+
+
 def _sets(c, report=-1):
     """The sets of one sample, by id: the last by default."""
-    samples = sorted({r["generatedAt"] for _, r in c.reports()})
-    at = samples[report]
-    return {s["id"]: s for _, r in c.reports() if r["generatedAt"] == at
+    reports = _checked(c)
+    at = sorted({r["generatedAt"] for r in reports})[report]
+    return {s["id"]: s for r in reports if r["generatedAt"] == at
             for s in r["sets"]}
 
 
 def _every_set(c):
     """Each set reported, in order."""
-    return [s for _, r in c.reports() for s in r["sets"]]
+    return [s for r in _checked(c) for s in r["sets"]]
 
 
 def _one(rows, **want):
@@ -998,6 +1006,7 @@ async def test_the_relay_sends_its_log_and_flushes_at_exit(tmp_path):
         lines = c.lines()
         started = c.resource()["relay.started"]
         reports = c.reports()
+    cddl.check_reports([r for _, r in reports], cddl.RELAY_OTLP)
     assert proc.returncode == 0
     logged = [line.split(": ", 1)[1] for line in
               (tmp_path / "logs/relay.log").read_text().splitlines()]

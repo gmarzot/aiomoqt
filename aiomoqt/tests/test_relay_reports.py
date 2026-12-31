@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import types
+import weakref
 
 import pytest
 
@@ -21,6 +22,7 @@ from aiomoqt.tools.relay_events import (REPORT_EVENT, REPORT_SCOPE,
 from aiomoqt.types import GroupOrder, ParamType, SubscribeDoneCode
 from aiomoqt.utils import otlp
 
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._otlp import Collector
 
 _NS = (b"live", b"show")
@@ -108,9 +110,17 @@ def _sets(events):
     return {s["id"]: s for _, r in _reports(events) for s in r["sets"]}
 
 
+# Each RelayEvents' reports so far, for the rules over several.
+_CHECKED = weakref.WeakKeyDictionary()
+
+
 def _report(events):
+    """A report's sets, checked against -00 after the earlier reports."""
     events.exporter._queue.clear()
     asyncio.run(events.report())
+    checked = _CHECKED.setdefault(events, cddl.Reports(cddl.RELAY_OTLP))
+    for _, report in _reports(events):
+        checked.check(report)
     return _sets(events)
 
 
@@ -729,6 +739,7 @@ def test_report_records_are_sent_whole():
         line, = c.lines()
     body = report["body"]["stringValue"]
     built = json.loads(body)
+    cddl.check(built, cddl.RELAY_OTLP)
     assert len(body.encode()) > 4096 and "203.0.113.7" in body
     assert body == json.dumps(built, separators=(",", ":"))
     assert report["eventName"] == REPORT_EVENT

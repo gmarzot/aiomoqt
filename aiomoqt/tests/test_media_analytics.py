@@ -34,6 +34,7 @@ from aiomoqt.protocol import _MOQTSessionMixin
 from aiomoqt.request_stats import RequestStats
 from aiomoqt.session_analytics import AnalyticsTrack, SessionNumbers
 from aiomoqt.tests import _procs
+from aiomoqt.tests import _report_cddl as cddl
 from aiomoqt.tests._certs import CERT, KEY, requires_certs
 from aiomoqt.tests._otlp import Collector
 from aiomoqt.tests._relay_wait import until_published
@@ -207,6 +208,12 @@ def test_order_keeps_lost_runs_of_the_newest_groups_only():
     assert order.lost_late == 2 and 200 not in order._lost
 
 
+def _checked(reports, sets, now_ms):
+    """`sets`, made for one report, checked after the earlier ones."""
+    reports.check(cddl.report_of(sets, reports.reporter, now_ms))
+    return sets
+
+
 class _Session:
     def __init__(self, **kw):
         self.negotiated_draft, self._is_wt, self._close_err = 22, False, None
@@ -223,7 +230,8 @@ def test_session_sets_ids_role_uid_and_a_new_path():
         'bytes_sent': 900, 'bytes_received': 5000, 'lost': 3, 'sent': 40,
         'rtt': 20_000, 'rtt_sample': 21_000, 'cwin': 15000})
     sets = analytics.SessionSets(s, 3, 0.25)
-    session, transport = sets(1000)
+    reports = cddl.Reports(cddl.API)
+    session, transport = _checked(reports, sets(1000), 1000)
     first = dict(transport)
     # A caller's change is not kept.
     transport['bytesSent'] = 0
@@ -242,8 +250,9 @@ def test_session_sets_ids_role_uid_and_a_new_path():
     # and the old path's ends with its last values, once.
     s.stats = {'bytes_sent': 10, 'bytes_received': 20, 'lost': 0}
     session, transport = sets(2000)
-    assert transport['id'] == session['transportId'] == 'transport:3:2'
     (gone,) = sets.ended()
+    _checked(reports, [session, transport, gone], 2000)
+    assert transport['id'] == session['transportId'] == 'transport:3:2'
     assert gone == {**first, 'ended': True}
     assert sets.ended() == []
     # No RTT sample yet: picoquic's initial values are not reported.
@@ -513,7 +522,9 @@ def _msfts_metrics(simulate):
     for g in range(3):
         m.inbound.record('program-1', g, 0, 1316)
     m.inbound.record('program-1', 2, 0, 1316)
-    return {s['id']: s for s in m(1000)}
+    sets = m(1000)
+    cddl.check_sets(sets, cddl.SUB_CATALOG)
+    return {s['id']: s for s in sets}
 
 
 def test_sub_media_msfts_sets():
@@ -570,22 +581,23 @@ def test_sub_media_counts_go_on_when_a_track_is_replaced():
     """A name's new track object: inbound-track counts never drop; the
     new subscription counts its own FETCHes."""
     m, sub, old, session = _swap_metrics()
+    reports = cddl.Reports(cddl.SUB_CATALOG)
     m.inbound.record('live', 0, 0, 1316)
     old.order.skipped_objects, old.order.lost_late = 5, 2
     old.repairs, old.repaired, old.order.late_fetched = 3, 4, 1
-    first = {s['id']: s for s in m(1000)}
+    first = {s['id']: s for s in _checked(reports, m(1000), 1000)}
     assert first['subscription:1:6']['repairRequestCount'] == 3
     # The old track goes on a little after the report, then is replaced.
     old.order.skipped_objects = 6
     sub.tracks.pop('live')
-    gone = {s['id']: s for s in m(1500)}
+    gone = {s['id']: s for s in _checked(reports, m(1500), 1500)}
     assert gone['inbound-track:1:live']['objectsLost'] == 6
     new = _Stub(order=MediaOrder(), repair_s=0.5, repairs=1, repaired=1,
                 namespace='c/f', session=session, request_id=8, end=None,
                 publish_done=None)
     new.order.skipped_objects = 1
     sub.tracks['live'] = new
-    sets = {s['id']: s for s in m(2000)}
+    sets = {s['id']: s for s in _checked(reports, m(2000), 2000)}
     it = sets['inbound-track:1:live']
     assert (it['objectsLost'], it['objectsLate']) == (7, 2)
     assert it['net.marzresearch.aiomoqt.objectsRepaired'] == 5
@@ -618,9 +630,11 @@ def test_sub_media_subscription_members_and_its_final_set():
     time from the track; once ended by PUBLISH_DONE, one final set with
     its code and reason, then none; the inbound-track set goes on."""
     m, sub, track, session = _swap_metrics()
+    reports = cddl.Reports(cddl.SUB_CATALOG)
     track.__dict__.update(_subscribed(6, subscriber_priority=3,
                                       group_order=2).__dict__)
-    s = {x['id']: x for x in m(1000)}['subscription:1:6']
+    s = {x['id']: x for x in _checked(reports, m(1000), 1000)}[
+        'subscription:1:6']
     assert (s['state'], s['paused'], s['priority'], s['groupOrder'],
             s['totalPauseTime']) == ('active', False, 3, 'descending', 0.0)
     rt = s['responseTime']
@@ -629,10 +643,11 @@ def test_sub_media_subscription_members_and_its_final_set():
     assert 0.09 < s['firstObjectTime'] < 0.11
     assert 'ended' not in s and 'errorCode' not in s
     track.end = TrackEnd(TrackEndKind.DONE, 0x4, 'too\x00 far behind')
-    final = {x['id']: x for x in m(2000)}['subscription:1:6']
+    final = {x['id']: x for x in _checked(reports, m(2000), 2000)}[
+        'subscription:1:6']
     assert (final['state'], final['ended'], final['errorCode'],
             final['reason']) == ('error', True, 4, 'too? far behind')
-    after = {x['id'] for x in m(3000)}
+    after = {x['id'] for x in _checked(reports, m(3000), 3000)}
     assert 'subscription:1:6' not in after
     assert 'inbound-track:1:live' in after
 
@@ -887,53 +902,6 @@ def test_sub_media_msfts_sets_simulated():
         'net.marzresearch.aiomoqt.packetsLate': 7}
 
 
-# The client draft's CDDL for the sets --simulate-player models.
-def _uint(v):
-    return type(v) is int and v >= 0
-
-
-def _number(v):
-    return type(v) in (int, float)
-
-
-def _text(v):
-    return type(v) is str
-
-
-_SET_COMMON = {'type': _text, 'id': _text, 'timestamp': _uint}
-_SET_ENDED = {'ended': lambda v: v is True}
-_CDDL = {
-    'inbound-media': {
-        'trackId': _text, 'kind': _text, 'codec': _text, 'bitrate': _number,
-        'framesReceived': _uint, 'framesDecoded': _uint,
-        'keyFramesDecoded': _uint, 'framesDropped': _uint,
-        'framesPerSecond': _number, 'totalDecodeTime': _number,
-        'decodeQueue': _uint, 'jitter': _number, 'frameWidth': _uint,
-        'frameHeight': _uint, 'concealedSamples': _uint},
-    'playback': {
-        'trackIds': lambda v: type(v) is list and all(map(_text, v)),
-        'renderGroup': _uint,
-        'state': lambda v: v in ('startup', 'playing', 'paused', 'stalled',
-                                 'ended'),
-        'startupTime': _number, 'bufferLevel': _number,
-        'targetLatency': _number, 'liveLatency': _number,
-        'deadline': _number, 'stallCount': _uint,
-        'totalStallTime': _number, 'pauseCount': _uint,
-        'totalPauseTime': _number, 'objectsNotRendered': _uint,
-        'switchCount': _uint,
-        # Extensions (ext-key).
-        'net.marzresearch.aiomoqt.playoutCushion': _number,
-        'net.marzresearch.aiomoqt.rebuffers': _uint,
-        'net.marzresearch.aiomoqt.packetsLate': _uint},
-}
-
-
-def _conforms(s):
-    rules = {**_SET_COMMON, **_SET_ENDED, **_CDDL[s['type']]}
-    assert set(_SET_COMMON) <= set(s) <= set(rules), s
-    assert all(rules[k](v) for k, v in s.items()), s
-
-
 # Wall-clock µs, a whole millisecond; frames of 30 fps video.
 _T0 = 1_700_000_000_000_000
 _FRAME_US = 33_333
@@ -1006,11 +974,9 @@ class _Player:
         self.metrics.inbound.record(name, g, o, len(frame.payload))
 
     def sets(self, now_us):
-        sets = {s['id']: s for s in self.metrics(now_us // 1000)}
-        for s in sets.values():
-            if s['type'] in _CDDL:
-                _conforms(s)
-        return sets
+        sets = self.metrics(now_us // 1000)
+        cddl.check_sets(sets, cddl.SUB_CATALOG)
+        return {s['id']: s for s in sets}
 
 
 def _recv(i):
@@ -1153,7 +1119,9 @@ def test_pub_media_sets():
     def sets(simulate):
         m = pub_media._PubMetrics(ep, 1, pub, {'video': st}, simulate)
         st.objects, st.groups = st.objects + 30, st.groups + 1
-        return {s['id']: s for s in m(1000)}
+        made = m(1000)
+        cddl.check_sets(made, cddl.PUB_CATALOG)
+        return {s['id']: s for s in made}
     plain = sets(False)
     assert plain['outbound-track:1:video'] == {
         'type': 'outbound-track', 'id': 'outbound-track:1:video',
@@ -1201,9 +1169,11 @@ def test_pub_media_outbound_counts_over_deliveries():
                 catalog_track=_Stub(catalog=None))
     m = pub_media._PubMetrics(_Stub(session=session, setup_s=None), 1, pub,
                               {})
+    reports = cddl.Reports(cddl.PUB_CATALOG)
 
     def track(now):
-        return {s['id']: s for s in m(now)}['outbound-track:1:audio']
+        return {s['id']: s for s in _checked(reports, m(now), now)}[
+            'outbound-track:1:audio']
     one = track(1000)
     assert (one['deliveryMode'], one['priority']) == ('subgroup', 1)
     sub.delivery = _delivery(priority=7, mapping=StreamMapping.DATAGRAM)
@@ -1644,6 +1614,8 @@ def _check_reports(watch, r, want_sets):
         assert all(v is not None for s in rep['sets'] for v in s.values())
     types = {s['type'] for s in reports[-1]['sets']}
     assert want_sets <= types, types
+    cddl.check_reports(reports, cddl.PUB_CATALOG if r.role == 'publisher'
+                       else cddl.SUB_CATALOG)
     return reports
 
 
@@ -1911,12 +1883,12 @@ async def test_simulated_playback_through_the_relay(monkeypatch, reporters,
     finally:
         await _stop(srv, handle)
     reports = watch.reports[r.reporter_id]
+    cddl.check_reports(reports, cddl.SUB_CATALOG)
     assert all(rep['reporter'][_SIM] is True for rep in reports)
     played = [s for rep in reports for s in rep['sets']
               if s['type'] == 'playback']
     assert len(played) == len(reports)
     for s in played:
-        _conforms(s)
         assert s['id'] == 'playback:1'
         assert s['trackIds'] == ['inbound-track:1:audio']
     assert any(s['state'] == 'playing' for s in played)
@@ -1924,7 +1896,6 @@ async def test_simulated_playback_through_the_relay(monkeypatch, reporters,
     assert last['startupTime'] > 0 and last['targetLatency'] > 0
     assert last['objectsNotRendered'] >= 0
     media = {s['id']: s for s in reports[-1]['sets']}['inbound-media:1:audio']
-    _conforms(media)
     assert 'framesDecoded' not in media
 
 
@@ -2080,6 +2051,7 @@ async def test_reports_go_on_across_a_goaway_move(net, monkeypatch,  # noqa: F81
             await asyncio.gather(sub, return_exceptions=True)
     old = before.reports[first.reporter_id]
     new = after.reports[second.reporter_id]
+    cddl.check_reports(old + new, cddl.SUB_CATALOG)
     assert second.reporter_id == first.reporter_id
     assert second.namespace == first.namespace
     assert new[0]['sequence'] == first.sequence > old[-1]['sequence']
@@ -2149,6 +2121,8 @@ async def test_session_analytics_reach_the_relays_collector(
     for got in by_session.values():
         types = set().union(*({s['type'] for s in r['sets']} for r in got))
         kind = 'pub' if 'media-source' in types else 'sub'
+        cddl.check_reports(got, cddl.PUB_SESSION if kind == 'pub'
+                           else cddl.SUB_SESSION)
         kinds[kind] = types
         sets[kind] = {s['id']: s for r in got for s in r['sets']}
         ids[kind] = got[0]['reporter']['id']
