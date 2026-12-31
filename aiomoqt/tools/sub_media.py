@@ -325,12 +325,7 @@ def parse_args():
                         help='Playout cushion for --analyze and '
                              '--simulate-player; overrides the catalog '
                              'targetLatency (default: catalog, else 500)')
-    parser.add_argument('--delivery-timeout', type=int, default=0,
-                        metavar='MS',
-                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in '
-                             'every media track SUBSCRIBE (MOQT §8): the '
-                             'publisher resets a subgroup MS late instead of '
-                             'delivering it. 0 sends none. Default: 0')
+    _cli.add_delivery_timeout(parser)
     parser.add_argument('--resubscribe', action='store_true',
                         help='A media track whose subscription the relay '
                              'ends with TOO_FAR_BEHIND is subscribed again '
@@ -411,8 +406,7 @@ def parse_args():
     if args.resubscribe and (args.ha or args.listen):
         parser.error('--resubscribe takes one relay: not with --ha or '
                      '-Q/-W')
-    if args.delivery_timeout < 0:
-        parser.error('--delivery-timeout: milliseconds, or 0 for none')
+    _cli.check_delivery_timeout(parser, args)
     if args.deadline is None:
         args.deadline = args.delivery_timeout
     elif args.deadline < 0:

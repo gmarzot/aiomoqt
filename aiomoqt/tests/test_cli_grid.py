@@ -388,6 +388,24 @@ def test_session_analytics_request_flags_are_the_grid_group(tool):
     assert all(a.default is None for a in acts)
 
 
+@pytest.mark.parametrize("tool", ["sub_media", "sub_bench", "adaptive_bench",
+                                  "load_sim"])
+def test_delivery_timeout_is_the_grid_group(tool):
+    """--delivery-timeout on the subscribing tools: the grid's, long only,
+    0 (none) by default."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == 0 and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_delivery_timeout))
+
+
+def _grid_actions(fn):
+    p = cli.make_parser("t")
+    fn(p)
+    return p._actions
+
+
 def test_load_sim_draft_takes_a_draft_list():
     acts = [a for a in _parser_actions("load_sim") if a.dest == "draft"]
     assert acts[0].type("22,20") == [22, 20]
