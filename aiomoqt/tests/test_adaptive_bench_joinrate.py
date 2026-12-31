@@ -579,7 +579,7 @@ async def test_a_cycled_slot_redials_at_once_as_a_new_viewer(monkeypatch):
 
     monkeypatch.setattr(workers, 'MOQTClient', _Client)
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
-    monkeypatch.setattr(workers, 'SELF_HEAL_BACKOFF_S', 30.0)
+    monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (30.0, 30.0))
     monkeypatch.setattr(workers, 'STOP_POLL_S', 0.001)
     monkeypatch.setattr(_Client, 'dials', 0)
     relay = SimpleNamespace(host='127.0.0.1', port=4433, path='', use_quic=True)

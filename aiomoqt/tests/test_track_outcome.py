@@ -201,7 +201,7 @@ async def test_load_sim_counts_a_relay_closed_viewer_as_died(raw):
 @requires_certs
 @_TRANSPORTS
 async def test_supervisor_redials_a_relay_closed_viewer(raw, monkeypatch):
-    monkeypatch.setattr(workers, "SELF_HEAL_BACKOFF_S", 0.1)
+    monkeypatch.setattr(workers, "REJOIN_BACKOFF_S", (0.1, 0.1))
     async with _Relay(raw) as rig:
         config = dict(namespace=rig.ns, trackname=_NAMES[0],
                       side_tracks=[(_NAMES[1],)], insecure=True, draft=22)
