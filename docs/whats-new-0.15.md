@@ -113,4 +113,4 @@ Low:
 
 ## Acknowledgements
 
-Much of this release was measured, and several of its faults were found, on the COSMOS testbed at WINLAB, Rutgers University: the relay's behaviour at thousands of viewers, the 100 Gb/s load runs, and the delivery tests over a path with loss and delay. Our thanks to Marc Fiuczynski and Rich Martin of WINLAB for their collaboration and for the use of the lab.
+Much of this release was measured, and several of its faults were found, on the COSMOS testbed at Rutgers University's WINLAB: the relay's behaviour at thousands of viewers, the 100 Gb/s load runs, and the delivery tests over a path with loss and delay. Our thanks to Marc Fiuczynski and Rich Martin of Rutgers WINLAB for their collaboration and for the use of the lab.
