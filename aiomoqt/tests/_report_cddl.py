@@ -86,10 +86,6 @@ class Allowed:
 # Each fix deletes its entry; test_each_allowed_violation_still_occurs fails
 # while an entry outlives its violation.
 ALLOWED = (
-    Allowed((PUB_CATALOG, PUB_SESSION), "track-id", "media-source",
-            ("trackId",), "new",
-            "names an outbound-track set the report lacks while no "
-            "subscriber takes the track"),
     Allowed((RELAY_SESSION,), "track-names", "subscription",
             ("namespace", "trackName"), "A9",
             "left out for a name that is not UTF-8"),
@@ -98,8 +94,6 @@ ALLOWED = (
 # For each reporter ALLOWED names, "module:function" returning reports made
 # by its own code.
 PROBES = {
-    PUB_CATALOG: "aiomoqt.tests.test_media_analytics:probe_pub_catalog",
-    PUB_SESSION: "aiomoqt.tests.test_media_analytics:probe_pub_session",
     RELAY_SESSION: "aiomoqt.tests.test_session_analytics:probe_relay_session",
 }
 

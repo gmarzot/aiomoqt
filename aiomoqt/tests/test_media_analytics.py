@@ -1457,29 +1457,6 @@ def test_pub_media_leaves_out_a_stand_in_bitrate(monkeypatch, explicit):
         'video': {'bitrate': None}}
 
 
-# -- probes of the known violations (_report_cddl.PROBES) ----------------------
-
-def _unwatched():
-    """A publisher session of one video track nobody takes."""
-    catalog = Catalog.from_dict({'version': 1, 'tracks': [
-        {'name': 'video', 'packaging': 'loc', 'role': 'video',
-         'codec': 'avc1.64001f', 'width': 640, 'height': 360}]})
-    return catalog, {'video': pub_media._TrackStats()}
-
-
-def probe_pub_catalog():
-    m = _source_metrics(*_unwatched())
-    return [AnalyticsReporter(None, 'p/%reporterId%', 'publisher', m,
-                              reporter_id='0123456789abcdef').report(1000)]
-
-
-def probe_pub_session():
-    m = _source_metrics(*_unwatched())
-    served = pub_media._ServedSets(_Stub(media=(m.pub, m.stats, None)))
-    return [cddl.report_of(served(_Session(), 1, 1000), cddl.PUB_SESSION,
-                           1000)]
-
-
 # -- flags ---------------------------------------------------------------------
 
 def _pub(monkeypatch, *argv):
