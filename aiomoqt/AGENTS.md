@@ -227,8 +227,10 @@ SIGUSR1.
   has forwarded for `--pause-after` (60 s) paused upstream until the next one, except
   `--active-tracks` matches; objects past the OBJECT_DELIVERY_TIMEOUT or MAX_CACHE_DURATION
   dropped with their subgroup reset; a subscriber with no delivery timeout loses nothing, and
-  is ended with TOO_FAR_BEHIND at `--lag-limit` (5 s) behind or past 4 MiB (to come back, set
-  `SubscribedTrack.resubscribe`, or `sub_media --resubscribe`; `--upstream-resubscribe` for the
-  relay's own upstream subscriptions);
+  is ended with TOO_FAR_BEHIND once its oldest unsent live object is `--max-queue-age`
+  (5000 ms) old, or past 4 MiB with `--max-queue-age 0` or while the lanes are over
+  `--cache-bytes` (to come back, set `SubscribedTrack.resubscribe`, or
+  `sub_media --resubscribe`; `--upstream-resubscribe` for the relay's own upstream
+  subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.

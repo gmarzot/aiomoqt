@@ -71,7 +71,7 @@ async def _until(cond, timeout=TIMEOUT):
 @pytest.fixture(autouse=True)
 def _relay_knobs(monkeypatch):
     monkeypatch.setattr(relay, "_pause_after", relay.PAUSE_AFTER_S)
-    monkeypatch.setattr(relay, "_lag_limit", relay.LAG_LIMIT_S)
+    monkeypatch.setattr(relay, "_max_queue_age_s", relay.MAX_QUEUE_AGE_MS / 1000)
     monkeypatch.setattr(relay, "FABRIC_WITHDRAW_GRACE_S", 2.0)
     yield
     assert relay._fabric is None
@@ -1169,8 +1169,8 @@ async def test_a_stuck_fabric_hop_does_not_stall_local_viewers():
 async def test_a_hop_ended_too_far_behind_goes_on_from_the_next_group(
         use_quic, monkeypatch):
     """A peer that sets no delivery timeout stalls for longer than
-    --lag-limit, several times over, with two tracks."""
-    monkeypatch.setattr(relay, "_lag_limit", 0.3)
+    --max-queue-age, several times over, with two tracks."""
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.3)
     go = asyncio.Event()
     go.set()
 

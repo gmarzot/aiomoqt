@@ -830,10 +830,13 @@ def test_a_relay_lane_counts_the_payload_that_expires():
     lane.may_expire = False
     lane._too_far_behind = behind.append
     lane._deadline, lane.bytes, lane.tx_bytes = 1.0, 0, 0
+    lane.timed = False
+    lane.track = types.SimpleNamespace(_max_age_s=lambda: None)
     born = relay._item(1, True, 0, 1, b"y", None, 128, None, None,
                        born=time.monotonic())
     assert relay._RelayLane._expires(lane, born) is False
     assert behind and lane.expired_payload == 70
+    assert "(--max-queue-age 1000 ms)" in behind[0], behind
 
 
 def test_a_lane_adds_up_its_stall_time():

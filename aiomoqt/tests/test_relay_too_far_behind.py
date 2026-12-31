@@ -1,9 +1,11 @@
 """aiomoqt-relay drops nothing of a subscriber with no delivery timeout
 (§5.2): where its lane would shed, the subscription ends with PUBLISH_DONE
 TOO_FAR_BEHIND and its streams are reset, FINed ones still unsent too. One
-with a delivery timeout is shed as before."""
+with a delivery timeout is shed, and ended the same way only once it stays
+over --max-queue-age old for as long."""
 import asyncio
 import logging
+import re
 import time
 from types import SimpleNamespace
 
@@ -33,7 +35,7 @@ def track(monkeypatch):
     monkeypatch.setattr(relay, "_lanes", set())
     monkeypatch.setattr(relay, "_lane_due", [])
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
-    monkeypatch.setattr(relay, "_lag_limit", _LAG)
+    monkeypatch.setattr(relay, "_max_queue_age_s", _LAG)
     t = relay._RelayedTrack(((b"ns",), b"t"))
     yield t
     t.close()
@@ -64,7 +66,7 @@ def _ended(track, d, peer):
             and peer.kinds("done") == [("done", _BEHIND)])
 
 
-async def test_past_the_lag_limit_it_is_ended_and_nothing_dropped(track, caplog):
+async def test_past_the_max_queue_age_it_is_ended_and_nothing_dropped(track, caplog):
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     fast = _Fake()
     track.add_downstream(fast, 1, 1)
@@ -86,7 +88,7 @@ async def test_past_the_lag_limit_it_is_ended_and_nothing_dropped(track, caplog)
     assert len(fast.kinds("data")) == 4 and not fast.kinds("reset")
     (line,) = [r.getMessage() for r in caplog.records
                if "TOO_FAR_BEHIND" in r.getMessage()]
-    assert "s behind (limit 0.1 s)" in line or "(limit 0.0 s)" in line, line
+    assert re.search(r"queue age \d+ ms \(--max-queue-age 50 ms\)", line), line
     # Later objects reach only the others.
     await _feed(track, 1, 2)
     assert len(fast.kinds("data")) == 6 and len(slow.kinds("open")) == 1
@@ -132,11 +134,11 @@ async def test_finished_groups_still_unsent_go_only_if_it_is_behind(
 
 
 @pytest.mark.parametrize("over_budget", [False, True],
-                         ids=["no_lag_limit", "over_cache_bytes"])
+                         ids=["no_max_queue_age", "over_cache_bytes"])
 async def test_past_lane_bytes_it_is_ended(track, monkeypatch, over_budget):
     monkeypatch.setattr(relay, "LANE_BYTES", 10_000)
     monkeypatch.setattr(relay._RelayLane, "_budget_cut", over_budget)
-    monkeypatch.setattr(relay, "_lag_limit", 60.0 if over_budget else 0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 60.0 if over_budget else 0)
     slow, d = await _stalled(track, 1, 1)
     for gid in range(4):
         await _feed(track, gid, 4, start=gid == 0)
@@ -161,6 +163,107 @@ async def test_with_a_delivery_timeout_it_is_shed(track):
     await _feed(track, 1, 1)
     assert d in track.downstream and d.lane.sheds == 1
     assert _resets(slow) <= {int(StreamResetCode.DELIVERY_TIMEOUT)}
+
+
+def _timed(track, oldest, timeout_ms=500):
+    """A lane with a delivery timeout, its oldest unsent object arrived at
+    oldest[0]; `calls` gets each on_too_far_behind."""
+    d = track.add_downstream(_Fake(blocked=True), 1, 1)
+    d.take_timeout({ParamType.DELIVERY_TIMEOUT: timeout_ms})
+    lane = track._lane(d)
+    lane._oldest_born = lambda: oldest[0]
+    lane.calls = []
+    lane.on_too_far_behind = lane.calls.append
+    return lane
+
+
+def _arriving(at):
+    return relay._item(9, True, 0, 1, b"x" * 100, None, 128, None, None,
+                       born=at)
+
+
+def _warned(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "TOO_FAR_BEHIND" in r.getMessage()]
+
+
+async def test_a_timed_viewer_held_past_the_max_queue_age_is_ended(
+        track, monkeypatch, caplog):
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    assert lane.may_drop and lane.deadline == 0.5
+    assert lane.check_time(1.0) and lane.late
+    # Shed, 1.5 s behind: over the limit from here.
+    assert lane._over(_arriving(1.5))
+    assert lane.check_time(2.0) and not lane.final
+    assert lane.check_time(2.6) is None and lane.final
+    await _settle()
+    assert lane.calls == [lane]
+    (line,) = _warned(caplog)
+    assert ("queue age 2600 ms (delivery timeout 500 ms) for 1100 ms" in line
+            and "past --max-queue-age 1000 ms: ending it" in line), line
+    lane.stop()
+
+
+async def test_a_timed_viewer_briefly_behind_is_not_ended(track,
+                                                          monkeypatch):
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    lane.late = True
+    assert lane._over(_arriving(1.5))
+    assert lane._far_since == 1.5
+    # The shed caught it up.
+    oldest[0] = 1.8
+    lane.check_time(2.0)
+    assert lane._far_since is None
+    # Behind again: the time over the limit counts from here.
+    oldest[0] = 2.0
+    lane.check_time(3.2)
+    lane.check_time(3.9)
+    assert lane._far_since == 3.2 and not lane.final
+    await _settle()
+    assert not lane.calls
+    lane.stop()
+
+
+async def test_a_timeout_longer_than_the_max_queue_age_is_the_limit(
+        track, monkeypatch, caplog):
+    """A 3 s delivery timeout and --max-queue-age 1000 ms: 2 s behind for long is
+    within its own timeout; 3.5 s behind for 3 s ends it."""
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    oldest = [0.0]
+    lane = _timed(track, oldest, timeout_ms=3000)
+    assert lane.deadline == 3.0
+    for now in range(2, 20):
+        oldest[0] = now - 2.0
+        assert lane.check_time(float(now)) is not None
+    assert lane._far_since is None and not lane.final
+    for now in (20.0, 22.0):
+        oldest[0] = now - 3.5
+        assert lane.check_time(now) is not None and not lane.final
+    oldest[0] = 23.1 - 3.5
+    assert lane.check_time(23.1) is None and lane.final
+    await _settle()
+    assert lane.calls == [lane]
+    (line,) = _warned(caplog)
+    assert ("queue age 3500 ms (delivery timeout 3000 ms) for 3100 ms" in line
+            and "past its 3000 ms delivery timeout: ending it" in line), line
+    lane.stop()
+
+
+async def test_with_no_max_queue_age_a_timed_viewer_is_never_ended(
+        track, monkeypatch):
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0)
+    oldest = [0.0]
+    lane = _timed(track, oldest)
+    for now in (10.0, 20.0, 30.0):
+        lane.check_time(now)
+        assert lane._over(_arriving(now + 0.1))
+    assert lane._far_since is None and not lane.final
 
 
 async def test_an_update_decides_whether_it_is_shed(track):
@@ -270,6 +373,38 @@ def _slow_large_writes(session, delay=0.2):
     session.stream_write_nowait = lambda *_a, **_kw: False
 
 
+def _stall_writes(session, seconds):
+    """Object writes to `session` wait until `seconds` from now."""
+    until = time.monotonic() + seconds
+    drain, nowait = session.stream_write_drain, session.stream_write_nowait
+
+    async def stalled(stream_id, data, end_stream=False, **kw):
+        wait = until - time.monotonic()
+        if len(data) > 10_000 and wait > 0:
+            await asyncio.sleep(wait)
+        await drain(stream_id, data, end_stream, **kw)
+    session.stream_write_drain = stalled
+    session.stream_write_nowait = lambda sid, data, *a, **kw: (
+        (len(data) <= 10_000 or time.monotonic() >= until)
+        and nowait(sid, data, *a, **kw))
+
+
+class _Stepped(PublishedTrack):
+    """Writes as many more objects as each step asks, _GROUP to a group."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.steps: asyncio.Queue = asyncio.Queue()
+        self.n = 0
+
+    async def produce(self, out):
+        while True:
+            for _ in range(await self.steps.get()):
+                gid, oid = divmod(self.n, _GROUP)
+                await out.write(gid, oid, b"x" * _OBJ, group_start=oid == 0)
+                self.n += 1
+
+
 def _contiguous(view):
     """Nothing missing between the first object and the last: the first
     group from its join on, whole groups, then a prefix."""
@@ -288,7 +423,7 @@ def _contiguous(view):
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_a_slow_viewer_loses_its_subscription_not_objects(
         use_quic, draft, relay_tables, monkeypatch, caplog):  # noqa: F811
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
     caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
     port = _PORT + 2 * [16, 18, 22].index(draft) + (not use_quic)
     fast, slow, audio = _Viewer(), _Viewer(), _Viewer()
@@ -333,13 +468,60 @@ async def test_a_slow_viewer_loses_its_subscription_not_objects(
 
 
 @requires_certs
+@pytest.mark.parametrize("held", [True, False], ids=["held", "brief"])
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+async def test_a_timed_viewer_is_ended_only_if_held_behind(
+        use_quic, held, relay_tables, monkeypatch, caplog):  # noqa: F811
+    """A delivery timeout of 300 ms and --max-queue-age 500 ms. Its writes stall
+    with ten objects queued and none to follow: until the end (held), or
+    for 0.6 s (brief)."""
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
+    caplog.set_level(logging.WARNING, logger="aiomoqt.relay")
+    port = _PORT + 20 + 2 * held + (not use_quic)
+    fast, view = _Viewer(), _Viewer()
+    async with _relay(port, use_quic, 18) as connect:
+        pub = await connect()
+        video = _Stepped(pub, namespace=_NS, trackname="video")
+        video.attach()
+        await pub.publish_namespace(namespace=_NS, wait_response=True)
+        s_fast, s_view = await connect(), await connect()
+        await fast.subscribe(s_fast, "video")
+        track = relay._tracks[(relay._ns_tuple(_NS), b"video")]
+        known = {id(d.session) for d in track.downstream}
+        await view.subscribe(s_view, "video", timeout_ms=300)
+        (d,) = [d for d in track.downstream if id(d.session) not in known]
+        video.steps.put_nowait(_GROUP)
+        assert await _until(lambda: view.count and fast.count == _GROUP)
+        _stall_writes(d.session, 30.0 if held else 0.6)
+        video.steps.put_nowait(_GROUP)
+        if held:
+            assert await _until(lambda: view.done is not None, 5.0)
+        else:
+            await asyncio.sleep(2.0)
+        video.steps.put_nowait(_GROUP)
+        assert await _until(lambda: fast.count == 3 * _GROUP, 5.0)
+        if not held:
+            assert await _until(lambda: (2, 0) in view.objects, 5.0)
+
+    warned = [w for w in _warned(caplog) if "past --max-queue-age" in w]
+    if held:
+        assert view.done == SubscribeDoneCode.TOO_FAR_BEHIND
+        assert len(warned) == 1, warned
+        assert ("(delivery timeout 300 ms)" in warned[0]
+                and "track=video request" in warned[0]), warned
+    else:
+        assert view.done is None and not warned, warned
+    assert fast.done is None
+
+
+@requires_certs
 @pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
 async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
         use_quic, relay_tables, monkeypatch, caplog):  # noqa: F811
     """Two video tracks, each to a fast and a slow viewer session, none
     with a delivery timeout: the slow session's lanes push the total over
     --cache-bytes, and only its subscriptions end."""
-    monkeypatch.setattr(relay, "_lag_limit", 60.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 60.0)
     monkeypatch.setattr(relay, "STATUS_INTERVAL_S", 0.1)
     monkeypatch.setattr(relay, "_lanes_over_budget", False)
     # Below one object: a lane cut to it ends at its next queued object.
@@ -394,7 +576,7 @@ async def test_over_cache_bytes_the_slow_viewer_is_ended_not_the_fast(
 async def test_on_a_slow_link_it_gets_none_of_its_backlog(
         use_quic, draft, relay_tables, monkeypatch):  # noqa: F811
     """Video at twice the link's rate, and audio on the same session."""
-    monkeypatch.setattr(relay, "_lag_limit", 1.0)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.0)
     real, held, left = relay._RelayedTrack.too_far_behind, {}, []
 
     def note(track, lane):

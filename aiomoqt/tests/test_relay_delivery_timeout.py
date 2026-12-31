@@ -1,7 +1,7 @@
 """aiomoqt-relay delivery timeouts (§8): a subscriber's lane drops objects
 older than its OBJECT_DELIVERY_TIMEOUT, else live objects older than
---lag-limit, resetting the subgroup with DELIVERY_TIMEOUT and skipping
-the rest of the group. --lag-limit never times a cache replay."""
+--max-queue-age, resetting the subgroup with DELIVERY_TIMEOUT and skipping
+the rest of the group. --max-queue-age never times a cache replay."""
 import asyncio
 import contextlib
 from collections import defaultdict
@@ -30,10 +30,10 @@ _DT = int(StreamResetCode.DELIVERY_TIMEOUT)
 
 @pytest.fixture
 def lag(monkeypatch):
-    """Sets --lag-limit for the test."""
+    """Sets --max-queue-age for the test."""
     def set_lag(seconds):
-        monkeypatch.setattr(relay, "_lag_limit", seconds)
-    set_lag(relay.LAG_LIMIT_S)
+        monkeypatch.setattr(relay, "_max_queue_age_s", seconds)
+    set_lag(relay.MAX_QUEUE_AGE_MS / 1000)
     return set_lag
 
 
@@ -127,7 +127,7 @@ async def test_a_lagging_lane_expires_live_objects_its_peer_gets_all():
         track.close()
 
 
-async def test_lag_limit_zero_expires_nothing(lag):
+async def test_max_queue_age_zero_expires_nothing(lag):
     lag(0)
     track = relay._RelayedTrack(("ns", "t"))
     slow = _Fake(blocked=True)
@@ -145,7 +145,7 @@ async def test_lag_limit_zero_expires_nothing(lag):
 
 
 @pytest.mark.parametrize("max_cache_ms", [0, 10_000])
-async def test_the_lag_limit_never_expires_a_replay(lag, max_cache_ms):
+async def test_the_max_queue_age_never_expires_a_replay(lag, max_cache_ms):
     lag(0.05)
     track = relay._RelayedTrack(("ns", "t"))
     if max_cache_ms:
@@ -182,7 +182,7 @@ async def test_an_explicit_timeout_expires_a_replay(lag):
 
 @pytest.mark.parametrize("sub_ms,pub_ms,want", [
     (2000, 0, 2.0), (0, 3000, 3.0), (2000, 3000, 2.0), (4000, 1000, 1.0),
-    (0, 0, relay.LAG_LIMIT_S)])
+    (0, 0, relay.MAX_QUEUE_AGE_MS / 1000)])
 async def test_the_smaller_nonzero_timeout_applies(lag, sub_ms, pub_ms,
                                                    want):
     track = relay._RelayedTrack(("ns", "t"))

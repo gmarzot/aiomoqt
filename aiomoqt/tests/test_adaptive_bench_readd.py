@@ -237,7 +237,7 @@ def subscribes(monkeypatch):
 @pytest.mark.usefixtures("tables")
 async def test_a_viewer_ended_too_far_behind_idles_on_its_session(
         use_quic, monkeypatch, dials):
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
     async with _Rig(use_quic, object_size=20_000, rate=30) as rig:
         slot = _Slot(rig)
         state = slot.state
@@ -293,7 +293,7 @@ def _latest(events, into):
 @pytest.mark.usefixtures("tables")
 async def test_a_burst_of_cuts_is_re_added_at_the_join_pace(
         use_quic, monkeypatch, dials, subscribes):
-    monkeypatch.setattr(relay, "_lag_limit", 0.5)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.5)
     k, stagger, step, tick = 4, 0.25, 2, 0.6
     async with _Rig(use_quic, object_size=20_000, rate=30) as rig:
         arr, stop, events, task = await _batch(rig, k, stagger)

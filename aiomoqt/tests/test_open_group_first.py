@@ -510,15 +510,15 @@ _SMALL_CAP = 64 << 10
 
 @_RELAY_PATHS
 @pytest.mark.parametrize("cap", [_SMALL_CAP, None], ids=["large", "held"])
-async def test_a_fill_gives_way_inside_the_lag_limit(monkeypatch, cap, draft,
+async def test_a_fill_gives_way_inside_the_max_queue_age(monkeypatch, cap, draft,
                                                      use_quic):
-    """No delivery timeout: the relay's lag limit is the budget. Two groups
+    """No delivery timeout: the relay's --max-queue-age is the budget. Two groups
     back take longer than it to send, so the fill gives way to live. One
     larger than the send budget ends, CANCELLED, at the next object it
     would write, all older than the limit. One the transport already holds
     whole cannot be timed out (§5.2): it comes whole, behind live. No live
     object is lost either way and the fill's objects come in order."""
-    monkeypatch.setattr(relay, "_lag_limit", 1.2)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.2)
     places = _places(monkeypatch)
     case = 16 if cap else 26
     async with _path(_port(case, draft, use_quic, "relay"), draft, use_quic,
@@ -574,11 +574,11 @@ async def test_a_joining_fetch_gives_way_inside_a_delivery_timeout(
 async def test_a_joiner_with_room_keeps_its_whole_fill(monkeypatch, link,
                                                        draft, use_quic, hop):
     """Live never nears the budget, so the fill is not moved: two groups
-    back older than the relay's lag limit on a fast link, or the open
+    back older than the relay's --max-queue-age on a fast link, or the open
     group on the slow link, sent well inside the limit."""
     lag, back, rate = ((0.6, 2, 60_000_000) if link == "fast"
                        else (0.8, 0, _RATE))
-    monkeypatch.setattr(relay, "_lag_limit", lag)
+    monkeypatch.setattr(relay, "_max_queue_age_s", lag)
     places = _places(monkeypatch)
     case = 18 if link == "fast" else 19
     async with _path(_port(case, draft, use_quic, hop), draft, use_quic, hop,
@@ -651,7 +651,7 @@ async def _gave_way(places, timeout=3.0):
 async def test_a_fill_that_gives_way_inside_its_budget_comes_whole(
         monkeypatch, draft, use_quic):
     """It gives way at once (a test share of the budget) and its objects
-    stay inside the lag limit: the rest of it comes in the link's spare
+    stay inside --max-queue-age: the rest of it comes in the link's spare
     room, after newer live objects, and nothing is lost or reset."""
     monkeypatch.setattr(delivery, "FILL_YIELD", 0.02)
     places = _places(monkeypatch)
@@ -673,11 +673,11 @@ async def test_a_fill_that_gives_way_inside_its_budget_comes_whole(
 
 @_RELAY_PATHS
 async def test_a_short_budget(monkeypatch, draft, use_quic):
-    """A 0.3 s lag limit: a fill of the last group and the open one takes
+    """A 300 ms --max-queue-age: a fill of the last group and the open one takes
     longer, so it gives way and ends, and live is back inside the limit.
     A quarter of it is little room: a slow host may still shed a group of
     live first."""
-    monkeypatch.setattr(relay, "_lag_limit", 0.3)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 0.3)
     async with _path(_port(23, draft, use_quic, "relay"), draft, use_quic,
                      "relay", cap=_SMALL_CAP) as v:
         codes = _reset_codes(v.session)
@@ -779,7 +779,7 @@ async def test_a_fill_whose_write_waits_behind_live_ends(monkeypatch, draft,
     room behind live for seconds. The fill ends within its budget all the
     same, by the lane check or, if room came first, by its next object's
     own check; live is not touched."""
-    monkeypatch.setattr(relay, "_lag_limit", 1.6)
+    monkeypatch.setattr(relay, "_max_queue_age_s", 1.6)
     places = _places(monkeypatch)
     async with _path(_port(28, draft, use_quic, "relay"), draft, use_quic,
                      "relay", 4_200_000, cap=_SMALL_CAP) as v:
