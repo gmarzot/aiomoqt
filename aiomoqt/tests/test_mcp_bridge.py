@@ -3,10 +3,12 @@ through the in-process relay, to clients and to `connect`, which a stdio
 host drives. Ids and progress tokens are remapped per client, a legacy
 server's server-to-client request is refused with -32601, and the whole
 host <-> connect <-> relay <-> bridge <-> server path answers. Raw QUIC
-and WebTransport, drafts 20 and 22."""
+and WebTransport, drafts 20 and 22. The shipped example runs as a
+subprocess over both transports."""
 import asyncio
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -184,6 +186,36 @@ async def test_host_connect_relay_bridge_server(draft, use_quic):
                 if proc.returncode is None:
                     proc.kill()
                 await proc.wait()
+
+
+@pytest.mark.parametrize("use_quic", [True, False], ids=["quic", "wt"])
+def test_mcp_example_runs_all_three_acts(use_quic, tmp_path):
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(_FAKE)))
+    env = dict(os.environ, PYTHONPATH=repo, XDG_CACHE_HOME=str(tmp_path))
+    cmd = [sys.executable, "-m", "aiomoqt.examples.mcp_example",
+           "-Q" if use_quic else "-W", "-p", str(_BASE + 30 + (not use_quic)),
+           "--steps", "4", "--delay", "0.2"]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=90,
+                       cwd=repo, env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    lines = [line.strip() for line in p.stdout.splitlines()]
+    assert lines, p.stderr
+    assert "client  <- result 'sent before the server started'" in lines
+    assert "client  -> tools/call echo: no server yet, the request waits" \
+        in lines
+    for host in "AB":
+        assert f"host {host}  <- id 1 result '{host} counted to 4'" in lines
+        assert [x for x in lines if x.startswith(f"host {host}  <- progress")
+                ] == [f"host {host}  <- progress '{host} {i}/4'"
+                      for i in range(1, 5)]
+    assert [x for x in lines if x.startswith("client  <- progress")] == [
+        f"client  <- progress 'count {i}/8'" for i in range(1, 9)]
+    assert "client  <- result 'count counted to 8'" in lines
+    assert lines[-2:] == [
+        "8 progress notifications in order; the server ran the call 1 "
+        "time(s)", "all three acts passed"]
+    assert "client  reconnected: asks for what it missed with a fill" in lines
+    assert "rejecting: fetch stream" not in p.stdout + p.stderr
 
 
 async def _run(*argv):
