@@ -18,7 +18,7 @@ These are the ones to check first: old code still runs and does something else.
 ## Requirements, removals and behaviour
 
 - **aiopquic 0.8.0 is required.** Older versions count late ACK-only packets as lost, can crash a relay as sessions come and go, and stop delivery on a lossy path once reset streams have used up the receiver's limits.
-- **Draft 14 is removed.** `--draft 14` and `draft=14` are errors, `moq-00` is neither offered nor accepted, and a WebTransport client that offers no WT-Protocol is refused. The draft 14 message classes, error enums and session parameters are gone from the API; the CHANGELOG lists each name. Supported drafts are 16, 18, 20 and 22.
+- **Draft 14 is removed.** `--draft 14` and `draft=14` are errors, `moq-00` is neither offered nor accepted, and a WebTransport client that offers no WT-Protocol is refused. The draft 14 message classes, error enums and session parameters are gone from the API; the CHANGELOG lists each name. Supported drafts are 16, 18, 20 and 22; draft 16 is deprecated and will be removed in 0.16.0.
 - **No `-t` means no time limit**, on every tool and example. A run ends at Ctrl-C or when the media or session ends. Waiting for a session or a catalog is still bounded (by `-t`, or 30 s without one). `sub_media -t 0` now means no limit.
 - **Renamed, with no alias:**
   - `aiomoqt.peering` is `aiomoqt.moq_fabric`; the tools `moq-peer-probe` and `moq-peer-bench` are `moq-fabric-probe` and `moq-fabric-bench`. Builds on the old `moq-peering` ALPN no longer peer with it.
