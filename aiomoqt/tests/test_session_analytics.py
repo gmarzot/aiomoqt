@@ -345,20 +345,23 @@ def test_a_clients_request_names_no_collection_point():
 def test_allowed_entries_name_members():
     for a in cddl.ALLOWED:
         assert a.rule in cddl._RULES and a.members and all(a.members), a
+        assert a.where and all(a.where), a
         assert set(a.reporters) <= set(cddl.REPORTERS), a
         assert re.fullmatch(r"[AG][0-9]+|new", a.ref), a
 
 
-@pytest.mark.parametrize("entry, reporter, member", [
-    (a, r, m) for a in cddl.ALLOWED for r in a.reporters for m in a.members],
-    ids=lambda x: x if isinstance(x, str) else f"{x.ref}-{x.where}")
-async def test_each_allowed_violation_still_occurs(entry, reporter, member):
+@pytest.mark.parametrize("entry, reporter, where, member", [
+    (a, r, w, m) for a in cddl.ALLOWED for r in a.reporters
+    for w in a.where for m in a.members],
+    ids=lambda x: x if isinstance(x, str) else x.ref)
+async def test_each_allowed_violation_still_occurs(entry, reporter, where,
+                                                   member):
     """An entry whose violation is gone is deleted or narrowed."""
     module, name = cddl.PROBES[reporter].split(":")
     reports = getattr(importlib.import_module(module), name)()
-    assert any(entry.covers(v, reporter) and v.member == member
-               for v in cddl.found_in(reports, reporter)), (
-        f"{entry.ref} {entry.where}.{member} no longer occurs in "
+    assert any(entry.covers(v, reporter) and (v.where, v.member) == (
+        where, member) for v in cddl.found_in(reports, reporter)), (
+        f"{entry.ref} {where}.{member} no longer occurs in "
         f"{reporter} reports: delete or narrow its ALLOWED entry")
 
 

@@ -69,25 +69,27 @@ _RULES = {
 @dataclass(frozen=True)
 class Allowed:
     """A violation known today: `rule` broken at `where`.`member`, for
-    each of `members`, by each of `reporters`. `ref` is the gap audit's
-    G-number, its A-number where it has none, or "new" for one it lacks."""
+    each of `where`, each of `members` and each of `reporters`. `ref` is
+    the gap audit's G-number, its A-number where it has none, or "new" for
+    one it lacks."""
     reporters: Tuple[str, ...]
     rule: str
-    where: str
+    where: Tuple[str, ...]
     members: Tuple[str, ...]
     ref: str
     note: str
 
     def covers(self, v: Violation, reporter: str) -> bool:
         return (reporter in self.reporters and v.rule == self.rule
-                and v.where == self.where and v.member in self.members)
+                and v.where in self.where and v.member in self.members)
 
 
 # Each fix deletes its entry; test_each_allowed_violation_still_occurs fails
 # while an entry outlives its violation.
 ALLOWED = (
-    Allowed((RELAY_SESSION,), "track-names", "subscription",
-            ("namespace", "trackName"), "A9",
+    Allowed((RELAY_SESSION,), "track-names",
+            ("subscription", "outbound-track"), ("namespace", "trackName"),
+            "A9",
             "left out for a name that is not UTF-8"),
 )
 
