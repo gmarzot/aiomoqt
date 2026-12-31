@@ -529,7 +529,7 @@ async def test_a_viewer_is_one_reporter_until_its_slot_cycles(monkeypatch):
     monkeypatch.setattr(workers, 'viewer_client', lambda *a: Client())
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
     monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (0.0, 0.0))
-    config = dict(namespace='ns', trackname='t', session_analytics='serve',
+    config = dict(namespace='ns', trackname='t', session_analytics='pub',
                   session_analytics_interval=1.0)
     await asyncio.wait_for(workers._slot_supervisor(
         config, None, stop, workers.new_viewer_stats(config), state, 0), 5)
@@ -801,25 +801,25 @@ def test_ramp_rate_is_subs_mode_only(monkeypatch, capsys):
 def test_session_analytics_flags_are_off_by_default(monkeypatch):
     _argv(monkeypatch, '--mode', 'subs')
     assert ab.parse_args().viewer_session_analytics is None
-    for mode in ('follow', 'serve', 'both'):
+    for mode in ('pub', 'sub', 'both'):
         _argv(monkeypatch, '--mode', 'subs', '--role', 'sub',
               '--viewer-session-analytics', mode)
         args = ab.parse_args()
         assert (args.viewer_session_analytics,
                 args.viewer_session_analytics_interval) == (mode, 2.0)
-    _argv(monkeypatch, '--mode', 'subs', '--viewer-session-analytics', 'serve',
+    _argv(monkeypatch, '--mode', 'subs', '--viewer-session-analytics', 'pub',
           '--viewer-session-analytics-interval', '0.25')
     assert ab.parse_args().viewer_session_analytics_interval == 0.25
 
 
 @pytest.mark.parametrize('extra, why', [
-    (['--viewer-session-analytics', 'follow'], 'for subs-mode viewers'),
-    (['--mode', 'subs', '--role', 'pub', '--viewer-session-analytics', 'serve'],
+    (['--viewer-session-analytics', 'sub'], 'for subs-mode viewers'),
+    (['--mode', 'subs', '--role', 'pub', '--viewer-session-analytics', 'pub'],
      'not --role pub'),
     (['--mode', 'subs', '--viewer-session-analytics', 'on'], 'invalid choice'),
-    (['--mode', 'subs', '--viewer-session-analytics-interval', '2'], 'serve or both'),
-    (['--mode', 'subs', '--viewer-session-analytics', 'follow',
-      '--viewer-session-analytics-interval', '2'], 'serve or both'),
+    (['--mode', 'subs', '--viewer-session-analytics-interval', '2'], 'pub or both'),
+    (['--mode', 'subs', '--viewer-session-analytics', 'sub',
+      '--viewer-session-analytics-interval', '2'], 'pub or both'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
       '--viewer-session-analytics-interval', '0.0001'], '1 ms or more'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
@@ -833,7 +833,7 @@ def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
 
 
 @pytest.mark.parametrize('mode, follow, serve', [
-    (None, False, False), ('follow', True, False), ('serve', False, True),
+    (None, False, False), ('sub', True, False), ('pub', False, True),
     ('both', True, True)])
 async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path, capsys,
                                                            mode, follow, serve):
@@ -862,8 +862,8 @@ async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path
 
 @pytest.mark.parametrize('kw, rates', [
     ({}, (None, None)),
-    (dict(session_analytics='follow'), ((5.0, None), (6.0, None))),
-    (dict(session_analytics='serve'), ((None, 3.0), (None, 4.0))),
+    (dict(session_analytics='sub'), ((5.0, None), (6.0, None))),
+    (dict(session_analytics='pub'), ((None, 3.0), (None, 4.0))),
     (dict(session_analytics='both'), ((5.0, 3.0), (6.0, 4.0))),
 ])
 async def test_actuator_gives_reports_per_second(monkeypatch, kw, rates):
@@ -925,7 +925,7 @@ def test_served_reports_count_those_published_on_request():
     assert workers.served_reports(state) == 6
 
 
-@pytest.mark.parametrize('mode', ['follow', 'both'])
+@pytest.mark.parametrize('mode', ['sub', 'both'])
 async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch, mode):
     async def supervisor(config, relay, stop_ev, stats, state, delay, shared):
         state['reports']['reports_rx'] += 2

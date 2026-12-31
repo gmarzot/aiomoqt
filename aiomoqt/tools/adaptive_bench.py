@@ -58,9 +58,9 @@ from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  note_clock_offset, send_time_us)
 
 # --viewer-session-analytics: what a viewer does with .session/analytics.
-VIEWER_ANALYTICS = ("follow", "serve", "both")
-ANALYTICS_FOLLOW = ("follow", "both")
-ANALYTICS_SERVE = ("serve", "both")
+VIEWER_ANALYTICS = ("pub", "sub", "both")
+ANALYTICS_SUB = ("sub", "both")
+ANALYTICS_PUB = ("pub", "both")
 
 
 # ---------------------------------------------------------------------------
@@ -1269,8 +1269,8 @@ class SubsActuator:
         """Session analytics (received, served) reports/s over the tick,
         each None when off. A worker with no report this tick counts at
         its last one's rate."""
-        follow = self.session_analytics in ANALYTICS_FOLLOW
-        serve = self.session_analytics in ANALYTICS_SERVE
+        follow = self.session_analytics in ANALYTICS_SUB
+        serve = self.session_analytics in ANALYTICS_PUB
         if not (follow or serve):
             return None, None
         rx = served = 0.0
@@ -2816,16 +2816,19 @@ def parse_args():
     p.add_argument("--viewer-session-analytics", choices=VIEWER_ANALYTICS,
                    default=None,
                    help="subs mode, each viewer's .session/analytics. "
-                        "follow: subscribe to the relay's reports (aiomoqt-"
-                        "relay --session-analytics) and count them, per row "
-                        "as rpt in/s. serve: serve its own to a relay that "
-                        "subscribes to them (aiomoqt-relay "
-                        "--collect-session-analytics), counted as rpt out/s. "
-                        "both: follow and serve, and PUBLISH its own when "
-                        "the relay's reports ask (default: off)")
+                        "sub: subscribe to the relay's reports about its "
+                        "session (aiomoqt-relay --session-analytics) and "
+                        "count them, per row as rpt in/s. pub: publish its "
+                        "own, served to a relay that subscribes to them "
+                        "(aiomoqt-relay --collect-session-analytics) and "
+                        "never PUBLISHed by the viewer, counted as rpt "
+                        "out/s. both: sub and pub, and the viewer reads the "
+                        "relay's report request: it PUBLISHes its reports "
+                        "when asked, every max(interval, the relay's ask) "
+                        "(default: off)")
     p.add_argument("--viewer-session-analytics-interval", type=float,
                    default=None, metavar="SECONDS",
-                   help="with --viewer-session-analytics serve or both: "
+                   help="with --viewer-session-analytics pub or both: "
                         "seconds between a viewer's own reports; with both, "
                         "longer when the relay's reports ask for longer. "
                         "0.5 or more suits most runs: each report costs the "
@@ -2924,9 +2927,9 @@ def parse_args():
     if analytics and (args.mode != "subs" or args.role == "pub"):
         p.error("--viewer-session-analytics is for subs-mode viewers: "
                 "--mode subs, not --role pub")
-    if interval is not None and analytics not in ANALYTICS_SERVE:
+    if interval is not None and analytics not in ANALYTICS_PUB:
         p.error("--viewer-session-analytics-interval: with "
-                "--viewer-session-analytics serve or both")
+                "--viewer-session-analytics pub or both")
     if interval is not None:
         try:
             report_interval_ms(interval)
@@ -3063,9 +3066,9 @@ def _print_banner(args):
         every = getattr(args, "viewer_session_analytics_interval",
                         REPORT_INTERVAL_S)
         does = (["follow the relay's .session/analytics (rpt in/s)"]
-                if analytics in ANALYTICS_FOLLOW else []) + (
+                if analytics in ANALYTICS_SUB else []) + (
             [f"serve their own every {every:g} s (rpt out/s)"]
-            if analytics in ANALYTICS_SERVE else [])
+            if analytics in ANALYTICS_PUB else [])
         print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals

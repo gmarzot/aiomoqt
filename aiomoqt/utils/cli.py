@@ -67,8 +67,9 @@ session metrics   --session-metrics (long only): serve this end's `.session`
                   collects from each client
 session analytics --session-analytics (long only), on clients: serve this
                   end's `.session/analytics` (d18+), as aiomoqt-relay's
-                  flag of that name does, follow the relay's and answer
-                  its report request (PUBLISH, or its SUBSCRIBE served);
+                  flag of that name does, subscribe to the relay's and
+                  answer its report request (PUBLISH, or its SUBSCRIBE
+                  served);
                   --session-analytics-request LIST
                   --session-analytics-request-interval SECONDS (long only):
                   ask the relay for its sets
@@ -831,7 +832,7 @@ def add_session_analytics(p):
     p.add_argument('--session-analytics', action='store_true',
                    help='Experimental, d18+: serve this end\'s Metric '
                         'Reports (draft-marzot-moq-client-analytics) on '
-                        'its .session/analytics track, and follow the '
+                        'its .session/analytics track, and subscribe to the '
                         'relay\'s to answer its report request (aiomoqt-'
                         'relay --collect-session-analytics): the sets and '
                         'interval asked for, PUBLISHed when asked, else to '

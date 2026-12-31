@@ -158,7 +158,7 @@ The relay's reports carry its own request for the client's: the
 - `--collect-session-analytics publish-then-subscribe`: as `publish`, and
   the relay SUBSCRIBEs to a client that has not PUBLISHed two report
   intervals after the request, such as one that serves its track but
-  does not follow the relay's reports.
+  does not subscribe to the relay's reports.
 
 The relay takes one such track per session, by PUBLISH or by SUBSCRIBE,
 never both. A PUBLISH that crosses the relay's SUBSCRIBE, or follows its

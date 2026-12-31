@@ -504,13 +504,13 @@ their redial and the `--watchers` stay clean. R grows from R0 to `--join-max`
 or what the joiner pool allows, bisects after the first failure and must
 pass 3 times.
 
-`--viewer-session-analytics follow` has each viewer also follow the
-relay's `.session/analytics` (aiomoqt-relay `--session-analytics`);
-`serve` has each serve its own, for a relay running
-`--collect-session-analytics`, every `--viewer-session-analytics-interval`
-(default 2 s); `both` does both, and a viewer then reads the relay's report
-request: it PUBLISHes its reports when asked, and at the longer interval when
-the relay asks for one. Rows and the `--report` CSV give the reports received
+`--viewer-session-analytics sub` has each viewer also subscribe to the
+relay's `.session/analytics` about its session (aiomoqt-relay
+`--session-analytics`); `pub` has each publish its own, served to a relay
+running `--collect-session-analytics` and never PUBLISHed by the viewer,
+every `--viewer-session-analytics-interval` (default 2 s); `both` does both,
+and a viewer then reads the relay's report request: it PUBLISHes its reports
+when asked, and at the longer interval when the relay asks for one. Rows and the `--report` CSV give the reports received
 and served per second, apart.
 
 **Latency comes from the object's LOC timestamp** (property 0x10,
