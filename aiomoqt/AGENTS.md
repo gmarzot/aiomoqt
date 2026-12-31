@@ -125,7 +125,9 @@ the catalog and answers request tracks, through a relay (`attach(session)`) or d
 dicts with `call()`, `cancel()` and, on a new session, `reconnect()`. Resource and task tracks,
 skills and PACE dialogs are not implemented; no MCP SDK is imported. Experimental: no API
 stability promise. `aiomoqt-mcp-bridge URL --server-id ID -- CMD` serves a stdio MCP server;
-`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host. Namespaces are tuples
+`aiomoqt-mcp-connect URL --server-id ID` is a stdio MCP server for a host.
+`python -m aiomoqt.examples.mcp_example` runs both around `examples/mcp_stdio_server.py`, a
+stdlib-only stdio server, and exits non-zero unless its three acts pass. Namespaces are tuples
 of bytes and track names bytes, since tool names and URIs may contain `/`. aiomoqt-relay does
 not enforce the draft's §9 client-scope isolation: any of its clients can read or publish in any
 client scope.

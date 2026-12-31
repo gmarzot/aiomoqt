@@ -28,7 +28,7 @@ TOOLS = [
 ]
 
 EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
-            "agent_example", "a2a_example"]
+            "agent_example", "a2a_example", "mcp_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {
@@ -386,6 +386,24 @@ def test_session_analytics_request_flags_are_the_grid_group(tool):
             if a.dest.startswith("session_analytics_request")]
     assert sorted(tuple(a.option_strings) for a in acts) == want
     assert all(a.default is None for a in acts)
+
+
+@pytest.mark.parametrize("tool", ["sub_media", "sub_bench", "adaptive_bench",
+                                  "load_sim"])
+def test_delivery_timeout_is_the_grid_group(tool):
+    """--delivery-timeout on the subscribing tools: the grid's, long only,
+    0 (none) by default."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == 0 and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_delivery_timeout))
+
+
+def _grid_actions(fn):
+    p = cli.make_parser("t")
+    fn(p)
+    return p._actions
 
 
 def test_load_sim_draft_takes_a_draft_list():

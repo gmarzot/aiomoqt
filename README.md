@@ -234,11 +234,40 @@ aiomoqt-mcp-bridge moqt://relay.example:4443 --server-id tools -- python my_mcp_
 aiomoqt-mcp-connect moqt://relay.example:4443 --server-id tools --key-file ~/.aiomoqt-mcp.key
 ```
 
+**MCP demo.** `python -m aiomoqt.examples.mcp_example` runs an unmodified stdio MCP server ([`mcp_stdio_server.py`](aiomoqt/examples/mcp_stdio_server.py), standard library only), two stdio hosts and an in-process relay, and prints three acts: a tool call sent before the server exists, answered once the bridge starts; two hosts that both send JSON-RPC id 1 with the same progress token and each get only their own progress; and a client that drops its session mid-call, reconnects and gets what it missed by a fill from where it stopped, with the call run once. It exits non-zero unless every act produced what it should. The same with a relay and a bridge of your own, in three terminals:
+
+```bash
+aiomoqt-relay --port 4443 --cert certs/cert.pem --key certs/key.pem
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id demo -- python -m aiomoqt.examples.mcp_stdio_server
+python -m aiomoqt.examples.mcp_example https://localhost:4443 -k
+```
+
+Existing programs work the same way. The reference time server behind the bridge, with the MCP Inspector CLI as the host:
+
+```bash
+aiomoqt-mcp-bridge https://localhost:4443 -k --server-id time -- uvx mcp-server-time
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time --method tools/list
+npx -y @modelcontextprotocol/inspector --cli aiomoqt-mcp-connect https://localhost:4443 -k --server-id time \
+    --method tools/call --tool-name get_current_time --tool-arg timezone=UTC
+```
+
 aiomoqt-relay carries these tracks but does not enforce the draft's §9 client-scope isolation: any client of the relay can read or publish in any client scope. Use a private server ID on a relay you control.
 
 ### A2A over MoQT (alpha, experimental)
 
-`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5 (-02 is current; the sections aiomoqt implements are unchanged from -01), on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay; a relay of your own keeps task state for late joiners with `aiomoqt-relay --active-tracks 'pace/dialogs/*/*/a2a/task'`.
+`aiomoqt.agent.a2a` carries A2A on the A2A binding of [draft-nandakumar-agentproto-pace](https://datatracker.ietf.org/doc/draft-nandakumar-agentproto-pace/) §8.5 (-02 is current; the sections aiomoqt implements are unchanged from -01), on MoQT draft-20 and draft-22, without PACE's dialog layer: `A2aAgent` sends and serves SendMessage, SendStreamingMessage (ended by PUBLISH_DONE) and CancelTask, reads a task with GetTask (FETCH) and follows it with SubscribeToTask (SUBSCRIBE with a fill). Payloads are A2A JSON-RPC unchanged. It is alpha, with no API stability promise, and no other A2A-over-MoQT implementation exists to interoperate with. `python -m aiomoqt.examples.a2a_example` runs two agents and a late joiner through an in-process relay: one task that completes, then one the client cancels.
+
+The same demo with one role per terminal, through a relay of your own:
+
+```bash
+aiomoqt-relay --quic --port 4443 --cert certs/cert.pem --key certs/key.pem \
+    --active-tracks 'pace/dialogs/*/*/a2a/task'
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role worker
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role watcher
+python -m aiomoqt.examples.a2a_example moqt://localhost:4443 -k --role client
+```
+
+Without `--quic` the relay serves WebTransport and the URL is `https://localhost:4443`. The watcher can start before, during or after the client's run, while the worker is up: it gets each Task as it stands, then the updates up to COMPLETED and CANCELED. `--active-tracks` is what makes that true: the relay keeps the task tracks flowing and holds their latest state. Without it GetTask returns the task's first state and a late watcher is sent every update from the start. The worker serves each task id once: restart it, or pass the client and the watcher another `--task-id`. Each role exits non-zero if it did not see both tasks end as expected.
 
 ## Media
 
@@ -386,6 +415,7 @@ Examples under `aiomoqt.examples` are minimal, readable clients rather than inst
 | `examples.server_example` | WebTransport origin |
 | `examples.agent_example` | an `aiomoqt.agent` writer and bounded reader over one loopback connection |
 | `examples.a2a_example` | two A2A agents and a late joiner over MoQT (alpha) |
+| `examples.mcp_example` | a stdio MCP server, two hosts and one relay through the stdio bridges (experimental) |
 
 Common options across the pub, sub and join examples: `-N/--namespace`, `-T/--trackname`, `--draft`, `-d/--debug`, `--keylogfile`; the URL's path selects the endpoint.
 

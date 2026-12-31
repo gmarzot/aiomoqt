@@ -274,15 +274,19 @@ def test_the_version_sent_and_the_versions_taken():
 
 
 def _refuse_client_scopes(monkeypatch, code, reason):
-    """The relay refuses SUBSCRIBE_TRACKS for a client scope."""
+    """The relay refuses SUBSCRIBE_TRACKS for a client scope; returns the
+    refused requests as they come."""
     full = relay._namespaces_full
+    refused = []
 
     def refuse(session, msg):
         if isinstance(msg, SubscribeTracks) and len(msg.namespace_prefix) == 4:
+            refused.append(msg)
             session._refuse_peer_request(msg, code, reason)
             return True
         return full(session, msg)
     monkeypatch.setattr(relay, "_namespaces_full", refuse)
+    return refused
 
 
 @cases()
@@ -346,8 +350,8 @@ async def test_the_fallback_recovers_a_call_in_flight_after_a_reconnect(
     """Refused NAMESPACE_TOO_LARGE on the new session too, the client
     SUBSCRIBEs with a fill to the response track of the call in flight:
     what it missed while away comes by the fill, the rest live."""
-    _refuse_client_scopes(monkeypatch, RequestErrorCode.NAMESPACE_TOO_LARGE,
-                          "too many tracks")
+    refused = _refuse_client_scopes(
+        monkeypatch, RequestErrorCode.NAMESPACE_TOO_LARGE, "too many tracks")
     handler = Handler()
     caplog.set_level(logging.INFO)
     async with via_relay(port(_BASE, 100, draft, use_quic), use_quic,
@@ -376,11 +380,10 @@ async def test_the_fallback_recovers_a_call_in_flight_after_a_reconnect(
         assert handler.calls == [(client.client_id, "tools/call", 1)]
         assert _text(await client.call(_call(2, "echo", text="y"))) == "y"
         assert client.session._close_err is None
+    # Once on the first session, once on the new one.
+    assert len(refused) == 2
     said = [r.getMessage() for r in caplog.records]
     assert not any("rejecting: fetch stream" in m for m in said)
-    refused = [m for m in said if "refused" in m or "REQUEST_ERROR" in m]
-    assert len(refused) == 2 and all(
-        "SUBSCRIBE_TRACKS refused as too large" in m for m in refused)
 
 
 @cases()
