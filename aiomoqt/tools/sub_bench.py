@@ -310,6 +310,11 @@ async def run(args):
                 print(f"  Error: no subscription within {sub_limit:g}s")
             except Exception as e:
                 print(f"  Error: {e}")
+    except asyncio.CancelledError:
+        # Ctrl-C or SIGTERM (cli.run): the summary of what arrived.
+        stats.finish()
+        print("\n  Interrupted.")
+        failed = False
     except Exception as e:
         print(f"  Connection failed: {e}")
 
@@ -330,7 +335,7 @@ async def run(args):
 def cli():
     """Console entry point (moq-sub-bench)."""
     try:
-        sys.exit(_cli.run(run(parse_args())))
+        sys.exit(_cli.run(run(parse_args()), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 
