@@ -1620,8 +1620,12 @@ async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
             await v.follow()
             await v.next(2)
             # The first report can land before the SUBSCRIBE returns.
-            assert len(v.datagrams) >= 2 and all(v.datagrams)
-            assert all(map(fits, v.reports))
+            served = _server_side(connect, v)._analytics_track
+            detail = (room, served._datagram_max, served.mapping,
+                      [len(_encode(r).encode()) for r in v.reports],
+                      v.datagrams)
+            assert len(v.datagrams) >= 2 and all(v.datagrams), detail
+            assert all(map(fits, v.reports)), detail
         for v in (big, small):
             _server_side(connect, v).set_peer_report_request(
                 {"metricSets": ["subscription"]})
