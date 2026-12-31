@@ -92,7 +92,7 @@ async def test_closed_sessions_leave_no_cyclic_garbage(use_quic, analytics,
     session."""
     monkeypatch.setattr(relay, "_session_analytics", analytics)
     monkeypatch.setattr(relay, "_session_analytics_sets", "full")
-    monkeypatch.setattr(relay, "_session_analytics_interval", 0.1)
+    monkeypatch.setattr(relay, "_session_analytics_interval_s", 0.1)
     _reset_relay_state()
     port = _BASE_PORT + (not use_quic) + 6 * analytics
     server = relay._build_server("localhost", port, CERT, KEY,

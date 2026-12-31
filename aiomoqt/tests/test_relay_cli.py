@@ -88,7 +88,10 @@ def test_relay_operator_flags(tmp_path, short_dir):
         sessions = _control(ctl, "GET", "/sessions")
         assert sessions["trace_subscribers"] is False
         assert sessions["sessions"], sessions  # pub_bench is still connected
-        assert all({"rtt", "cwin", "lost", "timer_losses"} <= set(row)
+        assert all({"rtt_ms", "rtt_min_ms", "rtt_max_ms", "cwin", "lost",
+                    "timer_losses"} <= set(row)
+                   and "rtt" not in row for row in sessions["sessions"]), sessions
+        assert all(row["rtt_ms"] is None or 0 < row["rtt_ms"] < 1000
                    for row in sessions["sessions"]), sessions
 
         snap = _status(status_dir / "status.json")

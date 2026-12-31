@@ -222,7 +222,7 @@ async def _slot_task(cfg, relay, slot, events_q, group, shard,
         )
         async with client.connect() as session:
             await session.client_session_init()
-            timeout_ms = cfg.get("delivery_timeout") or 0
+            timeout_ms = cfg.get("delivery_timeout_ms") or 0
             deadline = time.monotonic() + SUBSCRIBE_RETRY_WINDOW_S
             tracks = []
             last_err = None
@@ -305,7 +305,7 @@ async def _group_host_task(cfg, mp_stop_event, cmd_q, events_q):
     stop_ev = _bridge_stop_event(mp_stop_event)
     slots: Dict[int, Dict[str, Any]] = {}
     next_sid = 0
-    shed = bool(cfg.get("delivery_timeout"))
+    shed = bool(cfg.get("delivery_timeout_ms"))
 
     def _new_stats() -> TrackStats:
         opts = _stats_options(cfg)
@@ -803,6 +803,7 @@ def parse_args(argv=None):
     quick.add_argument("-T", "--trackname", type=str, default="track",
                        help="quick mode: track name (default: track)")
     quick.add_argument("-t", "--duration", type=int, default=0,
+                       metavar="SECONDS",
                        help="quick mode: run time in seconds; 0 (default): "
                             "no limit")
     quick.add_argument("--subs", type=int, default=None,
@@ -826,10 +827,11 @@ def parse_args(argv=None):
     p.add_argument("--subs-per-proc", type=int, default=100,
                    help="Max subscriber slots per host process "
                         "(default: 100)")
-    p.add_argument("--stagger", type=float, default=0.05,
+    p.add_argument("--stagger", type=float, default=0.05, metavar="SECONDS",
                    help="Seconds between slot opens within a host "
                         "(default: 0.05)")
     p.add_argument("-i", "--interval", type=float, default=5.0,
+                   metavar="SECONDS",
                    help="Report interval seconds (default: 5)")
     p.add_argument("--report", default=None, metavar="PATH",
                    help="Write per-interval per-track CSV to PATH")
@@ -850,7 +852,7 @@ def parse_args(argv=None):
 
 def _no_data_forever(groups, horizon, t) -> bool:
     """With no time limit, nothing else ends a run against a dead relay."""
-    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT
+    return (math.isinf(horizon) and t >= _cli.SETUP_TIMEOUT_S
             and not any(s.stats.get("total_objs", 0)
                         for g in groups.values() for s in g.shards))
 
@@ -952,7 +954,7 @@ def main():
         relay_url=relay_url, force_quic=False, insecure=args.insecure,
         draft=args.draft, debug=args.debug, logdir=args.logdir,
         compat=args.compat, keylogfile=args.keylogfile,
-        delivery_timeout=args.delivery_timeout,
+        delivery_timeout_ms=args.delivery_timeout,
         **_cli.transport_kwargs(args),
     )
 
@@ -1116,7 +1118,7 @@ def main():
 
             # --- end conditions ---
             if _no_data_forever(groups, horizon, t):
-                print(f"  no objects within {_cli.SETUP_TIMEOUT}s; stopping.")
+                print(f"  no objects within {_cli.SETUP_TIMEOUT_S} s; stopping.")
                 no_data = stopping = True
             pubs_done = all(prt.ended for prt in pubs.values()) if pubs \
                 else t >= horizon

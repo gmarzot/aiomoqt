@@ -249,8 +249,8 @@ from aiomoqt.moq_fabric import (FabricHop, FabricNode, FabricSource,
                              track_hashes)
 from aiomoqt.moq_fabric.inner import draft_encoding
 from aiomoqt.moq_fabric.report import node_type_text
-from aiomoqt.moq_fabric.node import IDLE_TIMEOUT as FABRIC_IDLE_S
-from aiomoqt.moq_fabric.node import KEEPALIVE as FABRIC_KEEPALIVE_S
+from aiomoqt.moq_fabric.node import IDLE_TIMEOUT_S as FABRIC_IDLE_S
+from aiomoqt.moq_fabric.node import KEEPALIVE_S as FABRIC_KEEPALIVE_S
 from aiomoqt.moq_fabric.peering import PeerSessions
 from aiomoqt.moq_fabric.wire import DEFAULT_ENCODING, DEFAULT_NODE_METRIC
 from aiomoqt.moq_fabric.wire import DEFAULT_PORT as MOQ_FABRIC_PORT
@@ -399,9 +399,9 @@ _RATE_MIN_SPAN_S = STATUS_INTERVAL_S / 2
 STATUS_HISTORY_S = 600
 # platform.json is mostly history; its page tolerates a slower refresh.
 PLATFORM_INTERVAL_S = 5.0
-# sessions.json: write period, and the sessions or subscriptions collected
-# per event loop turn.
-SESSIONS_INTERVAL_S = 5.0
+# sessions.json: written on every SESSIONS_EVERY-th status write, and the
+# sessions or subscriptions collected per event loop turn.
+SESSIONS_EVERY = 3
 SESSIONS_SLICE = 200
 # MSF catalog track name (§5.2.3), and the watchdog's own namespace,
 # kept off the dashboard.
@@ -447,7 +447,7 @@ _trace_subscribers = False
 # --session-analytics: serve each session its `.session/analytics` track,
 # with --session-analytics-interval, -sets and -delivery.
 _session_analytics = False
-_session_analytics_interval = 2.0
+_session_analytics_interval_s = 2.0
 _session_analytics_sets = "minimal"
 _session_analytics_delivery = "stream"
 # Queued items up to which its reports add up `queuedBytes`.
@@ -582,7 +582,7 @@ async def _dial_upstream(url: str, draft, auth=None) -> None:
             if goaway.done():
                 at = goaway.result() or at
                 wait = max(0.0, dialled + wait - loop.time())
-            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g}s"
+            logger.info(f"RELAY: retrying upstream {url} in {wait:.1g} s"
                         + (f" at {at[0]}" if at[0] != url else ""))
             await asyncio.sleep(wait)
     finally:
@@ -3081,7 +3081,7 @@ class _RelayedTrack(FanoutTrack):
         nxt.until = now + max(span, PROBE_MIN_S)
         nxt.update(1)
         logger.info(f"RELAY: upstream {track_text(self.key)} silent "
-                    f"{now - last:.2f}s: probing the standby on {nxt.url}")
+                    f"{now - last:.2f} s: probing the standby on {nxt.url}")
 
     def _end_probe(self, why) -> None:
         p, self._probe = self._probe, None
@@ -3361,7 +3361,7 @@ class _RelayedTrack(FanoutTrack):
             UPSTREAM_HOLD_S, self._hold_expired, key)
         logger.info(f"RELAY: upstream {track_text(key)} lost: {len(self.downstream)} "
                     f"subscriber(s) with a delivery timeout held up to "
-                    f"{UPSTREAM_HOLD_S:g}s for an origin, {ended} without "
+                    f"{UPSTREAM_HOLD_S:g} s for an origin, {ended} without "
                     f"one ended")
         for up in _dialled():
             if _session_live(up):
@@ -3393,7 +3393,7 @@ class _RelayedTrack(FanoutTrack):
         if self._closed or self._finished:
             return
         logger.info(f"RELAY: upstream {track_text(key)} not back in "
-                    f"{UPSTREAM_HOLD_S:g}s: ending the track")
+                    f"{UPSTREAM_HOLD_S:g} s: ending the track")
         status = SubscribeDoneCode.INTERNAL_ERROR
         if self.task is None and not self.attaching:
             self.finish(status_code=status, reason="upstream lost")
@@ -5870,7 +5870,7 @@ async def _subscribe_publishers(entry):
                                            PUBLISH_WAIT_S)
                 except asyncio.TimeoutError:
                     logger.info(f"RELAY: no PUBLISH of {track_text(key)} within "
-                                f"{PUBLISH_WAIT_S}s of the refusal")
+                                f"{PUBLISH_WAIT_S} s of the refusal")
             continue
         _tell_admission(pub, "note_published")
         if entry.fut.done():
@@ -6636,7 +6636,7 @@ async def _take_live_largest(track, reply, paused_at=None,
         ok = await asyncio.wait_for(reply, RESUME_REPLY_S)
     except TimeoutError:
         logger.warning(f"RELAY: resume {track_text(track.key)}: no REQUEST_OK "
-                       f"within {RESUME_REPLY_S:g}s; answering with the "
+                       f"within {RESUME_REPLY_S:g} s; answering with the "
                        f"cached Largest {track.largest}")
         return
     except MOQTRequestError as e:
@@ -6701,7 +6701,7 @@ def _pause_upstream(track) -> None:
     track.pause_reply = asyncio.ensure_future(
         _take_pause_largest(track, reply))
     logger.info(f"RELAY: paused {track_text(track.key)} upstream, no forwarding "
-                f"subscriber for {_pause_after:g}s: REQUEST_UPDATE "
+                f"subscriber for {_pause_after:g} s: REQUEST_UPDATE "
                 f"forward=0 request {rid}")
 
 
@@ -7025,7 +7025,7 @@ async def _serve_fill(track, d, request_id, fill, rng,
             await session.serve_fetch(
                 request_id, served, group_order=order, place=place,
                 stream_priority=None if band is None else band(),
-                delivery_timeout=timeout)
+                delivery_timeout_ms=round(timeout * 1000) if timeout else None)
         finally:
             if hold is not None:
                 hold(holder, None)
@@ -7421,7 +7421,7 @@ async def _relay_subscribe(session, msg):
     rendezvous_s = _rendezvous_s(session, msg)
     wait_s = rendezvous_s or _startup_hold_s()
     if wait_s and not _publisher_known(ns, msg.track_name):
-        logger.debug("RELAY: subscribe %s track=%s held up to %.3fs for "
+        logger.debug("RELAY: subscribe %s track=%s held up to %.3f s for "
                      "a publisher%s", _Lazy(ns_text, ns),
                      _Lazy(name_text, msg.track_name), wait_s,
                      "" if rendezvous_s else " (startup hold)")
@@ -7593,15 +7593,16 @@ def parse_args(argv=None):
                              "subscriptions across the gap; those without "
                              "one are ended with TOO_FAR_BEHIND. Default: "
                              "off, the track ends for its subscribers")
-    parser.add_argument("--watchdog", type=float, default=0, metavar="SEC",
+    parser.add_argument("--watchdog", type=float, default=0,
+                        metavar="SECONDS",
                         help="Exit, for a supervisor to restart, when the "
-                             "event loop stalls for SEC seconds or "
+                             "event loop stalls for SECONDS or "
                              f"{WATCHDOG_MISSES} self-probes in a row fail "
                              "(a child process relays one object over "
-                             "loopback every SEC seconds; it presents "
+                             "loopback every SECONDS; it presents "
                              "--client-cert, which --client-ca must accept). "
                              "0 = off (default).")
-    parser.add_argument("--stall-trace", type=float, default=0, metavar="MS",
+    parser.add_argument("--stall-trace", type=int, default=0, metavar="MS",
                         help="Log the event loop thread's Python stack when "
                              "the loop has not run for MS milliseconds, and "
                              "the stall's length when it ends. 0 = off "
@@ -7619,10 +7620,10 @@ def parse_args(argv=None):
                              "dashboard shows its MSF format before anyone "
                              "plays it. Skips namespaces starting moq-test.")
     parser.add_argument("--pause-after", type=float, default=PAUSE_AFTER_S,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="Pause a track upstream (Forward State 0) once "
-                             "no subscriber has forwarded it for SEC "
-                             "seconds; the next subscriber resumes it. "
+                             "no subscriber has forwarded it for SECONDS; "
+                             "the next subscriber resumes it. "
                              "--active-tracks matches keep flowing, and with "
                              "--catalog-probe so does the catalog of a "
                              "broadcast announced or published to this relay. "
@@ -7638,8 +7639,8 @@ def parse_args(argv=None):
                              "PUBLISHed with FORWARD 0 waits for its first "
                              "forwarding subscriber. Repeat for several.")
     parser.add_argument("--startup-hold", type=float,
-                        default=STARTUP_HOLD_S, metavar="SEC",
-                        help="For SEC seconds after start, hold a SUBSCRIBE "
+                        default=STARTUP_HOLD_S, metavar="SECONDS",
+                        help="For SECONDS after start, hold a SUBSCRIBE "
                              "for a track no publisher serves until one "
                              "does, then refuse it as usual, so viewers "
                              "reconnecting after a restart before their "
@@ -7655,10 +7656,13 @@ def parse_args(argv=None):
                              "a JSON report about that session only every "
                              "--session-analytics-interval. Default: off")
     parser.add_argument("--session-analytics-interval", type=float,
-                        default=_session_analytics_interval, metavar="SEC",
+                        default=_session_analytics_interval_s,
+                        metavar="SECONDS",
                         help="--session-analytics: seconds between "
-                             "reports, at least 1. Default: "
-                             f"{_session_analytics_interval:g}")
+                             "reports. 1 or more suits most relays: each "
+                             "report costs the relay per session, and under "
+                             "load it reports less often on its own. "
+                             f"Default: {_session_analytics_interval_s:g}")
     parser.add_argument("--session-analytics-sets",
                         choices=("minimal", "full"),
                         default=_session_analytics_sets,
@@ -7719,8 +7723,8 @@ def parse_args(argv=None):
                              "only). Default: empty, peers reconnect to "
                              "the same address")
     parser.add_argument("--drain-timeout", type=float, default=None,
-                        metavar="SEC",
-                        help="On SIGTERM or SIGINT, wait up to SEC seconds "
+                        metavar="SECONDS",
+                        help="On SIGTERM or SIGINT, wait up to SECONDS "
                              "after GOAWAY for sessions to leave before "
                              "exiting; GOAWAY's Timeout carries it. "
                              f"Default: {DRAIN_TIMEOUT_S:g} with "
@@ -7745,7 +7749,7 @@ def parse_args(argv=None):
                              "&host=H&port=P[&metric=M] changes its peers")
     parser.add_argument("--status-dir", type=str, default=None, metavar="DIR",
                         help="Write DIR/status.json every "
-                             f"{STATUS_INTERVAL_S:g}s for the dashboard: "
+                             f"{STATUS_INTERVAL_S:g} s for the dashboard: "
                              "namespaces, tracks, subscribers, bandwidth, "
                              "host metrics. Also DIR/sessions.json (mode "
                              "0640), each session with its session_uid: "
@@ -7772,10 +7776,10 @@ def parse_args(argv=None):
                              "log lines sent; off sends events only. "
                              "Default: info")
     parser.add_argument("--otlp-stats-interval", type=float, default=5.0,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="--otlp: send a Metric Report of the relay, "
-                             "its tracks and its sessions every SEC "
-                             "seconds; 0 = never. Default: 5")
+                             "its tracks and its sessions every SECONDS; "
+                             "0 = never. Default: 5")
     parser.add_argument("--otlp-client-address", default="prefix",
                         choices=("full", "prefix", "none"),
                         help="--otlp, --records-file: client addresses in "
@@ -7880,7 +7884,7 @@ def parse_args(argv=None):
                              "refused with EXCESSIVE_LOAD. Default: "
                              f"{MAX_SUBSCRIPTIONS_PER_SESSION}")
     parser.add_argument("--idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout the relay offers, seconds; a "
                              "connection uses the lower of both ends'. "
                              "Default: aiopquic's, 30")
@@ -7918,7 +7922,7 @@ def parse_args(argv=None):
                              "fabric is on with --peer or --peer-port. "
                              f"Default with the fabric on: {MOQ_FABRIC_PORT}")
     parser.add_argument("--peer-idle-timeout", type=float, default=None,
-                        metavar="SEC",
+                        metavar="SECONDS",
                         help="QUIC idle timeout of the moq-fabric sessions, "
                              "seconds; a session uses the lower of both "
                              "ends', so a peer's loss is noticed within it. "
@@ -9108,7 +9112,7 @@ def _build_server(bind, port, cert, key, use_quic, draft, admission=None,
         serve = server.session_analytics = SessionAnalytics(
             sets=_session_view_sets,
             full=_session_analytics_sets == "full",
-            interval=_session_analytics_interval,
+            interval=_session_analytics_interval_s,
             datagrams=_session_analytics_delivery == "datagram",
             reporter_id=_analytics_reporter_id(port), relay=True,
             session_number=_analytics_session_number,
@@ -9173,8 +9177,8 @@ def _report_request() -> dict:
         from aiomoqt.media.analytics import CLIENT_SETS as sets
     slower = COLLECT_SLOWER if _analytics_level else 1
     return {"metricSets": list(sets),
-            "reportInterval": int(_session_analytics_interval * 1000
-                                  * slower)}
+            "reportInterval": round(_session_analytics_interval_s * 1000
+                                    * slower)}
 
 
 def _metric_sets(text: str) -> tuple:
@@ -10107,7 +10111,7 @@ def _view_feed_ended(track, session, rid, code, reason) -> None:
 class _Status:
     """The dashboard's status.json, rewritten every STATUS_INTERVAL_S, and
     platform.json, every PLATFORM_INTERVAL_S; and sessions.json, not for
-    the dashboard, every SESSIONS_INTERVAL_S."""
+    the dashboard, every SESSIONS_EVERY status writes."""
 
     def __init__(self, path: str, relay: dict, handles=()) -> None:
         self.path = path
@@ -10147,7 +10151,8 @@ class _Status:
         self._stalled_share = None
         self._late_seen = (0, 0)
         self._last = None
-        self._platform_due = self._sessions_due = 0.0
+        self._platform_due = 0.0
+        self._writes = 0
 
     async def run(self) -> None:
         """Drive the relay's sampler, writing after each sample."""
@@ -10158,6 +10163,7 @@ class _Status:
         await sampler.run(self._write)
 
     async def _write(self, sample) -> None:
+        writes, self._writes = self._writes, self._writes + 1
         try:
             now = sample.t
             _prune_catalogs()
@@ -10170,14 +10176,14 @@ class _Status:
                 self._platform_due = now + PLATFORM_INTERVAL_S
                 await asyncio.to_thread(relay_status.write_json_atomic,
                                         self.platform_path, self.platform)
-            if now >= self._sessions_due:
-                self._sessions_due = now + SESSIONS_INTERVAL_S
+            if writes % SESSIONS_EVERY == 0:
                 rows = await _session_rows(sample)
                 await asyncio.to_thread(
                     relay_status.write_sessions, self.sessions_path,
                     {"generated": time.time(),
                      "started": self.relay["started"],
-                     "interval_s": SESSIONS_INTERVAL_S}, rows)
+                     "interval_s": SESSIONS_EVERY * STATUS_INTERVAL_S},
+                    rows)
         except Exception:
             logger.warning("RELAY: status write failed", exc_info=True)
 
@@ -10300,7 +10306,7 @@ class _Status:
                                else round((up + down) / 2, 1)),
                 "largest": list(t.largest) if t.largest else None,
                 "cache_groups": t.cache_groups,
-                "cache_seconds": t.cache_seconds,
+                "cache_s": t.cache_s,
                 "cache_bytes": t.cache_bytes,
                 "state": _track_state(t, t.bytes_in > p_in),
                 "active": t.active,
@@ -12153,11 +12159,12 @@ async def _start_fabric(*, peers=(), port=MOQ_FABRIC_PORT, bind=None,
 
 
 def _peer_idle_kw(idle) -> dict:
-    """FabricNode idle_timeout and keepalive for --peer-idle-timeout."""
+    """FabricNode idle_timeout and keep_alive_interval for
+    --peer-idle-timeout."""
     if idle is None:
         return {}
     return {"idle_timeout": idle,
-            "keepalive": min(FABRIC_KEEPALIVE_S, idle / 3)}
+            "keep_alive_interval": min(FABRIC_KEEPALIVE_S, idle / 3)}
 
 
 async def _stop_fabric() -> None:
@@ -12220,12 +12227,12 @@ def _sent_fields(d) -> dict:
             "largest_sent": list(d.largest_sent) if d.largest_sent else None}
 
 
-# GET /sessions: path_quality() fields, in picoquic's units (µs, bytes,
-# bytes/s, packets).
-_PATH_QUALITY_KEYS = ("rtt", "rtt_min", "rtt_max", "cwin", "bytes_in_transit",
-                      "pacing_rate", "sent", "lost", "timer_losses",
-                      "spurious_losses", "bytes_sent", "bytes_received",
-                      "cc_state", "cc_param")
+# GET /sessions: path_quality() fields in picoquic's units (bytes, bytes/s,
+# packets), and its µs RTTs in ms as rtt_ms, rtt_min_ms and rtt_max_ms.
+_PATH_QUALITY_RTTS = ("rtt", "rtt_min", "rtt_max")
+_PATH_QUALITY_KEYS = ("cwin", "bytes_in_transit", "pacing_rate", "sent",
+                      "lost", "timer_losses", "spurious_losses",
+                      "bytes_sent", "bytes_received", "cc_state", "cc_param")
 
 
 def _sessions_report() -> dict:
@@ -12252,6 +12259,8 @@ def _sessions_report() -> dict:
         pq = _path_quality(s)
         row = {"id": info["id"], "addr": relay_status.display_addr(_addr_of(s)),
                "transport": _transport(s), "draft": _draft(s),
+               **{f"{k}_ms": round(pq[k] / 1000, 1) if pq.get(k) else None
+                  for k in _PATH_QUALITY_RTTS},
                **{k: pq.get(k) for k in _PATH_QUALITY_KEYS}}
         if _trace_subscribers:
             row["subscriptions"] = subs.get(id(s), [])
@@ -12442,7 +12451,7 @@ class _Drain:
                     srv.refuse(s)
         logger.info(f"RELAY: draining {len(self.held)} sessions on {why}, "
                     f"GOAWAY {'to ' + self.uri if self.uri else 'to this address'}"
-                    f", up to {self.timeout:g}s")
+                    f", up to {self.timeout:g} s")
         for s in list(self.held):
             s._moqt_session_closed.add_done_callback(partial(self._left, s))
             self._send_away(s, self.timeout)
@@ -12459,7 +12468,7 @@ class _Drain:
         try:
             session.drain()
             if not session._goaway_sent:
-                session.goaway(self.uri, timeout=int(timeout * 1000))
+                session.goaway(self.uri, timeout=timeout)
         except Exception:
             logger.debug("RELAY: GOAWAY failed", exc_info=True)
 
@@ -12607,13 +12616,17 @@ def _drain_op(method: str, body: bytes) -> tuple[str, dict]:
 
 def _take_session_analytics(args) -> None:
     """--session-analytics and its settings, for _build_server."""
-    global _session_analytics, _session_analytics_interval
+    global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval < 1:
-        sys.exit("error: --session-analytics-interval must be at least 1")
+    from aiomoqt.media.analytics import report_interval_ms
+    try:
+        report_interval_ms(args.session_analytics_interval)
+    except ValueError:
+        sys.exit("error: --session-analytics-interval must be finite, "
+                 "1 ms or more (rounded to whole ms)")
     _session_analytics = args.session_analytics
-    _session_analytics_interval = args.session_analytics_interval
+    _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets
     _session_analytics_delivery = args.session_analytics_delivery
     _collect_sets = args.collect_session_analytics_sets
@@ -12858,8 +12871,8 @@ async def main():
         print(f"Listening on {_listen_desc(args.bind)}, UDP port {port} "
               f"({label}, draft-{args.draft})", file=sys.stderr)
     if args.watchdog > 0:
-        print(f"Watchdog: self-probe every {args.watchdog:g}s, exit after "
-              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g}s stall",
+        print(f"Watchdog: self-probe every {args.watchdog:g} s, exit after "
+              f"{WATCHDOG_MISSES} misses or a {args.watchdog:g} s stall",
               file=sys.stderr)
 
     # SIGTERM or SIGINT drains; a second one exits at once.

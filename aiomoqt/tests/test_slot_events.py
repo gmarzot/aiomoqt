@@ -1,8 +1,7 @@
 """A load-tool viewer slot (_slot_supervisor) waits for events, not on a
 timer: subscribed, or idle after the relay ends its track, it does
-nothing; a flag raised with wake_slot(), the too-far-behind check, its
-track's end and stop each act at once; a lost session redials after the
-back-off."""
+nothing; a flag raised with wake_slot(), its track's end and stop each
+act at once; a lost session redials after the back-off."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -113,32 +112,6 @@ async def test_a_subscribed_slot_waits_once_and_stops_at_once(monkeypatch):
     assert rig.waits == 1, 'woken with nothing to do'
     assert await rig.close() < PROMPT_S
     assert len(rig.dials) == 1 and not state['active']
-
-
-async def test_a_resubscribe_raised_with_wake_slot_acts_at_once(monkeypatch):
-    rig = _Rig(monkeypatch)
-    state = rig.start()
-    await _until(lambda: state['active'] and rig.waits)
-    t0 = time.monotonic()
-    workers.wake_slot(state, 'resubscribe')
-    t1 = await _until(lambda: len(rig.subscribes) == 2 and state['active'])
-    assert t1 - t0 < PROMPT_S
-    assert state['resubscribed'] == 1 and len(rig.dials) == 1
-    await rig.close()
-
-
-async def test_the_too_far_behind_check_wakes_the_slot(monkeypatch):
-    rig = _Rig(monkeypatch)
-    state = rig.start()
-    await _until(lambda: state['active'] and rig.waits)
-    assert workers.slot_too_far_behind(state, 900.0, 100.0, 500.0)
-    assert len(rig.subscribes) == 1
-    t0 = time.monotonic()
-    workers.slot_too_far_behind(state, 900.0, 100.0 + workers.RESUBSCRIBE_AFTER_S,
-                                500.0)
-    t1 = await _until(lambda: state['resubscribed'] == 1 and state['active'])
-    assert t1 - t0 < PROMPT_S and len(rig.dials) == 1
-    await rig.close()
 
 
 async def test_a_cycle_redials_at_once(monkeypatch):

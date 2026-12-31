@@ -59,10 +59,10 @@ logger = logging.getLogger("relay-probe")
 # container deployments keep working; the CLI parser in __main__
 # rebinds these from argparse defaults when the module is invoked
 # directly, giving CLI-over-env precedence.
-PROBE_TIMEOUT = int(os.getenv("PROBE_TIMEOUT", "8"))
+PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "8"))
 # PROBE_INTERVAL controls looping: 0 = probe once and exit, >0 = loop every
 # N seconds.
-PROBE_INTERVAL = int(os.getenv("PROBE_INTERVAL", "0"))
+PROBE_INTERVAL = float(os.getenv("PROBE_INTERVAL", "0"))
 RELAYS_FILE = os.getenv("RELAYS_FILE", "/app/relays.json")
 OUTPUT_FILE = os.getenv("OUTPUT_FILE", "/output/relay-status.json")
 # TLS certificate verification default for every probe; -k / --insecure
@@ -122,7 +122,8 @@ async def probe_version(host, port, path, use_quic, supported_drafts,
         )
         async with asyncio.timeout(PROBE_TIMEOUT):
             async with client.connect() as session:
-                await session.client_session_init(timeout=PROBE_TIMEOUT - 1)
+                await session.client_session_init(
+                    timeout=max(PROBE_TIMEOUT - 1, PROBE_TIMEOUT / 2))
                 draft = session.negotiated_draft
                 result["live"] = True
                 result["draft"] = draft
@@ -243,7 +244,7 @@ async def probe_all(relays, last_probed, cached_results):
             to_probe.append(relay)
         else:
             remaining = int(interval - elapsed)
-            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining}s")
+            logger.debug(f"PROBE: skipping {rid}: next probe in {remaining} s")
             skipped.append(relay)
 
     if to_probe:
@@ -312,7 +313,7 @@ async def run_loop():
         if PROBE_INTERVAL <= 0:
             break  # interval 0 = probe once and exit
 
-        logger.info(f"PROBE: next probe in {PROBE_INTERVAL}s")
+        logger.info(f"PROBE: next probe in {PROBE_INTERVAL:g} s")
         await asyncio.sleep(PROBE_INTERVAL)
 
 
@@ -343,13 +344,13 @@ def parse_args(argv=None):
         help=f"status JSON output path (env: OUTPUT_FILE; "
              f"default: {OUTPUT_FILE!r})")
     p.add_argument(
-        "--timeout", type=int, default=PROBE_TIMEOUT, metavar="SEC",
+        "--timeout", type=float, default=PROBE_TIMEOUT, metavar="SECONDS",
         help=f"per-probe handshake timeout (env: PROBE_TIMEOUT; "
-             f"default: {PROBE_TIMEOUT})")
+             f"default: {PROBE_TIMEOUT:g})")
     p.add_argument(
-        "--interval", type=int, default=PROBE_INTERVAL, metavar="SEC",
-        help=f"loop period: 0 = probe once and exit, >0 = loop every SEC "
-             f"(env: PROBE_INTERVAL; default: {PROBE_INTERVAL}).")
+        "--interval", type=float, default=PROBE_INTERVAL, metavar="SECONDS",
+        help=f"loop period: 0 = probe once and exit, >0 = loop every "
+             f"SECONDS (env: PROBE_INTERVAL; default: {PROBE_INTERVAL:g}).")
     p.add_argument(
         "--draft", default=None, metavar="SPEC",
         help="draft(s) to probe: a single draft (--draft 18) or a list "

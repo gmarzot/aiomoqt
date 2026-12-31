@@ -154,20 +154,29 @@ def test_report_request_flags(monkeypatch, capsys, tool):
     assert a.report_request is None
     a = _argv(monkeypatch, tool, url, '--session-analytics',
               '--session-analytics-request', 'transport, subscription',
-              '--session-analytics-request-interval', '4000')
+              '--session-analytics-request-interval', '4')
     assert a.report_request == {'metricSets': ['transport', 'subscription'],
                                 'reportInterval': 4000}
     a = _argv(monkeypatch, tool, url, '--session-analytics',
-              '--session-analytics-request-interval', '600')
-    assert a.report_request == {'reportInterval': 600}
+              '--session-analytics-request-interval', '0.1')
+    assert a.report_request == {'reportInterval': 100}
     for argv, error in (
             (['--session-analytics-request', 'transport'],
              '--session-analytics-request needs --session-analytics'),
             (['--session-analytics', '--session-analytics-request', 'qoe'],
              '--session-analytics-request: unknown qoe'),
             (['--session-analytics',
-              '--session-analytics-request-interval', '499'],
-             '--session-analytics-request-interval: at least 500')):
+              '--session-analytics-request-interval', '0'],
+             '--session-analytics-request-interval: finite, 1 ms or more'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', '0.0004'],
+             '--session-analytics-request-interval: finite, 1 ms or more'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', 'nan'],
+             '--session-analytics-request-interval: finite, 1 ms or more'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', 'inf'],
+             '--session-analytics-request-interval: finite, 1 ms or more')):
         with pytest.raises(SystemExit):
             _argv(monkeypatch, tool, url, *argv)
         assert error in capsys.readouterr().err
@@ -511,7 +520,7 @@ async def test_sub_media_reports_on_each_catalog_track(monkeypatch,
     url, ns = _url(port, use_quic), f'two/{port}'
     pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '7',
                      '--stats', '0', '--pub-ns', '-N', ns,
-                     '--analytics-interval', '500')
+                     '--analytics-interval', '0.5')
     sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '-N', ns,
                      '--analyze', '-t', '5', '-i', '1', '--analytics',
                      'auto')
@@ -574,7 +583,7 @@ async def test_sub_media_follows_its_collection_points(monkeypatch, pki,
                 'analytics2': ('goaway', b.url, 2)}) as a:
         pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '8',
                          '--stats', '0', '--pub-ns', '-N', ns,
-                         '--analytics-interval', '500',
+                         '--analytics-interval', '0.5',
                          '--analytics-collector', a.url)
         sub_args = _argv(monkeypatch, 'sub_media', url, '--ca-file', ca,
                          '-N', ns, '--analyze', '-t', '6', '-i', '1',
@@ -622,7 +631,7 @@ async def test_pub_media_follows_its_relays_moves(monkeypatch, pki,
                 'a': ('goaway', b.url, 2)}) as a:
         args = _argv(monkeypatch, 'pub_media', a.url, '--ca-file', ca,
                      '-t', '5', '--stats', '0', '-N', ns,
-                     '--analytics-interval', '500')
+                     '--analytics-interval', '0.5')
         await asyncio.wait_for(pub_media.run(args), 30)
     rid = reporters[0].reporter_id
     at_a, at_b = a.reports[(f'{ns}/moved', 'a')], b.reports[(f'{ns}/moved',
@@ -723,7 +732,7 @@ async def test_media_tools_ask_for_the_relays_sets(monkeypatch, use_quic,
     extra = ['--session-analytics']
     if flag:
         extra += ['--session-analytics-request', 'transport,requests',
-                  '--session-analytics-request-interval', '1000']
+                  '--session-analytics-request-interval', '1']
     with Collector() as c:
         async with _relay(c, monkeypatch, use_quic, serve=True, mode=PUBLISH,
                           interval=0.5) as (_, connect):
@@ -1233,7 +1242,7 @@ async def test_media_tools_report_where_the_relay_asks(monkeypatch, pki,
                                  '22', '-t', '7', '--stats', '0', '--pub-ns',
                                  '-N', ns, '--session-analytics',
                                  '--analytics-collector', b.url,
-                                 '--analytics-interval', '500', *allow)
+                                 '--analytics-interval', '0.5', *allow)
                 sub_args = _argv(monkeypatch, 'sub_media', url, '--draft',
                                  '22', '-N', ns, '--analyze', '-t', '5',
                                  '-i', '1', '--session-analytics',

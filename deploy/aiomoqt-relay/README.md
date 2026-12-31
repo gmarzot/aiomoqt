@@ -247,7 +247,7 @@ p90 viewer backlog in time at the track's rate.
 `max-queue-age`, 5000 ms by default, keeps a viewer that close to live, counting what its QUIC
 streams still hold. A viewer with no delivery timeout loses nothing: once its oldest unsent live
 object is that old, its subscription ends with PUBLISH_DONE TOO_FAR_BEHIND, and a player may subscribe again at
-the live edge (`sub_media --resubscribe` does). A viewer with a delivery timeout is shed instead:
+the live edge (`sub_media --on-done resubscribe` does). A viewer with a delivery timeout is shed instead:
 past its deadline (its OBJECT_DELIVERY_TIMEOUT, else `max-queue-age`) the relay drops whole groups, their
 streams reset, and the viewer sees a freeze of up to one group. `status.json` reports shed data as
 `shed_bytes`; the dashboard shows it on the Drops tile.

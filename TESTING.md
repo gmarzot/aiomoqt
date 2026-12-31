@@ -90,7 +90,7 @@ Covers what pytest cannot reach: the tools, the multi-process paths, and the dra
 - **`relay-data`** — moq-interop-runner `data-subgroup-basic`: 3 groups × 5 objects through the relay on one subgroup stream per group; every object is checked for presence, subgroup, priority and payload bytes, and the downstream `PUBLISH_DONE` for `TRACK_ENDED` and its Stream Count.
 
 ### `bench` tier (manual dispatch only; not PR-gated)
-- **`loopback-adaptive-bench`** — ramps rate in steps, stops on loss / p99 latency growth / throughput shortfall, reports the last stable rate.
+- **`loopback-adaptive-bench`** — ramps rate in steps, stops on loss / p90 latency growth / throughput shortfall, reports the last stable rate.
 
 ---
 

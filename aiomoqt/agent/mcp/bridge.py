@@ -319,6 +319,7 @@ def parse_args(argv=None):
     p.add_argument('command', nargs='*', metavar='CMD',
                    help='The stdio MCP server to run, after --')
     p.add_argument('-t', '--duration', type=int, default=0,
+                   metavar='SECONDS',
                    help='Run time in seconds; 0 (default): no limit')
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')
@@ -348,7 +349,7 @@ async def main(argv=None) -> None:
     await stdio.start()
     bridge = Bridge(stdio)
     try:
-        catalog = await asyncio.wait_for(bridge.setup(), grid.SETUP_TIMEOUT)
+        catalog = await asyncio.wait_for(bridge.setup(), grid.SETUP_TIMEOUT_S)
         logger.info(f"MCP bridge: {len(catalog.get('tools', []))} tool(s), "
                     f"{len(catalog.get('prompts', []))} prompt(s)"
                     f"{' (legacy server)' if bridge.legacy else ''}")

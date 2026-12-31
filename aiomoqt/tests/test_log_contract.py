@@ -2,10 +2,13 @@
 outcome and close. Each control message logs at DEBUG once, where it
 crosses the wire; transport plumbing is DEBUG too. A MOQTServer
 quiet_peers session logs nothing below WARNING. Raw QUIC and
-WebTransport."""
+WebTransport. A duration in a log line has a space before its unit."""
+import ast
 import asyncio
 import contextlib
 import logging
+import pathlib
+import re
 
 import pytest
 
@@ -250,3 +253,56 @@ async def test_trace_shows_a_request_stream_fin_apart_from_its_length(
     assert [m for m in lines if m.endswith(" FIN")]
     assert [m for m in lines if not m.endswith(" FIN")
             and not m.endswith(" len: 0")]
+
+
+# -- duration text ------------------------------------------------------
+
+_PACKAGE = pathlib.Path(__file__).resolve().parents[1]
+_LOG_CALLS = {"debug", "info", "warning", "warn", "error", "critical",
+              "exception", "log"}
+_UNIT = r"(?:s|ms|us|µs)\b"
+_NUMBER_UNIT = re.compile(r"(?<![\w.%{])\d+(?:\.\d+)?" + _UNIT)
+_FIELD_UNIT = re.compile(r"\{[^{}]*\}" + _UNIT)
+_PERCENT_UNIT = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[dfgie]" + _UNIT)
+
+
+def _no_space_units(node):
+    """The "<number><unit>" spots in a log call's message expression."""
+    if isinstance(node, ast.JoinedStr):
+        prev = None
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                if (isinstance(prev, ast.FormattedValue)
+                        and re.match(_UNIT, v.value)):
+                    yield "{…}" + v.value.split()[0]
+                yield from _NUMBER_UNIT.findall(v.value)
+            prev = v
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield from _NUMBER_UNIT.findall(node.value)
+        yield from _PERCENT_UNIT.findall(node.value)
+        yield from _FIELD_UNIT.findall(node.value)
+    elif isinstance(node, ast.BinOp):
+        yield from _no_space_units(node.left)
+        yield from _no_space_units(node.right)
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+          and node.func.attr == "format"):
+        yield from _no_space_units(node.func.value)
+
+
+def test_log_durations_put_a_space_before_the_unit():
+    """A log line prints a duration as "5 s" or "250 ms", never "5s"."""
+    found = []
+    for path in sorted(_PACKAGE.rglob("*.py")):
+        if "tests" in path.relative_to(_PACKAGE).parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if not (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in _LOG_CALLS
+                    and "log" in ast.unparse(node.func.value).lower()):
+                continue
+            args = node.args[1:] if node.func.attr == "log" else node.args
+            for spot in _no_space_units(args[0]) if args else ():
+                found.append(f"{path.relative_to(_PACKAGE.parent)}:"
+                             f"{node.lineno}: {spot!r}")
+    assert not found, "\n".join(found)

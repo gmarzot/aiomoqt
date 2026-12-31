@@ -52,7 +52,7 @@ moq-fabric mesh), `moq-fabric-bench` (sends and measures a track through one),
 `aiomoqt-mcp-bridge` and `aiomoqt-mcp-connect` (MCP over MoQT, below). Others run as
 modules: `python -m aiomoqt.tools.pub_media` / `sub_media` (MSF media; `sub_media -Q/-W` listens
 for a publisher that dials it with `--pub-ns`, and takes it back when it redials after a lost session;
-`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--deadline MS` (default: the delivery timeout) makes each
+`--delivery-timeout MS` asks the publisher to drop what it can't deliver in time, and `--playout-deadline MS` (default: the delivery timeout) makes each
 mpeg2ts object (and each LOC object behind an `--ha` repair) due its media time plus MS on the
 receiver (`aiomoqt.media.order`, a gap skipped once an object behind it is due); `--ts --msfts` and
 `--ts-out` carry MPEG-TS as MSFTS, `--ts-playout` plays it out on its PCR, `--repair` FETCHes what
@@ -102,7 +102,7 @@ is refused. A client with `MOQTClient.session_analytics` that follows those repo
 asked; it sends no other `.session` PUBLISH. Its final report, every set ended, goes when a
 `MOQTClient.connect()` block exits normally; a session closed any other way sends it only after
 `await session.end_analytics()`. Its `session.report_request` (tools: `--session-analytics-request LIST`,
-`--session-analytics-request-interval MS`) asks for the relay's sets. A server request naming a collection
+`--session-analytics-request-interval SECONDS`) asks for the relay's sets. A server request naming a collection
 point (`connectionURI`) is followed only on a verified session, through `SessionAnalytics.collector` (the
 tools: within `--analytics-allow`), as are analytics-track moves to another URI; `pub_media` and
 `sub_media --ca-file FILE` set the CA they verify against. See `docs/session-analytics.md`.
@@ -167,6 +167,10 @@ SIGUSR1.
 
 ## Known traps
 
+- Time units: `timeout=` and `interval=` (and names ending in `_timeout`/`_interval`) are float
+  seconds, `session.goaway(timeout=)` included; other time keywords say their unit (`repair_ms`,
+  `delivery_timeout_ms`, `grace_s`). Draft-defined names keep the draft's ms
+  (`object_delivery_timeout`, `MOQTRequestError.retry_interval`). Tool flags show `MS` or `SECONDS`.
 - TLS: clients verify the relay's certificate by default. A self-signed relay needs `-k` /
   `verify_tls=False`; a private CA goes in `ca_file=`.
 - Mutual TLS: `MOQTServer(client_ca=)` refuses clients without a certificate it signed
@@ -230,7 +234,7 @@ SIGUSR1.
   is ended with TOO_FAR_BEHIND once its oldest unsent live object is `--max-queue-age`
   (5000 ms) old, or past 4 MiB with `--max-queue-age 0` or while the lanes are over
   `--cache-bytes` (to come back, set `SubscribedTrack.resubscribe`, or
-  `sub_media --resubscribe`; `--upstream-resubscribe` for the relay's own upstream
+  `sub_media --on-done resubscribe`; `--upstream-resubscribe` for the relay's own upstream
   subscriptions);
   cached objects past MAX_CACHE_DURATION are fetched upstream, not served. Its module docstring
   has the details.

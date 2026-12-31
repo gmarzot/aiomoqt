@@ -70,6 +70,15 @@ _DEFAULT_PUBLISHER_PRIORITY = 128
 CATALOG_FETCH_HISTORY = 64 << 10
 
 
+def set_delivery_timeout(track, ms: int):
+    """Give `track` the publisher delivery timeout `ms` (0: none), object
+    and subgroup alike, as its Track Properties carry it; returns it."""
+    if ms:
+        track.object_delivery_timeout = ms
+        track.subgroup_delivery_timeout = ms
+    return track
+
+
 def delivery_timeout_params(session, ms: int) -> Dict[int, int]:
     """SUBSCRIBE parameters asking for delivery timeout `ms` (0: none):
     DELIVERY_TIMEOUT, and from d18 SUBGROUP_DELIVERY_TIMEOUT too."""
@@ -533,13 +542,13 @@ class MediaSubscriber:
     on_catalog(catalog) fires on every independent catalog or applied
     delta; a closing one (isComplete, no tracks) sets isComplete on the
     current catalog, which keeps its tracks. `timestamp_errors` is each
-    media track's SubscribedTrack policy; `repair_s` each mpeg2ts track's FETCH repair
+    media track's SubscribedTrack policy; `repair_ms` each mpeg2ts track's FETCH repair
     budget (see MsftsTrackSubscriber). A media track's Track Properties are its
     subscriber's (`tracks[name]`); `properties(name)` is the merged view.
-    `delivery_timeout` (ms, 0 for none) goes in each media track's
-    SUBSCRIBE as its object and subgroup delivery timeouts; `deadline_ms`
-    (default `delivery_timeout`) is the budget of an mpeg2ts track's
-    receiver deadline (MediaOrder). With
+    `delivery_timeout_ms` (0 for none) goes in each media track's
+    SUBSCRIBE as its object and subgroup delivery timeouts;
+    `playout_deadline_ms` (default `delivery_timeout_ms`) is the budget of
+    an mpeg2ts track's receiver deadline (MediaOrder). With
     `feeds` the tracks it carries come through its relays instead of
     `session`, which then carries only the catalog: MsftsFeeds the
     mpeg2ts track, MediaFeeds every media track. With feeds of several
@@ -559,20 +568,22 @@ class MediaSubscriber:
                  discover: bool = False,
                  on_arrival: Optional[Callable] = None,
                  timestamp_errors: str = 'cancel',
-                 repair_s: float = 0.0,
+                 repair_ms: int = 0,
                  feeds: Optional[Union["MsftsFeeds", "MediaFeeds"]] = None,
-                 delivery_timeout: int = 0,
-                 deadline_ms: Optional[int] = None, fec: bool = False,
+                 delivery_timeout_ms: int = 0,
+                 playout_deadline_ms: Optional[int] = None,
+                 fec: bool = False,
                  resubscribe: bool = False):
         self.session = session
         self.namespace = namespace
         self.fec = fec
         self.resubscribe = resubscribe
         self.timestamp_errors = timestamp_errors
-        self.repair_s = repair_s
-        self.delivery_timeout = delivery_timeout
-        self.deadline_ms = (delivery_timeout if deadline_ms is None
-                            else deadline_ms)
+        self.repair_ms = repair_ms
+        self.delivery_timeout_ms = delivery_timeout_ms
+        self.playout_deadline_ms = (delivery_timeout_ms
+                                    if playout_deadline_ms is None
+                                    else playout_deadline_ms)
         self.feeds = feeds
         # Treat `namespace` as a prefix and resolve it to the namespace
         # actually being published under it (§9.4), so a subscriber can
@@ -860,8 +871,8 @@ class MediaSubscriber:
                 self.session, namespace, name, packet_size=ts.packet_size,
                 on_frame=on_frame, on_arrival=on_arrival,
                 timestamp_errors=self.timestamp_errors,
-                repair_s=self.repair_s,
-                deadline_s=self.deadline_ms / 1000, fill=True, **kw)
+                repair_s=self.repair_ms / 1000,
+                deadline_s=self.playout_deadline_ms / 1000, fill=True, **kw)
             sub.object_log = self.object_log
             if self.playout_ms:
                 sub.playout = True
@@ -889,7 +900,7 @@ class MediaSubscriber:
                 await self.feeds.attach(sub)
             else:
                 params = delivery_timeout_params(self.session,
-                                                 self.delivery_timeout)
+                                                 self.delivery_timeout_ms)
                 if (self.resubscribe
                         and not isinstance(sub, FecMsftsTrackSubscriber)):
                     sub.resubscribe = partial(sub.subscribe,
@@ -1591,7 +1602,7 @@ def _held_copy(msg):
 class MsftsFeeds:
     """One media track through several relays, delivered as one track's
     objects (`track`, see attach()): an MsftsTrackSubscriber, or a LOC,
-    CMAF or LOCMAF track through MediaFeeds, which `repair_s` repairs
+    CMAF or LOCMAF track through MediaFeeds, which `repair_ms` repairs
     as an mpeg2ts track repairs itself (_LocRepair).
 
     MERGE subscribes through every relay whose session is up and keeps
@@ -1602,7 +1613,7 @@ class MsftsFeeds:
     its open subgroups, groups skipped, and the head of a group joined
     partway. A repair the relay cannot serve (it never had the range)
     falls back to the other live relays. FAILOVER needs the track's
-    `repair_s`.
+    `repair_ms`.
 
     A relay is lost when its session goes (down()), when a subscription
     through it ends early, or when it delivers no object for its span
@@ -1614,10 +1625,10 @@ class MsftsFeeds:
     FAILOVER starts on the first if it is up by `wait_by` (LEAD_WAIT_S
     into attach() by default), else on the first one up.
     on_subscribed(session) runs as each subscription is made; `closed`
-    resolves when the track ends. `delivery_timeout` is as
-    MediaSubscriber's, sent in each subscription; `deadline_ms` (default
-    `delivery_timeout`) is the budget of a LOC, CMAF or LOCMAF track's
-    repair hold (_LocRepair).
+    resolves when the track ends. `delivery_timeout_ms` is as
+    MediaSubscriber's, sent in each subscription; `playout_deadline_ms`
+    (default `delivery_timeout_ms`) is the budget of a LOC, CMAF or LOCMAF
+    track's repair hold (_LocRepair).
 
     With `publisher_restarts`, a publisher that started the track again
     is taken from there (`restarts`): the track starts over at a
@@ -1638,11 +1649,11 @@ class MsftsFeeds:
     when no relay subscribes within `setup_timeout`."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
-                 repair_s: float = 0.0,
+                 repair_ms: int = 0,
                  on_lost: Optional[Callable] = None,
                  on_subscribed: Optional[Callable] = None,
-                 delivery_timeout: int = 0,
-                 deadline_ms: Optional[int] = None,
+                 delivery_timeout_ms: int = 0,
+                 playout_deadline_ms: Optional[int] = None,
                  publisher_restarts: bool = False,
                  retry_refused: bool = False,
                  resubscribe: bool = False):
@@ -1655,10 +1666,11 @@ class MsftsFeeds:
         self.restarts = 0
         self.feeds: Dict[Any, _Feed] = {k: _Feed(k) for k in keys}
         self.setup_timeout = setup_timeout
-        self.repair_s = repair_s
-        self.delivery_timeout = delivery_timeout
-        self.deadline_ms = (delivery_timeout if deadline_ms is None
-                            else deadline_ms)
+        self.repair_ms = repair_ms
+        self.delivery_timeout_ms = delivery_timeout_ms
+        self.playout_deadline_ms = (delivery_timeout_ms
+                                    if playout_deadline_ms is None
+                                    else playout_deadline_ms)
         self.on_lost = on_lost
         self.on_subscribed = on_subscribed
         self.track: Optional[Union[MsftsTrackSubscriber, _LocRepair]] = None
@@ -1783,8 +1795,8 @@ class MsftsFeeds:
                ) -> Union[MsftsTrackSubscriber, _LocRepair]:
         out: Union[MsftsTrackSubscriber, _LocRepair] = (
             track if isinstance(track, MsftsTrackSubscriber)
-            else _LocRepair(track, self.repair_s,
-                            self.deadline_ms / 1000))
+            else _LocRepair(track, self.repair_ms / 1000,
+                            self.playout_deadline_ms / 1000))
         self.track = out
         out.on_end = self._chain_end(out.on_end)
         out.repair_sources = self._repair_sources
@@ -1896,7 +1908,7 @@ class MsftsFeeds:
         f.sub = sub
         try:
             await sub.subscribe(parameters=delivery_timeout_params(
-                session, self.delivery_timeout))
+                session, self.delivery_timeout_ms))
         except Exception as e:
             f.subscribing = False
             if f.sub is sub:
@@ -2324,17 +2336,17 @@ class MediaFeeds:
     MsftsFeeds per track over the same relay sessions, which up() and
     down() reach all of. A track losing a relay calls on_lost(key);
     on_subscribed(session) runs as each subscription is made; `closed`
-    resolves once every track has ended. `repair_s` is the FETCH budget
+    resolves once every track has ended. `repair_ms` is the FETCH budget
     of the tracks that do not repair themselves (all but mpeg2ts);
-    `delivery_timeout`, `deadline_ms`, `publisher_restarts`,
+    `delivery_timeout_ms`, `playout_deadline_ms`, `publisher_restarts`,
     `retry_refused` and `resubscribe` are as MsftsFeeds'."""
 
     def __init__(self, mode: str, keys, *, setup_timeout: float = 30.0,
-                 repair_s: float = 0.0,
+                 repair_ms: int = 0,
                  on_lost: Optional[Callable] = None,
                  on_subscribed: Optional[Callable] = None,
-                 delivery_timeout: int = 0,
-                 deadline_ms: Optional[int] = None,
+                 delivery_timeout_ms: int = 0,
+                 playout_deadline_ms: Optional[int] = None,
                  publisher_restarts: bool = False,
                  retry_refused: bool = False,
                  resubscribe: bool = False):
@@ -2346,9 +2358,9 @@ class MediaFeeds:
                                          for k in self.keys}
         self.tracks: Dict[str, MsftsFeeds] = {}
         self.setup_timeout = setup_timeout
-        self.repair_s = repair_s
-        self.delivery_timeout = delivery_timeout
-        self.deadline_ms = deadline_ms
+        self.repair_ms = repair_ms
+        self.delivery_timeout_ms = delivery_timeout_ms
+        self.playout_deadline_ms = playout_deadline_ms
         self.publisher_restarts = publisher_restarts
         self.retry_refused = retry_refused
         self.resubscribe = resubscribe
@@ -2400,10 +2412,10 @@ class MediaFeeds:
     def _track_feeds(self) -> MsftsFeeds:
         return MsftsFeeds(self.mode, self.keys,
                           setup_timeout=self.setup_timeout,
-                          repair_s=self.repair_s, on_lost=self._lost,
+                          repair_ms=self.repair_ms, on_lost=self._lost,
                           on_subscribed=self._subscribed,
-                          delivery_timeout=self.delivery_timeout,
-                          deadline_ms=self.deadline_ms,
+                          delivery_timeout_ms=self.delivery_timeout_ms,
+                          playout_deadline_ms=self.playout_deadline_ms,
                           publisher_restarts=self.publisher_restarts,
                           retry_refused=self.retry_refused,
                           resubscribe=self.resubscribe)

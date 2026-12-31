@@ -104,7 +104,8 @@ from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time, prft_box
 from aiomoqt.media.ingest import INSTALL_HINT, RENDITIONS, Ingest
 from aiomoqt.media.loc import LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG
 from aiomoqt.media import analytics, fec, msfts
-from aiomoqt.media.broadcast import FEC_BLOCK_SPAN_S, FecMsftsTrackPublisher
+from aiomoqt.media.broadcast import (FEC_BLOCK_SPAN_S, FecMsftsTrackPublisher,
+                                     set_delivery_timeout)
 from aiomoqt.media.locmaf import LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS
 from aiomoqt.media.mpegts import TsCadence, TsDemuxer, TsRates
 from aiomoqt.media.timeline import (
@@ -218,7 +219,10 @@ def parse_args():
                              'catalog initDataList. Packets go out as they '
                              'arrive, no pacing. A PSI change to the program '
                              'number, or from one program to several or '
-                             'back, ends the track and publishes the next.')
+                             'back, ends the track and publishes the next. '
+                             'Until a subscriber takes the track, its '
+                             'objects are held, those older than '
+                             '--delivery-timeout (else 2 s) dropped.')
     parser.add_argument('--msfts-track', metavar='NAME', default=None,
                         help='With --msfts: the track name, as given (-T '
                              'does not apply). NAME and NAME.timeline are '
@@ -239,9 +243,9 @@ def parse_args():
                              f'object (default: {msfts.DEFAULT_PACKETS}, '
                              '1316 bytes)')
     parser.add_argument('--msfts-subgroup-ms', type=int, default=0,
-                        metavar='N',
+                        metavar='MS',
                         help='With --msfts: start a new subgroup, on its '
-                             'own stream, every N ms of PCR time within a '
+                             'own stream, every MS of PCR time within a '
                              'group, at an object boundary; its Subgroup '
                              'ID is its first Object ID. A delivery '
                              'timeout or a reset then loses that subgroup, '
@@ -315,11 +319,7 @@ def parse_args():
                         metavar='MS',
                         help='Catalog targetLatency (msf-01 §5.2.8) — '
                              'players size their playout buffer from it')
-    parser.add_argument('--delivery-timeout', type=int, default=0,
-                        metavar='MS',
-                        help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT of every '
-                             'media track, as Track Properties (MOQT §8); '
-                             '0 sets none. Default: 0')
+    _cli.add_publisher_delivery_timeout(parser)
     parser.add_argument('--loc01-compat', action='store_true',
                         help='Also emit timestamps under loc-01\'s '
                              'property id 0x02 for players not yet on '
@@ -396,13 +396,14 @@ def parse_args():
                              'the Object Property. cmaf and locmaf: '
                              'catalog only.')
     parser.add_argument('--catalog-interval', type=float, default=1.0,
-                        metavar='SECS',
+                        metavar='SECONDS',
                         help='Re-emit the full catalog as a new group every '
-                             'SECS seconds so later viewers can join (0 = '
+                             'SECONDS so later viewers can join (0 = '
                              'once at start; default: 1)')
-    parser.add_argument('--stats', type=float, default=5.0, metavar='SECS',
-                        help='Print per-track publish metrics every SECS '
-                             'seconds (0 disables; default: 5)')
+    parser.add_argument('--stats', type=float, default=5.0,
+                        metavar='SECONDS',
+                        help='Print per-track publish metrics every SECONDS '
+                             '(0 disables; default: 5)')
     parser.add_argument('--reconnect', action='store_true',
                         help='Redial a lost relay 1, 2, 4 ... s apart (at '
                              'most 30 s) at the draft it negotiated, until '
@@ -502,8 +503,7 @@ def parse_args():
         parser.error('-t/--duration: seconds, or 0 for no limit')
     if args.duration == 0:
         args.duration = math.inf
-    if args.delivery_timeout < 0:
-        parser.error('--delivery-timeout: milliseconds, or 0 for none')
+    _cli.check_delivery_timeout(parser, args)
     if sum(bool(s) for s in (args.mp4, args.h264, args.ts, args.input)) > 1:
         parser.error('--mp4, --h264, --ts and --input are mutually exclusive')
     if is_udp_url(args.ts):
@@ -608,16 +608,12 @@ def parse_args():
     return args
 
 
-# --msfts-packets ceiling: objects under 1 MB.
-_MSFTS_MAX_PACKETS = 5000
-
-
 def _check_msfts(parser, args) -> None:
     """--msfts takes --ts and no option of the LOC, CMAF or mp4 paths."""
     if not args.ts:
         parser.error('--msfts needs --ts')
-    if not 1 <= args.msfts_packets <= _MSFTS_MAX_PACKETS:
-        parser.error(f'--msfts-packets must be 1-{_MSFTS_MAX_PACKETS}')
+    if args.msfts_packets < 1:
+        parser.error('--msfts-packets must be above 0')
     if args.msfts_track is not None:
         if args.trackname:
             parser.error('--msfts-track names the track: -T does not apply')
@@ -898,7 +894,7 @@ def _analytics_track(args) -> CatalogTrack:
     session."""
     return analytics.publish_track(
         _analytics_namespace(args), args.analytics_track,
-        args.analytics_interval, args.analytics_sets,
+        args.analytics_interval_ms, args.analytics_sets,
         args.analytics_collector)
 
 
@@ -1280,9 +1276,7 @@ class _Publisher(FanoutPublisher):
             m.next_group = first
 
     def add_track(self, track):
-        if self.delivery_timeout:
-            track.object_delivery_timeout = self.delivery_timeout
-            track.subgroup_delivery_timeout = self.delivery_timeout
+        set_delivery_timeout(track, self.delivery_timeout)
         track.group_base = self.group_base
         return super().add_track(track)
 
@@ -1394,7 +1388,7 @@ class _MsftsRun:
         explicit = _as_list(getattr(self.args, 'catalog_bitrate', None))
         entry = self.packager.catalog_track(
             self.name, bitrate=explicit[0] if explicit else None,
-            target_latency=self.args.target_latency)
+            target_latency_ms=self.args.target_latency)
         tracks = [entry, timeline_track(timeline_name(self.name),
                                         [self.name])]
         cfg = self.fec
@@ -2579,7 +2573,7 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
                                 sources))
     r = analytics.AnalyticsReporter(
         ep.session, _analytics_namespace(args), 'publisher', collect,
-        track=args.analytics_track, interval_ms=args.analytics_interval,
+        track=args.analytics_track, interval_ms=args.analytics_interval_ms,
         reporter_id=ep.reporter_id, sequence=ep.sequence,
         simulated=args.simulate_player)
     try:
@@ -2590,7 +2584,7 @@ async def _start_analytics(ep, pub: FanoutPublisher, stats: dict,
         return
     r.on_moved = ep.analytics_moved
     ep.analytics = r
-    print(f"  analytics: {r.fqtn} every {args.analytics_interval} ms")
+    print(f"  analytics: {r.fqtn} every {args.analytics_interval:g} s")
 
 
 class _Served(NamedTuple):

@@ -187,6 +187,7 @@ def parse_args(argv=None):
                         'if missing; the same file keeps the same client '
                         'scope across runs. Default: a random client ID')
     p.add_argument('-t', '--duration', type=int, default=0,
+                   metavar='SECONDS',
                    help='Run time in seconds; 0 (default): no limit')
     p.add_argument('-d', '--debug', action='store_true',
                    help='Verbose logging')

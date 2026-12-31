@@ -420,7 +420,7 @@ async def test_published_tracks_subscription_sets_through_the_relay(
     url, ns = _url(port, use_quic), f'pt/{port}'
     args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft', '22', '-t',
                  '5', '--stats', '0', '-N', ns, '--mp4', clip, '--loop',
-                 '--analytics', '--analytics-interval', '500')
+                 '--analytics', '--analytics-interval', '0.5')
     srv, handle = await _serve(port, use_quic, 22)
 
     def subs(rep):

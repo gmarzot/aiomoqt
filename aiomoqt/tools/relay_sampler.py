@@ -187,7 +187,7 @@ class TrackRec(NamedTuple):
     fetch_upstream_bytes: int = 0
     largest: Optional[tuple] = None
     cache_groups: int = 0
-    cache_seconds: float = 0.0
+    cache_s: float = 0.0
     cache_bytes: int = 0
     feeds: tuple = ()               # FEED_KEYS rows
 

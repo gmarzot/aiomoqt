@@ -89,6 +89,13 @@ def test_report_shape_and_set_filter():
         'version': 'draft-00', 'reporter': {'id': '0123456789abcdef'},
         'generatedAt': 7, 'sequence': 0,
         'sets': [{'type': 'session', 'id': 'session:1', 'timestamp': 7}]}
+    # Any positive interval is kept; 0 would never wait.
+    assert AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                             lambda now: [], interval_ms=100).interval == 0.1
+    for bad in (0, -1, 0.5, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
+                              lambda now: [], interval_ms=bad)
     # Moved on: the same id, the sequence goes on; modelled values marked.
     r = AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
                           lambda now: [], reporter_id='0123456789abcdef',
@@ -1494,10 +1501,12 @@ def test_pub_media_flags(monkeypatch):
     assert _pub(monkeypatch, '--session-analytics').session_analytics
     assert _pub(monkeypatch, '--simulate-player').simulate_player
     assert (a.analytics_namespace, a.analytics_track, a.analytics_interval,
-            a.analytics_sets) == ('{ns}/analytics/%reporterId%', 'analytics', 2000,
-                                  analytics.VIEWER_SETS)
+            a.analytics_interval_ms, a.analytics_sets) == (
+        '{ns}/analytics/%reporterId%', 'analytics', 2.0, 2000,
+        analytics.VIEWER_SETS)
+    assert _pub(monkeypatch, '--analytics-interval', '0.1').analytics_interval_ms == 100
     a = _pub(monkeypatch, '--analytics-namespace', 'm/{ns}/%reporterId%/x',
-             '--analytics-track', 't', '--analytics-interval', '750',
+             '--analytics-track', 't', '--analytics-interval', '0.75',
              '--analytics-sets', 'transport, playback')
     assert a.analytics
     assert pub_media._analytics_track(a).to_dict() == {
@@ -1526,7 +1535,11 @@ def test_pub_media_asks_for_every_client_set(monkeypatch):
      '--analytics-namespace: must contain %reporterId%'),
     (['--analytics-namespace', '{ns}//%reporterId%'],
      '--analytics-namespace: empty namespace field'),
-    (['--analytics-interval', '499'], '--analytics-interval: at least 500'),
+    (['--analytics-interval', '0'], '--analytics-interval: finite, 1 ms or more'),
+    (['--analytics-interval', '-1'], '--analytics-interval: finite, 1 ms or more'),
+    (['--analytics-interval', '0.0004'], '--analytics-interval: finite, 1 ms or more'),
+    (['--analytics-interval', 'nan'], '--analytics-interval: finite, 1 ms or more'),
+    (['--analytics-interval', 'inf'], '--analytics-interval: finite, 1 ms or more'),
     (['--analytics-sets', 'transport,qoe'], '--analytics-sets: unknown qoe'),
     (['--analytics-sets', ','], '--analytics-sets: unknown list'),
 ])
@@ -1641,7 +1654,7 @@ async def _run_both(monkeypatch, reporters, port, use_quic, draft,
     url, ns = _url(port, use_quic), f'an/{port}'
     pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '--draft',
                      str(draft), '-t', '6', '--stats', '0', '--pub-ns',
-                     '-N', ns, '--analytics-interval', '500', *pub_extra)
+                     '-N', ns, '--analytics-interval', '0.5', *pub_extra)
     sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '--draft',
                      str(draft), '-N', ns, '--analyze', '-t', '4', '-i',
                      '1', '--analytics', 'auto', *sub_extra)
@@ -1731,7 +1744,7 @@ async def _publisher_reports(monkeypatch, reporters, use_quic, pub_extra,
     port = _procs.free_udp_port()
     url, ns = _url(port, use_quic), f'ms/{port}'
     args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '5', '--stats',
-                 '0', '--pub-ns', '-N', ns, '--analytics-interval', '500',
+                 '0', '--pub-ns', '-N', ns, '--analytics-interval', '0.5',
                  *pub_extra)
     srv, handle = await _serve(port, use_quic, 22)
     try:
@@ -1878,7 +1891,7 @@ async def test_simulated_playback_through_the_relay(monkeypatch, reporters,
     url, ns = _url(port, True), f'an/{port}'
     pub_args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '5',
                      '--stats', '0', '--pub-ns', '-N', ns, '--analytics',
-                     '--analytics-interval', '500')
+                     '--analytics-interval', '0.5')
     sub_args = _argv(monkeypatch, 'sub_media', url, '-k', '-N', ns, '-t',
                      '4', '--analytics', 'auto', '--simulate-player',
                      *(['--analyze', '-i', '1'] if analyze
@@ -1993,7 +2006,7 @@ async def test_hold_at_forward_state_0_and_resume(monkeypatch, reporters,
     port = _procs.free_udp_port()
     url, ns = _url(port, use_quic), f'hold/{port}'
     args = _argv(monkeypatch, 'pub_media', url, '-k', '-t', '9', '--stats',
-                 '0', '--pub-ns', '-N', ns, '--analytics-interval', '500')
+                 '0', '--pub-ns', '-N', ns, '--analytics-interval', '0.5')
     srv, handle = await _serve(port, use_quic, 22)
     try:
         pub = asyncio.ensure_future(pub_media.run(args))
@@ -2039,7 +2052,7 @@ async def test_reports_go_on_across_a_goaway_move(net, monkeypatch,  # noqa: F81
                   net.url('b'))
     net.run('pub', 'pub_media', net.url('hub'), '-k', '-N', 'go/on', '-t',
             '60', '--stats', '0', '--pub-ns', '--analytics',
-            '--analytics-interval', '500')
+            '--analytics-interval', '0.5')
     await net.until('pub', 'publishing')
     args = _argv(monkeypatch, 'sub_media', net.url('a'), '-k', '-N', 'go/on',
                  '--draft', '22', '--analyze', '-t', '14', '-i', '1',

@@ -274,7 +274,7 @@ def _timeouts(rig):
 async def test_each_tool_sends_the_delivery_timeout(use_quic, draft, tables,
                                                     monkeypatch, capsys):
     async with _Rig(use_quic, draft) as rig:
-        slot = _Slot(rig, delivery_timeout=300)
+        slot = _Slot(rig, delivery_timeout_ms=300)
         try:
             assert await _until(lambda: _timeouts(rig) == {(300, 300)})
         finally:
@@ -285,7 +285,7 @@ async def test_each_tool_sends_the_delivery_timeout(use_quic, draft, tables,
                     stats={"video": TrackStats(group_loss=True, shed=True)})
         task = asyncio.create_task(load_sim._slot_task(
             dict(namespace=_NS, tracknames=["video"], insecure=True,
-                 draft=draft, delivery_timeout=250),
+                 draft=draft, delivery_timeout_ms=250),
             parse_relay_url(rig.url), load, queue.Queue(), 0, 0, 0))
         try:
             assert await _until(lambda: _timeouts(rig) == {(250, 250)})
@@ -324,7 +324,7 @@ async def test_without_the_flag_no_delivery_timeout_goes_out(use_quic, tables):
 @_QUIC
 async def test_a_viewer_held_behind_counts_shed_not_lost(use_quic, tables):
     async with _Rig(use_quic, object_size=2000, rate=30) as rig:
-        slot = _Slot(rig, delivery_timeout=300)
+        slot = _Slot(rig, delivery_timeout_ms=300)
         try:
             assert await _until(lambda: slot.state['active']
                                 and slot.stats.total_objects > 10)
