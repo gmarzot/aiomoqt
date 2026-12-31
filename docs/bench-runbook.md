@@ -117,6 +117,19 @@ what subscribers share:
 - **`--step-subs` is also the ramp's step** in flow D: workers start and stop
   whole, so a larger batch packs more subscribers per process and moves the
   ramp in coarser steps.
+- **`--step-subs auto` sizes the workers itself.** A worker is one Python
+  thread and one picoquic thread, and its subscribers' delay stays flat while
+  the Python thread is under about half a core. Before the ramp the tool runs
+  one probe worker of the size the track's object rate and size suggest, reads
+  that thread's share of a core, stops the worker, and runs every worker at
+  the size that share puts at 0.5 of a core: a multiple of 10 from 50 up, at
+  most `--max-subs`, and large enough that `--max-subs` fit in no more workers
+  than half the host's CPUs. The banner and the summary give the size and the
+  probe's share. The probe joins at the run's own spacing, so it lasts the
+  worker's startup grace (8 s, longer for a large or slowly joined worker)
+  and a few seconds; without a usable share in 10 s more, the suggested size
+  is used and a WARNING says so. With any size, a worker whose Python thread
+  stays over 0.8 of a core gets one WARNING, and the summary counts them.
 - **`load_sim` runs a picoquic worker thread per subscriber,** so on a large
   audience the thread, process and task limits in HOST-TUNING.md §4 bind
   first.
@@ -419,7 +432,7 @@ Ramp knobs:
 
 | Flag | Meaning |
 |---|---|
-| `--step-subs` | subscribers per group, and the batch size: one worker process hosts a group |
+| `--step-subs` | subscribers per group, and the batch size: one worker process hosts a group. `auto`: chosen before the ramp from a probe worker (Load-host density) |
 | `-R` / `--ramp-rate` | new subscribers per second, added one `--step-subs` group at a time. Default: one group per `--interval` |
 | `--spread` | share of each group's slot, 0 to 1, its joins spread over. 1 (default) spaces joins evenly; 0 opens the group at once |
 | `--sub-filter` | `next-group-start` skips the current-group replay some relays do on `latest-object`, the default |

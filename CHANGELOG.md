@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- adaptive_bench `--mode subs --step-subs auto` picks the subscribers per worker process itself: one probe worker before the ramp, then every worker at the size that puts its Python thread at about 0.5 of a core (at most `--max-subs`, no more workers than half the host's CPUs); the banner and the summary give the size and the probe's share. With any `--step-subs`, a worker whose Python thread stays over 0.8 of a core gets one WARNING. A number is used as given, and the default is still 1.
 - `pub_media --ts FILE` on a regular file of 188-byte packets sends it at the pace of its PCR, as a live feed, and ends at its end; it read the file at disk speed and was done before a subscriber could join. `--no-pace` reads it at once, as before. `--loop` repeats the file with its PCR, PTS, DTS and continuity counters running on (a pass is as long as its video), so only the first pass is the file byte for byte; `--loop` with stdin, `udp://` or `srt://` is refused, where it was ignored. Those inputs and FIFOs are sent as they arrive, as before.
 - `python -m aiomoqt.examples.mcp_stdio_server --help` prints what the server is and exits; it waited on stdin.
 - pub_bench, sub_bench, adaptive_bench, loopback_bench and pub_server stop on SIGTERM as on Ctrl-C, so a run stopped by a supervisor or `timeout` keeps its output; sub_bench prints its results and pub_bench its totals on either, and sub_bench exits 1 when nothing arrived.

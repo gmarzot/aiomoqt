@@ -53,6 +53,7 @@ from aiomoqt.utils.certs import (REPO_CERTS_DIR, ensure_self_signed,
 from aiomoqt.utils.cli import endpoint_url
 from aiomoqt.utils.format import fmt_bps, fmt_ms, fmt_ms_signed
 from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
+from aiomoqt.utils.logger import get_logger
 from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  KEY_PRUNE_EVERY, KEY_REORDER_SLACK,
                                  note_clock_offset, send_time_us)
@@ -62,6 +63,7 @@ VIEWER_ANALYTICS = ("pub", "sub", "both")
 ANALYTICS_SUB = ("sub", "both")
 ANALYTICS_PUB = ("pub", "both")
 
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Load config: pinned axes, ramp aggregate bitrate
@@ -576,6 +578,72 @@ def _apportion(b: int, counts: dict, capped: bool = True) -> dict:
     return out
 
 
+# --step-subs auto. A worker's Python thread spends about OBJECT_COST_US per
+# object plus PACKET_COST_US per packet of it; workers are sized for
+# CPU_TARGET_SHARE of a core on that thread, where delay is still flat, and
+# one at over CPU_WARN_SHARE for CPU_WARN_REPORTS reports running is warned of.
+OBJECT_COST_US = 45.0
+PACKET_COST_US = 3.3
+PACKET_PAYLOAD_B = 1200
+CPU_TARGET_SHARE = 0.5
+CPU_WARN_SHARE = 0.8
+CPU_WARN_REPORTS = 5
+# Seconds a probe worker gets past its startup grace to report its share.
+PROBE_WAIT_S = 10.0
+
+
+def step_subs_estimate(obj_rate: float, mean_bytes: float, max_subs: int,
+                       side_tracks: tuple = ()) -> int:
+    """Subscribers whose objects take CPU_TARGET_SHARE of a core on one
+    worker's Python thread, 1 to max_subs: each gets obj_rate objects/s of
+    mean_bytes, and side_tracks' (name, bytes, objects/s, ...) besides."""
+    us_per_s = sum(
+        rate * (OBJECT_COST_US + PACKET_COST_US * math.ceil(size / PACKET_PAYLOAD_B))
+        for size, rate in [(mean_bytes, obj_rate),
+                           *((t[1], t[2]) for t in side_tracks)])
+    if us_per_s <= 0:
+        return max(1, max_subs)
+    return max(1, min(max_subs, int(CPU_TARGET_SHARE * 1e6 // us_per_s)))
+
+
+def bound_step_subs(k: int, max_subs: int, cpus: int) -> tuple:
+    """(size, host_limited): k as a multiple of 10 from 50 up, then large
+    enough that max_subs fit in half of cpus workers, and at most max_subs.
+    host_limited: the worker count raised it."""
+    if k >= 50:
+        k = (k + 5) // 10 * 10
+    floor = math.ceil(max_subs / max(1, cpus // 2))
+    k = max(1, k)
+    return max(1, min(max_subs, max(k, floor))), floor > k
+
+
+def step_subs_from_probe(subs: float, share: float, max_subs: int,
+                         cpus: int) -> tuple:
+    """bound_step_subs() of the size that takes CPU_TARGET_SHARE of a core,
+    given that subs subscribers took share of one."""
+    return bound_step_subs(round(subs * CPU_TARGET_SHARE / share), max_subs, cpus)
+
+
+@dataclass
+class StepSubsChoice:
+    """What --step-subs auto chose: the size, the probe's subscribers and
+    Python-thread share of a core (None: unusable, so the size is the
+    estimate), and whether the host's CPU count raised the size."""
+    size: int
+    probe_subs: int
+    share: Optional[float]
+    host_limited: bool
+
+    def text(self) -> str:
+        how = (f"a probe worker of {self.probe_subs} used {self.share:.2f} of a core"
+               if self.share is not None else
+               f"the estimate, a probe worker of {self.probe_subs} gave no usable "
+               f"CPU share")
+        limit = ("; the host is the limit: no more workers than half its CPUs"
+                 if self.host_limited else "")
+        return f"{self.size} per worker, chosen automatically: {how}{limit}"
+
+
 def _delivering(batch: dict) -> int:
     """A batch's slots receiving their rate; 'active' from a worker
     that does not judge delivery."""
@@ -637,10 +705,15 @@ class SubsActuator:
                  session_analytics: Optional[str] = None,
                  session_analytics_interval: float = REPORT_INTERVAL_S,
                  delivery_timeout_ms: int = 0):
-        if not step_subs >= 1:
-            raise ValueError(f"step_subs must be 1 or more, not {step_subs}")
         if not stagger >= 0:
             raise ValueError(f"stagger must be 0 or more, not {stagger}")
+        # Set by probe_step_subs(); its samples while it runs.
+        self.auto_step: Optional[StepSubsChoice] = None
+        self._probe: Optional[list] = None
+        self._probe_wids: set = set()
+        # Per worker, reports running over CPU_WARN_SHARE; those warned of.
+        self._cpu_over: dict = {}
+        self.cpu_warned: set = set()
         # Viewers' delivery timeout in ms (0 = none).
         self.delivery_timeout_ms = delivery_timeout_ms
         # Viewers' `.session/analytics`: None, or one of VIEWER_ANALYTICS;
@@ -677,15 +750,6 @@ class SubsActuator:
         self.force_quic = force_quic
         self.min_level = float(min_subs)
         self.max_level = float(max_subs)
-        # A group (one worker) hosts K = step_subs self-healing subs and
-        # can't be resized after spawn, so the smallest meaningful change
-        # in load is ONE GROUP. Probing/ramping by less than a group is a
-        # no-op until the targeted count crosses a K-boundary (apply()
-        # spawns workers by ceil(target / K)). Floor the step at the group
-        # size so every probe adds a whole worker that then ramps its K
-        # slots up — the worker-granular form of "trend up to --step-subs".
-        self.step_floor = float(max(1, int(step_subs)))
-        self.initial_step = float(step_subs)
         self.initial_level = float(start_subs)
         self.object_size = object_size
         self.per_sub_mbps = per_sub_mbps
@@ -701,22 +765,12 @@ class SubsActuator:
         # and "kept" (not reaped); floored so jitter doesn't reap.
         self.keep_window = max(3.0, 1.5 * interval_s)
         self.transport_options = dict(transport_options or {})
-        # Each worker process hosts a BATCH of subscriptions and
-        # self-heals individual drops internally. --step-subs doubles as
-        # the batch size K: one worker == one group of K subs, so the
-        # controller adding a group per interval spawns one worker.
-        self.batch_size = int(step_subs)
-        # Startup grace is a FIXED floor, not interval-scaled: QUIC
-        # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
-        # of them staggered), so a small --interval must not reap a
-        # worker before it can come online.
-        self._startup_grace = max(8.0, self.keep_window
-                                  + self.batch_size * self.stagger)
+        self._workers: dict = {}    # worker_id -> (Process, stop_event)
+        self.set_step_subs(step_subs)
 
         from aiomoqt.utils.workers import MP_CTX as mp
         self._mp = mp
         self._events_q = mp.Queue(maxsize=10000)
-        self._workers: dict = {}    # worker_id -> (Process, stop_event)
         # Starved workers told to stop, terminated if still up next observe.
         self._reaping: list = []
         self._next_worker_id = 0
@@ -751,6 +805,94 @@ class SubsActuator:
         self._spawned_t: dict = {}       # spawn time per worker (grace)
         self._shortfall_streak = 0
         self._t_last_observe = time.monotonic()
+
+    def set_step_subs(self, step_subs: int) -> None:
+        """Set K, the subscribers every worker hosts, and what follows from
+        it; only while no worker runs."""
+        if not step_subs >= 1:
+            raise ValueError(f"step_subs must be 1 or more, not {step_subs}")
+        if self._workers:
+            raise ValueError("step_subs cannot change while workers run")
+        # A group (one worker) hosts K = step_subs self-healing subs and
+        # can't be resized after spawn, so the smallest meaningful change
+        # in load is ONE GROUP. Probing/ramping by less than a group is a
+        # no-op until the targeted count crosses a K-boundary (apply()
+        # spawns workers by ceil(target / K)). Floor the step at the group
+        # size so every probe adds a whole worker that then ramps its K
+        # slots up — the worker-granular form of "trend up to --step-subs".
+        self.step_floor = float(max(1, int(step_subs)))
+        self.initial_step = float(step_subs)
+        # Each worker process hosts a BATCH of subscriptions and
+        # self-heals individual drops internally. --step-subs doubles as
+        # the batch size K: one worker == one group of K subs, so the
+        # controller adding a group per interval spawns one worker.
+        self.batch_size = int(step_subs)
+        # Startup grace is a FIXED floor, not interval-scaled: QUIC
+        # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
+        # of them staggered), so a small --interval must not reap a
+        # worker before it can come online.
+        self._startup_grace = max(8.0, self.keep_window
+                                  + self.batch_size * self.stagger)
+
+    async def probe_step_subs(self, k0: int, cpus: int,
+                              wait_s: float = PROBE_WAIT_S) -> StepSubsChoice:
+        """Choose K before the ramp: run one worker of k0 subscribers until
+        two of its reports past the startup grace show subscribers
+        delivering, stop it, and set the size step_subs_from_probe() gives
+        for its Python-thread share. Without those reports within wait_s
+        of the grace, or with no CPU in them, K is bound_step_subs(k0)."""
+        self.set_step_subs(k0)
+        self._probe = []
+        try:
+            await self.apply(k0)
+            deadline = time.monotonic() + self._startup_grace + wait_s
+            while (len(self._probe) < 2 and time.monotonic() < deadline
+                   and all(p.is_alive() for p, _ in self._workers.values())):
+                await asyncio.sleep(self.DRAIN_INTERVAL_S)
+                self._ensure_draining()
+        finally:
+            samples, self._probe = self._probe, None
+            self._probe_wids = set(self._workers)
+            await self.drop_all()
+            # The probe's subscribers are not the run's.
+            for seen in (self._objs, self._lost, self._shed, self._viewers,
+                         self._refused, self._tick, self._subscribed_ever):
+                seen.clear()
+            self._oldest_report_s = 0.0
+            self._targeted = self.initial_level
+        share = sum(s for s, _ in samples) / len(samples) if samples else 0.0
+        subs = sum(n for _, n in samples) / len(samples) if samples else 0.0
+        if len(samples) >= 2 and math.isfinite(share) and share > 0:
+            size, host = step_subs_from_probe(subs, share, int(self.max_level), cpus)
+            choice = StepSubsChoice(size, round(subs), share, host)
+        else:
+            size, host = bound_step_subs(k0, int(self.max_level), cpus)
+            choice = StepSubsChoice(size, k0, None, host)
+            logger.warning(
+                "BENCH: step-subs auto falls back to the estimate, size=%d: "
+                "the probe worker reported no usable CPU share within %.0f s",
+                size, self._startup_grace + wait_s)
+        self.set_step_subs(choice.size)
+        self.auto_step = choice
+        return choice
+
+    def _note_cpu(self, wid: int, msg: dict, now: float) -> None:
+        """Take a report's Python-thread share of a core: a probe sample, or
+        a count toward the one warning a worker gets."""
+        share = msg['cpu_s'] / max(msg.get('dt', 1.0), 1e-3)
+        if self._probe is not None:
+            subs = _delivering(msg)
+            if subs > 0 and now - self._spawned_t.get(wid, now) >= self._startup_grace:
+                self._probe.append((share, subs))
+            return
+        over = self._cpu_over.get(wid, 0) + 1 if share > CPU_WARN_SHARE else 0
+        self._cpu_over[wid] = over
+        if over >= CPU_WARN_REPORTS and wid not in self.cpu_warned:
+            self.cpu_warned.add(wid)
+            logger.warning(
+                "BENCH: worker %s Python thread at %.2f of a core for %d reports, "
+                "its figures may run late: subs=%d, use a smaller --step-subs",
+                wid, share, over, self.batch_size)
 
     def _reap_dead(self) -> int:
         """Remove workers whose process died or whose batch stats went
@@ -789,6 +931,8 @@ class SubsActuator:
             if msg.get('kind') != 'batch_stats':
                 continue
             wid = msg.get('worker_id')
+            if wid in self._probe_wids:
+                continue
             now = time.monotonic()
             self._latest_batch[wid] = msg
             self._last_batch_t[wid] = now
@@ -806,6 +950,8 @@ class SubsActuator:
             self._viewers[wid] = (msg.get('ended', 0), msg.get('readds', 0),
                                   msg.get('reopened', 0))
             self.ended_reason = msg.get('ended_reason') or self.ended_reason
+            if 'cpu_s' in msg:
+                self._note_cpu(wid, msg, now)
             tr = self._trial
             if tr is not None:
                 t = tr['t']
@@ -1410,12 +1556,8 @@ class AIMDController:
         # rows print every --interval. BW mode leaves tick_s=interval,
         # so every tick reports — byte-identical to the old behavior.
         self.report_s = interval_s
-        self.tick_s = tick_s if (tick_s and tick_s > 0) else interval_s
-        # Streaks are wall-clock windows; express them in ticks so the
-        # dead-air / back-off / shortfall reaction times stay constant
-        # when tick_s < report_s (otherwise a short group interval would
-        # make a dead-air abort fire in ~2s instead of ~3 intervals).
-        self._tpr = max(1, round(self.report_s / self.tick_s))
+        self._now = clock
+        self.restart(tick_s)
         self._last_report_t = 0.0
         self.writer = writer
         self._cpu = cpu_fields() if writer else []
@@ -1436,14 +1578,23 @@ class AIMDController:
         self.high_water = 0.0
         self.samples = 0
         self.draining = False
-        self._now = clock
-        self.t0 = clock()
         # Equilibrium learning: record every direction flip (ramp↔back-off)
         # as a pivot. Step size shrinks with pivot count, and eq_level is an
         # EWMA of pivots so later steps converge around the true ceiling.
         self.pivots: list[float] = []
         self.eq_level: float = actuator.initial_level
         self.direction: int = +1   # +1 ramping, -1 backed-off
+
+    def restart(self, tick_s: float | None) -> None:
+        """Start the run's clock, deciding every tick_s (None: every
+        interval_s)."""
+        self.tick_s = tick_s if (tick_s and tick_s > 0) else self.interval_s
+        # Streaks are wall-clock windows; express them in ticks so the
+        # dead-air / back-off / shortfall reaction times stay constant
+        # when tick_s < report_s (otherwise a short group interval would
+        # make a dead-air abort fire in ~2s instead of ~3 intervals).
+        self._tpr = max(1, round(self.report_s / self.tick_s))
+        self.t0 = self._now()
 
     async def _wait_tick(self) -> bool:
         """Wait one tick; True once the run is stopped."""
@@ -2626,6 +2777,23 @@ def _join_sizes(text: str) -> list:
     return [int(b) for b in text.split(",")]
 
 
+def _step_subs(text: str):
+    """argparse type: a subscriber count, or 'auto'."""
+    if text == "auto":
+        return text
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"an integer above 0, or auto: {text!r}")
+
+
+def _use_step_subs(args, k: int) -> None:
+    """Set --step-subs to k, and the group interval --ramp-rate gives it."""
+    args.step_subs = k
+    if args.ramp_rate is not None:
+        args.group_interval = k / args.ramp_rate
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         add_help=False,
@@ -2712,11 +2880,18 @@ def parse_args():
                    help="ramp axis: bandwidth (default) or subscriber count")
     p.add_argument("--start-subs", type=int, default=1,
                    help="subs-mode: initial subscriber count (default: 1)")
-    p.add_argument("--step-subs", type=int, default=1,
+    p.add_argument("--step-subs", type=_step_subs, default=1, metavar="N|auto",
                    help="subs-mode: subscribers per group (default: 1). "
                         "Also the batch size: one worker process hosts a "
                         "group of this many self-healing subscriptions on one "
-                        "picoquic thread, each with its own source port.")
+                        "picoquic thread, each with its own source port. "
+                        "auto: sized before the ramp so each worker's Python "
+                        f"thread takes about {CPU_TARGET_SHARE:g} of a core, "
+                        "from one probe worker of the size the track's object "
+                        "rate and size suggest; no more workers than half the "
+                        "host's CPUs. With auto or a number, a worker that "
+                        f"stays over {CPU_WARN_SHARE:g} of a core gets one "
+                        "WARNING.")
     p.add_argument("--max-subs", type=int, default=200,
                    help="subs-mode: cap; the run holds there until -t "
                         "(default: 200)")
@@ -2854,7 +3029,11 @@ def parse_args():
                 "not --role pub")
     if args.exit_on == "max" and args.role == "pub":
         p.error("--exit max: --role pub has no max to reach")
-    if args.step_subs < 1:
+    auto = args.step_subs == "auto"
+    if auto and (args.mode != "subs" or args.role == "pub"):
+        p.error("--step-subs auto sizes the subs-mode viewer workers: "
+                "--mode subs, not --role pub")
+    if not auto and args.step_subs < 1:
         p.error("--step-subs: above 0")
     if not (math.isfinite(args.interval) and args.interval > 0):
         p.error("--interval: seconds, above 0 and finite")
@@ -2876,7 +3055,6 @@ def parse_args():
                                        or args.stagger is not None):
         p.error("--ramp-rate replaces -j and -S/--stagger; drop them")
     if args.ramp_rate is not None:
-        args.group_interval = args.step_subs / args.ramp_rate
         args.stagger = (1.0 if args.spread is None else args.spread) / args.ramp_rate
     elif args.stagger is None:
         args.stagger = 0.1
@@ -2985,6 +3163,15 @@ def parse_args():
         args.sub_mbps = (args.object_size * 8 * args.video_fps / 1e6
                          + _cli.side_tracks_mbps(args.side_tracks))
 
+    args.step_subs_auto = auto
+    if auto:
+        rate = (args.video_fps if args.video
+                else args.sub_mbps * 1e6 / (8 * args.object_size))
+        _use_step_subs(args, step_subs_estimate(
+            rate, args.object_size, args.max_subs, tuple(args.side_tracks)))
+    else:
+        _use_step_subs(args, args.step_subs)
+
     args.scenario = Scenario(
         object_size=args.object_size,
         subgroups=args.streams,
@@ -3038,6 +3225,9 @@ def _print_banner(args):
     if args.mode == "subs":
         cli_name = args.sub_filter.name.lower().replace("_", "-")
         print(f"  subscribe filter:   {cli_name}")
+    if getattr(args, "step_subs_auto", False):
+        print(f"  step subs:          auto, from a probe worker of "
+              f"{args.step_subs} before the ramp")
     if getattr(args, "delivery_timeout", 0):
         print(f"  delivery timeout:   {args.delivery_timeout} ms per viewer; "
               f"what it drops is counted as shed")
@@ -3187,6 +3377,13 @@ def _print_summary(state: BenchState, controller, samples: int, args):
               + (f" ({why})" if why else "")
               + f", {last.refused_total} SUBSCRIBEs refused, {readds} re-added "
               f"on their sessions, {redials} redials after a lost session")
+    auto_step = getattr(controller.actuator, 'auto_step', None)
+    if auto_step is not None:
+        print(f"  Step subs:   {auto_step.text()}")
+    hot = getattr(controller.actuator, 'cpu_warned', None)
+    if hot:
+        print(f"  Workers:     {len(hot)} with the Python thread over "
+              f"{CPU_WARN_SHARE:g} of a core")
     print(f"  Samples:     {samples}")
     print(f"  Host:        {cpu_summary()}")
     print("═" * 68)
@@ -3653,11 +3850,25 @@ async def main():
                         t_report = now
             lag_task = asyncio.create_task(_loop_lag_probe())
 
-        ctrl_task = asyncio.create_task(controller.run())
-        try:
-            await ctrl_task
-        except asyncio.CancelledError:
-            interrupted = True
+        if args.mode == "subs" and args.step_subs_auto:
+            try:
+                choice = await actuator.probe_step_subs(
+                    args.step_subs, os.cpu_count() or 1)
+            except asyncio.CancelledError:
+                interrupted = True
+            else:
+                _use_step_subs(args, choice.size)
+                controller.restart(args.group_interval)
+                logger.info("BENCH: step-subs auto chose size=%d: %s",
+                            choice.size, choice.text())
+                print(f"  step subs:          {choice.text()}")
+                print()
+        if not interrupted:
+            ctrl_task = asyncio.create_task(controller.run())
+            try:
+                await ctrl_task
+            except asyncio.CancelledError:
+                interrupted = True
     finally:
         state.stop.set()
         if lag_task is not None:
