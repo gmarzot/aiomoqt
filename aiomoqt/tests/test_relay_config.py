@@ -88,7 +88,14 @@ def test_a_retired_key_names_its_replacement(tmp_path, caplog):
         relay._log_config_ignored(args)
     assert [r.getMessage() for r in caplog.records] == [
         f"RELAY: --config {path}: unknown key 'lag-limit' ignored (now "
-        f"max-queue-age, in ms); running at the default"]
+        f"max-queue-age, in ms)"]
+
+
+def test_a_retired_key_beside_its_replacement_leaves_it_set(tmp_path):
+    path = _config(tmp_path, "lag-limit = 2.0\nmax-queue-age = 3000\n")
+    args = relay.parse_args(["--config", path])
+    assert args.config_ignored == ["lag-limit"]
+    assert args.max_queue_age == 3000
 
 
 def test_no_config_ignores_nothing():

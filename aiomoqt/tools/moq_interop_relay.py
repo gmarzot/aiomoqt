@@ -7981,7 +7981,7 @@ def _log_config_ignored(args) -> None:
     """One WARNING per --config key that names no flag."""
     for key in args.config_ignored:
         now = _RETIRED_KEYS.get(key)
-        hint = f" (now {now}); running at the default" if now else ""
+        hint = f" (now {now})" if now else ""
         logger.warning(f"RELAY: --config {args.config}: unknown key '{key}' "
                        f"ignored{hint}")
 
