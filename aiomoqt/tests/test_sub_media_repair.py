@@ -150,12 +150,15 @@ async def test_a_dropped_group_is_repaired_through_one_relay(
         r = feeds.repairs()
         assert r['fetches'] >= len(_NAMES), r
         assert r['objects'] >= len(lost), r
+        assert (f"  repair: {r['fetches']} FETCHes, {r['objects']} objects, "
+                f"{r['expired']} expired, {r['skipped']} skipped") in err, err
         _each_once_to_the_end(frames, _NAMES, objects)
         for n in _NAMES:
             mine = [(g, o) for t, g, o in got if t == n]
             assert mine == sorted(mine), n
     else:
         assert sub.feeds is None and not feeds.tracks, err
+        assert "  repair: " not in err, err
         assert not lost & set(got), sorted(lost & set(got))
         for n in _NAMES:
             assert [k for k in got if k[0] == n], n

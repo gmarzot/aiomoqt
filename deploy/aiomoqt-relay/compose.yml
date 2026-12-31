@@ -158,12 +158,12 @@ services:
     tmpfs: [/tmp]
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
-    command: ["python", "/app/peers.py"]
+    # SCHED_IDLE: runs only on CPU the relay leaves idle.
+    command: ["chrt", "--idle", "0", "python", "/app/peers.py"]
     volumes:
       - ./peers.py:/app/peers.py:ro
       - ./status:/status:ro
       - ./peers:/peers
-      - ./stats:/report
     logging:
       options: {max-size: "10m", max-file: "3"}
 
@@ -182,7 +182,7 @@ services:
     tmpfs: [/tmp]
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
-    command: ["python", "/app/dashboard_api.py"]
+    command: ["chrt", "--idle", "0", "python", "/app/dashboard_api.py"]
     volumes:
       - ./dashboard_api.py:/app/dashboard_api.py:ro
       - ./peers.py:/app/peers.py:ro

@@ -87,7 +87,7 @@ def store(tmp_path):
     db.executescript(peers.SCHEMA)
     peers.record(db, st, now - 10, 5)
     peers.record(db, st, now, 5)
-    peers.summarize(db, now)
+    peers.update_days(db, now)
     db.commit()
     db.close()
     return api.FileStore(tmp_path, tmp_path / "peers.db")
@@ -169,24 +169,27 @@ async def test_tracks_paged_sorted_scoped(store):
         assert e.value.status == 400
 
 
-async def test_private_routes_mirror_the_peer_report(store, tmp_path):
-    report = peers.summarize(sqlite3.connect(tmp_path / "peers.db"), time.time())
+async def test_private_routes_match_the_peer_log(store, tmp_path):
+    db = sqlite3.connect(tmp_path / "peers.db")
+    ref = peers.charts(db, time.time())
     c = await get(store, "/private/api/clients")
-    assert [x["ip"] for x in c["items"]] == [x["ip"] for x in report["ips"]]
-    assert c["items"][0].keys() == report["ips"][0].keys()
+    assert {x["ip"] for x in c["items"]} == set(ADDRS[:3])
+    assert c["items"][0].keys() == {"ip", "first", "last", "sessions", "roles", "transports",
+                                    "drafts", "pub", "sub", "local"}
     assert (await get(store, "/private/api/clients?q=nothing-here"))["matched"] == 0
     hit = await get(store, f"/private/api/clients?q={NS}")
     assert {x["ip"] for x in hit["items"]} == set(ADDRS[:3])
     n = await get(store, "/private/api/namespaces")
-    assert [x["namespace"] for x in n["items"]] == [x["namespace"] for x in report["namespaces"]]
+    assert [x["namespace"] for x in n["items"]] == [NS]
     d = await get(store, "/private/api/days")
-    assert d["ip_count"] == report["ip_count"] and d["items"][0]["ips"] == report["days"][0]["ips"]
+    today = db.execute("SELECT ips FROM days ORDER BY day DESC").fetchone()[0]
+    assert d["ip_count"] == 3 and d["items"][0]["ips"] == today == 3
     assert {"new", "quic", "wt", "out", "in"} <= d["items"][0].keys()
     short = await get(store, "/private/api/charts")
     long = await get(store, "/private/api/charts?range=long")
     assert "hours" in short and "hours" not in long
-    assert short["window"] == report["charts"]["windows"]["short"]
-    assert long["days"] == report["charts"]["days"]
+    assert short["window"] == ref["windows"]["short"]
+    assert long["days"] == ref["days"]
     live = await get(store, "/private/api/sessions/live?sort=-id&limit=1")
     assert live["items"][0]["addr"] == ADDRS[2]
 

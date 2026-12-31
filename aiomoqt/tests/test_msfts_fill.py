@@ -3,7 +3,8 @@ order as one run, with no duplicate and no gap at the seam; a failed
 fill releases the live objects held behind it, as does one that takes
 longer than they may wait. The head of a group that goes on is released
 however old. When live starts in a later group, the rest of the fill's is
-not waited for, and a fill too old to play is dropped. The TS lane keeps frames that come before it starts."""
+not waited for with a budget or playout, and for one hold without; a fill
+too old to play is dropped. The TS lane keeps frames that come before it starts."""
 import asyncio
 import contextlib
 import time
@@ -316,17 +317,65 @@ async def test_an_old_group_s_fill_is_dropped_for_live():
     _settle()
 
 
-async def test_without_a_budget_live_follows_an_old_fill_at_once():
+async def test_without_a_budget_live_follows_an_old_fill_after_the_hold():
+    """The fill came whole and live starts in a later group: the rest of
+    the fill's group is waited for one hold, then passed uncounted."""
     s, out = _FillSession(18), []
-    sub = _sub(s, out)
+    sub = _sub(s, out, hold_s=0.05)
     sub._fill_start(_ok(0, 1))
     for k in range(2):
         _fill(s, 0, k, _ts_object(k))
     _end(s)
     await _turns()
     _live(sub, 4, 0, _ts_object(0))
+    assert [(g, o) for g, o, _ in out] == [(0, 0), (0, 1)]
+    await asyncio.sleep(0.1)
     assert [(g, o) for g, o, _ in out] == [(0, 0), (0, 1), (4, 0)]
-    assert sub.order.skipped == 0
+    order = sub.order
+    assert (order.skipped, order.short_groups, order.late) == (0, 0, 0)
+    _settle()
+
+
+@pytest.mark.parametrize('repair_s', [0.0, 0.5], ids=['plain', 'repair'])
+async def test_the_join_group_s_live_tail_behind_the_next_group_is_kept(
+        repair_s):
+    """The next group's stream arrives before the fill ends and before any
+    live object of the fill's group: its live tail still goes out."""
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, hold_s=0.05, repair_s=repair_s)
+    sub._fill_start(_ok(1, 3))
+    for k in range(2):
+        _fill(s, 1, k, _ts_object(k))
+    _live(sub, 2, 0, _ts_object(20))
+    _live(sub, 2, 1, _ts_object(21))
+    for k in range(2, 4):
+        _fill(s, 1, k, _ts_object(k))
+    _end(s)
+    await _turns()
+    assert [(g, o) for g, o, _ in out] == [(1, k) for k in range(4)]
+    _live(sub, 1, 4, _ts_object(4))
+    _live(sub, 1, 5, _ts_object(5))
+    sub._on_object(_eog(1, 6), 0, 0, 1, 0)
+    assert [(g, o) for g, o, _ in out] == (
+        [(1, k) for k in range(6)] + [(2, 0), (2, 1)])
+    await asyncio.sleep(0.1)
+    order = sub.order
+    assert (order.skipped, order.late, sub.fill_late) == (0, 0, 0)
+    assert sub.repairs == 0
+    _settle()
+
+
+@_BUDGET
+async def test_a_reset_stream_counts_its_group_cut_short(deadline_s):
+    s, out = _FillSession(18), []
+    sub = _sub(s, out, deadline_s=deadline_s)
+    _live(sub, 3, 0, _ts_object(0))
+    sub._stream_ended(3, 0, clean=True)
+    _live(sub, 4, 0, _ts_object(1))
+    sub._stream_ended(4, 0, clean=False)
+    _live(sub, 5, 0, _ts_object(2))
+    assert [(g, o) for g, o, _ in out] == [(3, 0), (4, 0), (5, 0)]
+    assert (sub.resets, sub.order.short_groups) == (1, 1)
     _settle()
 
 
@@ -582,3 +631,20 @@ async def test_two_paused_tracks_start_as_they_resume(draft, use_quic):
         assert released[(n, 5, 0)] - arrived[(n, 5, 0)] < 0.5, n
         order = subs[n].order
         assert (order.skipped, order.short_groups, order.late) == (0, 0, 0)
+
+
+async def test_a_second_subscribe_keeps_the_first_one_s_time(monkeypatch):
+    """The join is timed from the first SUBSCRIBE, not a resubscribe."""
+    async def subscribed(self, *args, **kwargs):
+        return None
+    monkeypatch.setattr(MsftsTrackSubscriber.__mro__[1], 'subscribe',
+                        subscribed)
+    s = _FillSession(18)
+    s.register_stream_end_handler = lambda alias, cb: None
+    sub = MsftsTrackSubscriber(s, 'ns', 't')
+    sub.track_alias = 1
+    await sub.subscribe()
+    first = sub.asked_at
+    await asyncio.sleep(0.01)
+    await sub.subscribe()
+    assert first is not None and sub.asked_at == first

@@ -257,12 +257,15 @@ class MediaOrder:
         due = min(dues) if dues else self._last_due
         return self.budget_s if due is None else max(0.0, due - now)
 
-    def end_group(self, group: int, now: float) -> List[tuple]:
-        """Group `group` delivers nothing more."""
+    def end_group(self, group: int, now: float,
+                  short: bool = False) -> List[tuple]:
+        """Group `group` delivers nothing more; `short` when it was cut
+        before its end."""
         out: List[tuple] = []
         self._waiting.discard(group)
         if not self._started or group < self._group:
             return out
+        self.short_groups += short
         if group == self._group:
             self._done = True
         else:

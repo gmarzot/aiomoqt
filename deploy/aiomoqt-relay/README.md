@@ -8,7 +8,7 @@ dashboard, and the G5 Broadcast and G5 Player test pages. The relay is open, wit
 | `relay` | `aiomoqt-relay` | `moq_interop_relay` on UDP 4443, raw QUIC and WebTransport, drafts 22/20/18/16, `--watchdog 30`, pauses a track upstream once no viewer has watched it for 60 s (`--pause-after`), writes `status/` and `relay-logs/` |
 | `web` | `relay-web` | nginx on 80/443: landing page, `/g5-broadcast/`, `/g5-player/`, `/relay/` dashboard, `/relay/platform/` and `/relay/logs/`, `/api/` and `/private/api/` from `dashboard-api`, `/private/`, `/stats/`, `/status/{status,platform}.json` (password) |
 | `goaccess` | `relay-goaccess` | updates the visitor reports in `stats/` every 5 minutes from new lines in `logs/`; no network |
-| `peers` | `relay-peers` | `peers.py`: samples `status/status.json` every 5 s into `peers/peers.db` (IPs, roles, namespaces and tracks published or subscribed; 90 days of detail, daily totals kept) and writes `stats/peers.json` every minute; no network |
+| `peers` | `relay-peers` | `peers.py`: samples `status/status.json` every 5 s into `peers/peers.db` (IPs, roles, namespaces and tracks published or subscribed; 90 days of detail, daily totals kept, updated every minute); no network |
 | `dashboard-api` | `relay-dashboard-api` | `dashboard_api.py`: the pages' data from `status/` and `peers/peers.db`, read-only, on a unix socket nginx proxies (see "dashboard-api"); no network |
 
 Host: `ssh ubuntu@aiomoqt-relay.marzresearch.net` (OCI, Ubuntu 24.04 aarch64,
@@ -52,7 +52,7 @@ relay-swap.sh, relay-rollback.sh
                           make an image the relay, and undo that (deploy/aiomoqt-relay here)
 rollback/                 per swap: the image it replaced (also tagged aiomoqt:rollback),
                           relay.toml and compose.yml; rollback/last is the newest
-stats/                    GoAccess reports: index.html (visitors), crawlers.html; peers.json
+stats/                    GoAccess reports: index.html (visitors), crawlers.html
 peers.py, peers/          the peer log collector and its SQLite database
 dashboard_api.py          the pages' data service
 stats.htpasswd            the password for /private/, /stats/, /relay/logs/ and /status/
