@@ -62,7 +62,7 @@ The test suite checks the reports aiomoqt sends against both drafts' schemas and
 - **Records file.** `aiomoqt-relay --records-file PATH` writes the same telemetry as JSON lines from a helper process, so a slow disk never costs the relay's event loop.
 - **Analytics yields under load (experimental).** When the relay is overloaded, its reports slow down, then go minimal, and return once it is healthy.
 - **Operator views.** `status.json` and the dashboard gain cache efficiency, GC passes, send lateness, shed bytes, per-publisher feeds and congestion-control state.
-- **Player side.** G5 0.6.0+86ff215b, a browser player and broadcaster built on moq-playa, sends client analytics and shows the relay's per-session reports on both the player and the broadcaster, and sends its final reports before a relay move or close. It plays and publishes LOC, CMAF and LOCMAF over WebTransport on drafts 18 and 22 and follows a relay's GOAWAY to the new relay.
+- **Player side.** G5 0.6.0+86ff215b, a browser player and broadcaster built on moq-playa, sends client analytics and shows the relay's per-session reports on both the player and the broadcaster, and sends its final reports before a relay move or close. It plays and publishes LOC, CMAF and LOCMAF over WebTransport on drafts 16, 18 and 22, and follows a relay's GOAWAY to the new relay. Its draft 16 support is deprecated and will be removed in 0.16.0.
 
 ## 5. Agentic support (experimental)
 
