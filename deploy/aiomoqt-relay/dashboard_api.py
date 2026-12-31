@@ -165,7 +165,7 @@ def _client(ip, first, last, n=0, roles=None, transports=None, drafts=None):
 
 
 def read_peers(path):
-    """What /stats/peers.json gives the Clients page, from peers.db opened read-only."""
+    """The Clients page's data, from peers.db opened read-only."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     try:
         now = time.time()
