@@ -1315,6 +1315,9 @@ async def _relay(monkeypatch, draft, use_quic, on=True, interval=1.0,
     monkeypatch.setattr(relay, "_session_analytics_interval_s", interval)
     monkeypatch.setattr(relay, "_session_analytics_sets", sets)
     monkeypatch.setattr(relay, "_session_analytics_delivery", delivery)
+    # Reporter id and name, so report sizes, independent of the host's name.
+    monkeypatch.setattr(relay, "_analytics_name", lambda port: f"relay:{port}")
+    monkeypatch.setattr(relay, "_reporter_id", None)
     relayed = []
     plain = relay._relay_subscribe
 
