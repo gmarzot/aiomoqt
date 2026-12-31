@@ -42,6 +42,7 @@ from typing import Callable, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.session_analytics import REPORT_INTERVAL_S
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
 from aiomoqt.utils import cli as _cli
@@ -54,6 +55,11 @@ from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
 from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  KEY_PRUNE_EVERY, KEY_REORDER_SLACK,
                                  note_clock_offset, send_time_us)
+
+# --viewer-session-analytics: what a viewer does with .session/analytics.
+VIEWER_ANALYTICS = ("follow", "serve", "both")
+ANALYTICS_FOLLOW = ("follow", "both")
+ANALYTICS_SERVE = ("serve", "both")
 
 
 # ---------------------------------------------------------------------------
@@ -627,15 +633,15 @@ class SubsActuator:
                  join_cached: bool = False,
                  sparse_tracks: tuple = (),
                  lat_min_us: Optional[int] = None,
-                 session_analytics: bool = False,
-                 serve_session_analytics_s: float = 0.0,
+                 session_analytics: Optional[str] = None,
+                 session_analytics_interval: float = REPORT_INTERVAL_S,
                  delivery_timeout_ms: int = 0):
         # Viewers' delivery timeout in ms (0 = none).
         self.delivery_timeout_ms = delivery_timeout_ms
-        # Viewers follow the relay's `.session/analytics`, and serve their
-        # own every serve_session_analytics_s (0 = off).
+        # Viewers' `.session/analytics`: None, or one of VIEWER_ANALYTICS;
+        # served every session_analytics_interval at least.
         self.session_analytics = session_analytics
-        self.serve_session_analytics_s = serve_session_analytics_s
+        self.session_analytics_interval = session_analytics_interval
         # Tracks exempt from the per-track progress check (catalogs).
         self.sparse_tracks = tuple(sparse_tracks)
         # Most negative latency a slot keeps (us); None = TrackStats' own.
@@ -895,7 +901,7 @@ class SubsActuator:
             lat_min_us=self.lat_min_us,
             join_cached=self.join_cached,
             session_analytics=self.session_analytics,
-            serve_session_analytics_s=self.serve_session_analytics_s,
+            session_analytics_interval=self.session_analytics_interval,
             delivery_timeout_ms=self.delivery_timeout_ms,
             **self.transport_options,
         )
@@ -1258,7 +1264,9 @@ class SubsActuator:
         """Session analytics (received, served) reports/s over the tick,
         each None when off. A worker with no report this tick counts at
         its last one's rate."""
-        if not (self.session_analytics or self.serve_session_analytics_s):
+        follow = self.session_analytics in ANALYTICS_FOLLOW
+        serve = self.session_analytics in ANALYTICS_SERVE
+        if not (follow or serve):
             return None, None
         rx = served = 0.0
         for wid in self._workers:
@@ -1266,8 +1274,7 @@ class SubsActuator:
             dt = max(tick.get('dt', 1.0), 1e-3)
             rx += tick.get('reports_rx', 0) / dt
             served += tick.get('reports_served', 0) / dt
-        return (rx if self.session_analytics else None,
-                served if self.serve_session_analytics_s else None)
+        return (rx if follow else None, served if serve else None)
 
     def _finish_reaping(self) -> None:
         """Terminate reaped workers still running since the last observe."""
@@ -2801,20 +2808,22 @@ def parse_args():
                    help="with --join-burst or --join-rate: share of each group's "
                         "subscribers never cycled, whose health the trials are "
                         "judged on; the rest join (default: 0.25)")
-    p.add_argument("--viewer-session-analytics", action="store_true",
-                   help="subs mode: each viewer also subscribes to the relay's "
-                        ".session/analytics (aiomoqt-relay --session-analytics) "
-                        "and counts the reports, per row as rpt in/s "
-                        "(default: off)")
-    p.add_argument("--viewer-serve-session-analytics", type=float, default=0,
-                   metavar="SECONDS",
-                   help="subs mode: each viewer serves its own "
-                        ".session/analytics, a report every SECONDS, to a "
-                        "relay that subscribes to it, or PUBLISHes it when "
-                        "the relay's reports ask, with "
-                        "--viewer-session-analytics (aiomoqt-relay "
-                        "--collect-session-analytics), and counts the "
-                        "reports, per row as rpt out/s (default: 0, off)")
+    p.add_argument("--viewer-session-analytics", choices=VIEWER_ANALYTICS,
+                   default=None,
+                   help="subs mode, each viewer's .session/analytics. "
+                        "follow: subscribe to the relay's reports (aiomoqt-"
+                        "relay --session-analytics) and count them, per row "
+                        "as rpt in/s. serve: serve its own to a relay that "
+                        "subscribes to them (aiomoqt-relay "
+                        "--collect-session-analytics), counted as rpt out/s. "
+                        "both: follow and serve, and PUBLISH its own when "
+                        "the relay's reports ask (default: off)")
+    p.add_argument("--viewer-session-analytics-interval", type=float,
+                   default=None, metavar="SECONDS",
+                   help="with --viewer-session-analytics serve or both: "
+                        "seconds between a viewer's own reports; with both, "
+                        "longer when the relay's reports ask for longer "
+                        f"(default: {REPORT_INTERVAL_S:g})")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
@@ -2897,13 +2906,18 @@ def parse_args():
         p.error("--hold confirms its own end; use --exit sustained, not max")
     if args.exit_on == "sustained" and not args.hold:
         p.error("--exit sustained needs --hold")
-    if args.viewer_serve_session_analytics < 0:
-        p.error("--viewer-serve-session-analytics: seconds, or 0 for off")
-    if ((args.viewer_session_analytics or args.viewer_serve_session_analytics)
-            and (args.mode != "subs" or args.role == "pub")):
-        p.error("--viewer-session-analytics and "
-                "--viewer-serve-session-analytics are for subs-mode viewers: "
+    analytics = args.viewer_session_analytics
+    interval = args.viewer_session_analytics_interval
+    if analytics and (args.mode != "subs" or args.role == "pub"):
+        p.error("--viewer-session-analytics is for subs-mode viewers: "
                 "--mode subs, not --role pub")
+    if interval is not None and analytics not in ANALYTICS_SERVE:
+        p.error("--viewer-session-analytics-interval: with "
+                "--viewer-session-analytics serve or both")
+    if interval is not None and interval <= 0:
+        p.error("--viewer-session-analytics-interval: seconds, above 0")
+    if interval is None:
+        args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 
     # Splitting the run across hosts is subs-mode only. In subs mode the
     # publisher is fixed-rate and the controller's only actuator is the
@@ -3027,12 +3041,14 @@ def _print_banner(args):
               f"bound {args.join_bound:g} ms, gap {args.trial_gap:g} s, "
               f"{args.watchers:.0%} watchers"
               + (", cached media" if args.join_cached else ""))
-    follow = getattr(args, "viewer_session_analytics", False)
-    serve = getattr(args, "viewer_serve_session_analytics", 0)
-    if follow or serve:
-        does = (["follow the relay's .session/analytics (rpt in/s)"] if follow
-                else []) + ([f"serve their own every {serve:g} s (rpt out/s)"]
-                            if serve else [])
+    analytics = getattr(args, "viewer_session_analytics", None)
+    if analytics:
+        every = getattr(args, "viewer_session_analytics_interval",
+                        REPORT_INTERVAL_S)
+        does = (["follow the relay's .session/analytics (rpt in/s)"]
+                if analytics in ANALYTICS_FOLLOW else []) + (
+            [f"serve their own every {every:g} s (rpt out/s)"]
+            if analytics in ANALYTICS_SERVE else [])
         print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals
@@ -3269,8 +3285,7 @@ async def main():
             *lat_cols, "loss_pct", *CPU_FIELDS,
             *([] if args.mode == "bw" else ["tick_p90_ms"]),
             *(["reports_rx_per_s", "reports_served_per_s"]
-              if args.viewer_session_analytics
-              or args.viewer_serve_session_analytics else []),
+              if args.viewer_session_analytics else []),
             *(["shed_pct"] if args.delivery_timeout else []),
         ])
 
@@ -3314,7 +3329,7 @@ async def main():
             sparse_tracks=('catalog',) if args.catalog else (),
             lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
             session_analytics=args.viewer_session_analytics,
-            serve_session_analytics_s=args.viewer_serve_session_analytics,
+            session_analytics_interval=args.viewer_session_analytics_interval,
             delivery_timeout_ms=args.delivery_timeout,
         )
     else:

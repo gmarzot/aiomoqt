@@ -506,7 +506,8 @@ async def test_a_viewer_is_one_reporter_until_its_slot_cycles(monkeypatch):
     monkeypatch.setattr(workers, 'viewer_client', lambda *a: Client())
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
     monkeypatch.setattr(workers, 'REJOIN_BACKOFF_S', (0.0, 0.0))
-    config = dict(namespace='ns', trackname='t', serve_session_analytics_s=1.0)
+    config = dict(namespace='ns', trackname='t', session_analytics='serve',
+                  session_analytics_interval=1.0)
     await asyncio.wait_for(workers._slot_supervisor(
         config, None, stop, workers.new_viewer_stats(config), state, 0), 5)
     first, again, cycled = (c.session_analytics for c in serving)
@@ -776,19 +777,28 @@ def test_ramp_rate_is_subs_mode_only(monkeypatch, capsys):
 
 def test_session_analytics_flags_are_off_by_default(monkeypatch):
     _argv(monkeypatch, '--mode', 'subs')
-    args = ab.parse_args()
-    assert (args.viewer_session_analytics, args.viewer_serve_session_analytics) == (False, 0)
-    _argv(monkeypatch, '--mode', 'subs', '--role', 'sub', '--viewer-session-analytics',
-          '--viewer-serve-session-analytics', '2')
-    args = ab.parse_args()
-    assert (args.viewer_session_analytics, args.viewer_serve_session_analytics) == (True, 2.0)
+    assert ab.parse_args().viewer_session_analytics is None
+    for mode in ('follow', 'serve', 'both'):
+        _argv(monkeypatch, '--mode', 'subs', '--role', 'sub',
+              '--viewer-session-analytics', mode)
+        args = ab.parse_args()
+        assert (args.viewer_session_analytics,
+                args.viewer_session_analytics_interval) == (mode, 2.0)
+    _argv(monkeypatch, '--mode', 'subs', '--viewer-session-analytics', 'serve',
+          '--viewer-session-analytics-interval', '0.25')
+    assert ab.parse_args().viewer_session_analytics_interval == 0.25
 
 
 @pytest.mark.parametrize('extra, why', [
-    (['--viewer-session-analytics'], 'for subs-mode viewers'),
-    (['--viewer-serve-session-analytics', '2'], 'for subs-mode viewers'),
-    (['--mode', 'subs', '--role', 'pub', '--viewer-session-analytics'], 'not --role pub'),
-    (['--mode', 'subs', '--viewer-serve-session-analytics', '-1'], 'seconds, or 0 for off'),
+    (['--viewer-session-analytics', 'follow'], 'for subs-mode viewers'),
+    (['--mode', 'subs', '--role', 'pub', '--viewer-session-analytics', 'serve'],
+     'not --role pub'),
+    (['--mode', 'subs', '--viewer-session-analytics', 'on'], 'invalid choice'),
+    (['--mode', 'subs', '--viewer-session-analytics-interval', '2'], 'serve or both'),
+    (['--mode', 'subs', '--viewer-session-analytics', 'follow',
+      '--viewer-session-analytics-interval', '2'], 'serve or both'),
+    (['--mode', 'subs', '--viewer-session-analytics', 'both',
+      '--viewer-session-analytics-interval', '0'], 'above 0'),
 ])
 def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)
@@ -797,39 +807,39 @@ def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     assert why in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('extra, follow, serve', [
-    ((), False, 0),
-    (('--viewer-session-analytics',), True, 0),
-    (('--viewer-session-analytics', '--viewer-serve-session-analytics', '2'), True, 2.0),
-])
+@pytest.mark.parametrize('mode, follow, serve', [
+    (None, False, False), ('follow', True, False), ('serve', False, True),
+    ('both', True, True)])
 async def test_viewers_take_the_session_analytics_settings(monkeypatch, tmp_path, capsys,
-                                                           extra, follow, serve):
+                                                           mode, follow, serve):
     configs = _processes(monkeypatch, report=dict(reports_rx=4, reports_served=3))
     path = tmp_path / 'report.csv'
+    extra = () if mode is None else ('--viewer-session-analytics', mode)
     _argv(monkeypatch, '--mode', 'subs', '--report', str(path), *extra)
     assert await ab.main() == 0
     subs = [cfg for name, cfg in configs if name == 'sub_batch_worker_entry']
-    assert subs and all((cfg['session_analytics'], cfg['serve_session_analytics_s'])
-                        == (follow, serve) for cfg in subs)
+    assert subs and all((cfg['session_analytics'], cfg['session_analytics_interval'])
+                        == (mode, 2.0) for cfg in subs)
     out = capsys.readouterr().out
     with path.open(newline='') as f:
         rows = list(csv.DictReader(f))
     assert rows and all(None not in row and None not in row.values() for row in rows)
-    if not follow:
+    if mode is None:
         assert 'session analytics:' not in out and 'rpt in/s' not in out
         assert 'reports_rx_per_s' not in rows[0]
         return
-    assert "viewers follow the relay's .session/analytics (rpt in/s)" in out
-    assert ('and serve their own every 2 s (rpt out/s)' in out) is bool(serve)
+    assert ("follow the relay's .session/analytics (rpt in/s)" in out) is follow
+    assert ('serve their own every 2 s (rpt out/s)' in out) is serve
     assert 'loss   rpt in/s  rpt out/s  action' in out
-    assert {row['reports_rx_per_s'] for row in rows} == {'4.00'}
+    assert {row['reports_rx_per_s'] for row in rows} == {'4.00' if follow else ''}
     assert {row['reports_served_per_s'] for row in rows} == {'3.00' if serve else ''}
 
 
 @pytest.mark.parametrize('kw, rates', [
     ({}, (None, None)),
-    (dict(session_analytics=True), ((5.0, None), (6.0, None))),
-    (dict(session_analytics=True, serve_session_analytics_s=2.0), ((5.0, 3.0), (6.0, 4.0))),
+    (dict(session_analytics='follow'), ((5.0, None), (6.0, None))),
+    (dict(session_analytics='serve'), ((None, 3.0), (None, 4.0))),
+    (dict(session_analytics='both'), ((5.0, 3.0), (6.0, 4.0))),
 ])
 async def test_actuator_gives_reports_per_second(monkeypatch, kw, rates):
     act = _subs_actuator(monkeypatch, **kw)
@@ -890,8 +900,8 @@ def test_served_reports_count_those_published_on_request():
     assert workers.served_reports(state) == 6
 
 
-@pytest.mark.parametrize('serve', [0, 2.0])
-async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch, serve):
+@pytest.mark.parametrize('mode', ['follow', 'both'])
+async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch, mode):
     async def supervisor(config, relay, stop_ev, stats, state, delay, shared):
         state['reports']['reports_rx'] += 2
         state['session'] = SimpleNamespace(_analytics_track=SimpleNamespace(sent=3))
@@ -904,12 +914,12 @@ async def test_a_batch_reports_session_analytics_over_each_interval(monkeypatch,
     stop, reports = threading.Event(), queue.Queue()
     task = asyncio.create_task(workers._subscriber_batch_task(
         dict(worker_id=0, batch_size=3, relay_url='moqt://127.0.0.1:4433',
-             session_analytics=True, serve_session_analytics_s=serve), stop, reports))
+             session_analytics=mode), stop, reports))
     first = await asyncio.to_thread(reports.get, timeout=5)
     second = await asyncio.to_thread(reports.get, timeout=5)
     stop.set()
     await task
-    assert (first['reports_rx'], first['reports_served']) == (6, 9 if serve else 0)
+    assert (first['reports_rx'], first['reports_served']) == (6, 9 if mode == 'both' else 0)
     assert (second['reports_rx'], second['reports_served']) == (0, 0)
 
 
@@ -946,8 +956,9 @@ async def test_viewers_follow_and_serve_session_analytics_through_the_relay(
     handle = await server.serve()
     url = f"moqt://127.0.0.1:{port}" if use_quic else f"https://127.0.0.1:{port}/"
     config = dict(relay_url=url, namespace="aiomoqt", trackname="video", insecure=True,
-                  draft=draft, worker_id=0, batch_size=2, session_analytics=on,
-                  serve_session_analytics_s=1.0 if on else 0)
+                  draft=draft, worker_id=0, batch_size=2,
+                  session_analytics='both' if on else None,
+                  session_analytics_interval=1.0)
     got = []
 
     def done():

@@ -37,7 +37,8 @@ from aiomoqt.media.broadcast import delivery_timeout_params
 from aiomoqt.messages.base import MOQTMessage
 from aiomoqt.messages.params import D20ParamType, LocationFilter
 from aiomoqt.protocol import _MOQTSessionMixin
-from aiomoqt.session_analytics import ANALYTICS_NAME, SessionAnalytics
+from aiomoqt.session_analytics import (ANALYTICS_NAME, REPORT_INTERVAL_S,
+                                      SessionAnalytics)
 from aiomoqt.track import PublishedTrack, SubscribedTrack, TrackEndKind
 from aiomoqt.types import (FilterType, MOQTRequestError, ObjectStatus,
                            ParamType, RequestErrorCode, SubscribeDoneCode)
@@ -535,11 +536,12 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     config 'delivery_timeout_ms': sent in each SUBSCRIBE, and the
     streams it resets counted as shed (follow_shed).
 
-    config 'session_analytics': each session, once subscribed, also
-    follows the relay's `.session/analytics` into state['reports'].
-    config 'serve_session_analytics_s': each session serves its
-    own; served_reports(state) counts them. A viewer is one reporter
-    across its sessions; a cycled slot's next viewer is another.
+    config 'session_analytics' 'follow' or 'both': each session, once
+    subscribed, also follows the relay's `.session/analytics` into
+    state['reports']. 'serve' or 'both': each session serves its own,
+    every config 'session_analytics_interval' at least;
+    served_reports(state) counts them. A viewer is one reporter across
+    its sessions; a cycled slot's next viewer is another.
     """
     if initial_delay > 0:
         try:
@@ -552,8 +554,10 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     multi = len(names) > 1
     watch_log = state.get('watch_log')
     cached = config.get('join_cached') and not state.get('watcher', True)
-    follow = config.get('session_analytics')
-    serve = config.get('serve_session_analytics_s')
+    analytics = config.get('session_analytics')
+    follow = analytics in ('follow', 'both')
+    serve = (config.get('session_analytics_interval', REPORT_INTERVAL_S)
+             if analytics in ('serve', 'both') else None)
     timeout_ms = config.get('delivery_timeout_ms') or 0
     for key, value in (('ended', 0), ('readds', 0), ('reopened', 0),
                        ('idle', False), ('idle_at', 0.0), ('readd', False),
@@ -1111,7 +1115,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     n_watch = watcher_count(K, config.get('watchers'))
     slots = [(new_viewer_stats(config), new_slot_state(tally, i < n_watch))
              for i in range(K)]
-    serve = config.get('serve_session_analytics_s')
+    serve = config.get('session_analytics') in ('serve', 'both')
     reports = {'reports_rx': 0}
     for _, state in slots:
         state['new_stats'] = partial(new_viewer_stats, config)
