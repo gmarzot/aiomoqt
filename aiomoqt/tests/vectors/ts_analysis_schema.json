@@ -130,13 +130,15 @@
     "objects": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["received", "lost", "dups", "groups", "groups_missing"],
+      "required": ["received", "lost", "late", "groups", "groups_missing",
+                   "groups_cut_short"],
       "properties": {
         "received": {"type": "integer", "minimum": 0},
         "lost": {"type": "integer", "minimum": 0},
-        "dups": {"type": "integer", "minimum": 0},
+        "late": {"type": "integer", "minimum": 0},
         "groups": {"type": "integer", "minimum": 0},
-        "groups_missing": {"type": "integer", "minimum": 0}
+        "groups_missing": {"type": "integer", "minimum": 0},
+        "groups_cut_short": {"type": "integer", "minimum": 0}
       }
     },
     "switches": {"type": "integer", "minimum": 0},

@@ -101,8 +101,9 @@ def test_late_and_lost_objects_make_exactly_the_expected_breaks(late):
         {'start_ns': anchor + 799 * MS, 'duration_ms': 302.0},
         {'start_ns': anchor + 2199 * MS, 'duration_ms': 301.0}]
     assert p.dropped == (300 if late == 'drop' else 0)
-    assert s['objects'] == {'received': 386, 'lost': 43, 'dups': 0,
-                            'groups': 1, 'groups_missing': 0}
+    assert s['objects'] == {'received': 386, 'lost': 43, 'late': 0,
+                            'groups': 1, 'groups_missing': 0,
+                            'groups_cut_short': 0}
     assert s['cc_errors'] == {str(PID): 1}
     released = []
     while p.due() is not None:
@@ -252,8 +253,9 @@ def test_object_loss_groups_and_end_to_end_delay():
     p.push(pkts[2], BASE + 2 * MS, 0, 3)                 # one lost
     p.push(pkts[3], BASE + 3 * MS, 2, 1)                 # group 1, 2.0
     s = p.summary()
-    assert s['objects'] == {'received': 4, 'lost': 2, 'dups': 0,
-                            'groups': 2, 'groups_missing': 1}
+    assert s['objects'] == {'received': 4, 'lost': 2, 'late': 0,
+                            'groups': 2, 'groups_missing': 1,
+                            'groups_cut_short': 0}
     assert s['e2e_ms']['source'] == 'frindell'
     assert s['e2e_ms']['samples'] == 1
     assert s['e2e_ms']['p100'] == pytest.approx(25.1)
@@ -371,6 +373,18 @@ def test_a_late_repair_after_the_join_still_counts():
         p.push(o, BASE + _on_time(k) * MS, 3, k, src='live')
     p.push(objs[50], BASE + (_on_time(50) + 400) * MS, 3, 50, src='fetch')
     assert p.model.late == 7 and p.dropped == 7
+
+
+def test_late_and_cut_short_counts_are_per_interval():
+    p = TsPlayout(None)
+    p.late, p.cut_short = 3, 1
+    assert (p.interval()['objects']['late'],
+            p.interval()['objects']['groups_cut_short']) == (3, 0)
+    p.late, p.cut_short = 5, 2
+    o = p.interval()['objects']
+    assert (o['late'], o['groups_cut_short']) == (2, 1)
+    o = p.summary()['objects']
+    assert (o['late'], o['groups_cut_short']) == (5, 2)
 
 
 def test_report_lines_match_the_schema():

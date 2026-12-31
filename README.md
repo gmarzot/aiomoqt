@@ -305,6 +305,8 @@ ffmpeg -i 'srt://0.0.0.0:9000?mode=listener' -map 0:v -c:v copy -f h264 - \
 # MPEG-TS unmodified as one mpeg2ts track (MSFTS), from its first packet; --msfts-track
 # names it and PUBLISHes it before the PSI arrives (default: program-<N>)
 python -m aiomoqt.tools.pub_media $RELAY -N ts/live --ts udp://@:5000 --msfts --msfts-track feed
+# An MPEG-TS file as a live feed: paced by its PCR, repeated with its clocks running on
+python -m aiomoqt.tools.pub_media $RELAY -N ts/live --ts clip.ts --msfts --loop
 python -m aiomoqt.tools.sub_media $RELAY -N ts/live --ts-out out.ts
 
 # Subscribe: catalog-driven, writes playable files to ./media-out

@@ -478,7 +478,7 @@ async function load() {
   } catch (e) {
     unavailable(e);
   } finally {
-    setTimeout(load, 60000);
+    setTimeout(load, 300000);
   }
 }
 

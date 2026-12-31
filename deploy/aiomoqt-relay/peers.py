@@ -4,9 +4,10 @@
 Every INTERVAL_S, from the relay's status.json: each live session's IP, role,
 transport and draft, each namespace and track an IP publishes or subscribes
 to, and the bytes each IP sends and receives per hour (from the sessions'
-rates), into a SQLite database. Every REPORT_S, a JSON summary with the
-series and top lists the page charts. Detail older than RETAIN_DAYS is
-dropped; daily totals are kept. Sessions shorter than INTERVAL_S can be missed.
+rates), into a SQLite database. Every TOTALS_S, detail older than RETAIN_DAYS
+is dropped and the daily totals are updated; daily totals are kept.
+dashboard_api.py builds the page's views from the database with charts().
+Sessions shorter than INTERVAL_S can be missed.
 """
 import calendar
 import functools
@@ -19,14 +20,11 @@ import time
 
 STATUS = os.environ.get("PEERS_STATUS", "/status/status.json")
 DB = os.environ.get("PEERS_DB", "/peers/peers.db")
-REPORT = os.environ.get("PEERS_REPORT", "/report/peers.json")
 INTERVAL_S = 5
-REPORT_S = 60
+TOTALS_S = 60
 RETAIN_DAYS = 90
 # Namespaces listed per IP and role, and IPs per namespace.
 SAMPLE = 20
-# IPs in the report, most recently seen first.
-MAX_IPS = 2000
 # Hourly series cover this many days; the long range is daily over RETAIN_DAYS.
 HOUR_DAYS = 14
 # Entries per top list and pool (all addresses, external only).
@@ -208,8 +206,8 @@ def series(db, now):
                 d["sub"][i].add(ip)
     for since, ip, transport, draft in db.execute(
             "SELECT since, ip, transport, draft FROM sessions WHERE since >= ?", (start,)):
-        i = di.get(day_of(since))
-        if i is None:
+        i = int((since - start) // 86400)
+        if i >= nd:
             continue
         for v in views[:1] if is_local(ip) else views:
             d = days[v]
@@ -220,8 +218,8 @@ def series(db, now):
                 d[f"d{draft}"][i] += 1
     for hour, ip, out, inb in db.execute(
             "SELECT hour, ip, bytes_out, bytes_in FROM traffic WHERE hour >= ?", (start,)):
-        i = di.get(day_of(hour))
-        if i is None:
+        i = int((hour - start) // 86400)
+        if i >= nd:
             continue
         for v in views[:1] if is_local(ip) else views:
             days[v]["out"][i] += out
@@ -311,7 +309,9 @@ def charts(db, now):
                         "long": window(db, now, 0)}}
 
 
-def summarize(db, now):
+def update_days(db, now):
+    """Daily totals from the newest stored day or yesterday on; earlier days are final."""
+    newest = db.execute("SELECT MAX(day) FROM days").fetchone()[0] or ""
     db.execute("""
         INSERT OR REPLACE INTO days
         SELECT d.day, COUNT(DISTINCT d.ip),
@@ -321,58 +321,7 @@ def summarize(db, now):
                 WHERE date(s.since, 'unixepoch') = d.day),
                COUNT(DISTINCT CASE WHEN d.role = 'pub' AND d.namespace != ''
                                    THEN d.namespace END)
-        FROM daily d GROUP BY d.day""")
-    days = [dict(zip(("day", "ips", "pub_ips", "sub_ips", "sessions", "namespaces"), r))
-            for r in db.execute("SELECT * FROM days ORDER BY day DESC")]
-
-    peers = {}
-    for ip, first, last, n, roles, transports, drafts in db.execute(
-            "SELECT ip, MIN(since), MAX(last), COUNT(*), GROUP_CONCAT(DISTINCT role), "
-            "GROUP_CONCAT(DISTINCT transport), GROUP_CONCAT(DISTINCT draft) "
-            "FROM sessions GROUP BY ip"):
-        peers[ip] = {"ip": ip, "first": first, "last": last, "sessions": n,
-                     "roles": sorted(filter(None, (roles or "").split(","))),
-                     "transports": sorted(filter(None, (transports or "").split(","))),
-                     "drafts": sorted({int(d) for d in (drafts or "").split(",") if d}),
-                     "pub": {"n": 0, "sample": []}, "sub": {"n": 0, "sample": []}}
-    names = {}
-    for ip, role, ns, tracks, first, last in db.execute(
-            "SELECT ip, role, namespace, COUNT(NULLIF(track, '')), MIN(first), MAX(last) "
-            "FROM seen GROUP BY ip, role, namespace ORDER BY MAX(last) DESC"):
-        p = peers.setdefault(ip, {"ip": ip, "first": first, "last": last, "sessions": 0,
-                                  "roles": [], "transports": [], "drafts": [],
-                                  "pub": {"n": 0, "sample": []}, "sub": {"n": 0, "sample": []}})
-        side = p[role]
-        side["n"] += 1
-        if len(side["sample"]) < SAMPLE:
-            side["sample"].append({"namespace": ns, "tracks": tracks, "last": last})
-        e = names.setdefault(ns, {"namespace": ns, "first": first, "last": last,
-                                  "publishers": [], "tracks": 0, "subscribers": 0,
-                                  "sub_sample": []})
-        e["first"], e["last"] = min(e["first"], first), max(e["last"], last)
-        if role == "pub":
-            e["tracks"] = max(e["tracks"], tracks)
-            if len(e["publishers"]) < SAMPLE:
-                e["publishers"].append(ip)
-        else:
-            e["subscribers"] += 1
-            if len(e["sub_sample"]) < SAMPLE:
-                e["sub_sample"].append(ip)
-    ip_list = sorted(peers.values(), key=lambda p: -p["last"])
-    for p in ip_list:
-        p["local"] = is_local(p["ip"])
-    return {"generated": now, "retain_days": RETAIN_DAYS, "hour_days": HOUR_DAYS,
-            "interval_s": INTERVAL_S, "ip_count": len(ip_list), "days": days,
-            "ips": ip_list[:MAX_IPS],
-            "namespaces": sorted(names.values(), key=lambda e: -e["last"]),
-            "charts": charts(db, now)}
-
-
-def write_report(report):
-    tmp = REPORT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(report, f, separators=(",", ":"))
-    os.replace(tmp, REPORT)
+        FROM daily d WHERE d.day >= ? GROUP BY d.day""", (min(newest, day_of(now - 86400)),))
 
 
 def main():
@@ -381,7 +330,7 @@ def main():
     db.execute("INSERT OR IGNORE INTO meta VALUES ('bytes_since', ?)", (time.time(),))
     db.commit()
     mtime = None
-    reported = 0.0
+    totaled = 0.0
     sampled = None
     while True:
         now = time.time()
@@ -396,11 +345,11 @@ def main():
                 record(db, st, now, dt)
                 db.commit()
                 sampled = now
-            if now - reported >= REPORT_S:
+            if now - totaled >= TOTALS_S:
                 prune(db, now)
-                write_report(summarize(db, now))
+                update_days(db, now)
                 db.commit()
-                reported = now
+                totaled = now
         except (OSError, ValueError, sqlite3.Error) as e:
             print(f"peers: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         time.sleep(INTERVAL_S)

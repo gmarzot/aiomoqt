@@ -841,7 +841,8 @@ class _TsLane:
         p = self.player
         assert p is not None
         if self.track is not None:
-            p.dups = self.track.order.late
+            p.late = self.track.order.late
+            p.cut_short = self.track.order.short_groups
         body = (p.interval() if kind == 'interval' else
                 p.summary() if final else p.totals())
         t = self.track
@@ -2435,6 +2436,8 @@ async def run(args):
             asyncio.ensure_future(_follow_timeline(
                 feed_session, args.namespace, sub.catalog, lane, lane.name))
     follows: list = []
+    # The one-relay feed --repair sends LOC, CMAF and LOCMAF tracks through.
+    repairing: Optional[MediaFeeds] = None
     if getattr(args, 'ha', None) or listen:
         if listen:
             # The tracks follow the publisher session across reconnects.
@@ -2637,6 +2640,7 @@ async def run(args):
             if args.repair and not any(isinstance(t, MsftsTrackSubscriber)
                                        for t in sub.tracks.values()):
                 sub.through(one, 0)
+                repairing = one
         metrics = None
         if args.session_metrics:
             metrics = _SessionMetrics(session, _metrics_hook(analysis, lane))
@@ -2771,6 +2775,11 @@ async def run(args):
                         f"times after TOO_FAR_BEHIND")
         if ts_mode:
             return _ts_status(args, lane)
+        if repairing is not None:
+            r = repairing.repairs()
+            _status(f"  repair: {r['fetches']} FETCHes, {r['objects']} "
+                    f"objects, {r['expired']} expired, {r['skipped']} "
+                    f"skipped")
         for line in _feeds_lines(args, feeds):
             _status(line)
         if writers is None:

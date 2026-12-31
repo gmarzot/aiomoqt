@@ -304,7 +304,8 @@ class _Window:
         self.groups = 0
         self.groups_missing = 0
         self.base = {ms: (0, 0, 0, 0) for ms in buffers}
-        self.dups0 = 0
+        self.late0 = 0
+        self.cut_short0 = 0
         self.switches0 = 0
         self.breaks: List[Tuple[int, int]] = []
 
@@ -361,7 +362,8 @@ class TsPlayout:
         self._init = init
         self._feed_init()
         self._repcr = False
-        self.dups = 0
+        self.late = 0
+        self.cut_short = 0
         self.e2e_source: Optional[str] = None
         self._cc: Dict[int, int] = {}
         self._idx = 0
@@ -876,7 +878,8 @@ class TsPlayout:
         nxt.base = {ms: self._counts(ms) for ms in self.buffers}
         if self.model is not None:
             nxt.base[None] = self._counts(None)
-        nxt.dups0 = self.dups
+        nxt.late0 = self.late
+        nxt.cut_short0 = self.cut_short
         nxt.switches0 = self.switches
         self._win = nxt
         return out
@@ -938,8 +941,9 @@ class TsPlayout:
             "playout": playout,
             "buffers": {str(ms): self._delta(w, ms) for ms in self.buffers},
             "objects": {"received": w.objects, "lost": w.lost,
-                        "dups": self.dups - w.dups0, "groups": w.groups,
-                        "groups_missing": w.groups_missing},
+                        "late": self.late - w.late0, "groups": w.groups,
+                        "groups_missing": w.groups_missing,
+                        "groups_cut_short": self.cut_short - w.cut_short0},
             "switches": self.switches - w.switches0,
             "reconnects": self.reconnects,
             "e2e_ms": None if e2e is None else {

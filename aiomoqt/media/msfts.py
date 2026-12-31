@@ -1156,7 +1156,10 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
     or `fill_limit_s`, the smaller. When the live objects start in a
     later group, the order starts there if the rest of the fill's group
     will not come (the publisher was paused, and resumes at its next
-    one), or if the fill's head is older than that limit. `filled` counts
+    one), or if the fill's head is older than that limit; with neither a
+    budget nor `playout`, a fill that came whole first waits out the
+    order's hold for that rest, whose stream may be behind the next
+    group's. `filled` counts
     fill objects placed, `fill_late` those the order had passed.
 
     restart() starts the track over for a publisher that started it
@@ -1230,7 +1233,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.playout = False
         # The first live PCR (27 MHz), its arrival, monotonic ns, and PID.
         self.live_pcr: Optional[Tuple[int, int, int]] = None
-        # When the SUBSCRIBE was sent, monotonic s.
+        # When the first SUBSCRIBE was sent, monotonic s.
         self.asked_at: Optional[float] = None
         self.filled = 0
         self.fill_late = 0
@@ -1247,6 +1250,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self._join_group: Optional[int] = None
         self._join_goes_on = False
         self._live_group: Optional[int] = None
+        # The order's wait decides whether the fill's group goes on.
+        self._join_waits = False
         # The live objects' clock is known.
         self._live_ready = False
         self.on_restart: Optional[Callable[[], None]] = None
@@ -1259,7 +1264,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                         **kwargs):
         live = MOQT_DEFAULT_PRIORITY if priority is None else priority
         self.repair_priority = min(255, live + 1)
-        self.asked_at = _loop_time()
+        if self.asked_at is None:
+            self.asked_at = _loop_time()
         if self.fill and self.trackname is not None and not args and not (
                 kwargs.keys() & {'filter_type', 'location_filter'}):
             self._fill_ask(kwargs)
@@ -1419,15 +1425,30 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         one to the other."""
         if self._fill_waits():
             return
-        if self._fill_over and (self._past_fill() or self._outdated()):
-            self._join_group = self._fill_end = None
-            self._release(self.order.skip_to(cast(int, self._live_group), 0,
-                                             _loop_time()))
+        if self._fill_over:
+            if self._outdated() or self._past_fill() and (
+                    self.order.budget_s is not None or self.playout):
+                self._start_at_live()
+            elif self._past_fill():
+                end = self._fill_end
+                if end is not None and self.order.passed(*end):
+                    # The group's live stream may be behind the next one's.
+                    self._join_waits = True
+                else:
+                    self._start_at_live()
         self._flush_fill()
         end = self._fill_end
         if self._fill_over and end is not None and not self.order.passed(
                 *end):
             self._fill_failed()
+
+    def _start_at_live(self) -> None:
+        """The rest of the fill's group will not come: on to the first
+        live object's group."""
+        self._join_waits = False
+        self._join_group = self._fill_end = None
+        self._release(self.order.skip_to(cast(int, self._live_group), 0,
+                                         _loop_time()))
 
     def _fill_failed(self) -> None:
         """Stop waiting for the rest of the fill: on to the live
@@ -1487,6 +1508,7 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
         self.live_pcr = None
         self._live_group = None
         self._live_ready = False
+        self._join_waits = False
         if self.on_restart is not None:
             self.on_restart()
 
@@ -1508,7 +1530,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
             elif self._repair(group_id, self._top.get(group_id, -1) + 1,
                               group_id):
                 return
-        self._release(self.order.end_group(group_id, _loop_time()))
+        self._release(self.order.end_group(group_id, _loop_time(),
+                                           short=not clean))
 
     def _slice_ended(self, group: int, subgroup: int, clean: bool,
                      reset_code: int = 0) -> None:
@@ -1836,7 +1859,8 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
 
     def _stall(self) -> Optional[Tuple[int, int, int]]:
         """The gap the order waits for, if no repair has asked for it."""
-        gap = self.order.gap() if self.repair_s else None
+        gap = (self.order.gap() if self.repair_s and not self._join_waits
+               else None)
         if gap is None or gap[:2] in self._stalls:
             return None
         at = gap[:2]
@@ -1866,6 +1890,11 @@ class MsftsTrackSubscriber(LocTrackSubscriber):
                             f"track={name_text(self.trackname)}")
             self._release([])
             return
+        if self._join_waits:
+            self._join_waits = False
+            if self._past_fill():
+                self._start_at_live()
+                return
         released = self.order.timeout(_loop_time())
         if released and released[0][0] != self._skip_group:
             self._skip_group = released[0][0]
