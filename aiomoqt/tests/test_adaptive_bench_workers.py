@@ -145,6 +145,8 @@ async def test_exit_max_ends_the_run_at_the_first_back_off(capsys, signal, reaso
     (['--exit', 'max', '--mode', 'subs', '--role', 'pub'], 'no max to reach'),
     (['-t', '-1'], 'seconds, or 0'),
     (['--mode', 'subs', '--step-subs', '0'], '--step-subs: above 0'),
+    (['--interval', '0'], '--interval: seconds, above 0'),
+    (['--interval', 'nan'], '--interval: seconds, above 0'),
     (['--mode', 'subs', '-S', '-1'], '-S/--stagger: seconds, 0 or more'),
     (['-P', '0'], 'must be 1 or more'),
 ])

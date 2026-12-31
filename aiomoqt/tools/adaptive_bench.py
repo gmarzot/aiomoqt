@@ -2853,6 +2853,8 @@ def parse_args():
         p.error("--exit max: --role pub has no max to reach")
     if args.step_subs < 1:
         p.error("--step-subs: above 0")
+    if not (math.isfinite(args.interval) and args.interval > 0):
+        p.error("--interval: seconds, above 0 and finite")
     if args.hold < 0 or args.confirm <= 0:
         p.error("--hold and --confirm: seconds")
     if min(args.trial_gap, args.base_s, args.join_bound) <= 0:
