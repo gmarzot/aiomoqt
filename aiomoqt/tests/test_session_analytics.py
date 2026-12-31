@@ -1315,6 +1315,9 @@ async def _relay(monkeypatch, draft, use_quic, on=True, interval=1.0,
     monkeypatch.setattr(relay, "_session_analytics_interval_s", interval)
     monkeypatch.setattr(relay, "_session_analytics_sets", sets)
     monkeypatch.setattr(relay, "_session_analytics_delivery", delivery)
+    # Reporter id and name, so report sizes, independent of the host's name.
+    monkeypatch.setattr(relay, "_analytics_name", lambda port: f"relay:{port}")
+    monkeypatch.setattr(relay, "_reporter_id", None)
     relayed = []
     plain = relay._relay_subscribe
 
@@ -1620,12 +1623,8 @@ async def test_datagram_delivery_when_it_fits(monkeypatch, draft, use_quic):
             await v.follow()
             await v.next(2)
             # The first report can land before the SUBSCRIBE returns.
-            served = _server_side(connect, v)._analytics_track
-            detail = (room, served._datagram_max, served.mapping,
-                      [len(_encode(r).encode()) for r in v.reports],
-                      v.datagrams)
-            assert len(v.datagrams) >= 2 and all(v.datagrams), detail
-            assert all(map(fits, v.reports)), detail
+            assert len(v.datagrams) >= 2 and all(v.datagrams)
+            assert all(map(fits, v.reports))
         for v in (big, small):
             _server_side(connect, v).set_peer_report_request(
                 {"metricSets": ["subscription"]})
