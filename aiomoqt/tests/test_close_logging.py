@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from aiopquic.quic.configuration import QuicConfiguration
-from aiopquic.quic.events import ConnectionTerminated, WebTransportSessionClosed
+from aiopquic.quic.events import (
+    ConnectionTerminated, StreamDataReceived, WebTransportSessionClosed)
 
 import aiomoqt.server
 
@@ -448,6 +449,21 @@ async def test_local_close_is_one_line(records, use_quic, how):
     peer_lines = [m for m in _lines(records) if m not in _lines(records, port)]
     assert len(peer_lines) == 1, _lines(records)
     assert peer_lines[0].endswith("; reason: bye"), peer_lines
+
+
+@requires_certs
+@pytest.mark.parametrize("use_quic", _REAL)
+@pytest.mark.parametrize("ours", [True, False], ids=["ours", "peer"])
+async def test_stream_data_after_close_warns_only_after_the_peers(
+        records, use_quic, ours):
+    async with _pair(use_quic) as (client, peer, port):
+        (client if ours else peer).close(SessionCloseCode.NO_ERROR, "bye")
+        await _closed(client, peer)
+        client._quic_event(StreamDataReceived(stream_id=7, data=b"x",
+                                              end_stream=False))
+    (late,) = [r for r in records.records
+               if r.getMessage().startswith("QUIC: stream data after close")]
+    assert late.levelno == (logging.DEBUG if ours else logging.WARNING)
 
 
 @requires_certs
