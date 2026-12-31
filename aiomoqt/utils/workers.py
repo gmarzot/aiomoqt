@@ -1069,6 +1069,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
       {"kind": "batch_stats", "worker_id": W, "batch_size": K,
        "active": <subscribed slots>, "delivering": <slots at rate>,
        "t", "dt", "rx_bytes", "rx_objs" (deltas over dt),
+       "cpu_s" (CPU seconds this event loop's thread used over dt),
        "lat_n", "lat_p90_ms", "lat_mean_ms" (worst slot with samples),
        "jitter_ms", "loss", "total_bytes", "total_objs",
        "refused" (subscribes the relay refused so far), "refusing" (slots
@@ -1144,10 +1145,12 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
 
     async def _batch_stats_loop():
         last_t = time.monotonic()
+        last_cpu = time.thread_time()
         served_before = 0
         while not stop_ev.is_set():
             await asyncio.sleep(STATS_INTERVAL_S)
             now = time.monotonic()
+            cpu = time.thread_time()
             agg_bytes = agg_objs = agg_iv_lost = 0
             cum_loss = total_bytes = total_objs = 0
             worst_p90 = worst_mean = None
@@ -1219,7 +1222,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'kind': 'batch_stats', 'worker_id': worker_id,
                 'batch_size': K, 'active': active,
                 'delivering': delivering,
-                't': now, 'dt': now - last_t,
+                't': now, 'dt': now - last_t, 'cpu_s': cpu - last_cpu,
                 'rx_bytes': agg_bytes, 'rx_objs': agg_objs,
                 'iv_lost': agg_iv_lost, 'loss': cum_loss,
                 'lat_n': lat_n,
@@ -1241,7 +1244,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
                 'idle_ready': idle_ready, 'readd_used': granted['used'],
                 **take_join_tally(tally),
             })
-            last_t, served_before = now, served
+            last_t, last_cpu, served_before = now, cpu, served
 
     async def _trial_loop():
         states = [state for _, state in slots]
