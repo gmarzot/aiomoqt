@@ -569,10 +569,27 @@ def add_interval(p):
                         f'(default: {DEFAULT_INTERVAL_S:g})')
 
 
-def add_session(p, drafts=MOQT_DEFAULT_DRAFTS, fc_window_default='16 MiB'):
+def _fc_window(names):
+    """argparse type for --fc-window: bytes, or one of `names`."""
+    if not names:
+        return int
+
+    def parse(value):
+        if value in names:
+            return value
+        try:
+            return int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"bytes or {' or '.join(names)}, not {value!r}") from None
+    return parse
+
+
+def add_session(p, drafts=MOQT_DEFAULT_DRAFTS, fc_window_names=(),
+                fc_window_help=''):
     """`drafts`, newest first: what the --draft help lists, and what the
-    tool offers without --draft. `fc_window_default`: --fc-window's
-    default as its help states it."""
+    tool offers without --draft. `fc_window_names`: values --fc-window
+    takes beside bytes, which `fc_window_help` explains."""
     p.add_argument('--draft', type=parse_draft_spec, default=None,
                    help='MoQT draft: '
                         f'{", ".join(map(str, sorted(drafts)))}; '
@@ -590,11 +607,15 @@ def add_session(p, drafts=MOQT_DEFAULT_DRAFTS, fc_window_default='16 MiB'):
                    help='Option string for the congestion controller, e.g. '
                         'Q0.02: bbr sends bursts of 20 ms of pacing rate')
     add_batching(p)
-    p.add_argument('--fc-window', type=int, default=None, metavar='BYTES',
+    names = tuple(fc_window_names)
+    p.add_argument('--fc-window', type=_fc_window(names), default=None,
+                   metavar='|'.join(('BYTES', *names)),
                    help='QUIC flow-control window, per stream and per '
                         'connection; the receiver buffers this much per '
                         'stream. Above rate x RTT for long-RTT runs. '
-                        f'Default: {fc_window_default}')
+                        'Default: 16 MiB'
+                        + (f'. {_pct(fc_window_help)}' if fc_window_help
+                           else ''))
     p.add_argument('--max-queued-bytes', type=int, default=None,
                    help='Aggregate publisher TX budget across ALL '
                         'streams. Default: aiopquic default (4 MiB). '

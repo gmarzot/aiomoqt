@@ -796,39 +796,59 @@ def test_ramp_rate_is_subs_mode_only(monkeypatch, capsys):
     assert 'subs-mode only' in capsys.readouterr().err
 
 
-# -- viewers' flow-control window ---------------------------------------------
+# -- --fc-window keyframe ------------------------------------------------------
 
-@pytest.mark.parametrize('extra, window', [
-    (('--video', '480p'), 327_680),
-    (('--video', '1080p'), 1_310_720),
-    (('--video', '4kuhd'), 4_653_056),
-    ((), 2_555_904),                                  # 2 s at 10 Mb/s
-    (('--sub-mbps', '1', '-s', '200000'), 458_752),   # 2 x 200 kB objects
-    (('--video', '1080p', '--fc-window', '123456'), 123_456),
-])
-def test_viewers_window_is_derived_unless_given(monkeypatch, extra, window):
-    _argv(monkeypatch, '--mode', 'subs', *extra)
-    assert ab.parse_args().viewer_fc_window == window
+@pytest.mark.parametrize('video, window', [
+    ('480p', 79 * 1024), ('1080p', 391 * 1024), ('4kuhd', 1454 * 1024)])
+def test_keyframe_window_is_twice_the_key_frame(monkeypatch, video, window):
+    _argv(monkeypatch, '--mode', 'subs', '--video', video, '--fc-window', 'keyframe')
+    args = ab.parse_args()
+    assert (args.viewer_fc_window, args.fc_window) == (window, None)
 
 
-def test_only_subs_mode_viewers_get_a_window(monkeypatch):
-    _argv(monkeypatch)
-    assert ab.parse_args().viewer_fc_window is None
-    _argv(monkeypatch, '--mode', 'subs', '--role', 'pub')
-    assert ab.parse_args().viewer_fc_window is None
+@pytest.mark.parametrize('extra', [
+    ('--mode', 'subs'), (), ('--mode', 'subs', '--video', '1080p', '--role', 'pub')],
+    ids=['no-video', 'bw-mode', 'role-pub'])
+def test_keyframe_window_needs_video_viewers(monkeypatch, capsys, extra):
+    _argv(monkeypatch, *extra, '--fc-window', 'keyframe')
+    with pytest.raises(SystemExit):
+        ab.parse_args()
+    assert 'needs --video in subs mode' in capsys.readouterr().err
 
 
-async def test_viewer_transport_carries_the_window_the_publisher_not(monkeypatch, capsys):
-    configs = _processes(monkeypatch)
+def test_window_bytes_and_default_are_as_before(monkeypatch):
+    _argv(monkeypatch, '--mode', 'subs', '--video', '1080p', '--fc-window', '123456')
+    args = ab.parse_args()
+    assert (args.fc_window, args.viewer_fc_window) == (123456, None)
     _argv(monkeypatch, '--mode', 'subs', '--video', '1080p')
+    args = ab.parse_args()
+    assert (args.fc_window, args.viewer_fc_window) == (None, None)
+
+
+def test_keyframe_is_adaptive_bench_only(monkeypatch):
+    from aiomoqt.tools import sub_bench
+    url = 'moqt://127.0.0.1:4433'
+    monkeypatch.setattr(sys, 'argv', ['sub_bench', url, '--fc-window', 'keyframe'])
+    with pytest.raises(SystemExit):
+        sub_bench.parse_args()
+    monkeypatch.setattr(sys, 'argv', ['sub_bench', url, '--fc-window', '65536'])
+    assert sub_bench.parse_args().fc_window == 65536
+
+
+@pytest.mark.parametrize('keyframe', [False, True], ids=['default', 'keyframe'])
+async def test_viewer_window_and_publisher_untouched(monkeypatch, capsys, keyframe):
+    configs = _processes(monkeypatch)
+    extra = ('--fc-window', 'keyframe') if keyframe else ()
+    _argv(monkeypatch, '--mode', 'subs', '--video', '1080p', *extra)
     assert await ab.main() == 0
     subs = [cfg for name, cfg in configs if name == 'sub_batch_worker_entry']
     pubs = [cfg for name, cfg in configs if name == 'pub_worker_entry']
-    assert subs and all(cfg['flow_control_window'] == 1_310_720 for cfg in subs)
-    assert pubs and all('flow_control_window' not in cfg for cfg in pubs)
+    assert subs and pubs
+    assert all(cfg.get('flow_control_window') == (400_384 if keyframe else None)
+               for cfg in subs)
+    assert all('flow_control_window' not in cfg for cfg in pubs)
     out = capsys.readouterr().out
-    assert ('viewer window:      1.25 MiB (derived: max(2 s at 5 Mb/s, 2 x '
-            '200,000 B objects))') in out
+    assert ('viewer window:      391 KiB (keyframe: 2 x 200,000 B)' in out) is keyframe
 
 
 # -- viewers and session analytics ------------------------------------------
