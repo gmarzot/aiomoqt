@@ -707,7 +707,8 @@ class SubsActuator:
                  delivery_timeout_ms: int = 0):
         if not stagger >= 0:
             raise ValueError(f"stagger must be 0 or more, not {stagger}")
-        # Set by probe_step_subs(); its samples while it runs.
+        # probe_step_subs(): its choice, its samples while it runs, and its
+        # workers, whose late reports are dropped.
         self.auto_step: Optional[StepSubsChoice] = None
         self._probe: Optional[list] = None
         self._probe_wids: set = set()
