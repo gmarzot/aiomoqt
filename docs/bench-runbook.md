@@ -123,6 +123,16 @@ what subscribers share:
 - **`--fc-window`** (16 MiB, per stream and per connection) bounds what each
   subscriber can buffer. It fills only when a subscriber falls behind, but
   size RAM and `udp_mem` for the worst case a run provokes.
+- **adaptive_bench subs-mode viewers default to a smaller window:** 2 s of
+  the viewer's rate (`--sub-mbps`, or the `--video` profile's) or 2 of its
+  largest objects (the profile's key frame, else `-s`), the larger, rounded
+  up to 64 KiB. Two seconds cover loss recovery over several round trips and
+  a key-frame burst, which is about a third of a second's bytes; a window
+  much under that throttles both on long or lossy paths. At 30 fps and a 1 s
+  GOP: 480p 320 KiB, 720p 640 KiB, 1080p 1.25 MiB, 1440p 2.06 MiB, 4k
+  3.38 MiB, 4kuhd 4.44 MiB; without `--video`, 2.44 MiB at the default
+  10 Mb/s. `--fc-window` sets it outright; the banner's `viewer window:` line
+  shows the one in use. The publisher keeps 16 MiB.
 - **`--max-queued-bytes` and `--max-inflight-bytes` are publisher send
   budgets** (aggregate, default 4 MiB; per stream, default 1 MiB), not
   receive queues.

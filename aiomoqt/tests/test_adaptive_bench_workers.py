@@ -796,6 +796,41 @@ def test_ramp_rate_is_subs_mode_only(monkeypatch, capsys):
     assert 'subs-mode only' in capsys.readouterr().err
 
 
+# -- viewers' flow-control window ---------------------------------------------
+
+@pytest.mark.parametrize('extra, window', [
+    (('--video', '480p'), 327_680),
+    (('--video', '1080p'), 1_310_720),
+    (('--video', '4kuhd'), 4_653_056),
+    ((), 2_555_904),                                  # 2 s at 10 Mb/s
+    (('--sub-mbps', '1', '-s', '200000'), 458_752),   # 2 x 200 kB objects
+    (('--video', '1080p', '--fc-window', '123456'), 123_456),
+])
+def test_viewers_window_is_derived_unless_given(monkeypatch, extra, window):
+    _argv(monkeypatch, '--mode', 'subs', *extra)
+    assert ab.parse_args().viewer_fc_window == window
+
+
+def test_only_subs_mode_viewers_get_a_window(monkeypatch):
+    _argv(monkeypatch)
+    assert ab.parse_args().viewer_fc_window is None
+    _argv(monkeypatch, '--mode', 'subs', '--role', 'pub')
+    assert ab.parse_args().viewer_fc_window is None
+
+
+async def test_viewer_transport_carries_the_window_the_publisher_not(monkeypatch, capsys):
+    configs = _processes(monkeypatch)
+    _argv(monkeypatch, '--mode', 'subs', '--video', '1080p')
+    assert await ab.main() == 0
+    subs = [cfg for name, cfg in configs if name == 'sub_batch_worker_entry']
+    pubs = [cfg for name, cfg in configs if name == 'pub_worker_entry']
+    assert subs and all(cfg['flow_control_window'] == 1_310_720 for cfg in subs)
+    assert pubs and all('flow_control_window' not in cfg for cfg in pubs)
+    out = capsys.readouterr().out
+    assert ('viewer window:      1.25 MiB (derived: max(2 s at 5 Mb/s, 2 x '
+            '200,000 B objects))') in out
+
+
 # -- viewers and session analytics ------------------------------------------
 
 def test_session_analytics_flags_are_off_by_default(monkeypatch):

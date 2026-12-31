@@ -569,9 +569,10 @@ def add_interval(p):
                         f'(default: {DEFAULT_INTERVAL_S:g})')
 
 
-def add_session(p, drafts=MOQT_DEFAULT_DRAFTS):
+def add_session(p, drafts=MOQT_DEFAULT_DRAFTS, fc_window_default='16 MiB'):
     """`drafts`, newest first: what the --draft help lists, and what the
-    tool offers without --draft."""
+    tool offers without --draft. `fc_window_default`: --fc-window's
+    default as its help states it."""
     p.add_argument('--draft', type=parse_draft_spec, default=None,
                    help='MoQT draft: '
                         f'{", ".join(map(str, sorted(drafts)))}; '
@@ -593,7 +594,7 @@ def add_session(p, drafts=MOQT_DEFAULT_DRAFTS):
                    help='QUIC flow-control window, per stream and per '
                         'connection; the receiver buffers this much per '
                         'stream. Above rate x RTT for long-RTT runs. '
-                        'Default: 16 MiB')
+                        f'Default: {fc_window_default}')
     p.add_argument('--max-queued-bytes', type=int, default=None,
                    help='Aggregate publisher TX budget across ALL '
                         'streams. Default: aiopquic default (4 MiB). '

@@ -44,7 +44,7 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
 from aiomoqt.media.analytics import report_interval_ms
 from aiomoqt.session_analytics import REPORT_INTERVAL_S
-from aiomoqt.track import SubscribedTrack
+from aiomoqt.track import SubscribedTrack, VideoTrack
 from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
 from aiomoqt.utils import cli as _cli
 from aiomoqt.utils import join_burst as _burst
@@ -56,6 +56,30 @@ from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
 from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  KEY_PRUNE_EVERY, KEY_REORDER_SLACK,
                                  note_clock_offset, send_time_us)
+
+# Subs-mode viewers' default QUIC flow-control window: VIEWER_FC_S of the
+# viewer's rate (loss recovery over several RTTs plus a key-frame burst) or
+# VIEWER_FC_OBJECTS of its largest object, the larger, in VIEWER_FC_UNIT.
+VIEWER_FC_S = 2.0
+VIEWER_FC_OBJECTS = 2
+VIEWER_FC_UNIT = 64 * 1024
+VIEWER_FC_HELP = ("16 MiB; subs-mode viewers: 2 s of their rate or 2 of their "
+                  "largest objects (--video: the key frame), the larger, "
+                  "rounded up to 64 KiB. At 30 fps and a 1 s GOP: 480p "
+                  "320 KiB, 720p 640 KiB, 1080p 1.25 MiB, 4k 3.38 MiB, "
+                  "4kuhd 4.44 MiB")
+
+
+def viewer_fc_window(sub_mbps: float, largest_object: int) -> int:
+    """The subs-mode viewers' default flow-control window, in bytes."""
+    need = max(VIEWER_FC_S * sub_mbps * 1e6 / 8,
+               VIEWER_FC_OBJECTS * largest_object)
+    return math.ceil(need / VIEWER_FC_UNIT) * VIEWER_FC_UNIT
+
+
+def _size(n: int) -> str:
+    return f"{n / 2**20:.2f} MiB" if n >= 2**20 else f"{n / 1024:.0f} KiB"
+
 
 # --viewer-session-analytics: what a viewer does with .session/analytics.
 VIEWER_ANALYTICS = ("pub", "sub", "both")
@@ -2655,7 +2679,7 @@ def parse_args():
     p.add_argument("--interval", type=float, default=5.0,
                    metavar="SECONDS",
                    help="controller tick period seconds (default: 5)")
-    _cli.add_session(p)
+    _cli.add_session(p, fc_window_default=VIEWER_FC_HELP)
     _cli.add_keepalive(p)
     p.add_argument("-N", "--namespace", default="aiomoqt",
                    help="MoQT namespace (default: aiomoqt)")
@@ -2984,6 +3008,15 @@ def parse_args():
         _cli.check_video(p, args)
         args.sub_mbps = (args.object_size * 8 * args.video_fps / 1e6
                          + _cli.side_tracks_mbps(args.side_tracks))
+    # The viewers' window: --fc-window, else derived (VIEWER_FC_S).
+    args.viewer_fc_window = args.viewer_fc_largest = None
+    if args.mode == "subs" and args.role != "pub":
+        args.viewer_fc_largest = (
+            VideoTrack.PROFILES[args.video]["i_frame"] if args.video
+            else args.object_size)
+        args.viewer_fc_window = (
+            args.fc_window if args.fc_window is not None
+            else viewer_fc_window(args.sub_mbps, args.viewer_fc_largest))
 
     args.scenario = Scenario(
         object_size=args.object_size,
@@ -3074,6 +3107,12 @@ def _print_banner(args):
           + (" over baseline (split hosts)" if args.skew_safe_signals
              else ""))
     print(f"  transport:          {_cli.describe_transport(args)}")
+    window = getattr(args, "viewer_fc_window", None)
+    if window is not None:
+        why = ("--fc-window" if args.fc_window is not None
+               else f"derived: max(2 s at {args.sub_mbps:.3g} Mb/s, 2 x "
+                    f"{args.viewer_fc_largest:,} B objects)")
+        print(f"  viewer window:      {_size(window)} ({why})")
     print("─" * 68)
     print()
     print()
@@ -3338,7 +3377,9 @@ async def main():
             interval_s=args.scenario.interval_s,
             stagger=args.stagger,
             shortfall_ratio=args.shortfall_ratio,
-            transport_options=_cli.transport_kwargs(args),
+            transport_options={
+                **_cli.transport_kwargs(args),
+                "flow_control_window": args.viewer_fc_window},
             # Split hosts: absolute latency carries their clock offset.
             slot_latency_ms=(0.0 if args.skew_safe_signals
                              else args.latency_threshold),
