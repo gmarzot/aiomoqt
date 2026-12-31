@@ -41,7 +41,8 @@ from .timing import (
     BENCH_TIMESTAMP as MOQT_TIMESTAMP_EXT, LOC_TIMESCALE, LOC_TIMESTAMP,
     SOURCE_LOC, TimestampMalformed, TrackTiming, capture_time_us,
 )
-from ..types import ObjectStatus
+from ..context import canonical_stream_reset
+from ..types import ObjectStatus, StreamResetCode
 
 # Per-group state spans at most KEY_HORIZON groups: every
 # KEY_PRUNE_EVERY new groups, keys over KEY_REORDER_SLACK behind the
@@ -51,7 +52,7 @@ KEY_PRUNE_EVERY = 16
 KEY_HORIZON = KEY_REORDER_SLACK + KEY_PRUNE_EVERY
 
 __all__ = ['MOQT_TIMESTAMP_EXT', 'LOC_TIMESCALE', 'LOC_TIMESTAMP',
-           'SenderStats', 'TrackStats', 'send_time_us']
+           'SenderStats', 'TrackStats', 'follow_shed', 'send_time_us']
 
 
 def send_time_us(exts, timing: Optional[TrackTiming] = None,
@@ -232,12 +233,25 @@ class TrackStats:
     once a group two ahead arrives; the first group (joined mid-way) and
     the newest two are never settled.
 
+    shed=True (with group_loss) counts what a delivery timeout dropped
+    apart from loss: whole groups skipped over, and what a group lacks
+    once note_shed() says a stream of it was reset with DELIVERY_TIMEOUT.
+
     A duplicate, an id already received on its subgroup, counts only in
     dups, not in objects, bytes or its group. It is recognized from the
     subgroup's first id, stride and recorded gaps; on a subgroup whose ids
     leave the stride, or whose gaps were too large to record, an older
     repeat counts as out-of-order.
     """
+
+    # Shed counts, and the groups shed (True while skipped whole), set
+    # per instance only when shed is counted. _rejoin_gap: the next
+    # group-id jump follows a rejoin, so it is lost, not shed.
+    total_shed = 0
+    groups_shed = 0
+    streams_shed = 0
+    _shed: Optional[dict] = None
+    _rejoin_gap = False
 
     def __init__(self, window_s: float = 5.0,
                  reservoir: int = 10000,
@@ -246,7 +260,8 @@ class TrackStats:
                  minimal: bool = False,
                  latency_every: int = 1,
                  group_loss: bool = False,
-                 lat_min_us: int = _LAT_MIN_US):
+                 lat_min_us: int = _LAT_MIN_US,
+                 shed: bool = False):
         # windowed=False skips the rolling-window upkeep that only
         # snapshot() reads — table-printing consumers (interval_row /
         # summary) never touch it, and this runs per object on the
@@ -341,6 +356,8 @@ class TrackStats:
         self._grp_first = None
         self._grp_max = -1
         self._grp_floor = -1
+        if shed:
+            self._shed = {}
 
         # Interval + snapshot deltas
         self._iv_objects = 0
@@ -587,7 +604,14 @@ class TrackStats:
                 (gid, sg if sg is not None else 0), ())
             if short > 0 and not in_gap:
                 self._grp_short[gid] = short - 1
-                self.total_lost -= 1
+                shed = self._shed
+                if shed is not None and gid in shed:
+                    self.total_shed -= 1
+                    if shed[gid]:
+                        shed[gid] = False
+                        self.groups_shed -= 1
+                else:
+                    self.total_lost -= 1
             return
         if gid <= self._grp_floor:
             return
@@ -602,6 +626,8 @@ class TrackStats:
             self._grp_max = gid
             for g in [g for g in grp_rx if g <= gid - 2]:
                 self._settle_group(g)
+        if self._rejoin_gap:
+            self._rejoin_gap = False
 
     def _settle_skipped(self, lo: int, hi: int) -> None:
         """Groups lo..hi-1 never arrived: each is a whole group short.
@@ -610,24 +636,61 @@ class TrackStats:
         if hi - lo > self._SETTLED_CAP:
             return
         settled = self._grp_short
+        shed = None if self._rejoin_gap else self._shed
         for g in range(lo, hi):
             settled[g] = self._grp_size
-            self.total_lost += self._grp_size
+            if shed is None:
+                self.total_lost += self._grp_size
+            else:
+                shed[g] = True
+                self.total_shed += self._grp_size
+                self.groups_shed += 1
         while len(settled) > self._SETTLED_CAP:
             settled.pop(next(iter(settled)))
+        if shed is not None:
+            self._cap_shed()
 
     def _settle_group(self, gid: int) -> None:
         n = self._grp_rx.pop(gid)
         gap = self._grp_gap.pop(gid, 0)
         short = (0 if gid == self._grp_first
                  else max(0, self._grp_size - n - gap))
-        self.total_lost += short
+        if self._shed is not None and gid in self._shed:
+            self.total_shed += short
+        else:
+            self.total_lost += short
         settled = self._grp_short
         settled[gid] = short
         while len(settled) > self._SETTLED_CAP:
             settled.pop(next(iter(settled)))
         if gid > self._grp_floor:
             self._grp_floor = gid
+
+    def note_shed(self, gid: int) -> None:
+        """A subgroup stream of group `gid` was reset with
+        DELIVERY_TIMEOUT: what the group lacks is shed, not lost."""
+        self.streams_shed += 1
+        shed = self._shed
+        if shed is None or gid in shed:
+            return
+        shed[gid] = None
+        self._cap_shed()
+        # Settled before the reset came in: move its shortfall.
+        short = self._grp_short.get(gid)
+        if short:
+            self.total_lost -= short
+            self.total_shed += short
+
+    def mark_rejoin(self) -> None:
+        """The subscription starts again: groups skipped before its first
+        object are lost, not shed."""
+        if self._shed is not None:
+            self._rejoin_gap = True
+
+    def _cap_shed(self) -> None:
+        shed = self._shed
+        while len(shed) > self._SETTLED_CAP:
+            shed.pop(next(iter(shed)))
 
     def _prune_keys(self, floor: int) -> None:
         """Drop per-group state for groups below floor."""
@@ -721,6 +784,8 @@ class TrackStats:
             lat_n=len(lats), lat_mean_ms=(sum(lats) / len(lats)) if lats else 0.0,
             lat_p90_ms=_pct(lats, 90), lat_p99_ms=_pct(lats, 99),
             jitter_ms=self.jitter, loss=self.total_lost,
+            shed=self.total_shed, shed_groups=self.groups_shed,
+            shed_streams=self.streams_shed,
             iv_dups=iv_dups, dups=self.total_dups,
             groups=self.total_groups,
             total_objs=self.total_objects, total_bytes=self.total_bytes,
@@ -728,10 +793,15 @@ class TrackStats:
         )
 
     @staticmethod
-    def header() -> str:
+    def header(shed: bool = False) -> str:
+        """Column titles of interval_row(); `shed` adds its Shed column."""
         return (f"  {'Interval':<10}{'Grps':<7}{'GrpRate':<10}{'Objs':<10}"
                 f"{'ObjRate':<10}{'Bitrate':<10}{'Latency':<21}"
-                f"{'Jitter':<9}{'Loss':<16}")
+                f"{'Jitter':<9}{'Loss':<16}" + (f"{'Shed':<16}" if shed else ""))
+
+    @property
+    def counts_shed(self) -> bool:
+        return self._shed is not None
 
     def interval_row(self, now: Optional[float] = None) -> str:
         now = now or time.monotonic()
@@ -750,7 +820,7 @@ class TrackStats:
                 note_clock_offset(off)
         else:
             lat_s = "--"
-        expected = self.total_objects + self.total_lost
+        expected = self.total_objects + self.total_lost + self.total_shed
         loss_pct = (100 * self.total_lost / expected) if expected else 0
         blind = self._saw_datagram or self.minimal
         grps = 'n/a' if blind else str(self.total_groups)
@@ -758,6 +828,10 @@ class TrackStats:
         jit_s = 'n/a' if self.minimal else fmt_ms(self.jitter)
         loss_s = ('n/a' if self.minimal
                   else f'{loss_pct:.2f}% ({self.total_lost})')
+        if self._shed is not None:
+            shed_pct = (100 * self.total_shed / expected) if expected else 0
+            loss_s = f"{loss_s:<16}" + ('n/a' if self.minimal else
+                                        f'{shed_pct:.2f}% ({self.total_shed})')
         row = (f"  {f'{elapsed - dt:.0f}-{elapsed:.0f}s':<10}"
                f"{grps:<7}"
                f"{grp_rate:<10}"
@@ -789,7 +863,7 @@ class TrackStats:
         off = _offset_figure(sorted(self._lat_res.items))
         if off is not None:
             note_clock_offset(off)
-        expected = self.total_objects + self.total_lost
+        expected = self.total_objects + self.total_lost + self.total_shed
         return dict(
             duration_s=dur, active_s=active,
             datagram=self._saw_datagram,
@@ -808,6 +882,9 @@ class TrackStats:
             lost=self.total_lost, ooo=self.total_ooo, dups=self.total_dups,
             ts_source=self.ts_source, ts_malformed=self.ts_malformed,
             loss_pct=(self.total_lost / expected * 100) if expected else 0.0,
+            shed=self.total_shed, shed_groups=self.groups_shed,
+            shed_streams=self.streams_shed,
+            shed_pct=(self.total_shed / expected * 100) if expected else 0.0,
         )
 
 
@@ -818,6 +895,7 @@ class ViewerStats:
 
     _SUMMED = ('rx_objs', 'rx_bytes', 'iv_lost', 'lat_n', 'loss', 'groups',
                'total_objs', 'total_bytes', 'iv_dups', 'dups')
+    _SHED = ('shed', 'shed_groups', 'shed_streams')
 
     def __init__(self, names, **kwargs):
         self.tracks = {name: TrackStats(**kwargs) for name in names}
@@ -831,6 +909,26 @@ class ViewerStats:
         return sum(t.total_bytes for t in self.tracks.values())
 
     @property
+    def counts_shed(self) -> bool:
+        return any(t.counts_shed for t in self.tracks.values())
+
+    @property
+    def total_shed(self) -> int:
+        return sum(t.total_shed for t in self.tracks.values())
+
+    @property
+    def groups_shed(self) -> int:
+        return sum(t.groups_shed for t in self.tracks.values())
+
+    @property
+    def streams_shed(self) -> int:
+        return sum(t.streams_shed for t in self.tracks.values())
+
+    def mark_rejoin(self) -> None:
+        for t in self.tracks.values():
+            t.mark_rejoin()
+
+    @property
     def total_objects(self) -> int:
         return sum(t.total_objects for t in self.tracks.values())
 
@@ -839,6 +937,8 @@ class ViewerStats:
         merged = dict(snaps[0])
         for key in self._SUMMED:
             merged[key] = sum(s[key] for s in snaps)
+        for key in self._SHED:
+            merged[key] = sum(s.get(key, 0) for s in snaps)
         timed = [s for s in snaps if s['lat_n']]
         merged['lat_p90_ms'] = max((s['lat_p90_ms'] for s in timed), default=0.0)
         merged['lat_p99_ms'] = max((s['lat_p99_ms'] for s in timed), default=0.0)
@@ -848,3 +948,17 @@ class ViewerStats:
         merged['tracks'] = {name: (s['total_objs'], s['total_bytes'])
                             for name, s in zip(self.tracks, snaps)}
         return merged
+
+
+def follow_shed(track, stats) -> None:
+    """stats.note_shed() for each subgroup stream of subscribed `track`
+    reset with DELIVERY_TIMEOUT, from its session's stream-end handler:
+    per stream, nothing per object."""
+    session = track.session
+    profile = session._profile
+
+    def _ended(group_id, subgroup_id, clean=True, reset_code=0):
+        if (not clean and canonical_stream_reset(reset_code, profile)
+                == StreamResetCode.DELIVERY_TIMEOUT):
+            stats.note_shed(group_id)
+    session.register_stream_end_handler(track.track_alias, _ended)

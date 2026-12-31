@@ -89,6 +89,10 @@ payload check     --verify-payload [N] (long only)
 rendezvous        --rendezvous-timeout SEC (long only), on tools that
                   SUBSCRIBE by track name: RENDEZVOUS_TIMEOUT (d18+), so a
                   relay holds the SUBSCRIBE for a late publisher
+delivery timeout  --delivery-timeout MS (long only), on tools that SUBSCRIBE
+                  as viewers: OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT in each
+                  SUBSCRIBE (add_delivery_timeout); the load tools count
+                  what it drops as shed, apart from loss
 fabric node       --peer HOST[:PORT] (repeatable) --node-id
                   --node-metric: a moq-fabric node. Dials raw QUIC, ALPN
                   moq-fabric; no -k, moq-fabric never verifies certificates.
@@ -427,6 +431,23 @@ def check_rendezvous(parser, args):
     if max(offered) < 18:
         parser.error('--rendezvous-timeout needs draft 18 or later '
                      f'(--draft {",".join(map(str, offered))})')
+
+
+def add_delivery_timeout(p):
+    """Subscriber side: the delivery timeout each SUBSCRIBE asks for;
+    validate with check_delivery_timeout()."""
+    p.add_argument('--delivery-timeout', type=int, default=0, metavar='MS',
+                   help='OBJECT_ and SUBGROUP_DELIVERY_TIMEOUT sent in every '
+                        'media track SUBSCRIBE (MOQT §8; d16: '
+                        'DELIVERY_TIMEOUT): the publisher or relay resets a '
+                        'subgroup, or skips groups, MS late instead of '
+                        'delivering them. 0 sends none. Default: 0')
+
+
+def check_delivery_timeout(parser, args):
+    """Refuse a negative --delivery-timeout."""
+    if args.delivery_timeout < 0:
+        parser.error('--delivery-timeout: milliseconds, or 0 for none')
 
 
 # -- run / session ---------------------------------------------------
