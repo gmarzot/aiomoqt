@@ -389,7 +389,7 @@ async def test_a_status_object_does_not_complete_a_join(monkeypatch):
         async def wait_closed(self):
             await asyncio.Event().wait()
 
-    async def deliver(_wake, _ends=()):
+    async def deliver(*_args):
         marker = SimpleNamespace(group_id=0, object_id=0, extensions=None,
                                  status=ObjectStatus.END_OF_GROUP)
         tracks['audio'].on_object(marker, 0, _RECV_US, 0, 0)
@@ -402,7 +402,7 @@ async def test_a_status_object_does_not_complete_a_join(monkeypatch):
 
     monkeypatch.setattr(workers, 'MOQTClient', Client)
     monkeypatch.setattr(workers, 'SubscribedTrack', Track)
-    monkeypatch.setattr(workers, '_poll_wait', deliver)
+    monkeypatch.setattr(workers, '_slot_wait', deliver)
     relay_ep = SimpleNamespace(host='127.0.0.1', port=4433, path='',
                                use_quic=True)
     await workers._slot_supervisor(cfg, relay_ep, stop, stats, state, 0)

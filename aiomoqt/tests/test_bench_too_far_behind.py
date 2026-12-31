@@ -169,7 +169,7 @@ async def test_a_slot_resubscribes_on_its_session(use_quic):
             await _until(lambda: track.downstream)
             sessions = len(relay._sessions)
             before = {id(d) for d in track.downstream}
-            state['resubscribe'] = True
+            workers.wake_slot(state, 'resubscribe')
             await _until(lambda: state['resubscribed'] == 1 and state['active'])
             await _until(lambda: track.downstream and
                          not before & {id(d) for d in track.downstream})

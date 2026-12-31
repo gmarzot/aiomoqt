@@ -259,10 +259,13 @@ async def wait_tracks_end(tracks, stop_ev) -> Optional[str]:
 
 
 def _stats_options(config: Dict[str, Any]) -> Dict[str, Any]:
-    """TrackStats settings from config: 'lat_min_us' keeps negative
-    latency down to it, for a clock offset a baseline cancels."""
-    return ({'lat_min_us': int(config['lat_min_us'])}
-            if config.get('lat_min_us') is not None else {})
+    """TrackStats settings for a load-tool viewer from config: snapshot()
+    views only; 'lat_min_us' keeps negative latency down to it, for a
+    clock offset a baseline cancels."""
+    opts: Dict[str, Any] = {'tables': False}
+    if config.get('lat_min_us') is not None:
+        opts['lat_min_us'] = int(config['lat_min_us'])
+    return opts
 
 
 def _transport_options(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -527,14 +530,17 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     state['active'] reflects whether this slot is currently subscribed;
     state['since'] is the time of its latest subscribe. Each dial is a
     join, timed into state['tally'] (see join_begin). state['cycle'] asks
-    the slot to close its session and redial at once as a new viewer.
+    the slot to close its session and redial at once as a new viewer,
+    state['resubscribe'] to resubscribe on its session.
 
     A track the relay ends with PUBLISH_DONE, or a SUBSCRIBE it refuses
     with EXCESSIVE_LOAD, leaves the slot idle on its session
     (state['idle'], counted in state['ended'] or state['refused']) until
     state['readd'] asks for a new SUBSCRIBE there, no sooner than the
     refusal's Retry Interval (state['readd_at']); state['readds'] counts
-    them. Only a lost session redials, after rejoin_wait().
+    them. Only a lost session redials, after rejoin_wait(). The slot
+    waits for events, never on a timer: raise 'cycle', 'resubscribe' and
+    'readd' with wake_slot().
 
     config 'delivery_timeout' (ms): sent in each SUBSCRIBE, and the
     streams it resets counted as shed (follow_shed).
@@ -552,6 +558,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
         except asyncio.TimeoutError:
             pass
 
+    state.setdefault('wake', asyncio.Event())
     names = viewer_tracks(config)
     multi = len(names) > 1
     watch_log = state.get('watch_log')
@@ -656,7 +663,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                 if state['readd']:
                     state['readds'] += 1
                     return True
-                await _poll_wait(state.get('wake'), (closed,))
+                await _slot_wait(state['wake'], (closed,), stop_ev)
             return False
         finally:
             closed.cancel()
@@ -731,7 +738,7 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
                                         stats.mark_rejoin()
                                     resubscribe = True
                                     break
-                                await _poll_wait(state.get('wake'), ends)
+                                await _slot_wait(state['wake'], ends, stop_ev)
                         finally:
                             _cancel_all(ends)
                         state['active'] = False
@@ -775,23 +782,25 @@ async def _slot_supervisor(config, relay, stop_ev, stats, state,
     state['active'] = False
 
 
-async def _poll_wait(wake, ends=()) -> None:
-    """Sleep STOP_POLL_S, or less when the slot's wake event is set or
-    one of the `ends` futures completes."""
-    waits = set(ends)
-    woke = None if wake is None else asyncio.ensure_future(wake.wait())
-    if woke is not None:
-        waits.add(woke)
-    if not waits:
-        await asyncio.sleep(STOP_POLL_S)
-        return
+async def _slot_wait(wake, ends, stop_ev) -> None:
+    """Until the slot's wake event is set, one of the `ends` futures
+    completes, or stop_ev is set."""
+    woke = asyncio.ensure_future(wake.wait())
+    stopping = asyncio.ensure_future(stop_ev.wait())
     try:
-        await asyncio.wait(waits, timeout=STOP_POLL_S,
+        await asyncio.wait({woke, stopping, *ends},
                            return_when=asyncio.FIRST_COMPLETED)
     finally:
-        if woke is not None:
-            woke.cancel()
-            wake.clear()
+        woke.cancel()
+        stopping.cancel()
+        wake.clear()
+
+
+def wake_slot(state, flag: str) -> None:
+    """Raise a slot's 'cycle', 'resubscribe' or 'readd' flag and wake its
+    supervisor (_slot_supervisor)."""
+    state[flag] = True
+    _wake(state)
 
 
 def slot_too_far_behind(state, p90_ms, now: float, limit_ms: float) -> bool:
@@ -805,7 +814,7 @@ def slot_too_far_behind(state, p90_ms, now: float, limit_ms: float) -> bool:
         state['behind_since'] = now
     elif (now - state['behind_since'] >= RESUBSCRIBE_AFTER_S
             and now >= state['resubscribe_at']):
-        state['resubscribe'] = True
+        wake_slot(state, 'resubscribe')
         state['behind_since'] = None
         state['resubscribe_at'] = now + random.uniform(*RESUBSCRIBE_EVERY_S)
     return True
