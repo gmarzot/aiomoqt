@@ -3714,7 +3714,7 @@ async def main():
 def cli():
     """Console entry point (moq-adaptive-bench)."""
     try:
-        sys.exit(_cli.run(main()))
+        sys.exit(_cli.run(main(), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
         sys.exit(130)
