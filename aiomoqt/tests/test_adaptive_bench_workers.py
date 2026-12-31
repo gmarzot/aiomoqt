@@ -145,6 +145,8 @@ async def test_exit_max_ends_the_run_at_the_first_back_off(capsys, signal, reaso
     (['--exit', 'max', '--mode', 'subs', '--role', 'pub'], 'no max to reach'),
     (['-t', '-1'], 'seconds, or 0'),
     (['--mode', 'subs', '--step-subs', '0'], '--step-subs: above 0'),
+    (['--mode', 'subs', '-S', '-1'], '-S/--stagger: seconds, 0 or more'),
+    (['-P', '0'], 'must be 1 or more'),
 ])
 def test_refuses(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)
@@ -263,6 +265,24 @@ class _DryingQueue(_Queue):
             raise queue.Empty
         self.left -= 1
         return super().get_nowait()
+
+
+@pytest.mark.parametrize('kw', [dict(step_subs=0), dict(stagger=-1.0)])
+def test_actuator_refuses_values_that_cannot_work(monkeypatch, kw):
+    _processes(monkeypatch, receive=False)
+    args = dict(force_quic=False, min_subs=1, max_subs=4, start_subs=1,
+                step_subs=1, object_size=1000, per_sub_mbps=16.0,
+                interval_s=1.0, stagger=0.0)
+    with pytest.raises(ValueError):
+        ab.SubsActuator('moqt://127.0.0.1:4433', 'ns', 'track', None, True,
+                        **{**args, **kw})
+
+
+@pytest.mark.parametrize('key', ['batch_size', 'num_subgroups'])
+def test_worker_counts_refuse_zero(key):
+    assert workers._count({}, key) == 1 and workers._count({key: 3}, key) == 3
+    with pytest.raises(ValueError):
+        workers._count({key: 0}, key)
 
 
 def _subs_actuator(monkeypatch, mbps=16.0, **kw):
@@ -800,6 +820,8 @@ def test_session_analytics_flags_are_off_by_default(monkeypatch):
       '--viewer-session-analytics-interval', '2'], 'serve or both'),
     (['--mode', 'subs', '--viewer-session-analytics', 'both',
       '--viewer-session-analytics-interval', '0.0001'], 'above 0'),
+    (['--mode', 'subs', '--viewer-session-analytics', 'both',
+      '--viewer-session-analytics-interval', 'nan'], 'above 0'),
 ])
 def test_session_analytics_flags_refuse(monkeypatch, capsys, extra, why):
     _argv(monkeypatch, *extra)

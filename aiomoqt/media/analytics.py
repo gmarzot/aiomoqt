@@ -108,6 +108,15 @@ def fill_namespace(namespace: str, reporter_id: str) -> str:
     return namespace.replace(REPORTER_ID_PLACEHOLDER, reporter_id)
 
 
+def report_interval_ms(seconds: float) -> int:
+    """A report interval in seconds as reportInterval's whole ms;
+    ValueError unless it is finite and 1 ms or more."""
+    if not (math.isfinite(seconds) and round(seconds * 1000) >= 1):
+        raise ValueError(f"report interval {seconds!r} s: needs a finite "
+                         f"value of 1 ms or more")
+    return round(seconds * 1000)
+
+
 def parse_sets(text: str) -> Tuple[str, ...]:
     """A comma-separated list of metric set types; ValueError on an
     unknown one or an empty list."""
@@ -640,8 +649,9 @@ class AnalyticsReporter(PublishedTrack):
         self._quiet = True
         self.role = role
         self.collect = collect
-        if interval_ms <= 0:
-            raise ValueError(f"interval_ms must be above 0, not {interval_ms}")
+        if not 1 <= interval_ms < math.inf:
+            raise ValueError(f"interval_ms must be 1 or more and finite, "
+                             f"not {interval_ms}")
         self.interval_ms = interval_ms
         self.interval = self.interval_ms / 1000
         self.metric_sets = metric_sets

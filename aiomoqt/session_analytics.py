@@ -41,8 +41,8 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 from .delivery import StreamMapping
 from .media.analytics import (REPORT_VERSION, AnalyticsReporter, SessionSets,
                               end_moved, final_sets, follow_move,
-                              new_reporter_id, redirect_move, request_sets,
-                              session_role,
+                              new_reporter_id, redirect_move,
+                              report_interval_ms, request_sets, session_role,
                               session_set)
 from .session_metrics import SESSION_NAMESPACE, FullTrackName, MetricsTrack
 from .types import STREAM_BAND_PADDING, MOQTRequestError, RequestErrorCode
@@ -179,8 +179,8 @@ class SessionAnalytics:
     collector: Optional[Callable[[str, Any], Any]] = None
 
     def __post_init__(self) -> None:
-        if not self.interval > 0:
-            raise ValueError(f"interval must be above 0, not {self.interval}")
+        # Its reports' PUBLISH carries it in whole ms.
+        report_interval_ms(self.interval)
 
 
 class ReportCollector(Protocol):

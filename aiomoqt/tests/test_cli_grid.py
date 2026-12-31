@@ -254,6 +254,16 @@ def test_setup_timeout_follows_duration():
 
 
 @pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_streams_take_one_or_more(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for action in _parser_actions(tool, package):
+        if "-P" in action.option_strings:
+            assert action.type is cli.positive_int, tool
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.positive_int("0")
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
 def test_duration_defaults_to_no_limit(tool):
     package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
     for action in _parser_actions(tool, package):

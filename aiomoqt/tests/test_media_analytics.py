@@ -92,7 +92,7 @@ def test_report_shape_and_set_filter():
     # Any positive interval is kept; 0 would never wait.
     assert AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
                              lambda now: [], interval_ms=100).interval == 0.1
-    for bad in (0, -1):
+    for bad in (0, -1, 0.5, math.nan, math.inf):
         with pytest.raises(ValueError):
             AnalyticsReporter(None, 'a/%reporterId%', 'subscriber',
                               lambda now: [], interval_ms=bad)
@@ -1537,6 +1537,9 @@ def test_pub_media_asks_for_every_client_set(monkeypatch):
      '--analytics-namespace: empty namespace field'),
     (['--analytics-interval', '0'], '--analytics-interval: above 0'),
     (['--analytics-interval', '-1'], '--analytics-interval: above 0'),
+    (['--analytics-interval', '0.0004'], '--analytics-interval: above 0'),
+    (['--analytics-interval', 'nan'], '--analytics-interval: above 0'),
+    (['--analytics-interval', 'inf'], '--analytics-interval: above 0'),
     (['--analytics-sets', 'transport,qoe'], '--analytics-sets: unknown qoe'),
     (['--analytics-sets', ','], '--analytics-sets: unknown list'),
 ])

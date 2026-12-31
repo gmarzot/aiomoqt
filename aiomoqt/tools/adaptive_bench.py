@@ -42,6 +42,7 @@ from typing import Callable, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.media.analytics import report_interval_ms
 from aiomoqt.session_analytics import REPORT_INTERVAL_S
 from aiomoqt.track import SubscribedTrack
 from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
@@ -636,6 +637,10 @@ class SubsActuator:
                  session_analytics: Optional[str] = None,
                  session_analytics_interval: float = REPORT_INTERVAL_S,
                  delivery_timeout_ms: int = 0):
+        if not step_subs >= 1:
+            raise ValueError(f"step_subs must be 1 or more, not {step_subs}")
+        if not stagger >= 0:
+            raise ValueError(f"stagger must be 0 or more, not {stagger}")
         # Viewers' delivery timeout in ms (0 = none).
         self.delivery_timeout_ms = delivery_timeout_ms
         # Viewers' `.session/analytics`: None, or one of VIEWER_ANALYTICS;
@@ -706,7 +711,7 @@ class SubsActuator:
         # of them staggered), so a small --interval must not reap a
         # worker before it can come online.
         self._startup_grace = max(8.0, self.keep_window
-                                  + self.batch_size * max(0.0, self.stagger))
+                                  + self.batch_size * self.stagger)
 
         from aiomoqt.utils.workers import MP_CTX as mp
         self._mp = mp
@@ -2629,7 +2634,7 @@ def parse_args():
     p.add_argument("-s", "--object-size", type=int, default=4096,
                    metavar="B", action=_cli.StoreGiven,
                    help="bytes per MoQT object (default: 4096)")
-    p.add_argument("-P", "--streams", type=int, default=1,
+    p.add_argument("-P", "--streams", type=_cli.positive_int, default=1,
                    action=_cli.StoreGiven,
                    help="parallel subgroup streams (default: 1)")
     p.add_argument("-g", "--group-size", type=int, default=4096,
@@ -2822,7 +2827,9 @@ def parse_args():
                    default=None, metavar="SECONDS",
                    help="with --viewer-session-analytics serve or both: "
                         "seconds between a viewer's own reports; with both, "
-                        "longer when the relay's reports ask for longer "
+                        "longer when the relay's reports ask for longer. "
+                        "0.5 or more suits most runs: each report costs the "
+                        "viewer and the relay per session "
                         f"(default: {REPORT_INTERVAL_S:g})")
     _cli.add_logging(p)
     _cli.add_help(p)
@@ -2868,6 +2875,8 @@ def parse_args():
         args.stagger = (1.0 if args.spread is None else args.spread) / args.ramp_rate
     elif args.stagger is None:
         args.stagger = 0.1
+    elif not args.stagger >= 0:
+        p.error("-S/--stagger: seconds, 0 or more")
     sizes = args.join_burst or []
     args.join_sizes = tuple(sizes) if len(sizes) > 1 else ()
     args.join_burst = sizes[0] if sizes else None
@@ -2916,8 +2925,12 @@ def parse_args():
     if interval is not None and analytics not in ANALYTICS_SERVE:
         p.error("--viewer-session-analytics-interval: with "
                 "--viewer-session-analytics serve or both")
-    if interval is not None and round(interval * 1000) <= 0:
-        p.error("--viewer-session-analytics-interval: above 0, in whole ms")
+    if interval is not None:
+        try:
+            report_interval_ms(interval)
+        except ValueError:
+            p.error("--viewer-session-analytics-interval: above 0 and "
+                    "finite, in whole ms")
     if interval is None:
         args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 

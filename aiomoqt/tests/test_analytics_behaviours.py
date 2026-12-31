@@ -170,6 +170,12 @@ def test_report_request_flags(monkeypatch, capsys, tool):
              '--session-analytics-request-interval: above 0'),
             (['--session-analytics',
               '--session-analytics-request-interval', '0.0004'],
+             '--session-analytics-request-interval: above 0'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', 'nan'],
+             '--session-analytics-request-interval: above 0'),
+            (['--session-analytics',
+              '--session-analytics-request-interval', 'inf'],
              '--session-analytics-request-interval: above 0')):
         with pytest.raises(SystemExit):
             _argv(monkeypatch, tool, url, *argv)

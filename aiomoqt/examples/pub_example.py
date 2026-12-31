@@ -9,7 +9,7 @@ from aiomoqt.client import MOQTClient
 from aiomoqt.track import PublishedTrack, VideoTrack
 from aiomoqt.utils import class_name, get_logger, set_log_level, wait_cond_timeout
 from aiomoqt.utils.cli import (add_help, add_publisher_delivery_timeout,
-                               check_delivery_timeout, run)
+                               check_delivery_timeout, positive_int, run)
 from aiomoqt.utils.url import parse_relay_url
 
 GROUP_SIZE = 30
@@ -37,7 +37,8 @@ def parse_args():
     parser.add_argument('--draft', type=parse_draft_spec, default=None,
                         help='MoQT draft, or a comma list offered in order (default: '
                         f'{",".join(map(str, MOQT_DEFAULT_DRAFTS))})')
-    parser.add_argument('-P', '--streams', type=int, default=1, help='Parallel subgroup streams (default: 1)')
+    parser.add_argument('-P', '--streams', type=positive_int, default=1,
+                        help='Parallel subgroup streams (default: 1)')
     parser.add_argument('-s', '--object-size', type=int, default=1024, help='Object payload size bytes (default: 1024)')
     parser.add_argument('-r', '--rate', type=float, default=30, help='Frames per second (default: 30)')
     parser.add_argument('-t', '--duration', type=int, default=0, metavar='SECONDS',

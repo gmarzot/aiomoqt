@@ -51,6 +51,14 @@ from aiomoqt.utils.stats import TrackStats, ViewerStats, follow_shed
 control_log = get_category_logger("control")
 
 
+def _count(config: Dict[str, Any], key: str) -> int:
+    """config[key] (default 1), a count of 1 or more; ValueError else."""
+    n = config.get(key, 1)
+    if not n >= 1:
+        raise ValueError(f"{key} must be 1 or more, not {n}")
+    return int(n)
+
+
 def apply_compat(compat) -> bool:
     """Apply a comma-separated compat string in this worker PROCESS.
     Sets the process-global decode/session tolerance flags; returns
@@ -1094,7 +1102,7 @@ async def _subscriber_batch_task(config: Dict[str, Any], mp_stop_event,
     then the main track's WatchLog.head().
     """
     worker_id = config['worker_id']
-    K = max(1, int(config.get('batch_size', 1)))
+    K = _count(config, 'batch_size')
     stagger = float(config.get('stagger', 0.0))
     relay = parse_relay_url(config['relay_url'],
                             force_quic=config.get('force_quic', False))
@@ -1476,7 +1484,7 @@ async def _publisher_task(config: Dict[str, Any], mp_stop_event,
         async with client.connect() as session:
             await session.client_session_init()
 
-            _num_sg = max(1, config.get('num_subgroups', 1))
+            _num_sg = _count(config, 'num_subgroups')
             from aiomoqt.types import ForwardingPreference
             _fwd = (ForwardingPreference.DATAGRAM
                     if config.get('delivery') == 'datagram'
@@ -1663,7 +1671,7 @@ async def _loopback_server_task(config: Dict[str, Any], mp_stop_event,
     from aiomoqt.types import MOQTMessageType
 
     stop_ev = _bridge_stop_event(mp_stop_event)
-    _num_sg = max(1, config.get('num_subgroups', 1))
+    _num_sg = _count(config, 'num_subgroups')
     initial_rate = config.get('initial_rate_ops', 0.0)
     track_holder: Dict[str, Any] = {'track': None}
 

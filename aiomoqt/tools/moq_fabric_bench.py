@@ -106,8 +106,11 @@ def parse_args(argv=None):
         p.error('--mp is not supported by moq-fabric-bench')
     if args.video:
         p.error('--video is not supported by moq-fabric-bench')
-    if args.streams < 1 or args.group_size < 1:
-        p.error('-P and -g must be at least 1')
+    if args.group_size < 1:
+        p.error('-g must be 1 or more')
+    if not args.datagram and args.streams > args.group_size:
+        p.error('-P: at most -g, so each subgroup stream of a group carries '
+                'an object')
     grid.check_datagram(p, args)
     if args.datagram:
         limit = datagram_payload_limit(args.group_size, args.encoding)
@@ -135,7 +138,7 @@ async def produce(node: FabricNode, track: FabricTrack, args,
     await node.wait_until(lambda: track.subscribed or stop.is_set(), None)
     loop = asyncio.get_running_loop()
     period = 1.0 / args.rate if args.rate > 0 else 0.0
-    lanes = 1 if args.datagram else min(args.streams, args.group_size)
+    lanes = 1 if args.datagram else args.streams
     size, gsize = args.object_size, args.group_size
     next_t = loop.time()
     group = 0

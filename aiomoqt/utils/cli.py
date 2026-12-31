@@ -361,7 +361,7 @@ def add_publisher_media(p):
                         f'{DEFAULT_GROUP_SIZE}). Stream turnover rate = '
                         f'rate / group-size; lower it to exercise churn '
                         f'(e.g. -g 240 for 2 s GOPs at 120 obj/s).')
-    p.add_argument('-P', '--streams', type=int, default=1,
+    p.add_argument('-P', '--streams', type=positive_int, default=1,
                    action=StoreGiven,
                    help='Parallel subgroup streams (default: 1)')
     p.add_argument('-r', '--rate', type=float, default=0, action=StoreGiven,
@@ -396,6 +396,17 @@ def add_payload_check(p):
                         'against the bench payload layout; a bad object '
                         'fails the run. Off by default: it adds '
                         'per-object CPU to the subscriber.')
+
+
+def positive_int(value):
+    """argparse type: an integer of 1 or more."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more: {value!r}")
+    return n
 
 
 def _positive_seconds(value):
@@ -868,11 +879,11 @@ def check_session_analytics_request(parser, args) -> None:
         except ValueError as e:
             parser.error(f'--session-analytics-request: {e}')
     if interval is not None:
-        ms = round(interval * 1000)
-        if ms <= 0:
-            parser.error('--session-analytics-request-interval: above 0, '
-                         'in whole ms')
-        request['reportInterval'] = ms
+        try:
+            request['reportInterval'] = a.report_interval_ms(interval)
+        except ValueError:
+            parser.error('--session-analytics-request-interval: above 0 '
+                         'and finite, in whole ms')
     args.report_request = request
 
 
@@ -984,10 +995,12 @@ def check_analytics_request(parser, args) -> None:
     args.analytics_namespace = ns
     args.analytics_track = args.analytics_track or a.DEFAULT_TRACK
     interval = args.analytics_interval
-    if interval is not None and round(interval * 1000) <= 0:
-        parser.error('--analytics-interval: above 0, in whole ms')
-    args.analytics_interval = interval or a.DEFAULT_INTERVAL_MS / 1000
-    args.analytics_interval_ms = round(args.analytics_interval * 1000)
+    if interval is None:
+        interval = args.analytics_interval = a.DEFAULT_INTERVAL_MS / 1000
+    try:
+        args.analytics_interval_ms = a.report_interval_ms(interval)
+    except ValueError:
+        parser.error('--analytics-interval: above 0 and finite, in whole ms')
     try:
         args.analytics_sets = (a.parse_sets(args.analytics_sets)
                                if args.analytics_sets is not None

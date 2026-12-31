@@ -12508,8 +12508,12 @@ def _take_session_analytics(args) -> None:
     global _session_analytics, _session_analytics_interval_s
     global _session_analytics_sets, _session_analytics_delivery
     global _collect_sets
-    if args.session_analytics_interval <= 0:
-        sys.exit("error: --session-analytics-interval must be above 0")
+    from aiomoqt.media.analytics import report_interval_ms
+    try:
+        report_interval_ms(args.session_analytics_interval)
+    except ValueError:
+        sys.exit("error: --session-analytics-interval must be above 0 and "
+                 "finite, in whole ms")
     _session_analytics = args.session_analytics
     _session_analytics_interval_s = args.session_analytics_interval
     _session_analytics_sets = args.session_analytics_sets

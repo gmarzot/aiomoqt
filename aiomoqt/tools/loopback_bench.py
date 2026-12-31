@@ -55,7 +55,7 @@ def parse_args():
         '-g', '--group-size', type=int, default=4096,
         help='Objects per group (default: 4096)')
     parser.add_argument(
-        '-P', '--streams', type=int, default=1,
+        '-P', '--streams', type=_cli.positive_int, default=1,
         help='Parallel subgroup streams (default: 1)')
     parser.add_argument(
         '-r', '--rate', type=float, default=0,
