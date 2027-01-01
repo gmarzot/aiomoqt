@@ -352,7 +352,7 @@ td.empty { color: var(--faint); text-align: center; padding: 14px; }
 .rec.lvl-warning, .rec.lvl-warning .lv { color: var(--amber); }
 .rec.lvl-error, .rec.lvl-critical, .rec.lvl-error .lv, .rec.lvl-critical .lv { color: #ef7a5a; }
 .rec.kind-start, .rec.kind-note {
-  color: var(--gold); border-top: 1px solid var(--gold); margin-top: 6px; padding-top: 3px;
+  border-top: 1px solid var(--gold); margin-top: 6px; padding-top: 3px;
 }
 .rec.kind-note { color: var(--dim); border-top-style: dashed; }
 .rec.kind-crash {
