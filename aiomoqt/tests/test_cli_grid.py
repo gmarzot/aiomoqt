@@ -13,6 +13,7 @@ Two kinds of test here:
 import argparse
 import importlib
 import re
+import subprocess
 import sys
 
 import pytest
@@ -651,3 +652,13 @@ def test_transport_kwargs_mutual_tls_refuses_misuse(argv, listen, message,
     cli.add_tls(p)
     with pytest.raises(SystemExit, match=message):
         cli.transport_kwargs(p.parse_args(argv), listen=listen)
+
+
+@pytest.mark.parametrize("mod,script", [
+    ("load_sim", "moq-load-sim"), ("relay_probe", "moq-relay-probe")])
+def test_usage_names_the_console_script(mod, script):
+    out = subprocess.run(
+        [sys.executable, "-m", f"aiomoqt.tools.{mod}", "--help"],
+        capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0
+    assert out.stdout.startswith(f"usage: {script} ")
