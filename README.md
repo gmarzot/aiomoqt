@@ -19,7 +19,7 @@ It follows the standard `asyncio` transport/protocol pattern via subclasses of `
 
 Draft-16 adds delta-encoded param keys, track extensions, and unified request/response. Draft-18 adds vi64 varints, a uni-stream control pair, per-request bidi streams, and Request-ID-less replies. Wire-format conformance for all four drafts is covered by `aiomoqt/tests/test_wire_conformance.py`.
 
-New in 0.15: [docs/whats-new-0.15.md](docs/whats-new-0.15.md). Coming from an earlier version: [docs/upgrading-0.15.md](docs/upgrading-0.15.md).
+New in 0.15: [docs/whats-new-0.15.md](docs/whats-new-0.15.md).
 
 ## Installation
 
