@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- adaptive_bench `--hold` resolves the ceiling finer than one worker group: after the first failed step it probes the gap below in halves down to `--resolution N` subscribers (default: a quarter of `--step-subs`), hosting a level that is not whole groups with one smaller tail worker; `--resolution` of a group or more keeps the old whole-group steps.
+
 ## v0.15.0 (unreleased)
 
 - Draft 16 is deprecated and will be removed in 0.16.0. Nothing changes in 0.15.0: it is still offered, accepted and tested.
