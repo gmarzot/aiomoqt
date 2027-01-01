@@ -3,7 +3,7 @@
 ## v0.15.0 (unreleased)
 
 - Draft 16 is deprecated and will be removed in 0.16.0. Nothing changes in 0.15.0: it is still offered, accepted and tested.
-- New documents: `docs/whats-new-0.15.md` (the release by theme, with its known issues) and `docs/upgrading-0.15.md` (what changes for existing code, scripts and configuration: every rename, the unit rule, behaviour changes).
+- New document: `docs/whats-new-0.15.md`, the release by theme, with its known issues.
 - aiomoqt-relay `--log-dir`: `crash.log` keeps only the runs that ended badly. A run that exits cleanly takes its `RELAY: start` line back out when nothing followed it, and adds a `RELAY: exit` line after a dump; the next start logs `RELAY: the previous run (...) did not exit cleanly` at WARNING when the run before it was killed or crashed. It kept a start line for every start.
 - `moq-pub-bench` exits 69 when the peer closes its session with an error before the duration ends, as `pub_media` does, and prints the close code and reason; it exited 0. An end it was asked for (`--end-after`, `--goaway-after`, `--withdraw-after`), a signal and a close without an error still exit 0.
 - aiomoqt-relay started without a certificate names `--cert` and `--key`, `cert.pem` and `key.pem`, and the directories it looks in; the message named `priv.key` and `/certs/` only.

@@ -1,6 +1,6 @@
 # What's new in aiomoqt 0.15
 
-aiomoqt 0.15.0 against 0.14.1, by theme: scaling the relay, reliable delivery, media publish and subscribe, analytics, and experimental agent support. What to change in existing code and scripts is in [upgrading-0.15.md](upgrading-0.15.md); every change is in the [CHANGELOG](../CHANGELOG.md).
+aiomoqt 0.15.0 against 0.14.1, by theme: scaling the relay, reliable delivery, media publish and subscribe, analytics, and experimental agent support. Every change, with each renamed switch, key and field, is in the [CHANGELOG](../CHANGELOG.md).
 
 It requires Python 3.12+ and aiopquic 0.8.0.
 
