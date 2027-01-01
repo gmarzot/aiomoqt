@@ -84,11 +84,13 @@ def _levels(relay):
     return [level for level, _ in itertools.groupby(relay.applied)]
 
 
-def _hold(relay, exit_sustained=True, duration_s=30, recover_s=15.0, resolution=None):
+def _hold(relay, exit_sustained=True, duration_s=30, recover_s=15.0, resolution=None,
+          reset_on_stall=False):
     state = ab.BenchState()
     ctl = ab.HoldController(relay, state, hold_s=0.02, confirm_s=0.05, recover_s=recover_s,
                             recover_clean_s=0.005, reset_gap_s=0.005,
                             exit_sustained=exit_sustained, resolution=resolution,
+                            reset_on_stall=reset_on_stall,
                             interval_s=0.001, latency_threshold_ms=500,
                             duration_s=duration_s, clock=relay.clock)
     _on_virtual_time(ctl, relay.clock)
@@ -221,7 +223,7 @@ async def test_a_failed_confirmation_steps_down_one_group():
 
 async def test_a_level_that_does_not_drain_gets_one_reset():
     relay = _backlog_until_reset(FakeRelay(lambda level, t: 600 if level >= 350 else 20))
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     await ctl.run()
     assert relay.drops == 1
     assert 'fail (p90 over), back to 300' in actions
@@ -231,7 +233,7 @@ async def test_a_level_that_does_not_drain_gets_one_reset():
 
 async def test_no_data_during_a_reset_does_not_abort():
     relay = _backlog_until_reset(FakeRelay(lambda level, t: 600 if level >= 350 else 20))
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     ctl.reset_gap_s = 0.05
     await ctl.run()
     assert not state.failed and actions.count('reset') > 3
@@ -248,12 +250,44 @@ async def test_a_level_that_does_not_recover_steps_down():
         seen.add(level)
         await apply(level)
     relay.apply = tracked
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     await ctl.run()
     assert 'fail (p90 over), back to 300' in actions
     assert 'no recovery, reset at 300' in actions and relay.drops == 1
     assert 'fail (no recovery), down to 250' in actions
     assert ctl.sustained == (250, 20)
+
+
+async def test_without_reset_on_stall_a_level_that_does_not_recover_steps_down():
+    seen = set()
+    relay = FakeRelay(lambda level, t: 600 if level >= 350 or (level == 300 and 350 in seen) else 20)
+    apply = relay.apply
+
+    async def tracked(level):
+        seen.add(level)
+        await apply(level)
+    relay.apply = tracked
+    ctl, state, actions = _hold(relay, recover_s=0.03)
+    await ctl.run()
+    assert relay.drops == 0 and not any(a.startswith('no recovery, reset') for a in actions)
+    assert 'fail (no recovery), down to 250' in actions
+    assert ctl.sustained == (250, 20)
+
+
+async def test_with_a_resolution_a_failed_confirmation_steps_down_by_it():
+    relay = FakeRelay(lambda level, t: 20 if level < 300 or (level == 300 and t < 0.03) else 600)
+    ctl, state, actions = _hold(relay, resolution=10)
+    await ctl.run()
+    assert 'fail (p90 over), down to 290' in actions
+    assert ctl.sustained == (290, 20)
+
+
+async def test_with_a_resolution_step_downs_stay_within_one_group():
+    relay = FakeRelay(lambda level, t: 20 if t < 0.03 else 600, start=300, max_level=400)
+    ctl, state, actions = _hold(relay, resolution=10)
+    await ctl.run()
+    assert ctl.sustained is None
+    assert state.ceiling_reason.startswith('not demonstrated: p90 over after 5 step(s) down')
 
 
 async def test_step_downs_are_bounded():
@@ -358,6 +392,7 @@ async def test_shedding_stops_starting_workers_then_the_furthest_behind():
     (['--hold', '-1', '--mode', 'subs'], '--hold and --confirm: seconds'),
     (['--resolution', '25', '--mode', 'subs'], '--resolution: subscribers, above 0, with --hold'),
     (['--hold', '10', '--mode', 'subs', '--resolution', '0'], '--resolution: subscribers'),
+    (['--reset-on-stall', '--mode', 'subs'], '--reset-on-stall needs --hold'),
 ])
 def test_hold_refuses(monkeypatch, capsys, extra, why):
     monkeypatch.setattr(sys, 'argv', ['moq-adaptive-bench', 'moqt://127.0.0.1:4433', *extra])

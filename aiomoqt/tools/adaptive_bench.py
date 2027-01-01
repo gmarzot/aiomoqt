@@ -2076,13 +2076,13 @@ class HoldController(AIMDController):
     probed first: its midpoint, in whole resolution units, held hold_s; a
     pass raises the floor, a failure lowers the top and sheds back to the
     floor to recover again, until the gap is one unit or less; then the
-    floor is confirmed. A level that does not recover gets one reset:
-    every subscriber dropped, reset_gap_s, then a rejoin, for a relay that
-    does not shed late work.
+    floor is confirmed. With reset_on_stall, a level that does not recover
+    first gets one reset: every subscriber dropped, reset_gap_s, then a
+    rejoin, for a relay that does not shed late work.
     A confirmed level is held, still checked, until the run ends
     (exit_sustained ends it at once). A fault there, a failed confirmation
-    or no recovery after the reset sheds one group lower, MAX_RETREATS
-    step-downs in all. `sustained` is (level, p90 max) of the level held to
+    or no recovery sheds one resolution unit lower, at most one group in
+    all; without a resolution, one group lower, MAX_RETREATS times. `sustained` is (level, p90 max) of the level held to
     the end, or None, and `held_s` how long it has held since its
     confirmation began. Idle viewers are re-added every tick but a reset's,
     at most one group a tick (_readd).
@@ -2097,10 +2097,11 @@ class HoldController(AIMDController):
                  confirm_s: float, recover_s: float = 15.0,
                  recover_clean_s: float = 10.0, reset_gap_s: float = 5.0,
                  exit_sustained: bool = False, resolution: Optional[int] = None,
-                 **kw):
+                 reset_on_stall: bool = False, **kw):
         super().__init__(actuator, state, **kw)
         # Subscribers the ceiling resolves to; None: one group.
         self.resolution = resolution
+        self.reset_on_stall = reset_on_stall
         self.probe_top: Optional[float] = None
         self.hold_s = hold_s
         self.confirm_s = confirm_s
@@ -2241,7 +2242,7 @@ class HoldController(AIMDController):
                 if now - recover_t < self.recover_s:
                     self._emit(sig, f"recover ({why})")
                     continue
-                if not reset:
+                if self.reset_on_stall and not reset:
                     await a.drop_all()
                     self._emit(sig, f"no recovery, reset at {level:.0f}", force=True)
                     phase, rejoin_t, reset = "reset", self._now() + self.reset_gap_s, True
@@ -2320,12 +2321,15 @@ class HoldController(AIMDController):
             self._emit(sig, f"step to {level:.0f}", force=True)
 
     async def _retreat(self, sig: Signal, level: float, why: str) -> Optional[float]:
-        """Shed one group lower; None ends the run."""
+        """Shed one resolution unit lower (one group without one); None ends the run."""
         self.retreats += 1
-        if self.retreats > self.MAX_RETREATS or level - self.actuator.step_floor < self.actuator.min_level:
+        group = self.actuator.step_floor
+        step = self.resolution or group
+        most = max(1, round(group / self.resolution)) if self.resolution else self.MAX_RETREATS
+        if self.retreats > most or level - step < self.actuator.min_level:
             self._finish(sig, f"not demonstrated: {why} after {self.retreats - 1} step(s) down")
             return None
-        level -= self.actuator.step_floor
+        level -= step
         await self.actuator.apply(level)
         self._emit(sig, f"fail ({why}), down to {level:.0f}", force=True)
         return level
@@ -3013,10 +3017,15 @@ def parse_args():
     p.add_argument("--confirm", type=float, default=30, metavar="SECONDS",
                    help="with --hold: seconds the final level must hold "
                         "to count (default: 30)")
+    p.add_argument("--reset-on-stall", action="store_true",
+                   help="with --hold: when a level does not recover, first drop "
+                        "every viewer and rejoin, for a relay that does not shed "
+                        "late work (default: step down instead)")
     p.add_argument("--resolution", type=int, default=None, metavar="N",
                    help="with --hold: after the first failed step, probe the "
                         "gap below it in halves down to N subscribers before "
-                        "confirming (default: a quarter of --step-subs; "
+                        "confirming, and step down by N after a failed "
+                        "confirmation (default: a quarter of --step-subs; "
                         "--step-subs or more: whole groups, no probing)")
     p.add_argument("--join-burst", type=_join_sizes, default=None,
                    metavar="B0[,B,...]",
@@ -3114,6 +3123,8 @@ def parse_args():
         p.error("--hold and --confirm: seconds")
     if args.resolution is not None and (args.resolution < 1 or not args.hold):
         p.error("--resolution: subscribers, above 0, with --hold")
+    if args.reset_on_stall and not args.hold:
+        p.error("--reset-on-stall needs --hold")
     if min(args.trial_gap, args.base_s, args.join_bound) <= 0:
         p.error("--trial-gap, --base-s and --join-bound: positive")
     if not 0 < args.watchers < 1:
@@ -3743,7 +3754,8 @@ async def main():
     # Subs mode adds a group (--step-subs) every group interval while rows
     # print every --interval; BW mode ticks at --interval (tick_s=None).
     hold = (dict(hold_s=args.hold, confirm_s=args.confirm, reset_gap_s=args.trial_gap,
-                 exit_sustained=args.exit_on == "sustained", resolution=args.resolution)
+                 exit_sustained=args.exit_on == "sustained", resolution=args.resolution,
+                 reset_on_stall=args.reset_on_stall)
             if args.hold else {})
     kind = HoldController if hold else AIMDController
     if args.join_burst is not None:
