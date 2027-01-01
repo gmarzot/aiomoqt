@@ -2,6 +2,12 @@
 
 ## v0.15.0 (unreleased)
 
+- aiomoqt-relay `--log-dir`: `crash.log` keeps only the runs that ended badly. A run that exits cleanly takes its `RELAY: start` line back out when nothing followed it, and adds a `RELAY: exit` line after a dump; the next start logs `RELAY: the previous run (...) did not exit cleanly` at WARNING when the run before it was killed or crashed. It kept a start line for every start.
+- `moq-pub-bench` exits 69 when the peer closes its session with an error before the duration ends, as `pub_media` does, and prints the close code and reason; it exited 0. An end it was asked for (`--end-after`, `--goaway-after`, `--withdraw-after`), a signal and a close without an error still exit 0.
+- aiomoqt-relay started without a certificate names `--cert` and `--key`, `cert.pem` and `key.pem`, and the directories it looks in; the message named `priv.key` and `/certs/` only.
+- `moq-load-sim --help` and `moq-relay-probe --help` show the command's name in the usage line; they showed `python -m aiomoqt.tools...`.
+- `MEDIA: lost feed=` names the track (`track=`): a publisher session with a video and an audio track logged the same line twice.
+- `sub_media --help` says that with `-Q`/`-W` it waits for the publisher without limit and `-t` counts from its arrival.
 - adaptive_bench `--mode subs --step-subs auto` picks the subscribers per worker process itself: one probe worker before the ramp, then every worker at the size that puts its Python thread at about 0.5 of a core (at most `--max-subs`, no more workers than the host's CPUs); the banner and the summary give the size and the probe's share. With any `--step-subs`, a worker whose Python thread stays over 0.8 of a core gets one WARNING. A number is used as given, and the default is still 1.
 - Data that reaches a stream after a session's own `close()` logs `QUIC: stream data after close` at DEBUG, as after `_close_session()`; it logged WARNING, as after the peer's close.
 - `sub_media` on an mpeg2ts track no longer drops the end of the group it joined in when the next group's stream arrives first, as happens on a path with loss: with neither `--playout-deadline` nor `--ts-playout`, once the join fill has come whole the output waits its 0.5 s hold for the rest of that group before it goes on to the next. It went on at once and dropped that rest as late (57 objects in 1 join of 8 at 1 % loss). A join onto a publisher that resumes at its next group now starts that group 0.5 s later.

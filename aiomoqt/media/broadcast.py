@@ -2025,8 +2025,9 @@ class MsftsFeeds:
         out, sub = self.track, f.sub
         if out is None or sub is None or self._closing:
             return
+        name = getattr(getattr(out, 'track', out), 'trackname', None)
         (logger.info if self._leaving(f) else logger.warning)(
-            f"MEDIA: lost feed={f.key} ({why})")
+            f"MEDIA: lost feed={f.key} track={name_text(name)} ({why})")
         f.sub = None
         if f.session is not None:
             with contextlib.suppress(Exception):
