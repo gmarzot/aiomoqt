@@ -22,11 +22,13 @@ def test_unusable_control_path_is_a_clean_error(tmp_path):
     assert "Traceback" not in out, out
 
 
-def _control(path, method, target="/debug"):
+def _control(path, method, target="/debug", body=None):
+    data = b"" if body is None else json.dumps(body).encode()
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(5)
         s.connect(str(path))
-        s.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        s.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\n"
+                  f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
         data = b""
         while chunk := s.recv(4096):
             data += chunk
@@ -66,9 +68,9 @@ def test_relay_operator_flags(tmp_path, short_dir):
     try:
         wait_for(log, "Listening on", relay)
         assert _control(ctl, "GET") == {"debug": False}
-        assert _control(ctl, "POST") == {"debug": True}
+        assert _control(ctl, "POST", body={"debug": True}) == {"debug": True}
         assert _control(ctl, "GET") == {"debug": True}
-        assert _control(ctl, "POST") == {"debug": False}
+        assert _control(ctl, "POST", body={"debug": False}) == {"debug": False}
         assert _control(ctl, "GET", "/fanout") == {"fanout": False}
 
         # Publish over raw QUIC, subscribe over WebTransport: one port.

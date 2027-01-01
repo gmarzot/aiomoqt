@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Breaking: aiomoqt-relay `--control` POST `/fanout` and POST `/debug` set the state their JSON body gives, `{"fanout": true|false}` or `{"debug": true|false}`; a POST without that body now gets 400. They toggled, so a repeated or stale POST flipped the switch back. The relay site's switches send the state they want.
 - Draft 16 is deprecated and will be removed in 0.16.0. Nothing changes in 0.15.0: it is still offered, accepted and tested.
 - New documents: `docs/whats-new-0.15.md` (the release by theme, with its known issues) and `docs/upgrading-0.15.md` (what changes for existing code, scripts and configuration: every rename, the unit rule, behaviour changes).
 - adaptive_bench `--mode subs --step-subs auto` picks the subscribers per worker process itself: one probe worker before the ramp, then every worker at the size that puts its Python thread at about 0.5 of a core (at most `--max-subs`, no more workers than the host's CPUs); the banner and the summary give the size and the probe's share. With any `--step-subs`, a worker whose Python thread stays over 0.8 of a core gets one WARNING. A number is used as given, and the default is still 1.

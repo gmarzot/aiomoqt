@@ -83,7 +83,7 @@ module logger. Tools take `--log-level {error,warning,info,debug,trace}` (`-d`/`
 grid (`add_logging`, `apply_logging`); `AIOMOQT_LOG` takes the same spec, where a bare `LEVEL`
 sets every logger, and the flags win. `MOQTServer(quiet_peers=…)` logs a health probe's sessions
 at DEBUG. The relay's SIGUSR1 steps INFO → DEBUG → TRACE → INFO; its `--control` socket's
-`POST /debug` toggles DEBUG.
+`POST /debug` sets DEBUG from its body, `{"debug": true}` or `false`.
 
 **Agent layer.** `aiomoqt.agent` is provisional: names and fields may change without a
 deprecation cycle. Its error contract: a refused SUBSCRIBE, FETCH or PUBLISH_NAMESPACE raises

@@ -7705,7 +7705,7 @@ def parse_args(argv=None):
                              "subscriber at its link limit may get slightly "
                              "less video than with lanes. "
                              "POST /fanout on the --control socket "
-                             "switches it while running. Needs aiopquic "
+                             "sets it while running. Needs aiopquic "
                              "with fanout(); off with --trace-subscribers. "
                              "Default: off")
     parser.add_argument("--max-queue-age", type=int,
@@ -7744,9 +7744,10 @@ def parse_args(argv=None):
                              f"{DRAIN_TIMEOUT_NO_URI_S:g} without")
     parser.add_argument("--control", type=str, default=None, metavar="PATH",
                         help="Serve HTTP on the Unix socket PATH: GET /debug "
-                             "reports DEBUG logging, POST /debug toggles it, "
+                             "reports DEBUG logging, POST /debug sets it "
+                             "(JSON body: {\"debug\": true|false}), "
                              "GET /fanout reports --fanout, POST /fanout "
-                             "toggles it, "
+                             "sets it (JSON body: {\"fanout\": true|false}), "
                              "POST /drain moves the clients off "
                              "(JSON body: destination, timeout_ms), "
                              "DELETE /drain takes clients again, GET /drain "
@@ -11296,14 +11297,32 @@ def _set_fanout(on: bool) -> tuple[str, dict]:
     return "200 OK", {"fanout": _fanout_on()}
 
 
-def _toggle_debug() -> None:
-    """POST /debug: switch aiomoqt logging between DEBUG and INFO."""
-    if _debug_on():
-        set_log_level(logging.INFO)
-        logger.info("RELAY: debug logging off")
-    else:
-        set_log_level(logging.DEBUG)
-        logger.info("RELAY: debug logging on")
+def _set_debug(on: bool) -> None:
+    """POST /debug: aiomoqt logging at DEBUG, or back to INFO."""
+    set_log_level(logging.DEBUG if on else logging.INFO)
+    logger.info(f"RELAY: debug logging {'on' if on else 'off'}")
+
+
+def _switch_op(name: str, method: str, body: bytes) -> tuple[str, dict]:
+    """GET or POST /fanout or /debug. A POST sets the state its body
+    gives, {"<name>": true|false}; the state it already has changes nothing."""
+    current = _fanout_on() if name == "fanout" else _debug_on()
+    if method == "GET":
+        return "200 OK", {name: current}
+    try:
+        req = json.loads(body)
+    except ValueError:
+        req = None
+    if not (isinstance(req, dict) and set(req) == {name} and type(req[name]) is bool):
+        return "400 Bad Request", {
+            name: current,
+            "error": f'the body must be {{"{name}": true}} or {{"{name}": false}}'}
+    if req[name] == current:
+        return "200 OK", {name: current}
+    if name == "fanout":
+        return _set_fanout(req[name])
+    _set_debug(req[name])
+    return "200 OK", {name: _debug_on()}
 
 
 # -- moq-fabric node (--peer / --peer-port) ---------------------------
@@ -12311,7 +12330,8 @@ async def _on_control(reader, writer) -> None:
                 status, body = "200 OK", relay_status.gc_census(int(top))
             else:
                 status, body = "400 Bad Request", {"error": "top: a count"}
-        elif path == "/drain" and method in ("GET", "POST", "DELETE"):
+        elif (path == "/drain" and method in ("GET", "POST", "DELETE")
+              or path in ("/fanout", "/debug") and method in ("GET", "POST")):
             named = {k.strip().lower(): v.strip() for k, _, v in
                      (f.partition(":") for f in fields)}
             size = named.get("content-length", "0")
@@ -12324,19 +12344,10 @@ async def _on_control(reader, writer) -> None:
             else:
                 data = await asyncio.wait_for(
                     reader.readexactly(int(size)), 5.0)
-                status, body = _drain_op(method, data)
-        elif path == "/fanout" and method in ("GET", "POST"):
-            if method == "POST":
-                status, body = _set_fanout(not _fanout_on())
-            else:
-                status, body = "200 OK", {"fanout": _fanout_on()}
-        elif path != "/debug" or method not in ("GET", "POST"):
-            status, body = "404 Not Found", {"error": "not found"}
+                status, body = (_drain_op(method, data) if path == "/drain"
+                                else _switch_op(path[1:], method, data))
         else:
-            if method == "POST":
-                _toggle_debug()
-            status = "200 OK"
-            body = {"debug": _debug_on()}
+            status, body = "404 Not Found", {"error": "not found"}
         data = json.dumps(body).encode()
         writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json"
                      f"\r\nContent-Length: {len(data)}\r\n"
