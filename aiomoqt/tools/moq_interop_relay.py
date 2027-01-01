@@ -12772,7 +12772,7 @@ async def main():
     cert = args.cert or find_cert(server_cert_dirs())
     key = args.key or find_key(cert, SERVER_KEY_NAMES)
     if not cert or not key:
-        print("Error: TLS cert and key required. Use --cert and --key, or "
+        print("Error: TLS certificate required. Use --cert and --key, or "
               "place cert.pem and key.pem in /certs or ~/.local/share/moqt",
               file=sys.stderr)
         sys.exit(2)
