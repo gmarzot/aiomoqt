@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- adaptive_bench `--hold` resolves the ceiling finer than one worker group: after the first failed step it probes the gap below in halves down to `--resolution N` subscribers (default: a quarter of `--step-subs`), and a failed confirmation steps down by N, at most one group in all; a level that is not whole groups runs one smaller tail worker. `--resolution` of a group or more keeps the old whole-group steps. A level that does not recover now steps down instead of dropping every viewer; `--reset-on-stall` restores the drop-and-rejoin, for a relay that does not shed late work.
+
 ## v0.15.0 (unreleased)
 
 - Draft 16 is deprecated and will be removed in 0.16.0. Nothing changes in 0.15.0: it is still offered, accepted and tested.

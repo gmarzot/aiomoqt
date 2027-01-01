@@ -1,5 +1,6 @@
 """adaptive_bench --hold: step and hold to a confirmed equilibrium."""
 import asyncio
+import itertools
 import sys
 import time
 
@@ -78,11 +79,18 @@ def _backlog_until_reset(relay):
     return relay
 
 
-def _hold(relay, exit_sustained=True, duration_s=30, recover_s=15.0):
+def _levels(relay):
+    """The levels applied, each once per change."""
+    return [level for level, _ in itertools.groupby(relay.applied)]
+
+
+def _hold(relay, exit_sustained=True, duration_s=30, recover_s=15.0, resolution=None,
+          reset_on_stall=False):
     state = ab.BenchState()
     ctl = ab.HoldController(relay, state, hold_s=0.02, confirm_s=0.05, recover_s=recover_s,
                             recover_clean_s=0.005, reset_gap_s=0.005,
-                            exit_sustained=exit_sustained,
+                            exit_sustained=exit_sustained, resolution=resolution,
+                            reset_on_stall=reset_on_stall,
                             interval_s=0.001, latency_threshold_ms=500,
                             duration_s=duration_s, clock=relay.clock)
     _on_virtual_time(ctl, relay.clock)
@@ -100,6 +108,84 @@ async def test_ends_at_the_last_level_that_held():
     assert 'fail (p90 over), back to 300' in actions
     assert relay.drops == 0, 'the passing audience stays on'
     assert max(relay.applied) == 350, 'one step past the knee, no further'
+
+
+async def test_probes_the_gap_below_the_failed_step_in_halves():
+    relay = FakeRelay(lambda level, t: 20 if level <= 330 else 600)
+    ctl, state, actions = _hold(relay, resolution=10)
+    await ctl.run()
+    assert ctl.sustained == (330, 20)
+    assert [x for x in _levels(relay) if 300 < x < 350] == [320, 330, 340, 330]
+    assert 'recovered, probe 320' in actions and 'probe 330' in actions
+    assert 'fail (p90 over), back to 330' in actions
+    assert state.ceiling_reason == 'equilibrium confirmed at 330 subs'
+
+
+async def test_a_failed_probe_lowers_the_top():
+    relay = FakeRelay(lambda level, t: 20 if level <= 300 else 600)
+    ctl, state, actions = _hold(relay, resolution=25)
+    await ctl.run()
+    assert ctl.sustained == (300, 20)
+    assert [x for x in _levels(relay) if 300 < x < 350] == [325], 'one probe, then the gap is one unit'
+
+
+async def test_a_resolution_of_a_group_keeps_whole_groups():
+    relay = FakeRelay(lambda level, t: 20 if level <= 330 else 600)
+    ctl, state, actions = _hold(relay, resolution=50)
+    await ctl.run()
+    assert ctl.sustained == (300, 20)
+    assert not [x for x in relay.applied if 300 < x < 350]
+    assert ctl.resolution is None
+
+
+def test_groups_host_the_level():
+    a = object.__new__(ab.SubsActuator)
+    a.batch_size, a.max_level, a.partial_groups = 100, 1000.0, False
+    assert a._groups(550) == (6, 0) and a._groups(30) == (1, 0)
+    a.partial_groups = True
+    assert a._groups(550) == (5, 50) and a._groups(30) == (0, 30) and a._groups(600) == (6, 0)
+
+
+async def test_a_partial_level_runs_a_tail_worker():
+    """Whole groups come first, then one tail; a new tail replaces the old one."""
+    a = object.__new__(ab.SubsActuator)
+    a.min_level, a.max_level, a.batch_size, a.partial_groups = 1.0, 1000.0, 100, True
+    a._workers, a._sizes, a._spawned_t, a._readd_arrays = {}, {}, {}, {}
+    a._next_worker_id, a.join_burst, a._events_q = 0, False, None
+    a._ensure_draining = a._reap_dead = lambda: 0
+    a._worker_cfg = lambda wid, size=None: {}
+    a._shed_order = lambda: sorted(a._workers, reverse=True)
+
+    class Proc:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            pass
+
+    class Mp:
+        Process = Proc
+
+        def Event(self):
+            return None
+
+        def Array(self, *args):
+            return None
+    a._mp = Mp()
+
+    def kill(wid):
+        del a._workers[wid]
+        a._sizes.pop(wid, None)
+    a._kill_worker = kill
+
+    async def settle(level):
+        for _ in range(5):
+            await a.apply(level)
+        return sorted(a._sizes.values()), a._targeted
+    assert await settle(250) == ([50, 100, 100], 250.0)
+    assert await settle(275) == ([75, 100, 100], 275.0)
+    assert await settle(200) == ([100, 100], 200.0)
+    assert await settle(150) == ([50, 100], 150.0)
 
 
 async def test_a_rising_p90_fails_the_step_under_the_threshold():
@@ -137,7 +223,7 @@ async def test_a_failed_confirmation_steps_down_one_group():
 
 async def test_a_level_that_does_not_drain_gets_one_reset():
     relay = _backlog_until_reset(FakeRelay(lambda level, t: 600 if level >= 350 else 20))
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     await ctl.run()
     assert relay.drops == 1
     assert 'fail (p90 over), back to 300' in actions
@@ -147,7 +233,7 @@ async def test_a_level_that_does_not_drain_gets_one_reset():
 
 async def test_no_data_during_a_reset_does_not_abort():
     relay = _backlog_until_reset(FakeRelay(lambda level, t: 600 if level >= 350 else 20))
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     ctl.reset_gap_s = 0.05
     await ctl.run()
     assert not state.failed and actions.count('reset') > 3
@@ -164,12 +250,44 @@ async def test_a_level_that_does_not_recover_steps_down():
         seen.add(level)
         await apply(level)
     relay.apply = tracked
-    ctl, state, actions = _hold(relay, recover_s=0.03)
+    ctl, state, actions = _hold(relay, recover_s=0.03, reset_on_stall=True)
     await ctl.run()
     assert 'fail (p90 over), back to 300' in actions
     assert 'no recovery, reset at 300' in actions and relay.drops == 1
     assert 'fail (no recovery), down to 250' in actions
     assert ctl.sustained == (250, 20)
+
+
+async def test_without_reset_on_stall_a_level_that_does_not_recover_steps_down():
+    seen = set()
+    relay = FakeRelay(lambda level, t: 600 if level >= 350 or (level == 300 and 350 in seen) else 20)
+    apply = relay.apply
+
+    async def tracked(level):
+        seen.add(level)
+        await apply(level)
+    relay.apply = tracked
+    ctl, state, actions = _hold(relay, recover_s=0.03)
+    await ctl.run()
+    assert relay.drops == 0 and not any(a.startswith('no recovery, reset') for a in actions)
+    assert 'fail (no recovery), down to 250' in actions
+    assert ctl.sustained == (250, 20)
+
+
+async def test_with_a_resolution_a_failed_confirmation_steps_down_by_it():
+    relay = FakeRelay(lambda level, t: 20 if level < 300 or (level == 300 and t < 0.03) else 600)
+    ctl, state, actions = _hold(relay, resolution=10)
+    await ctl.run()
+    assert 'fail (p90 over), down to 290' in actions
+    assert ctl.sustained == (290, 20)
+
+
+async def test_with_a_resolution_step_downs_stay_within_one_group():
+    relay = FakeRelay(lambda level, t: 20 if t < 0.03 else 600, start=300, max_level=400)
+    ctl, state, actions = _hold(relay, resolution=10)
+    await ctl.run()
+    assert ctl.sustained is None
+    assert state.ceiling_reason.startswith('not demonstrated: p90 over after 5 step(s) down')
 
 
 async def test_step_downs_are_bounded():
@@ -239,6 +357,7 @@ def test_settled_waits_for_every_worker_past_its_grace():
     a = object.__new__(ab.SubsActuator)
     now = time.monotonic()
     a._targeted, a.batch_size, a._startup_grace = 100.0, 50, 8.0
+    a.max_level, a.partial_groups = 1000.0, False
     a._workers, a._spawned_t = {1: None, 2: None}, {1: now - 20, 2: now - 20}
     assert a.settled()
     a._spawned_t[2] = now
@@ -251,6 +370,7 @@ async def test_shedding_stops_starting_workers_then_the_furthest_behind():
     a = object.__new__(ab.SubsActuator)
     now = time.monotonic()
     a.min_level, a.max_level, a.batch_size, a._startup_grace = 10.0, 100.0, 10, 8.0
+    a.partial_groups, a._sizes = False, {}
     a._workers = dict.fromkeys(range(1, 6))
     a._spawned_t = {1: now - 60, 2: now - 50, 3: now - 40, 4: now - 2, 5: now - 1}
     a._latest_batch = {1: {'lat_p90_ms': 40}, 2: {'lat_p90_ms': 300}, 3: {'lat_p90_ms': 90}}
@@ -270,6 +390,9 @@ async def test_shedding_stops_starting_workers_then_the_furthest_behind():
     (['--hold', '30', '--mode', 'subs', '--exit', 'max'], 'use --exit sustained'),
     (['--exit', 'sustained', '--mode', 'subs'], '--exit sustained needs --hold'),
     (['--hold', '-1', '--mode', 'subs'], '--hold and --confirm: seconds'),
+    (['--resolution', '25', '--mode', 'subs'], '--resolution: subscribers, above 0, with --hold'),
+    (['--hold', '10', '--mode', 'subs', '--resolution', '0'], '--resolution: subscribers'),
+    (['--reset-on-stall', '--mode', 'subs'], '--reset-on-stall needs --hold'),
 ])
 def test_hold_refuses(monkeypatch, capsys, extra, why):
     monkeypatch.setattr(sys, 'argv', ['moq-adaptive-bench', 'moqt://127.0.0.1:4433', *extra])
