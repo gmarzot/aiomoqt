@@ -7,6 +7,11 @@
   moq-pub-bench moqt://relay:4433 --video 1080p          # media profile
   moq-pub-bench moqt://relay:4433 --video 720p -r 30 -g 60 --audio --catalog
   moq-pub-bench moqt://relay:4433 --video 720p --audio -D   # audio as datagrams
+
+Exit status: 0 when the duration ends, on SIGINT/SIGTERM, or when the track
+ends as asked (--end-after, --goaway-after, --withdraw-after) or the peer
+closes without an error; 1 for a failed connection or run; 69 when the peer
+closes the session with an error before the duration ends.
 """
 import argparse
 import asyncio
@@ -258,6 +263,19 @@ def print_banner(relay, args):
     print("─" * 56)
 
 
+EXIT_UNAVAILABLE = 69
+
+
+def _closed_under_us(session, args) -> bool:
+    """The peer closed the session with an error, and no switch asked for
+    an early end."""
+    err = session._close_err
+    asked = any(a is not None for a in (
+        args.end_after, args.goaway_after, args.withdraw_after))
+    return (err is not None and not session._closed_by_us
+            and err[0] not in (0, None) and not asked)
+
+
 async def run(args):
     _cli.apply_logging(args)
 
@@ -298,7 +316,7 @@ async def run(args):
                                 _redirect)
 
     print("  Connecting...")
-    failed = False
+    failed = unavailable = False
     side = []
     async with contextlib.AsyncExitStack() as stack:
         try:
@@ -403,6 +421,11 @@ async def run(args):
             if not await wait_cond_timeout(
                     track.wait_closed(), timeout=args.duration):
                 print(f"\n  Duration {args.duration}s reached.")
+            elif _closed_under_us(session, args):
+                code, reason = session._close_err
+                print(f"  error: {args.url} closed: code={code} "
+                      f"reason='{reason}'")
+                unavailable = True
         except asyncio.CancelledError:
             # Ctrl-C or SIGTERM (cli.run): close and print the totals.
             print("\n  Interrupted.")
@@ -413,7 +436,7 @@ async def run(args):
     if side:
         print_track_totals([track, *side])
     print("  Done.")
-    return 1 if failed else 0
+    return EXIT_UNAVAILABLE if unavailable else 1 if failed else 0
 
 
 def cli():

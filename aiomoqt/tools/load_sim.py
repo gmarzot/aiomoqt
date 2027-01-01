@@ -773,7 +773,7 @@ def _predict_egress(pubs: List[PubSpec], groups: List[GroupSpec]):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         add_help=False,
-        prog="python -m aiomoqt.tools.load_sim",
+        prog="moq-load-sim",
         description="aiomoqt load_sim — MoQT load simulator "
                     "(namespaces x tracks x churning audience)")
     p.add_argument("url", metavar="URL", nargs="?", default=None,

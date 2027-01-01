@@ -11,6 +11,7 @@ playable files, or pipes one track straight into a player.
 With -Q/-W instead of a URL, sub_media listens and takes the first
 publisher session to dial it; once that session announces -N
 (PUBLISH_NAMESPACE, pub_media --pub-ns) it runs as a dialed run does.
+It waits for that session without limit; -t counts from its arrival.
 One publisher session at a time: when it closes, the next one to
 announce -N (pub_media --reconnect) takes its place, the tracks are
 subscribed again through it and the run goes on, counting a reconnect.
