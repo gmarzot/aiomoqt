@@ -265,8 +265,10 @@ CPUs), `gc-freeze = 10` freezes the heap every 10 s so full GC passes stay short
 
 `/private/` links the visitor reports and the relay logs. `/relay/logs/` tails the relay's
 `--log-dir` behind the same password. `relay.log` rotates itself at 10 MB and keeps four old
-files. `crash.log` gets a `RELAY: start` line at each start and the faulthandler dump of a native
-crash or watchdog stall. It is not rotated, so trim it by hand if it grows.
+files. `crash.log` holds only the runs that ended badly: a run's `RELAY: start` line stays there
+with the faulthandler dump of a native crash or watchdog stall, or alone when the run was killed.
+A run that exits cleanly takes its line back out, and the next start logs a WARNING in `relay.log`
+when the run before it did not. It is not rotated, so trim it by hand if it grows.
 
 In the log viewer, Shift- or Ctrl-click on "Load earlier" loads the whole selected file (up to
 200,000 records). The counters count the restarts, errors, warnings and crash dumps shown; each click

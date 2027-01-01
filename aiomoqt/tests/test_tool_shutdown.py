@@ -157,6 +157,8 @@ def test_relay_closes_its_sessions(tmp_path, transport, sig):
         assert rc in CLEAN_RC
         assert _closed_within(peers, 5), (plog.read_text()
                                            + blog.read_text())
+        assert peers[0].returncode == 69, plog.read_text()
+        assert "closed: code=" in plog.read_text()
     finally:
         for p in peers:
             stop(p)

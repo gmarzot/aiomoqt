@@ -320,7 +320,7 @@ async def run_loop():
 def parse_args(argv=None):
     import argparse
     p = argparse.ArgumentParser(
-        prog="python -m aiomoqt.tools.relay_probe",
+        prog="moq-relay-probe",
         add_help=False,
         description="MOQ relay probe — liveness and draft-version check.",
         epilog=(

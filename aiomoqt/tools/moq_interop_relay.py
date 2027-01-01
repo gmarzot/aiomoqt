@@ -10642,6 +10642,10 @@ LOG_FILE_BACKUPS = 4
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 # faulthandler's target with --log-dir (crash.log); stderr otherwise.
 _crash_file = None
+# crash.log offsets before and after this run's start line, and whether
+# the run before it exited cleanly.
+_crash_mark: tuple[int, int, bool] | None = None
+_serving = False
 # The thread writing relay.log and stderr with --log-dir.
 _log_listener = None
 
@@ -10740,11 +10744,60 @@ def _versions_line() -> str:
     return f"aiomoqt {v['aiomoqt']} aiopquic {v['aiopquic']}"
 
 
+def _utc_now() -> str:
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return f"{now.isoformat(timespec='seconds')}Z"
+
+
+def _crash_log_left(path: str) -> str | None:
+    """What crash.log shows of a run that did not exit cleanly: its start
+    line, "" when none is in the last 64 KiB; None when the last run
+    exited cleanly or the file is empty."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 65536))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return None
+    if not lines or lines[-1].startswith("RELAY: exit "):
+        return None
+    return next((ln for ln in reversed(lines)
+                 if ln.startswith("RELAY: start ")), "")
+
+
+def _end_crash_log(clean: bool = True) -> None:
+    """A clean exit takes this run's start line back out of crash.log
+    when nothing followed it; otherwise, or after a run that did not exit
+    cleanly, it adds an exit line."""
+    global _crash_mark
+    mark, _crash_mark = _crash_mark, None
+    f = _crash_file
+    if mark is None or f is None or not clean:
+        return
+    before, after, left = mark
+    try:
+        f.flush()
+        if os.fstat(f.fileno()).st_size == after and not left:
+            os.ftruncate(f.fileno(), before)
+        else:
+            f.write(f"RELAY: exit {_utc_now()} pid {os.getpid()}\n")
+            f.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _end_crash_log_unserved() -> None:
+    """atexit: an exit before serving, as for a usage error, is clean."""
+    if not _serving:
+        _end_crash_log()
+
+
 def _start_log_dir(log_dir: str) -> None:
     """DIR/relay.log: the stderr log, rotated; a thread writes both.
     DIR/crash.log: a start line, then faulthandler's crash and stall
-    dumps (it takes one file, so they no longer reach stderr)."""
-    global _crash_file, _log_listener
+    dumps (it takes one file, so they no longer reach stderr). Only a
+    run that dumped or did not exit cleanly keeps its lines there."""
+    global _crash_file, _crash_mark, _log_listener
     os.makedirs(log_dir, exist_ok=True)
     os.chmod(log_dir, 0o755)
     shown = next((h for h in logger.handlers
@@ -10772,14 +10825,22 @@ def _start_log_dir(log_dir: str) -> None:
     set_log_handler(queued)
 
     path = os.path.join(log_dir, "crash.log")
+    left = _crash_log_left(path)
     _crash_file = open(path, "a")
     os.chmod(path, 0o644)
-    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-    _crash_file.write(f"RELAY: start {now.isoformat(timespec='seconds')}Z "
-                      f"pid {os.getpid()} {_versions_line()}\n")
+    before = os.fstat(_crash_file.fileno()).st_size
+    line = f"RELAY: start {_utc_now()} pid {os.getpid()} {_versions_line()}\n"
+    _crash_file.write(line)
     _crash_file.flush()
+    _crash_mark = (before, before + len(line.encode()), left is not None)
+    atexit.register(_end_crash_log_unserved)
     faulthandler.enable(file=_crash_file, all_threads=True)
     logger.info(f"RELAY: crash and stall dumps go to {path}")
+    if left is not None:
+        run = " ".join(left.split()[2:5])
+        logger.warning("RELAY: the previous run"
+                       f"{f' ({run})' if run else ''} did not exit "
+                       f"cleanly, see {path}")
 
 
 def _start_otlp(args) -> None:
@@ -12649,7 +12710,7 @@ async def main():
     global _catalog_probe, _pause_after, _max_queue_age_s, _trace_subscribers
     global _upstream_resubscribe
     global _active_rules, _fanout, _fabric_local
-    global _draining, _drain_args, _status
+    global _draining, _drain_args, _status, _serving
     args = parse_args()
     if (args.collect_session_analytics and args.otlp is None
             and not args.records_file):
@@ -12711,8 +12772,9 @@ async def main():
     cert = args.cert or find_cert(server_cert_dirs())
     key = args.key or find_key(cert, SERVER_KEY_NAMES)
     if not cert or not key:
-        print("Error: TLS cert/key required. Use --cert/--key or place "
-              "cert.pem+priv.key at /certs/", file=sys.stderr)
+        print("Error: TLS certificate required. Use --cert and --key, or "
+              "place cert.pem and key.pem in /certs or ~/.local/share/moqt",
+              file=sys.stderr)
         sys.exit(2)
 
     if args.dual and (args.quic or args.quic_port is not None):
@@ -12905,6 +12967,7 @@ async def main():
     servers = [server for server, _port, _label in listeners]
     _drain_args = (servers, args.goaway_uri, args.drain_timeout)
     wait = 1.0
+    _serving = True
     try:
         await stop.wait()
         if _events is not None:
@@ -12938,6 +13001,7 @@ async def main():
         if final is not None:
             await _final_report_done(final)
         logger.info("RELAY: exit")
+        _end_crash_log(not isinstance(sys.exception(), Exception))
         _stop_otlp(OTLP_FLUSH_S if wait else 0)
         _stop_records(OTLP_FLUSH_S if wait else 0)
 
