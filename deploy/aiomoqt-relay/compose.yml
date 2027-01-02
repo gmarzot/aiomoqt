@@ -31,8 +31,8 @@ services:
       PYTHONUNBUFFERED: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONFAULTHANDLER: "1"
-      # Stream buffers (1 MiB) are mmapped, so freed ones go back to the OS.
-      MALLOC_MMAP_THRESHOLD_: "1048576"
+      # Stream send rings (4 MiB) come from the heap and stay mapped; mmapped rings fault on every group start.
+      MALLOC_MMAP_THRESHOLD_: "33554432"
       # Keep freed heap in the process: dropping a large cache skips the heap trims.
       GLIBC_TUNABLES: "glibc.malloc.trim_threshold=4294967296"
       # Python objects on CPython's mimalloc (3.13 or later; 3.12 won't start with it): glibc stalls
