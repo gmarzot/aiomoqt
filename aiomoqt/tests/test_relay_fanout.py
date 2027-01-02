@@ -1389,16 +1389,17 @@ async def test_a_session_without_datagram_tx_never_joins(fake_relay):
 
 @contextlib.asynccontextmanager
 async def _control_socket():
-    """The relay's control handler on a Unix socket; yields call(method)."""
+    """The relay's control handler on a Unix socket; yields call(method, body)."""
     # macOS caps AF_UNIX paths at 104 bytes; pytest's tmp_path is longer.
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         path = os.path.join(tmp, "control.sock")
         server = await asyncio.start_unix_server(relay._on_control, path=path)
 
-        async def call(method):
+        async def call(method, body=None):
+            data = b"" if body is None else json.dumps(body).encode()
             reader, writer = await asyncio.open_unix_connection(path)
-            writer.write(f"{method} /fanout HTTP/1.1\r\nHost: relay\r\n\r\n"
-                         .encode())
+            writer.write(f"{method} /fanout HTTP/1.1\r\nHost: relay\r\n"
+                         f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
             data = await reader.read()
             writer.close()
             head, _, body = data.partition(b"\r\n\r\n")
@@ -1416,15 +1417,31 @@ async def test_the_fanout_switch_refuses_what_startup_refuses(monkeypatch):
     async with _control_socket() as call:
         assert await call("GET") == (200, {"fanout": False})
         monkeypatch.setattr(subgroup_fanout, "DestSet", None)
-        code, body = await call("POST")
+        code, body = await call("POST", {"fanout": True})
         assert code == 409 and body["fanout"] is False, body
         assert "fanout()" in body["error"], body
         monkeypatch.setattr(subgroup_fanout, "DestSet", object)
         monkeypatch.setattr(relay, "_trace_subscribers", True)
-        code, body = await call("POST")
+        code, body = await call("POST", {"fanout": True})
         assert code == 409 and "--trace-subscribers" in body["error"], body
         assert await call("GET") == (200, {"fanout": False})
     assert relay._fanout is False
+
+
+@pytest.mark.asyncio
+async def test_the_fanout_switch_sets_the_state_its_body_gives(monkeypatch):
+    monkeypatch.setattr(relay, "_fanout", True)
+    monkeypatch.setattr(relay, "_fanout_paused", False)
+    monkeypatch.setattr(subgroup_fanout, "DestSet", object)
+    async with _control_socket() as call:
+        assert await call("POST", {"fanout": True}) == (200, {"fanout": True})
+        assert await call("POST", {"fanout": False}) == (200, {"fanout": False})
+        assert await call("POST", {"fanout": False}) == (200, {"fanout": False})
+        for bad in (None, {"fanout": "on"}, {"fanout": True, "x": 1}, [True]):
+            code, body = await call("POST", bad)
+            assert code == 400 and body["fanout"] is False, (bad, body)
+            assert '{"fanout": true}' in body["error"], body
+        assert await call("POST", {"fanout": True}) == (200, {"fanout": True})
 
 
 @needs_fanout
@@ -1451,7 +1468,7 @@ async def test_fanout_switched_off_and_on_mid_run_loses_nothing(
                 break
             await asyncio.sleep(0.01)
         seen["on"] = writes(run)
-        seen["off"] = await call("POST")
+        seen["off"] = await call("POST", {"fanout": False})
         seen["left"] = [(len(t._fanouts), t._fanout_dg is not None,
                          len(t._fanout_members))
                         for t in run.tracks.values()]
@@ -1459,7 +1476,7 @@ async def test_fanout_switched_off_and_on_mid_run_loses_nothing(
         await asyncio.sleep(0.3)
         seen["paused"] = (before, writes(run))
         seen["get"] = await call("GET")
-        seen["back"] = await call("POST")
+        seen["back"] = await call("POST", {"fanout": True})
         seen["resumed"] = writes(run)
 
     caplog.set_level(logging.INFO, logger=relay.logger.name)

@@ -2,6 +2,7 @@
 
 ## v0.15.0 (unreleased)
 
+- Breaking: aiomoqt-relay `--control` POST `/fanout` and POST `/debug` set the state their JSON body gives, `{"fanout": true|false}` or `{"debug": true|false}`; a POST without that body now gets 400. They toggled, so a repeated or stale POST flipped the switch back. The relay site's switches send the state they want.
 - Draft 16 is deprecated and will be removed in 0.16.0. Nothing changes in 0.15.0: it is still offered, accepted and tested.
 - New document: `docs/whats-new-0.15.md`, the release by theme, with its known issues.
 - aiomoqt-relay `--log-dir`: `crash.log` keeps only the runs that ended badly. A run that exits cleanly takes its `RELAY: start` line back out when nothing followed it, and adds a `RELAY: exit` line after a dump; the next start logs `RELAY: the previous run (...) did not exit cleanly` at WARNING when the run before it was killed or crashed. It kept a start line for every start.

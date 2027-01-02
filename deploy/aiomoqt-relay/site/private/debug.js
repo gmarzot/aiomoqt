@@ -1,4 +1,4 @@
-// The relay's runtime switches: GET /private/<name> reads one, POST toggles it.
+// The relay's runtime switches: GET /private/<name> reads one, POST {"<name>": bool} sets it.
 // And its drain: POST /private/drain starts it, DELETE cancels it.
 'use strict';
 
@@ -8,10 +8,14 @@
     fanout: {url: '/private/fanout', label: 'Fanout'},
   };
 
-  async function call(name, method) {
-    // The custom header keeps cross-site forms from toggling it.
-    const headers = method === 'POST' ? {'X-Relay-Control': '1'} : {};
-    const res = await fetch(SWITCHES[name].url, {method, headers, cache: 'no-store'});
+  async function call(name, method, want) {
+    // The custom header keeps cross-site forms from setting it.
+    const post = method === 'POST';
+    const res = await fetch(SWITCHES[name].url, {
+      method, cache: 'no-store',
+      headers: post ? {'X-Relay-Control': '1', 'Content-Type': 'application/json'} : {},
+      body: post ? JSON.stringify({[name]: want}) : undefined,
+    });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || String(res.status));
     return body[name] === true;
@@ -42,7 +46,7 @@
     };
     button.addEventListener('click', () => {
       button.disabled = true;
-      call(name, on === null ? 'GET' : 'POST').then(show, unavailable);
+      call(name, on === null ? 'GET' : 'POST', !on).then(show, unavailable);
     });
     call(name, 'GET').then(show, unavailable);
   }
