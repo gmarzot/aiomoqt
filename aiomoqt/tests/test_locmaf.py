@@ -16,13 +16,15 @@ from aiomoqt.delivery import StreamMapping
 from aiomoqt.media import LocmafTrackPublisher, LocmafTrackSubscriber
 from aiomoqt.media.cmaf import CmafChunker, chunk_decode_time
 from aiomoqt.media.locmaf import (
-    LOCMAF_VERSION, GroupState, LocmafDecoder, LocmafEncoder, LocmafMalformed,
+    LOCMAF_VERSION, LOCMAF_VERSION_03, GroupState, LocmafDecoder, LocmafEncoder, LocmafMalformed,
     LocmafSourceError, TrackContext, append_framed, parse_chunk, parse_object,
     reconstruct, serialize_object, split_framed,
 )
 from aiomoqt.utils.buffer import Buffer
 
 VECTORS = os.path.join(os.path.dirname(__file__), 'vectors', 'locmaf')
+# The corpus is LOCMAF 0.3 (locmaf-01).
+CORPUS_VERSION = LOCMAF_VERSION_03
 CASES = (
     'uniform', 'varying-sizes', 'single-sample', 'negative-ctos',
     'first-sample-flags', 'per-sample-flags', 'list-grow-shrink',
@@ -93,7 +95,8 @@ def test_corpus_is_complete_pinned_and_licensed():
     assert src['license'] == 'MIT'
     licence = _read(src['licenseFile']).decode()
     assert 'MIT License' in licence and 'Eyevinn Technology AB' in licence
-    assert top['provenance']['locmafVersion'] == LOCMAF_VERSION == '0.3'
+    assert top['provenance']['locmafVersion'] == CORPUS_VERSION == '0.3'
+    assert LOCMAF_VERSION == '0.4'
     assert tuple(c['name'] for c in top['cases']) == CASES
     assert sum(c['objects'] for c in top['cases']) == 38
     assert set(os.listdir(VECTORS)) == {'manifest.json', 'LICENSE', *CASES}
@@ -120,7 +123,7 @@ def test_corpus_is_complete_pinned_and_licensed():
 @pytest.mark.parametrize('name', CASES)
 def test_corpus_objects_rebuild_the_canonical_chunks(name):
     init, objects = _case(name)
-    ctx = TrackContext.from_init(init)
+    ctx = TrackContext.from_init(init, CORPUS_VERSION)
     states = {}
     for g, o, payload, canonical, effective in objects:
         state = states.setdefault(g, GroupState())
@@ -134,7 +137,7 @@ def test_corpus_objects_rebuild_the_canonical_chunks(name):
 @pytest.mark.parametrize('name', CASES)
 def test_corpus_canonical_chunks_encode_to_the_objects(name):
     init, objects = _case(name)
-    encoder = LocmafEncoder(TrackContext.from_init(init))
+    encoder = LocmafEncoder(TrackContext.from_init(init, CORPUS_VERSION))
     states = {}
     for g, o, payload, canonical, _ in objects:
         state = states.setdefault(g, GroupState())
@@ -145,7 +148,7 @@ def test_corpus_canonical_chunks_encode_to_the_objects(name):
 @pytest.mark.parametrize('name', CASES)
 def test_corpus_track_decoder_never_rejects(name):
     init, objects = _case(name)
-    decoder = LocmafDecoder(init)
+    decoder = LocmafDecoder(init, CORPUS_VERSION)
     for g, o, payload, canonical, _ in objects:
         assert decoder.push(g, o, payload) == canonical, f"{name} g{g} o{o}"
 
@@ -322,7 +325,7 @@ class _Out:
         self.resets = 0
 
     async def write(self, group_id, object_id, payload, group_start=False,
-                    extensions=None):
+                    extensions=None, end_of_group=False):
         self.written.append((group_id, object_id, payload))
 
     def reset_group(self):

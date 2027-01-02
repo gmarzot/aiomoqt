@@ -163,15 +163,10 @@ async def test_an_update_into_an_overlapping_prefix_ends_its_subscription():
 @pytest.mark.parametrize("draft, refused", [(18, True), (16, False)])
 async def test_requests_after_our_goaway_are_refused(draft, refused):
     s = _session(draft)
-    s._goaway_sent = True
+    s.send_control_message, s._peer_request_max = lambda msg: None, -1
+    s.goaway()
     got = await _refused(s, _sub(1))
     assert got == (RequestErrorCode.GOING_AWAY if refused else None)
-
-
-async def test_d14_requests_are_not_checked():
-    s = _session(14)
-    assert await _refused(s, _sub(1)) is None
-    assert await _refused(s, _sub(3)) is None
 
 
 # -- over real sessions: the refusal reaches the peer ------------------

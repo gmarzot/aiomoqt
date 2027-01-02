@@ -53,7 +53,7 @@ async def test_a_probe_passes_through_a_live_relay(use_quic):
 @_TRANSPORTS
 async def test_a_probe_fails_when_the_relay_drops_objects(use_quic,
                                                           monkeypatch):
-    async def _drop(self, *args, **kwargs):
+    def _drop(self, *args, **kwargs):
         return None
     monkeypatch.setattr(relay._RelayedTrack, "_forward_one", _drop)
     port = _BASE_PORT + 2 + (not use_quic)
@@ -94,7 +94,7 @@ async def test_a_failed_probe_logs_transport_state_and_wakes_readers(
         with caplog.at_level("WARNING"):
             await relay._diagnose_probe_miss([handle])
         lines = [r.getMessage() for r in caplog.records
-                 if "relay: watchdog:" in r.getMessage()]
+                 if "RELAY watchdog:" in r.getMessage()]
         assert len(lines) == 2, lines
         assert "rx_notify_pending_now" in lines[0]
         assert ("woke readers [True]" if sys.platform.startswith("linux")
@@ -133,7 +133,7 @@ async def test_the_watchdog_exits_after_consecutive_misses_only(
     monkeypatch.setattr(relay.os, "_exit", _exit)
     monkeypatch.setattr(relay.logging, "shutdown", lambda: None)
     with pytest.raises(_Exit) as exc:
-        await relay._watchdog(0.01, "127.0.0.1", 1, True, [14, 16, 18])
+        await relay._watchdog(0.01, "127.0.0.1", 1, True, [16, 18])
     assert exc.value.args == (relay.WATCHDOG_EXIT,)
     assert len(probes) == 6
     assert {args[3] for args in probes} == {18}       # newest draft only
@@ -233,8 +233,8 @@ async def test_the_watchdog_summarises_its_probes(monkeypatch):
     with _captured(logging.INFO) as records, pytest.raises(_Stop):
         await relay._watchdog(0.01, "127.0.0.1", 1, True, 18)
     assert [m for m in records.at(logging.INFO) if "probes ok" in m] == [
-        "relay: watchdog: 1/1 probes ok in the last 0 h",
-        "relay: watchdog: 0/1 probes ok in the last 0 h"]
+        "RELAY watchdog: 1/1 probes ok in the last 0 h",
+        "RELAY watchdog: 0/1 probes ok in the last 0 h"]
 
 
 async def test_sigusr1_steps_the_log_level():
@@ -257,11 +257,11 @@ async def test_sigusr1_steps_the_log_level():
         loop.remove_signal_handler(signal.SIGUSR1)
     assert levels == [logging.DEBUG, TRACE, logging.INFO]
     assert [m for m in records.at(logging.INFO) if "log level" in m] == [
-        "relay: log level DEBUG", "relay: log level TRACE",
-        "relay: log level INFO"]
+        "RELAY: log level DEBUG", "RELAY: log level TRACE",
+        "RELAY: log level INFO"]
 
 
-async def test_the_control_socket_reports_and_toggles_debug():
+async def test_the_control_socket_reports_and_sets_debug():
     import json
     import tempfile
     from aiomoqt.tests.test_log_contract import _captured
@@ -269,23 +269,30 @@ async def test_the_control_socket_reports_and_toggles_debug():
     tmp = tempfile.TemporaryDirectory(dir="/tmp")
     path = os.path.join(tmp.name, "control.sock")
 
-    async def call(method, target="/debug"):
+    async def call(method, target="/debug", body=None):
+        data = b"" if body is None else json.dumps(body).encode()
         reader, writer = await asyncio.open_unix_connection(path)
-        writer.write(f"{method} {target} HTTP/1.1\r\nHost: relay\r\n\r\n"
-                     .encode())
+        writer.write(f"{method} {target} HTTP/1.1\r\nHost: relay\r\n"
+                     f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
         data = await reader.read()
         writer.close()
         head, _, body = data.partition(b"\r\n\r\n")
         return head.split(b" ")[1].decode(), json.loads(body)
 
     before = set(relay._background)
-    with _captured(logging.INFO):
+    with _captured(logging.INFO) as records:
         await relay._serve_control(path)
         try:
             assert await call("GET") == ("200", {"debug": False})
-            assert await call("POST") == ("200", {"debug": True})
+            assert await call("POST", body={"debug": True}) == ("200", {"debug": True})
+            assert await call("POST", body={"debug": True}) == ("200", {"debug": True})
             assert await call("GET") == ("200", {"debug": True})
-            assert await call("POST") == ("200", {"debug": False})
+            assert await call("POST", body={"debug": False}) == ("200", {"debug": False})
+            code, body = await call("POST")
+            assert code == "400" and body["debug"] is False, body
+            assert (await call("POST", body={"debug": 1}))[0] == "400"
+            assert [m for m in records.at(logging.INFO) if "debug logging" in m] == [
+                "RELAY: debug logging on", "RELAY: debug logging off"]
             assert (await call("GET", "/status"))[0] == "404"
             assert os.stat(path).st_mode & 0o777 == 0o666
         finally:

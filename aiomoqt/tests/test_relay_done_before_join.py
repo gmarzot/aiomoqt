@@ -123,7 +123,7 @@ async def test_a_subscriber_joining_as_the_track_ends_gets_its_objects(
                 on_object=lambda m, _s, _t, g, sg, n=name: got[n].append(
                     (g, sg, m.object_id, bytes(m.payload))))
         await asyncio.gather(*(
-            t.subscribe(timeout=10.0, filter_type=FilterType.LATEST_OBJECT)
+            t.subscribe(timeout=10.0, filter_type=FilterType.ABSOLUTE_START)
             for t in tracks.values()))
         for _ in range(250):
             if all(t.publish_done is not None for t in tracks.values()):

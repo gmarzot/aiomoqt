@@ -1,12 +1,50 @@
 import inspect
 import os
+import sys
 from dataclasses import fields
 
+import pytest
 
 from aiomoqt.messages import MOQTMessageType
 from aiomoqt.types import D16MessageType
 from aiomoqt.context import get_major_version, profile_for
 from aiomoqt.utils.certs import generate_self_signed
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_relay_state():
+    """Drop the in-process relay's module state after each test module:
+    it holds closed sessions, and through them their stopped transports."""
+    yield
+    relay = sys.modules.get("aiomoqt.tools.moq_interop_relay")
+    if relay is None:
+        return
+    relay._lane_due.clear()
+    relay._held_updates.clear()
+    relay._announced.clear()
+    relay._tracks.clear()
+    relay._budget = relay._CacheBudget()
+
+
+@pytest.fixture(autouse=True)
+def _relay_session_counts():
+    """Clear the in-process relay's per-session counts before each test:
+    keyed by id(session), a later session can get an earlier one's id."""
+    relay = sys.modules.get("aiomoqt.tools.moq_interop_relay")
+    if relay is not None:
+        for held in (relay._subscribing, relay._ds_held, relay._ns_held):
+            held.clear()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _loud_session():
+    """Start each test outside a quiet session's log scope: a test that
+    drives a quiet peer's SETUP outside quic_event_received leaves it set."""
+    from aiomoqt.utils.logger import quiet_session
+    token = quiet_session.set(False)
+    yield
+    quiet_session.reset(token)
 
 
 def pytest_configure(config):
@@ -68,7 +106,7 @@ def moqt_test_id(case):
     return cls.__name__
 
 def moqt_message_serialization(cls, params, type_id=None, needs_len=False,
-                               draft=14):
+                               draft=16):
     """
     Test MOQT message class serialization/deserialization
 
@@ -77,7 +115,7 @@ def moqt_message_serialization(cls, params, type_id=None, needs_len=False,
         params: Dictionary of parameters to initialize the class
         type_id: Expected type id (if any)
         needs_len: Whether deserialize needs the buffer length
-        draft: Draft number to (de)serialize under (default 14).
+        draft: Draft number to (de)serialize under (default 16).
     """
     obj = cls(**params)
     buf = _serialize(obj, draft)
@@ -141,7 +179,7 @@ def moqt_message_serialization_versioned(cls, params, type_id=None,
         skip_fields: set of field names to skip comparison (e.g. fields
                      that are None on wire in d16 but set in the input)
     """
-    draft = get_major_version(version) if version is not None else 14
+    draft = get_major_version(version) if version is not None else 16
     obj = cls(**params)
     buf = _serialize(obj, draft)
     buf_len = buf.tell()
@@ -151,10 +189,10 @@ def moqt_message_serialization_versioned(cls, params, type_id=None,
         # Message Type uses the negotiated varint flavor (vi64 for d18,
         # RFC9000 otherwise); the Length stays uint16 in all drafts
         # (§10.1). pull_vint == pull_uint_var when vi64 is False, so this
-        # is unchanged for d14/d16.
+        # is unchanged for d16.
         buf.vi64 = profile_for(draft).vi64
         id = buf.pull_vint()
-        # d14/d16 define a distinct PUBLISH_OK (0x1E, d16 §9.14); only
+        # d16 defines a distinct PUBLISH_OK (0x1E, §9.14); only
         # d18 replies to a PUBLISH with the universal REQUEST_OK (0x07),
         # "PUBLISH_OK" being its shorthand name there (§10.5).
         if type_id == MOQTMessageType.PUBLISH_OK and draft >= 18:

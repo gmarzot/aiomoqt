@@ -45,7 +45,7 @@ jobs:
   # never on main or a release: it would ship a dependency nobody can install.
   pin-guard:
     name: aiopquic pin guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Reject an aiopquic pin on main / release
@@ -66,7 +66,7 @@ jobs:
 
   lint:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -79,8 +79,7 @@ jobs:
   # (without failing the run) when the count rises above .github/ty-baseline.
   types:
     name: types (report only)
-    runs-on: ubuntu-latest
-    continue-on-error: true
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +97,9 @@ jobs:
           n=${n:-0}
           base=$(cat .github/ty-baseline)
           echo "ty: $n diagnostics (baseline $base)" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$n" -le "$base" ]
+          if [ "$n" -gt "$base" ]; then
+            echo "::warning title=ty::$n diagnostics, $((n - base)) above the baseline of $base"
+          fi
 
   core:
     name: core / ${{ matrix.os }} / py${{ matrix.python-version }}
@@ -106,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
         python-version: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
@@ -143,13 +144,45 @@ jobs:
           name: regression-logs-${{ matrix.os }}-py${{ matrix.python-version }}
           path: ${{ runner.temp }}/aiomoqt-regression/
 
+  srt-input:
+    name: srt input / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # cymedia builds from source against the system FFmpeg, which reads SRT.
+      - name: FFmpeg with SRT
+        run: |
+          # Microsoft's apt source is not needed, and its 403s fail the update.
+          sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg pkg-config libavcodec-dev \
+            libavfilter-dev libavformat-dev libavutil-dev
+          ffmpeg -hide_banner -protocols | grep -qw srt
+      - uses: ./.github/actions/setup-aiomoqt
+        with:
+          python-version: "3.13"
+          extras: test,srt
+      - name: Generate self-signed cert for loopback
+        run: |
+          mkdir -p certs
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout certs/key.pem -out certs/cert.pem \
+            -days 1 -subj "/CN=localhost"
+      - name: pub_media --ts srt:// tests
+        timeout-minutes: 10
+        env:
+          AIOMOQT_REQUIRE_SRT: "1"
+        run: python -m pytest -q -rs aiomoqt/tests/test_srt_input.py
+
   multi-proc:
     name: pub-sub test / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -241,7 +274,7 @@ jobs:
 
   peer-interop:
     name: peer interop
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -289,7 +322,7 @@ jobs:
         timeout-minutes: 3
         run: |
           timeout 12 python -m aiomoqt.tools.sub_bench \
-            -N clock -T now --draft 18,16,14 -k -t 8 \
+            -N clock -T now --draft 18,16 -k -t 8 \
             https://localhost:4443 \
             > /tmp/sub.log 2>&1 || true
           echo === sub.log ===
@@ -365,31 +398,31 @@ jobs:
 
   microbenchmark:
     name: microbenchmark
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-aiomoqt
-      - name: Run codec microbenches (d14/d16/d18)
+      - name: Run codec microbenches (d16/d18)
         timeout-minutes: 10
         run: |
           # Codec-only, no transport — the subset that is reliable on
-          # hosted runners. Each sweeps all three drafts. Floor
+          # hosted runners. Each sweeps both drafts. Floor
           # enforcement deferred until enough runs to calibrate noise.
           # A draft list is the cross-draft sweep; a single value would
           # report that draft alone.
           {
             python -m aiomoqt.tests.microbench.b1_parser \
-              --draft 14,16,18 --duration 3 || true
+              --draft 16,18 --duration 3 || true
             python -m aiomoqt.tests.microbench.b7_framer \
-              --draft 14,16,18 --duration 3 || true
+              --draft 16,18 --duration 3 || true
             python -m aiomoqt.tests.microbench.b8_control_roundtrip \
               --duration 2 || true
           } | tee /tmp/microbench.txt
           {
-            echo "### Codec microbenches — d14/d16/d18"
+            echo "### Codec microbenches — d16/d18"
             echo "\`${GITHUB_SHA:0:8}\` on \`${RUNNER_OS}\`. Hosted-runner"
             echo "numbers are noisy; read the ratio columns, not absolutes."
             echo '```'

@@ -88,7 +88,7 @@ async def test_generated_frindell_round_trips(draft, use_quic):
         for name, (rate, video) in _TRACKS.items():
             if video:
                 VideoTrack(session, "ts", name, resolution="240p", fps=rate,
-                           gop_seconds=0.2, timestamps='both').attach()
+                           gop_s=0.2, timestamps='both').attach()
             else:
                 PublishedTrack(session, "ts", name, object_size=32,
                                group_size=8, num_subgroups=2, rate=rate,

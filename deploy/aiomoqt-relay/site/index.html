@@ -9,7 +9,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%23b23c0e'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #121212; --panel: #17171d; --edge: #33333b; --text: #efefef;
+    --bg: #121212; --panel: #17171d; --edge: #33333b; --text: #efefef; --faint: #6c6c78;
     --dim: #a3a3ad; --red: #d9532b; --g5: #e42126; --gold: #e8b339; --brand: #c1440e; --mars: #b23c0e; --field: #0d0d10;
   }
   * { box-sizing: border-box; }
@@ -50,8 +50,8 @@
   a { color: var(--red); text-decoration: none; }
   p { margin: 10px 0 0; }
   .note { color: var(--dim); font-size: 13px; }
-  footer { margin-top: 32px; }
-  [data-versions]:empty, [data-pages-build]:empty { display: none; }
+  footer { margin-top: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+  [data-pages-build]:empty, [data-deployed]:empty, .foot-rule:has(+ [data-deployed]:empty) { display: none; }
   [data-pages-build]::before { content: " · "; }
   .warn { border-left: 3px solid var(--red); padding: 6px 10px; margin: 0 0 12px; background: #1d1513;
     font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -67,46 +67,60 @@
   .dash:hover { text-decoration: underline; text-underline-offset: 3px; }
   .dash-line span { color: var(--dim); font-size: 12px; margin-left: 8px; }
   footer a.quiet, footer a.quiet:hover { color: inherit; }
+  h1 > .dot { margin: 0; align-self: center; }
+  .foot-id { white-space: nowrap; }
+  footer a.foot-brand, footer a.foot-brand:hover { margin-left: 8px; color: var(--gold); font-size: 9.5px; }
+  .foot-rule { width: 1px; align-self: stretch; background: var(--edge); }
+  .foot-meta { color: var(--faint); font-size: 12px; }
+  .foot-meta a { color: var(--dim); }
+  .foot-brand .dot { width: 9px; height: 9px; margin-right: 7px; vertical-align: -1px; }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <h1><span class="brand-name">aiomoqt-relay</span>
-      <span class="brand-sub"><span class="dot" aria-hidden="true"></span>A Marz Research Project</span></h1>
+    <h1><span class="brand-name">aiomoqt-relay</span><span class="dot" aria-hidden="true"></span></h1>
   </header>
 
   <div class="grid">
     <a class="card" href="/g5-broadcast/">
       <strong>G<i class="five">5</i> Broadcast</strong>
       <span>Browser-based MoQ broadcast (webcam, screen)</span>
-      <span class="tags" title="Catalogs MSF, CMSF; packaging LOC, CMAF, LOCMAF; video H.264, HEVC, AV1, VP9; audio Opus, AAC; drafts 14, 16, 18 and 22">MSF/CMSF · LOC/CMAF/LOCMAF · H.264/HEVC/AV1/VP9 · Opus/AAC · d14–22</span>
+      <span class="tags" title="Catalogs MSF, CMSF; packaging LOC, CMAF, LOCMAF; video H.264, HEVC, AV1, VP9; audio Opus, AAC; drafts 16, 18 and 22">MSF/CMSF · LOC/CMAF/LOCMAF · H.264/HEVC/AV1/VP9 · Opus/AAC · d16–22</span>
     </a>
     <a class="card" href="/g5-player/?url=https%3A%2F%2Fmoqx-main.ci.openmoq.org%3A4433%2Fmoq-relay">
       <strong>G<i class="five">5</i> Player</strong>
       <span>Browser-based MoQ playback</span>
-      <span class="tags" title="Catalogs MSF, CMSF; packaging LOC, CMAF, LOCMAF; decoding WebCodecs, MSE; drafts 14, 16, 18 and 22">MSF/CMSF · LOC/CMAF/LOCMAF · WebCodecs/MSE · d14–22</span>
+      <span class="tags" title="Catalogs MSF, CMSF; packaging LOC, CMAF, LOCMAF; decoding WebCodecs, MSE; drafts 16, 18 and 22">MSF/CMSF · LOC/CMAF/LOCMAF · WebCodecs/MSE · d16–22</span>
     </a>
   </div>
   <p class="note">Repo: <a href="https://github.com/gmarzot/moq-playa/tree/gmarzot-g5-dev">gmarzot/moq-playa</a> — forked from <a href="https://github.com/openmoq/moq-playa">openmoq/moq-playa</a><span data-pages-build></span></p>
 
   <section>
     <h2>aiomoqt-relay</h2>
-    <p class="warn">A public MoQT relay written in Python, on a small shared host. Please keep
-      traffic light: excessive traffic or extended load testing is discouraged.</p>
+    <p class="warn">A small shared host: please be considerate and keep traffic light.</p>
     <div class="relay">
       <p class="dash-line"><a class="dash" href="/relay/" target="_blank" rel="noopener">Live relay dashboard →</a>
         <span>publishers, subscribers, tracks, bandwidth, latency</span></p>
       <dl>
         <dt>WebTransport</dt><dd><code class="url">https://aiomoqt-relay.marzresearch.net:4443/</code></dd>
         <dt>Raw QUIC</dt><dd><code class="url">moqt://aiomoqt-relay.marzresearch.net:4443</code></dd>
-        <dt>Drafts</dt><dd class="drafts">22 · 20 · 18 · 16 · 14</dd>
+        <dt>Drafts</dt><dd class="drafts">22 · 20 · 18 · 16</dd>
       </dl>
     </div>
   </section>
 
-  <footer class="note">aiomoqt-relay · <a class="quiet" href="/private/">A Marz Research Project</a>
-    <span data-versions></span>
+  <section>
+    <h2>Data we record</h2>
+    <p class="note">This is a test relay. For each connection it records the client's IP address, a session ID, the tracks requested, times, results and amounts of data sent, and the playback reports that players send. We use them to run and improve the relay. Records are kept for 30 days.</p>
+  </section>
+
+  <footer class="note">
+    <span class="foot-id">aiomoqt-relay <a class="quiet brand-sub foot-brand" href="/private/"><span class="dot" aria-hidden="true"></span>A Marz Research Project</a></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta"><a href="https://github.com/gmarzot/aiomoqt">aiomoqt</a> · <a href="https://github.com/gmarzot/aiopquic">aiopquic</a> · <a href="https://openmoq.org">openmoq.org</a></span>
+    <span class="foot-rule" aria-hidden="true"></span>
+    <span class="foot-meta" data-deployed></span>
   </footer>
 </main>
 </body>

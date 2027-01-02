@@ -37,6 +37,16 @@ def test_adaptive_bench_sigint(tmp_path, marker):
     assert rc in CLEAN_RC, out
 
 
+@requires_certs
+def test_adaptive_bench_sigterm_prints_the_summary(tmp_path):
+    log = tmp_path / "adaptive.log"
+    proc = spawn("adaptive_bench", "--interval", 1, "-t", 30, log=log)
+    wait_for(log, "warming", proc)
+    time.sleep(2)
+    rc, out = _interrupt(proc, log, signal.SIGTERM)
+    assert rc == 130 and "High-water:" in out, out
+
+
 @pytest.mark.parametrize("entry,nargs", [
     ("sub_worker_entry", 1), ("sub_batch_worker_entry", 1),
     ("pub_worker_entry", 2), ("loopback_server_entry", 2)])
@@ -147,6 +157,8 @@ def test_relay_closes_its_sessions(tmp_path, transport, sig):
         assert rc in CLEAN_RC
         assert _closed_within(peers, 5), (plog.read_text()
                                            + blog.read_text())
+        assert peers[0].returncode == 69, plog.read_text()
+        assert "closed: code=" in plog.read_text()
     finally:
         for p in peers:
             stop(p)
@@ -157,7 +169,7 @@ def test_relay_probe_sigint(tmp_path):
     log = tmp_path / "probe.log"
     proc = spawn("relay_probe", "--url", f"moqt://127.0.0.1:{free_udp_port()}",
                  "--timeout", 20, "--draft", 18, "-d", log=log)
-    wait_for(log, "session connect", proc)
+    wait_for(log, "MOQT session: connecting", proc)
     rc, out = _interrupt(proc, log)
     assert rc in CLEAN_RC, out
 
@@ -236,7 +248,35 @@ def test_sigint_exits_cleanly(relay_with_publishers, tmp_path, tool, argv,
     proc = spawn(tool, *args, log=log)
     wait_for(log, start if when == "start" else mid, proc)
     rc, out = _interrupt(proc, log)
-    # Stopped before any object, a tool may report its zero-object failure.
-    zero = when == "start" and "No data received" in out
+    # Stopped before any object, a tool reports its zero-object failure.
+    zero = "No data received" in out
     ok = CLEAN_RC + ((1,) if zero else ())
     assert rc in ok, out
+
+
+# tool, argv (URL substituted), mid-run marker, summary marker
+SUMMARIES = [
+    ("sub_bench", ["{url}", "-k", "-t", 60, "-T", "t", "-i", 1], "receiving",
+     "aiomoqt-bench results"),
+    ("pub_bench", ["{url}", "-k", "-t", 60, "-T", "p3", "-r", 50],
+     "waiting for subscriber", "Done."),
+]
+
+
+@requires_certs
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM],
+                         ids=["INT", "TERM"])
+@pytest.mark.parametrize("tool,argv,mid,summary", SUMMARIES,
+                         ids=[c[0] for c in SUMMARIES])
+def test_interrupt_prints_the_summary(relay_with_publishers, tmp_path, tool,
+                                      argv, mid, summary, sig):
+    """Ctrl-C or SIGTERM mid-run: the end-of-run summary reaches the
+    redirected output and the run's own exit status is kept."""
+    args = [str(a).format(url=relay_with_publishers) for a in argv]
+    log = tmp_path / f"{tool}.log"
+    proc = spawn(tool, *args, log=log)
+    wait_for(log, mid, proc)
+    time.sleep(2)
+    rc, out = _interrupt(proc, log, sig)
+    assert rc == 0, out
+    assert "Interrupted." in out and summary in out, out

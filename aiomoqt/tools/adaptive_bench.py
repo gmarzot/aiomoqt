@@ -7,7 +7,13 @@ process, or pub and sub processes with --mp); against a relay the
 publisher and subscribers always run in worker processes. A controller
 reads subscriber-side samples (p90 latency, achieved throughput,
 delivering subscribers) each interval and nudges one continuous
-publisher, or the subscriber count, up or down.
+publisher, or the subscriber count, up or down. Subs mode with --hold
+steps and holds instead, to the most subscribers it holds through a
+confirmation with no loss and p90 under the threshold, and holds them to
+the end of the run. Subs mode with --join-burst holds an audience and
+has bursts of its subscribers rejoin at once, to the largest burst served
+with that audience healthy; given a list of sizes it measures one burst of
+each, and what it did to the viewers already watching.
 
 Load axes are independent CLI flags: --object-size, -P streams,
 --start-mbps, --step-mbps, --max-mbps. With P > 1, each subgroup gets
@@ -22,6 +28,8 @@ Usage:
 import argparse
 import asyncio
 import csv
+import json
+import math
 import os
 import platform
 import sys
@@ -30,23 +38,32 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Optional
+from typing import Callable, Optional
 
 from aiomoqt.client import MOQTClient
 from aiomoqt.server import MOQTServer
+from aiomoqt.media.analytics import report_interval_ms
+from aiomoqt.session_analytics import REPORT_INTERVAL_S
 from aiomoqt.track import SubscribedTrack
-from aiomoqt.types import (FilterType, MOQTMessageType, ObjectStatus,
-                           parse_draft_spec)
+from aiomoqt.types import FilterType, MOQTMessageType, ObjectStatus
 from aiomoqt.utils import cli as _cli
+from aiomoqt.utils import join_burst as _burst
 from aiomoqt.utils.certs import (REPO_CERTS_DIR, ensure_self_signed,
                                  find_cert, find_key)
 from aiomoqt.utils.cli import endpoint_url
 from aiomoqt.utils.format import fmt_bps, fmt_ms, fmt_ms_signed
 from aiomoqt.utils.hostinfo import CPU_FIELDS, cpu_fields, cpu_summary
+from aiomoqt.utils.logger import get_logger
 from aiomoqt.utils.stats import (CLOCK_OFFSET_MARK, CLOCK_OFFSET_MIN_MS,
                                  KEY_PRUNE_EVERY, KEY_REORDER_SLACK,
                                  note_clock_offset, send_time_us)
 
+# --viewer-session-analytics: what a viewer does with .session/analytics.
+VIEWER_ANALYTICS = ("pub", "sub", "both")
+ANALYTICS_SUB = ("sub", "both")
+ANALYTICS_PUB = ("pub", "both")
+
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Load config: pinned axes, ramp aggregate bitrate
@@ -123,6 +140,32 @@ class Signal:
     tx_ring_streams: int = 0
     # False when no latency sample arrived: shown as n/a, not 0.
     latency_known: bool = True
+    # subs-mode: worst p90 of each worker's last report. latency_p90_ms is
+    # the worst across the tick, the figure the controller acts on.
+    latest_p90_ms: Optional[float] = None
+    # subs-mode: slots whose last subscribe the relay refused.
+    refusing_subs: int = 0
+    # subs-mode: slots not delivering because they lost an object in the
+    # keep window, or their p90 is over the threshold.
+    lossy_subs: int = 0
+    late_subs: int = 0
+    # subs-mode: slots with a continuous track that stopped advancing.
+    starved_subs: int = 0
+    # subs-mode: session analytics reports/s the viewers received and
+    # served; None when not asked for.
+    reports_rx_per_s: Optional[float] = None
+    reports_served_per_s: Optional[float] = None
+    # subs-mode, --delivery-timeout: worst share of objects shed, which
+    # loss_pct then leaves out; None without one.
+    shed_pct: Optional[float] = None
+    # subs-mode: viewers idle on their sessions (the relay ended or refused
+    # their subscription), those of them re-addable now, and since the
+    # start: subscriptions the relay ended, SUBSCRIBEs it refused, re-adds.
+    idle_subs: int = 0
+    idle_ready: int = 0
+    ended_total: int = 0
+    refused_total: int = 0
+    readds_total: int = 0
 
 
 @dataclass
@@ -141,7 +184,6 @@ class BenchState:
     history: deque = field(default_factory=lambda: deque(maxlen=64))
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     ceiling_reason: Optional[str] = None
-    ceiling_mbps: Optional[float] = None
     received_data: bool = False
     failed: bool = False
 
@@ -167,6 +209,7 @@ class LiveStats:
         self._stride: dict = {}
         self._newest_gid = -1
         self._prune_at = 0
+        self._key_floor = -1
         # Jitter (RFC 3550)
         self._last_recv_ms = 0
         self._last_send_ms = 0
@@ -205,8 +248,9 @@ class LiveStats:
                 self._last_send_ms = send_us
 
         lost = 0
-        if not is_status:
-            gid = getattr(msg, 'group_id', group_id)
+        gid = getattr(msg, 'group_id', group_id)
+        # Groups below the pruned floor stay counted but get no loss keys.
+        if not is_status and (gid is None or gid >= self._key_floor):
             sid = subgroup_id if subgroup_id is not None else 0
             oid = msg.object_id
             key = (gid, sid)
@@ -238,6 +282,7 @@ class LiveStats:
             self._events.popleft()
 
     def _prune(self, floor: int) -> None:
+        self._key_floor = max(self._key_floor, floor)
         for d in (self._last_seen, self._stride):
             for k in [k for k in d if k[0] is not None and k[0] < floor]:
                 del d[k]
@@ -254,7 +299,8 @@ class LiveStats:
                           loss_pct=0.0, jitter_ms=self._jitter,
                           latency_known=False)
 
-        window_t = max(0.01, self._events[-1][0] - self._events[0][0])
+        # Through now, so silence after the last arrival lowers the rate.
+        window_t = max(0.01, t - max(self._events[0][0], cutoff))
         n = len(self._events)
         total_bytes = sum(e[1] for e in self._events)
         lats = sorted(e[2] for e in self._events if e[2] is not None)
@@ -280,6 +326,18 @@ class LiveStats:
 # ---------------------------------------------------------------------------
 # LoadActuator: the "how do we apply a load level" abstraction
 # ---------------------------------------------------------------------------
+
+def _overlap_bytes(window, lo: float, hi: float) -> float:
+    """Bytes of (t, bytes, dt) reports, each prorated by the share of its
+    interval [t - dt, t] inside [lo, hi]; dt 0 counts whole."""
+    total = 0.0
+    for t, b, dt in window:
+        if dt > 0:
+            total += b * max(0.0, min(t, hi) - max(t - dt, lo)) / dt
+        else:
+            total += b
+    return total
+
 
 class BWActuator:
     """Actuator for bandwidth-ramp mode.
@@ -318,7 +376,7 @@ class BWActuator:
         self._events_q = mp_events_queue
         self._stop_ev = mp_stop_event
         # rolling stats aggregated from sub-worker events
-        self._mp_rx_window = []   # (t, rx_bytes)
+        self._mp_rx_window = []   # (t, rx_bytes, dt)
         # The one subscriber worker's latest windowed latency (its
         # TrackStats window matches _mp_window_s): (n, mean, p90).
         self._mp_lat = (0, 0.0, 0.0)
@@ -383,9 +441,8 @@ class BWActuator:
                 self._mp_tx_ring_streams = ev.get(
                     'tx_ring_streams', 0)
             elif kind == 'stats':
-                rx_bytes = ev.get('rx_bytes', 0)
-                if rx_bytes:
-                    self._mp_rx_window.append((t, rx_bytes))
+                self._mp_rx_window.append(
+                    (t, ev.get('rx_bytes', 0), ev.get('dt', 0.0)))
                 self._mp_lat = (ev.get('lat_n', 0),
                                 ev.get('lat_mean_ms', 0.0),
                                 ev.get('lat_p90_ms', 0.0))
@@ -400,9 +457,7 @@ class BWActuator:
             # health events: no-op for stats; logged elsewhere.
         # Trim windows.
         cutoff = time.monotonic() - self._mp_window_s
-        self._mp_rx_window = [
-            (t, b) for (t, b) in self._mp_rx_window if t >= cutoff
-        ]
+        self._mp_rx_window = [e for e in self._mp_rx_window if e[0] >= cutoff]
         self._mp_tx_window = [
             (t, b) for (t, b) in self._mp_tx_window if t >= cutoff
         ]
@@ -434,7 +489,6 @@ class BWActuator:
         self._drain_events()
         t = time.monotonic()
         lat_n, mean, p90 = self._mp_lat
-        rx_bytes = sum(b for (_, b) in self._mp_rx_window)
         # tx column reports wire-bytes (picoquic ground truth); falls
         # back to queued bytes if the wire counter isn't available.
         wire_bytes = sum(b for (_, b) in self._mp_wire_window)
@@ -445,10 +499,13 @@ class BWActuator:
         covered = (t - self._mp_t0 if self._mp_t0 is not None
                    else self._mp_window_s)
         win = max(0.5, min(self._mp_window_s, covered))
+        # Ends at the newest report: data after it is not reported yet.
+        rx_end = max((e[0] for e in self._mp_rx_window), default=t)
+        rx_bytes = _overlap_bytes(self._mp_rx_window, rx_end - win, rx_end)
         rx_mbps = (rx_bytes * 8) / (win * 1e6)
         tx_mbps = (tx_bytes * 8) / (win * 1e6)
-        loss_pct = (100.0 * self._mp_total_lost
-                    / max(1, self._mp_total_objs))
+        seen = self._mp_total_objs + self._mp_total_lost
+        loss_pct = 100.0 * self._mp_total_lost / seen if seen else 0.0
         shortfall = (self.state.target_mbps > 0
                      and rx_mbps
                      < self.shortfall_ratio * self.state.target_mbps)
@@ -492,6 +549,109 @@ class BWActuator:
                 pass
 
 
+def _hold_label(sig: Signal, default: str) -> str:
+    """A shortfall hold, named by its cause when the slots report one."""
+    if sig.refusing_subs:
+        return "hold (relay refusing)"
+    if sig.lossy_subs:
+        return "hold (subs losing objects)"
+    if sig.late_subs:
+        return "hold (subs over threshold)"
+    if sig.starved_subs:
+        return "hold (subs missing a track)"
+    return default
+
+
+def _apportion(b: int, counts: dict, capped: bool = True) -> dict:
+    """Split b over counts in proportion (largest remainder); capped, at
+    most each count and their total."""
+    total = sum(counts.values())
+    if capped:
+        b = min(b, total)
+    if b <= 0 or total <= 0:
+        return {}
+    exact = {k: b * c / total for k, c in counts.items()}
+    out = {k: int(x) for k, x in exact.items()}
+    for k in sorted(counts, key=lambda k: exact[k] - out[k],
+                    reverse=True)[:b - sum(out.values())]:
+        out[k] += 1
+    return out
+
+
+# --step-subs auto. A worker's Python thread spends about OBJECT_COST_US per
+# object plus PACKET_COST_US per packet of it; workers are sized for
+# CPU_TARGET_SHARE of a core on that thread, where delay is still flat, and
+# one at over CPU_WARN_SHARE for CPU_WARN_REPORTS reports running is warned of.
+OBJECT_COST_US = 45.0
+PACKET_COST_US = 3.3
+PACKET_PAYLOAD_B = 1200
+CPU_TARGET_SHARE = 0.5
+CPU_WARN_SHARE = 0.8
+CPU_WARN_REPORTS = 5
+# Seconds a probe worker gets past its startup grace to report its share.
+PROBE_WAIT_S = 10.0
+
+
+def step_subs_estimate(obj_rate: float, mean_bytes: float, max_subs: int,
+                       side_tracks: tuple = ()) -> int:
+    """Subscribers whose objects take CPU_TARGET_SHARE of a core on one
+    worker's Python thread, 1 to max_subs: each gets obj_rate objects/s of
+    mean_bytes, and side_tracks' (name, bytes, objects/s, ...) besides."""
+    us_per_s = sum(
+        rate * (OBJECT_COST_US + PACKET_COST_US * math.ceil(size / PACKET_PAYLOAD_B))
+        for size, rate in [(mean_bytes, obj_rate),
+                           *((t[1], t[2]) for t in side_tracks)])
+    if us_per_s <= 0:
+        return max(1, max_subs)
+    return max(1, min(max_subs, int(CPU_TARGET_SHARE * 1e6 // us_per_s)))
+
+
+def usable_cpus() -> int:
+    """CPUs this process may run on."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def bound_step_subs(k: int, max_subs: int, cpus: int) -> tuple:
+    """(size, host_limited): k as a multiple of 10 from 50 up, then large
+    enough that max_subs fit in cpus workers, and at most max_subs.
+    host_limited: the worker count raised it."""
+    if k >= 50:
+        k = (k + 5) // 10 * 10
+    floor = math.ceil(max_subs / max(1, cpus))
+    k = max(1, k)
+    return max(1, min(max_subs, max(k, floor))), floor > k
+
+
+def step_subs_from_probe(subs: float, share: float, max_subs: int,
+                         cpus: int) -> tuple:
+    """bound_step_subs() of the size that takes CPU_TARGET_SHARE of a core,
+    given that subs subscribers took share of one."""
+    return bound_step_subs(round(subs * CPU_TARGET_SHARE / share), max_subs, cpus)
+
+
+@dataclass
+class StepSubsChoice:
+    """What --step-subs auto chose: the size, the probe's subscribers and
+    Python-thread share of a core (None: unusable, so the size is the
+    estimate), and whether the host's CPU count raised the size."""
+    size: int
+    probe_subs: int
+    share: Optional[float]
+    host_limited: bool
+
+    def text(self) -> str:
+        how = (f"a probe worker of {self.probe_subs} used {self.share:.2f} of a core"
+               if self.share is not None else
+               f"the estimate, a probe worker of {self.probe_subs} gave no usable "
+               f"CPU share")
+        limit = ("; the host is the limit: no more workers than its CPUs"
+                 if self.host_limited else "")
+        return f"{self.size} per worker, chosen automatically: {how}{limit}"
+
+
 def _delivering(batch: dict) -> int:
     """A batch's slots receiving their rate; 'active' from a worker
     that does not judge delivery."""
@@ -505,27 +665,31 @@ class SubsActuator:
     BATCHES: each worker process runs K = --step-subs subscriptions and
     self-heals individual drops internally, so the relay still sees one
     QUIC connection per sub without one OS process per sub. apply(level)
-    spawns/terminates whole workers to reach ceil(level / K). observe()
-    drains batch_stats events and aggregates:
+    spawns/terminates whole workers to reach ceil(level / K). A task
+    reads batch_stats events as they arrive; observe() aggregates:
 
-      rx_mbps         = sum of per-worker batch rates (rx_bytes / dt)
-      latency         = worst slot p90 across mature workers
+      rx_mbps         = sum of per-worker rates over the tick (rx_bytes / dt)
+      latency         = worst slot p90 across mature workers and the tick
       loss_pct        = max per-batch loss_pct
       active_subs     = subscribed slots
       delivering_subs = subscribed slots receiving >= half their rate
                         over the keep window (judged in the worker)
-      shortfall       = for 2+ ticks, mature delivering slots short of
+      shortfall       = for 2+ reports, mature delivering slots short of
                         the mature target, or rx_mbps under
                         shortfall_ratio x delivering_subs x per_sub_mbps;
                         or any failed_subs
       failed_subs     = subs lost to reaped (dead/silent) workers since
                         the last observe()
+      reports_*_per_s = session analytics reports the viewers received
+                        and served, per second over the tick
 
     Each worker is GIL-isolated. The publisher runs in its own process
     (spawned by the subs-mode entrypoint) so its event loop is never
     starved by the controller's batch-stats drain.
     """
     unit = "subs"
+    DRAIN_INTERVAL_S = 0.1
+    STALE_REPORT_S = 5.0
 
     def __init__(self, relay_url: str,
                  namespace: str, trackname: str,
@@ -533,11 +697,60 @@ class SubsActuator:
                  min_subs: int, max_subs: int,
                  start_subs: int, step_subs: int,
                  object_size: int, per_sub_mbps: float,
+                 side_tracks: tuple = (),
                  sub_filter: FilterType = FilterType.LATEST_OBJECT,
                  interval_s: float = 5.0,
                  stagger: float = 0.1,
                  shortfall_ratio: float = 0.85,
-                 transport_options: Optional[dict] = None):
+                 transport_options: Optional[dict] = None,
+                 slot_latency_ms: float = 0.0,
+                 join_burst: bool = False,
+                 watchers: float = 0.25,
+                 join_sizes: tuple = (),
+                 join_cached: bool = False,
+                 sparse_tracks: tuple = (),
+                 lat_min_us: Optional[int] = None,
+                 session_analytics: Optional[str] = None,
+                 session_analytics_interval: float = REPORT_INTERVAL_S,
+                 delivery_timeout_ms: int = 0):
+        if not stagger >= 0:
+            raise ValueError(f"stagger must be 0 or more, not {stagger}")
+        # probe_step_subs(): its choice, its samples while it runs, and its
+        # workers, whose late reports are dropped.
+        self.auto_step: Optional[StepSubsChoice] = None
+        self._probe: Optional[list] = None
+        self._probe_wids: set = set()
+        # Per worker, reports running over CPU_WARN_SHARE; those warned of.
+        self._cpu_over: dict = {}
+        self.cpu_warned: set = set()
+        # Viewers' delivery timeout in ms (0 = none).
+        self.delivery_timeout_ms = delivery_timeout_ms
+        # Viewers' `.session/analytics`: None, or one of VIEWER_ANALYTICS;
+        # served every session_analytics_interval at least.
+        self.session_analytics = session_analytics
+        self.session_analytics_interval = session_analytics_interval
+        # Tracks exempt from the per-track progress check (catalogs).
+        self.sparse_tracks = tuple(sparse_tracks)
+        # Most negative latency a slot keeps (us); None = TrackStats' own.
+        self.lat_min_us = lat_min_us
+        # Workers get a shared trial Array (start time, joiners, window); see
+        # start_trial() and start_rate_trial(). They judge health on watchers
+        # once one starts.
+        self.join_burst = join_burst
+        self.watchers = watchers
+        self._trial_arrays: dict = {}
+        self._trial: Optional[dict] = None
+        # Per worker a shared Array (re-adds granted, when the latest grant
+        # starts); when the last re-add granted is due (see readd()).
+        self._readd_arrays: dict = {}
+        self._readd_free_at = 0.0
+        # Measured bursts: joiner processes beside an audience that only watches.
+        self.join_sizes = tuple(join_sizes)
+        self.join_cached = join_cached
+        self._joiners: dict = {}    # worker_id -> (Process, stop_event, Array)
+        self._burst: Optional[_burst.BurstResult] = None
+        # A slot with p90 over this stops counting as delivering; 0 = off.
+        self.slot_latency_ms = slot_latency_ms
         self.relay_url = relay_url
         self.namespace = namespace
         self.trackname = trackname
@@ -546,18 +759,10 @@ class SubsActuator:
         self.force_quic = force_quic
         self.min_level = float(min_subs)
         self.max_level = float(max_subs)
-        # A group (one worker) hosts K = step_subs self-healing subs and
-        # can't be resized after spawn, so the smallest meaningful change
-        # in load is ONE GROUP. Probing/ramping by less than a group is a
-        # no-op until the targeted count crosses a K-boundary (apply()
-        # spawns workers by ceil(target / K)). Floor the step at the group
-        # size so every probe adds a whole worker that then ramps its K
-        # slots up — the worker-granular form of "trend up to --step-subs".
-        self.step_floor = float(max(1, int(step_subs)))
-        self.initial_step = float(step_subs)
         self.initial_level = float(start_subs)
         self.object_size = object_size
         self.per_sub_mbps = per_sub_mbps
+        self.side_tracks = side_tracks
         self.sub_filter = sub_filter
         self.interval_s = interval_s
         # Seconds between consecutive handshakes in a spawn batch —
@@ -569,16 +774,14 @@ class SubsActuator:
         # and "kept" (not reaped); floored so jitter doesn't reap.
         self.keep_window = max(3.0, 1.5 * interval_s)
         self.transport_options = dict(transport_options or {})
-        # Each worker process hosts a BATCH of subscriptions and
-        # self-heals individual drops internally. --step-subs doubles as
-        # the batch size K: one worker == one group of K subs, so the
-        # controller adding a group per --join-rate spawns one worker.
-        self.batch_size = max(1, int(step_subs))
+        self._workers: dict = {}    # worker_id -> (Process, stop_event)
+        self.set_step_subs(step_subs)
 
         from aiomoqt.utils.workers import MP_CTX as mp
         self._mp = mp
         self._events_q = mp.Queue(maxsize=10000)
-        self._workers: dict = {}    # worker_id -> (Process, stop_event)
+        # Starved workers told to stop, terminated if still up next observe.
+        self._reaping: list = []
         self._next_worker_id = 0
         # Targeted setpoint, in SUBS — the count the controller aims for.
         # Distinct from hosted capacity (workers x K): reaping a dead
@@ -588,6 +791,21 @@ class SubsActuator:
         self._targeted = float(start_subs)
         # Per-worker latest batch_stats event:
         self._latest_batch: dict = {}
+        # Per-worker totals since the last observe(): rx_bytes, dt, p90.
+        self._tick: dict = {}
+        self._drain_task: Optional[asyncio.Task] = None
+        self._oldest_report_s = 0.0
+        # Per-worker refused subscribes, kept after a worker is reaped.
+        self._refused: dict = {}
+        self.refused_reason = None
+        # Per-worker objects received and lost, kept the same way.
+        self._objs: dict = {}
+        self._lost: dict = {}
+        # Per-worker (shed objects, groups, streams) and (subscriptions the
+        # relay ended, re-adds, redials), kept the same way.
+        self._shed: dict = {}
+        self._viewers: dict = {}
+        self.ended_reason = None
         # Lifecycle counters for summary + shortfall detection:
         self._subscribed_ever: set = set()
         self._failed_window = 0     # resets each observe()
@@ -596,6 +814,94 @@ class SubsActuator:
         self._spawned_t: dict = {}       # spawn time per worker (grace)
         self._shortfall_streak = 0
         self._t_last_observe = time.monotonic()
+
+    def set_step_subs(self, step_subs: int) -> None:
+        """Set K, the subscribers every worker hosts, and what follows from
+        it; only while no worker runs."""
+        if not step_subs >= 1:
+            raise ValueError(f"step_subs must be 1 or more, not {step_subs}")
+        if self._workers:
+            raise ValueError("step_subs cannot change while workers run")
+        # A group (one worker) hosts K = step_subs self-healing subs and
+        # can't be resized after spawn, so the smallest meaningful change
+        # in load is ONE GROUP. Probing/ramping by less than a group is a
+        # no-op until the targeted count crosses a K-boundary (apply()
+        # spawns workers by ceil(target / K)). Floor the step at the group
+        # size so every probe adds a whole worker that then ramps its K
+        # slots up — the worker-granular form of "trend up to --step-subs".
+        self.step_floor = float(max(1, int(step_subs)))
+        self.initial_step = float(step_subs)
+        # Each worker process hosts a BATCH of subscriptions and
+        # self-heals individual drops internally. --step-subs doubles as
+        # the batch size K: one worker == one group of K subs, so the
+        # controller adding a group per interval spawns one worker.
+        self.batch_size = int(step_subs)
+        # Startup grace is a FIXED floor, not interval-scaled: QUIC
+        # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
+        # of them staggered), so a small --interval must not reap a
+        # worker before it can come online.
+        self._startup_grace = max(8.0, self.keep_window
+                                  + self.batch_size * self.stagger)
+
+    async def probe_step_subs(self, k0: int, cpus: int,
+                              wait_s: float = PROBE_WAIT_S) -> StepSubsChoice:
+        """Choose K before the ramp: run one worker of k0 subscribers until
+        two of its reports past the startup grace show subscribers
+        delivering, stop it, and set the size step_subs_from_probe() gives
+        for its Python-thread share. Without those reports within wait_s
+        of the grace, or with no CPU in them, K is bound_step_subs(k0)."""
+        self.set_step_subs(k0)
+        self._probe = []
+        try:
+            await self.apply(k0)
+            deadline = time.monotonic() + self._startup_grace + wait_s
+            while (len(self._probe) < 2 and time.monotonic() < deadline
+                   and all(p.is_alive() for p, _ in self._workers.values())):
+                await asyncio.sleep(self.DRAIN_INTERVAL_S)
+                self._ensure_draining()
+        finally:
+            samples, self._probe = self._probe, None
+            self._probe_wids = set(self._workers)
+            await self.drop_all()
+            # The probe's subscribers are not the run's.
+            for seen in (self._objs, self._lost, self._shed, self._viewers,
+                         self._refused, self._tick, self._subscribed_ever):
+                seen.clear()
+            self._oldest_report_s = 0.0
+            self._targeted = self.initial_level
+        share = sum(s for s, _ in samples) / len(samples) if samples else 0.0
+        subs = sum(n for _, n in samples) / len(samples) if samples else 0.0
+        if len(samples) >= 2 and math.isfinite(share) and share > 0:
+            size, host = step_subs_from_probe(subs, share, int(self.max_level), cpus)
+            choice = StepSubsChoice(size, round(subs), share, host)
+        else:
+            size, host = bound_step_subs(k0, int(self.max_level), cpus)
+            choice = StepSubsChoice(size, k0, None, host)
+            logger.warning(
+                "BENCH: step-subs auto falls back to the estimate, size=%d: "
+                "the probe worker reported no usable CPU share within %.0f s",
+                size, self._startup_grace + wait_s)
+        self.set_step_subs(choice.size)
+        self.auto_step = choice
+        return choice
+
+    def _note_cpu(self, wid: int, msg: dict, now: float) -> None:
+        """Take a report's Python-thread share of a core: a probe sample, or
+        a count toward the one warning a worker gets."""
+        share = msg['cpu_s'] / max(msg.get('dt', 1.0), 1e-3)
+        if self._probe is not None:
+            subs = _delivering(msg)
+            if subs > 0 and now - self._spawned_t.get(wid, now) >= self._startup_grace:
+                self._probe.append((share, subs))
+            return
+        over = self._cpu_over.get(wid, 0) + 1 if share > CPU_WARN_SHARE else 0
+        self._cpu_over[wid] = over
+        if over >= CPU_WARN_REPORTS and wid not in self.cpu_warned:
+            self.cpu_warned.add(wid)
+            logger.warning(
+                "BENCH: worker %s Python thread at %.2f of a core for %d reports, "
+                "its figures may run late: subs=%d, use a smaller --step-subs",
+                wid, share, over, self.batch_size)
 
     def _reap_dead(self) -> int:
         """Remove workers whose process died or whose batch stats went
@@ -617,7 +923,167 @@ class SubsActuator:
             self._kill_worker(wid)
         return len(dead)
 
+    def _drain_events(self) -> None:
+        """Read the reports queued now. mp.Queue reads Empty whenever its
+        pipe is momentarily dry, so one pass takes about a pipe-full however
+        many wait; _drain_loop repeats it to keep up with many workers."""
+        from queue import Empty
+        while True:
+            try:
+                msg = self._events_q.get_nowait()
+            except Empty:
+                return
+            if msg.get('kind') in ('burst_watch', 'burst_joins'):
+                if self._burst is not None:
+                    self._burst.take(msg)
+                continue
+            if msg.get('kind') != 'batch_stats':
+                continue
+            wid = msg.get('worker_id')
+            if wid in self._probe_wids:
+                continue
+            now = time.monotonic()
+            self._latest_batch[wid] = msg
+            self._last_batch_t[wid] = now
+            if msg.get('rx_bytes', 0) > 0:
+                self._last_bytes_t[wid] = now
+            if msg.get('active', 0) > 0:
+                self._subscribed_ever.add(wid)
+            if msg.get('refused', 0) > 0:
+                self._refused[wid] = msg['refused']
+                self.refused_reason = msg.get('refused_reason')
+            self._objs[wid] = msg.get('total_objs', 0)
+            self._lost[wid] = msg.get('loss', 0)
+            self._shed[wid] = (msg.get('shed', 0), msg.get('shed_groups', 0),
+                               msg.get('shed_streams', 0))
+            self._viewers[wid] = (msg.get('ended', 0), msg.get('readds', 0),
+                                  msg.get('reopened', 0))
+            self.ended_reason = msg.get('ended_reason') or self.ended_reason
+            if 'cpu_s' in msg:
+                self._note_cpu(wid, msg, now)
+            tr = self._trial
+            if tr is not None:
+                t = tr['t']
+                for pt, n in msg.get('trial_picked', ()):
+                    if pt == t:
+                        tr['picked'] += n
+                        tr['reported'].add(wid)
+                tr['joins'] += [(s, f) for jt, s, f in msg.get('trial_joins', ()) if jt == t]
+                tr['failed'] += sum(ft == t for ft in msg.get('trial_failed', ()))
+                if t in msg.get('trial_done', ()):
+                    tr.setdefault('done', set()).add(wid)
+            self._oldest_report_s = max(self._oldest_report_s,
+                                        now - msg.get('t', now))
+            tick = self._tick.setdefault(
+                wid, {'rx_bytes': 0, 'dt': 0.0, 'p90': None,
+                      'reports_rx': 0, 'reports_served': 0})
+            tick['rx_bytes'] += msg.get('rx_bytes', 0)
+            tick['dt'] += msg.get('dt', 1.0)
+            tick['reports_rx'] += msg.get('reports_rx', 0)
+            tick['reports_served'] += msg.get('reports_served', 0)
+            if (msg.get('lat_n', 0) > 0 and now - self._spawned_t.get(wid, now)
+                    >= self._startup_grace):
+                p90 = msg['lat_p90_ms']
+                tick['p90'] = p90 if tick['p90'] is None else max(tick['p90'], p90)
+
+    @property
+    def refused_total(self) -> int:
+        return sum(self._refused.values())
+
+    @property
+    def lost_total(self) -> tuple:
+        """Objects (lost, received) over the run, whole groups included;
+        with a delivery timeout, shed ones are in shed_total instead."""
+        return sum(self._lost.values()), sum(self._objs.values())
+
+    @property
+    def shed_total(self) -> tuple:
+        """(objects, whole groups, streams) the viewers' delivery timeout
+        dropped over the run."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._shed.values()))
+
+    @property
+    def viewer_total(self) -> tuple:
+        """(subscriptions the relay ended, re-adds, redials after a lost
+        session) over the run."""
+        return tuple(sum(v) for v in zip((0, 0, 0), *self._viewers.values()))
+
+    def readd(self, n: int) -> int:
+        """Grant up to n re-adds of idle viewers past their Retry Interval,
+        spread over the workers holding them; the grants are spaced by the
+        stagger, after those granted before, so re-adds go no faster than
+        the joins did. Returns how many."""
+        start = max(time.monotonic(), self._readd_free_at)
+        done = 0
+        for wid, arr in self._readd_arrays.items():
+            if done >= n:
+                break
+            batch = self._latest_batch.get(wid, {})
+            with arr.get_lock():
+                pending = max(0, int(arr[0]) - batch.get('readd_used', 0))
+                k = min(n - done, batch.get('idle_ready', 0) - pending)
+                if k <= 0:
+                    continue
+                arr[0], arr[1] = arr[0] + k, start + done * self.stagger
+            done += k
+        self._readd_free_at = start + done * self.stagger
+        return done
+
+    async def _drain_loop(self) -> None:
+        while True:
+            self._drain_events()
+            await asyncio.sleep(self.DRAIN_INTERVAL_S)
+
+    def _ensure_draining(self) -> None:
+        """Start the drain task; a failure in it surfaces here."""
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(self._drain_loop())
+        elif self._drain_task.done():
+            self._drain_task.result()
+
+    def _worker_cfg(self, wid: int) -> dict:
+        return dict(
+            worker_id=wid,
+            batch_size=self.batch_size,
+            stagger=self.stagger,
+            relay_url=self.relay_url,
+            namespace=self.namespace,
+            trackname=self.trackname,
+            draft=self.draft,
+            insecure=self.insecure,
+            force_quic=self.force_quic,
+            sub_filter=int(self.sub_filter),
+            per_sub_mbps=self.per_sub_mbps,
+            side_tracks=self.side_tracks,
+            keep_window=self.keep_window,
+            slot_latency_ms=self.slot_latency_ms,
+            sparse_tracks=self.sparse_tracks,
+            lat_min_us=self.lat_min_us,
+            join_cached=self.join_cached,
+            session_analytics=self.session_analytics,
+            session_analytics_interval=self.session_analytics_interval,
+            delivery_timeout_ms=self.delivery_timeout_ms,
+            **self.transport_options,
+        )
+
+    def start_joiners(self) -> None:
+        """The joiner processes, off the relay until their first burst."""
+        from aiomoqt.utils.workers import joiner_batch_worker_entry
+        for _ in range(math.ceil(max(self.join_sizes) / self.batch_size)):
+            wid = self._next_worker_id
+            self._next_worker_id += 1
+            stop_ev, trial = self._mp.Event(), self._mp.Array('d', 2)
+            p = self._mp.Process(
+                target=joiner_batch_worker_entry,
+                args=(dict(self._worker_cfg(wid), trial=trial), stop_ev,
+                      self._events_q),
+                daemon=True,
+            )
+            p.start()
+            self._joiners[wid] = (p, stop_ev, trial)
+
     async def apply(self, level: float) -> None:
+        self._ensure_draining()
         self._reap_dead()
         target = max(int(self.min_level), min(int(self.max_level),
                                               int(round(level))))
@@ -630,29 +1096,22 @@ class SubsActuator:
         target = workers_target * self.batch_size
         self._targeted = float(target)
         # Spawn-up is BOUNDED to one worker (one group of K) per call:
-        # the controller adds a group every --join-rate, so an unbounded
+        # the controller adds a group every interval, so an unbounded
         # respawn can't fire dozens of simultaneous batches at a
         # struggling relay (the death-spiral amplifier). Each worker
-        # spaces its own K handshakes internally by --stagger.
+        # spaces its own K handshakes internally by the stagger.
         if len(self._workers) < workers_target:
             wid = self._next_worker_id
             self._next_worker_id += 1
             stop_ev = self._mp.Event()
-            cfg = dict(
-                worker_id=wid,
-                batch_size=self.batch_size,
-                stagger=self.stagger,
-                relay_url=self.relay_url,
-                namespace=self.namespace,
-                trackname=self.trackname,
-                draft=self.draft,
-                insecure=self.insecure,
-                force_quic=self.force_quic,
-                sub_filter=int(self.sub_filter),
-                per_sub_mbps=self.per_sub_mbps,
-                keep_window=self.keep_window,
-                **self.transport_options,
-            )
+            cfg = self._worker_cfg(wid)
+            cfg['readd'] = self._readd_arrays[wid] = self._mp.Array('d', 2)
+            if self.join_burst:
+                cfg['trial'] = self._trial_arrays[wid] = self._mp.Array('d', 3)
+                if self.join_sizes:
+                    cfg['watch_bursts'] = True
+                else:
+                    cfg['watchers'] = self.watchers
             from aiomoqt.utils.workers import sub_batch_worker_entry
             p = self._mp.Process(
                 target=sub_batch_worker_entry,
@@ -662,13 +1121,96 @@ class SubsActuator:
             p.start()
             self._workers[wid] = (p, stop_ev)
             self._spawned_t[wid] = time.monotonic()
-        # wind down
-        while len(self._workers) > workers_target:
-            wid = next(iter(self._workers))
+        for wid in self._shed_order()[:max(0, len(self._workers) - workers_target)]:
             self._kill_worker(wid)
+
+    def _shed_order(self) -> list:
+        """Workers in stop order: those still in startup grace, newest first,
+        then the rest by their worst subscriber's p90, furthest behind first."""
+        now = time.monotonic()
+
+        def key(wid):
+            t = self._spawned_t.get(wid, now)
+            if now - t < self._startup_grace:
+                return (0, -t)
+            return (1, -self._latest_batch.get(wid, {}).get('lat_p90_ms', 0.0))
+        return sorted(self._workers, key=key)
+
+    async def drop_all(self) -> None:
+        """Stop every worker at once so the relay sheds all their state."""
+        self._targeted = 0.0
+        for _, stop_ev in self._workers.values():
+            stop_ev.set()
+        for wid in list(self._workers):
+            self._kill_worker(wid)
+
+    def _eligible(self) -> dict:
+        return {wid: int(self._latest_batch.get(wid, {}).get('eligible', 0))
+                for wid in self._trial_arrays}
+
+    @property
+    def eligible_total(self) -> int:
+        """Joiners a trial could pick, per the workers' last reports."""
+        return sum(self._eligible().values())
+
+    def start_trial(self, b: int) -> float:
+        """Have b eligible joiners redial at once, spread over the workers in
+        proportion to their eligible counts; returns the trial start time."""
+        share = _apportion(b, self._eligible())
+        t = time.monotonic()
+        for wid, arr in self._trial_arrays.items():
+            with arr.get_lock():
+                arr[0], arr[1], arr[2] = t, share.get(wid, 0), 0.0
+        self._trial = {'t': t, 'asked': set(self._trial_arrays), 'reported': set(),
+                       'picked': 0, 'joins': [], 'failed': 0}
+        return t
+
+    def start_rate_trial(self, rate: float, window_s: float) -> float:
+        """Have eligible joiners redial at rate per second for window_s,
+        spread over the workers in proportion to their eligible counts;
+        returns the trial start time."""
+        share = _apportion(round(rate * window_s), self._eligible(), capped=False)
+        t = time.monotonic()
+        for wid, arr in self._trial_arrays.items():
+            with arr.get_lock():
+                arr[0], arr[1], arr[2] = t, share.get(wid, 0), window_s
+        self._trial = {'t': t, 'asked': set(self._trial_arrays), 'reported': set(),
+                       'done': set(), 'paced': True, 'picked': 0, 'joins': [],
+                       'failed': 0}
+        return t
+
+    def trial_view(self) -> dict:
+        """The open trial: joiners picked, (SUBSCRIBE_OK ms, first object ms)
+        from its start per completed join (from each pick, paced), failed
+        joins, and whether every worker has picked (ended its window, paced)
+        and every pick has resolved."""
+        tr = self._trial or {'asked': set(), 'reported': set(), 'picked': 0,
+                             'joins': [], 'failed': 0}
+        picked_all = tr['asked'] <= (tr['done'] if tr.get('paced') else tr['reported'])
+        resolved = picked_all and len(tr['joins']) + tr['failed'] >= tr['picked']
+        return dict(picked=tr['picked'], joins=list(tr['joins']), failed=tr['failed'],
+                    resolved=resolved)
+
+    def start_burst(self, b: int) -> _burst.BurstResult:
+        """Have b joiners dial at once, next_start() from now; the result
+        fills as the workers report."""
+        heads = [m['head'] for m in self._latest_batch.values() if m.get('head')]
+        head = max(heads, default=None)
+        t = _burst.next_start(head, time.monotonic())
+        share = _apportion(b, {wid: self.batch_size for wid in self._joiners})
+        self._burst = _burst.BurstResult(
+            b, t, head and head[1], self.join_cached,
+            set(self._trial_arrays), set(self._joiners))
+        for wid, arr in [*self._trial_arrays.items(),
+                         *((w, j[2]) for w, j in self._joiners.items())]:
+            with arr.get_lock():
+                arr[0], arr[1] = t, share.get(wid, 0)
+        return self._burst
 
     def _kill_worker(self, wid):
         proc, stop_ev = self._workers.pop(wid, (None, None))
+        self._trial_arrays.pop(wid, None)
+        self._readd_arrays.pop(wid, None)
         if proc is None:
             return
         stop_ev.set()
@@ -682,24 +1224,23 @@ class SubsActuator:
         self._last_bytes_t.pop(wid, None)
         self._spawned_t.pop(wid, None)
 
+    def settled(self) -> bool:
+        """The target's workers are all up and past their startup grace."""
+        now = time.monotonic()
+        want = -(-int(self._targeted) // self.batch_size)
+        return (len(self._workers) >= want
+                and all(now - t >= self._startup_grace
+                        for t in self._spawned_t.values()))
+
     async def observe(self) -> Signal:
-        # Drain all pending batch_stats events from workers.
-        from queue import Empty
+        self._ensure_draining()
+        self._drain_events()
+        if self._oldest_report_s > self.STALE_REPORT_S:
+            print(f"  warning: read a worker report "
+                  f"{self._oldest_report_s:.0f}s old; figures are late")
+        self._oldest_report_s = 0.0
         failed_this_window = 0
-        while True:
-            try:
-                msg = self._events_q.get_nowait()
-            except Empty:
-                break
-            if msg.get('kind') != 'batch_stats':
-                continue
-            wid = msg.get('worker_id')
-            self._latest_batch[wid] = msg
-            self._last_batch_t[wid] = time.monotonic()
-            if msg.get('rx_bytes', 0) > 0:
-                self._last_bytes_t[wid] = self._last_batch_t[wid]
-            if msg.get('active', 0) > 0:
-                self._subscribed_ever.add(wid)
+        self._finish_reaping()
 
         # A worker reports how many of its K slots are subscribed
         # ('active') and how many of those receive their rate
@@ -710,12 +1251,7 @@ class SubsActuator:
         live_ids = [wid for wid, t in self._last_bytes_t.items()
                     if t >= bytes_cutoff and wid in self._workers]
 
-        # Startup grace is a FIXED floor, not interval-scaled: QUIC
-        # handshake + SUBSCRIBE is a ~constant cost (and a batch opens K
-        # of them staggered), so a small --interval must not reap a
-        # worker before it can come online.
-        startup_grace = max(8.0, keep_window
-                            + self.batch_size * max(0.0, self.stagger))
+        startup_grace = self._startup_grace
         starve_cutoff = now - keep_window
         starved = []
         for wid, (proc, stop_ev) in list(self._workers.items()):
@@ -726,15 +1262,22 @@ class SubsActuator:
             spawned = self._spawned_t.get(wid, now)
             if last_bytes is None and (now - spawned) < startup_grace:
                 continue
+            # Refused or ended by the relay, not stuck: reaping would only
+            # redial.
+            batch = self._latest_batch.get(wid, {})
+            if batch.get('refusing', 0) > 0 or batch.get('idle', 0) > 0:
+                continue
             if last_bytes is None or last_bytes <= starve_cutoff:
                 starved.append(wid)
         for wid in starved:
             lost = self._latest_batch.get(wid, {}).get('active',
                                                        self.batch_size)
             proc, stop_ev = self._workers.pop(wid, (None, None))
+            self._trial_arrays.pop(wid, None)
+            self._readd_arrays.pop(wid, None)
             if proc is not None:
                 stop_ev.set()
-                proc.join(timeout=0.5)
+                self._reaping.append(proc)
             self._latest_batch.pop(wid, None)
             self._last_batch_t.pop(wid, None)
             self._last_bytes_t.pop(wid, None)
@@ -743,9 +1286,10 @@ class SubsActuator:
 
         rx_bps_total = 0.0
         worst_p90 = 0.0
+        tick_p90 = None
         worst_mean = 0.0
         lat_known = False
-        max_loss_pct = 0.0
+        max_loss_pct = max_shed_pct = 0.0
         jitter_sum = 0.0
         jitter_n = 0
         active_subs = delivering_subs = 0
@@ -756,8 +1300,12 @@ class SubsActuator:
             s = self._latest_batch.get(wid, {})
             active_subs += int(s.get('active', 0))
             delivering_subs += _delivering(s)
-            # rx_bytes is the batch's delta over its dt.
-            rx_bps_total += s.get('rx_bytes', 0) * 8 / max(s.get('dt', 1.0), 1e-3)
+            # A tick shorter than the report interval may have no report.
+            tick = self._tick.get(wid) or s
+            rx_bps_total += tick.get('rx_bytes', 0) * 8 / max(tick.get('dt', 1.0), 1e-3)
+            p90 = self._tick.get(wid, {}).get('p90')
+            if p90 is not None:
+                tick_p90 = p90 if tick_p90 is None else max(tick_p90, p90)
             # Latency drives the back-off, so only MATURE workers feed it:
             # a worker still in its startup grace is catching up (old
             # send-timestamps -> seconds-scale p90) and would trip the SLA
@@ -770,13 +1318,20 @@ class SubsActuator:
                     worst_mean = mean if not lat_known else max(worst_mean, mean)
                     lat_known = True
             loss_ct = s.get('loss', 0)
+            shed_ct = s.get('shed', 0)
             total = s.get('total_objs', 0) or 1
-            lpct = 100.0 * loss_ct / (loss_ct + total) if (loss_ct + total) else 0.0
-            max_loss_pct = max(max_loss_pct, lpct)
+            seen = loss_ct + shed_ct + total
+            max_loss_pct = max(max_loss_pct, 100.0 * loss_ct / seen)
+            max_shed_pct = max(max_shed_pct, 100.0 * shed_ct / seen)
             jit = s.get('jitter_ms')
             if jit is not None:
                 jitter_sum += jit
                 jitter_n += 1
+
+        reports_rx, reports_served = self._report_rates()
+        fresh = bool(self._tick)
+        self._tick.clear()
+        acted_p90 = max(worst_p90, tick_p90 or 0.0)
 
         # Setpoint is the TARGETED count, not live capacity — reaping a
         # worker must not silently lower the target the controller ramps
@@ -786,7 +1341,7 @@ class SubsActuator:
 
         # Shortfall is judged only against MATURE workers — those past
         # their startup grace. A freshly-spawned group spends its first
-        # `startup_grace` bringing K slots online (staggered by --stagger)
+        # `startup_grace` bringing K slots online (staggered)
         # and self-healing the stragglers; holding it to its full K
         # immediately would read that ramp-up as a deficit and trip a
         # false shortfall the instant the controller adds a group. So a
@@ -795,14 +1350,16 @@ class SubsActuator:
         # so a partial final batch isn't over-expected. A group that never
         # delivers is still caught by the starve reaper above
         # (failed_this_window), which forces the shortfall independently.
-        # Mature slots count only while delivering their rate.
+        # Mature slots count only while delivering their rate, and only the
+        # slots a worker judges: its watchers while it cycles joiners.
         mature_active = 0
         mature_target = 0
         for wid in self._workers:
             if (now - self._spawned_t.get(wid, now)) < startup_grace:
                 continue
-            mature_active += _delivering(self._latest_batch.get(wid, {}))
-            mature_target += self.batch_size
+            batch = self._latest_batch.get(wid, {})
+            mature_active += _delivering(batch)
+            mature_target += int(batch.get('judged', self.batch_size))
         mature_target = min(mature_target, target_subs)
 
         # Aggregate check: the delivering subs together receive their rate.
@@ -810,10 +1367,9 @@ class SubsActuator:
         rx_short = (delivering_subs > 0 and rx_mbps < self.shortfall_ratio
                     * delivering_subs * self.per_sub_mbps)
         behind = mature_active < mature_target or rx_short
-        if behind:
-            self._shortfall_streak += 1
-        else:
-            self._shortfall_streak = 0
+        # A tick with no new report re-reads the last one: not a second sample.
+        if fresh:
+            self._shortfall_streak = self._shortfall_streak + 1 if behind else 0
         shortfall = self._shortfall_streak >= 2 or failed_this_window > 0
 
         if failed_this_window > 0:
@@ -829,7 +1385,8 @@ class SubsActuator:
             t=now,
             level=float(target_subs),
             latency_mean_ms=worst_mean,
-            latency_p90_ms=worst_p90,
+            latency_p90_ms=acted_p90,
+            latest_p90_ms=worst_p90,
             loss_pct=max_loss_pct,
             shortfall=shortfall,
             target_mbps=target_mbps,
@@ -841,26 +1398,81 @@ class SubsActuator:
             delivering_subs=delivering_subs,
             failed_subs=failed_this_window,
             health=health,
-            latency_known=lat_known,
+            latency_known=lat_known or tick_p90 is not None,
+            refusing_subs=sum(self._latest_batch.get(wid, {}).get('refusing', 0)
+                              for wid in self._workers),
+            lossy_subs=sum(self._latest_batch.get(wid, {}).get('lossy', 0)
+                           for wid in self._workers),
+            late_subs=sum(self._latest_batch.get(wid, {}).get('late', 0)
+                          for wid in self._workers),
+            starved_subs=sum(
+                self._latest_batch.get(wid, {}).get('track_starved', 0)
+                for wid in self._workers),
+            reports_rx_per_s=reports_rx,
+            reports_served_per_s=reports_served,
+            shed_pct=max_shed_pct if self.delivery_timeout_ms else None,
+            idle_subs=sum(self._latest_batch.get(wid, {}).get('idle', 0)
+                          for wid in self._workers),
+            idle_ready=sum(self._latest_batch.get(wid, {}).get('idle_ready', 0)
+                           for wid in self._workers),
+            ended_total=self.viewer_total[0],
+            refused_total=self.refused_total,
+            readds_total=self.viewer_total[1],
         )
 
+    def _report_rates(self) -> tuple:
+        """Session analytics (received, served) reports/s over the tick,
+        each None when off. A worker with no report this tick counts at
+        its last one's rate."""
+        follow = self.session_analytics in ANALYTICS_SUB
+        serve = self.session_analytics in ANALYTICS_PUB
+        if not (follow or serve):
+            return None, None
+        rx = served = 0.0
+        for wid in self._workers:
+            tick = self._tick.get(wid) or self._latest_batch.get(wid, {})
+            dt = max(tick.get('dt', 1.0), 1e-3)
+            rx += tick.get('reports_rx', 0) / dt
+            served += tick.get('reports_served', 0) / dt
+        return (rx if follow else None, served if serve else None)
+
+    def _finish_reaping(self) -> None:
+        """Terminate reaped workers still running since the last observe."""
+        left = []
+        for proc in self._reaping:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=0.1)
+            if proc.is_alive():
+                left.append(proc)
+        self._reaping = left
+
     async def shutdown(self) -> None:
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+            await asyncio.gather(self._drain_task, return_exceptions=True)
+            self._drain_task = None
+        self._tick.clear()
         # Parallel shutdown: signal all stops at once, join with one
         # shared deadline, terminate stragglers, then a final short
         # join. Serial _kill_worker at 1s each would block ~Nworkers s
         # at large fan-out and starve the asyncio loop.
         items = list(self._workers.items())
         self._workers.clear()
+        items += [(wid, j[:2]) for wid, j in self._joiners.items()]
+        self._joiners.clear()
         for _sid, (_p, stop_ev) in items:
             stop_ev.set()
+        procs = [proc for _sid, (proc, _ev) in items] + self._reaping
+        self._reaping = []
         deadline = time.monotonic() + 2.0
-        for _sid, (proc, _ev) in items:
+        for proc in procs:
             remaining = max(0.0, deadline - time.monotonic())
             proc.join(timeout=remaining)
-        for _sid, (proc, _ev) in items:
+        for proc in procs:
             if proc.is_alive():
                 proc.terminate()
-        for _sid, (proc, _ev) in items:
+        for proc in procs:
             proc.join(timeout=1.0)
         self._latest_batch.clear()
         self._last_batch_t.clear()
@@ -879,12 +1491,28 @@ class SubsActuator:
 # Controller: scalar P-control over a LoadActuator
 # ---------------------------------------------------------------------------
 
+# Split hosts: negative latency kept down to this (us), so the skew-safe
+# baseline can cancel a clock offset instead of every sample being dropped.
+SKEW_LAT_MIN_US = -60_000_000
+
+
+def _report_cells(sig: Signal) -> Optional[tuple]:
+    """The row's session analytics (received, served) reports/s, '-' for
+    one not asked for; None when neither is."""
+    rates = (sig.reports_rx_per_s, sig.reports_served_per_s)
+    if rates == (None, None):
+        return None
+    return tuple("-" if v is None else f"{v:.1f}" for v in rates)
+
+
 class AIMDController:
     """Additive-increase / multiplicative-decrease over a LoadActuator.
 
     Keeps probing: it backs off on a signal and resumes ramping from the
-    lower level, never locking in a ceiling. Ends at the actuator's max
-    level, -t/--duration, Ctrl-C, or rx=0 for 3 intervals (a failure).
+    lower level, never locking in a ceiling. Holds at the actuator's max
+    level, still backing off on a signal. Ends at -t/--duration, Ctrl-C,
+    or rx=0 for 3 intervals (a failure). exit_at_max also ends the run on
+    reaching max, or at the first back-off if that comes sooner.
 
     - Every tick, observe a Signal and decide.
     - headroom = (threshold - p90) / threshold; p90 is over a running
@@ -897,10 +1525,15 @@ class AIMDController:
       then drain until headroom >= 0.2.
     - Shortfall: hold; sustained for 3 intervals, bw backs off toward
       the delivered rate and subs holds and respawns.
-    - Loss is reported, not acted on; in subs mode a slot losing over
-      half its rate stops counting as delivering, which is a shortfall.
+    - Loss counts whole groups and group tails never received. In subs
+      mode a slot stops counting as delivering, which is a shortfall,
+      while it gets under half its rate, lost an object in the keep
+      window, or has p90 over the threshold.
     - high_water: the best delivered level (bw: rx Mbps; subs:
       delivering subscribers) seen with headroom >= 0.2 and no shortfall.
+    - Subs: viewers the relay ended or refused wait idle on their
+      sessions; a tick neither watching nor backing off nor draining
+      re-adds up to one group of them (_readd) and holds the level.
     """
 
     BASELINE_SAMPLES = 1024
@@ -912,30 +1545,37 @@ class AIMDController:
                  backoff_factor: float = 0.9,
                  loss_threshold_pct: float = 0.5,
                  duration_s: float | None = None,
+                 exit_at_max: bool = False,
                  tick_s: float | None = None,
-                 skew_safe: bool = False):
+                 skew_safe: bool = False,
+                 clock: Callable[[], float] = time.monotonic):
+        # The latest observation, and the viewer totals the last row showed.
+        self.last_sig: Optional[Signal] = None
+        self._shown = (0, 0, 0)
+        self.peak_lossy = self.peak_late = self.peak_starved = (0, 0)
+        # Whether any observed interval carried a latency sample.
+        self.latency_measured = False
+        self.delivered_mbps = self.wanted_mbps = 0.0
         self.actuator = actuator
         self.state = state
         self.interval_s = interval_s
         # tick_s = how often we observe / decide / add a group; report_s
         # = how often we print a row + write CSV. Subs mode passes
-        # tick_s=join_rate so a group is added every --join-rate while
+        # tick_s=group_interval so a group is added every interval while
         # rows print every --interval. BW mode leaves tick_s=interval,
         # so every tick reports — byte-identical to the old behavior.
         self.report_s = interval_s
-        self.tick_s = tick_s if (tick_s and tick_s > 0) else interval_s
-        # Streaks are wall-clock windows; express them in ticks so the
-        # dead-air / back-off / shortfall reaction times stay constant
-        # when tick_s < report_s (otherwise a fast --join-rate would
-        # make a dead-air abort fire in ~2s instead of ~3 intervals).
-        self._tpr = max(1, round(self.report_s / self.tick_s))
+        self._now = clock
+        self.restart(tick_s)
         self._last_report_t = 0.0
         self.writer = writer
         self._cpu = cpu_fields() if writer else []
         self.latency_threshold_ms = latency_threshold_ms
         self.backoff_factor = backoff_factor
         self.loss_threshold_pct = loss_threshold_pct
-        self.duration_s = duration_s
+        self.duration_s = duration_s or None
+        self.exit_at_max = exit_at_max
+        self.held_at_max = False
         # Skew-safe: act on p90 over a running baseline (see _control_p90).
         self.skew_safe = skew_safe
         self._p90_seen: deque = deque(maxlen=self.BASELINE_SAMPLES)
@@ -947,13 +1587,31 @@ class AIMDController:
         self.high_water = 0.0
         self.samples = 0
         self.draining = False
-        self.t0 = time.monotonic()
         # Equilibrium learning: record every direction flip (ramp↔back-off)
         # as a pivot. Step size shrinks with pivot count, and eq_level is an
         # EWMA of pivots so later steps converge around the true ceiling.
         self.pivots: list[float] = []
         self.eq_level: float = actuator.initial_level
         self.direction: int = +1   # +1 ramping, -1 backed-off
+
+    def restart(self, tick_s: float | None) -> None:
+        """Start the run's clock, deciding every tick_s (None: every
+        interval_s)."""
+        self.tick_s = tick_s if (tick_s and tick_s > 0) else self.interval_s
+        # Streaks are wall-clock windows; express them in ticks so the
+        # dead-air / back-off / shortfall reaction times stay constant
+        # when tick_s < report_s (otherwise a short group interval would
+        # make a dead-air abort fire in ~2s instead of ~3 intervals).
+        self._tpr = max(1, round(self.report_s / self.tick_s))
+        self.t0 = self._now()
+
+    async def _wait_tick(self) -> bool:
+        """Wait one tick; True once the run is stopped."""
+        try:
+            await asyncio.wait_for(self.state.stop.wait(), timeout=self.tick_s)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     async def run(self):
         state = self.state
@@ -962,17 +1620,13 @@ class AIMDController:
         await a.apply(a.initial_level)
 
         while not state.stop.is_set():
-            try:
-                await asyncio.wait_for(state.stop.wait(),
-                                       timeout=self.tick_s)
+            if await self._wait_tick():
                 break
-            except asyncio.TimeoutError:
-                pass
 
-            # Hard wall-clock cap. Checked at tick boundaries so the
+            # Duration cap, checked at tick boundaries so the
             # in-progress sample completes and gets reported.
             if (self.duration_s is not None
-                    and time.monotonic() - self.t0 >= self.duration_s):
+                    and self._now() - self.t0 >= self.duration_s):
                 state.ceiling_reason = (
                     f"duration cap reached ({self.duration_s:.0f}s)")
                 state.stop.set()
@@ -981,6 +1635,7 @@ class AIMDController:
             sig = await a.observe()
             self.samples += 1
             state.received_data |= sig.rx_mbps > 0
+            self.latency_measured |= sig.latency_known
 
             if self.samples < 2:
                 self._emit(sig, "warming")
@@ -1008,6 +1663,7 @@ class AIMDController:
             #   1.0 = idle (p90 = 0), 0.0 = at SLA, <0 = overshoot.
             # p90 is more sensitive than p50 — catches queue build-up
             # sooner while being less noisy than p99.
+            self._tally(sig)
             headroom = (self.latency_threshold_ms - self._control_p90(sig)) \
                 / self.latency_threshold_ms
 
@@ -1025,6 +1681,9 @@ class AIMDController:
                 if self.pressure_streak < 2 * self._tpr:
                     self._emit(sig, "watch (p90 over)")
                     continue
+                if self.exit_at_max:
+                    self._end_at_ceiling(sig, "p90 over threshold")
+                    return
                 retreat = max(self.backoff_factor, 1.0 + headroom)
                 new_level = level * retreat
                 new_level = max(a.min_level, new_level)
@@ -1043,6 +1702,12 @@ class AIMDController:
                     self.draining = False
                 continue
 
+            if self._readd(sig):
+                # Part of the target held: no ramp in the same tick.
+                self._emit(sig, "re-add")
+                await a.apply(level)
+                continue
+
             # Shortfall = delivery has fallen behind command (queue
             # building, though latency may still be under the SLA).
             # Stop ramping the MOMENT we fall behind — climbing further
@@ -1053,10 +1718,13 @@ class AIMDController:
                 if self.shortfall_streak < 3 * self._tpr:
                     # Onset: hold and watch. apply(level) is a reconcile
                     # (subs respawns lost workers); BW it's a no-op.
-                    self._emit(sig, "hold (watch)")
+                    self._emit(sig, _hold_label(sig, "hold (watch)"))
                     await a.apply(level)
                     continue
                 # Sustained — the relay isn't catching up.
+                if self.exit_at_max:
+                    self._end_at_ceiling(sig, "delivery short of target")
+                    return
                 if a.unit == "Mbps":
                     # BW: back off the target toward what's actually
                     # delivered, so Target settles at the real ceiling
@@ -1077,16 +1745,10 @@ class AIMDController:
                     # reconcile (apply at the SAME target respawns it).
                     # Backing off here would kill more subs and
                     # re-introduce the setpoint-decay-on-loss bug.
-                    self._emit(sig, "hold (shortfall)")
+                    self._emit(sig, _hold_label(sig, "hold (shortfall)"))
                     await a.apply(level)
                 continue
 
-            if level >= a.max_level:
-                state.ceiling_mbps = self.high_water
-                state.ceiling_reason = f"reached max {a.max_level} {a.unit}"
-                self._emit(sig, "max", force=True)
-                state.stop.set()
-                return
             # High-water tracks the *delivered* metric (bw: rx_mbps;
             # subs: active sub count), not the commanded target —
             # a target the system can't sustain shouldn't pollute the
@@ -1100,6 +1762,17 @@ class AIMDController:
                     and headroom >= 0.2
                     and not sig.shortfall):
                 self.high_water = observed
+            if level >= a.max_level:
+                if self.exit_at_max:
+                    state.ceiling_reason = (
+                        f"reached max {a.max_level:g} {a.unit}")
+                    self._emit(sig, "max", force=True)
+                    state.stop.set()
+                    return
+                self.held_at_max = True
+                self._emit(sig, "hold (max)")
+                await a.apply(level)
+                continue
             # Gain curve: full step when headroom > 0.5, linearly taper
             # to zero at headroom = 0.05. Below that → hold.
             if headroom >= 0.5:
@@ -1161,6 +1834,39 @@ class AIMDController:
             self.hold_intervals = 0
             await self._apply(min(a.max_level, level + step), sig, "ramp")
 
+    def _readd(self, sig: Signal) -> int:
+        """Re-add up to one group (--step-subs) of the idle viewers past
+        their Retry Interval: no more than the run's ramp joins in a tick,
+        spaced by the stagger (actuator.readd()). How many."""
+        readd = getattr(self.actuator, 'readd', None)
+        if not sig.idle_ready or readd is None:
+            return 0
+        return readd(min(sig.idle_ready, int(self.actuator.step_floor)))
+
+    def _viewer_note(self, sig: Signal) -> str:
+        """Viewers live and idle, and those the relay ended or refused and
+        re-adds since the last row; empty while there are none."""
+        totals = (sig.ended_total, sig.refused_total, sig.readds_total)
+        ended, refused, readds = (n - m for n, m in zip(totals, self._shown))
+        self._shown = totals
+        if not (sig.idle_subs or ended or refused or readds):
+            return ""
+        return (f"  [{sig.active_subs} live, {sig.idle_subs} idle; "
+                f"+{ended} ended, +{refused} refused, +{readds} re-added]")
+
+    def _tally(self, sig: Signal) -> None:
+        """Totals for the summary."""
+        if sig.lossy_subs > self.peak_lossy[0]:
+            self.peak_lossy = (sig.lossy_subs, sig.active_subs)
+        if sig.late_subs > self.peak_late[0]:
+            self.peak_late = (sig.late_subs, sig.active_subs)
+        if sig.starved_subs > self.peak_starved[0]:
+            self.peak_starved = (sig.starved_subs, sig.active_subs)
+        per_sub = getattr(self.actuator, 'per_sub_mbps', None)
+        if per_sub:
+            self.delivered_mbps += sig.rx_mbps
+            self.wanted_mbps += sig.active_subs * per_sub
+
     def _control_p90(self, sig: Signal) -> float:
         """The p90 the controller acts on: absolute, or when skew-safe
         over a baseline (min p90 seen, its 1st percentile once mature)
@@ -1178,25 +1884,40 @@ class AIMDController:
             baseline = ordered[len(ordered) // 100]
         return sig.latency_p90_ms - baseline
 
+    def _end_at_ceiling(self, sig: Signal, reason: str) -> None:
+        self.state.ceiling_reason = reason
+        self._emit(sig, f"ceiling ({reason})", force=True)
+        self.state.stop.set()
+
     def _emit(self, sig: Signal, action: str, force: bool = False) -> None:
         """Throttle console + CSV output to report_s. The control loop
-        ticks at tick_s (= --join-rate in subs mode), but rows print at
+        ticks at tick_s (the group interval in subs mode), but rows print at
         --interval; force=True always emits (terminal + back-off rows
         the user must not miss)."""
-        now = time.monotonic()
+        self.last_sig = sig
+        now = self._now()
         if not (force or (now - self._last_report_t) >= self.report_s):
             return
         self._last_report_t = now
         if self.writer:
+            # Without a latency sample the cells are blank.
+            def ms(v):
+                return f"{v:.2f}" if sig.latency_known else ""
+            rates = (sig.reports_rx_per_s, sig.reports_served_per_s)
             self.writer.writerow([
                 f"{sig.t:.3f}",
                 f"{sig.target_mbps:.2f}",
                 f"{sig.tx_mbps:.2f}",
                 f"{sig.rx_mbps:.2f}",
-                f"{sig.latency_mean_ms:.2f}",
-                f"{sig.latency_p90_ms:.2f}",
+                ms(sig.latency_mean_ms),
+                ms(sig.latency_p90_ms if sig.latest_p90_ms is None
+                   else sig.latest_p90_ms),
                 f"{sig.loss_pct:.3f}",
                 *self._cpu,
+                *([] if sig.latest_p90_ms is None else [ms(sig.latency_p90_ms)]),
+                *([] if rates == (None, None)
+                  else ["" if v is None else f"{v:.2f}" for v in rates]),
+                *([] if sig.shed_pct is None else [f"{sig.shed_pct:.3f}"]),
             ])
         self._print_row(sig, action)
 
@@ -1223,7 +1944,7 @@ class AIMDController:
         self._emit(sig, action, force=force)
         await self.actuator.apply(new_level)
 
-    def _print_header(self) -> None:
+    def _print_header(self, sig: Signal) -> None:
         has_subs = self.actuator.unit == "subs"
         # Group spans — must match widths used by _print_row.
         # Target:  BW(7) + gap(2) + [Nsubs(5) + gap(2)] if subs
@@ -1242,12 +1963,15 @@ class AIMDController:
             f"{lat_title.center(latency_span)}  │"
         )
         if has_subs:
+            reports = ("" if _report_cells(sig) is None
+                       else f"{'rpt in/s':<8}  {'rpt out/s':<9}  ")
+            shed = "" if sig.shed_pct is None else "shed   "
             print(
                 f"  {'time':>6}      "
                 f"{'BW':<7}   {'Nsub':<5}  │  "
                 f"{'Tx':<7}  {'Rx':<7}   {'Nsub':<5}  │  "
                 f"{'mean':<6}  {'p90':<6}  {'jitter':<6}  │  "
-                f"loss   action"
+                f"loss   {shed}{reports}action"
             )
         else:
             print(
@@ -1262,7 +1986,7 @@ class AIMDController:
 
     def _print_row(self, sig: Signal, action: str) -> None:
         if not getattr(self, '_hdr_done', False):
-            self._print_header()
+            self._print_header(sig)
             self._hdr_done = True
         t_rel = sig.t - self.t0
         bw = fmt_bps(sig.target_mbps * 1e6)
@@ -1277,12 +2001,18 @@ class AIMDController:
                 and sig.latency_mean_ms < CLOCK_OFFSET_MIN_MS):
             action = f"{action} {CLOCK_OFFSET_MARK}"
         if self.actuator.unit == "subs":
+            cells = _report_cells(sig)
+            reports = ("" if cells is None
+                       else f"{cells[0]:<8}  {cells[1]:<9}  ")
+            shed = ("" if sig.shed_pct is None
+                    else f"{f'{sig.shed_pct:.1f}%':<5}  ")
             print(
                 f"  {int(round(t_rel)):>5d}s     "
                 f"{bw:<7}    {sig.target_subs:<5}  │  "
                 f"{tx:<7}  {rx:<7}   {sig.delivering_subs:<5}  │  "
                 f"{mean:<6}  {p90:<6}  {jit:<6}  │  "
-                f"{f'{sig.loss_pct:.1f}%':<5}  {action}",
+                f"{f'{sig.loss_pct:.1f}%':<5}  {shed}{reports}{action}"
+                f"{self._viewer_note(sig)}",
                 flush=True,
             )
         else:
@@ -1306,6 +2036,622 @@ class AIMDController:
 
 CERT = find_cert([REPO_CERTS_DIR])
 KEY = find_key(CERT)
+
+
+class HoldController(AIMDController):
+    """Step and hold: the most subscribers held at equilibrium (subs mode).
+
+    Each step raises the level, waits until the new workers are past their
+    startup grace (actuator.settled()), then holds hold_s. From the step on,
+    a tick fails it when p90 is over the threshold, delivery falls short, a
+    subscriber fails, is refused, runs late or loses an object, or the lost
+    object count grows. A held step also fails while p90 is still rising:
+    the mean of its last half over RISE_MIN x the threshold and over
+    RISE_RATIO x its first half plus RISE_FLOOR x the threshold.
+
+    Steps add 10% of the level while the hold's p90 stayed under 10% of the
+    threshold, 5% under 25%, else one group; never less than one group. The
+    first failure sheds back to the last level that passed, stopping the
+    workers furthest behind; the rest stay on and must run clean for
+    recover_clean_s within recover_s, plus the actuator's keep window for
+    the overshoot's loss flags to age out, then pass a confirm_s hold. A
+    level that does not recover gets one reset: every subscriber dropped,
+    reset_gap_s, then a rejoin, for a relay that does not shed late work.
+    A confirmed level is held, still checked, until the run ends
+    (exit_sustained ends it at once). A fault there, a failed confirmation
+    or no recovery after the reset sheds one group lower, MAX_RETREATS
+    step-downs in all. `sustained` is (level, p90 max) of the level held to
+    the end, or None, and `held_s` how long it has held since its
+    confirmation began. Idle viewers are re-added every tick but a reset's,
+    at most one group a tick (_readd).
+    """
+
+    MAX_RETREATS = 3
+    RISE_MIN = 0.5
+    RISE_RATIO = 1.25
+    RISE_FLOOR = 0.05
+
+    def __init__(self, actuator, state: BenchState, *, hold_s: float,
+                 confirm_s: float, recover_s: float = 15.0,
+                 recover_clean_s: float = 10.0, reset_gap_s: float = 5.0,
+                 exit_sustained: bool = False, **kw):
+        super().__init__(actuator, state, **kw)
+        self.hold_s = hold_s
+        self.confirm_s = confirm_s
+        self.recover_s = recover_s
+        self.recover_clean_s = recover_clean_s
+        self.reset_gap_s = reset_gap_s
+        self.exit_sustained = exit_sustained
+        self.sustained: Optional[tuple] = None
+        self.held_s = 0.0
+        self.last_pass: Optional[float] = None
+        self.retreats = 0
+
+    def _next_level(self, level: float, p90_max: float) -> float:
+        a, thr = self.actuator, self.latency_threshold_ms
+        frac = 0.10 if p90_max < 0.10 * thr else 0.05 if p90_max < 0.25 * thr else 0.0
+        step = max(a.step_floor, round(level * frac / a.step_floor) * a.step_floor)
+        return min(a.max_level, level + step)
+
+    def _fault(self, sig: Signal, p90: float, lost0: int) -> Optional[str]:
+        if p90 > self.latency_threshold_ms:
+            return "p90 over"
+        for n, why in ((sig.failed_subs, "subscribers failed"),
+                       (sig.refusing_subs, "relay refusing"),
+                       (sig.lossy_subs, "subscribers losing objects"),
+                       (sig.late_subs, "subscribers over the threshold"),
+                       (sig.starved_subs, "subscribers missing a track")):
+            if n:
+                return why
+        if sig.shortfall:
+            return "delivery short"
+        if self.actuator.lost_total[0] > lost0:
+            return "objects lost"
+        return None
+
+    def _rising(self, p90s: list) -> bool:
+        half = len(p90s) // 2
+        if half < 2:
+            return False
+        first, last = sum(p90s[:half]) / half, sum(p90s[-half:]) / half
+        thr = self.latency_threshold_ms
+        return last > self.RISE_MIN * thr and last > self.RISE_RATIO * first + self.RISE_FLOOR * thr
+
+    def _finish(self, sig: Signal, reason: str) -> None:
+        self.state.ceiling_reason = reason
+        self._emit(sig, reason, force=True)
+        self.state.stop.set()
+
+    async def run(self):
+        state, a = self.state, self.actuator
+        level = a.initial_level
+        await a.apply(level)
+        phase = "step"                # step | reset | rejoin | recover | confirm | held
+        since = clean_since = None    # hold start; recovery's clean run start
+        p90s: list = []
+        lost0 = a.lost_total[0]
+        recover_t = rejoin_t = 0.0
+        reset = False                 # this level has had its reset
+        no_data = 0
+        while not state.stop.is_set():
+            if await self._wait_tick():
+                break
+            now = self._now()
+            if self.duration_s is not None and now - self.t0 >= self.duration_s:
+                state.ceiling_reason = (
+                    f"held {self.sustained[0]:.0f} {a.unit} to the end" if self.sustained
+                    else f"duration cap reached ({self.duration_s:.0f}s)")
+                state.stop.set()
+                break
+            sig = await a.observe()
+            self.samples += 1
+            if phase == "reset":
+                if now < rejoin_t:
+                    self._emit(sig, "reset")
+                    continue
+                await a.apply(level)
+                phase, no_data = "rejoin", 0
+                self._emit(sig, f"rejoin to {level:.0f}", force=True)
+                continue
+            state.received_data |= sig.rx_mbps > 0
+            self.latency_measured |= sig.latency_known
+            if sig.rx_mbps <= 0:
+                no_data += 1
+                if no_data >= 3 * self._tpr:
+                    state.ceiling_reason = ("no data received — subscribe "
+                                            "failed or publisher stalled")
+                    state.failed = True
+                    self._emit(sig, "ABORT: rx=0", force=True)
+                    state.stop.set()
+                    return
+                self._emit(sig, "rx=0 (no data)")
+                continue
+            no_data = 0
+            self._tally(sig)
+            p90 = self._control_p90(sig)
+            await a.apply(level)      # reconcile: spawns the step's next worker
+            self._readd(sig)
+
+            if phase == "rejoin":
+                if a.settled():
+                    phase, recover_t, clean_since = "recover", now, None
+                self._emit(sig, "rejoin")
+                continue
+
+            if phase == "recover":
+                # Loss counted late from the overshoot does not block recovery.
+                why = self._fault(sig, p90, a.lost_total[0]) or (
+                    None if a.settled() else "settling")
+                if why is None:
+                    clean_since = clean_since or now
+                    if now - clean_since >= self.recover_clean_s:
+                        phase, since, p90s, lost0 = "confirm", None, [], a.lost_total[0]
+                        self._emit(sig, "recovered", force=True)
+                    else:
+                        self._emit(sig, "recover")
+                    continue
+                clean_since = None
+                if now - recover_t < self.recover_s:
+                    self._emit(sig, f"recover ({why})")
+                    continue
+                if not reset:
+                    await a.drop_all()
+                    self._emit(sig, f"no recovery, reset at {level:.0f}", force=True)
+                    phase, rejoin_t, reset = "reset", self._now() + self.reset_gap_s, True
+                    continue
+                level = await self._retreat(sig, level, "no recovery")
+                if level is None:
+                    return
+                phase, recover_t, reset = "recover", self._now() + a.keep_window, False
+                continue
+
+            why = self._fault(sig, p90, lost0)
+            if why is None:
+                if not a.settled():
+                    self._emit(sig, "settle")
+                    continue
+                if since is None:
+                    since, p90s = now, []
+                p90s.append(p90)
+                if phase == "held":
+                    self.sustained, self.held_s = (level, max(p90s)), now - since
+                    self._emit(sig, "hold (sustained)")
+                    continue
+                if now - since < (self.hold_s if phase == "step" else self.confirm_s):
+                    self._emit(sig, phase if phase == "confirm" else "hold")
+                    continue
+                if self._rising(p90s):
+                    why = "p90 still rising"
+            if why:
+                self.sustained = None
+                if phase == "step" and self.last_pass is None:
+                    self._finish(sig, f"not demonstrated: {why} at the first "
+                                      f"level, {level:.0f} {a.unit}")
+                    return
+                if phase == "step":
+                    level = self.last_pass
+                    await a.apply(level)
+                    self._emit(sig, f"fail ({why}), back to {level:.0f}", force=True)
+                else:
+                    level = await self._retreat(sig, level, why)
+                    if level is None:
+                        return
+                phase, recover_t, reset = "recover", self._now() + a.keep_window, False
+                clean_since = since = None
+                continue
+
+            if phase == "confirm":
+                self.sustained, self.held_s = (level, max(p90s)), now - since
+                cap = f" (--max-{a.unit})" if level >= a.max_level else ""
+                reason = f"equilibrium confirmed at {level:.0f} {a.unit}{cap}"
+                if self.exit_sustained:
+                    self._finish(sig, reason)
+                    return
+                phase = "held"
+                self._emit(sig, reason, force=True)
+                continue
+            self.last_pass, held_max = level, max(p90s)
+            since, p90s, lost0 = None, [], a.lost_total[0]
+            if level >= a.max_level:
+                phase = "confirm"
+                self._emit(sig, "confirm (at max)", force=True)
+                continue
+            level = self._next_level(level, held_max)
+            await a.apply(level)
+            self._emit(sig, f"step to {level:.0f}", force=True)
+
+    async def _retreat(self, sig: Signal, level: float, why: str) -> Optional[float]:
+        """Shed one group lower; None ends the run."""
+        self.retreats += 1
+        if self.retreats > self.MAX_RETREATS or level - self.actuator.step_floor < self.actuator.min_level:
+            self._finish(sig, f"not demonstrated: {why} after {self.retreats - 1} step(s) down")
+            return None
+        level -= self.actuator.step_floor
+        await self.actuator.apply(level)
+        self._emit(sig, f"fail ({why}), down to {level:.0f}", force=True)
+        return level
+
+
+def _pctl(values, p: float) -> float:
+    """Nearest-rank percentile; 0 when empty."""
+    if not values:
+        return 0.0
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, -(-len(s) * p // 100) - 1))]
+
+
+@dataclass
+class JoinTrial:
+    """One burst of b joins, or with window_s, b joins per second over it;
+    passed only once judged."""
+    b: int
+    bound_ms: float
+    window_s: float = 0.0
+    ok: int = 0                 # first object within bound_ms of the start (paced: the pick)
+    picked: int = 0             # paced: joiners picked in the window
+    sub_ms: list = field(default_factory=list)
+    first_ms: list = field(default_factory=list)
+    burst_ms: float = 0.0       # start to the last first object within bound
+    fault: Optional[str] = None
+    passed: bool = False
+
+    @property
+    def planned(self) -> int:
+        return round(self.b * self.window_s) if self.window_s else self.b
+
+    def judge(self, joins: list, share: float, picked: Optional[int] = None,
+              pick_share: float = 1.0) -> None:
+        """Take (SUBSCRIBE_OK ms, first object ms) per completed join; paced,
+        the joiners picked, of which share must join in bound, and at least
+        pick_share of planned picked."""
+        self.sub_ms = [s for s, _ in joins]
+        self.first_ms = [f for _, f in joins]
+        within = [f for f in self.first_ms if f <= self.bound_ms]
+        self.ok, self.burst_ms = len(within), max(within, default=0.0)
+        self.picked = self.b if picked is None else picked
+        if self.fault is None and self.picked < pick_share * self.planned:
+            self.fault = "joiners short"
+        if self.fault is None and self.ok < share * self.picked:
+            self.fault = "joins late or failed"
+        self.passed = self.fault is None
+
+    def line(self) -> str:
+        verdict = "passed" if self.passed else f"failed ({self.fault or 'run ended'})"
+        sub, first = self.sub_ms, self.first_ms
+        if self.window_s:
+            head = (f"  Join trial:  R={self.b}/s for {self.window_s:g} s {verdict}, "
+                    f"{self.ok}/{self.picked} joined within {self.bound_ms:g} ms, "
+                    f"{self.picked} of {self.planned} picked")
+        else:
+            head = (f"  Join trial:  B={self.b} {verdict}, {self.ok}/{self.b} joined "
+                    f"within {self.bound_ms:g} ms")
+        return (f"{head}, SUBSCRIBE_OK p50/p99 "
+                f"{_pctl(sub, 50):.0f}/{_pctl(sub, 99):.0f} ms, first object p50/p99 "
+                f"{_pctl(first, 50):.0f}/{_pctl(first, 99):.0f} ms"
+                + ("" if self.window_s else f", burst {self.burst_ms:.0f} ms"))
+
+
+class JoinSearchController(HoldController):
+    """Join burst: the most subscribers joining at once that a relay serves
+    while an existing audience stays healthy (subs mode).
+
+    Spawns the base audience (the max level), waits for actuator.settled()
+    and holds it base_s free of HoldController's faults, judging everyone.
+    A trial of B has B eligible joiners redial at once; it passes when
+    JOIN_OK_SHARE of them get a first object within join_bound_ms of its
+    start and no watcher fault occurs until they are all done. Between
+    trials the watchers must run clean for trial_gap_s, within
+    RESET_TIMEOUT_S. The search grows B by GROW (GROW_NEAR once first-object
+    p99 passes half the bound), at most to join_max and the eligible pool;
+    bisects after the first failure; then needs CONFIRMS passes in a row,
+    stepping down 10% on a failure, MAX_STEP_DOWNS times at most. A failing
+    first trial halves B down to 1. `burst` is the confirmed B or None.
+    """
+
+    JOIN_OK_SHARE = 0.99
+    WHAT = "join burst"
+    GROW, GROW_NEAR = 1.5, 1.2
+    CONFIRMS = 3
+    MAX_STEP_DOWNS = 3
+    RESET_TIMEOUT_S = 30.0
+    RESOLVE_SLACK_S = 5.0
+
+    def __init__(self, actuator, state: BenchState, *, b0: int, join_max: Optional[int],
+                 join_bound_ms: float, trial_gap_s: float, base_s: float, **kw):
+        super().__init__(actuator, state, hold_s=base_s, confirm_s=base_s, **kw)
+        self.b0, self.join_max = b0, join_max
+        self.join_bound_ms, self.trial_gap_s, self.base_s = join_bound_ms, trial_gap_s, base_s
+        self.trials: list = []
+        self.burst: Optional[int] = None
+        self.confirmed = 0
+        self.cap_flag = ""
+        self.not_demonstrated: Optional[str] = None
+        self._sig: Optional[Signal] = None
+        self._no_data = 0
+        self._ended = False
+
+    async def _tick(self) -> Optional[Signal]:
+        """Wait a tick and observe; None once the run ends."""
+        state, a = self.state, self.actuator
+        if await self._wait_tick():
+            return None
+        if self.duration_s is not None and self._now() - self.t0 >= self.duration_s:
+            state.ceiling_reason = f"duration cap reached ({self.duration_s:.0f}s)"
+            state.stop.set()
+            return None
+        sig = self._sig = await a.observe()
+        self.samples += 1
+        state.received_data |= sig.rx_mbps > 0
+        self.latency_measured |= sig.latency_known
+        self._no_data = self._no_data + 1 if sig.rx_mbps <= 0 else 0
+        if self._no_data >= 3 * self._tpr:
+            state.failed = True
+            state.ceiling_reason = "no data received — subscribe failed or publisher stalled"
+            self._emit(sig, "ABORT: rx=0", force=True)
+            state.stop.set()
+            return None
+        self._tally(sig)
+        await a.apply(a.max_level)    # reconcile: spawns the next worker
+        self._readd(sig)
+        return sig
+
+    def _why(self, sig: Signal, lost0: int) -> Optional[str]:
+        if sig.rx_mbps <= 0:
+            return "no data"
+        return self._fault(sig, self._control_p90(sig), lost0)
+
+    def _give_up(self, reason: str) -> None:
+        self.not_demonstrated, self._ended = reason, True
+        self._finish(self._sig, f"not demonstrated: {reason}")
+
+    def _cap(self) -> int:
+        pool = self.actuator.eligible_total
+        return pool if self.join_max is None else min(self.join_max, pool)
+
+    async def run(self):
+        await self.actuator.apply(self.actuator.max_level)
+        if await self._base():
+            await self._search()
+        if self.burst is None and self.not_demonstrated is None:
+            self.not_demonstrated = "run ended"
+
+    async def _base(self) -> bool:
+        a, since = self.actuator, None
+        lost0 = a.lost_total[0]
+        while True:
+            sig = await self._tick()
+            if sig is None:
+                return False
+            if not a.settled():
+                lost0 = a.lost_total[0]
+                self._emit(sig, "settle")
+                continue
+            why = self._why(sig, lost0)
+            if why:
+                self.not_demonstrated = f"base audience did not hold: {why}"
+                self._finish(sig, f"not demonstrated: base audience did not hold ({why})")
+                return False
+            since = since or self._now()
+            if self._now() - since >= self.base_s:
+                return True
+            self._emit(sig, "base")
+
+    def _amount(self, b: int) -> str:
+        return str(b)
+
+    def _label(self, b: int) -> str:
+        return f"B={self._amount(b)}"
+
+    def _start(self, b: int) -> tuple:
+        """Start a trial of b; (its JoinTrial, start time, seconds it picks for)."""
+        return JoinTrial(b, self.join_bound_ms), self.actuator.start_trial(b), 0.0
+
+    def _judge(self, tr: JoinTrial, view: dict) -> None:
+        tr.judge(view['joins'], self.JOIN_OK_SHARE)
+
+    async def _trial(self, b: int) -> JoinTrial:
+        """Run one trial and the reset after it; sets _ended if the run ends."""
+        a = self.actuator
+        lost0 = a.lost_total[0]
+        tr, t0, picking_s = self._start(b)
+        self.trials.append(tr)
+        label = self._label(b)
+        self._emit(self._sig, f"trial {label}", force=True)
+        from aiomoqt.utils.workers import JOIN_TIMEOUT_S
+        deadline = t0 + picking_s + JOIN_TIMEOUT_S + self.RESOLVE_SLACK_S
+        while True:
+            sig = await self._tick()
+            if sig is None:
+                tr.fault, self._ended = "run ended", True
+                return tr
+            tr.fault = tr.fault or self._why(sig, lost0)
+            view = a.trial_view()
+            if view['resolved'] or self._now() >= deadline:
+                break
+            self._emit(sig, f"trial {label}")
+        self._judge(tr, view)
+        self._emit(sig, f"{label} " + ("passed" if tr.passed else f"failed ({tr.fault})"),
+                   force=True)
+        await self._reset(b)
+        return tr
+
+    async def _reset(self, b: int) -> None:
+        """Wait for the watchers to run clean for trial_gap_s."""
+        a, start, clean = self.actuator, self._now(), None
+        lost0 = a.lost_total[0]
+        while True:
+            sig = await self._tick()
+            if sig is None:
+                self._ended = True
+                return
+            now = self._now()
+            if self._why(sig, lost0):
+                clean, lost0 = None, a.lost_total[0]
+            else:
+                clean = clean or now
+            if clean is not None and now - clean >= self.trial_gap_s:
+                return
+            if now - start >= self.RESET_TIMEOUT_S:
+                self._give_up(f"relay did not recover after {self._label(b)}")
+                return
+            self._emit(sig, "reset")
+
+    async def _search(self) -> None:
+        b, failed_b = self.b0, None
+        while True:
+            cap = self._cap()
+            if cap <= 0:
+                self._give_up("no eligible joiners")
+                return
+            b = min(b, cap)
+            last = await self._trial(b)
+            if self._ended:
+                return
+            if last.passed:
+                break
+            if b <= 1:
+                self._give_up(f"{self._label(1)} failed: {last.fault}")
+                return
+            failed_b, b = b, max(1, b // 2)
+        lo, hi, capped = b, failed_b, False
+        while hi is None:
+            cap = self._cap()
+            if lo >= cap:
+                capped = True
+                break
+            near = _pctl(last.first_ms, 99) > 0.5 * self.join_bound_ms
+            nxt = min(max(math.ceil(lo * (self.GROW_NEAR if near else self.GROW)), lo + 1), cap)
+            last = await self._trial(nxt)
+            if self._ended:
+                return
+            lo, hi = (nxt, hi) if last.passed else (lo, nxt)
+        while hi is not None and hi - lo > max(1, math.ceil(0.1 * lo)):
+            mid = (lo + hi) // 2
+            last = await self._trial(mid)
+            if self._ended:
+                return
+            lo, hi = (mid, hi) if last.passed else (lo, mid)
+        for downs in range(self.MAX_STEP_DOWNS + 1):
+            for _ in range(self.CONFIRMS):
+                last = await self._trial(lo)
+                if self._ended:
+                    return
+                if not last.passed:
+                    break
+            else:
+                self.burst, self.confirmed = lo, self.CONFIRMS
+                if capped:
+                    at_max = self.join_max is not None and lo >= self.join_max
+                    self.cap_flag = " (at --join-max)" if at_max else " (pool-limited)"
+                self._finish(self._sig, f"{self.WHAT} of {self._amount(lo)} confirmed"
+                                        f"{self.cap_flag}")
+                return
+            hi, lo, capped = lo, max(1, math.floor(lo * 0.9)), False
+        self._give_up(f"confirmation failed after {self.MAX_STEP_DOWNS} step(s) down")
+
+
+class JoinRateController(JoinSearchController):
+    """Sustained join rate: the most new sessions per second a relay serves
+    while an existing audience stays healthy (subs mode).
+
+    As JoinSearchController, in joins per second: a trial of R has eligible
+    joiners leave and redial as new sessions at R per second for window_s,
+    evenly spaced and spread over the workers. It passes when PICK_SHARE of
+    R x window_s were picked, JOIN_OK_SHARE of those got a first object
+    within join_bound_ms of their pick, and no watcher fault occurred until
+    they all resolved. The pool caps R at what its joiners can sustain:
+    eligible / (JOINER_DWELL_S + the join bound). `burst` is the confirmed
+    rate or None.
+    """
+
+    WHAT = "join rate"
+    PICK_SHARE = 0.95
+
+    def __init__(self, actuator, state: BenchState, *, window_s: float, **kw):
+        super().__init__(actuator, state, **kw)
+        self.window_s = window_s
+
+    def _amount(self, r: int) -> str:
+        return f"{r}/s"
+
+    def _label(self, r: int) -> str:
+        return f"R={self._amount(r)}"
+
+    def _cap(self) -> int:
+        from aiomoqt.utils.workers import JOINER_DWELL_S
+        pool = self.actuator.eligible_total
+        rate = int(pool / (JOINER_DWELL_S + self.join_bound_ms / 1000))
+        return rate if self.join_max is None else min(self.join_max, rate)
+
+    def _start(self, r: int) -> tuple:
+        t0 = self.actuator.start_rate_trial(r, self.window_s)
+        return JoinTrial(r, self.join_bound_ms, window_s=self.window_s), t0, self.window_s
+
+    def _judge(self, tr: JoinTrial, view: dict) -> None:
+        tr.judge(view['joins'], self.JOIN_OK_SHARE, picked=view['picked'],
+                 pick_share=self.PICK_SHARE)
+
+    def confirmed_trials(self) -> list:
+        """The trials that confirmed the rate."""
+        done = [t for t in self.trials if t.passed and t.b == self.burst]
+        return done[-self.confirmed:] if self.confirmed else []
+
+
+class JoinBurstController(JoinSearchController):
+    """One burst of joins per size, in order, each measured (subs mode).
+
+    The audience is the max level and only watches. It is held base_s, then
+    runs clean for trial_gap_s between bursts, both at least BEFORE_S so that
+    every burst has its time before. A fault during a burst is noted and the
+    burst measured all the same. A burst that measured nothing, or a size
+    not reached, fails the run.
+    """
+
+    RESET_TIMEOUT_S = 90.0
+
+    def __init__(self, actuator, state: BenchState, *, sizes: tuple,
+                 trial_gap_s: float, base_s: float, **kw):
+        super().__init__(actuator, state, b0=sizes[0], join_max=None, join_bound_ms=0.0,
+                         trial_gap_s=max(trial_gap_s, _burst.BEFORE_S),
+                         base_s=max(base_s, _burst.BEFORE_S), **kw)
+        self.sizes = tuple(sizes)
+        self.bursts: list = []
+
+    async def _search(self) -> None:
+        for i, b in enumerate(self.sizes):
+            if i:
+                await self._reset(self.sizes[i - 1])
+            if self._ended or not await self._measure(b):
+                return
+        self._finish(self._sig, f"{len(self.bursts)} bursts measured")
+
+    async def _measure(self, b: int) -> bool:
+        """False once the run ends."""
+        a = self.actuator
+        lost0 = a.lost_total[0]
+        result = a.start_burst(b)
+        self.bursts.append(result)
+        self._emit(self._sig, f"burst B={b}", force=True)
+        while True:
+            sig = await self._tick()
+            if sig is None:
+                result.fault = result.fault or "run ended"
+                return False
+            if self._now() >= result.t:
+                result.fault = result.fault or self._why(sig, lost0)
+            if result.complete or self._now() >= result.t + _burst.REPORT_BY_S:
+                break
+            self._emit(sig, f"burst B={b}")
+        for line in result.lines():
+            print(line, flush=True)
+        return True
+
+    async def run(self):
+        self.actuator.start_joiners()
+        await super().run()
+        if (len(self.bursts) < len(self.sizes)
+                or any(b.invalid() for b in self.bursts)):
+            self.state.failed = True
 
 
 async def run_loopback_server(args, state: BenchState):
@@ -1372,7 +2718,7 @@ async def run_loopback_server(args, state: BenchState):
         host="localhost", port=args.port,
         certificate=args.cert, private_key=args.key,
         path="",
-        **_cli.transport_kwargs(args),
+        **_cli.transport_kwargs(args, listen=True, dials=True),
     )
     server.register_handler(
         MOQTMessageType.SUBSCRIBE, partial(_on_subscribe))
@@ -1436,6 +2782,27 @@ async def run_subscriber_client(host: str, port: int, path: str,
 # Main orchestrator
 # ---------------------------------------------------------------------------
 
+def _join_sizes(text: str) -> list:
+    return [int(b) for b in text.split(",")]
+
+
+def _step_subs(text: str):
+    """argparse type: a subscriber count, or 'auto'."""
+    if text == "auto":
+        return text
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"an integer above 0, or auto: {text!r}")
+
+
+def _use_step_subs(args, k: int) -> None:
+    """Set --step-subs to k, and the group interval --ramp-rate gives it."""
+    args.step_subs = k
+    if args.ramp_rate is not None:
+        args.group_interval = k / args.ramp_rate
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         add_help=False,
@@ -1444,24 +2811,29 @@ def parse_args():
     p.add_argument("-s", "--object-size", type=int, default=4096,
                    metavar="B", action=_cli.StoreGiven,
                    help="bytes per MoQT object (default: 4096)")
-    p.add_argument("-P", "--streams", type=int, default=1,
+    p.add_argument("-P", "--streams", type=_cli.positive_int, default=1,
                    action=_cli.StoreGiven,
                    help="parallel subgroup streams (default: 1)")
     p.add_argument("-g", "--group-size", type=int, default=4096,
                    dest="group_size", action=_cli.StoreGiven,
                    help="objects per group (default: 4096)")
     _cli.add_video(p)
+    _cli.add_side_tracks(p)
+    p.add_argument("-D", "--datagram", action=_cli.StoreTrueGiven,
+                   help="With --video --audio: the audio track as "
+                        "ObjectDatagrams")
     p.add_argument("--start-mbps", type=float, default=10.0,
                    help="initial aggregate bitrate (default: 10)")
     p.add_argument("--step-mbps", type=float, default=10.0,
                    help="ramp step size (default: 10)")
     p.add_argument("--max-mbps", type=float, default=10000.0,
-                   help="bw-mode cap; the run ends on reaching it "
+                   help="bw-mode cap; the run holds there until -t "
                         "(default: 10000)")
     p.add_argument("--interval", type=float, default=5.0,
-                   metavar="S", help="controller tick period seconds (default: 5)")
-    p.add_argument("--draft", type=parse_draft_spec, default=None,
-                   help="MoQT draft version: 14, 16, or 18")
+                   metavar="SECONDS",
+                   help="controller tick period seconds (default: 5)")
+    _cli.add_session(p)
+    _cli.add_keepalive(p)
     p.add_argument("-N", "--namespace", default="aiomoqt",
                    help="MoQT namespace (default: aiomoqt)")
     p.add_argument("-T", "--trackname", default=None,
@@ -1472,7 +2844,7 @@ def parse_args():
                           help="publish via PUB_NS only")
     pub_mode.add_argument("--pub-both", action="store_true",
                           dest="pub_both",
-                          help="publish via PUB_NS+PUBLISH (moqx/moq-rs default)")
+                          help="publish via PUB_NS+PUBLISH")
     p.add_argument("relay_url", metavar="URL", nargs="?", default=None,
                    type=endpoint_url,
                    help="Relay URL — moqt://host[:port] = raw QUIC, "
@@ -1494,16 +2866,17 @@ def parse_args():
                         "Splitting across hosts is subs-mode only: there "
                         "the publisher is fixed-rate and the whole "
                         "control loop lives on the subscriber side.")
-    p.add_argument("-k", "--insecure", action="store_true",
-                   help="skip TLS verification")
     p.add_argument("--cert", default=CERT)
     p.add_argument("--key", default=KEY)
     p.add_argument("--report", metavar="PATH",
-                   help="write per-sample metrics as CSV to PATH")
-    p.add_argument("--latency-threshold", type=float, default=100.0,
+                   help="write per-sample metrics as CSV to PATH; with a list "
+                        "of --join-burst sizes, also each burst's figures to "
+                        "PATH.bursts.json")
+    p.add_argument("--latency-threshold", type=int, default=100,
                    metavar="MS", dest="latency_threshold",
                    help="p90 latency SLA in ms; back off after 2 intervals "
                         "over (default: 100)")
+    _cli.add_delivery_timeout(p)
     p.add_argument("--backoff-factor", type=float, default=0.9,
                    dest="backoff_factor", metavar="F",
                    help="multiplicative back-off factor on ceiling signal "
@@ -1516,29 +2889,37 @@ def parse_args():
                    help="ramp axis: bandwidth (default) or subscriber count")
     p.add_argument("--start-subs", type=int, default=1,
                    help="subs-mode: initial subscriber count (default: 1)")
-    p.add_argument("--step-subs", type=int, default=1,
+    p.add_argument("--step-subs", type=_step_subs, default=1, metavar="N|auto",
                    help="subs-mode: subscribers per group (default: 1). "
                         "Also the batch size: one worker process hosts a "
-                        "group of this many self-healing subscriptions.")
+                        "group of this many self-healing subscriptions on one "
+                        "picoquic thread, each with its own source port. "
+                        "auto: sized before the ramp so each worker's Python "
+                        f"thread takes about {CPU_TARGET_SHARE:g} of a core, "
+                        "from one probe worker of the size the track's object "
+                        "rate and size suggest; no more workers than the "
+                        "host's CPUs. With auto or a number, a worker that "
+                        f"stays over {CPU_WARN_SHARE:g} of a core gets one "
+                        "WARNING.")
     p.add_argument("--max-subs", type=int, default=200,
-                   help="subs-mode: cap; the run ends on reaching it "
+                   help="subs-mode: cap; the run holds there until -t "
                         "(default: 200)")
     p.add_argument("--sub-mbps", type=float, default=10.0,
                    action=_cli.StoreGiven,
                    help="subs-mode: fixed per-track publisher bitrate "
                         "(default: 10 Mbps; with --video, the profile's)")
-    p.add_argument("-j", "--join-rate", type=float, default=None,
-                   dest="join_rate", metavar="SEC",
-                   help="subs-mode: seconds between subscriber GROUPS "
-                        "(a group = --step-subs subs). The ramp cadence, "
-                        "independent of --interval (reporting). Default: "
-                        "--interval (one group per report).")
-    p.add_argument("-S", "--stagger", type=float, default=0.1,
-                   help="subs-mode: seconds between individual joins "
-                        "WITHIN a group (default: 0.1), applied inside "
-                        "the worker as it opens its batch. Spaces QUIC "
-                        "Initials so a group doesn't burst the relay. "
-                        "0 = open the batch simultaneously.")
+    p.add_argument("-R", "--ramp-rate", type=float, default=None, metavar="SUBS/S",
+                   help="subs-mode: new subscribers per second, added one "
+                        "group (--step-subs) at a time. Default: one group "
+                        "per --interval.")
+    p.add_argument("--spread", type=float, default=None, metavar="F",
+                   help="with --ramp-rate: share of each group's slot, 0 to "
+                        "1, its joins spread over. 1 (default) spaces joins "
+                        "evenly; 0 opens the group at once.")
+    p.add_argument("-j", type=float, default=None, dest="group_interval",
+                   metavar="SECONDS", help=argparse.SUPPRESS)
+    p.add_argument("-S", "--stagger", type=float, default=None,
+                   metavar="SECONDS", help=argparse.SUPPRESS)
     # CLI names from FilterType enum: kebab-case of the member name.
     # NEXT_GROUP_START → next-group-start, LATEST_OBJECT → latest-object,
     # etc. ABSOLUTE_START/RANGE are enumerated here but rejected below
@@ -1553,39 +2934,90 @@ def parse_args():
                         "'next-group-start' skips current-group replay "
                         "some relays do on latest-object.")
     p.add_argument("-d", "--debug", action="store_true")
-    p.add_argument("-t", "--duration", type=float, default=None,
+    p.add_argument("-t", "--duration", type=int, default=0,
                    metavar="SECONDS",
-                   help="hard wall-clock cap; controller exits after "
-                        "this many seconds even if --max-mbps / --max-subs "
-                        "hasn't been reached. Useful for fixed-budget "
-                        "regression runs.")
-    p.add_argument("--keylogfile", default=None,
-                   help="TLS secrets log path (NSS Key Log Format) for "
-                        "Wireshark decryption of pcap captures. Each MP "
-                        "worker (publisher / subscriber) gets a "
-                        "process-suffixed file: PATH.pub.<pid>, "
-                        "PATH.sub.<pid> — combined when decrypting.")
-    p.add_argument("--cc-algo", type=str, default="bbr",
-                   help="Congestion control (bbr | bbr1 | c4 | cubic | "
-                        "dcubic | fast | newreno | prague). Default: bbr")
-    p.add_argument("--keepalive", type=float, default=None, metavar="SEC",
-                   help="QUIC keep-alive interval in seconds (PING) so a "
-                        "flow-controlled, consumer-stalled connection "
-                        "isn't dropped on the idle timeout. Default: off.")
-    p.add_argument("--max-queued-bytes", type=int, default=None,
-                   help="Aggregate publisher byte budget across ALL "
-                        "streams (QuicConfiguration.tx_max_queued_bytes): "
-                        "producer parks at stream rollover while total "
-                        "un-transmitted TX bytes exceed this. "
-                        "Steady-state latency ~ value / throughput. "
-                        "Default: aiopquic default (4 MiB). "
-                        "Pass 0 to disable.")
-    p.add_argument("--max-inflight-bytes", type=int, default=None,
-                   help="Per-stream TX budget (aiomoqt "
-                        "tx_max_inflight_bytes): producer pauses while "
-                        "one stream's un-transmitted bytes exceed this. "
-                        "Default: aiomoqt default (1 MiB). "
-                        "Pass 0 to disable.")
+                   help="run time; the run ends after this many seconds, "
+                        "holding at --max-mbps / --max-subs once there. "
+                        "0 (default): until Ctrl-C.")
+    p.add_argument("--exit", dest="exit_on", choices=("max", "sustained"),
+                   default=None, metavar="COND",
+                   help="also end the run on COND; -t still applies. max: "
+                        "on reaching --max-mbps / --max-subs, without "
+                        "holding there, or at the first back-off if that "
+                        "comes sooner. sustained (with --hold): once the "
+                        "level is confirmed.")
+    p.add_argument("--hold", type=float, default=0, metavar="SECONDS",
+                   help="subs-mode: step and hold instead of ramping. Hold "
+                        "each step SECONDS, drop back to the last passing "
+                        "level on the first bad tick, confirm it for "
+                        "--confirm, then hold it to the end (default: 0, ramp)")
+    p.add_argument("--confirm", type=float, default=30, metavar="SECONDS",
+                   help="with --hold: seconds the final level must hold "
+                        "to count (default: 30)")
+    p.add_argument("--join-burst", type=_join_sizes, default=None,
+                   metavar="B0[,B,...]",
+                   help="subs-mode: find the largest burst of subscribers joining "
+                        "at once. Hold --max-subs for --base-s, then have B "
+                        "joiners redial together, from B0 up, bisecting after "
+                        "the first failure and confirming 3x; --start-subs is "
+                        "ignored. With several sizes, measure one burst of each "
+                        "in order instead: --max-subs viewers watch throughout, "
+                        "and B new ones join three quarters into a group, stay "
+                        "11 s and leave (default: off)")
+    p.add_argument("--join-rate", type=int, default=None, metavar="R0",
+                   help="subs-mode: find the most new sessions per second a relay "
+                        "sustains. Hold --max-subs for --base-s, then have "
+                        "joiners leave and redial as new sessions at R per second "
+                        "for --join-rate-s, from R0 up, bisecting after the first "
+                        "failure and confirming 3x; each joiner also asks for the "
+                        "current group's cached media (as --join-cached); "
+                        "--start-subs is ignored (default: off)")
+    p.add_argument("--join-rate-s", type=float, default=30, metavar="SECONDS",
+                   help="with --join-rate: seconds each rate is held (default: 30)")
+    p.add_argument("--join-cached", action="store_true",
+                   help="with --join-burst: joiners also ask for the current "
+                        "group's cached media, with a joining FETCH, or a fill "
+                        "from draft 20 (default: off; always on with --join-rate)")
+    p.add_argument("--join-max", type=int, default=None, metavar="N",
+                   help="with --join-burst: largest burst to try; with "
+                        "--join-rate: highest rate (default: what the eligible "
+                        "joiner pool allows)")
+    p.add_argument("--join-bound", type=int, default=1000, metavar="MS",
+                   help="with --join-burst or --join-rate: a join counts only "
+                        "with its first object within MS of the burst, or of its "
+                        "redial (default: 1000)")
+    p.add_argument("--trial-gap", type=float, default=5, metavar="SECONDS",
+                   help="with --join-burst or --join-rate: seconds the watchers "
+                        "must run clean between trials; with --hold: seconds with "
+                        "no subscribers after a failure (default: 5)")
+    p.add_argument("--base-s", type=float, default=30, metavar="SECONDS",
+                   help="with --join-burst or --join-rate: seconds the base "
+                        "audience must hold first (default: 30)")
+    p.add_argument("--watchers", type=float, default=0.25, metavar="SHARE",
+                   help="with --join-burst or --join-rate: share of each group's "
+                        "subscribers never cycled, whose health the trials are "
+                        "judged on; the rest join (default: 0.25)")
+    p.add_argument("--viewer-session-analytics", choices=VIEWER_ANALYTICS,
+                   default=None,
+                   help="subs mode, each viewer's .session/analytics. "
+                        "sub: subscribe to the relay's reports about its "
+                        "session (aiomoqt-relay --session-analytics) and "
+                        "count them, per row as rpt in/s. pub: publish its "
+                        "own, served to a relay that subscribes to them "
+                        "(aiomoqt-relay --collect-session-analytics) and "
+                        "never PUBLISHed by the viewer, counted as rpt "
+                        "out/s. both: sub and pub, and the viewer reads the "
+                        "relay's report request: it PUBLISHes its reports "
+                        "when asked, every max(interval, the relay's ask) "
+                        "(default: off)")
+    p.add_argument("--viewer-session-analytics-interval", type=float,
+                   default=None, metavar="SECONDS",
+                   help="with --viewer-session-analytics pub or both: "
+                        "seconds between a viewer's own reports; with both, "
+                        "longer when the relay's reports ask for longer. "
+                        "0.5 or more suits most runs: each report costs the "
+                        "viewer and the relay per session "
+                        f"(default: {REPORT_INTERVAL_S:g})")
     _cli.add_logging(p)
     _cli.add_help(p)
     args = p.parse_args()
@@ -1597,6 +3029,102 @@ def parse_args():
                 "cannot be "
                 "combined with a URL — a URL says where to dial, "
                 "loopback options say what to bind")
+
+    if args.duration < 0:
+        p.error("-t/--duration: seconds, or 0 for no limit")
+    _cli.check_delivery_timeout(p, args)
+    if args.delivery_timeout and (args.mode != "subs" or args.role == "pub"):
+        p.error("--delivery-timeout is for subs-mode viewers: --mode subs, "
+                "not --role pub")
+    if args.exit_on == "max" and args.role == "pub":
+        p.error("--exit max: --role pub has no max to reach")
+    auto = args.step_subs == "auto"
+    if auto and (args.mode != "subs" or args.role == "pub"):
+        p.error("--step-subs auto sizes the subs-mode viewer workers: "
+                "--mode subs, not --role pub")
+    if not auto and args.step_subs < 1:
+        p.error("--step-subs: above 0")
+    if not (math.isfinite(args.interval) and args.interval > 0):
+        p.error("--interval: seconds, above 0 and finite")
+    if args.hold < 0 or args.confirm <= 0:
+        p.error("--hold and --confirm: seconds")
+    if min(args.trial_gap, args.base_s, args.join_bound) <= 0:
+        p.error("--trial-gap, --base-s and --join-bound: positive")
+    if not 0 < args.watchers < 1:
+        p.error("--watchers: a share between 0 and 1")
+    if args.ramp_rate is not None and args.ramp_rate <= 0:
+        p.error("--ramp-rate: new subscribers per second, above 0")
+    if args.ramp_rate is not None and args.mode != "subs":
+        p.error("--ramp-rate is subs-mode only")
+    if args.spread is not None and args.ramp_rate is None:
+        p.error("--spread needs --ramp-rate")
+    if args.spread is not None and not 0 <= args.spread <= 1:
+        p.error("--spread: a share from 0 to 1")
+    if args.ramp_rate is not None and (args.group_interval is not None
+                                       or args.stagger is not None):
+        p.error("--ramp-rate replaces -j and -S/--stagger; drop them")
+    if args.ramp_rate is not None:
+        args.stagger = (1.0 if args.spread is None else args.spread) / args.ramp_rate
+    elif args.stagger is None:
+        args.stagger = 0.1
+    elif not args.stagger >= 0:
+        p.error("-S/--stagger: seconds, 0 or more")
+    sizes = args.join_burst or []
+    args.join_sizes = tuple(sizes) if len(sizes) > 1 else ()
+    args.join_burst = sizes[0] if sizes else None
+    if args.join_rate is not None and args.join_burst is not None:
+        p.error("--join-rate and --join-burst: one search per run")
+    if args.join_cached and args.join_burst is None and args.join_rate is None:
+        p.error("--join-cached needs --join-burst")
+    if args.join_rate is not None:
+        if args.join_rate < 1 or args.join_rate_s <= 0:
+            p.error("--join-rate: at least 1 per second, over a positive --join-rate-s")
+        if args.sub_filter != "latest-object":
+            p.error("--join-rate joins at the latest object; drop --sub-filter")
+        args.join_cached = True
+    if args.join_cached and args.sub_filter != "latest-object":
+        p.error("--join-cached joins at the latest object; drop --sub-filter")
+    search = ("--join-burst" if args.join_burst is not None
+              else "--join-rate" if args.join_rate is not None else None)
+    if args.join_burst is not None:
+        if min(sizes) < 1:
+            p.error("--join-burst: a burst of at least 1")
+        if args.join_sizes and args.join_max is not None:
+            p.error("--join-max bounds the search; drop it with a list of sizes")
+        if args.join_max is not None and args.join_max < args.join_burst:
+            p.error("--join-max: at least --join-burst")
+    if args.join_rate is not None and args.join_max is not None \
+            and args.join_max < args.join_rate:
+        p.error("--join-max: at least --join-rate")
+    if search:
+        if args.mode != "subs":
+            p.error(f"{search} is subs-mode only")
+        if args.hold:
+            p.error(f"{search} runs its own trials; drop --hold")
+        if args.exit_on:
+            p.error(f"{search} ends with its result; drop --exit")
+    if args.hold and args.mode != "subs":
+        p.error("--hold is subs-mode only")
+    if args.hold and args.exit_on == "max":
+        p.error("--hold confirms its own end; use --exit sustained, not max")
+    if args.exit_on == "sustained" and not args.hold:
+        p.error("--exit sustained needs --hold")
+    analytics = args.viewer_session_analytics
+    interval = args.viewer_session_analytics_interval
+    if analytics and (args.mode != "subs" or args.role == "pub"):
+        p.error("--viewer-session-analytics is for subs-mode viewers: "
+                "--mode subs, not --role pub")
+    if interval is not None and analytics not in ANALYTICS_PUB:
+        p.error("--viewer-session-analytics-interval: with "
+                "--viewer-session-analytics pub or both")
+    if interval is not None:
+        try:
+            report_interval_ms(interval)
+        except ValueError:
+            p.error("--viewer-session-analytics-interval: finite, "
+                    "1 ms or more (rounded to whole ms)")
+    if interval is None:
+        args.viewer_session_analytics_interval = REPORT_INTERVAL_S
 
     # Splitting the run across hosts is subs-mode only. In subs mode the
     # publisher is fixed-rate and the controller's only actuator is the
@@ -1627,6 +3155,9 @@ def parse_args():
     if not args.pub_ns and not args.pub_both:
         args.pub_both = True
 
+    _cli.check_side_tracks(p, args)
+    if args.datagram:
+        p.error("-D applies only with --video --audio")
     if args.trackname is None:
         args.trackname = f"adaptive-bench-{uuid.uuid4().hex[:4]}"
 
@@ -1638,7 +3169,17 @@ def parse_args():
         if "sub_mbps" in _cli.given(args):
             p.error("--video sets the track's bitrate; drop --sub-mbps")
         _cli.check_video(p, args)
-        args.sub_mbps = args.object_size * 8 * args.video_fps / 1e6
+        args.sub_mbps = (args.object_size * 8 * args.video_fps / 1e6
+                         + _cli.side_tracks_mbps(args.side_tracks))
+
+    args.step_subs_auto = auto
+    if auto:
+        rate = (args.video_fps if args.video
+                else args.sub_mbps * 1e6 / (8 * args.object_size))
+        _use_step_subs(args, step_subs_estimate(
+            rate, args.object_size, args.max_subs, tuple(args.side_tracks)))
+    else:
+        _use_step_subs(args, args.step_subs)
 
     args.scenario = Scenario(
         object_size=args.object_size,
@@ -1656,7 +3197,9 @@ def _video_cfg(args) -> dict:
     """Worker config keys for a --video publisher; empty without one."""
     if not args.video:
         return {}
-    return dict(video=args.video, video_fps=args.video_fps)
+    return dict(video=args.video, video_fps=args.video_fps,
+                side_tracks=args.side_tracks,
+                audio_per_group=args.audio_frames_per_group)
 
 
 def _print_banner(args):
@@ -1691,6 +3234,41 @@ def _print_banner(args):
     if args.mode == "subs":
         cli_name = args.sub_filter.name.lower().replace("_", "-")
         print(f"  subscribe filter:   {cli_name}")
+    if getattr(args, "step_subs_auto", False):
+        print(f"  step subs:          auto, from a probe worker of "
+              f"{args.step_subs} before the ramp")
+    if getattr(args, "delivery_timeout", 0):
+        print(f"  delivery timeout:   {args.delivery_timeout} ms per viewer; "
+              f"what it drops is counted as shed")
+    if getattr(args, "hold", 0):
+        print(f"  step and hold:      {args.hold:g} s per step, "
+              f"{args.confirm:g} s to confirm")
+    if getattr(args, "join_sizes", None):
+        print(f"  join bursts:        {', '.join(map(str, args.join_sizes))} joining "
+              f"{args.max_subs} watching, {'with' if args.join_cached else 'without'} "
+              f"cached media")
+    elif getattr(args, "join_rate", None):
+        top = f"R={args.join_max}/s" if args.join_max else "the pool"
+        print(f"  join rate:          {args.max_subs} subs (--start-subs ignored) held "
+              f"{args.base_s:g} s, then {args.join_rate_s:g} s per rate from "
+              f"R={args.join_rate}/s to {top}, bound {args.join_bound:g} ms, gap "
+              f"{args.trial_gap:g} s, {args.watchers:.0%} watchers, cached media")
+    elif getattr(args, "join_burst", None):
+        top = f"B={args.join_max}" if args.join_max else "the pool"
+        print(f"  join search:        {args.max_subs} subs (--start-subs ignored) held "
+              f"{args.base_s:g} s, then bursts from B={args.join_burst} to {top}, "
+              f"bound {args.join_bound:g} ms, gap {args.trial_gap:g} s, "
+              f"{args.watchers:.0%} watchers"
+              + (", cached media" if args.join_cached else ""))
+    analytics = getattr(args, "viewer_session_analytics", None)
+    if analytics:
+        every = getattr(args, "viewer_session_analytics_interval",
+                        REPORT_INTERVAL_S)
+        does = (["subscribe to the relay's .session/analytics (rpt in/s)"]
+                if analytics in ANALYTICS_SUB else []) + (
+            [f"publish their own every {every:g} s (rpt out/s)"]
+            if analytics in ANALYTICS_PUB else [])
+        print(f"  session analytics:  viewers {' and '.join(does)}")
     print(f"  latency threshold:  {args.latency_threshold:.0f} ms"
           + (" over baseline (split hosts)" if args.skew_safe_signals
              else ""))
@@ -1700,24 +3278,121 @@ def _print_banner(args):
     print()
 
 
+def latency_unmeasured(state: BenchState, controller) -> bool:
+    """Data flowed but no interval had a latency sample, so no level the
+    controller reached is latency-qualified."""
+    return state.received_data and not controller.latency_measured
+
+
 def _print_summary(state: BenchState, controller, samples: int, args):
     unit = controller.actuator.unit
+    unmeasured = latency_unmeasured(state, controller)
+    qual = " — throughput only, latency unmeasured" if unmeasured else ""
     print()
     print("═" * 68)
     if unit == "Mbps":
         from aiomoqt.utils.format import fmt_bps
         print(f"  High-water:  {fmt_bps(controller.high_water * 1e6)} "
-              f"(rx delivered)")
-    else:
-        print(f"  High-water:  {controller.high_water:.1f} {unit}")
-    if controller.pivots:
+              f"(rx delivered){qual}")
+    elif not isinstance(controller, HoldController):
+        print(f"  High-water:  {controller.high_water:.1f} {unit}{qual}")
+    if unmeasured:
+        print("  Latency:     unmeasured — no object carried a usable "
+              "send timestamp")
+    if isinstance(controller, JoinBurstController):
+        print(f"  Measured:    {sum(not b.invalid() for b in controller.bursts)} of "
+              f"{len(controller.sizes)} bursts")
+    elif isinstance(controller, JoinRateController):
+        for trial in controller.trials:
+            print(trial.line())
+        done = controller.confirmed_trials()
+        if controller.burst is not None and done:
+            first = [f for t in done for f in t.first_ms]
+            print(f"  Join rate:   {controller.burst}/s sustained for "
+                  f"{controller.window_s:g} s over {controller.actuator.max_level:.0f} "
+                  f"viewers, {sum(t.picked for t in done)} new sessions, first object "
+                  f"p50/p99 {_pctl(first, 50):.0f}/{_pctl(first, 99):.0f} ms "
+                  f"(confirmed {controller.confirmed}x){controller.cap_flag}")
+        else:
+            print(f"  Join rate:   not demonstrated "
+                  f"({controller.not_demonstrated or 'run ended'})")
+    elif isinstance(controller, JoinSearchController):
+        for trial in controller.trials:
+            print(trial.line())
+        if controller.burst is not None:
+            print(f"  Join burst:  {controller.burst} subscribers at once "
+                  f"(confirmed {controller.confirmed}x){controller.cap_flag}")
+        else:
+            print(f"  Join burst:  not demonstrated "
+                  f"({controller.not_demonstrated or 'run ended'})")
+    elif isinstance(controller, HoldController):
+        if controller.sustained:
+            level, p90 = controller.sustained
+            print(f"  Sustained:   {level:.0f} {unit}, held "
+                  f"{controller.held_s:.0f} s, p90 max {p90:.0f} ms, "
+                  f"0 objects lost")
+        else:
+            print("  Sustained:   not demonstrated")
+            if controller.last_pass is not None:
+                print(f"  Last step:   {controller.last_pass:.0f} {unit} held "
+                      f"{controller.hold_s:g} s, unconfirmed")
+    elif controller.pivots:
         print(f"  Equilibrium: {controller.eq_level:.1f} {unit} "
               f"({len(controller.pivots)} pivots)")
+    elif controller.held_at_max:
+        print(f"  Equilibrium: not reached — held at max "
+              f"{controller.actuator.max_level:g} {unit} with no back-off")
     else:
         print("  Equilibrium: not reached — no ramp/back-off pivot "
               "(ended while still climbing)")
     if state.ceiling_reason:
         print(f"  Reason:      {state.ceiling_reason}")
+    refused = getattr(controller.actuator, 'refused_total', 0)
+    if refused:
+        print(f"  Refused:     {refused} subscribes by the relay "
+              f"({controller.actuator.refused_reason})")
+    lost_total = getattr(controller.actuator, 'lost_total', None)
+    if lost_total is not None:
+        lost, got = lost_total
+        shed = (getattr(controller.actuator, 'shed_total', None)
+                if getattr(controller.actuator, 'delivery_timeout_ms', 0) else None)
+        seen = lost + got + (shed[0] if shed else 0)
+        pct = 100 * lost / seen if seen else 0.0
+        print(f"  Lost:        {lost} objects ({pct:.2f}%), whole groups "
+              f"included" + ("; shed apart" if shed else ""))
+        if shed:
+            n, groups, streams = shed
+            print(f"  Shed:        {n} objects ({100 * n / seen if seen else 0.0:.2f}%) "
+                  f"under the delivery timeout: {groups} whole groups "
+                  f"skipped, {streams} streams reset DELIVERY_TIMEOUT")
+        losing = "losing objects" + (" (lost or shed)" if shed else "")
+        for what, (n, of) in ((losing, controller.peak_lossy),
+                              ("over the threshold", controller.peak_late),
+                              ("missing a track", controller.peak_starved)):
+            if n:
+                print(f"  Not counted: peak {n} of {of} subscribers {what}")
+    if controller.wanted_mbps:
+        print(f"  Delivered:   "
+              f"{100 * controller.delivered_mbps / controller.wanted_mbps:.1f}% "
+              f"of the subscribed viewers' rate")
+    viewers = getattr(controller.actuator, 'viewer_total', None)
+    last = getattr(controller, 'last_sig', None)
+    if viewers and last is not None and (any(viewers) or last.refused_total
+                                         or last.idle_subs):
+        ended, readds, redials = viewers
+        why = getattr(controller.actuator, 'ended_reason', None)
+        print(f"  Viewers:     {last.target_subs} asked, {last.active_subs} live, "
+              f"{last.idle_subs} idle at the end; {ended} ended by the relay"
+              + (f" ({why})" if why else "")
+              + f", {last.refused_total} SUBSCRIBEs refused, {readds} re-added "
+              f"on their sessions, {redials} redials after a lost session")
+    auto_step = getattr(controller.actuator, 'auto_step', None)
+    if auto_step is not None:
+        print(f"  Step subs:   {auto_step.text()}")
+    hot = getattr(controller.actuator, 'cpu_warned', None)
+    if hot:
+        print(f"  Workers:     {len(hot)} with the Python thread over "
+              f"{CPU_WARN_SHARE:g} of a core")
     print(f"  Samples:     {samples}")
     print(f"  Host:        {cpu_summary()}")
     print("═" * 68)
@@ -1753,6 +3428,8 @@ async def _run_fixed_publisher(args) -> int:
           f"at {args.sub_mbps} Mbps; run the subscriber host with:")
     shape = (f"--video {args.video} -g {args.group_size}" if args.video
              else f"--sub-mbps {args.sub_mbps}")
+    for name, *_ in args.side_tracks:
+        shape += f" --{name}"
     print(f"    moq-adaptive-bench {args.relay_url} --mode subs "
           f"--role sub -N {args.namespace} -T {args.trackname} {shape}")
     published = failed = interrupted = False
@@ -1825,12 +3502,17 @@ async def main():
     if args.report:
         csv_file = open(args.report, "w", newline="")
         csv_writer = csv.writer(csv_file)
-        # bw: the subscriber's windowed latency; subs: the worst slot's.
+        # bw: the subscriber's windowed latency; subs: the worst slot's in
+        # the last reports, and tick_p90_ms across the tick (acted on).
         lat_cols = (["win_mean_ms", "win_p90_ms"] if args.mode == "bw"
                     else ["worst_mean_ms", "worst_p90_ms"])
         csv_writer.writerow([
             "t_monotonic", "target_mbps", "tx_mbps", "rx_mbps",
             *lat_cols, "loss_pct", *CPU_FIELDS,
+            *([] if args.mode == "bw" else ["tick_p90_ms"]),
+            *(["reports_rx_per_s", "reports_served_per_s"]
+              if args.viewer_session_analytics else []),
+            *(["shed_pct"] if args.delivery_timeout else []),
         ])
 
     mp_cleanup_queues: list = []
@@ -1857,11 +3539,24 @@ async def main():
             start_subs=args.start_subs, step_subs=args.step_subs,
             object_size=args.scenario.object_size,
             per_sub_mbps=args.sub_mbps,
+            side_tracks=args.side_tracks,
             sub_filter=args.sub_filter,
             interval_s=args.scenario.interval_s,
             stagger=args.stagger,
             shortfall_ratio=args.shortfall_ratio,
             transport_options=_cli.transport_kwargs(args),
+            # Split hosts: absolute latency carries their clock offset.
+            slot_latency_ms=(0.0 if args.skew_safe_signals
+                             else args.latency_threshold),
+            join_burst=args.join_burst is not None or args.join_rate is not None,
+            watchers=args.watchers,
+            join_sizes=args.join_sizes,
+            join_cached=args.join_cached,
+            sparse_tracks=('catalog',) if args.catalog else (),
+            lat_min_us=SKEW_LAT_MIN_US if args.skew_safe_signals else None,
+            session_analytics=args.viewer_session_analytics,
+            session_analytics_interval=args.viewer_session_analytics_interval,
+            delivery_timeout_ms=args.delivery_timeout,
         )
     else:
         # BW mode. SP loopback runs publisher + subscriber as in-process
@@ -1888,9 +3583,7 @@ async def main():
                     f"https://localhost:{loopback_port}/")
                 # Self-test: server and sub must agree on a draft. The WT
                 # client auto-resolves to the newest draft (d16), so pin
-                # the server to match — leaving it None keeps the server
-                # at d14 while the sub speaks d16, and the server's
-                # CLIENT_SETUP parse reads out of bounds.
+                # the server to match.
                 mp_draft = args.draft if args.draft is not None else 16
                 pub_cfg = dict(
                     host="localhost", port=loopback_port,
@@ -1905,7 +3598,7 @@ async def main():
                     initial_rate_ops=args.scenario.aggregate_ops(
                         args.scenario.start_mbps),
                     debug=args.debug,
-                    **_cli.transport_kwargs(args),
+                    **_cli.transport_kwargs(args, listen=True, dials=True),
                 )
                 sub_cfg = dict(
                     sub_id=0,
@@ -1979,16 +3672,33 @@ async def main():
             mp_rate_queue=mp_rate_q, mp_events_queue=mp_events_q,
             mp_stop_event=mp_stop_event,
         )
-    # Subs mode adds a group (--step-subs) every --join-rate while rows
+    # Subs mode adds a group (--step-subs) every group interval while rows
     # print every --interval; BW mode ticks at --interval (tick_s=None).
-    controller = AIMDController(
+    hold = (dict(hold_s=args.hold, confirm_s=args.confirm, reset_gap_s=args.trial_gap,
+                 exit_sustained=args.exit_on == "sustained")
+            if args.hold else {})
+    kind = HoldController if hold else AIMDController
+    if args.join_burst is not None:
+        kind, hold = JoinSearchController, dict(
+            b0=args.join_burst, join_max=args.join_max, join_bound_ms=args.join_bound,
+            trial_gap_s=args.trial_gap, base_s=args.base_s)
+    if args.join_rate is not None:
+        kind, hold = JoinRateController, dict(
+            b0=args.join_rate, join_max=args.join_max, join_bound_ms=args.join_bound,
+            trial_gap_s=args.trial_gap, base_s=args.base_s, window_s=args.join_rate_s)
+    if args.join_sizes:
+        kind, hold = JoinBurstController, dict(
+            sizes=args.join_sizes, trial_gap_s=args.trial_gap, base_s=args.base_s)
+    controller = kind(
         actuator, state,
+        **hold,
         interval_s=args.scenario.interval_s,
         writer=csv_writer,
         latency_threshold_ms=args.latency_threshold,
         backoff_factor=args.backoff_factor,
         duration_s=args.duration,
-        tick_s=(args.join_rate if args.mode == "subs" else None),
+        exit_at_max=args.exit_on == "max",
+        tick_s=(args.group_interval if args.mode == "subs" else None),
         skew_safe=args.skew_safe_signals,
     )
 
@@ -2125,7 +3835,7 @@ async def main():
         if os.environ.get("AIOMOQT_LOOP_LAG") == "1":
             async def _loop_lag_probe():
                 period = 0.1
-                report_every = max(1.0, args.interval)
+                report_every = args.interval
                 peak = 0.0
                 acc = 0.0
                 n = 0
@@ -2149,11 +3859,25 @@ async def main():
                         t_report = now
             lag_task = asyncio.create_task(_loop_lag_probe())
 
-        ctrl_task = asyncio.create_task(controller.run())
-        try:
-            await ctrl_task
-        except asyncio.CancelledError:
-            interrupted = True
+        if args.mode == "subs" and args.step_subs_auto:
+            try:
+                choice = await actuator.probe_step_subs(
+                    args.step_subs, usable_cpus())
+            except asyncio.CancelledError:
+                interrupted = True
+            else:
+                _use_step_subs(args, choice.size)
+                controller.restart(args.group_interval)
+                logger.info("BENCH: step-subs auto chose size=%d: %s",
+                            choice.size, choice.text())
+                print(f"  step subs:          {choice.text()}")
+                print()
+        if not interrupted:
+            ctrl_task = asyncio.create_task(controller.run())
+            try:
+                await ctrl_task
+            except asyncio.CancelledError:
+                interrupted = True
     finally:
         state.stop.set()
         if lag_task is not None:
@@ -2198,6 +3922,9 @@ async def main():
             server.close()
         if csv_file:
             csv_file.close()
+        if args.report and args.join_sizes:
+            with open(f"{args.report}.bursts.json", "w") as f:
+                json.dump([b.record() for b in controller.bursts], f, indent=1)
         _print_summary(state, controller, controller.samples, args)
     if interrupted:
         return 130
@@ -2207,7 +3934,7 @@ async def main():
 def cli():
     """Console entry point (moq-adaptive-bench)."""
     try:
-        sys.exit(asyncio.run(main()))
+        sys.exit(_cli.run(main(), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
         sys.exit(130)

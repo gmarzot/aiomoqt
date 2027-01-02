@@ -14,6 +14,7 @@ transport-layer baselines and runtime tuning (jemalloc, GSO) in
 |------|----------|----------|
 | `loopback_bench` | single process, no relay | canonical stack benchmark — pub and sub share one event loop |
 | `pub_server` + `sub_bench` | two processes, no relay | per-side CPU isolation; each side gets its own core(s) |
+| `pub_server --fanout` + N `sub_bench` | one publisher process, N subscribers, no relay | publisher fan-out: one shared track, a send lane per subscriber; `--workers N` spreads connections over N picoquic threads |
 | `pub_bench` / `sub_bench` | through a relay | end-to-end relay path; relay capacity is usually the wall |
 | `adaptive_bench` | loopback or relay | rate ramp until latency/buffer growth degrades |
 
@@ -28,6 +29,10 @@ python -m aiomoqt.tools.loopback_bench -P 8 -s 4096 -g 200 -t 30 -Q
 # track-name discovery; -N must match the server's namespace.
 python -m aiomoqt.tools.pub_server -P 8 -s 4096 -g 200 -r 35000 -N aiomoqt
 python -m aiomoqt.tools.sub_bench https://localhost:4434/ -N aiomoqt -k -t 30 -i 5
+
+# One publisher process, many subscribers: run several sub_bench against
+# one shared track (-P must be 1).
+python -m aiomoqt.tools.pub_server --fanout --workers 4 -Q -s 4096 -g 200 -r 0
 
 # Through a relay (the URL scheme selects the transport)
 python -m aiomoqt.tools.pub_bench moqt://relay.example.com:4433 -s 4096 -P 4 -r 8000 -t 30
@@ -48,7 +53,7 @@ track's natural close.
 | `-g, --group-size` | Objects per group (each group = fresh stream per subgroup) | tool-specific |
 | `-P, --streams` | Parallel subgroup streams | 1 |
 | `-r, --rate` | Aggregate objects/sec across all streams (0 = max) | 0 |
-| `-t, --duration` | Duration seconds (publisher side) | tool-specific |
+| `-t, --duration` | Duration seconds (publisher side) | 0, no limit |
 | `-i, --interval` | Report interval seconds | 5 |
 | `--cc-algo` | Congestion control (bbr, bbr1, c4, cubic, newreno, ...) | bbr |
 | `--draft` | MoQT draft version | tool-specific |
@@ -57,7 +62,7 @@ track's natural close.
 
 Publisher flow selection for relays that require a specific message
 pattern: `--pub-ns` (PUBLISH_NAMESPACE only, wait for SUBSCRIBE),
-`--pub-both` (both — required by Cloudflare d14), default PUBLISH only.
+`--pub-both` (both), default PUBLISH only.
 
 ## What governs latency: paced vs unpaced
 
@@ -115,7 +120,7 @@ Interop against live public relays runs as the `interop` tier of
 `tests/release_regression_test.py`: the
 [moq-interop-runner](https://github.com/englishm/moq-interop-runner)
 control-message cases plus pub-sub, discovery, join, fetch and data
-checks, per relay, draft (14 to 22) and transport. The weekly
+checks, per relay, draft (16 to 22) and transport. The weekly
 `interop-regression` workflow posts the per-relay table in its job
 summary. [`tests/relays.json`](tests/relays.json) is the catalog, with
 per-endpoint drafts, notes, and non-gating or disabled suites.

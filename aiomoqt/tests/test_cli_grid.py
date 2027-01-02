@@ -12,6 +12,8 @@ Two kinds of test here:
 """
 import argparse
 import importlib
+import re
+import subprocess
 import sys
 
 import pytest
@@ -23,10 +25,12 @@ TOOLS = [
     "pub_bench", "sub_bench", "loopback_bench", "adaptive_bench",
     "pub_server", "load_sim", "relay_probe",
     "moq_interop_client", "moq_interop_relay", "moqtest_origin",
-    "pub_media", "sub_media",
+    "pub_media", "sub_media", "abr_ingest", "moq_fabric_probe", "moq_fabric_bench",
+    "aiomoqt.agent.mcp.bridge", "aiomoqt.agent.mcp.connect",
 ]
 
-EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example"]
+EXAMPLES = ["pub_example", "sub_example", "join_example", "server_example",
+            "agent_example", "a2a_example", "mcp_example"]
 
 # One letter, one meaning, everywhere it appears.
 SHORT_FLAG_MEANING = {
@@ -55,13 +59,19 @@ EXTERNAL_CONTRACT = {
 }
 
 
+def _module(tool, package="aiomoqt.tools"):
+    """A tool in `package`, or one named by its full module path."""
+    return importlib.import_module(
+        tool if "." in tool else f"{package}.{tool}")
+
+
 def _parser_actions(mod_name, package="aiomoqt.tools"):
     """Build a tool's parser without running it, and return its actions.
 
     Tools construct their parser inside parse_args(); we intercept the
     ArgumentParser rather than calling parse_args (which would exit).
     """
-    mod = importlib.import_module(f"{package}.{mod_name}")
+    mod = _module(mod_name, package)
     captured = []
     real_init = argparse.ArgumentParser.__init__
 
@@ -239,6 +249,55 @@ def test_short_flag_has_one_meaning_across_tools():
     assert not clashes
 
 
+def test_setup_timeout_follows_duration():
+    assert cli.setup_timeout(argparse.Namespace(duration=0)) == cli.SETUP_TIMEOUT_S
+    assert cli.setup_timeout(argparse.Namespace(duration=300)) == 300
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_streams_take_one_or_more(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for action in _parser_actions(tool, package):
+        if "-P" in action.option_strings:
+            assert action.type is cli.positive_int, tool
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.positive_int("0")
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_duration_defaults_to_no_limit(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for action in _parser_actions(tool, package):
+        if "--duration" in action.option_strings:
+            assert action.default == 0, tool
+
+
+# A duration flag's metavar names its unit, one spelling per unit.
+TIME_METAVARS = {"MS", "SECONDS"}
+_OTHER_TIME_METAVAR = re.compile(
+    r"^(S|SEC|SECS|SECOND|MSEC|MSECS|MILLIS|MILLISECONDS)$", re.I)
+_TIME_HELP = re.compile(r"(?<!per )\b(seconds|milliseconds|ms)\b", re.I)
+# Flags whose help names a duration that is not their value.
+_TIME_IN_HELP_ONLY = {"--cc-options", "--exit", "--output-file", "--quic-port",
+                      "--fc-window", "--fec-block", "--msfts-packets",
+                      "--max-queued-bytes"}
+
+
+@pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
+def test_duration_flags_state_their_unit(tool):
+    package = "aiomoqt.examples" if tool in EXAMPLES else "aiomoqt.tools"
+    for a in _parser_actions(tool, package):
+        if not a.option_strings or a.nargs == 0 or a.choices:
+            continue
+        flag = max(a.option_strings, key=len)
+        assert not _OTHER_TIME_METAVAR.match(str(a.metavar or "")), (
+            tool, flag, a.metavar)
+        timed = (flag.endswith("-ms") or a.metavar in TIME_METAVARS
+                 or flag not in _TIME_IN_HELP_ONLY
+                 and _TIME_HELP.search(a.help or ""))
+        assert not timed or a.metavar in TIME_METAVARS, (tool, flag, a.metavar)
+
+
 @pytest.mark.parametrize("tool", sorted(EXTERNAL_CONTRACT))
 def test_external_contract_matches_its_interface(tool):
     contract = EXTERNAL_CONTRACT[tool]
@@ -292,7 +351,7 @@ def test_help_action_is_the_shared_one(tool):
 @pytest.mark.parametrize("tool", TOOLS + EXAMPLES)
 def test_help_flags_print_help(tool, flag, monkeypatch, capsys):
     pkg = "aiomoqt.tools" if tool in TOOLS else "aiomoqt.examples"
-    mod = importlib.import_module(f"{pkg}.{tool}")
+    mod = _module(tool, pkg)
     monkeypatch.setattr(sys, "argv", [tool, flag])
     with pytest.raises(SystemExit) as e:
         mod.parse_args([flag]) if _takes_argv(mod) else mod.parse_args()
@@ -311,13 +370,112 @@ def test_packaging_flag_agrees_across_media_tools():
         assert tuple(acts[0].choices) == MEDIA_PACKAGINGS, tool
 
 
-def test_loc_bare_flag_agrees_across_media_tools():
-    """--loc-bare is long-only and the same switch on both media tools."""
-    for tool in ("pub_media", "sub_media"):
-        acts = [a for a in _parser_actions(tool) if a.dest == "loc_bare"]
-        assert len(acts) == 1, tool
-        assert acts[0].option_strings == ["--loc-bare"], tool
-        assert isinstance(acts[0], argparse._StoreTrueAction), tool
+@pytest.mark.parametrize("tool,group", [
+    ("pub_media", "add_analytics_request"),
+    ("sub_media", "add_analytics_reporting"),
+])
+def test_analytics_flags_are_the_grid_group(tool, group):
+    """Every --analytics* flag of a media tool comes from its grid groups:
+    catalog publishers ask, catalog subscribers follow, and both take
+    --analytics-allow."""
+    flags = {o for a in _parser_actions(tool) for o in a.option_strings
+             if o.startswith("--analytics")}
+    want = {o for g in (getattr(cli, group), cli.add_analytics_allow)
+            for opts in _group_flags(g) for o in opts
+            if o.startswith("--analytics")}
+    assert flags == want
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_flag_is_the_grid_group(tool):
+    """--session-analytics on the media tools: the grid's, long only, off
+    by default, as aiomoqt-relay's flag of that name is."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "session_analytics"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_session_analytics) == [("--session-analytics",)]
+    assert acts[0].default is False and acts[0].nargs == 0
+    relay = [a for a in _parser_actions("moq_interop_relay")
+             if a.dest == "session_analytics"]
+    assert relay[0].option_strings == ["--session-analytics"]
+    assert relay[0].nargs == 0
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_ca_file_is_the_grid_group(tool):
+    """--ca-file on the media tools: the grid's, long only, the system's
+    trust store by default, reaching MOQTClient as ca_file."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "ca_file"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_ca_file) == [("--ca-file",)]
+    assert acts[0].default is None
+    args = argparse.Namespace(ca_file=cli.__file__)
+    assert cli.transport_kwargs(args)["ca_file"] == cli.__file__
+    assert "ca_file" not in cli.transport_kwargs(args, listen=True)
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "sub_media"])
+def test_session_analytics_request_flags_are_the_grid_group(tool):
+    """The client's report request on the media tools: the grid's flags,
+    long only, asking nothing by default."""
+    want = _group_flags(cli.add_session_analytics_request)
+    assert want == [("--session-analytics-request",),
+                    ("--session-analytics-request-interval",)]
+    acts = [a for a in _parser_actions(tool)
+            if a.dest.startswith("session_analytics_request")]
+    assert sorted(tuple(a.option_strings) for a in acts) == want
+    assert all(a.default is None for a in acts)
+
+
+@pytest.mark.parametrize("tool,default", [
+    ("sub_media", 0), ("sub_bench", 0), ("adaptive_bench", 0), ("load_sim", 0),
+    ("loopback_bench", 0), ("moq_fabric_bench", 5000),
+    ("aiomoqt.examples.sub_example", 0), ("aiomoqt.examples.join_example", 0),
+])
+def test_delivery_timeout_is_the_grid_group(tool, default):
+    """--delivery-timeout on the subscribing tools: the grid's, long only,
+    0 (none) by default; moq-fabric-bench keeps FabricNode's 5000."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == default and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_delivery_timeout))
+
+
+@pytest.mark.parametrize("tool", ["pub_media", "pub_bench", "pub_server",
+                                  "aiomoqt.examples.pub_example"])
+def test_publisher_delivery_timeout_is_the_grid_group(tool):
+    """--delivery-timeout on the publishing tools: the grid's publisher
+    group, long only, 0 (none) by default."""
+    acts = [a for a in _parser_actions(tool) if a.dest == "delivery_timeout"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_publisher_delivery_timeout) == [("--delivery-timeout",)]
+    assert acts[0].default == 0 and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_publisher_delivery_timeout))
+
+
+def test_on_done_is_the_grid_group():
+    """--on-done on sub_media: the grid's, long only, stop by default."""
+    acts = [a for a in _parser_actions("sub_media") if a.dest == "on_done"]
+    assert [tuple(a.option_strings) for a in acts] == _group_flags(
+        cli.add_on_done) == [("--on-done",)]
+    assert tuple(acts[0].choices) == cli.ON_DONE == ("stop", "resubscribe")
+    assert acts[0].default == "stop" and acts[0].help == next(
+        a.help for a in _grid_actions(cli.add_on_done))
+
+
+@pytest.mark.parametrize("tool,gone", [
+    ("sub_media", ("--deadline", "--resubscribe")),
+    ("adaptive_bench", ("--too-far-behind",)),
+])
+def test_retired_flag_names_are_gone(tool, gone):
+    flags = {f for a in _parser_actions(tool) for f in a.option_strings}
+    assert not flags & set(gone), flags & set(gone)
+
+
+def _grid_actions(fn):
+    p = cli.make_parser("t")
+    fn(p)
+    return p._actions
 
 
 def test_load_sim_draft_takes_a_draft_list():
@@ -347,10 +505,11 @@ def test_every_tool_takes_the_logging_flags(tool):
 
 @pytest.mark.parametrize("argv, expected", [
     ([], {}),
-    (["--cc-algo", "cubic", "--cc-options", "Q0.02", "--fc-window", "67108864",
+    (["--cc-algo", "cubic", "--cc-options", "Q0.02", "--batching",
+      "--fc-window", "67108864",
       "--max-queued-bytes", "0", "--max-inflight-bytes", "0", "--keepalive", "2.5"],
      {"congestion_control_algorithm": "cubic",
-      "congestion_control_options": "Q0.02",
+      "congestion_control_options": "Q0.02", "batching": True,
       "flow_control_window": 67108864, "tx_max_queued_bytes": 0,
       "tx_max_inflight_bytes": None, "keep_alive_interval": 2.5}),
     (["--max-inflight-bytes", "4096"], {"tx_max_inflight_bytes": 4096}),
@@ -363,3 +522,143 @@ def test_transport_kwargs(argv, expected):
     if cc_default is not None:
         expected.setdefault("congestion_control_algorithm", cc_default)
     assert cli.transport_kwargs(p.parse_args(argv)) == expected
+
+
+def test_pub_server_batching_is_the_grid_flag():
+    assert ("--batching",) in _group_flags(cli.add_session)
+    p = cli.make_parser("t")
+    cli.add_batching(p)
+    want = [(a.option_strings, a.default, a.help) for a in p._actions]
+    acts = [a for a in _parser_actions("pub_server") if a.dest == "batching"]
+    assert [(a.option_strings, a.default, a.help) for a in acts] == want
+
+
+def test_pub_server_workers_means_what_the_relays_does():
+    def workers(tool):
+        return [(a.option_strings, a.type, a.default, a.help)
+                for a in _parser_actions(tool) if a.dest == "workers"]
+    assert workers("pub_server") == workers("moq_interop_relay")
+    assert workers("pub_server")[0][0] == ["--workers"]
+
+
+FABRIC_NODE_FLAGS = {"--peer", "--node-id", "--node-metric"}
+MOQ_FABRIC_LISTENER_FLAGS = {"--bind", "-p", "--port", "--cert", "--key"}
+
+
+@pytest.mark.parametrize("tool", ["moq_fabric_probe", "moq_fabric_bench",
+                                  "moq_interop_relay"])
+def test_moq_fabric_node_flags_are_the_grid_group(tool):
+    acts = {o: a for a in _parser_actions(tool) for o in a.option_strings}
+    assert FABRIC_NODE_FLAGS <= set(acts)
+    assert acts["--peer"].type is cli.peer_address
+    assert acts["--peer"].default is None
+    from aiomoqt.moq_fabric import LEAF_METRIC
+    from aiomoqt.moq_fabric.wire import DEFAULT_NODE_METRIC
+    want = (DEFAULT_NODE_METRIC if tool == "moq_interop_relay"
+            else LEAF_METRIC)
+    assert acts["--node-metric"].default == want
+    if tool == "moq_interop_relay":
+        # The relay's own --bind/--port/--cert/--key; the fabric listens
+        # on --peer-port, and -p stays unused.
+        assert acts["--peer-port"].default is None
+        assert "-p" not in acts
+        assert acts["--port"].default == 4443
+    else:
+        assert MOQ_FABRIC_LISTENER_FLAGS <= set(acts)
+        assert "--peer-port" not in acts
+
+
+def test_relay_moq_fabric_flags_parse():
+    from aiomoqt.tools import moq_interop_relay as relay
+    a = relay.parse_args([])
+    assert a.peer is None and a.peer_port is None
+    assert a.node_id is None and a.node_metric == 100
+    a = relay.parse_args(["--peer", "10.0.0.1", "--peer", "[::1]:9",
+                          "--peer-port", "0", "--node-id", "9.9:1",
+                          "--node-metric", "200"])
+    assert a.peer == [("10.0.0.1", 33434), ("::1", 9)]
+    assert (a.peer_port, a.node_id, a.node_metric) == (0, "9.9:1", 200)
+    with pytest.raises(SystemExit):
+        relay.parse_args(["--peer", "h:0"])
+
+
+CLIENT_CERT_FLAGS = {"--client-cert", "--client-key"}
+CLIENT_AUTH_FLAGS = {"--client-ca", "--client-auth"}
+
+
+def test_mutual_tls_flags_are_long_only_grid_groups():
+    session = {o for opts in _group_flags(cli.add_session) for o in opts}
+    tls = {o for opts in _group_flags(cli.add_tls) for o in opts}
+    assert CLIENT_CERT_FLAGS <= session and not CLIENT_AUTH_FLAGS & session
+    assert CLIENT_AUTH_FLAGS <= tls and not CLIENT_CERT_FLAGS & tls
+    fabric = {o for opts in _group_flags(cli.add_moq_fabric_listener)
+              for o in opts}
+    assert not (CLIENT_CERT_FLAGS | CLIENT_AUTH_FLAGS) & fabric
+    base = set(_group_flags(lambda p: None))
+    for fn in (cli.add_client_cert, cli.add_client_auth):
+        added = set(_group_flags(fn)) - base
+        assert len(added) == 2
+        assert all(len(o) == 1 and o[0].startswith("--") for o in added)
+
+
+@pytest.mark.parametrize("tool", ["moq_interop_relay", "sub_media"])
+def test_listening_tools_take_the_mutual_tls_flags(tool):
+    flags = {o for a in _parser_actions(tool) for o in a.option_strings}
+    assert CLIENT_AUTH_FLAGS <= flags
+    if tool == "moq_interop_relay":
+        assert CLIENT_CERT_FLAGS <= flags
+
+
+@pytest.fixture
+def pem_files(tmp_path, monkeypatch):
+    for name in ("c.pem", "k.pem", "ca.pem"):
+        (tmp_path / name).write_text("x")
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.parametrize("argv, listen, expected", [
+    (["--client-cert", "c.pem", "--client-key", "k.pem"], False,
+     {"client_cert": "c.pem", "client_key": "k.pem"}),
+    (["--client-cert", "c.pem", "--client-key", "k.pem"], True, {}),
+    (["--client-ca", "ca.pem"], True,
+     {"client_ca": "ca.pem", "client_cert_required": True}),
+    (["--client-ca", "ca.pem", "--client-auth", "optional"], True,
+     {"client_ca": "ca.pem", "client_cert_required": False}),
+    (["--client-ca", "ca.pem"], False, {}),
+])
+def test_transport_kwargs_mutual_tls(argv, listen, expected, pem_files):
+    p = argparse.ArgumentParser()
+    cli.add_session(p)
+    cli.add_tls(p)
+    kw = cli.transport_kwargs(p.parse_args(argv), listen=listen)
+    kw.pop("congestion_control_algorithm", None)
+    assert kw == expected
+
+
+@pytest.mark.parametrize("argv, listen, message", [
+    (["--client-cert", "c.pem"], False, "give both"),
+    (["--client-key", "k.pem"], False, "give both"),
+    (["--client-auth", "optional"], True, "needs --client-ca"),
+    (["--client-cert", "c.pem", "--client-key", "gone.pem"], False,
+     "--client-key: no such file"),
+    (["--client-cert", "gone.pem", "--client-key", "k.pem"], False,
+     "--client-cert: no such file"),
+    (["--client-ca", "gone.pem"], True, "--client-ca: no such file"),
+])
+def test_transport_kwargs_mutual_tls_refuses_misuse(argv, listen, message,
+                                                    pem_files):
+    p = argparse.ArgumentParser()
+    cli.add_session(p)
+    cli.add_tls(p)
+    with pytest.raises(SystemExit, match=message):
+        cli.transport_kwargs(p.parse_args(argv), listen=listen)
+
+
+@pytest.mark.parametrize("mod,script", [
+    ("load_sim", "moq-load-sim"), ("relay_probe", "moq-relay-probe")])
+def test_usage_names_the_console_script(mod, script):
+    out = subprocess.run(
+        [sys.executable, "-m", f"aiomoqt.tools.{mod}", "--help"],
+        capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0
+    assert out.stdout.startswith(f"usage: {script} ")

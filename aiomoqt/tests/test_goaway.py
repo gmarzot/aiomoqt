@@ -16,7 +16,7 @@ from aiomoqt.tests._certs import CERT, KEY, requires_certs
 pytestmark = requires_certs
 
 _BASE_PORT = 17260
-_DRAFTS = [14, 16, 18, 20]
+_DRAFTS = [16, 18, 20]
 _TRANSPORTS = pytest.mark.parametrize("use_quic", [True, False],
                                       ids=["quic", "wt"])
 
@@ -61,7 +61,7 @@ async def test_control_goaway_stops_new_requests(draft, use_quic):
                          rx) as session:
         session.on_goaway = lambda msg, rid: seen.append((msg, rid))
         await session.subscribe("ns", "video", wait_response=True)
-        rx["session"].goaway(timeout=500)
+        rx["session"].goaway(timeout=0.5)
         await _until(lambda: seen)
         (msg, rid), = seen
         assert rid is None

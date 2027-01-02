@@ -61,7 +61,7 @@ async def test_a_parked_lane_warns_once_then_resumes(parked, monkeypatch,
         warned = _lines(caplog, "lane stalled", logging.WARNING)
         assert len(warned) == 1, warned
         assert f"parked on {parked};" in warned[0], warned[0]
-        assert "track ns/t" in warned[0] and "budget" in warned[0]
+        assert "ns track=t" in warned[0] and "budget" in warned[0]
         assert d.lane.stalls == 1 and d.lane.stalled_s(1e12) > 0
         slow.gate.set()
         await _settle()

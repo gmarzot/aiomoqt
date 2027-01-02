@@ -5,6 +5,13 @@
   moq-pub-bench https://relay.example.com/moq -s 4096 -P 4 -r 120 -t 60
   moq-pub-bench moqt://relay:4433 -D -s 1100 -r 500      # datagrams
   moq-pub-bench moqt://relay:4433 --video 1080p          # media profile
+  moq-pub-bench moqt://relay:4433 --video 720p -r 30 -g 60 --audio --catalog
+  moq-pub-bench moqt://relay:4433 --video 720p --audio -D   # audio as datagrams
+
+Exit status: 0 when the duration ends, on SIGINT/SIGTERM, or when the track
+ends as asked (--end-after, --goaway-after, --withdraw-after) or the peer
+closes without an error; 1 for a failed connection or run; 69 when the peer
+closes the session with an error before the duration ends.
 """
 import argparse
 import asyncio
@@ -13,6 +20,7 @@ import functools
 import sys
 
 from aiomoqt.client import MOQTClient
+from aiomoqt.media.broadcast import set_delivery_timeout
 from aiomoqt.types import (ForwardingPreference, MOQTMessageType,
                            SetupParamType)
 from aiomoqt.track import PublishedTrack, VideoTrack
@@ -94,6 +102,7 @@ The URL scheme selects the transport:
     _cli.add_session(parser)
     _cli.add_timestamps(parser)
     _cli.add_fetch_history(parser)
+    _cli.add_publisher_delivery_timeout(parser)
     pub_mode = parser.add_mutually_exclusive_group()
     pub_mode.add_argument('--pub-ns', action='store_true',
                           help='Flow A: PUB_NS only, wait for SUBSCRIBE '
@@ -101,7 +110,7 @@ The URL scheme selects the transport:
                                'PUBLISH.')
     pub_mode.add_argument('--pub-both', action='store_true',
                           help='Hybrid: PUB_NS + PUBLISH (legacy relays '
-                               'that want both; breaks on CF d14).')
+                               'that want both).')
     parser.add_argument('--forward', type=int, nargs='?', const=1,
                         default=0, choices=(0, 1),
                         help='[EXPERIMENTAL] Initial Forward State in '
@@ -139,6 +148,7 @@ The URL scheme selects the transport:
     parser.add_argument('--second-track', action='store_true',
                         help='Also PUBLISH <trackname>-2, whose objects '
                              'differ, with the --forward state')
+    _cli.add_side_tracks(parser)
     parser.add_argument('--goaway-after', type=float, default=None,
                         metavar='SECONDS',
                         help='Send GOAWAY this long after publishing; '
@@ -167,6 +177,8 @@ The URL scheme selects the transport:
     _cli.add_logging(parser)
     _cli.add_help(parser)
     args = parser.parse_args()
+    _cli.check_delivery_timeout(parser, args)
+    _cli.check_side_tracks(parser, args)
     _cli.check_video(parser, args)
     _cli.check_datagram(parser, args)
     if args.prefill and not args.fetch_history:
@@ -180,6 +192,40 @@ The URL scheme selects the transport:
         mode = "dgram" if args.datagram else f"x{args.streams}"
         args.trackname = f"{sz_s}-{rate_s}-{mode}-{uuid.uuid4().hex[:4]}"
     return args
+
+
+class _SideTrack(PublishedTrack):
+    """A --catalog or --audio track: no stats table of its own."""
+    _quiet = True
+
+
+def _side_tracks(session, args):
+    """The --catalog and --audio tracks: catalog one object per group,
+    audio --audio-frames-per-group."""
+    tracks = []
+    for name, size, rate, datagram in args.side_tracks:
+        t = _SideTrack(
+            session,
+            namespace=args.namespace,
+            trackname=name,
+            object_size=size,
+            group_size=(args.audio_frames_per_group if name == 'audio'
+                        else 1),
+            rate=rate,
+            forwarding=(ForwardingPreference.DATAGRAM if datagram
+                        else ForwardingPreference.SUBGROUP),
+            auth_token=args.auth_token.encode() or None,
+            timestamps=args.timestamps,
+        )
+        tracks.append(set_delivery_timeout(t, args.delivery_timeout))
+    return tracks
+
+
+def print_track_totals(tracks):
+    """One sent-totals line per track."""
+    for t in tracks:
+        print(f"  {t.trackname + ':':<10} {t._total_sent:,} objects, "
+              f"{t._total_groups:,} groups, {t._total_bytes:,} bytes")
 
 
 def print_banner(relay, args):
@@ -209,9 +255,25 @@ def print_banner(relay, args):
     print(f"  group size:  {args.group_size} objects")
     print(f"  rate:        {rate_s}")
     print(f"  target:      {target_s}")
-    print(f"  duration:    {args.duration}s")
+    side = [n for n in ('catalog', 'audio') if getattr(args, n, False)]
+    if side:
+        print(f"  with:        {', '.join(side)}")
+    print(f"  duration:    {_cli.duration_label(args.duration)}")
     print(f"  cpu:         {cpu_summary()}")
     print("─" * 56)
+
+
+EXIT_UNAVAILABLE = 69
+
+
+def _closed_under_us(session, args) -> bool:
+    """The peer closed the session with an error, and no switch asked for
+    an early end."""
+    err = session._close_err
+    asked = any(a is not None for a in (
+        args.end_after, args.goaway_after, args.withdraw_after))
+    return (err is not None and not session._closed_by_us
+            and err[0] not in (0, None) and not asked)
 
 
 async def run(args):
@@ -236,8 +298,11 @@ async def run(args):
         keylog_filename=args.keylogfile,
         congestion_control_algorithm=args.cc_algo,
         congestion_control_options=args.cc_options,
+        batching=bool(args.batching),
         flow_control_window=args.fc_window,
         tx_max_queued_bytes=args.max_queued_bytes,
+        auth=_cli.auth_from_args(args),
+        **_cli.client_cert_kwargs(args),
         **({'tx_max_inflight_bytes':
             (None if args.max_inflight_bytes == 0
              else args.max_inflight_bytes)}
@@ -251,13 +316,15 @@ async def run(args):
                                 _redirect)
 
     print("  Connecting...")
-    failed = False
+    failed = unavailable = False
+    side = []
     async with contextlib.AsyncExitStack() as stack:
         try:
-            async with asyncio.timeout(args.duration or None):
+            async with asyncio.timeout(_cli.setup_timeout(args)):
                 session = await stack.enter_async_context(client.connect())
         except TimeoutError:
-            print(f"  Connection failed: no session within {args.duration}s")
+            print("  Connection failed: no session within "
+                  f"{_cli.setup_timeout(args)}s")
             return 1
         except Exception as e:
             print(f"  Connection failed: {e}")
@@ -308,6 +375,7 @@ async def run(args):
                     timestamps=args.timestamps,
                     fetch_history_bytes=args.fetch_history,
                 )
+            set_delivery_timeout(track, args.delivery_timeout)
             if args.prefill:
                 track.prefill(args.prefill)
             await track.publish(
@@ -316,6 +384,13 @@ async def run(args):
                 forward=args.forward,
             )
             print(f"  Published '{track.fqtn}', waiting for subscriber...")
+            side = _side_tracks(session, args)
+            for t in side:
+                if args.pub_ns and not args.pub_both:
+                    t.attach()
+                else:
+                    await t.publish(forward=args.forward)
+                print(f"  Published '{t.fqtn}'")
             if args.second_track:
                 second = PublishedTrack(
                     session,
@@ -328,12 +403,14 @@ async def run(args):
                     auth_token=args.auth_token.encode() or None,
                     timestamps=args.timestamps,
                 )
+                set_delivery_timeout(second, args.delivery_timeout)
                 await second.publish(forward=args.forward)
             loop = asyncio.get_running_loop()
             if args.goaway_after is not None:
                 loop.call_later(args.goaway_after, session.goaway)
             if args.end_after is not None:
-                loop.call_later(args.end_after, track.end)
+                for t in (track, *side):
+                    loop.call_later(args.end_after, t.end)
             if args.withdraw_after is not None:
                 loop.call_later(args.withdraw_after, functools.partial(
                     session.publish_namespace_done, namespace=args.namespace))
@@ -344,18 +421,28 @@ async def run(args):
             if not await wait_cond_timeout(
                     track.wait_closed(), timeout=args.duration):
                 print(f"\n  Duration {args.duration}s reached.")
+            elif _closed_under_us(session, args):
+                code, reason = session._close_err
+                print(f"  error: {args.url} closed: code={code} "
+                      f"reason='{reason}'")
+                unavailable = True
+        except asyncio.CancelledError:
+            # Ctrl-C or SIGTERM (cli.run): close and print the totals.
+            print("\n  Interrupted.")
         except Exception as e:
             print(f"  Error: {e}")
             failed = True
 
+    if side:
+        print_track_totals([track, *side])
     print("  Done.")
-    return 1 if failed else 0
+    return EXIT_UNAVAILABLE if unavailable else 1 if failed else 0
 
 
 def cli():
     """Console entry point (moq-pub-bench)."""
     try:
-        sys.exit(asyncio.run(run(parse_args())))
+        sys.exit(_cli.run(run(parse_args()), sigterm=True))
     except KeyboardInterrupt:
         print("\n  Interrupted.")
 

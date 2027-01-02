@@ -39,6 +39,8 @@ runs:
       id: pin
       shell: bash
       run: |
+        # Image in the wheel cache key: a wheel built against a newer glibc fails to import on an older one.
+        echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
         pin_file=.github/aiopquic-pin
         if [ ! -f "$pin_file" ]; then
           echo "pinned=false" >> "$GITHUB_OUTPUT"
@@ -81,7 +83,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: .aiopquic-wheel
-        key: aiopquic-wheel-${{ runner.os }}-py${{ inputs.python-version }}-${{ steps.pin.outputs.sha }}
+        key: aiopquic-wheel-${{ runner.os }}-${{ steps.pin.outputs.image }}-py${{ inputs.python-version }}-${{ steps.pin.outputs.sha }}
 
     - name: Check out pinned aiopquic
       if: steps.pin.outputs.pinned == 'true' && steps.wheel-cache.outputs.cache-hit != 'true'
@@ -101,6 +103,8 @@ runs:
       shell: bash
       run: |
         if [ "${{ runner.os }}" = "Linux" ]; then
+          # Microsoft's apt source is not needed, and its 403s fail the update.
+          sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
           sudo apt-get update
           sudo apt-get install -y cmake libssl-dev
         else

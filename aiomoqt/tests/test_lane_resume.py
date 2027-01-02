@@ -83,9 +83,9 @@ async def test_one_peer_resumes_mid_group(history, use_quic, draft):
             tracks[name] = track
         resets = {a: [], b: []}
         for s in (a, b):
-            def spy(sid, code, s=s, reset=s.stream_reset):
+            def spy(sid, code, s=s, reset=s.stream_reset, **kw):
                 resets[s].append(sid)
-                return reset(sid, code)
+                return reset(sid, code, **kw)
             s.stream_reset = spy
             await s.publish_namespace(namespace=_NS, wait_response=True)
 

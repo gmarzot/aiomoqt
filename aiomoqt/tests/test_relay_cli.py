@@ -22,11 +22,13 @@ def test_unusable_control_path_is_a_clean_error(tmp_path):
     assert "Traceback" not in out, out
 
 
-def _control(path, method, target="/debug"):
+def _control(path, method, target="/debug", body=None):
+    data = b"" if body is None else json.dumps(body).encode()
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(5)
         s.connect(str(path))
-        s.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        s.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\n"
+                  f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
         data = b""
         while chunk := s.recv(4096):
             data += chunk
@@ -66,9 +68,10 @@ def test_relay_operator_flags(tmp_path, short_dir):
     try:
         wait_for(log, "Listening on", relay)
         assert _control(ctl, "GET") == {"debug": False}
-        assert _control(ctl, "POST") == {"debug": True}
+        assert _control(ctl, "POST", body={"debug": True}) == {"debug": True}
         assert _control(ctl, "GET") == {"debug": True}
-        assert _control(ctl, "POST") == {"debug": False}
+        assert _control(ctl, "POST", body={"debug": False}) == {"debug": False}
+        assert _control(ctl, "GET", "/fanout") == {"fanout": False}
 
         # Publish over raw QUIC, subscribe over WebTransport: one port.
         plog = tmp_path / "pub.log"
@@ -80,15 +83,26 @@ def test_relay_operator_flags(tmp_path, short_dir):
         assert objects_received(out) > 0, out
         assert rc == 0, out
 
+        census = _control(ctl, "GET", "/gc?top=5")
+        assert len(census["top"]) == 5 and census["tracked"] > 0, census
+        assert len(census["collections"]) == 3, census
+
         sessions = _control(ctl, "GET", "/sessions")
         assert sessions["trace_subscribers"] is False
         assert sessions["sessions"], sessions  # pub_bench is still connected
-        assert all({"rtt", "cwin", "lost", "timer_losses"} <= set(row)
+        assert all({"rtt_ms", "rtt_min_ms", "rtt_max_ms", "cwin", "lost",
+                    "timer_losses"} <= set(row)
+                   and "rtt" not in row for row in sessions["sessions"]), sessions
+        # Rounded to 0.1 ms: a loopback RTT can read 0.0.
+        assert all(row["rtt_ms"] is None or 0 <= row["rtt_ms"] < 1000
                    for row in sessions["sessions"]), sessions
 
-        relay_info = _status(status_dir / "status.json")["relay"]
+        snap = _status(status_dir / "status.json")
+        assert len(snap["totals"]["gc_totals"]["collections"]) == 3
+        relay_info = snap["relay"]
         assert relay_info["port"] == port
         assert sorted(relay_info["transports"]) == ["quic", "wt"]
+        assert relay_info["fanout"] is False
         assert (log_dir / "relay.log").stat().st_size > 0
     finally:
         if pub is not None:

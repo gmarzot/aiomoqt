@@ -214,7 +214,7 @@ def test_delta_update_unknown_track_errors():
 
 
 def test_default_version_is_the_draft_convention():
-    assert Catalog().version == "draft-01"
+    assert Catalog().version == "draft-02"
     assert Catalog.from_dict(dict(_AV_CATALOG, version="draft-01")) is not None
 
 

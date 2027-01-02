@@ -1,15 +1,16 @@
 import logging
 import argparse
 
-import asyncio
-
 from aiomoqt.server import MOQTServer
-from aiomoqt.utils.cli import add_help
+from aiomoqt.utils.cli import add_help, run
 from aiomoqt.utils.logger import get_logger, set_log_level
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='MOQT WebTransport Server', add_help=False)
+    parser = argparse.ArgumentParser(
+        description='MoQT server with no tracks of its own: a SUBSCRIBE is '
+                    'refused, and sub_example without -T waits 30 s to '
+                    'discover a track', add_help=False)
     parser.add_argument('--bind', dest='host', type=str, default=None,
                         help='Bind address (default: all interfaces, IPv4 and IPv6)')
     parser.add_argument('-p', '--port', type=int, default=4433,
@@ -50,7 +51,7 @@ async def main(args):
         congestion_control_algorithm=args.cc_algo,
     )
 
-    logger.info(f"MOQT server: starting session: {server}")
+    logger.info(f"MOQT server: starting {server}")
     try:
         # run until closed
         if args.quic and args.wt:
@@ -68,7 +69,7 @@ async def main(args):
 if __name__ == "__main__":
     try:
         args = parse_args()
-        asyncio.run(main(args), debug=args.debug)
+        run(main(args), debug=args.debug)
 
     except KeyboardInterrupt:
         pass

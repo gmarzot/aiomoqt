@@ -1,9 +1,11 @@
 // aiomoqt-relay platform page: host and relay-process detail from
-// /status/platform.json. Uses Dash from common.js.
+// dashboard-api's /api/platform. Uses Dash from common.js.
 'use strict';
 
 const {SERIES, $, el, none, fmt} = Dash;
 let latest = null;
+// 10 min of series; each poll asks only for samples after the last held.
+const held = {t: []};
 
 const num = (v) => el('td', {class: 'n'}, v);
 const pctAxis = (v) => none(v) ? '—' : `${v >= 10 || v === 0 ? Math.round(v) : v.toFixed(1)}%`;
@@ -120,4 +122,7 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => latest && render(latest), 150);
 });
 
-Dash.poll('/status/platform.json', render, Dash.showFreshness);
+Dash.poll(() => `/api/platform?since=${held.t.length ? held.t[held.t.length - 1] : 0}`, (p) => {
+  Dash.merge(held, p.history, true);
+  render({...p, history: held});
+});

@@ -90,6 +90,14 @@ def test_merge_replaces_or_removes_by_parameter_type():
     assert merge_range_filters({}, {ParamType.FORWARD: 1}) == {}
 
 
+def test_cache_covers_a_group_whose_later_subgroup_arrived_first():
+    t = relay._RelayedTrack(((b"relay", b"rf"), b"video"))
+    t._remember(0, 1, 1, b"x", None, 200, None)
+    assert not t.cache_covers((0, 0))
+    t._remember(0, 0, 0, b"x", None, 10, None)
+    assert t.cache_covers((0, 0))
+
+
 # -- through the relay ----------------------------------------------------
 
 def _port(case, draft, use_quic):
